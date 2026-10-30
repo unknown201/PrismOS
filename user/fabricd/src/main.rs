@@ -114,7 +114,7 @@ fn send_ping(st: &State, ip: u32) {
     p.extend_from_slice(MAGIC);
     p.push(T_PING);
     put_u64(&mut p, st.id);
-    put_u64(&mut p, sys::uptime_ms() * 1000); // microseconds (1 ms resolution until a TSC clock exists)
+    put_u64(&mut p, sys::uptime_us());
     udp_send(ip, &p);
 }
 
@@ -174,8 +174,7 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
         }
         T_PONG => {
             let Some(ts) = get_u64(data, 13) else { return };
-            let now_us = sys::uptime_ms() * 1000;
-            let rtt = now_us.saturating_sub(ts);
+            let rtt = sys::uptime_us().saturating_sub(ts);
             if let Some(p) = st.peers.iter_mut().find(|p| p.id == id) {
                 p.rtt_us = Some(match p.rtt_us {
                     Some(old) => (old * 3 + rtt) / 4,
@@ -220,8 +219,7 @@ extern "C" fn fabric_thread(ntf: u64) -> ! {
     loop {
         let bits = ipc::wait(ntf).unwrap_or(0);
         if bits & BIT_DATAGRAM != 0 {
-            loop {
-                let Ok(r) = ipc::Message::new(net::UDP_RECV).call(NET) else { break };
+            while let Ok(r) = ipc::Message::new(net::UDP_RECV).call(NET) {
                 let n = r.bytes_at(2, &mut buf);
                 if n == 0 {
                     break;

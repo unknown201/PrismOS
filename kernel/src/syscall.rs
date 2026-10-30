@@ -93,6 +93,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             Ok(Outcome::Blocked)
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
+        Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),
         Syscall::TimerSet => {
             let (ntf, _) = proc_.caps.lock().notification(a as u32, Rights::SEND)?;
             if b > 1 << 32 {

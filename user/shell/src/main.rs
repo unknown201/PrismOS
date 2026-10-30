@@ -156,7 +156,7 @@ fn nodes(con: &Console) {
     let len = r.bytes_at(1 + n * 5, &mut names);
     let mut name_iter = names[..len].split(|&b| b == 0);
     let mut o = Out(con, String::new());
-    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10}  {}\r\n", "NODE", "IPV4", "RTT", "UPTIME", "STATE");
+    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10}  STATE\r\n", "NODE", "IPV4", "RTT", "UPTIME");
     for i in 0..n {
         let base = 1 + i * 5;
         let ip = (r.word(base + 1) as u32).to_be_bytes();

@@ -8,6 +8,7 @@ pub mod percpu;
 pub mod serial;
 pub mod syscall;
 pub mod trap;
+pub mod tsc;
 
 use crate::boot::BootInfo;
 

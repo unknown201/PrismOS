@@ -11,7 +11,7 @@ maps to a section there.
 | :--- | :--- |
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
-| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Stage 2a (networking) done: VM 124 on piper and VM 126 on host ping each other through `netd`. |
+| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Stages 2a (networking) and 2b (membership) done: VM 124 on piper and VM 126 on host see each other in `nodes` at about 0.5 ms and notice a stopped node within 2 s. |
 | Milestone 3: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
@@ -29,6 +29,7 @@ user/
   console      COM1 + PS/2 keyboard + framebuffer; serves the console protocol
   shell        the Milestone 1 shell (+ `net`, `ping`)
   netd         virtio-net (modern PCI, MSI-X) + smoltcp + DHCP; UDP over IPC
+  fabricd      cluster membership (HELLO/PING on UDP 7700), RTT, node names
 tools/xtask    build driver (host)
 vm/            piper VM scripts
 docs/          specification and history
@@ -72,5 +73,6 @@ use `cargo xtask test`, which talks to the serial port over TCP, or press Enter 
 
 ## Shell commands
 
-`help`, `echo`, `uptime`, `caps`, `net`, `ping <ipv4>`, `clear`, `yield`, `fault` (null
-dereference: the kernel kills the shell thread and the console stays up), `panic`.
+`help`, `echo`, `uptime`, `caps`, `net`, `nodes`, `ping <node|ipv4>`, `hostname <name>`,
+`clear`, `yield`, `fault` (null dereference: the kernel kills the shell thread and the
+console stays up), `panic`.

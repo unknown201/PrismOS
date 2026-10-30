@@ -44,6 +44,8 @@ pub enum Syscall {
     Uptime = 3,
     /// (notification, ms, bits): one-shot timer that signals `bits` after `ms`
     TimerSet = 4,
+    /// -> uptime in microseconds
+    UptimeUs = 5,
 
     // Capabilities. `target` is a Process cap (or CAP_NULL for the caller's own table).
     /// (target, src_slot, dst_slot | 0 = any, rights_mask) -> dst_slot
@@ -126,6 +128,7 @@ impl Syscall {
             2 => ThreadExit,
             3 => Uptime,
             4 => TimerSet,
+            5 => UptimeUs,
             10 => CapCopy,
             11 => CapMint,
             12 => CapDelete,

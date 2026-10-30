@@ -121,6 +121,10 @@ pub fn uptime_ms() -> u64 {
     syscall0(Syscall::Uptime) as u64
 }
 
+pub fn uptime_us() -> u64 {
+    syscall0(Syscall::UptimeUs) as u64
+}
+
 pub fn check(raw: i64) -> Result<u64> {
     decode(raw)
 }

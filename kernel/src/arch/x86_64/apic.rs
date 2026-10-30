@@ -129,26 +129,28 @@ pub fn init(info: &BootInfo) {
     let lapic_id = lapic_read(LAPIC_ID) >> 24;
     BSP_LAPIC_ID.call_once(|| lapic_id);
 
-    // Timer: calibrate against the PIT so TICK_HZ is real on both QEMU/TCG and KVM.
+    // Timer and TSC: calibrate both against one PIT window so TICK_HZ and uptime are
+    // real on both QEMU/TCG and KVM.
     lapic_write(LAPIC_TIMER_DIV, 0b0011); // divide by 16
-    let ticks_per_10ms = calibrate_with_pit();
+    let (ticks_per_10ms, tsc_per_10ms) = calibrate_with_pit();
+    super::tsc::calibrate(tsc_per_10ms, 10_000);
     let per_tick = (ticks_per_10ms * 100 / TICK_HZ as u32).max(1);
     lapic_write(LAPIC_LVT_TIMER, TIMER_PERIODIC | VECTOR_TIMER as u32);
     lapic_write(LAPIC_TIMER_INIT, per_tick);
 
     crate::kprintln!(
-        "apic: lapic {:#x} id {} ioapic {:#x} timer {} ticks/{}ms",
+        "apic: lapic {:#x} id {} ioapic {:#x} timer {} ticks/10ms, tsc {} MHz",
         lapic_phys.as_u64(),
         lapic_id,
         IOAPIC_DEFAULT_PHYS,
         ticks_per_10ms,
-        10
+        super::tsc::per_us()
     );
 }
 
-/// Count APIC timer ticks over a 10 ms PIT one-shot. The PIT is present on every machine
-/// in the target tiers and needs no ACPI parsing.
-fn calibrate_with_pit() -> u32 {
+/// Count APIC timer ticks and TSC cycles over a 10 ms PIT one-shot. The PIT is present on
+/// every machine in the target tiers and needs no ACPI parsing.
+fn calibrate_with_pit() -> (u32, u64) {
     let mut pit_cmd = Port::<u8>::new(0x43);
     let mut pit_ch2 = Port::<u8>::new(0x42);
     let mut port61 = Port::<u8>::new(0x61);
@@ -167,12 +169,14 @@ fn calibrate_with_pit() -> u32 {
         port61.write(v | 0x01);
 
         lapic_write(LAPIC_TIMER_INIT, u32::MAX);
+        let tsc0 = super::tsc::rdtsc();
         while port61.read() & 0x20 == 0 {
             core::hint::spin_loop();
         }
         let remaining = lapic_read(LAPIC_TIMER_CUR);
+        let tsc1 = super::tsc::rdtsc();
         lapic_write(LAPIC_TIMER_INIT, 0);
-        u32::MAX - remaining
+        (u32::MAX - remaining, tsc1.wrapping_sub(tsc0))
     }
 }
 
@@ -189,10 +193,13 @@ pub fn on_timer_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Timer interrupts delivered so far (diagnostic; uptime comes from the TSC).
+#[allow(dead_code)]
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+/// Milliseconds since boot, from the TSC (ticks can be lost under virtualisation).
 pub fn uptime_ms() -> u64 {
-    ticks() * 1000 / TICK_HZ
+    super::tsc::uptime_ms()
 }

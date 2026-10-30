@@ -79,7 +79,6 @@ fn main(_arg: u64) {
             Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
             Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
             Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-            Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: fabricd started (process cap {fabricd})");
@@ -92,6 +91,7 @@ fn main(_arg: u64) {
             Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
             Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
             Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+            Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: shell started (process cap {shell})");
