@@ -3,7 +3,7 @@
 //!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
 //!   cargo xtask run   [--release] [--display] [--kvm]   build, then boot in QEMU
 //!   cargo xtask test  [--release]      build, boot in QEMU, drive the shell over TCP serial
-//!   cargo xtask deploy [--release]     build, ship the image to the piper VM, restart it
+//!   cargo xtask deploy [--release] [--node piper|host|all]   build, flash the VM(s), restart
 //!   cargo xtask clippy                 clippy for every target
 //!
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
@@ -17,17 +17,25 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd"];
 
-/// Piper VM settings (spec ADR-009).
-const PIPER: &str = "root@10.20.25.4";
-const PIPER_KEY: &str = "/d/ssh/id-ai_house";
-const VMID: &str = "124";
+/// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
+struct Node {
+    name: &'static str,
+    ssh: &'static str,
+    vmid: &'static str,
+}
+const NODES: &[Node] = &[
+    Node { name: "piper", ssh: "root@10.20.25.4", vmid: "124" },
+    Node { name: "host", ssh: "root@10.20.25.5", vmid: "126" },
+];
+const SSH_KEY: &str = "/d/ssh/id-ai_house";
 
 struct Opts {
     release: bool,
     display: bool,
     kvm: bool,
+    node: Option<String>,
     extra: Vec<String>,
 }
 
@@ -38,13 +46,16 @@ fn main() {
         release: false,
         display: false,
         kvm: false,
+        node: None,
         extra: Vec::new(),
     };
-    for a in args {
+    let mut args = args.peekable();
+    while let Some(a) = args.next() {
         match a.as_str() {
             "--release" => opts.release = true,
             "--display" => opts.display = true,
             "--kvm" => opts.kvm = true,
+            "--node" => opts.node = args.next(),
             other => opts.extra.push(other.to_string()),
         }
     }
@@ -63,7 +74,17 @@ fn main() {
         }
         "deploy" => {
             build_all(&root, &out, &opts);
-            deploy(&root, &out);
+            let targets: Vec<&Node> = NODES
+                .iter()
+                .filter(|n| opts.node.as_deref().is_none_or(|want| want == "all" || want == n.name))
+                .collect();
+            if targets.is_empty() {
+                eprintln!("xtask: unknown node {:?}; known: piper, host, all", opts.node);
+                std::process::exit(2);
+            }
+            for n in targets {
+                deploy(&root, &out, n);
+            }
         }
         "test" => {
             build_all(&root, &out, &opts);
@@ -79,7 +100,7 @@ fn main() {
             clippy(&root);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|clippy] [--release] [--display] [--kvm]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -213,7 +234,7 @@ fn run_qemu(_root: &Path, out: &Path, opts: &Opts) {
         .arg("-drive")
         .arg(format!("format=raw,file={},if=none,id=disk0", img.display()))
         .args(["-device", "virtio-blk-pci,drive=disk0"])
-        .args(["-netdev", "user,id=net0,hostfwd=tcp::8080-:80"])
+        .args(["-netdev", "user,id=net0,hostfwd=tcp::8080-:80,hostfwd=udp::7700-:7700"])
         .args(["-device", "virtio-net-pci,netdev=net0"])
         .args(["-serial", "stdio"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
@@ -251,26 +272,26 @@ fn shell_words(c: &Command) -> String {
     s
 }
 
-fn ssh(args: &[&str]) -> Command {
+fn ssh(node: &Node, args: &[&str]) -> Command {
     let mut c = Command::new("ssh");
-    c.args(["-i", PIPER_KEY, "-o", "BatchMode=yes", PIPER]);
+    c.args(["-i", SSH_KEY, "-o", "BatchMode=yes", node.ssh]);
     c.args(args);
     c
 }
 
-/// Ship `out/prismos.img` to piper and write it over the VM's boot disk. The VM must
+/// Ship `out/prismos.img` to a node and write it over its VM's boot disk. The VM must
 /// already exist (see vm/create-vm.sh); this only replaces the disk contents.
-fn deploy(root: &Path, out: &Path) {
+fn deploy(root: &Path, out: &Path, node: &Node) {
     let img = out.join("prismos.img");
-    println!("xtask: uploading {} to piper", img.display());
+    println!("xtask: uploading {} to {}", img.display(), node.name);
     let mut scp = Command::new("scp");
-    scp.args(["-i", PIPER_KEY, "-o", "BatchMode=yes"])
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes"])
         .arg(&img)
-        .arg(format!("{PIPER}:/root/prismos.img"));
+        .arg(format!("{}:/root/prismos.img", node.ssh));
     status_ok(scp.status().expect("run scp"), "scp image");
 
     let script = fs::read_to_string(root.join("vm").join("flash.sh")).expect("vm/flash.sh");
-    let mut c = ssh(&["bash", "-s", VMID]);
+    let mut c = ssh(node, &["bash", "-s", node.vmid]);
     c.stdin(Stdio::piped());
     let mut child = c.spawn().expect("ssh");
     {
@@ -278,7 +299,7 @@ fn deploy(root: &Path, out: &Path) {
         child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
     }
     status_ok(child.wait().expect("ssh wait"), "flash VM disk");
-    println!("xtask: VM {VMID} restarted with the new image; attach with: ssh piper qm terminal {VMID}");
+    println!("xtask: {} VM {} restarted with the new image; attach with: ssh {} qm terminal {}", node.name, node.vmid, node.ssh, node.vmid);
 }
 
 fn clippy(root: &Path) {

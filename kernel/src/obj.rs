@@ -178,7 +178,8 @@ impl Notification {
 
 #[allow(dead_code)]
 pub struct Interrupt {
-    pub gsi: u8,
+    /// I/O APIC input, or None for a message-signalled interrupt.
+    pub gsi: Option<u8>,
     pub vector: u8,
     pub notification: Arc<Notification>,
 }
@@ -186,7 +187,6 @@ pub struct Interrupt {
 impl Drop for Interrupt {
     fn drop(&mut self) {
         crate::arch::x86_64::irq::unbind(self.vector);
-        crate::arch::x86_64::apic::mask_gsi(self.gsi);
     }
 }
 

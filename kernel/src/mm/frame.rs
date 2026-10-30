@@ -14,6 +14,8 @@ pub const FRAME_SIZE: u64 = 4096;
 struct Bitmap {
     /// One bit per frame; 1 = free.
     bits: &'static mut [u64],
+    /// One bit per frame; 1 = usable RAM (never changes after init).
+    ram: &'static mut [u64],
     /// Number of frames covered (index 0 = physical address 0).
     frames: usize,
     free: usize,
@@ -35,7 +37,7 @@ pub fn init(info: &BootInfo) {
         .expect("no usable memory");
     let frames = (max_end / FRAME_SIZE) as usize;
     let words = frames.div_ceil(64);
-    let bitmap_bytes = (words * 8) as u64;
+    let bitmap_bytes = (words * 8 * 2) as u64; // free bitmap + RAM bitmap
 
     // Find a usable region big enough to hold the bitmap itself; carve it from the start.
     let home = info
@@ -51,9 +53,14 @@ pub fn init(info: &BootInfo) {
     let bits: &'static mut [u64] =
         unsafe { core::slice::from_raw_parts_mut(bitmap_virt.as_mut_ptr::<u64>(), words) };
     bits.fill(0);
+    // SAFETY: second half of the same reserved region.
+    let ram: &'static mut [u64] =
+        unsafe { core::slice::from_raw_parts_mut(bitmap_virt.as_mut_ptr::<u64>().add(words), words) };
+    ram.fill(0);
 
     let mut bm = Bitmap {
         bits,
+        ram,
         frames,
         free: 0,
         total: 0,
@@ -67,6 +74,8 @@ pub fn init(info: &BootInfo) {
         while start < end {
             // Never hand out the bitmap's own frames or the zero frame.
             let in_bitmap = start >= bitmap_phys.as_u64() && start < bitmap_end;
+            let idx = (start / FRAME_SIZE) as usize;
+            bm.ram[idx / 64] |= 1 << (idx % 64);
             if !in_bitmap && start != 0 {
                 bm.mark_free((start / FRAME_SIZE) as usize);
                 total += 1;
@@ -79,6 +88,12 @@ pub fn init(info: &BootInfo) {
 }
 
 impl Bitmap {
+    /// Whether frame `i` was ever part of usable RAM (tracked by this allocator).
+    #[inline]
+    fn tracked(&self, i: usize) -> bool {
+        self.ram[i / 64] & (1 << (i % 64)) != 0
+    }
+
     #[inline]
     fn is_free(&self, i: usize) -> bool {
         self.bits[i / 64] & (1 << (i % 64)) != 0
@@ -145,6 +160,14 @@ pub fn free_frames(start: PhysAddr, count: usize) {
     for i in first..first + count {
         bm.mark_free(i);
     }
+}
+
+/// True if any page of the range is RAM known to the allocator (free or allocated).
+pub fn is_ram(start: PhysAddr, count: usize) -> bool {
+    let g = ALLOC.lock();
+    let bm = g.as_ref().expect("frame allocator not initialised");
+    let first = (start.as_u64() / FRAME_SIZE) as usize;
+    (first..first + count).any(|i| i < bm.frames && bm.tracked(i))
 }
 
 /// (free frames, total frames tracked)

@@ -176,6 +176,10 @@ fn calibrate_with_pit() -> u32 {
     }
 }
 
+pub fn bsp_id() -> u32 {
+    *BSP_LAPIC_ID.get().expect("apic not initialised")
+}
+
 pub fn end_of_interrupt() {
     lapic_write(LAPIC_EOI, 0);
 }

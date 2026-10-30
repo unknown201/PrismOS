@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use prism_abi::console::{CLEAR, MAX_BYTES, READ, SUBSCRIBE, WRITE};
+use prism_abi::net;
 use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, ipc, sys};
 
@@ -130,6 +131,72 @@ fn main(_arg: u64) {
     }
 }
 
+fn parse_ipv4(s: &str) -> Option<u32> {
+    let mut out = [0u8; 4];
+    let mut n = 0;
+    for part in s.trim().split('.') {
+        if n == 4 {
+            return None;
+        }
+        out[n] = part.parse().ok()?;
+        n += 1;
+    }
+    (n == 4).then(|| u32::from_be_bytes(out))
+}
+
+fn ping(con: &Console, target: &str) {
+    let Some(ip) = parse_ipv4(target) else {
+        cprint!(con, "usage: ping <ipv4>\r\n");
+        return;
+    };
+    let sub = match ipc::Message::new(net::SUBSCRIBE).call(slots::ARG1) {
+        Ok(r) => *r.caps().first().unwrap_or(&0),
+        Err(e) => {
+            cprint!(con, "netd: {e:?}\r\n");
+            return;
+        }
+    };
+    let mut buf = [0u8; net::MAX_BYTES];
+    for seq in 1..=3u32 {
+        let mut payload = *b"PING\0\0\0\0";
+        payload[4..].copy_from_slice(&seq.to_le_bytes());
+        let sent = sys::uptime_ms();
+        match ipc::Message::new(net::UDP_SEND).word(ip as u64).word(net::FABRIC_PORT as u64).bytes(&payload).call(slots::ARG1) {
+            Ok(r) if r.label() == 0 => {}
+            Ok(r) => {
+                cprint!(con, "send failed ({})\r\n", r.label());
+                return;
+            }
+            Err(e) => {
+                cprint!(con, "netd: {e:?}\r\n");
+                return;
+            }
+        }
+        // Wait up to ~1 s for the matching PONG.
+        let mut got = None;
+        while sys::uptime_ms() - sent < 1000 && got.is_none() {
+            if let Ok(r) = ipc::Message::new(net::UDP_RECV).call(slots::ARG1) {
+                let n = r.bytes_at(2, &mut buf);
+                if n >= 8 && &buf[..4] == b"PONG" && buf[4..8] == seq.to_le_bytes() {
+                    got = Some(sys::uptime_ms() - sent);
+                    break;
+                }
+                if n == 0 {
+                    // Nothing queued: block until netd signals or a short time passes.
+                    let _ = ipc::poll(sub);
+                    sys::yield_now();
+                }
+            }
+        }
+        let ipb = ip.to_be_bytes();
+        match got {
+            Some(ms) => cprint!(con, "PONG from {}.{}.{}.{}: seq={seq} time={ms} ms\r\n", ipb[0], ipb[1], ipb[2], ipb[3]),
+            None => cprint!(con, "no reply from {}.{}.{}.{}: seq={seq}\r\n", ipb[0], ipb[1], ipb[2], ipb[3]),
+        }
+    }
+    let _ = cap::delete(sub);
+}
+
 fn run(con: &Console, cmd: &str) {
     let mut parts = cmd.splitn(2, ' ');
     let name = parts.next().unwrap_or("");
@@ -137,8 +204,25 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  ping <ipv4>     UDP ping to another PrismOS node (port 7700)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
+        "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
+            Ok(r) => {
+                let mac = r.word(0).to_be_bytes();
+                let ip = (r.word(1) as u32).to_be_bytes();
+                let gw = (r.word(3) as u32).to_be_bytes();
+                cprint!(
+                    con,
+                    "link {}  mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}\r\nipv4 {}.{}.{}.{}/{}  gateway {}.{}.{}.{}\r\n",
+                    if r.word(4) != 0 { "up" } else { "down" },
+                    mac[2], mac[3], mac[4], mac[5], mac[6], mac[7],
+                    ip[0], ip[1], ip[2], ip[3], r.word(2),
+                    gw[0], gw[1], gw[2], gw[3]
+                );
+            }
+            Err(e) => cprint!(con, "netd: {e:?}\r\n"),
+        },
+        "ping" => ping(con, rest),
         "echo" => cprint!(con, "{rest}\r\n"),
         "uptime" => {
             let ms = sys::uptime_ms();

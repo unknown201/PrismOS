@@ -21,6 +21,11 @@ pub fn wait(ntf: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::NtfWait, ntf as u64))
 }
 
+/// Arm a one-shot timer that signals `bits` on `ntf` after `ms` milliseconds.
+pub fn timer_set(ntf: CapSlot, ms: u64, bits: u64) -> Result<()> {
+    check(syscall3(Syscall::TimerSet, ntf as u64, ms, bits)).map(|_| ())
+}
+
 pub fn poll(ntf: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::NtfPoll, ntf as u64))
 }

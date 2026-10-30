@@ -1,0 +1,21 @@
+[package]
+name = "netd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS network service: virtio-net driver, smoltcp, DHCP, UDP over IPC"
+
+[[bin]]
+name = "netd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+spin.workspace = true
+smoltcp = { version = "0.14", default-features = false, features = [
+    "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
+    "socket-udp", "socket-dhcpv4", "socket-icmp", "auto-icmp-echo-reply",
+] }

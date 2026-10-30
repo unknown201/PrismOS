@@ -58,6 +58,11 @@ pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|phys| (phys, count))
 }
 
+/// Wrap an MMIO range (e.g. a PCI BAR) as a DeviceMemory capability. Needs IRQ_CONTROL.
+pub fn devmem_create(phys: u64, pages: u64) -> Result<CapSlot> {
+    check(syscall3(Syscall::DevMemCreate, slots::IRQ_CONTROL as u64, phys, pages)).map(|v| v as CapSlot)
+}
+
 /// Allocate fresh zeroed memory and map it read-write into this process. Returns
 /// (frame cap, virtual address).
 pub fn alloc_mapped(pages: u64) -> Result<(CapSlot, u64)> {

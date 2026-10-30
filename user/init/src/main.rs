@@ -56,6 +56,20 @@ fn main(_arg: u64) {
     );
     dprintln!("init: console started (process cap {console})");
 
+    let net_ep = ipc::endpoint_create().expect("net endpoint");
+    let netd = spawn(
+        &archive,
+        "netd",
+        &info.framebuffer,
+        &[
+            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+            Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
+            Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
+            Grant(net_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        ],
+    );
+    dprintln!("init: netd started (process cap {netd})");
+
     let shell = spawn(
         &archive,
         "shell",
@@ -63,6 +77,7 @@ fn main(_arg: u64) {
         &[
             Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
             Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
+            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: shell started (process cap {shell})");

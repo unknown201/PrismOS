@@ -20,6 +20,7 @@ mod panic;
 mod root;
 mod sched;
 mod syscall;
+mod timer;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 

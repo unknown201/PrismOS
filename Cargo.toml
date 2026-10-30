@@ -10,6 +10,7 @@ members = [
     "user/init",
     "user/console",
     "user/shell",
+    "user/netd",
     "tools/xtask",
 ]
 # `cargo build` at the root only builds the host tool. Kernel and user packages are

@@ -12,7 +12,8 @@ use super::idt::{VECTOR_USER_BASE, VECTOR_USER_END};
 use crate::obj::Notification;
 
 struct Binding {
-    gsi: u8,
+    /// None for MSI: nothing to mask or unmask.
+    gsi: Option<u8>,
     ntf: Arc<Notification>,
     bits: u64,
 }
@@ -25,17 +26,28 @@ static BINDINGS: Mutex<[Option<Binding>; SLOTS]> = Mutex::new([const { None }; S
 pub fn bind(gsi: u8, ntf: Arc<Notification>, bits: u64) -> Option<u8> {
     let mut b = BINDINGS.lock();
     let idx = b.iter().position(|s| s.is_none())?;
-    b[idx] = Some(Binding { gsi, ntf, bits });
+    b[idx] = Some(Binding { gsi: Some(gsi), ntf, bits });
     let vector = VECTOR_USER_BASE + idx as u8;
     apic::route_gsi(gsi, vector);
     Some(vector)
 }
 
+/// Allocate a vector for a message-signalled interrupt. Returns (vector, MSI address,
+/// MSI data) for the driver to program into the device's MSI/MSI-X table.
+pub fn bind_msi(ntf: Arc<Notification>, bits: u64) -> Option<(u8, u32, u32)> {
+    let mut b = BINDINGS.lock();
+    let idx = b.iter().position(|s| s.is_none())?;
+    b[idx] = Some(Binding { gsi: None, ntf, bits });
+    let vector = VECTOR_USER_BASE + idx as u8;
+    let addr = 0xFEE0_0000 | (apic::bsp_id() << 12);
+    Some((vector, addr, vector as u32))
+}
+
 pub fn unbind(vector: u8) {
     let mut b = BINDINGS.lock();
     let idx = (vector - VECTOR_USER_BASE) as usize;
-    if let Some(bd) = b[idx].take() {
-        apic::mask_gsi(bd.gsi);
+    if let Some(Binding { gsi: Some(gsi), .. }) = b[idx].take() {
+        apic::mask_gsi(gsi);
     }
 }
 
@@ -43,8 +55,8 @@ pub fn unbind(vector: u8) {
 pub fn ack(vector: u8) {
     let b = BINDINGS.lock();
     let idx = (vector - VECTOR_USER_BASE) as usize;
-    if let Some(bd) = &b[idx] {
-        apic::unmask_gsi(bd.gsi);
+    if let Some(Binding { gsi: Some(gsi), .. }) = &b[idx] {
+        apic::unmask_gsi(*gsi);
     }
 }
 
@@ -56,7 +68,9 @@ pub fn on_user_irq(vector: u8) {
     };
     match target {
         Some((gsi, ntf, bits)) => {
-            apic::mask_gsi(gsi);
+            if let Some(gsi) = gsi {
+                apic::mask_gsi(gsi);
+            }
             crate::ipc::notification_signal(&ntf, bits);
         }
         None => crate::kprintln!("irq: unbound vector {vector}"),

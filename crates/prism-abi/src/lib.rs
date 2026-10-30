@@ -42,6 +42,8 @@ pub enum Syscall {
     ThreadExit = 2,
     /// -> uptime in milliseconds
     Uptime = 3,
+    /// (notification, ms, bits): one-shot timer that signals `bits` after `ms`
+    TimerSet = 4,
 
     // Capabilities. `target` is a Process cap (or CAP_NULL for the caller's own table).
     /// (target, src_slot, dst_slot | 0 = any, rights_mask) -> dst_slot
@@ -109,6 +111,10 @@ pub enum Syscall {
     IoPortIn = 62,
     /// (ioport, port, width_bytes, value)
     IoPortOut = 63,
+    /// (irq_control, phys, frames) -> DeviceMemory cap (MMIO regions such as PCI BARs)
+    DevMemCreate = 64,
+    /// (irq_control, notification, bits) -> Interrupt cap; rdx = (msi_addr << 32) | msi_data
+    IrqBindMsi = 65,
 }
 
 impl Syscall {
@@ -119,6 +125,7 @@ impl Syscall {
             1 => Yield,
             2 => ThreadExit,
             3 => Uptime,
+            4 => TimerSet,
             10 => CapCopy,
             11 => CapMint,
             12 => CapDelete,
@@ -148,6 +155,8 @@ impl Syscall {
             61 => IrqAck,
             62 => IoPortIn,
             63 => IoPortOut,
+            64 => DevMemCreate,
+            65 => IrqBindMsi,
             _ => return None,
         })
     }
@@ -393,6 +402,23 @@ pub struct FramebufferInfo {
     /// 0 = none, 1 = RGB, 2 = BGR, 3 = gray
     pub format: u32,
     pub frames: u32,
+}
+
+/// Network service protocol (`netd`).
+pub mod net {
+    /// UDP port used by the fabric (HELLO, PING/PONG, requests).
+    pub const FABRIC_PORT: u16 = 7700;
+    /// Reply: [mac (u64, low 48 bits), ipv4 (u32), prefix_len, gateway (u32), link_up]
+    pub const INFO: u64 = 1;
+    /// Request: data[0] = dst ipv4, data[1] = dst port, bytes from data[2]. Reply label =
+    /// 0 ok, 1 buffer full, 2 no address yet.
+    pub const UDP_SEND: u64 = 2;
+    /// Reply: data[0] = src ipv4, data[1] = src port, bytes from data[2] (0 bytes = none).
+    pub const UDP_RECV: u64 = 3;
+    /// Reply carries one Notification cap signalled whenever a datagram arrives.
+    pub const SUBSCRIBE: u64 = 4;
+    /// Maximum payload bytes per datagram through IPC.
+    pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
 }
 
 /// Console service protocol (user space, but shared by every client).

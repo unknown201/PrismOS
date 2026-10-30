@@ -93,6 +93,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             Ok(Outcome::Blocked)
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
+        Syscall::TimerSet => {
+            let (ntf, _) = proc_.caps.lock().notification(a as u32, Rights::SEND)?;
+            if b > 1 << 32 {
+                return Err(Error::InvalidArgument);
+            }
+            crate::timer::set(ntf, b, c);
+            ok(0)
+        }
 
         // ------------------------------------------------------------------ caps
         Syscall::CapCopy | Syscall::CapMint => {
@@ -288,7 +296,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             }
             let vector = crate::arch::x86_64::irq::bind(b as u8, ntf.clone(), d).ok_or(Error::OutOfSlots)?;
             let irq = Arc::new(Interrupt {
-                gsi: b as u8,
+                gsi: Some(b as u8),
                 vector,
                 notification: ntf,
             });
@@ -302,6 +310,42 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (irq, _) = proc_.caps.lock().interrupt(a as u32, Rights::CONTROL)?;
             crate::arch::x86_64::irq::ack(irq.vector);
             ok(0)
+        }
+        Syscall::IrqBindMsi => {
+            let ntf = {
+                let caps = proc_.caps.lock();
+                caps.irq_control(a as u32)?;
+                caps.notification(b as u32, Rights::SEND)?.0
+            };
+            let (vector, addr, data) =
+                crate::arch::x86_64::irq::bind_msi(ntf.clone(), c).ok_or(Error::OutOfSlots)?;
+            let irq = Arc::new(Interrupt {
+                gsi: None,
+                vector,
+                notification: ntf,
+            });
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Interrupt(irq), Rights::CONTROL))?;
+            f.rdx = ((addr as u64) << 32) | data as u64;
+            ok(slot as u64)
+        }
+        Syscall::DevMemCreate => {
+            proc_.caps.lock().irq_control(a as u32)?;
+            if !b.is_multiple_of(4096) || c == 0 || c > 1 << 20 || b.checked_add(c * 4096).is_none() {
+                return Err(Error::InvalidArgument);
+            }
+            // Refuse RAM: device memory must not alias frames the allocator owns.
+            if crate::mm::frame::is_ram(PhysAddr::new(b), c as usize) {
+                return Err(Error::InvalidArgument);
+            }
+            let dm = crate::obj::FrameObj::device(PhysAddr::new(b), c as usize);
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Frame(dm), Rights::RW | Rights::MAP | Rights::DERIVE))?;
+            ok(slot as u64)
         }
         Syscall::IoPortIn => {
             let (range, _) = proc_.caps.lock().ioport(a as u32, Rights::READ)?;
