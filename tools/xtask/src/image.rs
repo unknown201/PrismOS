@@ -1,0 +1,158 @@
+//! UEFI disk image assembly (ADR-002).
+//!
+//! GPT disk with one EFI System Partition holding:
+//!   efi/boot/bootx64.efi   the rust-osdev `bootloader` UEFI stage
+//!   kernel-x86_64          PrismCore ELF
+//!   ramdisk                ustar archive of user programs
+//!
+//! The bootloader binary is built once with `cargo install bootloader-x86_64-uefi`. Its
+//! dependencies use nightly features, so only that child process runs with
+//! `RUSTC_BOOTSTRAP=1`; PrismOS itself stays on the stable toolchain (ADR-003).
+
+use std::fs::{self, File};
+use std::io::{self, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+pub const BOOTLOADER_VERSION: &str = "0.11.17";
+
+pub fn ensure_uefi_bootloader(out: &Path) -> PathBuf {
+    let root = out.join("bootloader");
+    let efi = root.join("bin").join("bootloader-x86_64-uefi.efi");
+    let stamp = root.join("version.txt");
+    if efi.exists() && fs::read_to_string(&stamp).ok().as_deref() == Some(BOOTLOADER_VERSION) {
+        return efi;
+    }
+    fs::create_dir_all(&root).unwrap();
+    println!("xtask: building bootloader-x86_64-uefi {BOOTLOADER_VERSION} (one-time)");
+
+    // Current LLVM turns the uefi crate's UCS-2 strlen loop into a call to `wcslen`, which
+    // no libc provides on this target. Link a hand-written one.
+    let wcslen_rs = root.join("wcslen.rs");
+    let wcslen_obj = root.join("wcslen.o");
+    fs::write(&wcslen_rs, WCSLEN_SRC).unwrap();
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let status = Command::new(rustc)
+        .args(["--target", "x86_64-unknown-uefi", "--crate-type", "lib", "--emit", "obj", "-O"])
+        .arg("-o")
+        .arg(&wcslen_obj)
+        .arg(&wcslen_rs)
+        .status()
+        .expect("run rustc for wcslen.o");
+    assert!(status.success(), "failed to compile wcslen.o");
+
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let status = Command::new(cargo)
+        .args(["install", "bootloader-x86_64-uefi", "--version", BOOTLOADER_VERSION, "--locked"])
+        .args(["--target", "x86_64-unknown-uefi"])
+        .arg("--root")
+        .arg(&root)
+        // The loader's dependencies use `#![feature]`; this flag lets the stable compiler
+        // accept them for this child process only. PrismOS itself never needs it.
+        .env("RUSTC_BOOTSTRAP", "1")
+        .env("RUSTFLAGS", format!("-C link-arg={}", wcslen_obj.display()))
+        .env_remove("CARGO_ENCODED_RUSTFLAGS")
+        .stdin(Stdio::null())
+        .status()
+        .expect("run cargo install");
+    assert!(status.success() && efi.exists(), "failed to build the UEFI bootloader");
+    fs::write(&stamp, BOOTLOADER_VERSION).unwrap();
+    efi
+}
+
+const WCSLEN_SRC: &str = r#"#![no_std]
+core::arch::global_asm!(
+    ".globl wcslen",
+    "wcslen:",
+    "xor eax, eax",
+    "2:",
+    "cmp word ptr [rcx + rax*2], 0",
+    "je 3f",
+    "inc rax",
+    "jmp 2b",
+    "3:",
+    "ret",
+);
+"#;
+
+pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_img: &Path) {
+    let fat_path = out_img.with_extension("fat");
+    create_fat(
+        &[
+            ("efi/boot/bootx64.efi", efi_loader),
+            ("kernel-x86_64", kernel),
+            ("ramdisk", ramdisk),
+        ],
+        &fat_path,
+    );
+    create_gpt(&fat_path, out_img);
+    let _ = fs::remove_file(&fat_path);
+}
+
+fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
+    const MB: u64 = 1024 * 1024;
+    let needed: u64 = files.iter().map(|(_, p)| fs::metadata(p).unwrap().len()).sum();
+    let size = ((needed + 64 * 1024 - 1) / MB + 1) * MB + MB;
+
+    let fat_file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(fat_path)
+        .unwrap();
+    fat_file.set_len(size).unwrap();
+    fatfs::format_volume(
+        &fat_file,
+        fatfs::FormatVolumeOptions::new().volume_label(*b"PRISMOS    "),
+    )
+    .expect("format FAT");
+    let fs = fatfs::FileSystem::new(&fat_file, fatfs::FsOptions::new()).expect("open FAT");
+    let root = fs.root_dir();
+    for (dest, src) in files {
+        let parts: Vec<&str> = dest.split('/').collect();
+        let mut dir = root.clone();
+        for d in &parts[..parts.len() - 1] {
+            dir = dir.create_dir(d).expect("create dir");
+        }
+        let mut f = dir.create_file(parts[parts.len() - 1]).expect("create file");
+        f.truncate().unwrap();
+        io::copy(&mut File::open(src).unwrap(), &mut f).expect("copy into FAT");
+        f.flush().unwrap();
+    }
+}
+
+fn create_gpt(fat_image: &Path, out: &Path) {
+    let mut disk = fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .read(true)
+        .write(true)
+        .open(out)
+        .unwrap();
+    let partition_size = fs::metadata(fat_image).unwrap().len();
+    let disk_size = partition_size + 1024 * 64;
+    disk.set_len(disk_size).unwrap();
+
+    let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
+        u32::try_from((disk_size / 512) - 1).unwrap_or(0xFFFF_FFFF),
+    );
+    mbr.overwrite_lba0(&mut disk).expect("protective MBR");
+
+    let block = gpt::disk::LogicalBlockSize::Lb512;
+    let mut g = gpt::GptConfig::new()
+        .writable(true)
+        .initialized(false)
+        .logical_block_size(block)
+        .create_from_device(Box::new(&mut disk), None)
+        .expect("create GPT");
+    g.update_partitions(Default::default()).unwrap();
+    let id = g
+        .add_partition("boot", partition_size, gpt::partition_types::EFI, 0, None)
+        .expect("add ESP");
+    let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
+    g.write().expect("write GPT");
+
+    disk.seek(io::SeekFrom::Start(start)).unwrap();
+    io::copy(&mut File::open(fat_image).unwrap(), &mut disk).expect("copy ESP");
+}

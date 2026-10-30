@@ -1,0 +1,11 @@
+[package]
+name = "prism-tar"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal ustar reader/writer for the PrismOS boot ramdisk"
+
+[features]
+default = []
+# Enables the writer (needs alloc + std::io-free Vec).
+write = []

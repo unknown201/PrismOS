@@ -1,0 +1,45 @@
+[workspace]
+resolver = "2"
+members = [
+    "kernel",
+    "crates/prism-abi",
+    "crates/prism-tar",
+    "user/prism-rt",
+    "user/init",
+    "user/console",
+    "user/shell",
+    "tools/xtask",
+]
+# `cargo build` at the root only builds the host tool. Kernel and user packages are
+# built by xtask for x86_64-unknown-none.
+default-members = ["tools/xtask"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+prism-abi = { path = "crates/prism-abi" }
+prism-tar = { path = "crates/prism-tar" }
+prism-rt = { path = "user/prism-rt" }
+bootloader_api = "0.11.17"
+x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "lazy"] }
+bitflags = "2"
+seq-macro = "0.3"
+linked_list_allocator = "0.10"
+noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-specials"] }
+
+# Kernel and user programs: small, panic=abort, debug info kept for symbolization.
+[profile.dev]
+panic = "abort"
+opt-level = 1
+debug = true
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+debug = true
+lto = "thin"
+codegen-units = 4

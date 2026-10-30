@@ -1,0 +1,9 @@
+[package]
+name = "prism-abi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS kernel/user ABI: syscall numbers, error codes, rights, IPC buffer layout"
+
+[dependencies]
+bitflags.workspace = true

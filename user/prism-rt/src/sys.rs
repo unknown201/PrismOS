@@ -1,0 +1,101 @@
+//! Raw syscall wrappers. Thin and `#[inline]`; typed APIs live on top of these.
+
+use core::arch::asm;
+
+use prism_abi::{Result, Syscall, decode};
+
+#[inline(always)]
+pub fn syscall0(n: Syscall) -> i64 {
+    let ret: i64;
+    // SAFETY: syscall instruction; kernel preserves all registers but rax, rdx, rcx, r11.
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret,
+             out("rcx") _, out("r11") _, out("rdx") _, options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall1(n: Syscall, a: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a,
+             out("rcx") _, out("r11") _, out("rdx") _, options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall2(n: Syscall, a: u64, b: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             out("rcx") _, out("r11") _, out("rdx") _, options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall3(n: Syscall, a: u64, b: u64, c: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             inlateout("rdx") c => _, out("rcx") _, out("r11") _, options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall4(n: Syscall, a: u64, b: u64, c: u64, d: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             inlateout("rdx") c => _, in("r10") d, out("rcx") _, out("r11") _, options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall5(n: Syscall, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             inlateout("rdx") c => _, in("r10") d, in("r8") e, out("rcx") _, out("r11") _,
+             options(nostack));
+    }
+    ret
+}
+
+#[inline(always)]
+pub fn syscall6(n: Syscall, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
+    let ret: i64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             inlateout("rdx") c => _, in("r10") d, in("r8") e, in("r9") f, out("rcx") _,
+             out("r11") _, options(nostack));
+    }
+    ret
+}
+
+pub fn debug_log(s: &str) {
+    syscall2(Syscall::DebugLog, s.as_ptr() as u64, s.len() as u64);
+}
+
+pub fn yield_now() {
+    syscall0(Syscall::Yield);
+}
+
+pub fn thread_exit() -> ! {
+    syscall0(Syscall::ThreadExit);
+    loop {
+        core::hint::spin_loop();
+    }
+}
+
+pub fn uptime_ms() -> u64 {
+    syscall0(Syscall::Uptime) as u64
+}
+
+pub fn check(raw: i64) -> Result<u64> {
+    decode(raw)
+}

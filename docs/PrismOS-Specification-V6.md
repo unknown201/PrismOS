@@ -1,0 +1,408 @@
+# PrismOS Architecture Specification (V6)
+
+V6 supersedes V5 (kept at `docs/history/Specification-V5.md`). It keeps the V5 vision and
+closes the gaps that blocked implementation. Every change from V5 is listed in Appendix A, and
+every decision that was open is written down as an ADR in Section 9 so that code and document
+stay in step.
+
+The repository is a Cargo workspace of small projects (Section 8). Each project maps to a
+component named in this document.
+
+---
+
+## 1. Vision and Core Principles
+
+PrismOS is a capability-based microkernel operating system for secure, low-latency, distributed
+AI computing workloads.
+
+- **Zero-trust microkernel.** Drivers, protocol stacks, file systems and compatibility layers
+  run as isolated user-space services. The kernel (`PrismCore`) only schedules, maps memory,
+  routes interrupts and moves capabilities and messages.
+- **Deterministic native performance.** High-bandwidth devices (GPUs, NPUs, RDMA NICs) are
+  delegated directly to user-space processes through IOMMU-backed Direct Assignment
+  Capabilities, with no kernel on the data path.
+- **Supply-chain and exploit resistance.** No mutable library paths or dynamic linking. Every
+  executable unit is an immutable, content-addressed object pinned by hash in a signed
+  manifest. Shared components run in their own address spaces and talk over IPC.
+- **Native distributed AI acceleration.** Primitives for tensor partitioning, remote page
+  migration and zero-copy IPC are planned as user-space services over kernel-provided shared
+  memory and RDMA delegation.
+
+---
+
+## 2. System Requirements
+
+### 2.1 Hardware Tiers
+
+V5 stated a single minimum of x86_64-v4. That excludes the development host this project is
+built and tested on (a Westmere Xeon without AVX), and nothing in the kernel needs vector
+extensions. V6 defines a baseline the kernel must boot on, and optional features it detects at
+runtime.
+
+| Tier | Requirement |
+| :--- | :--- |
+| **Boot baseline (required)** | x86_64-v2 (SSE4.2, POPCNT, CMPXCHG16B), UEFI 2.x firmware with GOP, local xAPIC, HPET or TSC-deadline-less APIC timer, 512 MiB RAM. |
+| **Detected at runtime (optional)** | x2APIC, 1 GiB pages, AVX/AVX2/AVX-512, TSC-deadline, invariant TSC, RDRAND. Services may require some of these and refuse to start without them. |
+| **Required for hardware pass-through (Phase 2)** | VT-d / AMD-Vi / SMMUv3 IOMMU. Without an IOMMU, device drivers still run in user space but PrismCore refuses to grant DMA-capable device memory, so only polled or non-DMA devices work. |
+| **Required for MicroVMs (Phase 3b)** | VT-x with EPT or AMD-V with NPT. Nested virtualization is sufficient (the Proxmox development host exposes it). |
+| **Recommended production** | 64 GB+ ECC, PCIe Gen 5 accelerators with CXL 2.0/3.0, 100 GbE RoCEv2 or InfiniBand. |
+
+AArch64 and RISC-V remain targets. The boot protocol and architecture layer are abstracted
+(ADR-002) so adding them does not touch the kernel core.
+
+### 2.2 Build Host
+
+| Component | V6 requirement |
+| :--- | :--- |
+| Rust | Stable 1.98+ with the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets and the `rust-src` and `llvm-tools` components. Nightly is not required: inline assembly, naked functions and `x86_64-unknown-none` are all stable. |
+| Linker | `rust-lld` (ships with Rust). No system C toolchain is needed to build PrismOS itself. |
+| Emulator | QEMU 8+ with OVMF for local testing. |
+| Verification suite | Kani, Z3, F* are Phase 4 tooling and are not needed to build or boot. |
+
+---
+
+## 3. High-Level Architecture
+
+```
++-----------------------------------------------------------------------------+
+|                           User-space applications                           |
+|  +----------------+  +---------------------+  +----------+  +------------+  |
+|  | Native (ELF)   |  | WASM modules        |  | Ported   |  | Unmodified |  |
+|  | PrismOS apps   |  | (via wasmd)         |  | POSIX    |  | Linux ELF  |  |
+|  +-------+--------+  +----------+----------+  +----+-----+  +-----+------+  |
+|          | syscalls/IPC         | IPC               | prism-libc    | linux-abi |
++----------|----------------------|-------------------|---------------|---------+
+|                              PrismOS services (user space)                    |
+|  +---------+ +--------+ +------+ +------+ +------+ +-------+ +--------------+ |
+|  | console | | netd   | | blkd | | casd | | wasmd| | linuxd| | vmmd (later) | |
+|  | serial, | |smoltcp,| |virtio| | CAS  | |wasmi | | Linux | | MicroVMs via | |
+|  | fb, kbd | |virtio- | |-blk  | | store| |      | | ABI   | | VCpu objects | |
+|  +---------+ |net     | +------+ +------+ +------+ +-------+ +--------------+ |
+|              +--------+                                                       |
++-------------------------------------------------------------------------------+
+|                          PrismCore kernel (ring 0)                             |
+|   [ Capability tables ]  [ IPC endpoints ]  [ Address spaces ]  [ Scheduler ] |
+|   [ Interrupt routing ]  [ Frame allocator ]  [ Syscall ABI ]  [ Boot glue ]  |
++-------------------------------------------------------------------------------+
+|                                  Hardware                                     |
+|      [ CPUs ]    [ RAM / CXL ]    [ NPUs / GPUs ]    [ NICs ]    [ Storage ]  |
++-------------------------------------------------------------------------------+
+```
+
+The kernel has no file system, no network stack, no console driver beyond a debug serial
+writer that is compiled out of release builds, and no knowledge of ELF beyond loading the
+single root process from the boot ramdisk.
+
+### 3.1 PrismCore Object Model
+
+V5 called the kernel "capability-based" without naming any kernel object. V6 fixes the object
+set so that user-space code can be written against it. The model is deliberately close to seL4
+but merges the address space and capability table into a `Process` object to keep the first
+implementation small.
+
+| Object | Purpose | Operations |
+| :--- | :--- | :--- |
+| `Process` | Owns one address space (page-table root), one capability table (CSpace) and a set of threads. | `create`, `destroy`, `map`, `unmap`, `cap_*` |
+| `Thread` | Execution context within a Process. Has priority, time slice, a user stack and an IPC buffer page. | `create`, `start`, `exit`, `yield`, `set_priority` |
+| `MemoryPool` | A set of free physical frames from which `Frame` objects are carved. The root process receives one pool covering all free RAM. | `alloc_frames`, `split` |
+| `Frame` | One or more contiguous physical pages (4 KiB or 2 MiB). Mappable into Processes with rights R/W/X. | `map`, `unmap` (via Process) |
+| `DeviceMemory` | MMIO frames. Like `Frame` but uncacheable and never handed out as RAM. | `map` |
+| `IoPort` | A range of x86 I/O ports. | `in8/16/32`, `out8/16/32` |
+| `Endpoint` | Synchronous rendezvous IPC. Messages carry up to 60 words plus up to 4 capabilities. Receivers see the sender's badge. | `send`, `recv`, `call`, `reply`, `reply_recv` |
+| `Notification` | Asynchronous 64-bit signal word. Used for interrupts and shared-ring doorbells. | `signal`, `wait`, `poll` |
+| `Interrupt` | Binds one IRQ (GSI or MSI vector) to a Notification. | `bind`, `ack` |
+| `VCpu` | (Phase 3b) A hardware-virtualized CPU context for MicroVMs. | `run`, `set_state` |
+
+**Capabilities** are indices into a Process's capability table. Each slot holds an object
+reference, a rights mask and a 64-bit badge. Capabilities can be copied, minted (copied with
+reduced rights and/or a new badge) and deleted. Revocation of derived capabilities is a Phase 1
+follow-up and is tracked by a derivation tree in the kernel. There is no ambient authority: a
+process without a capability to an object cannot name it.
+
+**Rights:** `READ`, `WRITE`, `EXEC` (frames); `SEND`, `RECV`, `GRANT` (endpoints,
+notifications); `MAP` (frames into a process); `CONTROL` (process/thread management);
+`DERIVE` (may mint or copy).
+
+### 3.2 Syscall ABI
+
+- Instruction `syscall`. Number in `rax`; arguments in `rdi, rsi, rdx, r10, r8, r9`; result in
+  `rax` (negative values are error codes defined in `prism-abi`), second result in `rdx`.
+- IPC payload lives in the thread's IPC buffer page (fixed virtual address per thread,
+  layout defined in `prism-abi`): a header word (length, capability count, label), 60 data
+  words, 4 capability slots.
+- The full numbered list lives in `crates/prism-abi` and is the single source of truth for
+  both kernel and user space. The document does not duplicate it.
+
+### 3.3 Boot and the Root Process
+
+1. UEFI firmware loads the bootloader from the EFI System Partition.
+2. The bootloader (ADR-002) loads the PrismCore ELF and the boot ramdisk, builds a memory map,
+   maps all physical memory at a fixed offset, sets up a framebuffer via GOP, and jumps into
+   the kernel with a `BootInfo` structure.
+3. PrismCore initialises the CPU (GDT, IDT, TSS, paging, APIC, timer), the frame allocator and
+   the kernel heap, then creates the **root process** from `/init` in the ramdisk.
+4. The root process receives capabilities to everything: the full `MemoryPool`, every
+   `IoPort`, `DeviceMemory` for the framebuffer and all MMIO discovered through ACPI, the
+   `Interrupt` control capability, and `Frame`s covering the ramdisk.
+5. `init` starts `console`, then `shell`, and later `blkd`, `casd`, `netd`. Everything after
+   step 3 is policy, lives in user space and can be replaced without touching the kernel.
+
+### 3.4 Executable Formats
+
+- **Native:** static ELF64 built for `x86_64-unknown-none`, linked by `rust-lld` against
+  `prism-rt`. Loaded by `init` (and later `casd`), not by the kernel, except for `init` itself.
+- **WASM:** WebAssembly modules are a second, portable executable format. `wasmd` hosts them
+  with the `wasmi` interpreter and exposes a WASI-flavoured import set whose handles are
+  PrismOS capabilities. WASM is the sandbox-within-a-process story for plugins and shared
+  components (Section 5.4); it is not the kernel ABI.
+- **Linux ELF:** unmodified static Linux x86_64 binaries run under `linuxd` (Section 4).
+
+---
+
+## 4. Linux Compatibility Layer
+
+V5 described "Linux Kernel Library (LKL) enclaves executing full Linux kernels in ring 3
+MicroVMs". LKL is Linux built as a library that runs *inside* a host process; it is not a
+virtualization mechanism and cannot run unmodified binaries by itself. V6 separates the three
+things V5 conflated and orders them by cost.
+
+### 4.1 Tier 1: Native POSIX (`prism-libc`)
+
+A libc (musl-derived) whose syscalls are PrismOS IPC calls to `console`, `casd`, `netd`. For
+software that is recompiled against PrismOS. No fork; `posix_spawn` only.
+
+### 4.2 Tier 2: Linux ABI personality (`linuxd`)
+
+The primary compatibility path and the one Milestone 2 (nginx) targets.
+
+- A `Process` can be created with the `FOREIGN_ABI` attribute. The kernel then does not
+  interpret the process's `syscall` instructions. It saves the register state and delivers it as
+  an IPC message on the process's **supervisor endpoint**; the supervisor replies with the
+  register state to resume with. This is the same mechanism as seL4 fault endpoints and Linux
+  `seccomp` user notification.
+- `linuxd` holds the supervisor endpoint for every Linux process. It loads static Linux ELF
+  binaries, implements the Linux syscall surface (files, sockets, `epoll`, `mmap`, signals,
+  `clone`/`fork`, `execve`) on top of PrismOS services, and keeps Linux-side state (file
+  descriptor tables, process tree, signal masks).
+- `fork` is implemented by `linuxd` through a kernel `process_clone` operation that duplicates
+  an address space copy-on-write. Until that lands, nginx runs with `master_process off`.
+- The network stack is `netd` (smoltcp over virtio-net). `linuxd` maps BSD sockets to `netd`
+  IPC. Files come from `casd` (read-only CAS) and a writable scratch file system in `blkd`.
+
+Scope for nginx: roughly sixty syscalls. This is the same approach gVisor and WSL1 take, and it
+needs no hardware virtualization, which keeps it usable inside nested or virtualization-less
+environments.
+
+### 4.3 Tier 3: MicroVMs (`vmmd`, Phase 3b)
+
+For workloads that need a real Linux kernel (kernel modules, exotic syscalls, drivers). The
+kernel exposes a `VCpu` object backed by VT-x/AMD-V; `vmmd` provides virtio devices over
+PrismOS services and runs a stock Linux guest. This is the "MicroVM isolation" V5 referred to
+and is where LKL-free, full-kernel compatibility lives.
+
+### 4.4 Where LKL fits
+
+LKL is an optional implementation strategy *inside* `linuxd` for reusing Linux's file system
+or network code as a library. It is not an isolation mechanism and is not on the critical path
+for either milestone.
+
+---
+
+## 5. Security and Hardening Architecture
+
+### 5.1 Zero-Overhead Hardware Delegation
+
+High-bandwidth accelerators are mapped straight into user-space processes as `DeviceMemory`
+and DMA-capable `Frame`s whose physical addresses are pinned and installed in the IOMMU under
+the device's PASID. These Direct Assignment Capabilities (DACs) are minted by a `devmgr`
+service from the root process's authority. Without an IOMMU the kernel refuses to mint
+DMA-capable DACs (Section 2.1).
+
+### 5.2 Exploit Hardening
+
+- Kernel and services in Rust; `unsafe` confined to `arch/`, MMIO accessors and the
+  allocator, each with a safety comment. CI counts `unsafe` blocks per crate.
+- User-space ASLR for stacks and heaps from day one; PIE loading and fine-grained ASLR for
+  text when `casd` becomes the loader.
+- Shadow stacks (CET) and forward-edge CFI are enabled when the CPU supports them; the
+  baseline hardware (Section 2.1) does not, so they are runtime-detected features.
+- SMEP, SMAP, UMIP, NX, and `KPTI`-style separate kernel mappings are enabled on the baseline.
+
+### 5.3 Distributed Inference Optimisations
+
+Unchanged in intent from V5 (zero-copy memory fabric via CXL and RDMA, collective operation
+offload). These are Phase 5 user-space services built on `Frame` sharing and DACs; nothing in
+the kernel core is specific to them.
+
+### 5.4 Supply Chain and Dynamic Linking Defenses
+
+V5 Section 5.4.5 is kept in full in intent. Summary of the enforced rules:
+
+1. **No mutable library paths.** There is no `/lib`, `/usr/lib` or `LD_LIBRARY_PATH`. Every
+   executable object is stored in the Content-Addressable Store (CAS) under its BLAKE3 digest.
+2. **Explicit manifests.** An application's `manifest.toml` lists every dependency by digest,
+   transitively flattened. The manifest is signed. `casd` refuses to load anything not named in
+   the manifest and verifies every object's digest before mapping it.
+3. **Address-space isolation for shared components.** A shared component is a separate
+   `Process` (native) or a WASM module in `wasmd`, reached over IPC. Nothing is ever mapped
+   into another process's text, so interposition and GOT/PLT hijacking do not exist.
+4. **Deduplication.** CAS objects are chunked with content-defined chunking at the storage
+   layer; identical read-only text pages map to shared physical frames across processes.
+
+The milestone path does not yet implement signing or deduplication. The ramdisk is a plain
+`ustar` archive, and `init` loads from it directly. `casd` replaces that in Phase 3a.
+
+---
+
+## 6. Verification Strategy
+
+Unchanged from V5 in intent. Kani proofs target the capability table, the scheduler's queue
+invariants and the IPC transfer path. Proof work starts once the Phase 1 object model has
+stabilised. Until then, the verification obligations are kept as `debug_assert!`s and
+property tests on the host.
+
+---
+
+## 7. Roadmap
+
+V5 marked Phases 1 through 3 "Complete". No code existed. V6 resets the roadmap and adds the two
+near-term milestones.
+
+| Phase | Milestone | Scope | Status |
+| :--- | :--- | :--- | :--- |
+| **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Active** |
+| **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | Planned |
+| **2** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `netd` (smoltcp + virtio-net), `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN. | Planned |
+| **3a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
+| **3b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
+| **2'** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
+| **4** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
+| **5** | Distributed inference | CXL page migration, RDMA collectives. | Scheduled |
+
+---
+
+## 8. Repository Layout
+
+```
+PrismOS/
+  Cargo.toml                workspace; default member is tools/xtask only
+  docs/                     this spec, ADRs, runbooks
+  kernel/                   prism-core  (x86_64-unknown-none)
+    src/arch/x86_64/        gdt, idt, exceptions, apic, timer, paging, syscall entry, context switch
+    src/mm/                 frame allocator, kernel heap, address spaces
+    src/cap/                capability tables and kernel objects
+    src/sched/              threads, run queues
+    src/ipc/                endpoints, notifications
+    src/syscall/            dispatch
+    src/boot/               BootInfo adapter, root process construction
+  crates/
+    prism-abi/              syscall numbers, error codes, IPC buffer layout, rights (kernel + user)
+    prism-tar/              ustar reader (kernel + user)
+  user/
+    prism-rt/               user runtime: _start, syscall wrappers, allocator, panic handler
+    init/                   root process: loads services from the ramdisk
+    console/                serial, framebuffer text, PS/2 keyboard; owns the console endpoint
+    shell/                  interactive shell
+    (phase 2) netd/ blkd/ linuxd/     (phase 3) casd/ wasmd/ vmmd/
+  tools/
+    xtask/                  cargo xtask build | run | deploy  (host binary)
+  vm/                       piper VM definition and deploy scripts
+```
+
+Every directory under `kernel/`, `crates/`, `user/` and `tools/` is a Cargo package. The
+kernel and user packages target `x86_64-unknown-none`; `xtask` builds them, packs the ramdisk,
+produces the UEFI disk image and drives QEMU or the Proxmox host.
+
+---
+
+## 9. Architecture Decision Records
+
+### ADR-001: Hardware baseline is x86_64-v2 with runtime feature detection
+**Context.** V5 required x86_64-v4. The development and first deployment host is a Westmere
+Xeon (SSE4.2, no AVX, no x2APIC). Nothing in a microkernel needs vector extensions.
+**Decision.** Baseline per Section 2.1. The kernel is compiled for the generic `x86-64` target
+CPU; services that need AVX or later check `cpuid` and refuse to start otherwise.
+**Consequences.** Boots on the available hardware. Production builds may later ship with
+`-C target-cpu=x86-64-v3` service binaries selected by `casd` at install time.
+
+### ADR-002: UEFI-only boot through the `bootloader` crate, abstracted behind `BootInfo`
+**Context.** V5 named no boot protocol or firmware model.
+**Decision.** UEFI only (no legacy BIOS). The rust-osdev `bootloader` crate (0.11, UEFI
+feature only) produces the disk image and hands the kernel a memory map, a full physical-memory
+mapping, the GOP framebuffer, the ACPI RSDP and the ramdisk. The kernel consumes its own
+`prism_core::boot::BootInfo`, filled from `bootloader_api`, so Limine (for AArch64/RISC-V) or a
+native PrismOS UEFI loader can replace it without touching the kernel.
+**Consequences.** Pure-Rust, stable-toolchain image build with no external tools. SMP startup
+is the kernel's job via the APIC.
+
+### ADR-003: Stable Rust, no nightly
+**Context.** V5 required nightly. Every feature we need (inline asm, naked functions,
+`x86_64-unknown-none`, `alloc` without std) is stable as of Rust 1.98.
+**Decision.** Stable toolchain pinned in `rust-toolchain.toml`.
+**Consequences.** Faster builds, fewer breakages. Kani later runs on its own toolchain.
+
+### ADR-004: Process object merges address space and capability table
+**Context.** seL4 separates VSpace, CSpace and TCB, which gives maximum flexibility and
+maximum boilerplate for every spawn.
+**Decision.** `Process` owns both. Threads belong to a Process. Section 3.1.
+**Consequences.** Spawning is three syscalls. Sharing a CSpace between address spaces is not
+possible; no planned component needs it.
+
+### ADR-005: Synchronous endpoints plus notifications, with an IPC buffer page
+**Context.** V5 said "ring-buffer binary IPC" without defining who owns the ring.
+**Decision.** Kernel IPC is synchronous rendezvous (`call`/`reply_recv`) with small messages
+and capability transfer, plus asynchronous `Notification`s. Bulk data moves through shared
+`Frame`s with user-space rings whose doorbells are Notifications. This is the seL4 shape and is
+what makes zero-copy possible: the kernel never copies bulk data.
+**Consequences.** Every service defines its ring layout in user space. Kernel IPC path stays
+small enough to verify.
+
+### ADR-006: Linux compatibility via a syscall personality server, not LKL
+**Context.** Section 4. V5's LKL description did not correspond to what LKL is.
+**Decision.** `FOREIGN_ABI` processes with supervisor endpoints; `linuxd` implements Linux
+syscalls. MicroVMs are a separate, later tier.
+**Consequences.** Milestone 2 needs no virtualization. The kernel gains one mechanism
+(syscall redirection to a supervisor endpoint) that also serves debugging and sandboxing.
+
+### ADR-007: WASM is a hosted module format, not the kernel ABI
+**Context.** A WASM-native OS (all user code is WASM) was considered.
+**Decision.** Native ELF is the kernel ABI. `wasmd` hosts WASM modules with `wasmi` and maps
+WASI-like imports to capabilities. Drivers and performance-critical services stay native.
+**Consequences.** Drivers get real pointers to MMIO and rings. Portable plugins and untrusted
+shared components get a second sandbox boundary inside `wasmd`'s process.
+
+### ADR-008: Network and storage stacks live in user space
+**Context.** V5 did not place them.
+**Decision.** `netd` uses smoltcp over a virtio-net driver; `blkd` drives virtio-blk. Both
+receive their device's `DeviceMemory`, `IoPort` and `Interrupt` capabilities from `init` (later
+`devmgr`).
+**Consequences.** Kernel stays free of protocol code. Each stack can be restarted
+independently.
+
+### ADR-009: Development and first deployment target is a Proxmox VM on `piper`
+**Context.** Section 2.1 tiers. The house Proxmox host `piper` runs KVM with nested
+virtualization and has OVMF.
+**Decision.** VM definition: q35, OVMF (4M, no pre-enrolled keys, Secure Boot off), `cpu:
+host`, 2 cores, 2 GiB, VirtIO SCSI disk imported from the `xtask` image, VirtIO NIC on
+`vmbr0`, `serial0: socket`, `vga: std`. The serial socket is the console for automated
+testing. Local iteration uses QEMU with the same device set.
+**Consequences.** Milestone 1's "terminal" means the serial console of this VM, mirrored on the
+framebuffer. The framebuffer shows the same shell for the Proxmox noVNC console.
+
+---
+
+## Appendix A: Changes from V5
+
+| V5 | V6 |
+| :--- | :--- |
+| Minimum CPU x86_64-v4 | Boot baseline x86_64-v2 plus detected optional features (ADR-001) |
+| Rust nightly 1.78 | Stable 1.98+ (ADR-003) |
+| No boot protocol | UEFI via `bootloader` crate behind `BootInfo` (ADR-002) |
+| "Capability-based" with no objects named | Object model and rights (Section 3.1), syscall ABI (3.2) |
+| Root of trust / first process undefined | Root process and initial capability hand-off (3.3) |
+| Executable format undefined | ELF native, WASM hosted, Linux ELF via `linuxd` (3.4, ADR-007) |
+| "LKL enclaves in ring 3 MicroVMs" | Three tiers: libc port, `linuxd` personality, `vmmd` MicroVMs; LKL repositioned (Section 4, ADR-006) |
+| Network and storage stack placement undefined | User-space `netd` and `blkd` (ADR-008) |
+| Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 and 2 (Section 7) |
+| No repository structure | Workspace layout (Section 8) |
+| IOMMU listed as a boot requirement | Required only for DMA pass-through (2.1) |

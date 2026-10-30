@@ -1,0 +1,297 @@
+//! PrismOS build driver.
+//!
+//!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
+//!   cargo xtask run   [--release] [--display] [--kvm]   build, then boot in QEMU
+//!   cargo xtask deploy [--release]     build, ship the image to the piper VM, restart it
+//!   cargo xtask clippy                 clippy for every target
+//!
+//! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
+
+mod image;
+
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitStatus, Stdio};
+
+const TARGET: &str = "x86_64-unknown-none";
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell"];
+
+/// Piper VM settings (spec ADR-009).
+const PIPER: &str = "root@10.20.25.4";
+const PIPER_KEY: &str = "/d/ssh/id-ai_house";
+const VMID: &str = "124";
+
+struct Opts {
+    release: bool,
+    display: bool,
+    kvm: bool,
+    extra: Vec<String>,
+}
+
+fn main() {
+    let mut args = env::args().skip(1);
+    let cmd = args.next().unwrap_or_else(|| "build".into());
+    let mut opts = Opts {
+        release: false,
+        display: false,
+        kvm: false,
+        extra: Vec::new(),
+    };
+    for a in args {
+        match a.as_str() {
+            "--release" => opts.release = true,
+            "--display" => opts.display = true,
+            "--kvm" => opts.kvm = true,
+            other => opts.extra.push(other.to_string()),
+        }
+    }
+
+    let root = workspace_root();
+    let out = root.join("out");
+    fs::create_dir_all(&out).expect("create out/");
+
+    match cmd.as_str() {
+        "build" | "image" => {
+            build_all(&root, &out, &opts);
+        }
+        "run" => {
+            build_all(&root, &out, &opts);
+            run_qemu(&root, &out, &opts);
+        }
+        "deploy" => {
+            build_all(&root, &out, &opts);
+            deploy(&root, &out);
+        }
+        "clippy" => {
+            clippy(&root);
+        }
+        _ => {
+            eprintln!("usage: cargo xtask [build|run|deploy|clippy] [--release] [--display] [--kvm]");
+            std::process::exit(2);
+        }
+    }
+}
+
+fn workspace_root() -> PathBuf {
+    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    manifest.parent().unwrap().parent().unwrap().to_path_buf()
+}
+
+fn status_ok(s: ExitStatus, what: &str) {
+    if !s.success() {
+        eprintln!("xtask: {what} failed ({s})");
+        std::process::exit(s.code().unwrap_or(1));
+    }
+}
+
+fn cargo() -> Command {
+    let mut c = Command::new(env::var("CARGO").unwrap_or_else(|_| "cargo".into()));
+    c.stdin(Stdio::null());
+    c
+}
+
+fn profile_dir(opts: &Opts) -> &'static str {
+    if opts.release { "release" } else { "debug" }
+}
+
+/// Build one package for the bare-metal target and return the path of its binary.
+fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
+    let mut c = cargo();
+    c.current_dir(root)
+        .args(["build", "--package", pkg, "--target", TARGET]);
+    if opts.release {
+        c.arg("--release");
+    }
+    println!("xtask: building {pkg} for {TARGET}");
+    status_ok(c.status().expect("run cargo"), &format!("build {pkg}"));
+    root.join("target")
+        .join(TARGET)
+        .join(profile_dir(opts))
+        .join(pkg)
+}
+
+fn build_all(root: &Path, out: &Path, opts: &Opts) {
+    let kernel = build_target_pkg(root, "prism-core", opts);
+    fs::copy(&kernel, out.join("prism-core")).expect("copy kernel");
+
+    let mut tar = prism_tar::write::Builder::new();
+    for prog in USER_PROGRAMS {
+        let bin = build_target_pkg(root, prog, opts);
+        let data = fs::read(&bin).expect("read user binary");
+        tar.add_file(prog, &data);
+    }
+    let initrd = out.join("initrd.tar");
+    fs::write(&initrd, tar.finish()).expect("write initrd");
+
+    let img = out.join("prismos.img");
+    let efi = image::ensure_uefi_bootloader(out);
+    println!("xtask: building UEFI disk image {}", img.display());
+    image::create_uefi_image(&kernel, &initrd, &efi, &img);
+    let size = fs::metadata(&img).map(|m| m.len()).unwrap_or(0);
+    println!("xtask: image ready ({} MiB)", size / (1024 * 1024));
+}
+
+fn find_qemu() -> PathBuf {
+    if let Ok(p) = env::var("QEMU") {
+        return PathBuf::from(p);
+    }
+    let candidates = [
+        "qemu-system-x86_64",
+        r"C:\Program Files\qemu\qemu-system-x86_64.exe",
+        "/usr/bin/qemu-system-x86_64",
+    ];
+    for c in candidates {
+        let p = PathBuf::from(c);
+        if p.is_absolute() {
+            if p.exists() {
+                return p;
+            }
+        } else if Command::new(&p).arg("--version").stdout(Stdio::null()).status().is_ok() {
+            return p;
+        }
+    }
+    panic!("qemu-system-x86_64 not found; set QEMU=/path/to/qemu-system-x86_64");
+}
+
+/// Locate OVMF code and vars. Prefers the firmware shipped with QEMU.
+fn find_ovmf(qemu: &Path, out: &Path) -> (PathBuf, PathBuf) {
+    let share = qemu.parent().map(|d| d.join("share"));
+    let mut candidates: Vec<(PathBuf, PathBuf)> = Vec::new();
+    if let Some(share) = share {
+        candidates.push((
+            share.join("edk2-x86_64-code.fd"),
+            share.join("edk2-i386-vars.fd"),
+        ));
+    }
+    candidates.push((
+        PathBuf::from("/usr/share/OVMF/OVMF_CODE_4M.fd"),
+        PathBuf::from("/usr/share/OVMF/OVMF_VARS_4M.fd"),
+    ));
+    candidates.push((
+        PathBuf::from("/usr/share/OVMF/OVMF_CODE.fd"),
+        PathBuf::from("/usr/share/OVMF/OVMF_VARS.fd"),
+    ));
+    for (code, vars) in candidates {
+        if code.exists() && vars.exists() {
+            // Vars must be writable; keep a private copy per run.
+            let vars_copy = out.join("ovmf-vars.fd");
+            if !vars_copy.exists() {
+                fs::copy(&vars, &vars_copy).expect("copy OVMF vars");
+            }
+            return (code, vars_copy);
+        }
+    }
+    panic!("OVMF firmware not found next to QEMU or under /usr/share/OVMF");
+}
+
+fn run_qemu(_root: &Path, out: &Path, opts: &Opts) {
+    let qemu = find_qemu();
+    let (code, vars) = find_ovmf(&qemu, out);
+    let img = out.join("prismos.img");
+
+    let mut c = Command::new(&qemu);
+    c.args(["-machine", "q35"])
+        .args(["-m", "512"])
+        .args(["-smp", "2"])
+        .args(["-cpu", if opts.kvm { "host" } else { "Nehalem" }])
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,file={}", vars.display()))
+        .arg("-drive")
+        .arg(format!("format=raw,file={},if=none,id=disk0", img.display()))
+        .args(["-device", "virtio-blk-pci,drive=disk0"])
+        .args(["-netdev", "user,id=net0,hostfwd=tcp::8080-:80"])
+        .args(["-device", "virtio-net-pci,netdev=net0"])
+        .args(["-serial", "stdio"])
+        .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
+        .arg("-no-reboot");
+    if opts.kvm {
+        c.args(["-accel", if cfg!(windows) { "whpx" } else { "kvm" }]);
+    }
+    if !opts.display {
+        c.args(["-display", "none"]);
+    }
+    for e in &opts.extra {
+        c.arg(e);
+    }
+    println!("xtask: {}", shell_words(&c));
+    let status = c.status().expect("launch qemu");
+    // isa-debug-exit: exit code = (value << 1) | 1; value 0x10 means "tests passed".
+    match status.code() {
+        Some(33) => std::process::exit(0),
+        Some(code) if code != 0 => std::process::exit(code),
+        _ => {}
+    }
+}
+
+fn shell_words(c: &Command) -> String {
+    let mut s = c.get_program().to_string_lossy().into_owned();
+    for a in c.get_args() {
+        s.push(' ');
+        let a = a.to_string_lossy();
+        if a.contains(' ') {
+            s.push_str(&format!("\"{a}\""));
+        } else {
+            s.push_str(&a);
+        }
+    }
+    s
+}
+
+fn ssh(args: &[&str]) -> Command {
+    let mut c = Command::new("ssh");
+    c.args(["-i", PIPER_KEY, "-o", "BatchMode=yes", PIPER]);
+    c.args(args);
+    c
+}
+
+/// Ship `out/prismos.img` to piper and write it over the VM's boot disk. The VM must
+/// already exist (see vm/create-vm.sh); this only replaces the disk contents.
+fn deploy(root: &Path, out: &Path) {
+    let img = out.join("prismos.img");
+    println!("xtask: uploading {} to piper", img.display());
+    let mut scp = Command::new("scp");
+    scp.args(["-i", PIPER_KEY, "-o", "BatchMode=yes"])
+        .arg(&img)
+        .arg(format!("{PIPER}:/root/prismos.img"));
+    status_ok(scp.status().expect("run scp"), "scp image");
+
+    let script = fs::read_to_string(root.join("vm").join("flash.sh")).expect("vm/flash.sh");
+    let mut c = ssh(&["bash", "-s", VMID]);
+    c.stdin(Stdio::piped());
+    let mut child = c.spawn().expect("ssh");
+    {
+        use std::io::Write;
+        child.stdin.take().unwrap().write_all(script.as_bytes()).unwrap();
+    }
+    status_ok(child.wait().expect("ssh wait"), "flash VM disk");
+    println!("xtask: VM {VMID} restarted with the new image; attach with: ssh piper qm terminal {VMID}");
+}
+
+fn clippy(root: &Path) {
+    let mut c = cargo();
+    c.current_dir(root).args([
+        "clippy",
+        "--target",
+        TARGET,
+        "--package",
+        "prism-core",
+        "--package",
+        "prism-abi",
+        "--package",
+        "prism-tar",
+        "--package",
+        "prism-rt",
+    ]);
+    for p in USER_PROGRAMS {
+        c.args(["--package", p]);
+    }
+    c.args(["--", "-D", "warnings"]);
+    status_ok(c.status().expect("clippy"), "clippy (target)");
+    let mut h = cargo();
+    h.current_dir(root)
+        .args(["clippy", "--package", "xtask", "--", "-D", "warnings"]);
+    status_ok(h.status().expect("clippy"), "clippy (host)");
+}

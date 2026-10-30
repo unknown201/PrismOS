@@ -1,0 +1,54 @@
+//! PrismCore: the PrismOS microkernel.
+//!
+//! Boot flow (see spec Section 3.3): the UEFI bootloader hands us a `BootInfo`, we bring up
+//! the CPU and memory, then build the root process from the ramdisk and never return.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod arch;
+mod boot;
+mod console;
+mod log;
+mod mm;
+mod panic;
+
+use bootloader_api::config::{BootloaderConfig, Mapping};
+
+/// Bootloader configuration. Mapping all physical memory lets the kernel touch any frame
+/// through a fixed offset, which the frame allocator and page-table code rely on.
+pub static BOOTLOADER_CONFIG: BootloaderConfig = {
+    let mut config = BootloaderConfig::new_default();
+    config.mappings.physical_memory = Some(Mapping::Dynamic);
+    config.mappings.dynamic_range_start = Some(0xFFFF_8000_0000_0000);
+    config.kernel_stack_size = 256 * 1024;
+    config
+};
+
+bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
+    arch::x86_64::serial::init();
+    let mut info = boot::BootInfo::from_bootloader(raw);
+    if let Some(fb) = info.framebuffer {
+        console::fb::init(fb);
+    }
+
+    kprintln!();
+    kprintln!("PrismCore {} starting", env!("CARGO_PKG_VERSION"));
+    kprintln!(
+        "physical memory mapped at {:#x}, {} usable MiB, ramdisk {} KiB",
+        info.phys_offset.as_u64(),
+        info.usable_bytes() / (1024 * 1024),
+        info.ramdisk.map(|r| r.len / 1024).unwrap_or(0)
+    );
+
+    arch::x86_64::init_cpu(&info);
+    mm::init(&mut info);
+    arch::x86_64::init_interrupts(&info);
+
+    kprintln!("foundation up; halting (no scheduler yet)");
+    arch::x86_64::halt_loop();
+}

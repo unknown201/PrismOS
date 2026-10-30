@@ -1,0 +1,11 @@
+[package]
+name = "prism-rt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS user-space runtime: entry point, syscalls, allocator, panic handler"
+
+[dependencies]
+prism-abi.workspace = true
+linked_list_allocator.workspace = true
+spin.workspace = true

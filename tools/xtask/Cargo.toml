@@ -1,0 +1,11 @@
+[package]
+name = "xtask"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS build driver: cargo xtask build | image | run | deploy"
+
+[dependencies]
+prism-tar = { workspace = true, features = ["write"] }
+fatfs = "0.3"
+gpt = "3"
