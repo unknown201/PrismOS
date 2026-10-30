@@ -176,8 +176,9 @@ PrismOS nodes that share a network form one machine. "One machine" means exactly
    framebuffer runs its own shell session (as two ttys on one Unix machine do), and every
    session sees and controls the same global state.
 
-What it does not mean, yet: no process migration, no shared memory across nodes, no fault
-tolerance beyond reporting a node as gone. Those are Phase 6.
+What it does not mean, yet: no shared memory across nodes and no fault tolerance beyond
+reporting a node as gone. Process migration is part of Milestone 2 (Section 3.6.1); the
+remote memory tier is Phase 6.
 
 #### Components
 
@@ -207,6 +208,8 @@ bounded by the IPC buffer (480 bytes), which fits in one UDP datagram.
 | `ProcDestroy(process)` | `kill`. Tears down threads, unmaps memory, drops the capability table. |
 | `ProcSetExitNotification(process, notification, bits)` | `procd` learns when a process's last thread dies. |
 | `ProcGetInfo(process)` | thread count and memory frames, for `ps`. |
+| `SchedInfo(thread)` / `SchedSetClass(thread, class)` | local scheduler telemetry and latency class (Section 3.6). |
+| `ProcFreeze`, `ProcExport`, `ProcImport`, `ThreadRestore` | process migration (Section 3.6.1), stage 2f. |
 
 Nothing about the fabric lives in the kernel; it is all user-space services talking over
 the Milestone 1 IPC. That is the point of the exercise: the microkernel should not need to
@@ -217,6 +220,170 @@ know that the machine spans two hosts.
 One image boots on both nodes. A node's id is its primary MAC; its name is `prism-<last two
 MAC bytes>` until a `hostname <name>` command renames it (not persisted until `casd`
 exists). IP addresses come from the house DHCP server through `netd`.
+
+### 3.6 Placement and Scheduling
+
+Scheduling in PrismOS is one responsibility carried out at two levels, and the two levels
+share one vocabulary (resources, demand, latency) and one set of hints (the manifest,
+Section 3.7).
+
+| Level | Where | Decides | Sees |
+| :--- | :--- | :--- | :--- |
+| **Local scheduler** | PrismCore, per node | Which thread runs on which CPU, for how long; priority, latency class, affinity. | Per-thread CPU time, run-queue depth, IPC wait times, page-fault and interrupt counts. Exported through `SchedInfo`. |
+| **Placement scheduler** | `fabricd`, cluster-wide | On which node each component of a program runs, and when to move one. | Every node's local telemetry, node capabilities (CPU model, memory, GPU, storage), the inter-node latency matrix, and the IPC traffic matrix between components. |
+
+#### Unit of placement: the component
+
+A program is one or more **components**. A component is a process (address space plus
+threads) with a declared role and resource profile. Components of one program talk over
+IPC, and IPC is location-transparent (Section 3.5), so the placement scheduler may put each
+component on a different node. This is how a program is "split across both hosts":
+
+- a `gpu` component placed on the node that owns the accelerator,
+- a `compute` component placed on the node with the most free CPU,
+- a `store` component placed next to the disk,
+
+with the fabric proxying the IPC between them. A program with a single component is placed
+as a whole.
+
+**Memory follows the component.** A component's address space is on the node where it
+runs. "Memory on one node, CPU on another" at page granularity is a **remote memory tier**:
+frames backed by another node and faulted in over the network (and later CXL/RDMA). It costs
+at least one network round trip per cold page, so it is never chosen automatically; a
+manifest opts a component in. It is Phase 6 work and is listed here so that the placement
+API carries the concept from day one.
+
+**Devices are services.** A GPU, NIC or disk is driven by a service on the node that owns
+it. A component that needs it either runs there (the scheduler's default when the manifest
+declares the device as a `requires`) or talks to it through a proxy endpoint (when the
+manifest marks the dependency `remote-ok`).
+
+#### Demand and latency model
+
+Each node publishes, every 250 ms, a telemetry record: per-CPU utilisation, run-queue
+depth, free frames, per-process CPU time and resident frames, per-endpoint IPC rate and
+mean wait, device queue depths. `fabricd` keeps a sliding window and derives:
+
+- **demand** per component: CPU share, memory growth, IPC rate with each peer,
+- **latency**: measured round-trip between every pair of nodes (piggy-backed on HELLO), and
+  the observed IPC latency between every pair of communicating components,
+- **pressure** per node: CPU saturation, memory headroom, interrupt load.
+
+#### Placement decisions
+
+At start (`run`), the scheduler scores every node for every component:
+
+```
+score(node, component) =
+    fit(resources required vs node free)          hard constraint; infinite if unmet
+  + affinity(component, peers already placed)     prefers nodes close to chatty peers
+  + device_locality(required devices)             prefers the node owning them
+  - pressure(node)                                avoids saturated nodes
+```
+
+and places components in order of their constraints (device-bound first). A manifest
+`placement = "fixed"` or an explicit `run ... @node` bypasses scoring for that component.
+
+At run time, every 2 s, the scheduler re-scores placed components whose manifest allows
+movement. A component moves when its best node has scored better than its current node by
+more than a hysteresis margin for three consecutive windows. Moving means **process
+migration** (Section 3.6.1), which costs a pause proportional to resident memory; the
+scheduler only moves when the modelled gain (IPC latency saved, CPU gained) exceeds that
+cost within the component's declared horizon.
+
+#### 3.6.1 Process migration
+
+Migration is a kernel-assisted, fabric-driven operation:
+
+1. `fabricd` on the source asks the kernel to `ProcFreeze` the component: all threads are
+   stopped at a syscall boundary and their frames captured.
+2. `ProcExport` yields the address-space layout (mappings and their rights), the contents of
+   writable private frames, and every thread's register state. Read-only, executable pages
+   are not copied: the destination reloads them from the same CAS object (or ramdisk file).
+3. The destination `fabricd` creates the process, replays the layout, imports pages, and
+   recreates threads with `ThreadRestore`.
+4. Kernel objects do not travel. Endpoints and notifications the component held are
+   re-established by name through the fabric; proxies on other nodes are repointed; in-flight
+   calls are retried by the fabric transport. Components that hold device capabilities are
+   not movable (the manifest cannot mark them movable; the loader rejects it).
+5. The source process is destroyed. Total pause for a 32 MiB component on the house LAN is
+   budgeted at under 100 ms; the budget is a tracked metric, not a promise.
+
+#### 3.6.2 Inspection API
+
+Everything the schedulers know and decide is observable, by the shell and by programs:
+
+| Query | Answer |
+| :--- | :--- |
+| `placement.where(pid)` | node, placement reason (fixed / hint / auto score breakdown), time placed, moves so far |
+| `placement.history(pid)` | each move: from, to, trigger metrics, pause duration |
+| `placement.explain(program)` | what the scheduler would do for this manifest right now, without running it |
+| `nodes.telemetry()` | the latest telemetry record of every node and the latency matrix |
+| `sched.info(thread)` | the local scheduler's view: CPU time, wait time, priority, latency class |
+| `placement.subscribe(pid)` | a notification signalled before and after the program is moved, so it can flush caches or re-resolve services |
+
+The shell exposes these as `where <pid>`, `top`, `explain <program>`, `nodes`. Programs reach
+them through the `placement` service name like any other service.
+
+### 3.7 Application Manifest
+
+Every program ships with a manifest, `<name>.manifest.toml` next to it in the ramdisk and,
+from Phase 4, inside its signed CAS object (V5's dependency manifest and this one are the
+same file). The manifest describes what the program needs and how much freedom the
+scheduler has. Absent manifest means one component, `placement = "auto"`, no requirements.
+
+```toml
+[program]
+name = "infer"
+version = "0.1.0"
+
+[[component]]
+name = "gpu"                 # the process this component runs as
+binary = "infer-gpu"
+requires = ["gpu:any"]       # devices this component must be co-located with
+placement = "fixed"          # fixed | hint | auto
+cpu = { min = 1, want = 2 }  # cores reserved / desired
+memory = { min = "512MiB", max = "4GiB" }
+latency_class = "realtime"   # realtime | interactive | batch
+
+[[component]]
+name = "compute"
+binary = "infer-compute"
+placement = "auto"
+cpu = { min = 2, want = 8 }
+memory = { min = "1GiB" }
+movable = true               # may be migrated at run time
+horizon = "60s"              # amortisation window for migration cost
+
+[[component]]
+name = "store"
+binary = "infer-store"
+requires = ["blk:any"]
+placement = "hint"
+prefer = ["host"]            # node names, tried first
+remote_ok = ["blk:any"]      # may use the device through a proxy instead of co-location
+
+[[link]]                     # IPC relationships the scheduler should keep tight
+from = "compute"
+to = "gpu"
+latency = "200us"            # target one-way; the scheduler weighs affinity by this
+bandwidth = "high"
+
+[dependencies]               # V5 Section 5.4: pinned by digest from Phase 4
+libtensor = "blake3:8f434346648f6b96df89dda901c5176b10a6d83961dd..."
+```
+
+Rules:
+
+- `fixed`: never moved; placement fails rather than violate `requires`/`prefer`.
+- `hint`: start on a preferred node when it fits; may be moved only if `movable = true`.
+- `auto`: scored placement; movable by default.
+- `run <name> @node` overrides `prefer` for every component that is not `fixed` to a
+  different node; it is an error for a `fixed` component bound elsewhere.
+- A component that holds device capabilities is never movable, whatever the manifest says.
+- `latency_class` maps onto the local scheduler's priority bands: `realtime` 12 to 15,
+  `interactive` 6 to 11, `batch` 1 to 5. The kernel enforces that only `init`/`procd`
+  may assign `realtime`.
 
 ## 4. Linux Compatibility Layer
 
@@ -343,11 +510,13 @@ near-term milestones.
 | :--- | :--- | :--- | :--- |
 | **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Done** 2026-10-30 |
 | **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | **Done** 2026-10-30 (verified on QEMU and VM 124 on piper) |
-| **2** | **Two nodes, one machine** | Second VM on the `host` Proxmox node. `netd` (virtio-net, smoltcp, DHCP), `fabricd` (membership, remote endpoints, name service), `procd`, cluster-aware shell. Kernel: timers, device memory, MSI-X, process destroy and exit notification. Done when, from either VM's console, `nodes` shows both, `run hello @<other>` prints in that console, `ps` on the other console shows it, and `kill` from either ends it. Section 3.5. | **Next** |
+| **2** | **Two nodes, one machine** | Second VM on the `host` Proxmox node. `netd`, `fabricd`, `procd`, cluster-aware shell, two-level scheduling with manifest-driven placement, telemetry, inspection API and process migration. Sections 3.5 to 3.7. Done when the acceptance tests of 2d and 2f pass from both consoles. | **Next** |
 | **2a** | Networking | Second VM created. `netd` with virtio-net and smoltcp; the two nodes exchange UDP datagrams; `ping`-style test from the shell. | Planned |
-| **2b** | Membership | `fabricd` HELLO protocol; `nodes` lists both nodes on both consoles; a stopped VM disappears within two seconds. | Planned |
+| **2b** | Membership | `fabricd` HELLO protocol with latency measurement; `nodes` lists both nodes and the round-trip on both consoles; a stopped VM disappears within two seconds. | Planned |
 | **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | Planned |
-| **2d** | Processes | `procd`, kernel `ProcDestroy` and exit notifications; global `ps`, `run @node`, `kill`. Acceptance test above. | Planned |
+| **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | Planned |
+| **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | Planned |
+| **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | Planned |
 | **3** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` already exists from Milestone 2. | Planned |
 | **4a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **4b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
@@ -515,6 +684,30 @@ broadcast on port 7700. Request/reply with ids and retransmission in `fabricd`.
 **Consequences.** Works on the existing bridge with no host configuration, reaches other
 LAN hosts later (Milestone 3 needs IP anyway), and smoltcp provides the stack.
 
+### ADR-015: Two-level scheduling with the component as the unit of placement
+**Context.** The machine must place work on either host or split it across both (GPU on
+one, CPU on the other, storage on a third) and adjust to demand and latency. A kernel cannot
+see the other host; a cluster service cannot pick the next thread on a CPU.
+**Decision.** The local scheduler (kernel) and the placement scheduler (`fabricd`) share one
+model and one set of hints. Placement is per component (a process with a declared role);
+a program splits across nodes by having several components. Memory stays with its
+component; page-granular remote memory is an opt-in tier for Phase 6. Devices are reached by
+co-location or by proxy, as the manifest allows.
+**Consequences.** Splitting a program is an explicit act of the program's author (declaring
+components), not something the scheduler invents by cutting an address space. That keeps the
+cost model honest and the kernel simple. Migration is at process granularity.
+
+### ADR-016: Manifest-driven placement with fixed, hint and auto modes
+**Context.** Placement must be hintable or fixed per application, and every decision must
+be inspectable.
+**Decision.** `<name>.manifest.toml` (Section 3.7) declares components, requirements,
+preferences, latency class, movability and horizon. `fixed` is never moved and fails
+rather than violate its constraints; `hint` starts where asked and moves only if movable;
+`auto` is scored. Every decision and every move is recorded with its inputs and exposed
+through the `placement` service (Section 3.6.2).
+**Consequences.** A program can be pinned by its author, guided by the operator, or left to
+the scheduler, and in all three cases `where` says exactly why it is where it is.
+
 ## Appendix A: Changes from V5
 
 | V5 | V6 |
@@ -528,6 +721,6 @@ LAN hosts later (Milestone 3 needs IP anyway), and smoltcp provides the stack.
 | "LKL enclaves in ring 3 MicroVMs" | Three tiers: libc port, `linuxd` personality, `vmmd` MicroVMs; LKL repositioned (Section 4, ADR-006) |
 | Network and storage stack placement undefined | User-space `netd` and `blkd` (ADR-008) |
 | Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 to 3 (Section 7) |
-| Distribution described only as a Phase 5 inference fabric | Two-node single system image as Milestone 2 (Section 3.5, ADR-012 to ADR-014) |
+| Distribution described only as a Phase 5 inference fabric | Two-node single system image with two-level scheduling, manifests and migration as Milestone 2 (Sections 3.5 to 3.7, ADR-012 to ADR-016) |
 | No repository structure | Workspace layout (Section 8) |
 | IOMMU listed as a boot requirement | Required only for DMA pass-through (2.1) |
