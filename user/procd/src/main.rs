@@ -33,6 +33,14 @@ struct Proc {
     label: String, // program/component
     reason: String,
     state: u64,
+    /// Notifications to signal on state changes (`placement.subscribe`).
+    watchers: Vec<(CapSlot, u64)>,
+}
+
+fn notify_watchers(p: &Proc) {
+    for (ntf, bits) in &p.watchers {
+        let _ = ipc::signal(*ntf, *bits);
+    }
 }
 
 struct Table {
@@ -73,6 +81,7 @@ struct Node {
     free_mib: u64,
     features: Vec<String>,
     is_self: bool,
+    cpu_pct: u64,
 }
 
 fn cluster_nodes() -> Vec<Node> {
@@ -91,6 +100,7 @@ fn cluster_nodes() -> Vec<Node> {
             free_mib: r.word(base + 5),
             features: feats.split(',').filter(|f| !f.is_empty()).map(String::from).collect(),
             is_self: i == 0,
+            cpu_pct: r.word(base + 7),
         });
     }
     out
@@ -140,8 +150,8 @@ fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String
     let mut best: Option<(i64, &Node, String)> = None;
     for n in &eligible {
         let siblings = already.iter().find(|(name, _)| *name == n.name).map(|(_, k)| *k).unwrap_or(0) as i64;
-        let score = n.free_mib as i64 - 256 * siblings + if n.is_self { 16 } else { 0 };
-        let why = alloc::format!("free {} MiB, {} sibling(s){}", n.free_mib, siblings, if n.is_self { ", local" } else { "" });
+        let score = n.free_mib as i64 - 256 * siblings - 4 * n.cpu_pct as i64 + if n.is_self { 16 } else { 0 };
+        let why = alloc::format!("free {} MiB, cpu {}%, {} sibling(s){}", n.free_mib, n.cpu_pct, siblings, if n.is_self { ", local" } else { "" });
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, n, why));
         }
@@ -165,7 +175,7 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
     r.caps().first().map(|&c| (c, true))
 }
 
-fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str) -> Result<u64, String> {
+fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64) -> Result<u64, String> {
     let node = TABLE.lock().node.clone();
     let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
     let fb = *FB.lock();
@@ -180,6 +190,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
                 loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
                 loader::Grant(con, slots::ARG0, Rights::SEND | Rights::GRANT),
             ],
+            priority,
         },
     );
     if owned {
@@ -196,12 +207,13 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         label: String::from(label),
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
+        watchers: Vec::new(),
     });
     dprintln!("procd: {node}:{pid} {label} started ({reason})");
     Ok(pid)
 }
 
-fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str) -> Result<u64, String> {
+fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64) -> Result<u64, String> {
     let target = alloc::format!("procd@{node}");
     let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
     if r.label() != 0 {
@@ -209,7 +221,7 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
     let ep = *r.caps().first().ok_or("lookup returned no cap")?;
     let (program, component) = label.split_once('/').unwrap_or((label, label));
-    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0");
+    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0");
     let res = ipc::Message::new(procd::SPAWN).bytes(blob.as_bytes()).call(ep);
     let _ = cap::delete(ep);
     let r = res.map_err(|e| alloc::format!("{e:?}"))?;
@@ -224,17 +236,44 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
 }
 
-/// `run`: load the manifest, place every component, start them. Returns (first pid, node).
-fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64, String), String> {
-    let manifest = match archive().find(&alloc::format!("{program}.manifest.toml")) {
-        Some(e) => Manifest::parse(program, core::str::from_utf8(e.data).map_err(|_| "manifest is not UTF-8")?)?,
+fn load_manifest(program: &str, args: &str) -> Result<Manifest, String> {
+    match archive().find(&alloc::format!("{program}.manifest.toml")) {
+        Some(e) => Manifest::parse(program, core::str::from_utf8(e.data).map_err(|_| "manifest is not UTF-8")?),
         None => {
             if archive().find(program).is_none() {
                 return Err(alloc::format!("{program}: no such program in the ramdisk"));
             }
-            Manifest::single(program, args)
+            Ok(Manifest::single(program, args))
         }
-    };
+    }
+}
+
+/// Dry-run placement: one line per component.
+fn explain(program: &str, hint: &str) -> Result<String, String> {
+    let manifest = load_manifest(program, "")?;
+    let nodes = cluster_nodes();
+    let mut placed: Vec<(String, u32)> = Vec::new();
+    let mut out = String::new();
+    let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
+    order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
+    for c in order {
+        match place(c, hint, &nodes, &placed) {
+            Ok((node, reason)) => {
+                out.push_str(&alloc::format!("{}: {node} ({reason})\n", c.name));
+                match placed.iter_mut().find(|(n, _)| *n == node) {
+                    Some((_, k)) => *k += 1,
+                    None => placed.push((node, 1)),
+                }
+            }
+            Err(e) => out.push_str(&alloc::format!("{}: cannot place: {e}\n", c.name)),
+        }
+    }
+    Ok(out)
+}
+
+/// `run`: load the manifest, place every component, start them. Returns (first pid, node).
+fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64, String), String> {
+    let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
     let console_ref = if console_ref.is_empty() { alloc::format!("console@{my_node}") } else { String::from(console_ref) };
@@ -248,9 +287,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64,
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let pid = if node == my_node {
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason)?
+            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority)?
         } else {
-            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason)?
+            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority)?
         };
         match placed.iter_mut().find(|(n, _)| *n == node) {
             Some((_, k)) => *k += 1,
@@ -277,6 +316,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
             {
                 p.state = procd::STATE_EXITED;
                 dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
+                notify_watchers(p);
             }
         }
     }
@@ -342,11 +382,12 @@ fn serve(ep: CapSlot) -> ! {
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (binary, args, console_ref, program, component, reason) =
-                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let (binary, args, console_ref, program, component, reason, prio) =
+                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let label = if program == component { program.to_string() } else { alloc::format!("{program}/{component}") };
+                let priority: u64 = prio.parse().unwrap_or(8);
                 let (binary, args, console_ref, reason) = (binary.to_string(), args.to_string(), console_ref.to_string(), reason.to_string());
-                match spawn_local(&binary, &args, &console_ref, &label, &reason) {
+                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority) {
                     Ok(pid) => ipc::Message::new(0).word(pid),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -357,7 +398,8 @@ fn serve(ep: CapSlot) -> ! {
                 let mut names: Vec<u8> = Vec::new();
                 for p in t.procs.iter().rev().take(8) {
                     let threads = thread::process_info(p.cap).map(|(th, _)| th).unwrap_or(0);
-                    m = m.word(p.pid).word(p.state).word(threads);
+                    let cpu_ms = thread::process_stats(p.cap).map(|(us, _)| us / 1000).unwrap_or(0);
+                    m = m.word(p.pid).word(p.state).word(threads).word(cpu_ms);
                     names.extend_from_slice(p.label.as_bytes());
                     names.push(0);
                     let r = &p.reason;
@@ -375,7 +417,34 @@ fn serve(ep: CapSlot) -> ! {
                         let _ = thread::process_destroy(p.cap);
                         p.state = procd::STATE_KILLED;
                         dprintln!("procd: {node}:{pid} {} killed", p.label);
+                        notify_watchers(p);
                         ipc::Message::new(0)
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
+            procd::EXPLAIN => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let mut f = scratch[..n].split(|&b| b == 0);
+                let (program, hint) = (field(&mut f).to_string(), field(&mut f).to_string());
+                match explain(&program, &hint) {
+                    Ok(text) => ipc::Message::new(0).bytes(text.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::SUBSCRIBE => {
+                let pid = msg.word(0);
+                let bits = msg.word(1);
+                match msg.caps().first() {
+                    Some(&ntf) => {
+                        let mut t = TABLE.lock();
+                        match t.procs.iter_mut().find(|p| p.pid == pid) {
+                            Some(p) => {
+                                p.watchers.push((ntf, bits));
+                                ipc::Message::new(0)
+                            }
+                            None => ipc::Message::new(1),
+                        }
                     }
                     None => ipc::Message::new(1),
                 }

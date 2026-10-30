@@ -125,6 +125,17 @@ pub fn uptime_us() -> u64 {
     syscall0(Syscall::UptimeUs) as u64
 }
 
+/// (idle microseconds, run-queue depth) of this node.
+pub fn sys_info() -> (u64, u64) {
+    let ret: i64;
+    let runq: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::SysInfo as u64 as i64 => ret,
+             out("rcx") _, out("r11") _, out("rdx") runq, options(nostack));
+    }
+    (ret.max(0) as u64, runq)
+}
+
 pub fn check(raw: i64) -> Result<u64> {
     decode(raw)
 }

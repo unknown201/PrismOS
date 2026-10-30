@@ -2,7 +2,7 @@
 //! (spec Section 3.5, ADR-012, ADR-014). Stages 2b and 2c.
 //!
 //! Wire protocol on UDP port 7700, little-endian, "PRSM" + type byte:
-//!   HELLO   1  id:u64 boot:u64 uptime_ms:u64 name:lstr nsvc:u8 (svc:lstr)* free_mib:u64 cpus:u8 nfeat:u8 (feat:lstr)*
+//!   HELLO   1  id:u64 boot:u64 uptime_ms:u64 name:lstr nsvc:u8 (svc:lstr)* free_mib:u64 cpus:u8 nfeat:u8 (feat:lstr)* cpu_pct:u8 runq:u8
 //!   PING    2  id:u64 ts_us:u64                                               unicast per peer
 //!   PONG    3  id:u64 ts_us:u64                                               echo of PING
 //!   REQUEST 4  id:u64 req:u64 svc:lstr label:u64 len:u16 data:[u64; len]      proxy -> owner
@@ -34,7 +34,7 @@ prism_rt::entry!(main);
 const NET: CapSlot = slots::ARG1;
 const BIT_TIMER: u64 = 1 << 0;
 const BIT_DATAGRAM: u64 = 1 << 1;
-const HELLO_MS: u64 = 500;
+const HELLO_MS: u64 = 250;
 const GONE_MS: u64 = 1500;
 const BROADCAST: u32 = 0xFFFF_FFFF;
 const MAGIC: &[u8; 4] = b"PRSM";
@@ -62,6 +62,8 @@ struct Peer {
     free_mib: u64,
     cpus: u8,
     features: Vec<String>,
+    cpu_pct: u8,
+    runq: u8,
 }
 
 /// A reply received for a proxy's outstanding request.
@@ -116,6 +118,10 @@ struct State {
     /// now and by device discovery later.
     features: Vec<String>,
     free_mib: u64,
+    /// Local telemetry window: (last idle_us, last wall_us), latest CPU busy percent, runq.
+    tele_last: (u64, u64),
+    cpu_pct: u8,
+    runq: u8,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -132,6 +138,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     inflight: Vec::new(),
     features: Vec::new(),
     free_mib: 0,
+    tele_last: (0, 0),
+    cpu_pct: 0,
+    runq: 0,
 });
 static WORK_NTF: Mutex<CapSlot> = Mutex::new(0);
 
@@ -240,6 +249,8 @@ fn send_hello(st: &State) {
     for f in st.features.iter().take(nf) {
         w.lstr(f);
     }
+    w.u8(st.cpu_pct);
+    w.u8(st.runq);
     udp_send(BROADCAST, &w.0);
 }
 
@@ -281,6 +292,8 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                     features.push(f);
                 }
             }
+            let cpu_pct = r.u8().unwrap_or(0);
+            let runq = r.u8().unwrap_or(0);
             match st.peers.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if p.boot != boot {
@@ -296,6 +309,8 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                     p.free_mib = free_mib;
                     p.cpus = cpus;
                     p.features = features;
+                    p.cpu_pct = cpu_pct;
+                    p.runq = runq;
                 }
                 None => {
                     dprintln!("fabric: node {} joined from {} ({} services)", name, ipv4_str(src_ip), services.len());
@@ -311,6 +326,8 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                         free_mib,
                         cpus,
                         features,
+                        cpu_pct,
+                        runq,
                     });
                     send_ping(st, src_ip);
                 }
@@ -393,6 +410,17 @@ fn on_tick(st: &mut State) {
     }
     st.peers.retain(|p| now.saturating_sub(p.last_seen) <= GONE_MS);
     st.free_mib = prism_rt::mem::pool_remaining().unwrap_or(0) * 4 / 1024;
+    // CPU busy percent over the last window, from the kernel's idle-time counter.
+    let (idle_us, runq) = sys::sys_info();
+    let wall_us = sys::uptime_us();
+    let (last_idle, last_wall) = st.tele_last;
+    if last_wall != 0 && wall_us > last_wall {
+        let idle_d = idle_us.saturating_sub(last_idle);
+        let wall_d = wall_us - last_wall;
+        st.cpu_pct = (100 - (idle_d * 100 / wall_d).min(100)) as u8;
+    }
+    st.tele_last = (idle_us, wall_us);
+    st.runq = runq.min(255) as u8;
     send_hello(st);
     let ips: Vec<u32> = st.peers.iter().map(|p| p.ip).collect();
     for ip in ips {
@@ -635,7 +663,16 @@ fn serve(ep: CapSlot) -> ! {
                 let count = if only_self { 1 } else { 1 + st.peers.len().min(fabric::MAX_NODES - 1) };
                 m = m.word(count as u64);
                 let mut names: Vec<u8> = Vec::new();
-                m = m.word(st.id).word(st.ip as u64).word(0).word(now).word(0).word(st.free_mib).word(1);
+                m = m
+                    .word(st.id)
+                    .word(st.ip as u64)
+                    .word(0)
+                    .word(now)
+                    .word(0)
+                    .word(st.free_mib)
+                    .word(1)
+                    .word(st.cpu_pct as u64)
+                    .word(st.runq as u64);
                 names.extend_from_slice(st.name.as_bytes());
                 names.push(0);
                 names.extend_from_slice(st.features.join(",").as_bytes());
@@ -649,7 +686,9 @@ fn serve(ep: CapSlot) -> ! {
                             .word(p.uptime_ms + now.saturating_sub(p.last_seen))
                             .word(now.saturating_sub(p.last_seen))
                             .word(p.free_mib)
-                            .word(p.cpus as u64);
+                            .word(p.cpus as u64)
+                            .word(p.cpu_pct as u64)
+                            .word(p.runq as u64);
                         names.extend_from_slice(p.name.as_bytes());
                         names.push(0);
                         names.extend_from_slice(p.features.join(",").as_bytes());

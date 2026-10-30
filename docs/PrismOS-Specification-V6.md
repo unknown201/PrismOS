@@ -57,7 +57,7 @@ AArch64 and RISC-V remain targets. The boot protocol and architecture layer are 
 | Rust | Stable 1.98+ with the `x86_64-unknown-none` and `x86_64-unknown-uefi` targets and the `rust-src` and `llvm-tools` components. Nightly is not required: inline assembly, naked functions and `x86_64-unknown-none` are all stable. |
 | Linker | `rust-lld` (ships with Rust). No system C toolchain is needed to build PrismOS itself. |
 | Emulator | QEMU 8+ with OVMF for local testing. |
-| Verification suite | Kani, Z3, F* are Phase 4 tooling and are not needed to build or boot. |
+| Verification suite | Kani, Z3, F* are Phase 6 tooling and are not needed to build or boot. |
 
 ---
 
@@ -499,9 +499,16 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
 - Services are published by whoever owns the endpoint (`init` registers `console`,
   `procd` registers itself). Programs started by `procd` receive only their console; a
   general capability-granting policy for spawned programs comes with `casd` manifests.
-- Placement scoring uses free memory, sibling spread and a small launch-node affinity;
-  CPU load, IPC traffic and the latency matrix arrive with the telemetry of stage 2e.
-  Node features (`gpu`) are operator-set with `feature add` until device discovery exists.
+- Placement scoring uses free memory, CPU busy percent, sibling spread and a small
+  launch-node affinity; IPC traffic between components and the pairwise latency matrix
+  arrive with stage 2f. Node features (`gpu`) are operator-set with `feature add` until
+  device discovery exists.
+- Kernel telemetry is CPU cycles per thread (charged at context switches, so a thread's
+  own time is visible only after it is switched out), idle time, run-queue depth and IPC
+  operation counts per process. `SchedInfo` as specified became `SysInfo` (node) plus
+  `ProcGetStats` (process); per-thread wait times are not yet recorded.
+- `latency_class` maps to kernel priorities 4/8/11 (batch/interactive/realtime); `procd`
+  caps programs at 11 so only `init`'s services run at 12 and above.
 - `ps` returns at most eight processes per node and `ProcDestroy` releases a process's
   memory only when its last capability is dropped (`procd` keeps one, so killed processes
   are reclaimed when their table entry is pruned).
@@ -576,7 +583,7 @@ near-term milestones.
 | **2b** | Membership | `fabricd` HELLO protocol with latency measurement; `nodes` lists both nodes and the round-trip on both consoles; a stopped VM disappears within two seconds. | **Done** 2026-10-30: both consoles list both nodes at about 530 us RTT; VM 124 dropped a stopped VM 126 within 1.4 s and saw it rejoin |
 | **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | **Done** 2026-10-30: `say <node> <text>` prints on the other VM's console through a proxy endpoint in 1.2 to 1.6 ms; `services` lists `console@<node>` for both nodes |
 | **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | **Done** 2026-10-30 on VM 124 and VM 126: `run hello @prism-5fb6` from piper printed on piper's console; `run infer` put `gpu` on the node tagged `gpu` and `compute` on the other; `ps` identical on both; `where` gives the reason; cross-node `kill` works |
-| **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | Planned |
+| **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | **Done** 2026-10-30 (partial: per-node CPU busy, run-queue depth, free memory and RTT every 250 ms; per-process CPU time and IPC counts; `top`, `explain`, `where`, `subscribe`. The pairwise latency matrix and the IPC traffic matrix between components are deferred to 2f, where the mover first needs them) |
 | **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | Planned |
 | **3** | **Packages and updates** | A package repository in an LXC container on piper (`prism-pkg`) and a `pkgd` service on every node. Everything above the bootloader ships as a package: kernel, services, programs and manifests. `pkg list/install/update/remove` on the shell; the whole OS updates itself the way `apt` or `npm` does, with A/B boot slots for the kernel and restart-in-place for services. Section 5.6. | Planned |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` and TCP already exist from Milestones 2 and 3. | Planned |
@@ -753,7 +760,7 @@ see the other host; a cluster service cannot pick the next thread on a CPU.
 **Decision.** The local scheduler (kernel) and the placement scheduler (`fabricd`) share one
 model and one set of hints. Placement is per component (a process with a declared role);
 a program splits across nodes by having several components. Memory stays with its
-component; page-granular remote memory is an opt-in tier for Phase 6. Devices are reached by
+component; page-granular remote memory is an opt-in tier for Phase 7. Devices are reached by
 co-location or by proxy, as the manifest allows.
 **Consequences.** Splitting a program is an explicit act of the program's author (declaring
 components), not something the scheduler invents by cutting an address space. That keeps the

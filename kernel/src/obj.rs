@@ -205,6 +205,10 @@ pub struct Process {
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
     /// Threads created and not yet dead.
     pub live_threads: AtomicU32,
+    /// CPU cycles of threads that already died (live threads keep their own count).
+    pub cpu_cycles_dead: AtomicU64,
+    /// Send/Call/Recv/Reply operations performed by this process.
+    pub ipc_ops: AtomicU64,
     /// Signalled with `bits` when `live_threads` reaches zero.
     pub exit_notification: Mutex<Option<(Arc<Notification>, u64)>>,
     pub destroyed: core::sync::atomic::AtomicBool,
@@ -222,6 +226,8 @@ impl Process {
             next_thread_index: AtomicU32::new(0),
             supervisor: Mutex::new(None),
             live_threads: AtomicU32::new(0),
+            cpu_cycles_dead: AtomicU64::new(0),
+            ipc_ops: AtomicU64::new(0),
             exit_notification: Mutex::new(None),
             destroyed: core::sync::atomic::AtomicBool::new(false),
         }))
@@ -229,8 +235,21 @@ impl Process {
 }
 
 impl Process {
+    /// Total CPU cycles consumed by this process so far.
+    pub fn cpu_cycles(&self) -> u64 {
+        let live: u64 = self
+            .threads
+            .lock()
+            .iter()
+            .filter_map(|w| w.upgrade())
+            .map(|t| t.cpu_cycles.load(Ordering::Relaxed))
+            .sum();
+        live + self.cpu_cycles_dead.load(Ordering::Relaxed)
+    }
+
     /// A thread of this process died. Signals the exit notification on the last one.
-    pub fn on_thread_dead(&self) {
+    pub fn on_thread_dead(&self, cycles: u64) {
+        self.cpu_cycles_dead.fetch_add(cycles, Ordering::Relaxed);
         let before = self.live_threads.fetch_sub(1, Ordering::Relaxed);
         if before == 1
             && let Some((ntf, bits)) = self.exit_notification.lock().clone()
@@ -305,6 +324,8 @@ pub struct Thread {
     pub ipc_frame: Option<Arc<FrameObj>>,
     pub ipc_vaddr: u64,
     pub sched: Mutex<SchedState>,
+    /// TSC cycles this thread has run (accounted at every context switch).
+    pub cpu_cycles: AtomicU64,
     /// The thread whose `call` we received and must `reply` to.
     pub reply_to: Mutex<Option<Arc<Thread>>>,
     /// While blocked on an endpoint or notification: which one (for cleanup on exit).

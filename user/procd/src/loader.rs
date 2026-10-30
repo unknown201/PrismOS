@@ -16,6 +16,8 @@ pub struct SpawnSpec<'a> {
     pub node: &'a str,
     pub framebuffer: FramebufferInfo,
     pub grants: &'a [Grant],
+    /// Priority of the first thread (latency class).
+    pub priority: u64,
 }
 
 /// Returns our capability to the new process, or an error message.
@@ -90,6 +92,7 @@ pub fn spawn(archive: &prism_tar::Archive, spec: &SpawnSpec) -> Result<CapSlot, 
     let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
     let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame)
         .map_err(|e| alloc::format!("thread: {e:?}"))?;
+    let _ = thread::set_priority(t, spec.priority.min(11)); // realtime is reserved for init
     thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
     let _ = cap::delete(t);
     Ok(process)

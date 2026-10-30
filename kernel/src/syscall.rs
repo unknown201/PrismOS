@@ -94,6 +94,15 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
         Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),
+        Syscall::SysInfo => {
+            f.rdx = sched::runq_depth();
+            ok(sched::idle_us())
+        }
+        Syscall::ProcGetStats => {
+            let target = target_process(cur, a)?;
+            f.rdx = target.ipc_ops.load(core::sync::atomic::Ordering::Relaxed);
+            ok(target.cpu_cycles() / crate::arch::x86_64::tsc::per_us().max(1))
+        }
         Syscall::TimerSet => {
             let (ntf, _) = proc_.caps.lock().notification(a as u32, Rights::SEND)?;
             if b > 1 << 32 {
@@ -270,6 +279,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(slot as u64)
         }
         Syscall::Send | Syscall::Call => {
+            proc_.ipc_ops.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let (ep, cap) = {
                 let caps = proc_.caps.lock();
                 let (ep, cap) = caps.endpoint(a as u32, Rights::SEND)?;
@@ -286,6 +296,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(0)
         }
         Syscall::ReplyRecv => {
+            proc_.ipc_ops.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             let (ep, _) = proc_.caps.lock().endpoint(a as u32, Rights::RECV)?;
             // A missing caller (it died) is not an error for the server loop.
             let _ = ipc::reply(cur);
@@ -465,6 +476,7 @@ pub fn create_thread(
             saved_frame: frame_ptr,
             pending_ret: None,
         }),
+        cpu_cycles: core::sync::atomic::AtomicU64::new(0),
         reply_to: spin::Mutex::new(None),
         blocked_on: spin::Mutex::new(None),
         wants_reply: spin::Mutex::new(false),

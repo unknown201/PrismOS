@@ -157,7 +157,7 @@ fn nodes(con: &Console) {
     let len = r.bytes_at(1 + n * fabric::NODE_WORDS, &mut names);
     let mut name_iter = names[..len].split(|&b| b == 0);
     let mut o = Out(con, String::new());
-    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10} {:>9}  STATE      FEATURES\r\n", "NODE", "IPV4", "RTT", "UPTIME", "FREE");
+    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10} {:>9} {:>4} {:>4}  STATE      FEATURES\r\n", "NODE", "IPV4", "RTT", "UPTIME", "FREE", "CPU", "RUNQ");
     for i in 0..n {
         let base = 1 + i * fabric::NODE_WORDS;
         let ip = (r.word(base + 1) as u32).to_be_bytes();
@@ -166,6 +166,8 @@ fn nodes(con: &Console) {
         let uptime = r.word(base + 3);
         let ago = r.word(base + 4);
         let free = r.word(base + 5);
+        let cpu_pct = r.word(base + 7);
+        let runq = r.word(base + 8);
         let state = if i == 0 {
             String::from("self")
         } else if ago > 600 {
@@ -175,13 +177,15 @@ fn nodes(con: &Console) {
         };
         let _ = write!(
             o,
-            "{:<14} {:<16} {:>9} {:>7}.{:01} s {:>5} MiB  {:<10} {}\r\n",
+            "{:<14} {:<16} {:>9} {:>7}.{:01} s {:>5} MiB {:>3}% {:>4}  {:<10} {}\r\n",
             name,
             alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
             if i == 0 { String::from("-") } else { fmt_rtt(r.word(base + 2)) },
             uptime / 1000,
             (uptime % 1000) / 100,
             free,
+            cpu_pct,
+            runq,
             state,
             feats
         );
@@ -263,10 +267,10 @@ fn ps(con: &Console) {
             } else {
                 let n = r.word(0) as usize;
                 let mut names = [0u8; 480];
-                let len = r.bytes_at(1 + n * 3, &mut names);
+                let len = r.bytes_at(1 + n * 4, &mut names);
                 let mut it = names[..len].split(|&b| b == 0);
                 for k in 0..n {
-                    let base = 1 + k * 3;
+                    let base = 1 + k * 4;
                     let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
                     let reason = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
                     let state = match r.word(base + 1) {
@@ -281,6 +285,99 @@ fn ps(con: &Console) {
         if owned {
             let _ = cap::delete(ep);
         }
+    }
+}
+
+/// Cluster-wide load: nodes with CPU, run queue and memory, then processes by CPU time.
+fn top(con: &Console) {
+    let Ok(r) = ipc::Message::new(fabric::NODES).call(FABRIC) else {
+        cprint!(con, "fabricd unavailable\r\n");
+        return;
+    };
+    let n = r.word(0) as usize;
+    let mut names = [0u8; 512];
+    let len = r.bytes_at(1 + n * fabric::NODE_WORDS, &mut names);
+    let mut it = names[..len].split(|&b| b == 0);
+    let mut nodes: Vec<String> = Vec::new();
+    let mut o = Out(con, String::new());
+    let _ = write!(o, "{:<14} {:>4} {:>4} {:>9}   RTT\r\n", "NODE", "CPU", "RUNQ", "FREE");
+    for i in 0..n {
+        let base = 1 + i * fabric::NODE_WORDS;
+        let name = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+        let _f = it.next();
+        let _ = write!(
+            o,
+            "{:<14} {:>3}% {:>4} {:>5} MiB   {}\r\n",
+            name,
+            r.word(base + 7),
+            r.word(base + 8),
+            r.word(base + 5),
+            if i == 0 { String::from("-") } else { fmt_rtt(r.word(base + 2)) }
+        );
+        nodes.push(String::from(name));
+    }
+    drop(o);
+    // Processes, every node, sorted by CPU time.
+    let mut rows: Vec<(u64, String, String, String)> = Vec::new();
+    for (i, node) in nodes.iter().enumerate() {
+        let Some((ep, owned)) = procd_for(node, i == 0) else { continue };
+        if let Ok(r) = ipc::Message::new(procd::LIST).call(ep)
+            && r.label() == 0
+        {
+            let n = r.word(0) as usize;
+            let mut names = [0u8; 480];
+            let len = r.bytes_at(1 + n * 4, &mut names);
+            let mut it = names[..len].split(|&b| b == 0);
+            for k in 0..n {
+                let base = 1 + k * 4;
+                let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+                let _reason = it.next();
+                if r.word(base + 1) != procd::STATE_RUNNING {
+                    continue;
+                }
+                rows.push((r.word(base + 3), alloc::format!("{node}:{}", r.word(base)), String::from(label), alloc::format!("{} thr", r.word(base + 2))));
+            }
+        }
+        if owned {
+            let _ = cap::delete(ep);
+        }
+    }
+    rows.sort_by_key(|r| core::cmp::Reverse(r.0));
+    let mut o = Out(con, String::new());
+    let _ = write!(o, "\r\n{:<22} {:>9}  {:<22}\r\n", "NODE:PID", "CPU", "PROGRAM");
+    for (cpu_ms, id, label, thr) in rows {
+        let _ = write!(o, "{:<22} {:>6}.{:03} s  {:<22} {}\r\n", id, cpu_ms / 1000, cpu_ms % 1000, label, thr);
+    }
+}
+
+fn explain_cmd(con: &Console, rest: &str) {
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    if words.is_empty() {
+        cprint!(con, "usage: explain <program> [@node]\r\n");
+        return;
+    }
+    let mut hint = "";
+    if let Some(last) = words.last()
+        && let Some(h) = last.strip_prefix('@')
+    {
+        hint = h;
+        words.pop();
+    }
+    let blob = alloc::format!("{}\0{hint}\0", words[0]);
+    match ipc::Message::new(procd::EXPLAIN).bytes(blob.as_bytes()).call(PROCD) {
+        Ok(r) => {
+            let mut b = [0u8; 320];
+            let n = r.bytes_at(0, &mut b);
+            let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+            let mut o = Out(con, String::new());
+            if r.label() != 0 {
+                let _ = write!(o, "cannot explain: ");
+            }
+            for line in text.lines() {
+                let _ = write!(o, "  {line}\r\n");
+            }
+        }
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
     }
 }
 
@@ -437,7 +534,7 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n  ps              every process on every node\r\n  kill <node:pid> end a process anywhere\r\n  where <node:pid>  why a process is where it is\r\n  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n  ps              every process on every node\r\n  kill <node:pid> end a process anywhere\r\n  where <node:pid>  why a process is where it is\r\n  top             node load and processes by CPU time\r\n  explain <prog> [@node]  dry-run placement of a program\r\n  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
         "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
             Ok(r) => {
@@ -462,6 +559,8 @@ fn run(con: &Console, cmd: &str) {
         "ps" => ps(con),
         "kill" => kill_cmd(con, rest),
         "where" => where_cmd(con, rest),
+        "top" => top(con),
+        "explain" => explain_cmd(con, rest),
         "feature" => feature_cmd(con, rest),
         "say" => say(con, rest),
         "hostname" => match ipc::Message::new(fabric::SET_NAME).bytes(rest.as_bytes()).call(FABRIC) {

@@ -21,6 +21,8 @@ pub struct Component {
     pub prefer: Vec<String>,
     pub placement: Placement,
     pub movable: bool,
+    /// Local scheduler priority from `latency_class` (realtime 12, interactive 8, batch 4).
+    pub priority: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -42,6 +44,7 @@ impl Manifest {
                 prefer: Vec::new(),
                 placement: Placement::Auto,
                 movable: true,
+                priority: 8,
             }],
         }
     }
@@ -74,6 +77,7 @@ impl Manifest {
                         prefer: Vec::new(),
                         placement: Placement::Auto,
                         movable: true,
+                        priority: 8,
                     });
                     Section::Component
                 } else {
@@ -105,6 +109,13 @@ impl Manifest {
                         "requires" => c.requires = parse_array(value),
                         "prefer" => c.prefer = parse_array(value),
                         "movable" => c.movable = value == "true",
+                        "latency_class" => {
+                            c.priority = match parse_string(value).as_deref() {
+                                Some("realtime") => 12,
+                                Some("batch") => 4,
+                                _ => 8,
+                            }
+                        }
                         "placement" => {
                             c.placement = match parse_string(value).as_deref() {
                                 Some("fixed") => Placement::Fixed,

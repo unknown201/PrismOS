@@ -46,6 +46,8 @@ pub enum Syscall {
     TimerSet = 4,
     /// -> uptime in microseconds
     UptimeUs = 5,
+    /// -> idle CPU time in microseconds; rdx = runnable threads waiting (run-queue depth)
+    SysInfo = 6,
 
     // Capabilities. `target` is a Process cap (or CAP_NULL for the caller's own table).
     /// (target, src_slot, dst_slot | 0 = any, rights_mask) -> dst_slot
@@ -87,6 +89,8 @@ pub enum Syscall {
     ProcSetExitNotification = 37,
     /// (process) -> live threads; rdx = mapped pages
     ProcGetInfo = 38,
+    /// (process) -> CPU time in microseconds; rdx = IPC operations performed
+    ProcGetStats = 39,
 
     // IPC
     /// () -> Endpoint cap
@@ -135,6 +139,7 @@ impl Syscall {
             3 => Uptime,
             4 => TimerSet,
             5 => UptimeUs,
+            6 => SysInfo,
             10 => CapCopy,
             11 => CapMint,
             12 => CapDelete,
@@ -153,6 +158,7 @@ impl Syscall {
             36 => ProcSetName,
             37 => ProcSetExitNotification,
             38 => ProcGetInfo,
+            39 => ProcGetStats,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -475,8 +481,8 @@ pub mod fabric {
     /// Request: bytes = feature tag to stop advertising.
     pub const FEATURE_DEL: u64 = 9;
     /// Words per node entry in a NODES reply: id, ipv4, rtt_us, uptime_ms, ago_ms,
-    /// free_mib, cpus. The byte payload holds `name\0features\0` per node, in order.
-    pub const NODE_WORDS: usize = 7;
+    /// free_mib, cpus, cpu_pct, runq. The byte payload holds `name\0features\0` per node.
+    pub const NODE_WORDS: usize = 9;
     pub const MAX_FEATURES: usize = 8;
     pub const MAX_NAME: usize = 32;
     pub const MAX_NODES: usize = 16;
@@ -500,13 +506,19 @@ pub mod procd {
     /// Internal, node to node: start one component here. bytes =
     /// `binary\0args\0console_ref\0program\0component\0reason\0`. Reply label 0: data[0] = pid.
     pub const SPAWN: u64 = 2;
-    /// Reply: data[0] = n; per process 3 words: pid, state (0 running, 1 exited), threads;
-    /// bytes = `program/component\0reason\0` per process.
+    /// Reply: data[0] = n; per process 4 words: pid, state (0 running, 1 exited, 2 killed),
+    /// threads, cpu_ms; bytes = `program/component\0reason\0` per process.
     pub const LIST: u64 = 3;
     /// Request: data[0] = pid (local). Reply label 0 ok, 1 not found.
     pub const KILL: u64 = 4;
     /// Request: data[0] = pid (local). Reply label 0: bytes = `program/component\0reason\0`.
     pub const WHERE: u64 = 5;
+    /// Request: bytes = `program\0node_hint\0`. Dry-run placement. Reply label 0: bytes =
+    /// one line per component `component: node (reason)`; label 1: bytes = error.
+    pub const EXPLAIN: u64 = 6;
+    /// Request: data[0] = pid (local), one Notification cap (SEND), data[1] = bits.
+    /// Signalled on every state change of that process (exit, kill, and later moves).
+    pub const SUBSCRIBE: u64 = 7;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;
     pub const STATE_KILLED: u64 = 2;

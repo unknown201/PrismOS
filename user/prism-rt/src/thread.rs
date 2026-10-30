@@ -31,6 +31,12 @@ pub fn process_info(process: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|threads| (threads, pages))
 }
 
+/// (CPU microseconds, IPC operations) of a process.
+pub fn process_stats(process: CapSlot) -> Result<(u64, u64)> {
+    let (r, ops) = syscall1_2(Syscall::ProcGetStats, process as u64);
+    check(r).map(|cpu| (cpu, ops))
+}
+
 /// Create a suspended thread in `process` (0 = self). `ipc_frame` must be a single
 /// writable frame the kernel maps as the thread's IPC page.
 pub fn create(process: CapSlot, entry: u64, stack_top: u64, arg: u64, ipc_frame: CapSlot) -> Result<CapSlot> {

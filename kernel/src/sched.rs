@@ -6,6 +6,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use spin::Mutex;
 use x86_64::VirtAddr;
@@ -26,6 +27,31 @@ struct Scheduler {
     /// Threads that exited while running; their kernel stacks are freed once we are no
     /// longer on them.
     reaper: Vec<Arc<Thread>>,
+}
+
+/// TSC at the last context switch, for CPU accounting.
+static LAST_SWITCH: AtomicU64 = AtomicU64::new(0);
+
+/// Charge the time since the last switch to `t` and restart the interval.
+fn account(t: &Arc<Thread>) {
+    let now = crate::arch::x86_64::tsc::rdtsc();
+    let last = LAST_SWITCH.swap(now, Ordering::Relaxed);
+    if last != 0 {
+        t.cpu_cycles.fetch_add(now.wrapping_sub(last), Ordering::Relaxed);
+    }
+}
+
+/// Idle CPU time in microseconds.
+pub fn idle_us() -> u64 {
+    let s = SCHED.lock();
+    let cycles = s.idle.as_ref().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
+    cycles / crate::arch::x86_64::tsc::per_us().max(1)
+}
+
+/// Runnable threads waiting in the queues.
+pub fn runq_depth() -> u64 {
+    let s = SCHED.lock();
+    s.queues.iter().map(|q| q.iter().filter(|t| t.state() == ThreadState::Ready).count() as u64).sum()
 }
 
 static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
@@ -65,6 +91,7 @@ pub fn init() {
             saved_frame: frame_ptr,
             pending_ret: None,
         }),
+        cpu_cycles: AtomicU64::new(0),
         reply_to: Mutex::new(None),
         blocked_on: Mutex::new(None),
         wants_reply: Mutex::new(false),
@@ -169,7 +196,7 @@ pub fn exit_current() {
         }
         if let Some(p) = &cur.process {
             drop(sched);
-            p.on_thread_dead();
+            p.on_thread_dead(cur.cpu_cycles.load(Ordering::Relaxed));
             sched = SCHED.lock();
         }
         sched.reaper.push(cur);
@@ -203,6 +230,7 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
 
     // Put the outgoing thread back in its queue if it is still runnable.
     if let Some(c) = &cur {
+        account(c);
         let mut s = c.sched.lock();
         s.saved_frame = frame;
         if s.state == ThreadState::Running {
@@ -278,7 +306,7 @@ pub fn kill_thread(t: &Arc<Thread>) {
     }
     *t.blocked_on.lock() = None;
     if let Some(p) = &t.process {
-        p.on_thread_dead();
+        p.on_thread_dead(t.cpu_cycles.load(Ordering::Relaxed));
     }
 }
 
