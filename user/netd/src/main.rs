@@ -17,7 +17,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use prism_abi::net::{self, FABRIC_PORT};
-use prism_abi::{CapSlot, Rights, slots};
+use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
@@ -51,7 +51,7 @@ struct Stack {
     gateway: Option<Ipv4Address>,
     dhcp_done: bool,
     inbound: VecDeque<Datagram>,
-    subscribers: Vec<CapSlot>,
+    subscribers: Vec<(CapSlot, u64)>,
     started_ms: u64,
 }
 
@@ -192,16 +192,9 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
     if let Some(h) = *udp {
         let sock = sockets.get_mut::<udp::Socket>(h);
         let mut pushed = false;
-        let mut pongs: Vec<(IpEndpoint, Vec<u8>)> = Vec::new();
         while let Ok((data, meta)) = sock.recv() {
             let IpAddress::Ipv4(src) = meta.endpoint.addr;
             let src_ip = u32::from_be_bytes(src.octets());
-            if data.len() >= 4 && &data[..4] == b"PING" {
-                let mut reply = data.to_vec();
-                reply[..4].copy_from_slice(b"PONG");
-                pongs.push((meta.endpoint, reply));
-                continue;
-            }
             inbound.push_back(Datagram {
                 src_ip,
                 src_port: meta.endpoint.port,
@@ -209,13 +202,14 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
             });
             pushed = true;
         }
-        for (ep, reply) in pongs {
-            let _ = sock.send_slice(&reply, ep);
-        }
         if pushed {
-            for s in subscribers.iter() {
-                let _ = ipc::signal(*s, 1);
+            for (s, bits) in subscribers.iter() {
+                let _ = ipc::signal(*s, *bits);
             }
+        }
+        // Bound the queue if nobody drains it.
+        while inbound.len() > 64 {
+            inbound.pop_front();
         }
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
@@ -342,12 +336,18 @@ fn serve(ep: CapSlot) -> ! {
                     None => ipc::Message::new(0).word(0).word(0).bytes(&[]),
                 }
             }
-            net::SUBSCRIBE => {
-                let n = ipc::notification_create().expect("subscriber notification");
-                let mine = cap::copy(0, n, 0, Rights::SEND).expect("copy");
-                STACK.lock().subscribers.push(mine);
-                ipc::Message::new(0).cap(n)
-            }
+            net::SUBSCRIBE => match msg.caps().first() {
+                Some(&slot) => {
+                    let bits = msg.word(0);
+                    let mut st = STACK.lock();
+                    for (old, _) in st.subscribers.drain(..) {
+                        let _ = cap::delete(old);
+                    }
+                    st.subscribers.push((slot, bits));
+                    ipc::Message::new(0)
+                }
+                None => ipc::Message::new(1),
+            },
             other => {
                 dprintln!("netd: unknown request {other}");
                 ipc::Message::new(u64::MAX)

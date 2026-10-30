@@ -70,6 +70,20 @@ fn main(_arg: u64) {
     );
     dprintln!("init: netd started (process cap {netd})");
 
+    let fabric_ep = ipc::endpoint_create().expect("fabric endpoint");
+    let fabricd = spawn(
+        &archive,
+        "fabricd",
+        &info.framebuffer,
+        &[
+            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+            Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+            Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        ],
+    );
+    dprintln!("init: fabricd started (process cap {fabricd})");
+
     let shell = spawn(
         &archive,
         "shell",

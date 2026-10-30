@@ -415,10 +415,28 @@ pub mod net {
     pub const UDP_SEND: u64 = 2;
     /// Reply: data[0] = src ipv4, data[1] = src port, bytes from data[2] (0 bytes = none).
     pub const UDP_RECV: u64 = 3;
-    /// Reply carries one Notification cap signalled whenever a datagram arrives.
+    /// Request carries one Notification cap (SEND) and data[0] = bits; netd signals it
+    /// whenever a datagram is queued. Only one subscriber is kept (the fabric).
     pub const SUBSCRIBE: u64 = 4;
     /// Maximum payload bytes per datagram through IPC.
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
+}
+
+/// Fabric service protocol (`fabricd`, spec Section 3.5).
+pub mod fabric {
+    /// Reply: data[0] = node count n; then per node 5 words: id (u64, MAC), ipv4 (u32),
+    /// rtt_us (u64, u64::MAX = unknown), uptime_ms, last_seen_ms_ago; then names as a
+    /// byte payload: each name NUL-terminated, in order.
+    pub const NODES: u64 = 1;
+    /// Request: bytes = node name or dotted IPv4. Reply label 0 = found, data[0] = rtt_us,
+    /// data[1] = ipv4; label 1 = unknown.
+    pub const PING_INFO: u64 = 2;
+    /// Request: bytes = new name for this node.
+    pub const SET_NAME: u64 = 3;
+    /// Reply: this node's id, ipv4 and name (same layout as one NODES entry).
+    pub const SELF: u64 = 4;
+    pub const MAX_NAME: usize = 32;
+    pub const MAX_NODES: usize = 16;
 }
 
 /// Console service protocol (user space, but shared by every client).

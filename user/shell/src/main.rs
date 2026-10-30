@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use prism_abi::console::{CLEAR, MAX_BYTES, READ, SUBSCRIBE, WRITE};
-use prism_abi::net;
+use prism_abi::{fabric, net};
 use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, ipc, sys};
 
@@ -131,70 +131,71 @@ fn main(_arg: u64) {
     }
 }
 
-fn parse_ipv4(s: &str) -> Option<u32> {
-    let mut out = [0u8; 4];
-    let mut n = 0;
-    for part in s.trim().split('.') {
-        if n == 4 {
-            return None;
-        }
-        out[n] = part.parse().ok()?;
-        n += 1;
+const FABRIC: CapSlot = slots::ARG2;
+
+fn fmt_rtt(us: u64) -> String {
+    if us == u64::MAX {
+        String::from("-")
+    } else if us >= 1000 {
+        alloc::format!("{}.{:01} ms", us / 1000, (us % 1000) / 100)
+    } else {
+        alloc::format!("{us} us")
     }
-    (n == 4).then(|| u32::from_be_bytes(out))
 }
 
-fn ping(con: &Console, target: &str) {
-    let Some(ip) = parse_ipv4(target) else {
-        cprint!(con, "usage: ping <ipv4>\r\n");
-        return;
-    };
-    let sub = match ipc::Message::new(net::SUBSCRIBE).call(slots::ARG1) {
-        Ok(r) => *r.caps().first().unwrap_or(&0),
+fn nodes(con: &Console) {
+    let r = match ipc::Message::new(fabric::NODES).call(FABRIC) {
+        Ok(r) => r,
         Err(e) => {
-            cprint!(con, "netd: {e:?}\r\n");
+            cprint!(con, "fabricd: {e:?}\r\n");
             return;
         }
     };
-    let mut buf = [0u8; net::MAX_BYTES];
-    for seq in 1..=3u32 {
-        let mut payload = *b"PING\0\0\0\0";
-        payload[4..].copy_from_slice(&seq.to_le_bytes());
-        let sent = sys::uptime_ms();
-        match ipc::Message::new(net::UDP_SEND).word(ip as u64).word(net::FABRIC_PORT as u64).bytes(&payload).call(slots::ARG1) {
-            Ok(r) if r.label() == 0 => {}
-            Ok(r) => {
-                cprint!(con, "send failed ({})\r\n", r.label());
-                return;
-            }
-            Err(e) => {
-                cprint!(con, "netd: {e:?}\r\n");
-                return;
-            }
-        }
-        // Wait up to ~1 s for the matching PONG.
-        let mut got = None;
-        while sys::uptime_ms() - sent < 1000 && got.is_none() {
-            if let Ok(r) = ipc::Message::new(net::UDP_RECV).call(slots::ARG1) {
-                let n = r.bytes_at(2, &mut buf);
-                if n >= 8 && &buf[..4] == b"PONG" && buf[4..8] == seq.to_le_bytes() {
-                    got = Some(sys::uptime_ms() - sent);
-                    break;
-                }
-                if n == 0 {
-                    // Nothing queued: block until netd signals or a short time passes.
-                    let _ = ipc::poll(sub);
-                    sys::yield_now();
-                }
-            }
-        }
-        let ipb = ip.to_be_bytes();
-        match got {
-            Some(ms) => cprint!(con, "PONG from {}.{}.{}.{}: seq={seq} time={ms} ms\r\n", ipb[0], ipb[1], ipb[2], ipb[3]),
-            None => cprint!(con, "no reply from {}.{}.{}.{}: seq={seq}\r\n", ipb[0], ipb[1], ipb[2], ipb[3]),
-        }
+    let n = r.word(0) as usize;
+    let mut names = [0u8; 512];
+    let len = r.bytes_at(1 + n * 5, &mut names);
+    let mut name_iter = names[..len].split(|&b| b == 0);
+    let mut o = Out(con, String::new());
+    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10}  {}\r\n", "NODE", "IPV4", "RTT", "UPTIME", "STATE");
+    for i in 0..n {
+        let base = 1 + i * 5;
+        let ip = (r.word(base + 1) as u32).to_be_bytes();
+        let name = name_iter.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+        let uptime = r.word(base + 3);
+        let ago = r.word(base + 4);
+        let state = if i == 0 {
+            String::from("self")
+        } else if ago > 600 {
+            alloc::format!("silent {ago} ms")
+        } else {
+            String::from("up")
+        };
+        let _ = write!(
+            o,
+            "{:<14} {:<16} {:>9} {:>7}.{:01} s  {}\r\n",
+            name,
+            alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
+            if i == 0 { String::from("-") } else { fmt_rtt(r.word(base + 2)) },
+            uptime / 1000,
+            (uptime % 1000) / 100,
+            state
+        );
     }
-    let _ = cap::delete(sub);
+}
+
+fn ping(con: &Console, target: &str) {
+    if target.is_empty() {
+        cprint!(con, "usage: ping <node|ipv4>\r\n");
+        return;
+    }
+    match ipc::Message::new(fabric::PING_INFO).bytes(target.as_bytes()).call(FABRIC) {
+        Ok(r) if r.label() == 0 => {
+            let ip = (r.word(1) as u32).to_be_bytes();
+            cprint!(con, "{target} ({}.{}.{}.{}): rtt {}\r\n", ip[0], ip[1], ip[2], ip[3], fmt_rtt(r.word(0)));
+        }
+        Ok(_) => cprint!(con, "{target}: not a known node (see `nodes`)\r\n"),
+        Err(e) => cprint!(con, "fabricd: {e:?}\r\n"),
+    }
 }
 
 fn run(con: &Console, cmd: &str) {
@@ -204,7 +205,7 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  ping <ipv4>     UDP ping to another PrismOS node (port 7700)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
         "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
             Ok(r) => {
@@ -223,6 +224,11 @@ fn run(con: &Console, cmd: &str) {
             Err(e) => cprint!(con, "netd: {e:?}\r\n"),
         },
         "ping" => ping(con, rest),
+        "nodes" => nodes(con),
+        "hostname" => match ipc::Message::new(fabric::SET_NAME).bytes(rest.as_bytes()).call(FABRIC) {
+            Ok(r) if r.label() == 0 => cprint!(con, "this node is now {rest}\r\n"),
+            _ => cprint!(con, "usage: hostname <name>\r\n"),
+        },
         "echo" => cprint!(con, "{rest}\r\n"),
         "uptime" => {
             let ms = sys::uptime_ms();

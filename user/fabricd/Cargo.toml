@@ -1,0 +1,17 @@
+[package]
+name = "fabricd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS cluster fabric: membership, latency, remote endpoints, name service"
+
+[[bin]]
+name = "fabricd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+spin.workspace = true
