@@ -203,6 +203,11 @@ pub struct Process {
     pub threads: Mutex<Vec<Weak<Thread>>>,
     pub next_thread_index: AtomicU32,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
+    /// Threads created and not yet dead.
+    pub live_threads: AtomicU32,
+    /// Signalled with `bits` when `live_threads` reaches zero.
+    pub exit_notification: Mutex<Option<(Arc<Notification>, u64)>>,
+    pub destroyed: core::sync::atomic::AtomicBool,
 }
 
 impl Process {
@@ -216,7 +221,22 @@ impl Process {
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             supervisor: Mutex::new(None),
+            live_threads: AtomicU32::new(0),
+            exit_notification: Mutex::new(None),
+            destroyed: core::sync::atomic::AtomicBool::new(false),
         }))
+    }
+}
+
+impl Process {
+    /// A thread of this process died. Signals the exit notification on the last one.
+    pub fn on_thread_dead(&self) {
+        let before = self.live_threads.fetch_sub(1, Ordering::Relaxed);
+        if before == 1
+            && let Some((ntf, bits)) = self.exit_notification.lock().clone()
+        {
+            crate::ipc::notification_signal(&ntf, bits);
+        }
     }
 }
 

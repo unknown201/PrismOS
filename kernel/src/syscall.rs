@@ -184,7 +184,39 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 .insert(0, Capability::new(Object::Process(p), Rights::ALL))?;
             ok(slot as u64)
         }
-        Syscall::ProcDestroy => Err(Error::Unsupported),
+        Syscall::ProcDestroy => {
+            let target = target_process(cur, a)?;
+            if Arc::ptr_eq(&target, &proc_) {
+                return Err(Error::InvalidArgument); // use ThreadExit from within
+            }
+            if target.destroyed.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                return ok(0);
+            }
+            let threads: alloc::vec::Vec<Arc<Thread>> =
+                target.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
+            for t in &threads {
+                sched::kill_thread(t);
+            }
+            // Release everything the process referenced (proxies, frames, endpoints).
+            *target.caps.lock() = crate::cap::CapTable::new();
+            ok(threads.len() as u64)
+        }
+        Syscall::ProcSetExitNotification => {
+            let target = target_process(cur, a)?;
+            let (ntf, _) = proc_.caps.lock().notification(b as u32, Rights::SEND)?;
+            *target.exit_notification.lock() = Some((ntf, c));
+            ok(0)
+        }
+        Syscall::ProcGetInfo => {
+            let target = target_process(cur, a)?;
+            let pages: u64 = target.space.lock().mappings.iter().map(|m| m.count).sum();
+            f.rdx = pages;
+            ok(target.live_threads.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        }
+        Syscall::PoolInfo => {
+            let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
+            ok(pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        }
         Syscall::ProcSetName => {
             let target = target_process(cur, a)?;
             let bytes = user_slice(b, c.min(32))?;
@@ -438,6 +470,7 @@ pub fn create_thread(
         wants_reply: spin::Mutex::new(false),
     });
     process.threads.lock().push(Arc::downgrade(&t));
+    process.live_threads.fetch_add(1, Ordering::Relaxed);
     Ok(t)
 }
 

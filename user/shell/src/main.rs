@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use prism_abi::console::{CLEAR, MAX_BYTES, READ, SUBSCRIBE, WRITE};
-use prism_abi::{fabric, net};
+use prism_abi::{fabric, net, procd};
 use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, ipc, sys};
 
@@ -132,6 +132,7 @@ fn main(_arg: u64) {
 }
 
 const FABRIC: CapSlot = slots::ARG2;
+const PROCD: CapSlot = slots::ARG3;
 
 fn fmt_rtt(us: u64) -> String {
     if us == u64::MAX {
@@ -153,16 +154,18 @@ fn nodes(con: &Console) {
     };
     let n = r.word(0) as usize;
     let mut names = [0u8; 512];
-    let len = r.bytes_at(1 + n * 5, &mut names);
+    let len = r.bytes_at(1 + n * fabric::NODE_WORDS, &mut names);
     let mut name_iter = names[..len].split(|&b| b == 0);
     let mut o = Out(con, String::new());
-    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10}  STATE\r\n", "NODE", "IPV4", "RTT", "UPTIME");
+    let _ = write!(o, "{:<14} {:<16} {:>9} {:>10} {:>9}  STATE      FEATURES\r\n", "NODE", "IPV4", "RTT", "UPTIME", "FREE");
     for i in 0..n {
-        let base = 1 + i * 5;
+        let base = 1 + i * fabric::NODE_WORDS;
         let ip = (r.word(base + 1) as u32).to_be_bytes();
         let name = name_iter.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+        let feats = name_iter.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
         let uptime = r.word(base + 3);
         let ago = r.word(base + 4);
+        let free = r.word(base + 5);
         let state = if i == 0 {
             String::from("self")
         } else if ago > 600 {
@@ -172,14 +175,184 @@ fn nodes(con: &Console) {
         };
         let _ = write!(
             o,
-            "{:<14} {:<16} {:>9} {:>7}.{:01} s  {}\r\n",
+            "{:<14} {:<16} {:>9} {:>7}.{:01} s {:>5} MiB  {:<10} {}\r\n",
             name,
             alloc::format!("{}.{}.{}.{}", ip[0], ip[1], ip[2], ip[3]),
             if i == 0 { String::from("-") } else { fmt_rtt(r.word(base + 2)) },
             uptime / 1000,
             (uptime % 1000) / 100,
-            state
+            free,
+            state,
+            feats
         );
+    }
+}
+
+/// Node names from the fabric, self first.
+fn node_names() -> Vec<String> {
+    let mut out = Vec::new();
+    let Ok(r) = ipc::Message::new(fabric::NODES).call(FABRIC) else { return out };
+    let n = r.word(0) as usize;
+    let mut names = [0u8; 512];
+    let len = r.bytes_at(1 + n * fabric::NODE_WORDS, &mut names);
+    let mut it = names[..len].split(|&b| b == 0);
+    for _ in 0..n {
+        let name = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+        let _features = it.next();
+        out.push(String::from(name));
+    }
+    out
+}
+
+/// procd endpoint for a node: our own for the first entry, a proxy otherwise.
+fn procd_for(node: &str, is_self: bool) -> Option<(CapSlot, bool)> {
+    if is_self {
+        return Some((PROCD, false));
+    }
+    let q = alloc::format!("procd@{node}");
+    let r = ipc::Message::new(fabric::LOOKUP).bytes(q.as_bytes()).call(FABRIC).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    r.caps().first().map(|&c| (c, true))
+}
+
+fn run_cmd(con: &Console, rest: &str) {
+    let mut words: Vec<&str> = rest.split_whitespace().collect();
+    if words.is_empty() {
+        cprint!(con, "usage: run <program> [args...] [@node|@*]\r\n");
+        return;
+    }
+    let mut hint = "";
+    if let Some(last) = words.last()
+        && let Some(h) = last.strip_prefix('@')
+    {
+        hint = h;
+        words.pop();
+    }
+    let program = words[0];
+    let args = words[1..].join(" ");
+    let blob = alloc::format!("{program}\0{args}\0\0{hint}\0");
+    match ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).call(PROCD) {
+        Ok(r) if r.label() == 0 => {
+            let mut b = [0u8; 64];
+            let n = r.bytes_at(1, &mut b);
+            cprint!(con, "started {}:{} ({program})\r\n", core::str::from_utf8(&b[..n]).unwrap_or("?"), r.word(0));
+        }
+        Ok(r) => {
+            let mut b = [0u8; 300];
+            let n = r.bytes_at(0, &mut b);
+            cprint!(con, "run failed: {}\r\n", core::str::from_utf8(&b[..n]).unwrap_or("?"));
+        }
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
+    }
+}
+
+fn ps(con: &Console) {
+    let nodes = node_names();
+    let mut o = Out(con, String::new());
+    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} REASON\r\n", "NODE:PID", "STATE", "THR", "PROGRAM");
+    for (i, node) in nodes.iter().enumerate() {
+        let Some((ep, owned)) = procd_for(node, i == 0) else {
+            let _ = write!(o, "{node}: no procd\r\n");
+            continue;
+        };
+        if let Ok(r) = ipc::Message::new(procd::LIST).call(ep) {
+            if r.label() == fabric::PROXY_ERROR {
+                let _ = write!(o, "{node}: unreachable (fabric error {})\r\n", r.word(0));
+            } else {
+                let n = r.word(0) as usize;
+                let mut names = [0u8; 480];
+                let len = r.bytes_at(1 + n * 3, &mut names);
+                let mut it = names[..len].split(|&b| b == 0);
+                for k in 0..n {
+                    let base = 1 + k * 3;
+                    let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+                    let reason = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
+                    let state = match r.word(base + 1) {
+                        procd::STATE_RUNNING => "running",
+                        procd::STATE_EXITED => "exited",
+                        _ => "killed",
+                    };
+                    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} {}\r\n", alloc::format!("{node}:{}", r.word(base)), state, r.word(base + 2), label, reason);
+                }
+            }
+        }
+        if owned {
+            let _ = cap::delete(ep);
+        }
+    }
+}
+
+/// Parse `node:pid` (or bare pid for this node) into (node, is_self, pid).
+fn parse_target(spec: &str) -> Option<(String, bool, u64)> {
+    let nodes = node_names();
+    let me = nodes.first().cloned().unwrap_or_default();
+    match spec.split_once(':') {
+        Some((node, pid)) => Some((String::from(node), node == me, pid.parse().ok()?)),
+        None => Some((me, true, spec.parse().ok()?)),
+    }
+}
+
+fn kill_cmd(con: &Console, rest: &str) {
+    let Some((node, is_self, pid)) = parse_target(rest.trim()) else {
+        cprint!(con, "usage: kill <node:pid>\r\n");
+        return;
+    };
+    let Some((ep, owned)) = procd_for(&node, is_self) else {
+        cprint!(con, "no procd on {node}\r\n");
+        return;
+    };
+    match ipc::Message::new(procd::KILL).word(pid).call(ep) {
+        Ok(r) if r.label() == 0 => cprint!(con, "killed {node}:{pid}\r\n"),
+        Ok(r) if r.label() == fabric::PROXY_ERROR => cprint!(con, "{node} unreachable (fabric error {})\r\n", r.word(0)),
+        Ok(_) => cprint!(con, "{node}:{pid} is not a running process\r\n"),
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
+    }
+    if owned {
+        let _ = cap::delete(ep);
+    }
+}
+
+fn where_cmd(con: &Console, rest: &str) {
+    let Some((node, is_self, pid)) = parse_target(rest.trim()) else {
+        cprint!(con, "usage: where <node:pid>\r\n");
+        return;
+    };
+    let Some((ep, owned)) = procd_for(&node, is_self) else {
+        cprint!(con, "no procd on {node}\r\n");
+        return;
+    };
+    match ipc::Message::new(procd::WHERE).word(pid).call(ep) {
+        Ok(r) if r.label() == 0 => {
+            let mut b = [0u8; 300];
+            let n = r.bytes_at(1, &mut b);
+            let mut it = b[..n].split(|&x| x == 0);
+            let label = it.next().and_then(|x| core::str::from_utf8(x).ok()).unwrap_or("?");
+            let reason = it.next().and_then(|x| core::str::from_utf8(x).ok()).unwrap_or("?");
+            cprint!(con, "{node}:{pid} {label}\r\n  placed on {node} because: {reason}\r\n  moves so far: 0 (migration is stage 2f)\r\n");
+        }
+        Ok(_) => cprint!(con, "{node}:{pid}: unknown process\r\n"),
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
+    }
+    if owned {
+        let _ = cap::delete(ep);
+    }
+}
+
+fn feature_cmd(con: &Console, rest: &str) {
+    let (op, tag) = rest.split_once(' ').unwrap_or((rest, ""));
+    let label = match op {
+        "add" => fabric::FEATURE_ADD,
+        "del" | "remove" => fabric::FEATURE_DEL,
+        _ => {
+            cprint!(con, "usage: feature add|del <tag>\r\n");
+            return;
+        }
+    };
+    match ipc::Message::new(label).bytes(tag.trim().as_bytes()).call(FABRIC) {
+        Ok(r) if r.label() == 0 => cprint!(con, "features updated; see `nodes`\r\n"),
+        _ => cprint!(con, "usage: feature add|del <tag>\r\n"),
     }
 }
 
@@ -264,7 +437,7 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n  ps              every process on every node\r\n  kill <node:pid> end a process anywhere\r\n  where <node:pid>  why a process is where it is\r\n  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
         "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
             Ok(r) => {
@@ -285,6 +458,11 @@ fn run(con: &Console, cmd: &str) {
         "ping" => ping(con, rest),
         "nodes" => nodes(con),
         "services" => services(con),
+        "run" => run_cmd(con, rest),
+        "ps" => ps(con),
+        "kill" => kill_cmd(con, rest),
+        "where" => where_cmd(con, rest),
+        "feature" => feature_cmd(con, rest),
         "say" => say(con, rest),
         "hostname" => match ipc::Message::new(fabric::SET_NAME).bytes(rest.as_bytes()).call(FABRIC) {
             Ok(r) if r.label() == 0 => cprint!(con, "this node is now {rest}\r\n"),

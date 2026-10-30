@@ -167,6 +167,11 @@ pub fn exit_current() {
             make_ready(&caller);
             sched = SCHED.lock();
         }
+        if let Some(p) = &cur.process {
+            drop(sched);
+            p.on_thread_dead();
+            sched = SCHED.lock();
+        }
         sched.reaper.push(cur);
     }
     sched.need_resched = true;
@@ -255,6 +260,26 @@ pub fn start() -> ! {
         switch_to(&mut sched, next)
     };
     enter_frame(frame)
+}
+
+/// Kill a thread that is not the current one: mark it dead, wake its caller, account it.
+/// Queues that still hold it skip dead entries when they pop.
+pub fn kill_thread(t: &Arc<Thread>) {
+    {
+        let mut s = t.sched.lock();
+        if s.state == ThreadState::Dead {
+            return;
+        }
+        s.state = ThreadState::Dead;
+    }
+    if let Some(caller) = t.reply_to.lock().take() {
+        caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
+        make_ready(&caller);
+    }
+    *t.blocked_on.lock() = None;
+    if let Some(p) = &t.process {
+        p.on_thread_dead();
+    }
 }
 
 /// Snapshot for diagnostics: (name, state, priority) per known thread.

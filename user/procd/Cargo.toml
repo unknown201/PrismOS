@@ -1,0 +1,19 @@
+[package]
+name = "procd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS process manager: spawning from the ramdisk, manifests, placement, process table"
+
+[[bin]]
+name = "procd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-elf.workspace = true
+prism-tar.workspace = true
+spin.workspace = true

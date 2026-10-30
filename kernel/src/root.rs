@@ -110,6 +110,10 @@ pub fn create(info: &BootInfo) -> Arc<Process> {
             ramdisk_len: rd.len as u64,
             ramdisk_frames: rd_frames as u64,
             memory_pool_frames: pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64,
+            args_len: 0,
+            args: [0; 128],
+            node_len: 0,
+            node: [0; 32],
         };
         // SAFETY: fresh page, large enough for InitInfo.
         unsafe { info_frame.virt().as_mut_ptr::<ProgramInfo>().write(init_info) };

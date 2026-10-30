@@ -15,6 +15,22 @@ pub fn process_set_name(process: CapSlot, name: &str) -> Result<()> {
     check(syscall3(Syscall::ProcSetName, process as u64, name.as_ptr() as u64, name.len() as u64)).map(|_| ())
 }
 
+/// Destroy another process: kills its threads and drops its capability table.
+pub fn process_destroy(process: CapSlot) -> Result<u64> {
+    check(syscall1(Syscall::ProcDestroy, process as u64))
+}
+
+/// Signal `ntf` with `bits` when the process's last thread dies.
+pub fn process_set_exit_notification(process: CapSlot, ntf: CapSlot, bits: u64) -> Result<()> {
+    check(syscall3(Syscall::ProcSetExitNotification, process as u64, ntf as u64, bits)).map(|_| ())
+}
+
+/// (live threads, mapped pages) of a process.
+pub fn process_info(process: CapSlot) -> Result<(u64, u64)> {
+    let (r, pages) = syscall1_2(Syscall::ProcGetInfo, process as u64);
+    check(r).map(|threads| (threads, pages))
+}
+
 /// Create a suspended thread in `process` (0 = self). `ipc_frame` must be a single
 /// writable frame the kernel maps as the thread's IPC page.
 pub fn create(process: CapSlot, entry: u64, stack_top: u64, arg: u64, ipc_frame: CapSlot) -> Result<CapSlot> {

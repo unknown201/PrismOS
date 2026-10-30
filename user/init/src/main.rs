@@ -92,6 +92,22 @@ fn main(_arg: u64) {
         }
     }
 
+    let procd_ep = ipc::endpoint_create().expect("procd endpoint");
+    let procd = spawn(
+        &archive,
+        "procd",
+        &info.framebuffer,
+        &[
+            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+            Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+            // procd publishes a SEND copy of its own endpoint, so it needs SEND too.
+            Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+            Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+            Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        ],
+    );
+    dprintln!("init: procd started (process cap {procd})");
+
     let shell = spawn(
         &archive,
         "shell",
@@ -101,6 +117,7 @@ fn main(_arg: u64) {
             Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
             Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
             Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+            Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: shell started (process cap {shell})");
@@ -162,6 +179,10 @@ fn spawn(archive: &prism_tar::Archive, name: &str, fb: &FramebufferInfo, grants:
         ramdisk_len: 0,
         ramdisk_frames: 0,
         memory_pool_frames: 0,
+        args_len: 0,
+        args: [0; 128],
+        node_len: 0,
+        node: [0; 32],
     };
     // SAFETY: fresh writable page large enough for ProgramInfo.
     unsafe { (info_va as *mut ProgramInfo).write(pi) };

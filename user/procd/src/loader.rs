@@ -1,0 +1,96 @@
+//! Spawn a program from the ramdisk into a fresh process (moved here from `init`).
+
+use alloc::string::String;
+
+use prism_abi::{
+    CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, slots,
+};
+use prism_rt::{cap, mem, thread};
+
+pub struct Grant(pub CapSlot, pub CapSlot, pub Rights);
+
+pub struct SpawnSpec<'a> {
+    pub binary: &'a str,
+    pub args: &'a str,
+    pub node: &'a str,
+    pub framebuffer: FramebufferInfo,
+    pub grants: &'a [Grant],
+}
+
+/// Returns our capability to the new process, or an error message.
+pub fn spawn(archive: &prism_tar::Archive, spec: &SpawnSpec) -> Result<CapSlot, String> {
+    let entry = archive
+        .find(spec.binary)
+        .ok_or_else(|| alloc::format!("{} is not in the ramdisk", spec.binary))?;
+    let elf = prism_elf::Elf::parse(entry.data).map_err(|e| alloc::format!("{}: {e:?}", spec.binary))?;
+    let pages = elf.page_count();
+
+    let (image, image_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("image frames: {e:?}"))?;
+    // SAFETY: `pages` writable pages were just mapped at image_va.
+    let image_bytes = unsafe { core::slice::from_raw_parts_mut(image_va as *mut u8, (pages * PAGE_SIZE) as usize) };
+    let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
+    let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
+
+    let process = thread::process_create(ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let _ = thread::process_set_name(process, spec.binary);
+    for page in 0..pages {
+        let (r, w, x) = elf.page_perms(page);
+        let mut rights = Rights::empty();
+        if r {
+            rights |= Rights::READ;
+        }
+        if w {
+            rights |= Rights::WRITE;
+        }
+        if x {
+            rights |= Rights::EXEC;
+        }
+        mem::map_into(process, image, load_base + page * PAGE_SIZE, rights, page, 1)
+            .map_err(|e| alloc::format!("map image: {e:?}"))?;
+    }
+    let _ = mem::unmap_from(0, image_va, pages);
+
+    let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
+    let stack = mem::alloc_frames(stack_pages).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
+        .map_err(|e| alloc::format!("map stack: {e:?}"))?;
+
+    let (info_frame, info_va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("info page: {e:?}"))?;
+    let mut pi = ProgramInfo {
+        magic: PROGRAM_INFO_MAGIC,
+        framebuffer: spec.framebuffer,
+        ramdisk_len: 0,
+        ramdisk_frames: 0,
+        memory_pool_frames: 0,
+        args_len: 0,
+        args: [0; 128],
+        node_len: 0,
+        node: [0; 32],
+    };
+    let a = spec.args.as_bytes();
+    let n = a.len().min(128);
+    pi.args[..n].copy_from_slice(&a[..n]);
+    pi.args_len = n as u32;
+    let nb = spec.node.as_bytes();
+    let n = nb.len().min(32);
+    pi.node[..n].copy_from_slice(&nb[..n]);
+    pi.node_len = n as u32;
+    // SAFETY: fresh writable page large enough for ProgramInfo.
+    unsafe { (info_va as *mut ProgramInfo).write(pi) };
+    let _ = mem::unmap_from(0, info_va, 1);
+    mem::map_into(process, info_frame, PROGRAM_INFO_ADDR, Rights::READ, 0, 1)
+        .map_err(|e| alloc::format!("map info: {e:?}"))?;
+
+    cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
+    for Grant(src, dst, rights) in spec.grants {
+        cap::copy(process, *src, *dst, *rights).map_err(|e| alloc::format!("grant {src}->{dst}: {e:?}"))?;
+    }
+
+    let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
+    let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame)
+        .map_err(|e| alloc::format!("thread: {e:?}"))?;
+    thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
+    let _ = cap::delete(t);
+    Ok(process)
+}

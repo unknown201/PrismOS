@@ -1,0 +1,19 @@
+# Two-component test program (spec Section 3.7). `run infer` places the gpu component on
+# the node advertising the `gpu` feature (`feature add gpu` on that node's console) and the
+# compute component wherever the score is best, which spreads it to the other node.
+[program]
+name = "infer"
+
+[[component]]
+name = "gpu"
+binary = "hello"
+args = "--loop gpu-component"
+requires = ["gpu"]
+placement = "fixed"
+
+[[component]]
+name = "compute"
+binary = "hello"
+args = "--loop compute-component"
+placement = "auto"
+movable = true

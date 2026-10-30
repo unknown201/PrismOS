@@ -58,6 +58,11 @@ pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|phys| (phys, count))
 }
 
+/// Frames still available in this process's memory pool.
+pub fn pool_remaining() -> Result<u64> {
+    check(syscall1(Syscall::PoolInfo, slots::MEMORY_POOL as u64))
+}
+
 /// Wrap an MMIO range (e.g. a PCI BAR) as a DeviceMemory capability. Needs IRQ_CONTROL.
 pub fn devmem_create(phys: u64, pages: u64) -> Result<CapSlot> {
     check(syscall3(Syscall::DevMemCreate, slots::IRQ_CONTROL as u64, phys, pages)).map(|v| v as CapSlot)

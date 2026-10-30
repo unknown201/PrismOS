@@ -2,7 +2,7 @@
 //! (spec Section 3.5, ADR-012, ADR-014). Stages 2b and 2c.
 //!
 //! Wire protocol on UDP port 7700, little-endian, "PRSM" + type byte:
-//!   HELLO   1  id:u64 boot:u64 uptime_ms:u64 name:lstr nsvc:u8 (svc:lstr)*     broadcast, 500 ms
+//!   HELLO   1  id:u64 boot:u64 uptime_ms:u64 name:lstr nsvc:u8 (svc:lstr)* free_mib:u64 cpus:u8 nfeat:u8 (feat:lstr)*
 //!   PING    2  id:u64 ts_us:u64                                               unicast per peer
 //!   PONG    3  id:u64 ts_us:u64                                               echo of PING
 //!   REQUEST 4  id:u64 req:u64 svc:lstr label:u64 len:u16 data:[u64; len]      proxy -> owner
@@ -45,7 +45,7 @@ const T_REQUEST: u8 = 4;
 const T_REPLY: u8 = 5;
 
 const REQUEST_TRIES: u32 = 3;
-const REQUEST_TIMEOUT_MS: u64 = 400;
+const REQUEST_TIMEOUT_MS: u64 = 1000;
 const WORKERS: usize = 2;
 const REPLAY_CACHE: usize = 32;
 
@@ -59,6 +59,9 @@ struct Peer {
     last_seen: u64,
     rtt_us: Option<u64>,
     services: Vec<String>,
+    free_mib: u64,
+    cpus: u8,
+    features: Vec<String>,
 }
 
 /// A reply received for a proxy's outstanding request.
@@ -106,6 +109,13 @@ struct State {
     work: VecDeque<InboundRequest>,
     /// Recent replies by (origin, req) so a retransmitted request is answered, not re-run.
     replay: VecDeque<(u64, u64, Vec<u8>)>,
+    /// Requests queued or executing right now; a retransmission of one is dropped because
+    /// its reply is on the way.
+    inflight: Vec<(u64, u64)>,
+    /// Feature tags this node advertises (`gpu`, `avx2`, ...), set by the operator for
+    /// now and by device discovery later.
+    features: Vec<String>,
+    free_mib: u64,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -119,6 +129,9 @@ static STATE: Mutex<State> = Mutex::new(State {
     next_req: 1,
     work: VecDeque::new(),
     replay: VecDeque::new(),
+    inflight: Vec::new(),
+    features: Vec::new(),
+    free_mib: 0,
 });
 static WORK_NTF: Mutex<CapSlot> = Mutex::new(0);
 
@@ -220,6 +233,13 @@ fn send_hello(st: &State) {
     for (name, _) in st.registry.iter().take(n) {
         w.lstr(name);
     }
+    w.u64(st.free_mib);
+    w.u8(1); // one CPU until SMP lands
+    let nf = st.features.len().min(fabric::MAX_FEATURES);
+    w.u8(nf as u8);
+    for f in st.features.iter().take(nf) {
+        w.lstr(f);
+    }
     udp_send(BROADCAST, &w.0);
 }
 
@@ -252,6 +272,15 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                     services.push(s);
                 }
             }
+            let free_mib = r.u64().unwrap_or(0);
+            let cpus = r.u8().unwrap_or(1);
+            let nfeat = r.u8().unwrap_or(0) as usize;
+            let mut features = Vec::new();
+            for _ in 0..nfeat.min(fabric::MAX_FEATURES) {
+                if let Some(f) = r.lstr() {
+                    features.push(f);
+                }
+            }
             match st.peers.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if p.boot != boot {
@@ -264,6 +293,9 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                     p.uptime_ms = uptime;
                     p.last_seen = now;
                     p.services = services;
+                    p.free_mib = free_mib;
+                    p.cpus = cpus;
+                    p.features = features;
                 }
                 None => {
                     dprintln!("fabric: node {} joined from {} ({} services)", name, ipv4_str(src_ip), services.len());
@@ -276,6 +308,9 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                         last_seen: now,
                         rtt_us: None,
                         services,
+                        free_mib,
+                        cpus,
+                        features,
                     });
                     send_ping(st, src_ip);
                 }
@@ -306,6 +341,10 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                 udp_send(src_ip, bytes);
                 return;
             }
+            if st.inflight.contains(&(id, req)) {
+                return; // still executing; the reply will go out when it finishes
+            }
+            st.inflight.push((id, req));
             st.work.push_back(InboundRequest {
                 origin_id: id,
                 origin_ip: src_ip,
@@ -353,6 +392,7 @@ fn on_tick(st: &mut State) {
         dprintln!("fabric: node {n} left");
     }
     st.peers.retain(|p| now.saturating_sub(p.last_seen) <= GONE_MS);
+    st.free_mib = prism_rt::mem::pool_remaining().unwrap_or(0) * 4 / 1024;
     send_hello(st);
     let ips: Vec<u32> = st.peers.iter().map(|p| p.ip).collect();
     for ip in ips {
@@ -427,6 +467,7 @@ extern "C" fn worker_thread(ntf: u64) -> ! {
         w.words(&data);
         udp_send(job.origin_ip, &w.0);
         let mut st = STATE.lock();
+        st.inflight.retain(|x| *x != (job.origin_id, job.req));
         st.replay.push_back((job.origin_id, job.req, w.0));
         while st.replay.len() > REPLAY_CACHE {
             st.replay.pop_front();
@@ -594,8 +635,10 @@ fn serve(ep: CapSlot) -> ! {
                 let count = if only_self { 1 } else { 1 + st.peers.len().min(fabric::MAX_NODES - 1) };
                 m = m.word(count as u64);
                 let mut names: Vec<u8> = Vec::new();
-                m = m.word(st.id).word(st.ip as u64).word(0).word(now).word(0);
+                m = m.word(st.id).word(st.ip as u64).word(0).word(now).word(0).word(st.free_mib).word(1);
                 names.extend_from_slice(st.name.as_bytes());
+                names.push(0);
+                names.extend_from_slice(st.features.join(",").as_bytes());
                 names.push(0);
                 if !only_self {
                     for p in st.peers.iter().take(fabric::MAX_NODES - 1) {
@@ -604,8 +647,12 @@ fn serve(ep: CapSlot) -> ! {
                             .word(p.ip as u64)
                             .word(p.rtt_us.unwrap_or(u64::MAX))
                             .word(p.uptime_ms + now.saturating_sub(p.last_seen))
-                            .word(now.saturating_sub(p.last_seen));
+                            .word(now.saturating_sub(p.last_seen))
+                            .word(p.free_mib)
+                            .word(p.cpus as u64);
                         names.extend_from_slice(p.name.as_bytes());
+                        names.push(0);
+                        names.extend_from_slice(p.features.join(",").as_bytes());
                         names.push(0);
                     }
                 }
@@ -677,6 +724,20 @@ fn serve(ep: CapSlot) -> ! {
                 match result {
                     Some(c) => ipc::Message::new(0).cap(c),
                     None => ipc::Message::new(1),
+                }
+            }
+            fabric::FEATURE_ADD | fabric::FEATURE_DEL => {
+                let n = msg.bytes_at(0, &mut scratch).min(MAX_NAME);
+                let tag = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                let mut st = STATE.lock();
+                if tag.is_empty() || tag.contains(',') {
+                    ipc::Message::new(1)
+                } else {
+                    st.features.retain(|f| f != tag);
+                    if msg.label() == fabric::FEATURE_ADD && st.features.len() < fabric::MAX_FEATURES {
+                        st.features.push(String::from(tag));
+                    }
+                    ipc::Message::new(0)
                 }
             }
             fabric::SERVICES => {

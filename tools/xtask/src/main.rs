@@ -17,7 +17,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -153,6 +153,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
         let bin = build_target_pkg(root, prog, opts);
         let data = fs::read(&bin).expect("read user binary");
         tar.add_file(prog, &data);
+    }
+    // Manifests ride along next to the binaries they describe (spec Section 3.7).
+    if let Ok(dir) = fs::read_dir(root.join("user").join("manifests")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.extension().is_some_and(|e| e == "toml") {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&name, &fs::read(&path).expect("read manifest"));
+            }
+        }
     }
     let initrd = out.join("initrd.tar");
     fs::write(&initrd, tar.finish()).expect("write initrd");

@@ -66,6 +66,8 @@ pub enum Syscall {
     MemUnmap = 22,
     /// (frame) -> (phys, frames) for DeviceMemory/Frame introspection
     MemInfo = 23,
+    /// (pool) -> remaining frames
+    PoolInfo = 24,
 
     // Processes and threads
     /// (flags) -> Process cap
@@ -81,6 +83,10 @@ pub enum Syscall {
     ProcSetSupervisor = 35,
     /// (process | 0 = self, ptr, len): name used in kernel diagnostics
     ProcSetName = 36,
+    /// (process, notification, bits): signalled when the process's last thread dies
+    ProcSetExitNotification = 37,
+    /// (process) -> live threads; rdx = mapped pages
+    ProcGetInfo = 38,
 
     // IPC
     /// () -> Endpoint cap
@@ -137,6 +143,7 @@ impl Syscall {
             21 => MemMap,
             22 => MemUnmap,
             23 => MemInfo,
+            24 => PoolInfo,
             30 => ProcCreate,
             31 => ProcDestroy,
             32 => ThreadCreate,
@@ -144,6 +151,8 @@ impl Syscall {
             34 => ThreadSetPriority,
             35 => ProcSetSupervisor,
             36 => ProcSetName,
+            37 => ProcSetExitNotification,
+            38 => ProcGetInfo,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -384,6 +393,21 @@ pub struct ProgramInfo {
     pub ramdisk_len: u64,
     pub ramdisk_frames: u64,
     pub memory_pool_frames: u64,
+    /// Command line handed to the program by `procd` (NUL-padded).
+    pub args_len: u32,
+    pub args: [u8; 128],
+    /// Name of the node this process runs on (NUL-padded).
+    pub node_len: u32,
+    pub node: [u8; 32],
+}
+
+impl ProgramInfo {
+    pub fn args(&self) -> &str {
+        core::str::from_utf8(&self.args[..(self.args_len as usize).min(128)]).unwrap_or("")
+    }
+    pub fn node(&self) -> &str {
+        core::str::from_utf8(&self.node[..(self.node_len as usize).min(32)]).unwrap_or("")
+    }
 }
 
 impl ProgramInfo {
@@ -446,6 +470,14 @@ pub mod fabric {
     pub const LOOKUP: u64 = 6;
     /// Reply: data[0] = n, then a byte payload of n entries `name@node` NUL-terminated.
     pub const SERVICES: u64 = 7;
+    /// Request: bytes = feature tag to advertise for this node (e.g. `gpu`).
+    pub const FEATURE_ADD: u64 = 8;
+    /// Request: bytes = feature tag to stop advertising.
+    pub const FEATURE_DEL: u64 = 9;
+    /// Words per node entry in a NODES reply: id, ipv4, rtt_us, uptime_ms, ago_ms,
+    /// free_mib, cpus. The byte payload holds `name\0features\0` per node, in order.
+    pub const NODE_WORDS: usize = 7;
+    pub const MAX_FEATURES: usize = 8;
     pub const MAX_NAME: usize = 32;
     pub const MAX_NODES: usize = 16;
     pub const MAX_SERVICES_PER_NODE: usize = 8;
@@ -457,6 +489,27 @@ pub mod fabric {
     pub const ERR_NO_SERVICE: u64 = 2;
     pub const ERR_CALL_FAILED: u64 = 3;
     pub const ERR_NODE_GONE: u64 = 4;
+}
+
+/// Process manager protocol (`procd`, spec Sections 3.5 to 3.7).
+pub mod procd {
+    /// Request: bytes = `program\0args\0console_ref\0node_hint\0` where `node_hint` is a
+    /// node name, `*` for any, or empty for the launching node. Reply label 0: data[0] = pid,
+    /// bytes = `node` the first component landed on; label 1: bytes = error text.
+    pub const RUN: u64 = 1;
+    /// Internal, node to node: start one component here. bytes =
+    /// `binary\0args\0console_ref\0program\0component\0reason\0`. Reply label 0: data[0] = pid.
+    pub const SPAWN: u64 = 2;
+    /// Reply: data[0] = n; per process 3 words: pid, state (0 running, 1 exited), threads;
+    /// bytes = `program/component\0reason\0` per process.
+    pub const LIST: u64 = 3;
+    /// Request: data[0] = pid (local). Reply label 0 ok, 1 not found.
+    pub const KILL: u64 = 4;
+    /// Request: data[0] = pid (local). Reply label 0: bytes = `program/component\0reason\0`.
+    pub const WHERE: u64 = 5;
+    pub const STATE_RUNNING: u64 = 0;
+    pub const STATE_EXITED: u64 = 1;
+    pub const STATE_KILLED: u64 = 2;
 }
 
 /// Console service protocol (user space, but shared by every client).

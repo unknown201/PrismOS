@@ -66,7 +66,7 @@ fn park_on_endpoint(t: &Arc<Thread>, ep: &Arc<Endpoint>, state: ThreadState) {
 /// `send`/`call`: deliver to a waiting receiver or block until one arrives.
 pub fn send(cur: &Arc<Thread>, ep: &Arc<Endpoint>, cap: &Capability, want_reply: bool) -> Outcome {
     let grant = cap.rights.contains(Rights::GRANT);
-    let receiver = ep.receivers.lock().pop_front();
+    let receiver = pop_live(&mut ep.receivers.lock(), ThreadState::BlockedRecv);
     match receiver {
         Some(rx) => {
             transfer(cur, &rx, cap.badge, grant);
@@ -95,6 +95,17 @@ pub fn send(cur: &Arc<Thread>, ep: &Arc<Endpoint>, cap: &Capability, want_reply:
     }
 }
 
+/// Pop the first waiter that is still blocked in `state`; dead or already-woken threads
+/// left behind by `ProcDestroy` are dropped.
+fn pop_live(q: &mut alloc::collections::VecDeque<Arc<Thread>>, state: ThreadState) -> Option<Arc<Thread>> {
+    while let Some(t) = q.pop_front() {
+        if t.state() == state {
+            return Some(t);
+        }
+    }
+    None
+}
+
 /// Badge/grant of senders parked on endpoints, keyed by thread id. Small and short-lived.
 static PENDING_SEND: spin::Mutex<alloc::vec::Vec<(u64, u64, bool)>> = spin::Mutex::new(alloc::vec::Vec::new());
 
@@ -110,7 +121,7 @@ fn take_pending(tid: u64) -> (u64, bool) {
 
 /// `recv`: take a waiting sender's message or block.
 pub fn recv(cur: &Arc<Thread>, ep: &Arc<Endpoint>) -> Outcome {
-    let sender = ep.senders.lock().pop_front();
+    let sender = pop_live(&mut ep.senders.lock(), ThreadState::BlockedSend);
     match sender {
         Some(tx) => {
             let (badge, grant) = take_pending(tx.tid);
@@ -147,7 +158,7 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
 
 pub fn notification_signal(ntf: &Arc<Notification>, bits: u64) {
     ntf.word.fetch_or(bits, core::sync::atomic::Ordering::Relaxed);
-    let waiter = ntf.waiters.lock().pop_front();
+    let waiter = pop_live(&mut ntf.waiters.lock(), ThreadState::BlockedNotification);
     if let Some(w) = waiter {
         let word = ntf.word.swap(0, core::sync::atomic::Ordering::Relaxed);
         *w.blocked_on.lock() = None;

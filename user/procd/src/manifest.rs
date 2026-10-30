@@ -1,0 +1,152 @@
+//! Application manifests (spec Section 3.7): the subset of TOML we need, parsed by hand.
+//! Supported: `[program]`, `[[component]]`, `key = "string"`, `key = ["a", "b"]`,
+//! `key = true|false`, `key = 123`, `#` comments. Anything else is ignored.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Placement {
+    Fixed,
+    Hint,
+    Auto,
+}
+
+#[derive(Clone, Debug)]
+pub struct Component {
+    pub name: String,
+    pub binary: String,
+    pub args: String,
+    pub requires: Vec<String>,
+    pub prefer: Vec<String>,
+    pub placement: Placement,
+    pub movable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct Manifest {
+    pub name: String,
+    pub components: Vec<Component>,
+}
+
+impl Manifest {
+    /// A program without a manifest: one auto-placed component running the binary.
+    pub fn single(program: &str, args: &str) -> Manifest {
+        Manifest {
+            name: String::from(program),
+            components: alloc::vec![Component {
+                name: String::from(program),
+                binary: String::from(program),
+                args: String::from(args),
+                requires: Vec::new(),
+                prefer: Vec::new(),
+                placement: Placement::Auto,
+                movable: true,
+            }],
+        }
+    }
+
+    pub fn parse(program: &str, text: &str) -> Result<Manifest, String> {
+        let mut m = Manifest {
+            name: String::from(program),
+            components: Vec::new(),
+        };
+        #[derive(PartialEq)]
+        enum Section {
+            None,
+            Program,
+            Component,
+            Other,
+        }
+        let mut section = Section::None;
+        for (lineno, raw) in text.lines().enumerate() {
+            let line = raw.split('#').next().unwrap_or("").trim();
+            if line.is_empty() {
+                continue;
+            }
+            if let Some(h) = line.strip_prefix("[[").and_then(|l| l.strip_suffix("]]")) {
+                section = if h.trim() == "component" {
+                    m.components.push(Component {
+                        name: String::new(),
+                        binary: String::new(),
+                        args: String::new(),
+                        requires: Vec::new(),
+                        prefer: Vec::new(),
+                        placement: Placement::Auto,
+                        movable: true,
+                    });
+                    Section::Component
+                } else {
+                    Section::Other
+                };
+                continue;
+            }
+            if let Some(h) = line.strip_prefix('[').and_then(|l| l.strip_suffix(']')) {
+                section = if h.trim() == "program" { Section::Program } else { Section::Other };
+                continue;
+            }
+            let Some((key, value)) = line.split_once('=') else {
+                return Err(alloc::format!("line {}: expected key = value", lineno + 1));
+            };
+            let key = key.trim();
+            let value = value.trim();
+            match section {
+                Section::Program => {
+                    if key == "name" {
+                        m.name = parse_string(value).unwrap_or_else(|| String::from(program));
+                    }
+                }
+                Section::Component => {
+                    let c = m.components.last_mut().unwrap();
+                    match key {
+                        "name" => c.name = parse_string(value).unwrap_or_default(),
+                        "binary" => c.binary = parse_string(value).unwrap_or_default(),
+                        "args" => c.args = parse_string(value).unwrap_or_default(),
+                        "requires" => c.requires = parse_array(value),
+                        "prefer" => c.prefer = parse_array(value),
+                        "movable" => c.movable = value == "true",
+                        "placement" => {
+                            c.placement = match parse_string(value).as_deref() {
+                                Some("fixed") => Placement::Fixed,
+                                Some("hint") => Placement::Hint,
+                                Some("auto") | None => Placement::Auto,
+                                Some(other) => return Err(alloc::format!("line {}: unknown placement {other}", lineno + 1)),
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        if m.components.is_empty() {
+            return Err(String::from("manifest declares no components"));
+        }
+        for c in &mut m.components {
+            if c.binary.is_empty() {
+                c.binary = c.name.clone();
+            }
+            if c.name.is_empty() {
+                return Err(String::from("component without a name"));
+            }
+            if c.placement == Placement::Fixed {
+                c.movable = false;
+            }
+        }
+        Ok(m)
+    }
+}
+
+fn parse_string(v: &str) -> Option<String> {
+    let v = v.trim();
+    let inner = v.strip_prefix('"')?.strip_suffix('"')?;
+    Some(String::from(inner))
+}
+
+fn parse_array(v: &str) -> Vec<String> {
+    let v = v.trim();
+    let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        return Vec::new();
+    };
+    inner.split(',').filter_map(parse_string).filter(|s| !s.is_empty()).collect()
+}
