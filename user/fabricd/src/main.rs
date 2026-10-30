@@ -1,23 +1,29 @@
-//! `fabricd`: cluster membership and latency (spec Section 3.5, ADR-014). Stage 2b.
+//! `fabricd`: cluster membership, latency, name service and remote endpoints
+//! (spec Section 3.5, ADR-012, ADR-014). Stages 2b and 2c.
 //!
-//! Wire protocol on UDP port 7700, little-endian:
-//!   HELLO  "PRSM" 1  id:u64 boot:u64 uptime_ms:u64 name_len:u8 name   (broadcast, 500 ms)
-//!   PING   "PRSM" 2  id:u64 ts:u64                                    (unicast to each peer)
-//!   PONG   "PRSM" 3  id:u64 ts:u64                                    (echo of PING)
-//! A peer is gone after 1500 ms without a HELLO.
+//! Wire protocol on UDP port 7700, little-endian, "PRSM" + type byte:
+//!   HELLO   1  id:u64 boot:u64 uptime_ms:u64 name:lstr nsvc:u8 (svc:lstr)*     broadcast, 500 ms
+//!   PING    2  id:u64 ts_us:u64                                               unicast per peer
+//!   PONG    3  id:u64 ts_us:u64                                               echo of PING
+//!   REQUEST 4  id:u64 req:u64 svc:lstr label:u64 len:u16 data:[u64; len]      proxy -> owner
+//!   REPLY   5  id:u64 req:u64 status:u8 label:u64 len:u16 data:[u64; len]     owner -> proxy
+//! `lstr` is a length byte followed by bytes. A peer is gone after 1500 ms without a HELLO.
 //!
-//! Threads: the fabric loop (timers + datagrams on one notification) and the server loop
-//! answering `prism_abi::fabric` requests from shells and, later, other services.
+//! Threads: the fabric loop (timers + datagrams), one proxy thread per remote
+//! (node, service) created on first lookup, a small pool of workers that execute inbound
+//! REQUESTs against local services, and the server loop for `prism_abi::fabric`.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use prism_abi::fabric::{self, MAX_NAME};
+use prism_abi::fabric::{self, MAX_NAME, MAX_PROXY_WORDS};
 use prism_abi::net::{self, FABRIC_PORT};
 use prism_abi::{CapSlot, Rights, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
@@ -35,6 +41,13 @@ const MAGIC: &[u8; 4] = b"PRSM";
 const T_HELLO: u8 = 1;
 const T_PING: u8 = 2;
 const T_PONG: u8 = 3;
+const T_REQUEST: u8 = 4;
+const T_REPLY: u8 = 5;
+
+const REQUEST_TRIES: u32 = 3;
+const REQUEST_TIMEOUT_MS: u64 = 400;
+const WORKERS: usize = 2;
+const REPLAY_CACHE: usize = 32;
 
 #[derive(Clone)]
 struct Peer {
@@ -44,8 +57,40 @@ struct Peer {
     name: String,
     uptime_ms: u64,
     last_seen: u64,
-    /// Smoothed round trip in microseconds; None until the first PONG.
     rtt_us: Option<u64>,
+    services: Vec<String>,
+}
+
+/// A reply received for a proxy's outstanding request.
+struct ReplyMsg {
+    req: u64,
+    status: u8,
+    label: u64,
+    data: Vec<u64>,
+}
+
+/// One remote (node, service) pair, served by its own thread on its own endpoint.
+struct Proxy {
+    node_id: u64,
+    service: String,
+    /// Endpoint handed out to clients (we hold RECV, they get SEND copies).
+    ep: CapSlot,
+    /// Signalled by the fabric thread on reply (bit 1) or by a timer (bit 2).
+    ntf: CapSlot,
+    reply: Mutex<Option<ReplyMsg>>,
+    outstanding: Mutex<u64>,
+}
+
+const PBIT_REPLY: u64 = 1 << 1;
+const PBIT_TIMEOUT: u64 = 1 << 2;
+
+struct InboundRequest {
+    origin_id: u64,
+    origin_ip: u32,
+    req: u64,
+    service: String,
+    label: u64,
+    data: Vec<u64>,
 }
 
 struct State {
@@ -54,6 +99,13 @@ struct State {
     name: String,
     ip: u32,
     peers: Vec<Peer>,
+    /// Local services: name -> SEND cap to the real endpoint.
+    registry: Vec<(String, CapSlot)>,
+    proxies: Vec<Arc<Proxy>>,
+    next_req: u64,
+    work: VecDeque<InboundRequest>,
+    /// Recent replies by (origin, req) so a retransmitted request is answered, not re-run.
+    replay: VecDeque<(u64, u64, Vec<u8>)>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -62,16 +114,81 @@ static STATE: Mutex<State> = Mutex::new(State {
     name: String::new(),
     ip: 0,
     peers: Vec::new(),
+    registry: Vec::new(),
+    proxies: Vec::new(),
+    next_req: 1,
+    work: VecDeque::new(),
+    replay: VecDeque::new(),
 });
+static WORK_NTF: Mutex<CapSlot> = Mutex::new(0);
 
 // --- wire helpers ----------------------------------------------------------------------------
 
-fn put_u64(v: &mut Vec<u8>, x: u64) {
-    v.extend_from_slice(&x.to_le_bytes());
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn new(kind: u8, id: u64) -> Self {
+        let mut v = Vec::with_capacity(96);
+        v.extend_from_slice(MAGIC);
+        v.push(kind);
+        v.extend_from_slice(&id.to_le_bytes());
+        Writer(v)
+    }
+    fn u8(&mut self, x: u8) {
+        self.0.push(x);
+    }
+    fn u16(&mut self, x: u16) {
+        self.0.extend_from_slice(&x.to_le_bytes());
+    }
+    fn u64(&mut self, x: u64) {
+        self.0.extend_from_slice(&x.to_le_bytes());
+    }
+    fn lstr(&mut self, s: &str) {
+        let b = &s.as_bytes()[..s.len().min(MAX_NAME)];
+        self.0.push(b.len() as u8);
+        self.0.extend_from_slice(b);
+    }
+    fn words(&mut self, w: &[u64]) {
+        let n = w.len().min(MAX_PROXY_WORDS);
+        self.u16(n as u16);
+        for x in &w[..n] {
+            self.u64(*x);
+        }
+    }
 }
 
-fn get_u64(b: &[u8], off: usize) -> Option<u64> {
-    b.get(off..off + 8).map(|s| u64::from_le_bytes(s.try_into().unwrap()))
+struct Reader<'a>(&'a [u8], usize);
+
+impl Reader<'_> {
+    fn u8(&mut self) -> Option<u8> {
+        let v = *self.0.get(self.1)?;
+        self.1 += 1;
+        Some(v)
+    }
+    fn u16(&mut self) -> Option<u16> {
+        let s = self.0.get(self.1..self.1 + 2)?;
+        self.1 += 2;
+        Some(u16::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn u64(&mut self) -> Option<u64> {
+        let s = self.0.get(self.1..self.1 + 8)?;
+        self.1 += 8;
+        Some(u64::from_le_bytes(s.try_into().unwrap()))
+    }
+    fn lstr(&mut self) -> Option<String> {
+        let n = self.u8()? as usize;
+        let s = self.0.get(self.1..self.1 + n)?;
+        self.1 += n;
+        Some(String::from(core::str::from_utf8(s).ok()?))
+    }
+    fn words(&mut self) -> Option<Vec<u64>> {
+        let n = (self.u16()? as usize).min(MAX_PROXY_WORDS);
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.u64()?);
+        }
+        Some(v)
+    }
 }
 
 fn udp_send(ip: u32, payload: &[u8]) {
@@ -83,10 +200,7 @@ fn udp_send(ip: u32, payload: &[u8]) {
 }
 
 fn refresh_ip() -> u32 {
-    ipc::Message::new(net::INFO)
-        .call(NET)
-        .map(|r| r.word(1) as u32)
-        .unwrap_or(0)
+    ipc::Message::new(net::INFO).call(NET).map(|r| r.word(1) as u32).unwrap_or(0)
 }
 
 fn ipv4_str(ip: u32) -> String {
@@ -94,28 +208,25 @@ fn ipv4_str(ip: u32) -> String {
     alloc::format!("{}.{}.{}.{}", b[0], b[1], b[2], b[3])
 }
 
-// --- fabric loop -------------------------------------------------------------------------------
+// --- membership ----------------------------------------------------------------------------------
 
 fn send_hello(st: &State) {
-    let mut p = Vec::with_capacity(64);
-    p.extend_from_slice(MAGIC);
-    p.push(T_HELLO);
-    put_u64(&mut p, st.id);
-    put_u64(&mut p, st.boot);
-    put_u64(&mut p, sys::uptime_ms());
-    let name = st.name.as_bytes();
-    p.push(name.len().min(MAX_NAME) as u8);
-    p.extend_from_slice(&name[..name.len().min(MAX_NAME)]);
-    udp_send(BROADCAST, &p);
+    let mut w = Writer::new(T_HELLO, st.id);
+    w.u64(st.boot);
+    w.u64(sys::uptime_ms());
+    w.lstr(&st.name);
+    let n = st.registry.len().min(fabric::MAX_SERVICES_PER_NODE);
+    w.u8(n as u8);
+    for (name, _) in st.registry.iter().take(n) {
+        w.lstr(name);
+    }
+    udp_send(BROADCAST, &w.0);
 }
 
 fn send_ping(st: &State, ip: u32) {
-    let mut p = Vec::with_capacity(24);
-    p.extend_from_slice(MAGIC);
-    p.push(T_PING);
-    put_u64(&mut p, st.id);
-    put_u64(&mut p, sys::uptime_us());
-    udp_send(ip, &p);
+    let mut w = Writer::new(T_PING, st.id);
+    w.u64(sys::uptime_us());
+    udp_send(ip, &w.0);
 }
 
 fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
@@ -123,21 +234,24 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
         return;
     }
     let kind = data[4];
-    let Some(id) = get_u64(data, 5) else { return };
+    let mut r = Reader(data, 5);
+    let Some(id) = r.u64() else { return };
     if id == st.id {
-        return; // our own broadcast
+        return;
     }
     let now = sys::uptime_ms();
     match kind {
         T_HELLO => {
-            let boot = get_u64(data, 13).unwrap_or(0);
-            let uptime = get_u64(data, 21).unwrap_or(0);
-            let name_len = data.get(29).copied().unwrap_or(0) as usize;
-            let name = data
-                .get(30..30 + name_len)
-                .and_then(|b| core::str::from_utf8(b).ok())
-                .unwrap_or("?")
-                .into();
+            let boot = r.u64().unwrap_or(0);
+            let uptime = r.u64().unwrap_or(0);
+            let name = r.lstr().unwrap_or_else(|| String::from("?"));
+            let nsvc = r.u8().unwrap_or(0) as usize;
+            let mut services = Vec::new();
+            for _ in 0..nsvc.min(fabric::MAX_SERVICES_PER_NODE) {
+                if let Some(s) = r.lstr() {
+                    services.push(s);
+                }
+            }
             match st.peers.iter_mut().find(|p| p.id == id) {
                 Some(p) => {
                     if p.boot != boot {
@@ -149,9 +263,10 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                     p.name = name;
                     p.uptime_ms = uptime;
                     p.last_seen = now;
+                    p.services = services;
                 }
                 None => {
-                    dprintln!("fabric: node {} joined from {}", name, ipv4_str(src_ip));
+                    dprintln!("fabric: node {} joined from {} ({} services)", name, ipv4_str(src_ip), services.len());
                     st.peers.push(Peer {
                         id,
                         boot,
@@ -160,8 +275,8 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                         uptime_ms: uptime,
                         last_seen: now,
                         rtt_us: None,
+                        services,
                     });
-                    // Measure right away rather than waiting for the next tick.
                     send_ping(st, src_ip);
                 }
             }
@@ -173,13 +288,46 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
             udp_send(src_ip, &p);
         }
         T_PONG => {
-            let Some(ts) = get_u64(data, 13) else { return };
+            let Some(ts) = r.u64() else { return };
             let rtt = sys::uptime_us().saturating_sub(ts);
             if let Some(p) = st.peers.iter_mut().find(|p| p.id == id) {
                 p.rtt_us = Some(match p.rtt_us {
                     Some(old) => (old * 3 + rtt) / 4,
                     None => rtt,
                 });
+            }
+        }
+        T_REQUEST => {
+            let (Some(req), Some(service), Some(label), Some(data)) = (r.u64(), r.lstr(), r.u64(), r.words()) else {
+                return;
+            };
+            // Retransmission of something we already answered: resend the cached reply.
+            if let Some((_, _, bytes)) = st.replay.iter().find(|(o, q, _)| *o == id && *q == req) {
+                udp_send(src_ip, bytes);
+                return;
+            }
+            st.work.push_back(InboundRequest {
+                origin_id: id,
+                origin_ip: src_ip,
+                req,
+                service,
+                label,
+                data,
+            });
+            let _ = ipc::signal(*WORK_NTF.lock(), 1);
+        }
+        T_REPLY => {
+            let (Some(req), Some(status), Some(label), Some(data)) = (r.u64(), r.u8(), r.u64(), r.words()) else {
+                return;
+            };
+            if let Some(p) = st.proxies.iter().find(|p| p.node_id == id && *p.outstanding.lock() == req) {
+                *p.reply.lock() = Some(ReplyMsg {
+                    req,
+                    status,
+                    label,
+                    data,
+                });
+                let _ = ipc::signal(p.ntf, PBIT_REPLY);
             }
         }
         _ => {}
@@ -191,7 +339,7 @@ fn on_tick(st: &mut State) {
     if st.ip == 0 {
         st.ip = refresh_ip();
         if st.ip == 0 {
-            return; // no address yet; nothing to say
+            return;
         }
         dprintln!("fabric: {} is {} (id {:#x})", st.name, ipv4_str(st.ip), st.id);
     }
@@ -239,10 +387,154 @@ extern "C" fn fabric_thread(ntf: u64) -> ! {
     }
 }
 
+// --- workers: execute inbound requests against local services ----------------------------------
+
+extern "C" fn worker_thread(ntf: u64) -> ! {
+    let ntf = ntf as CapSlot;
+    loop {
+        let job = STATE.lock().work.pop_front();
+        let Some(job) = job else {
+            let _ = ipc::wait(ntf);
+            continue;
+        };
+        let target = STATE
+            .lock()
+            .registry
+            .iter()
+            .find(|(n, _)| *n == job.service)
+            .map(|(_, c)| *c);
+        let (status, label, data): (u8, u64, Vec<u64>) = match target {
+            None => (fabric::ERR_NO_SERVICE as u8, 0, Vec::new()),
+            Some(ep) => {
+                let mut m = ipc::Message::new(job.label);
+                for w in &job.data {
+                    m = m.word(*w);
+                }
+                match m.call(ep) {
+                    Ok(r) => {
+                        let n = r.len().min(MAX_PROXY_WORDS);
+                        (0, r.label(), (0..n).map(|i| r.word(i)).collect())
+                    }
+                    Err(_) => (fabric::ERR_CALL_FAILED as u8, 0, Vec::new()),
+                }
+            }
+        };
+        let my_id = STATE.lock().id;
+        let mut w = Writer::new(T_REPLY, my_id);
+        w.u64(job.req);
+        w.u8(status);
+        w.u64(label);
+        w.words(&data);
+        udp_send(job.origin_ip, &w.0);
+        let mut st = STATE.lock();
+        st.replay.push_back((job.origin_id, job.req, w.0));
+        while st.replay.len() > REPLAY_CACHE {
+            st.replay.pop_front();
+        }
+    }
+}
+
+// --- proxies: forward local calls to a remote service ----------------------------------------------
+
+extern "C" fn proxy_thread(arg: u64) -> ! {
+    let proxy: Arc<Proxy> = {
+        let st = STATE.lock();
+        st.proxies[arg as usize].clone()
+    };
+    loop {
+        let Ok(msg) = ipc::recv(proxy.ep) else { continue };
+        let label = msg.label();
+        let n = msg.len().min(MAX_PROXY_WORDS);
+        let data: Vec<u64> = (0..n).map(|i| msg.word(i)).collect();
+
+        // Resolve the owning node now; it may have moved or left.
+        let (my_id, ip, req) = {
+            let mut st = STATE.lock();
+            let ip = st.peers.iter().find(|p| p.id == proxy.node_id).map(|p| p.ip);
+            let req = st.next_req;
+            st.next_req += 1;
+            (st.id, ip, req)
+        };
+        let outcome = match ip {
+            None => Err(fabric::ERR_NODE_GONE),
+            Some(ip) => {
+                let mut w = Writer::new(T_REQUEST, my_id);
+                w.u64(req);
+                w.lstr(&proxy.service);
+                w.u64(label);
+                w.words(&data);
+                *proxy.outstanding.lock() = req;
+                *proxy.reply.lock() = None;
+                let mut result = Err(fabric::ERR_TIMEOUT);
+                'tries: for _ in 0..REQUEST_TRIES {
+                    udp_send(ip, &w.0);
+                    let _ = ipc::timer_set(proxy.ntf, REQUEST_TIMEOUT_MS, PBIT_TIMEOUT);
+                    loop {
+                        let bits = ipc::wait(proxy.ntf).unwrap_or(0);
+                        if bits & PBIT_REPLY != 0
+                            && let Some(r) = proxy.reply.lock().take()
+                            && r.req == req
+                        {
+                            result = Ok(r);
+                            break 'tries;
+                        }
+                        if bits & PBIT_TIMEOUT != 0 {
+                            break; // retry
+                        }
+                    }
+                }
+                *proxy.outstanding.lock() = 0;
+                result
+            }
+        };
+        let reply = match outcome {
+            Ok(r) if r.status == 0 => {
+                let mut m = ipc::Message::new(r.label);
+                for w in &r.data {
+                    m = m.word(*w);
+                }
+                m
+            }
+            Ok(r) => ipc::Message::new(fabric::PROXY_ERROR).word(r.status as u64),
+            Err(code) => ipc::Message::new(fabric::PROXY_ERROR).word(code),
+        };
+        let _ = reply.reply();
+    }
+}
+
+/// Find or create the proxy for (node, service); returns a SEND cap for the client.
+fn proxy_cap(node_id: u64, service: &str) -> Option<CapSlot> {
+    let existing = {
+        let st = STATE.lock();
+        st.proxies.iter().find(|p| p.node_id == node_id && p.service == service).map(|p| p.ep)
+    };
+    let ep = match existing {
+        Some(ep) => ep,
+        None => {
+            let ep = ipc::endpoint_create().ok()?;
+            let ntf = ipc::notification_create().ok()?;
+            let index = {
+                let mut st = STATE.lock();
+                st.proxies.push(Arc::new(Proxy {
+                    node_id,
+                    service: String::from(service),
+                    ep,
+                    ntf,
+                    reply: Mutex::new(None),
+                    outstanding: Mutex::new(0),
+                }));
+                st.proxies.len() - 1
+            };
+            thread::spawn(proxy_thread, index as u64).ok()?;
+            ep
+        }
+    };
+    cap::copy(0, ep, 0, Rights::SEND).ok()
+}
+
 // --- server ------------------------------------------------------------------------------------
 
 fn main(_arg: u64) {
-    // Identity from the NIC.
     let (mac, ip) = match ipc::Message::new(net::INFO).call(NET) {
         Ok(r) => (r.word(0), r.word(1) as u32),
         Err(e) => {
@@ -254,12 +546,11 @@ fn main(_arg: u64) {
     {
         let mut st = STATE.lock();
         st.id = mac;
-        st.boot = sys::uptime_ms() ^ (mac.rotate_left(17)) ^ 0x9E37_79B9_7F4A_7C15;
+        st.boot = sys::uptime_us() ^ mac.rotate_left(17) ^ 0x9E37_79B9_7F4A_7C15;
         st.name = alloc::format!("prism-{:02x}{:02x}", m[6], m[7]);
         st.ip = ip;
     }
 
-    // One notification for timers and datagrams; netd signals BIT_DATAGRAM on it.
     let ntf = ipc::notification_create().expect("fabric notification");
     let for_netd = cap::copy(0, ntf, 0, Rights::SEND).expect("copy");
     let r = ipc::Message::new(net::SUBSCRIBE).word(BIT_DATAGRAM).cap(for_netd).call(NET);
@@ -267,8 +558,13 @@ fn main(_arg: u64) {
         dprintln!("fabric: subscribe to netd failed");
     }
     thread::spawn(fabric_thread, ntf as u64).expect("fabric thread");
-    dprintln!("fabric: {} up", STATE.lock().name);
 
+    let work_ntf = ipc::notification_create().expect("work notification");
+    *WORK_NTF.lock() = work_ntf;
+    for _ in 0..WORKERS {
+        thread::spawn(worker_thread, work_ntf as u64).expect("worker thread");
+    }
+    dprintln!("fabric: {} up", STATE.lock().name);
     serve(slots::ARG0);
 }
 
@@ -319,10 +615,7 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let target = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
                 let st = STATE.lock();
-                let found = st
-                    .peers
-                    .iter()
-                    .find(|p| p.name == target || parse_ipv4(target) == Some(p.ip));
+                let found = st.peers.iter().find(|p| p.name == target || parse_ipv4(target) == Some(p.ip));
                 match found {
                     Some(p) => ipc::Message::new(0).word(p.rtt_us.unwrap_or(u64::MAX)).word(p.ip as u64),
                     None => ipc::Message::new(1),
@@ -337,6 +630,72 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     _ => ipc::Message::new(1),
                 }
+            }
+            fabric::REGISTER => {
+                let n = msg.bytes_at(0, &mut scratch).min(MAX_NAME);
+                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                match msg.caps().first() {
+                    Some(&c) if !name.is_empty() => {
+                        let mut st = STATE.lock();
+                        if st.registry.len() >= fabric::MAX_SERVICES_PER_NODE {
+                            ipc::Message::new(1)
+                        } else {
+                            st.registry.retain(|(n, _)| n != name);
+                            st.registry.push((String::from(name), c));
+                            dprintln!("fabric: service {name} registered");
+                            ipc::Message::new(0)
+                        }
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            fabric::LOOKUP => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let query = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                let (name, node) = match query.split_once('@') {
+                    Some((n, h)) => (n, Some(h)),
+                    None => (query, None),
+                };
+                let local = {
+                    let st = STATE.lock();
+                    let is_me = node.is_none_or(|h| h == st.name);
+                    if is_me { st.registry.iter().find(|(n, _)| n == name).map(|(_, c)| *c) } else { None }
+                };
+                let result = match local {
+                    Some(c) => cap::copy(0, c, 0, Rights::SEND).ok(),
+                    None => {
+                        let owner = {
+                            let st = STATE.lock();
+                            st.peers
+                                .iter()
+                                .find(|p| node.is_none_or(|h| h == p.name) && p.services.iter().any(|s| s == name))
+                                .map(|p| p.id)
+                        };
+                        owner.and_then(|id| proxy_cap(id, name))
+                    }
+                };
+                match result {
+                    Some(c) => ipc::Message::new(0).cap(c),
+                    None => ipc::Message::new(1),
+                }
+            }
+            fabric::SERVICES => {
+                let st = STATE.lock();
+                let mut names: Vec<u8> = Vec::new();
+                let mut count = 0u64;
+                for (n, _) in &st.registry {
+                    names.extend_from_slice(alloc::format!("{n}@{}", st.name).as_bytes());
+                    names.push(0);
+                    count += 1;
+                }
+                for p in &st.peers {
+                    for s in &p.services {
+                        names.extend_from_slice(alloc::format!("{s}@{}", p.name).as_bytes());
+                        names.push(0);
+                        count += 1;
+                    }
+                }
+                ipc::Message::new(0).word(count).bytes(&names)
             }
             other => {
                 dprintln!("fabric: unknown request {other}");

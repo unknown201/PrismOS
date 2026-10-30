@@ -11,7 +11,7 @@ use alloc::vec::Vec;
 
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, slots,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, fabric, slots,
 };
 use prism_rt::{cap, dprintln, ipc, mem, thread};
 
@@ -82,6 +82,15 @@ fn main(_arg: u64) {
         ],
     );
     dprintln!("init: fabricd started (process cap {fabricd})");
+    // Publish the console in the cluster namespace. init owns the endpoint, so init is
+    // the one that names it (spec Section 3.5).
+    {
+        let send_side = cap::copy(0, console_ep, 0, Rights::SEND).expect("console send cap");
+        match ipc::Message::new(fabric::REGISTER).bytes(b"console").cap(send_side).call(fabric_ep) {
+            Ok(r) if r.label() == 0 => {}
+            other => dprintln!("init: registering console failed: {:?}", other.map(|r| r.label())),
+        }
+    }
 
     let shell = spawn(
         &archive,

@@ -183,6 +183,65 @@ fn nodes(con: &Console) {
     }
 }
 
+fn services(con: &Console) {
+    match ipc::Message::new(fabric::SERVICES).call(FABRIC) {
+        Ok(r) => {
+            let mut names = [0u8; 480];
+            let len = r.bytes_at(1, &mut names);
+            let mut o = Out(con, String::new());
+            for entry in names[..len].split(|&b| b == 0).filter(|e| !e.is_empty()) {
+                let _ = write!(o, "  {}\r\n", core::str::from_utf8(entry).unwrap_or("?"));
+            }
+            if r.word(0) == 0 {
+                let _ = write!(o, "  (no services registered)\r\n");
+            }
+        }
+        Err(e) => cprint!(con, "fabricd: {e:?}\r\n"),
+    }
+}
+
+/// Print `text` on another node's console through a proxy endpoint: the Milestone 2c test.
+fn say(con: &Console, rest: &str) {
+    let Some((node, text)) = rest.split_once(' ') else {
+        cprint!(con, "usage: say <node> <text>\r\n");
+        return;
+    };
+    let query = alloc::format!("console@{node}");
+    let ep = match ipc::Message::new(fabric::LOOKUP).bytes(query.as_bytes()).call(FABRIC) {
+        Ok(r) if r.label() == 0 => *r.caps().first().unwrap_or(&0),
+        Ok(_) => {
+            cprint!(con, "no console on node {node} (see `services`)\r\n");
+            return;
+        }
+        Err(e) => {
+            cprint!(con, "fabricd: {e:?}\r\n");
+            return;
+        }
+    };
+    let line = alloc::format!("\r\n[{}] {}\r\n", "remote", text.trim());
+    let t0 = sys::uptime_us();
+    let mut failed = None;
+    for chunk in line.as_bytes().chunks((fabric::MAX_PROXY_WORDS - 1) * 8) {
+        match ipc::Message::new(WRITE).bytes(chunk).call(ep) {
+            Ok(r) if r.label() == fabric::PROXY_ERROR => {
+                failed = Some(r.word(0));
+                break;
+            }
+            Ok(_) => {}
+            Err(e) => {
+                cprint!(con, "call failed: {e:?}\r\n");
+                break;
+            }
+        }
+    }
+    let dt = sys::uptime_us() - t0;
+    match failed {
+        None => cprint!(con, "delivered to console@{node} in {} us\r\n", dt),
+        Some(code) => cprint!(con, "remote console error {code} (1 timeout, 2 no service, 3 call failed, 4 node gone)\r\n"),
+    }
+    let _ = cap::delete(ep);
+}
+
 fn ping(con: &Console, target: &str) {
     if target.is_empty() {
         cprint!(con, "usage: ping <node|ipv4>\r\n");
@@ -205,7 +264,7 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
         "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
             Ok(r) => {
@@ -225,6 +284,8 @@ fn run(con: &Console, cmd: &str) {
         },
         "ping" => ping(con, rest),
         "nodes" => nodes(con),
+        "services" => services(con),
+        "say" => say(con, rest),
         "hostname" => match ipc::Message::new(fabric::SET_NAME).bytes(rest.as_bytes()).call(FABRIC) {
             Ok(r) if r.label() == 0 => cprint!(con, "this node is now {rest}\r\n"),
             _ => cprint!(con, "usage: hostname <name>\r\n"),

@@ -492,7 +492,13 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
 - Uptime and kernel timers are derived from the TSC calibrated against the PIT at boot
   (tick counting lost time whenever the guest was descheduled under TCG). `UptimeUs` gives
   microsecond RTTs; a cross-node clock is not synchronised.
-- `fabricd` keeps membership only; remote endpoints and the name service are stage 2c.
+- Proxied messages carry at most 40 data words and no capabilities (one UDP datagram
+  through `netd`'s IPC path); a proxy serialises its callers, one call in flight per
+  remote (node, service). Requests are retried three times at 400 ms and de-duplicated by
+  the owner through a replay cache, so a lost reply does not re-run a request.
+- Services are published by whoever owns the endpoint (`init` registers `console`); a
+  service cannot yet register itself because only `init` and the shell hold the fabric
+  endpoint.
 - `netd` drives one virtio-net device with a single MSI-X vector and one receive and one
   transmit queue; multi-queue, checksum offload and TCP come with Milestone 3.
 - Proxmox attaches virtio devices behind a PCI bridge (`pci.0` is a bridge at 0:30.0 on
@@ -521,7 +527,7 @@ near-term milestones.
 | **2** | **Two nodes, one machine** | Second VM on the `host` Proxmox node. `netd`, `fabricd`, `procd`, cluster-aware shell, two-level scheduling with manifest-driven placement, telemetry, inspection API and process migration. Sections 3.5 to 3.7. Done when the acceptance tests of 2d and 2f pass from both consoles. | **Next** |
 | **2a** | Networking | Second VM created. `netd` with virtio-net and smoltcp; the two nodes exchange UDP datagrams; `ping`-style test from the shell. | **Done** 2026-10-30: VM 124 (piper, 10.20.25.137) and VM 126 (host, 10.20.25.82) ping each other at under 1 ms |
 | **2b** | Membership | `fabricd` HELLO protocol with latency measurement; `nodes` lists both nodes and the round-trip on both consoles; a stopped VM disappears within two seconds. | **Done** 2026-10-30: both consoles list both nodes at about 530 us RTT; VM 124 dropped a stopped VM 126 within 1.4 s and saw it rejoin |
-| **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | Planned |
+| **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | **Done** 2026-10-30: `say <node> <text>` prints on the other VM's console through a proxy endpoint in 1.2 to 1.6 ms; `services` lists `console@<node>` for both nodes |
 | **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | Planned |
 | **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | Planned |
 | **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | Planned |

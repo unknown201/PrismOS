@@ -438,8 +438,25 @@ pub mod fabric {
     pub const SET_NAME: u64 = 3;
     /// Reply: this node's id, ipv4 and name (same layout as one NODES entry).
     pub const SELF: u64 = 4;
+    /// Request: bytes = service name, one Endpoint cap (SEND). Registers a local service;
+    /// the name is gossiped to every node. Reply label 0 ok, 1 full/invalid.
+    pub const REGISTER: u64 = 5;
+    /// Request: bytes = `name` or `name@node`. Reply label 0 with one Endpoint cap (SEND):
+    /// the real endpoint when local, a proxy when remote. Label 1 = not found.
+    pub const LOOKUP: u64 = 6;
+    /// Reply: data[0] = n, then a byte payload of n entries `name@node` NUL-terminated.
+    pub const SERVICES: u64 = 7;
     pub const MAX_NAME: usize = 32;
     pub const MAX_NODES: usize = 16;
+    pub const MAX_SERVICES_PER_NODE: usize = 8;
+    /// Data words a proxied message may carry (bounded by one UDP datagram through netd).
+    pub const MAX_PROXY_WORDS: usize = 40;
+    /// Reply label a proxy uses when the remote call did not complete; data[0] = reason.
+    pub const PROXY_ERROR: u64 = u64::MAX;
+    pub const ERR_TIMEOUT: u64 = 1;
+    pub const ERR_NO_SERVICE: u64 = 2;
+    pub const ERR_CALL_FAILED: u64 = 3;
+    pub const ERR_NODE_GONE: u64 = 4;
 }
 
 /// Console service protocol (user space, but shared by every client).
