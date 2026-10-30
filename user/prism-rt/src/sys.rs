@@ -1,4 +1,4 @@
-//! Raw syscall wrappers. Thin and `#[inline]`; typed APIs live on top of these.
+//! Raw syscall wrappers. Thin and `#[inline]`; typed APIs live in the other modules.
 
 use core::arch::asm;
 
@@ -7,7 +7,8 @@ use prism_abi::{Result, Syscall, decode};
 #[inline(always)]
 pub fn syscall0(n: Syscall) -> i64 {
     let ret: i64;
-    // SAFETY: syscall instruction; kernel preserves all registers but rax, rdx, rcx, r11.
+    // SAFETY: syscall instruction; the kernel preserves all registers except rax, rcx,
+    // r11 and rdx (second return value).
     unsafe {
         asm!("syscall", inlateout("rax") n as u64 as i64 => ret,
              out("rcx") _, out("r11") _, out("rdx") _, options(nostack));
@@ -43,6 +44,18 @@ pub fn syscall3(n: Syscall, a: u64, b: u64, c: u64) -> i64 {
              inlateout("rdx") c => _, out("rcx") _, out("r11") _, options(nostack));
     }
     ret
+}
+
+/// Like `syscall1` but also returns the kernel's second result (rdx).
+#[inline(always)]
+pub fn syscall1_2(n: Syscall, a: u64) -> (i64, u64) {
+    let ret: i64;
+    let second: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a,
+             out("rcx") _, out("r11") _, out("rdx") second, options(nostack));
+    }
+    (ret, second)
 }
 
 #[inline(always)]

@@ -1,0 +1,8 @@
+[package]
+name = "prism-elf"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Minimal ELF64 loader for static and static-PIE x86_64 executables (kernel + user)"
+
+[dependencies]

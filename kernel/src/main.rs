@@ -10,10 +10,16 @@ extern crate alloc;
 
 mod arch;
 mod boot;
+mod cap;
 mod console;
+mod ipc;
 mod log;
 mod mm;
+mod obj;
 mod panic;
+mod root;
+mod sched;
+mod syscall;
 
 use bootloader_api::config::{BootloaderConfig, Mapping};
 
@@ -48,7 +54,9 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     arch::x86_64::init_cpu(&info);
     mm::init(&mut info);
     arch::x86_64::init_interrupts(&info);
+    sched::init();
 
-    kprintln!("foundation up; halting (no scheduler yet)");
-    arch::x86_64::halt_loop();
+    let _root = root::create(&info);
+    kprintln!("kernel: entering scheduler");
+    sched::start();
 }

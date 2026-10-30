@@ -1,0 +1,49 @@
+//! Threads: spawning within this process and creating them in others.
+
+use prism_abi::{CapSlot, PAGE_SIZE, Result, Syscall, USER_STACK_SIZE, slots};
+
+use crate::mem;
+use crate::sys::*;
+
+/// Create a new, empty process. Returns its Process cap (full rights).
+pub fn process_create(flags: prism_abi::ProcFlags) -> Result<CapSlot> {
+    check(syscall1(Syscall::ProcCreate, flags.bits())).map(|v| v as CapSlot)
+}
+
+/// Name a process (0 = self) for kernel diagnostics.
+pub fn process_set_name(process: CapSlot, name: &str) -> Result<()> {
+    check(syscall3(Syscall::ProcSetName, process as u64, name.as_ptr() as u64, name.len() as u64)).map(|_| ())
+}
+
+/// Create a suspended thread in `process` (0 = self). `ipc_frame` must be a single
+/// writable frame the kernel maps as the thread's IPC page.
+pub fn create(process: CapSlot, entry: u64, stack_top: u64, arg: u64, ipc_frame: CapSlot) -> Result<CapSlot> {
+    check(syscall5(
+        Syscall::ThreadCreate,
+        process as u64,
+        entry,
+        stack_top,
+        arg,
+        ipc_frame as u64,
+    ))
+    .map(|v| v as CapSlot)
+}
+
+pub fn start(thread: CapSlot) -> Result<()> {
+    check(syscall1(Syscall::ThreadStart, thread as u64)).map(|_| ())
+}
+
+pub fn set_priority(thread: CapSlot, priority: u64) -> Result<()> {
+    check(syscall2(Syscall::ThreadSetPriority, thread as u64, priority)).map(|_| ())
+}
+
+/// Spawn a thread in this process running `f(arg)`. Allocates its stack and IPC page.
+pub fn spawn(f: extern "C" fn(u64) -> !, arg: u64) -> Result<CapSlot> {
+    let stack_pages = USER_STACK_SIZE / PAGE_SIZE;
+    let (_stack_frame, stack_va) = mem::alloc_mapped(stack_pages)?;
+    let ipc_frame = mem::alloc_frames(1)?;
+    let stack_top = stack_va + USER_STACK_SIZE - 8;
+    let t = create(slots::SELF_PROCESS, f as usize as u64, stack_top, arg, ipc_frame)?;
+    start(t)?;
+    Ok(t)
+}

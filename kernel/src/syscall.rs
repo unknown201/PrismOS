@@ -1,0 +1,400 @@
+//! Syscall dispatch (spec Section 3.2). Arguments: rdi, rsi, rdx, r10, r8, r9.
+
+use alloc::sync::Arc;
+
+use prism_abi::{Error, IPC_BUFFER_BASE, MAX_THREADS_PER_PROCESS, PAGE_SIZE, ProcFlags, Rights, Syscall};
+use x86_64::instructions::port::{Port, PortReadOnly, PortWriteOnly};
+use x86_64::PhysAddr;
+
+use crate::arch::x86_64::trap::TrapFrame;
+use crate::cap::{Capability, Object};
+use crate::ipc::{self, Outcome};
+use crate::mm::addrspace::{MapError, USER_END};
+use crate::obj::{Endpoint, Interrupt, KernelStack, Notification, Process, SchedState, Thread, ThreadState};
+use crate::sched;
+
+type R = Result<Outcome, Error>;
+
+fn ok(v: u64) -> R {
+    Ok(Outcome::Done(v))
+}
+
+impl From<MapError> for Error {
+    fn from(e: MapError) -> Self {
+        match e {
+            MapError::AlreadyMapped => Error::AlreadyMapped,
+            MapError::NotMapped => Error::NotMapped,
+            MapError::OutOfMemory => Error::OutOfMemory,
+            MapError::InvalidAddress => Error::InvalidArgument,
+        }
+    }
+}
+
+/// Entry from the `syscall` path. Returns the frame to resume.
+pub fn handle(frame: &mut TrapFrame) -> *mut TrapFrame {
+    sched::note_entry(frame);
+    let Some(cur) = sched::current() else {
+        panic!("syscall with no current thread");
+    };
+    let result = match Syscall::from_u64(frame.rax) {
+        Some(n) => dispatch(&cur, n, frame),
+        None => Err(Error::InvalidSyscall),
+    };
+    match result {
+        Ok(Outcome::Done(v)) => frame.rax = v,
+        Ok(Outcome::Blocked) => {} // set_return fills rax when the thread resumes
+        Err(e) => frame.rax = e as i64 as u64,
+    }
+    sched::finish(frame)
+}
+
+/// Validate a user pointer range inside the current address space.
+fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], Error> {
+    if len == 0 {
+        return Ok(&[]);
+    }
+    let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
+    if end > USER_END || len > 1 << 20 {
+        return Err(Error::InvalidArgument);
+    }
+    // SAFETY: range checked to be in user space of the current (active) address space.
+    // An unmapped page faults in the kernel; that is reported as a kernel bug for now.
+    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+/// Resolve a process argument: 0 means the caller's own process.
+fn target_process(cur: &Arc<Thread>, slot: u64) -> Result<Arc<Process>, Error> {
+    let me = cur.process.clone().ok_or(Error::InvalidCap)?;
+    if slot == 0 {
+        return Ok(me);
+    }
+    let caps = me.caps.lock();
+    let (p, _) = caps.process(slot as u32, Rights::CONTROL)?;
+    Ok(p)
+}
+
+fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
+    let (a, b, c, d, e, g) = (f.rdi, f.rsi, f.rdx, f.r10, f.r8, f.r9);
+    let proc_ = cur.process.clone().ok_or(Error::InvalidCap)?;
+    match n {
+        // ------------------------------------------------------------------ misc
+        Syscall::DebugLog => {
+            let bytes = user_slice(a, b)?;
+            let s = core::str::from_utf8(bytes).unwrap_or("<invalid utf8>");
+            crate::kprint!("{s}");
+            ok(0)
+        }
+        Syscall::Yield => {
+            sched::yield_current();
+            ok(0)
+        }
+        Syscall::ThreadExit => {
+            sched::exit_current();
+            Ok(Outcome::Blocked)
+        }
+        Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
+
+        // ------------------------------------------------------------------ caps
+        Syscall::CapCopy | Syscall::CapMint => {
+            let target = target_process(cur, a)?;
+            let src = {
+                let caps = proc_.caps.lock();
+                caps.get(b as u32)?.clone()
+            };
+            let mask = Rights::from_bits_truncate(d as u32);
+            let mut cap = Capability {
+                object: src.object.clone(),
+                rights: src.rights & mask,
+                badge: src.badge,
+            };
+            if n == Syscall::CapMint {
+                src.require(Rights::DERIVE)?;
+                cap.badge = e;
+            }
+            let slot = if Arc::ptr_eq(&target, &proc_) {
+                proc_.caps.lock().insert(c as u32, cap)?
+            } else {
+                target.caps.lock().insert(c as u32, cap)?
+            };
+            ok(slot as u64)
+        }
+        Syscall::CapDelete => {
+            proc_.caps.lock().remove(a as u32)?;
+            ok(0)
+        }
+        Syscall::CapIdentify => {
+            let caps = proc_.caps.lock();
+            let cap = caps.get(a as u32)?;
+            ok(cap.object.kind() as u64 | ((cap.rights.bits() as u64) << 8))
+        }
+
+        // ------------------------------------------------------------------ memory
+        Syscall::MemAlloc => {
+            let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
+            if b == 0 || b > 1 << 20 {
+                return Err(Error::InvalidArgument);
+            }
+            let frame = pool.alloc(b as usize, (c as usize).max(1)).ok_or(Error::OutOfMemory)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Frame(frame), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
+            ok(slot as u64)
+        }
+        Syscall::MemMap => {
+            let target = target_process(cur, a)?;
+            let (frame, cap) = {
+                let caps = proc_.caps.lock();
+                let (fr, cap) = caps.frame(b as u32, Rights::MAP)?;
+                (fr, cap.clone())
+            };
+            let rights = Rights::from_bits_truncate(d as u32) & cap.rights & Rights::RWX;
+            target.space.lock().map(c, &frame, e, g, rights)?;
+            ok(0)
+        }
+        Syscall::MemUnmap => {
+            let target = target_process(cur, a)?;
+            target.space.lock().unmap(b, c)?;
+            ok(0)
+        }
+        Syscall::MemInfo => {
+            let caps = proc_.caps.lock();
+            let (frame, _) = caps.frame(a as u32, Rights::empty())?;
+            f.rdx = frame.count as u64;
+            ok(frame.phys.as_u64())
+        }
+
+        // ------------------------------------------------------------------ processes
+        Syscall::ProcCreate => {
+            let flags = ProcFlags::from_bits_truncate(a);
+            let name = alloc::format!("proc{}", crate::obj::peek_next_id());
+            let p = Process::new(&name, flags).ok_or(Error::OutOfMemory)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Process(p), Rights::ALL))?;
+            ok(slot as u64)
+        }
+        Syscall::ProcDestroy => Err(Error::Unsupported),
+        Syscall::ProcSetName => {
+            let target = target_process(cur, a)?;
+            let bytes = user_slice(b, c.min(32))?;
+            let name = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgument)?;
+            *target.name.lock() = alloc::string::String::from(name);
+            ok(0)
+        }
+        Syscall::ProcSetSupervisor => {
+            let target = target_process(cur, a)?;
+            let (ep, _) = proc_.caps.lock().endpoint(b as u32, Rights::SEND)?;
+            *target.supervisor.lock() = Some(ep);
+            ok(0)
+        }
+        Syscall::ThreadCreate => {
+            let target = target_process(cur, a)?;
+            let (ipc_frame, _) = proc_.caps.lock().frame(e as u32, Rights::RW | Rights::MAP)?;
+            if ipc_frame.count != 1 || ipc_frame.device {
+                return Err(Error::InvalidArgument);
+            }
+            let t = create_thread(&target, b, c, d, ipc_frame)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Thread(t), Rights::CONTROL))?;
+            ok(slot as u64)
+        }
+        Syscall::ThreadStart => {
+            let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;
+            if t.state() != ThreadState::Suspended {
+                return Err(Error::Busy);
+            }
+            sched::make_ready(&t);
+            ok(0)
+        }
+        Syscall::ThreadSetPriority => {
+            let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;
+            if b > prism_abi::PRIORITY_MAX {
+                return Err(Error::InvalidArgument);
+            }
+            t.sched.lock().priority = b as u8;
+            ok(0)
+        }
+
+        // ------------------------------------------------------------------ IPC
+        Syscall::EpCreate => {
+            let ep = Endpoint::new();
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Endpoint(ep), Rights::SEND | Rights::RECV | Rights::GRANT | Rights::DERIVE))?;
+            ok(slot as u64)
+        }
+        Syscall::Send | Syscall::Call => {
+            let (ep, cap) = {
+                let caps = proc_.caps.lock();
+                let (ep, cap) = caps.endpoint(a as u32, Rights::SEND)?;
+                (ep, cap.clone())
+            };
+            Ok(ipc::send(cur, &ep, &cap, n == Syscall::Call))
+        }
+        Syscall::Recv => {
+            let (ep, _) = proc_.caps.lock().endpoint(a as u32, Rights::RECV)?;
+            Ok(ipc::recv(cur, &ep))
+        }
+        Syscall::Reply => {
+            ipc::reply(cur)?;
+            ok(0)
+        }
+        Syscall::ReplyRecv => {
+            let (ep, _) = proc_.caps.lock().endpoint(a as u32, Rights::RECV)?;
+            // A missing caller (it died) is not an error for the server loop.
+            let _ = ipc::reply(cur);
+            Ok(ipc::recv(cur, &ep))
+        }
+        Syscall::NtfCreate => {
+            let ntf = Notification::new();
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Notification(ntf), Rights::SEND | Rights::RECV | Rights::GRANT | Rights::DERIVE))?;
+            ok(slot as u64)
+        }
+        Syscall::NtfSignal => {
+            let (ntf, cap) = {
+                let caps = proc_.caps.lock();
+                let (n, c) = caps.notification(a as u32, Rights::SEND)?;
+                (n, c.clone())
+            };
+            ipc::notification_signal(&ntf, b | cap.badge);
+            ok(0)
+        }
+        Syscall::NtfWait => {
+            let (ntf, _) = proc_.caps.lock().notification(a as u32, Rights::RECV)?;
+            Ok(ipc::notification_wait(cur, &ntf))
+        }
+        Syscall::NtfPoll => {
+            let (ntf, _) = proc_.caps.lock().notification(a as u32, Rights::RECV)?;
+            ok(ipc::notification_poll(&ntf))
+        }
+
+        // ------------------------------------------------------------------ devices
+        Syscall::IrqBind => {
+            let ntf = {
+                let caps = proc_.caps.lock();
+                caps.irq_control(a as u32)?;
+                caps.notification(c as u32, Rights::SEND)?.0
+            };
+            if b > 23 {
+                return Err(Error::InvalidArgument);
+            }
+            let vector = crate::arch::x86_64::irq::bind(b as u8, ntf.clone(), d).ok_or(Error::OutOfSlots)?;
+            let irq = Arc::new(Interrupt {
+                gsi: b as u8,
+                vector,
+                notification: ntf,
+            });
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Interrupt(irq), Rights::CONTROL))?;
+            ok(slot as u64)
+        }
+        Syscall::IrqAck => {
+            let (irq, _) = proc_.caps.lock().interrupt(a as u32, Rights::CONTROL)?;
+            crate::arch::x86_64::irq::ack(irq.vector);
+            ok(0)
+        }
+        Syscall::IoPortIn => {
+            let (range, _) = proc_.caps.lock().ioport(a as u32, Rights::READ)?;
+            let port = u16::try_from(b).map_err(|_| Error::InvalidArgument)?;
+            if !range.contains(port, c as u8) {
+                return Err(Error::NoRights);
+            }
+            // SAFETY: the capability authorises access to this port range.
+            let v = unsafe {
+                match c {
+                    1 => PortReadOnly::<u8>::new(port).read() as u64,
+                    2 => PortReadOnly::<u16>::new(port).read() as u64,
+                    4 => PortReadOnly::<u32>::new(port).read() as u64,
+                    _ => return Err(Error::InvalidArgument),
+                }
+            };
+            ok(v)
+        }
+        Syscall::IoPortOut => {
+            let (range, _) = proc_.caps.lock().ioport(a as u32, Rights::WRITE)?;
+            let port = u16::try_from(b).map_err(|_| Error::InvalidArgument)?;
+            if !range.contains(port, c as u8) {
+                return Err(Error::NoRights);
+            }
+            // SAFETY: the capability authorises access to this port range.
+            unsafe {
+                match c {
+                    1 => PortWriteOnly::<u8>::new(port).write(d as u8),
+                    2 => PortWriteOnly::<u16>::new(port).write(d as u16),
+                    4 => PortWriteOnly::<u32>::new(port).write(d as u32),
+                    _ => return Err(Error::InvalidArgument),
+                }
+            }
+            ok(0)
+        }
+    }
+}
+
+/// Create a suspended thread in `process` with the given entry, stack and argument.
+pub fn create_thread(
+    process: &Arc<Process>,
+    entry: u64,
+    stack_top: u64,
+    arg: u64,
+    ipc_frame: Arc<crate::obj::FrameObj>,
+) -> Result<Arc<Thread>, Error> {
+    use core::sync::atomic::Ordering;
+    let index = process.next_thread_index.fetch_add(1, Ordering::Relaxed) as u64;
+    if index >= MAX_THREADS_PER_PROCESS {
+        return Err(Error::OutOfSlots);
+    }
+    if entry >= USER_END || stack_top > USER_END {
+        return Err(Error::InvalidArgument);
+    }
+    let ipc_vaddr = IPC_BUFFER_BASE + index * PAGE_SIZE;
+    process
+        .space
+        .lock()
+        .map(ipc_vaddr, &ipc_frame, 0, 1, Rights::RW)?;
+    // Thread block header: self pointer and index.
+    {
+        let block = ipc_frame.virt().as_mut_ptr::<prism_abi::ThreadBlock>();
+        // SAFETY: the frame is a fresh page we own, large enough for the block.
+        unsafe {
+            (*block).self_addr = ipc_vaddr;
+            (*block).thread_index = index;
+        }
+    }
+    let kstack = KernelStack::new().ok_or(Error::OutOfMemory)?;
+    let frame_ptr = kstack.frame_slot();
+    // SAFETY: writing the initial frame into the new thread's own kernel stack.
+    unsafe { frame_ptr.write(TrapFrame::new_user(entry, stack_top, arg, ipc_vaddr)) };
+    let t = Arc::new(Thread {
+        tid: crate::obj::peek_next_id(),
+        process: Some(process.clone()),
+        index: index as u32,
+        kstack,
+        ipc_frame: Some(ipc_frame),
+        ipc_vaddr,
+        sched: spin::Mutex::new(SchedState {
+            state: ThreadState::Suspended,
+            priority: prism_abi::PRIORITY_DEFAULT as u8,
+            slice_left: sched::SLICE_TICKS,
+            saved_frame: frame_ptr,
+            pending_ret: None,
+        }),
+        reply_to: spin::Mutex::new(None),
+        blocked_on: spin::Mutex::new(None),
+        wants_reply: spin::Mutex::new(false),
+    });
+    process.threads.lock().push(Arc::downgrade(&t));
+    Ok(t)
+}
+
+#[allow(dead_code)]
+fn _unused(_: Port<u8>, _: PhysAddr) {}

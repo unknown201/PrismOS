@@ -9,66 +9,106 @@ use bitflags::bitflags;
 /// Capability slot index in a process's capability table.
 pub type CapSlot = u32;
 
-/// Slot number meaning "no capability".
+/// Slot number meaning "no capability" / "any free slot" depending on context.
 pub const CAP_NULL: CapSlot = 0;
 
-/// Fixed virtual address of the current thread's IPC buffer page (one page per thread, the
-/// kernel maps a different frame at this address for each thread of a process... no: each
-/// thread's buffer is at `IPC_BUFFER_BASE + thread_index * PAGE_SIZE`). The thread learns its
-/// own buffer address in `rdi` at start.
-pub const IPC_BUFFER_BASE: u64 = 0x0000_7FFF_F000_0000;
 pub const PAGE_SIZE: u64 = 4096;
+
+/// Each thread's IPC buffer page is mapped at `IPC_BUFFER_BASE + index * PAGE_SIZE` in its
+/// process. The kernel also points the thread's FS base at the page, so `fs:[0]` always
+/// yields the current thread's `ThreadBlock` address.
+pub const IPC_BUFFER_BASE: u64 = 0x0000_7FFF_F000_0000;
+pub const MAX_THREADS_PER_PROCESS: u64 = 256;
+
+/// Every process finds a read-only `ProgramInfo` page here: the kernel maps it for the
+/// root process, `init` maps one for each service it spawns.
+pub const PROGRAM_INFO_ADDR: u64 = 0x0000_7FFF_E000_0000;
+/// Initial stack (top) for the first thread of a process started by the kernel or `init`.
+pub const INIT_STACK_TOP: u64 = 0x0000_7FFF_D000_0000;
+pub const INIT_STACK_SIZE: u64 = 256 * 1024;
 
 /// Default user stack size handed to new threads by `prism-rt`.
 pub const USER_STACK_SIZE: u64 = 256 * 1024;
 
-/// Syscall numbers (`rax`).
+/// Syscall numbers (`rax`). Arguments in rdi, rsi, rdx, r10, r8, r9. Result in rax
+/// (negative = `Error`), second result in rdx.
 #[repr(u64)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Syscall {
     // Debug / misc
+    /// (ptr, len): write bytes to the kernel debug log.
     DebugLog = 0,
     Yield = 1,
     ThreadExit = 2,
+    /// -> uptime in milliseconds
     Uptime = 3,
 
-    // Capabilities
+    // Capabilities. `target` is a Process cap (or CAP_NULL for the caller's own table).
+    /// (target, src_slot, dst_slot | 0 = any, rights_mask) -> dst_slot
     CapCopy = 10,
+    /// (target, src_slot, dst_slot | 0 = any, rights_mask, badge) -> dst_slot
     CapMint = 11,
+    /// (slot)
     CapDelete = 12,
+    /// (slot) -> kind | rights << 8
     CapIdentify = 13,
 
     // Memory
-    MemAlloc = 20, // (pool, frame_count, align_frames) -> Frame cap
-    MemMap = 21,   // (process, frame, vaddr, rights, offset_frames, count)
-    MemUnmap = 22, // (process, vaddr, count)
-    MemFree = 23,  // (frame)
+    /// (pool, frame_count, align_frames) -> Frame cap slot
+    MemAlloc = 20,
+    /// (process | 0 = self, frame, vaddr, rights, offset_frames, count)
+    MemMap = 21,
+    /// (process | 0 = self, vaddr, count)
+    MemUnmap = 22,
+    /// (frame) -> (phys, frames) for DeviceMemory/Frame introspection
+    MemInfo = 23,
 
     // Processes and threads
-    ProcCreate = 30, // (flags) -> Process cap
+    /// (flags) -> Process cap
+    ProcCreate = 30,
     ProcDestroy = 31,
-    ThreadCreate = 32, // (process, entry, stack_top, arg, ipc_buf_frame) -> Thread cap
+    /// (process | 0 = self, entry, stack_top, arg, ipc_frame) -> Thread cap
+    ThreadCreate = 32,
+    /// (thread)
     ThreadStart = 33,
+    /// (thread, priority)
     ThreadSetPriority = 34,
-    ProcSetSupervisor = 35, // (process, endpoint) for FOREIGN_ABI processes
+    /// (process, endpoint) for FOREIGN_ABI processes
+    ProcSetSupervisor = 35,
+    /// (process | 0 = self, ptr, len): name used in kernel diagnostics
+    ProcSetName = 36,
 
     // IPC
+    /// () -> Endpoint cap
     EpCreate = 40,
+    /// (endpoint): message in the IPC buffer
     Send = 41,
+    /// (endpoint): blocks; message lands in the IPC buffer
     Recv = 42,
+    /// (endpoint): send, then block for the reply
     Call = 43,
+    /// (): reply to the last caller received
     Reply = 44,
+    /// (endpoint): reply, then recv
     ReplyRecv = 45,
+    /// () -> Notification cap
     NtfCreate = 46,
+    /// (notification, bits): OR bits into the word, wake a waiter
     NtfSignal = 47,
+    /// (notification) -> word (blocks until non-zero, then clears)
     NtfWait = 48,
+    /// (notification) -> word (never blocks, clears)
     NtfPoll = 49,
 
     // Devices
-    IrqBind = 60, // (irq_control, irq, notification) -> Interrupt cap
+    /// (irq_control, gsi, notification, bits) -> Interrupt cap
+    IrqBind = 60,
+    /// (interrupt)
     IrqAck = 61,
-    IoPortIn = 62,  // (ioport, port, width) -> value
-    IoPortOut = 63, // (ioport, port, width, value)
+    /// (ioport, port, width_bytes) -> value
+    IoPortIn = 62,
+    /// (ioport, port, width_bytes, value)
+    IoPortOut = 63,
 }
 
 impl Syscall {
@@ -86,13 +126,14 @@ impl Syscall {
             20 => MemAlloc,
             21 => MemMap,
             22 => MemUnmap,
-            23 => MemFree,
+            23 => MemInfo,
             30 => ProcCreate,
             31 => ProcDestroy,
             32 => ThreadCreate,
             33 => ThreadStart,
             34 => ThreadSetPriority,
             35 => ProcSetSupervisor,
+            36 => ProcSetName,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -130,6 +171,7 @@ pub enum Error {
     NotFound = -12,
     Busy = -13,
     Fault = -14,
+    Unsupported = -15,
 }
 
 impl Error {
@@ -150,6 +192,7 @@ impl Error {
             -12 => NotFound,
             -13 => Busy,
             -14 => Fault,
+            -15 => Unsupported,
             _ => return None,
         })
     }
@@ -182,6 +225,8 @@ bitflags! {
         const CONTROL = 1 << 7;
         const DERIVE  = 1 << 8;
         const ALL     = 0x1FF;
+        const RW      = Self::READ.bits() | Self::WRITE.bits();
+        const RWX     = Self::RW.bits() | Self::EXEC.bits();
     }
 }
 
@@ -214,9 +259,35 @@ pub enum ObjectKind {
     VCpu = 11,
 }
 
-/// IPC buffer layout. One page per thread.
+impl ObjectKind {
+    pub fn from_u32(v: u32) -> Self {
+        use ObjectKind::*;
+        match v {
+            1 => Process,
+            2 => Thread,
+            3 => MemoryPool,
+            4 => Frame,
+            5 => DeviceMemory,
+            6 => IoPort,
+            7 => Endpoint,
+            8 => Notification,
+            9 => Interrupt,
+            10 => IrqControl,
+            11 => VCpu,
+            _ => Null,
+        }
+    }
+}
+
+/// Thread priorities: 0 (idle) .. 15 (highest). Default for new threads is 8.
+pub const PRIORITY_MAX: u64 = 15;
+pub const PRIORITY_DEFAULT: u64 = 8;
+
+/// IPC buffer layout. One page per thread, starting with the thread block.
 pub const IPC_DATA_WORDS: usize = 60;
 pub const IPC_CAP_SLOTS: usize = 4;
+/// Bytes that fit in `data` when a message carries raw bytes.
+pub const IPC_DATA_BYTES: usize = IPC_DATA_WORDS * 8;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -235,8 +306,45 @@ pub struct IpcBuffer {
     pub caps: [CapSlot; IPC_CAP_SLOTS],
 }
 
-/// Well-known capability slots in the root process (`init`), filled by the kernel at boot.
-pub mod root_slots {
+impl IpcBuffer {
+    pub const fn empty() -> Self {
+        IpcBuffer {
+            label: 0,
+            len: 0,
+            cap_count: 0,
+            badge: 0,
+            data: [0; IPC_DATA_WORDS],
+            caps: [0; IPC_CAP_SLOTS],
+        }
+    }
+
+    /// View the data words as bytes.
+    pub fn bytes(&self) -> &[u8] {
+        // SAFETY: data is a plain u64 array; viewing it as bytes is always valid.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr() as *const u8, IPC_DATA_BYTES) }
+    }
+
+    pub fn bytes_mut(&mut self) -> &mut [u8] {
+        // SAFETY: as above.
+        unsafe {
+            core::slice::from_raw_parts_mut(self.data.as_mut_ptr() as *mut u8, IPC_DATA_BYTES)
+        }
+    }
+}
+
+/// Lives at the start of every thread's IPC page. `fs:[0]` reads `self_addr`.
+#[repr(C)]
+pub struct ThreadBlock {
+    pub self_addr: u64,
+    pub thread_index: u64,
+    pub _reserved: [u64; 6],
+    pub ipc: IpcBuffer,
+}
+
+/// Well-known capability slots. The kernel fills the root process's table with these;
+/// `init` uses the same layout for the services it spawns, so every program can rely on
+/// `SELF_PROCESS` and `MEMORY_POOL` and look at `ARG0..` for what it was handed.
+pub mod slots {
     use super::CapSlot;
     pub const SELF_PROCESS: CapSlot = 1;
     pub const MEMORY_POOL: CapSlot = 2;
@@ -244,25 +352,36 @@ pub mod root_slots {
     pub const IO_PORTS: CapSlot = 4;
     pub const FRAMEBUFFER: CapSlot = 5;
     pub const RAMDISK: CapSlot = 6;
-    pub const LAPIC_MMIO: CapSlot = 7;
-    /// First free slot after the kernel's hand-off.
+    pub const ARG0: CapSlot = 8;
+    pub const ARG1: CapSlot = 9;
+    pub const ARG2: CapSlot = 10;
+    pub const ARG3: CapSlot = 11;
+    /// First slot programs may use freely.
     pub const FIRST_FREE: CapSlot = 16;
 }
 
-/// Boot information passed to `init` in a page mapped at `INIT_INFO_ADDR`.
-pub const INIT_INFO_ADDR: u64 = 0x0000_7FFF_E000_0000;
+pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"
 
+/// Read-only page mapped at `PROGRAM_INFO_ADDR` in every process.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
-pub struct InitInfo {
+pub struct ProgramInfo {
     pub magic: u64,
     pub framebuffer: FramebufferInfo,
+    /// Ramdisk size in bytes (root process only; 0 otherwise).
     pub ramdisk_len: u64,
     pub ramdisk_frames: u64,
     pub memory_pool_frames: u64,
 }
 
-pub const INIT_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS\x01"
+impl ProgramInfo {
+    /// The current process's info page.
+    pub fn current() -> &'static ProgramInfo {
+        // SAFETY: the page is always mapped read-only at this address by whoever created
+        // the process; the magic is checked by callers.
+        unsafe { &*(PROGRAM_INFO_ADDR as *const ProgramInfo) }
+    }
+}
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -274,4 +393,18 @@ pub struct FramebufferInfo {
     /// 0 = none, 1 = RGB, 2 = BGR, 3 = gray
     pub format: u32,
     pub frames: u32,
+}
+
+/// Console service protocol (user space, but shared by every client).
+pub mod console {
+    /// data[0] = byte count, bytes packed from data[1].
+    pub const WRITE: u64 = 1;
+    /// Reply: data[0] = byte count (may be 0), bytes packed from data[1].
+    pub const READ: u64 = 2;
+    /// Reply carries one Notification cap signalled whenever input arrives.
+    pub const SUBSCRIBE: u64 = 3;
+    /// Clear the screen.
+    pub const CLEAR: u64 = 4;
+    /// Maximum payload bytes per WRITE/READ.
+    pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 1) * 8;
 }

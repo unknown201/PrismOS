@@ -1,0 +1,335 @@
+//! Kernel objects (spec Section 3.1). All are reference counted; a capability holds an
+//! `Arc`. Interrupts are disabled whenever kernel code runs, and there is one CPU, so the
+//! spin locks here never spin; they document what is mutable.
+
+use alloc::collections::VecDeque;
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+use prism_abi::ProcFlags;
+use spin::Mutex;
+use x86_64::{PhysAddr, VirtAddr};
+
+use crate::arch::x86_64::trap::TrapFrame;
+use crate::cap::CapTable;
+use crate::mm::addrspace::AddressSpace;
+use crate::mm::frame;
+use crate::mm::paging::phys_to_virt;
+
+static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_id() -> u64 {
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Allocate a fresh object id (used by code that builds objects outside this module).
+pub fn peek_next_id() -> u64 {
+    next_id()
+}
+
+// ---------------------------------------------------------------------------------------
+// Memory
+
+/// Physically contiguous frames. Freed when the last reference drops, unless `device`.
+pub struct FrameObj {
+    pub phys: PhysAddr,
+    pub count: usize,
+    pub device: bool,
+}
+
+impl FrameObj {
+    pub fn alloc(count: usize, align: usize) -> Option<Arc<Self>> {
+        let phys = frame::alloc_frames(count, align)?;
+        // User-visible memory must never leak previous contents.
+        // SAFETY: freshly allocated, mapped through the physical window.
+        unsafe { core::ptr::write_bytes(phys_to_virt(phys).as_mut_ptr::<u8>(), 0, count * 4096) };
+        Some(Arc::new(FrameObj {
+            phys,
+            count,
+            device: false,
+        }))
+    }
+
+    pub fn device(phys: PhysAddr, count: usize) -> Arc<Self> {
+        Arc::new(FrameObj {
+            phys,
+            count,
+            device: true,
+        })
+    }
+
+    /// Wrap already-allocated RAM frames (e.g. the ramdisk) so they are freed on drop.
+    pub fn adopt(phys: PhysAddr, count: usize) -> Arc<Self> {
+        Arc::new(FrameObj {
+            phys,
+            count,
+            device: false,
+        })
+    }
+
+    /// Kernel view of the frames through the physical-memory window.
+    pub fn as_slice_mut(&self) -> &mut [u8] {
+        // SAFETY: the frames are owned by this object and mapped in the physical window;
+        // callers hold the only kernel-side reference while writing.
+        unsafe { core::slice::from_raw_parts_mut(phys_to_virt(self.phys).as_mut_ptr::<u8>(), self.count * 4096) }
+    }
+
+    pub fn virt(&self) -> VirtAddr {
+        phys_to_virt(self.phys)
+    }
+}
+
+impl Drop for FrameObj {
+    fn drop(&mut self) {
+        if !self.device {
+            frame::free_frames(self.phys, self.count);
+        }
+    }
+}
+
+/// Budget of frames a holder may allocate. The root process gets one covering all free
+/// memory and hands out sub-budgets.
+pub struct MemoryPool {
+    pub remaining: AtomicUsize,
+}
+
+impl MemoryPool {
+    pub fn new(frames: usize) -> Arc<Self> {
+        Arc::new(MemoryPool {
+            remaining: AtomicUsize::new(frames),
+        })
+    }
+
+    pub fn alloc(&self, count: usize, align: usize) -> Option<Arc<FrameObj>> {
+        loop {
+            let cur = self.remaining.load(Ordering::Relaxed);
+            let next = cur.checked_sub(count)?;
+            if self
+                .remaining
+                .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                break;
+            }
+        }
+        match FrameObj::alloc(count, align) {
+            Some(f) => Some(f),
+            None => {
+                self.remaining.fetch_add(count, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+}
+
+pub struct IoPortRange {
+    pub base: u16,
+    pub len: u32,
+}
+
+impl IoPortRange {
+    pub fn contains(&self, port: u16, width: u8) -> bool {
+        let end = self.base as u32 + self.len;
+        (port as u32) >= self.base as u32 && (port as u32 + width as u32) <= end
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// IPC objects
+
+pub struct Endpoint {
+    pub id: u64,
+    /// Threads blocked in send/call, oldest first.
+    pub senders: Mutex<VecDeque<Arc<Thread>>>,
+    /// Threads blocked in recv, oldest first.
+    pub receivers: Mutex<VecDeque<Arc<Thread>>>,
+}
+
+impl Endpoint {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Endpoint {
+            id: next_id(),
+            senders: Mutex::new(VecDeque::new()),
+            receivers: Mutex::new(VecDeque::new()),
+        })
+    }
+}
+
+pub struct Notification {
+    pub id: u64,
+    pub word: AtomicU64,
+    pub waiters: Mutex<VecDeque<Arc<Thread>>>,
+}
+
+impl Notification {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Notification {
+            id: next_id(),
+            word: AtomicU64::new(0),
+            waiters: Mutex::new(VecDeque::new()),
+        })
+    }
+}
+
+pub struct Interrupt {
+    pub gsi: u8,
+    pub vector: u8,
+    pub notification: Arc<Notification>,
+}
+
+impl Drop for Interrupt {
+    fn drop(&mut self) {
+        crate::arch::x86_64::irq::unbind(self.vector);
+        crate::arch::x86_64::apic::mask_gsi(self.gsi);
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Processes and threads
+
+pub struct Process {
+    pub pid: u64,
+    pub name: Mutex<String>,
+    pub flags: ProcFlags,
+    pub space: Mutex<AddressSpace>,
+    pub caps: Mutex<CapTable>,
+    pub threads: Mutex<Vec<Weak<Thread>>>,
+    pub next_thread_index: AtomicU32,
+    pub supervisor: Mutex<Option<Arc<Endpoint>>>,
+}
+
+impl Process {
+    pub fn new(name: &str, flags: ProcFlags) -> Option<Arc<Self>> {
+        Some(Arc::new(Process {
+            pid: next_id(),
+            name: Mutex::new(String::from(name)),
+            flags,
+            space: Mutex::new(AddressSpace::new()?),
+            caps: Mutex::new(CapTable::new()),
+            threads: Mutex::new(Vec::new()),
+            next_thread_index: AtomicU32::new(0),
+            supervisor: Mutex::new(None),
+        }))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ThreadState {
+    /// Created, not yet started.
+    Suspended,
+    Ready,
+    Running,
+    /// Blocked in send/call on an endpoint, waiting for a receiver.
+    BlockedSend,
+    /// Blocked in recv on an endpoint.
+    BlockedRecv,
+    /// Sent a call; waiting for the receiver's reply.
+    BlockedReply,
+    BlockedNotification,
+    Dead,
+}
+
+pub const KERNEL_STACK_FRAMES: usize = 8; // 32 KiB
+
+pub struct KernelStack {
+    frames: Arc<FrameObj>,
+}
+
+impl KernelStack {
+    pub fn new() -> Option<Self> {
+        Some(KernelStack {
+            frames: FrameObj::alloc(KERNEL_STACK_FRAMES, 1)?,
+        })
+    }
+
+    pub fn top(&self) -> VirtAddr {
+        self.frames.virt() + (KERNEL_STACK_FRAMES * 4096) as u64
+    }
+
+    /// Address where a suspended user thread's `TrapFrame` sits (top of stack minus one
+    /// frame). Both the interrupt path and the syscall path land it exactly there.
+    pub fn frame_slot(&self) -> *mut TrapFrame {
+        (self.top() - core::mem::size_of::<TrapFrame>() as u64).as_mut_ptr()
+    }
+}
+
+pub struct SchedState {
+    pub state: ThreadState,
+    pub priority: u8,
+    pub slice_left: u32,
+    /// Where this thread's register state lives while it is not running.
+    pub saved_frame: *mut TrapFrame,
+    /// Pending return value to deliver in rax when the thread resumes from a block.
+    pub pending_ret: Option<(u64, u64)>,
+}
+
+// SAFETY: `saved_frame` points into the owning thread's kernel stack; it is only
+// dereferenced by the scheduler with interrupts disabled on the single CPU.
+unsafe impl Send for SchedState {}
+unsafe impl Sync for SchedState {}
+
+pub struct Thread {
+    pub tid: u64,
+    /// None for the kernel idle thread.
+    pub process: Option<Arc<Process>>,
+    pub index: u32,
+    pub kstack: KernelStack,
+    /// IPC page (kernel view) and its user address.
+    pub ipc_frame: Option<Arc<FrameObj>>,
+    pub ipc_vaddr: u64,
+    pub sched: Mutex<SchedState>,
+    /// The thread whose `call` we received and must `reply` to.
+    pub reply_to: Mutex<Option<Arc<Thread>>>,
+    /// While blocked on an endpoint or notification: which one (for cleanup on exit).
+    pub blocked_on: Mutex<Option<BlockedOn>>,
+    /// While in `call`: the message to be transferred when a receiver shows up is in our
+    /// IPC buffer; this records whether we want a reply.
+    pub wants_reply: Mutex<bool>,
+}
+
+#[derive(Clone)]
+pub enum BlockedOn {
+    Endpoint(Arc<Endpoint>),
+    Notification(Arc<Notification>),
+}
+
+impl Thread {
+    /// Kernel-side pointer to the IPC buffer (the `IpcBuffer` inside the thread block).
+    pub fn ipc_buffer(&self) -> Option<&mut prism_abi::IpcBuffer> {
+        let f = self.ipc_frame.as_ref()?;
+        let block = f.virt().as_mut_ptr::<prism_abi::ThreadBlock>();
+        // SAFETY: the IPC frame is owned by this thread and mapped in the physical window.
+        Some(unsafe { &mut (*block).ipc })
+    }
+
+    pub fn name(&self) -> String {
+        match &self.process {
+            Some(p) => alloc::format!("{}:{}", p.name.lock(), self.index),
+            None => String::from("idle"),
+        }
+    }
+
+    pub fn state(&self) -> ThreadState {
+        self.sched.lock().state
+    }
+
+    pub fn set_state(&self, s: ThreadState) {
+        self.sched.lock().state = s;
+    }
+
+    /// Record the value the thread will see in rax (and rdx) when it next runs.
+    pub fn set_return(&self, rax: u64, rdx: u64) {
+        let mut s = self.sched.lock();
+        if s.saved_frame.is_null() {
+            s.pending_ret = Some((rax, rdx));
+        } else {
+            // SAFETY: saved_frame points into this thread's own kernel stack.
+            unsafe {
+                (*s.saved_frame).rax = rax;
+                (*s.saved_frame).rdx = rdx;
+            }
+        }
+    }
+}

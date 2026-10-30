@@ -1,17 +1,23 @@
-//! PrismOS user runtime. Programs link this and provide `fn main()` via the `entry!` macro.
+//! PrismOS user runtime. Programs link this and declare `fn main(arg: u64)` through
+//! `entry!`. Provides syscall wrappers, typed capability helpers, a heap, thread spawning,
+//! IPC convenience and the panic handler.
 
 #![no_std]
 
 extern crate alloc;
 
+pub mod cap;
+pub mod ipc;
+pub mod mem;
 pub mod sys;
+pub mod thread;
 
 use core::fmt::{self, Write};
 
 pub use prism_abi as abi;
 
-/// Writes to the kernel debug log (serial). Only for bring-up; real output goes through the
-/// console service.
+/// Writes to the kernel debug log (serial). For bring-up and diagnostics; normal output
+/// goes through the console service.
 pub struct DebugLog;
 
 impl Write for DebugLog {
@@ -32,12 +38,12 @@ macro_rules! dprintln {
     ($($arg:tt)*) => {{ $crate::dprint!($($arg)*); $crate::dprint!("\n"); }};
 }
 
-/// Declare the program entry point.
+/// Declare the program entry point. The kernel enters `_start(arg, ipc_page)`.
 #[macro_export]
 macro_rules! entry {
     ($main:path) => {
         #[unsafe(no_mangle)]
-        pub extern "C" fn _start(arg: u64) -> ! {
+        pub extern "C" fn _start(arg: u64, _ipc: u64) -> ! {
             $crate::__rt_start(arg, $main)
         }
     };
@@ -45,32 +51,29 @@ macro_rules! entry {
 
 #[doc(hidden)]
 pub fn __rt_start(arg: u64, main: fn(u64)) -> ! {
-    heap::init();
+    mem::heap::init();
     main(arg);
     sys::thread_exit()
 }
 
-mod heap {
-    use linked_list_allocator::LockedHeap;
-
-    // Static bump arena for the first milestone; a real heap grows through MemAlloc later.
-    const HEAP_SIZE: usize = 256 * 1024;
-    #[repr(align(4096))]
-    #[allow(dead_code)]
-    struct Arena([u8; HEAP_SIZE]);
-    static mut ARENA: Arena = Arena([0; HEAP_SIZE]);
-
-    #[global_allocator]
-    static HEAP: LockedHeap = LockedHeap::empty();
-
-    pub fn init() {
-        // SAFETY: ARENA is only handed to the allocator once, here, before main runs.
-        unsafe { HEAP.lock().init(core::ptr::addr_of_mut!(ARENA) as *mut u8, HEAP_SIZE) };
+/// The current thread's block (header + IPC buffer), found through the FS base the kernel
+/// set for this thread.
+pub fn thread_block() -> &'static mut abi::ThreadBlock {
+    let addr: u64;
+    // SAFETY: FS base points at this thread's block; its first word is its own address.
+    unsafe {
+        core::arch::asm!("mov {}, fs:[0]", out(reg) addr, options(nostack, readonly, preserves_flags));
+        &mut *(addr as *mut abi::ThreadBlock)
     }
+}
+
+/// The current thread's IPC buffer.
+pub fn ipc_buffer() -> &'static mut abi::IpcBuffer {
+    &mut thread_block().ipc
 }
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    dprintln!("user panic: {}", info);
+    dprintln!("\n[user panic] {}", info);
     sys::thread_exit()
 }

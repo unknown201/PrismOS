@@ -1,9 +1,11 @@
 //! Interrupt and exception entry. Every vector has a naked stub that normalises the stack
-//! into a `TrapFrame` (full general-purpose register state) and calls `trap_dispatch`.
+//! into a `TrapFrame` (full general-purpose register state) and calls the dispatcher. The
+//! dispatcher returns the frame to *resume*, which may belong to a different thread: that
+//! is the whole context switch.
 //!
 //! A full frame on every entry is what makes context switching, user-fault reporting and
 //! FOREIGN_ABI syscall redirection (spec 4.2) straightforward: the thread's complete state
-//! is always in one place.
+//! is always in one place, at the top of its kernel stack.
 
 use core::arch::naked_asm;
 
@@ -28,9 +30,10 @@ pub struct TrapFrame {
     pub rcx: u64,
     pub rbx: u64,
     pub rax: u64,
+    /// Interrupt vector, or `VECTOR_SYSCALL` for `syscall` entries.
     pub vector: u64,
     pub error_code: u64,
-    // Pushed by the CPU:
+    // Pushed by the CPU (or synthesised by the syscall entry):
     pub rip: u64,
     pub cs: u64,
     pub rflags: u64,
@@ -38,10 +41,40 @@ pub struct TrapFrame {
     pub ss: u64,
 }
 
+/// Marker in `TrapFrame::vector` for frames built by the `syscall` entry.
+pub const VECTOR_SYSCALL: u64 = 0x100;
+
 impl TrapFrame {
     #[inline]
     pub fn from_user(&self) -> bool {
         self.cs & 3 == 3
+    }
+
+    /// A fresh frame that `trap_restore` will turn into the first entry to `rip`.
+    pub fn new_user(rip: u64, rsp: u64, arg0: u64, arg1: u64) -> Self {
+        let sel = super::gdt::selectors();
+        TrapFrame {
+            rip,
+            rsp,
+            rdi: arg0,
+            rsi: arg1,
+            cs: sel.user_code.0 as u64,
+            ss: sel.user_data.0 as u64,
+            rflags: 0x202, // IF
+            ..Default::default()
+        }
+    }
+
+    pub fn new_kernel(rip: u64, rsp: u64) -> Self {
+        let sel = super::gdt::selectors();
+        TrapFrame {
+            rip,
+            rsp,
+            cs: sel.kernel_code.0 as u64,
+            ss: sel.kernel_data.0 as u64,
+            rflags: 0x202,
+            ..Default::default()
+        }
     }
 }
 
@@ -74,7 +107,7 @@ seq!(N in 0..256 {
 });
 
 /// Common entry: save registers, swap GS if we came from user mode, call the dispatcher,
-/// restore, return. `swapgs` keeps the kernel's per-CPU pointer in GS while in ring 0.
+/// then restore whichever frame it returned.
 #[unsafe(naked)]
 unsafe extern "C" fn trap_common() {
     naked_asm!(
@@ -93,7 +126,7 @@ unsafe extern "C" fn trap_common() {
         "push r13",
         "push r14",
         "push r15",
-        // cs is at [rsp + 18*8]; test RPL for user origin.
+        // cs is at [rsp + 18*8]; RPL 3 means we came from user mode.
         "test qword ptr [rsp + 18*8], 3",
         "jz 1f",
         "swapgs",
@@ -101,6 +134,18 @@ unsafe extern "C" fn trap_common() {
         "mov rdi, rsp",
         "cld",
         "call {dispatch}",
+        "jmp {restore}",
+        dispatch = sym trap_dispatch,
+        restore = sym trap_restore,
+    )
+}
+
+/// Resume the frame whose address is in `rax`. Shared by interrupt and syscall paths and
+/// used directly for the very first switch into user space.
+#[unsafe(naked)]
+pub unsafe extern "C" fn trap_restore() {
+    naked_asm!(
+        "mov rsp, rax",
         "test qword ptr [rsp + 18*8], 3",
         "jz 2f",
         "swapgs",
@@ -122,11 +167,18 @@ unsafe extern "C" fn trap_common() {
         "pop rax",
         "add rsp, 16", // vector + error code
         "iretq",
-        dispatch = sym trap_dispatch,
     )
 }
 
+/// Jump into `frame` and never return. Used once, to start the scheduler.
+pub fn enter_frame(frame: *mut TrapFrame) -> ! {
+    // SAFETY: frame is a complete, valid TrapFrame prepared by the scheduler.
+    unsafe {
+        core::arch::asm!("jmp {restore}", restore = sym trap_restore, in("rax") frame, options(noreturn));
+    }
+}
+
 /// Rust-side dispatcher. Runs with interrupts disabled (all gates are interrupt gates).
-extern "C" fn trap_dispatch(frame: &mut TrapFrame) {
-    super::idt::handle_trap(frame);
+extern "C" fn trap_dispatch(frame: &mut TrapFrame) -> *mut TrapFrame {
+    super::idt::handle_trap(frame)
 }

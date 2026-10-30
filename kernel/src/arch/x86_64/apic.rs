@@ -8,7 +8,7 @@ use x86_64::instructions::port::Port;
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::boot::BootInfo;
-use super::idt::{VECTOR_KEYBOARD, VECTOR_SERIAL, VECTOR_SPURIOUS, VECTOR_TIMER};
+use super::idt::{VECTOR_SPURIOUS, VECTOR_TIMER};
 
 const IA32_APIC_BASE: u32 = 0x1B;
 const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
@@ -29,6 +29,7 @@ pub const TICK_HZ: u64 = 1000;
 
 static LAPIC_BASE: Once<VirtAddr> = Once::new();
 static IOAPIC_BASE: Once<VirtAddr> = Once::new();
+static BSP_LAPIC_ID: Once<u32> = Once::new();
 static TICKS: AtomicU64 = AtomicU64::new(0);
 
 fn lapic_read(reg: u32) -> u32 {
@@ -61,12 +62,29 @@ fn ioapic_write(reg: u32, value: u32) {
     }
 }
 
-/// Route an ISA IRQ (identity-mapped GSI on every machine we target) to a vector on the
-/// bootstrap CPU, edge-triggered, active-high.
-fn ioapic_route(gsi: u8, vector: u8, lapic_id: u32) {
+/// Route a GSI to a vector on the bootstrap CPU, level-triggered, active-high. User-space
+/// drivers cannot clear the device before the kernel's EOI, so the kernel masks the pin
+/// when it delivers the interrupt and `unmask_gsi` (via `IrqAck`) re-enables it. Level
+/// mode then re-fires if the device is still asserting. Polarity and trigger overrides
+/// from ACPI come with MADT parsing.
+pub fn route_gsi(gsi: u8, vector: u8) {
+    let lapic_id = *BSP_LAPIC_ID.get().expect("apic not initialised");
     let low = 0x10 + 2 * gsi as u32;
     ioapic_write(low + 1, lapic_id << 24);
-    ioapic_write(low, vector as u32); // unmasked, fixed delivery, physical, edge, high
+    // fixed delivery, physical dest, active high, level-triggered (bit 15), unmasked
+    ioapic_write(low, vector as u32 | (1 << 15));
+}
+
+pub fn mask_gsi(gsi: u8) {
+    let low = 0x10 + 2 * gsi as u32;
+    let v = ioapic_read(low);
+    ioapic_write(low, v | (1 << 16));
+}
+
+pub fn unmask_gsi(gsi: u8) {
+    let low = 0x10 + 2 * gsi as u32;
+    let v = ioapic_read(low);
+    ioapic_write(low, v & !(1 << 16));
 }
 
 fn disable_legacy_pic() {
@@ -109,6 +127,7 @@ pub fn init(info: &BootInfo) {
     lapic_write(LAPIC_SVR, 0x100 | VECTOR_SPURIOUS as u32);
 
     let lapic_id = lapic_read(LAPIC_ID) >> 24;
+    BSP_LAPIC_ID.call_once(|| lapic_id);
 
     // Timer: calibrate against the PIT so TICK_HZ is real on both QEMU/TCG and KVM.
     lapic_write(LAPIC_TIMER_DIV, 0b0011); // divide by 16
@@ -116,9 +135,6 @@ pub fn init(info: &BootInfo) {
     let per_tick = (ticks_per_10ms * 100 / TICK_HZ as u32).max(1);
     lapic_write(LAPIC_LVT_TIMER, TIMER_PERIODIC | VECTOR_TIMER as u32);
     lapic_write(LAPIC_TIMER_INIT, per_tick);
-
-    ioapic_route(1, VECTOR_KEYBOARD, lapic_id);
-    ioapic_route(4, VECTOR_SERIAL, lapic_id);
 
     crate::kprintln!(
         "apic: lapic {:#x} id {} ioapic {:#x} timer {} ticks/{}ms",
@@ -163,6 +179,7 @@ fn calibrate_with_pit() -> u32 {
 pub fn end_of_interrupt() {
     lapic_write(LAPIC_EOI, 0);
 }
+
 
 pub fn on_timer_tick() {
     TICKS.fetch_add(1, Ordering::Relaxed);

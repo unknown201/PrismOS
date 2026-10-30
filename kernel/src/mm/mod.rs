@@ -1,5 +1,6 @@
 //! Memory management: physical frame allocator and kernel heap.
 
+pub mod addrspace;
 pub mod frame;
 pub mod heap;
 pub mod paging;

@@ -13,3 +13,6 @@ bench = false
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true
+prism-fbtext.workspace = true
+pc-keyboard.workspace = true
+spin.workspace = true

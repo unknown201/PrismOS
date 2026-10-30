@@ -1,0 +1,9 @@
+[package]
+name = "prism-fbtext"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Framebuffer text renderer shared by the kernel's debug console and the console service"
+
+[dependencies]
+noto-sans-mono-bitmap.workspace = true

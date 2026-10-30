@@ -86,8 +86,11 @@ dependencies = [
 name = "console"
 version = "0.1.0"
 dependencies = [
+ "pc-keyboard",
  "prism-abi",
+ "prism-fbtext",
  "prism-rt",
+ "spin",
 ]
 
 [[package]]
@@ -211,8 +214,10 @@ name = "init"
 version = "0.1.0"
 dependencies = [
  "prism-abi",
+ "prism-elf",
  "prism-rt",
  "prism-tar",
+ "spin",
 ]
 
 [[package]]
@@ -272,6 +277,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "pc-keyboard"
+version = "0.9.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "73c53b65bbadd653c9d125e745d2659a3a060539b17d96ab1c59f9f5bfdacce5"
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -293,11 +304,24 @@ dependencies = [
  "linked_list_allocator",
  "noto-sans-mono-bitmap",
  "prism-abi",
+ "prism-elf",
+ "prism-fbtext",
  "prism-tar",
  "seq-macro",
  "spin",
  "uart_16550",
  "x86_64",
+]
+
+[[package]]
+name = "prism-elf"
+version = "0.1.0"
+
+[[package]]
+name = "prism-fbtext"
+version = "0.1.0"
+dependencies = [
+ "noto-sans-mono-bitmap",
 ]
 
 [[package]]

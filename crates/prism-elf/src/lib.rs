@@ -1,0 +1,261 @@
+//! Minimal ELF64 loader for the executables PrismOS builds: static (ET_EXEC) or static-PIE
+//! (ET_DYN with only R_X86_64_RELATIVE relocations), x86_64, page-aligned segments.
+//!
+//! The loader produces a flat image covering `[image_start, image_end)` of the file's
+//! virtual address space, which the caller places in memory it allocated. Permissions are
+//! queried per page so the caller can map with the right rights.
+
+#![no_std]
+
+extern crate alloc;
+
+use alloc::vec::Vec;
+
+pub const PAGE: u64 = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ElfError {
+    TooShort,
+    BadMagic,
+    NotElf64,
+    NotX86_64,
+    UnsupportedType,
+    BadProgramHeader,
+    UnsupportedRelocation(u32),
+    SegmentOutOfRange,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Segment {
+    pub vaddr: u64,
+    pub memsz: u64,
+    pub filesz: u64,
+    pub offset: u64,
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Reloc {
+    /// Address (file vaddr) of the 8-byte slot to patch.
+    pub offset: u64,
+    pub addend: i64,
+}
+
+pub struct Elf<'a> {
+    bytes: &'a [u8],
+    pub pie: bool,
+    pub entry: u64,
+    pub segments: Vec<Segment>,
+    pub relocs: Vec<Reloc>,
+    /// Lowest page covered by a load segment (file vaddr).
+    pub image_start: u64,
+    /// One past the highest byte covered, rounded up to a page (file vaddr).
+    pub image_end: u64,
+}
+
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
+const PF_X: u32 = 1;
+const PF_W: u32 = 2;
+const PF_R: u32 = 4;
+const DT_RELA: i64 = 7;
+const DT_RELASZ: i64 = 8;
+const DT_RELAENT: i64 = 9;
+const R_X86_64_NONE: u32 = 0;
+const R_X86_64_RELATIVE: u32 = 8;
+
+fn u16_at(b: &[u8], o: usize) -> u16 {
+    u16::from_le_bytes([b[o], b[o + 1]])
+}
+fn u32_at(b: &[u8], o: usize) -> u32 {
+    u32::from_le_bytes(b[o..o + 4].try_into().unwrap())
+}
+fn u64_at(b: &[u8], o: usize) -> u64 {
+    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+}
+
+impl<'a> Elf<'a> {
+    pub fn parse(bytes: &'a [u8]) -> Result<Self, ElfError> {
+        if bytes.len() < 64 {
+            return Err(ElfError::TooShort);
+        }
+        if &bytes[0..4] != b"\x7fELF" {
+            return Err(ElfError::BadMagic);
+        }
+        if bytes[4] != 2 {
+            return Err(ElfError::NotElf64);
+        }
+        let e_type = u16_at(bytes, 16);
+        let e_machine = u16_at(bytes, 18);
+        if e_machine != 62 {
+            return Err(ElfError::NotX86_64);
+        }
+        let pie = match e_type {
+            2 => false,
+            3 => true,
+            _ => return Err(ElfError::UnsupportedType),
+        };
+        let entry = u64_at(bytes, 24);
+        let phoff = u64_at(bytes, 32) as usize;
+        let phentsize = u16_at(bytes, 54) as usize;
+        let phnum = u16_at(bytes, 56) as usize;
+        if phentsize < 56 || phoff + phnum * phentsize > bytes.len() {
+            return Err(ElfError::BadProgramHeader);
+        }
+
+        let mut segments = Vec::new();
+        let mut dynamic: Option<(u64, u64)> = None; // (offset in file, size)
+        let mut image_start = u64::MAX;
+        let mut image_end = 0u64;
+        for i in 0..phnum {
+            let ph = &bytes[phoff + i * phentsize..phoff + (i + 1) * phentsize];
+            let p_type = u32_at(ph, 0);
+            let p_flags = u32_at(ph, 4);
+            let p_offset = u64_at(ph, 8);
+            let p_vaddr = u64_at(ph, 16);
+            let p_filesz = u64_at(ph, 32);
+            let p_memsz = u64_at(ph, 40);
+            match p_type {
+                PT_LOAD => {
+                    if p_offset + p_filesz > bytes.len() as u64 || p_filesz > p_memsz {
+                        return Err(ElfError::SegmentOutOfRange);
+                    }
+                    if p_memsz == 0 {
+                        continue;
+                    }
+                    segments.push(Segment {
+                        vaddr: p_vaddr,
+                        memsz: p_memsz,
+                        filesz: p_filesz,
+                        offset: p_offset,
+                        read: p_flags & PF_R != 0,
+                        write: p_flags & PF_W != 0,
+                        exec: p_flags & PF_X != 0,
+                    });
+                    image_start = image_start.min(p_vaddr & !(PAGE - 1));
+                    image_end = image_end.max((p_vaddr + p_memsz).next_multiple_of(PAGE));
+                }
+                PT_DYNAMIC => dynamic = Some((p_offset, p_filesz)),
+                _ => {}
+            }
+        }
+        if segments.is_empty() {
+            return Err(ElfError::BadProgramHeader);
+        }
+
+        let mut relocs = Vec::new();
+        if let Some((dyn_off, dyn_sz)) = dynamic {
+            let mut rela_addr = None;
+            let mut rela_sz = 0u64;
+            let mut rela_ent = 24u64;
+            let mut o = dyn_off as usize;
+            let end = (dyn_off + dyn_sz) as usize;
+            while o + 16 <= end && o + 16 <= bytes.len() {
+                let tag = u64_at(bytes, o) as i64;
+                let val = u64_at(bytes, o + 8);
+                match tag {
+                    0 => break,
+                    DT_RELA => rela_addr = Some(val),
+                    DT_RELASZ => rela_sz = val,
+                    DT_RELAENT => rela_ent = val,
+                    _ => {}
+                }
+                o += 16;
+            }
+            if let Some(rela_vaddr) = rela_addr {
+                // DT_RELA is a vaddr; translate to a file offset through the segments.
+                let file_off = vaddr_to_offset(&segments, rela_vaddr)
+                    .ok_or(ElfError::SegmentOutOfRange)?;
+                let mut o = file_off as usize;
+                let end = o + rela_sz as usize;
+                while o + 24 <= end && o + 24 <= bytes.len() {
+                    let r_offset = u64_at(bytes, o);
+                    let r_info = u64_at(bytes, o + 8);
+                    let r_addend = u64_at(bytes, o + 16) as i64;
+                    let r_type = (r_info & 0xFFFF_FFFF) as u32;
+                    match r_type {
+                        R_X86_64_RELATIVE => relocs.push(Reloc {
+                            offset: r_offset,
+                            addend: r_addend,
+                        }),
+                        R_X86_64_NONE => {}
+                        other => return Err(ElfError::UnsupportedRelocation(other)),
+                    }
+                    o += rela_ent as usize;
+                }
+            }
+        }
+
+        Ok(Elf {
+            bytes,
+            pie,
+            entry,
+            segments,
+            relocs,
+            image_start,
+            image_end,
+        })
+    }
+
+    /// Size in bytes of the flat image.
+    pub fn image_size(&self) -> u64 {
+        self.image_end - self.image_start
+    }
+
+    /// Fill `image` (length `image_size()`) with the loaded segments, relocated so the
+    /// image's first byte lives at `load_base`. For non-PIE executables `load_base` must
+    /// equal `image_start`. Returns the entry point address.
+    pub fn populate(&self, image: &mut [u8], load_base: u64) -> Result<u64, ElfError> {
+        assert_eq!(image.len() as u64, self.image_size());
+        if !self.pie && load_base != self.image_start {
+            return Err(ElfError::UnsupportedType);
+        }
+        image.fill(0);
+        for s in &self.segments {
+            let dst = (s.vaddr - self.image_start) as usize;
+            let src = &self.bytes[s.offset as usize..(s.offset + s.filesz) as usize];
+            image[dst..dst + src.len()].copy_from_slice(src);
+        }
+        // Relocation delta: where `image_start` ended up minus where the file put it.
+        let delta = load_base.wrapping_sub(self.image_start);
+        for r in &self.relocs {
+            let at = r.offset.wrapping_sub(self.image_start) as usize;
+            if at + 8 > image.len() {
+                return Err(ElfError::SegmentOutOfRange);
+            }
+            let value = (r.addend as u64).wrapping_add(delta);
+            image[at..at + 8].copy_from_slice(&value.to_le_bytes());
+        }
+        Ok(self.entry.wrapping_add(delta))
+    }
+
+    /// Permission bits (read, write, exec) for the page at `page_index` of the image.
+    pub fn page_perms(&self, page_index: u64) -> (bool, bool, bool) {
+        let page_start = self.image_start + page_index * PAGE;
+        let page_end = page_start + PAGE;
+        let mut p = (false, false, false);
+        for s in &self.segments {
+            let s_start = s.vaddr & !(PAGE - 1);
+            let s_end = (s.vaddr + s.memsz).next_multiple_of(PAGE);
+            if s_start < page_end && s_end > page_start {
+                p.0 |= s.read;
+                p.1 |= s.write;
+                p.2 |= s.exec;
+            }
+        }
+        p
+    }
+
+    pub fn page_count(&self) -> u64 {
+        self.image_size() / PAGE
+    }
+}
+
+fn vaddr_to_offset(segments: &[Segment], vaddr: u64) -> Option<u64> {
+    segments
+        .iter()
+        .find(|s| vaddr >= s.vaddr && vaddr < s.vaddr + s.filesz)
+        .map(|s| s.offset + (vaddr - s.vaddr))
+}

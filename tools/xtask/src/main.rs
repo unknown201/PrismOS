@@ -174,11 +174,10 @@ fn find_ovmf(qemu: &Path, out: &Path) -> (PathBuf, PathBuf) {
     ));
     for (code, vars) in candidates {
         if code.exists() && vars.exists() {
-            // Vars must be writable; keep a private copy per run.
+            // Vars must be writable and should start clean every run so stale boot
+            // entries never send us into the firmware shell.
             let vars_copy = out.join("ovmf-vars.fd");
-            if !vars_copy.exists() {
-                fs::copy(&vars, &vars_copy).expect("copy OVMF vars");
-            }
+            fs::copy(&vars, &vars_copy).expect("copy OVMF vars");
             return (code, vars_copy);
         }
     }

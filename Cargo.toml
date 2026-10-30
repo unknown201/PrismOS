@@ -4,6 +4,8 @@ members = [
     "kernel",
     "crates/prism-abi",
     "crates/prism-tar",
+    "crates/prism-elf",
+    "crates/prism-fbtext",
     "user/prism-rt",
     "user/init",
     "user/console",
@@ -22,12 +24,15 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
+prism-elf = { path = "crates/prism-elf" }
+prism-fbtext = { path = "crates/prism-fbtext" }
 prism-rt = { path = "user/prism-rt" }
 bootloader_api = "0.11.17"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "lazy"] }
 bitflags = "2"
 seq-macro = "0.3"
+pc-keyboard = "0.9"
 linked_list_allocator = "0.10"
 noto-sans-mono-bitmap = { version = "0.3", default-features = false, features = ["regular", "size_16", "unicode-basic-latin", "unicode-specials"] }
 
