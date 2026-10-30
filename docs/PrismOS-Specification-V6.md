@@ -159,6 +159,65 @@ notifications); `MAP` (frames into a process); `CONTROL` (process/thread managem
 
 ---
 
+### 3.5 Cluster Model: Two Nodes, One Machine (Milestone 2)
+
+PrismOS nodes that share a network form one machine. "One machine" means exactly this:
+
+1. **One process namespace.** Every process has a cluster-wide id `<node>:<pid>`. `ps` on any
+   terminal lists processes on every node; `kill` works on any of them from any terminal.
+2. **One service namespace.** Services register names (`console`, `procd`, later `netd`,
+   `casd`) with the fabric. A lookup returns a local capability: the real endpoint when the
+   service is on this node, a *proxy endpoint* when it is elsewhere. Clients cannot tell.
+3. **Processes run anywhere.** `run <program> [@node]` starts a program from the ramdisk on
+   the named node, or on the least-loaded node when none is named. The program's output goes
+   to the terminal that launched it, wherever it runs, because the console capability it
+   receives is a proxy back to that terminal's console service.
+4. **Every terminal is a terminal of the whole machine.** Each node's serial console and
+   framebuffer runs its own shell session (as two ttys on one Unix machine do), and every
+   session sees and controls the same global state.
+
+What it does not mean, yet: no process migration, no shared memory across nodes, no fault
+tolerance beyond reporting a node as gone. Those are Phase 6.
+
+#### Components
+
+| Component | Node | Role |
+| :--- | :--- | :--- |
+| `netd` | each | virtio-net driver (modern PCI, MSI-X), smoltcp Ethernet/IPv4/UDP, DHCP client. Exposes a UDP socket service over IPC with shared-frame rings for payloads. |
+| `fabricd` | each | Membership (UDP broadcast HELLO on port 7700 every 500 ms; node id derived from the MAC; three missed HELLOs = gone), a request/reply transport with ids and retries, remote endpoint proxies, and the cluster name service. |
+| `procd` | each | Process table for this node: spawn from the ramdisk (moves out of `init`), exit tracking through kernel exit notifications, `kill` via `ProcDestroy`. Answers global queries by fanning out through `fabricd`. |
+| `shell` | per terminal | Cluster-aware commands: `nodes`, `ps`, `run`, `kill`, plus the Milestone 1 set. |
+
+#### Remote endpoints
+
+A proxy endpoint is an ordinary kernel `Endpoint` whose receiver is a `fabricd` thread. A
+`call` on it is serialised (label, data words, no capabilities) into a fabric request,
+sent to the owning node, executed there by `fabricd` as a `call` on the real endpoint, and
+the reply travels back. Capabilities do not cross nodes; the one exception is the console
+proxy a remote-spawned program receives, which `fabricd` constructs by name. Message size is
+bounded by the IPC buffer (480 bytes), which fits in one UDP datagram.
+
+#### Kernel additions required
+
+| Syscall | Why |
+| :--- | :--- |
+| `TimerSet(notification, ms, bits)` | smoltcp retransmits, HELLO heartbeats, request timeouts. One-shot, re-armed by the caller. |
+| `DevMemCreate(irq_control, phys, frames)` | PCI BARs of the virtio-net device as `DeviceMemory`. |
+| `IrqBindMsi(irq_control, notification, bits) -> (Interrupt, addr, data)` | MSI-X vectors for virtio queues; no I/O APIC routing tables to guess for PCI INTx. |
+| `ProcDestroy(process)` | `kill`. Tears down threads, unmaps memory, drops the capability table. |
+| `ProcSetExitNotification(process, notification, bits)` | `procd` learns when a process's last thread dies. |
+| `ProcGetInfo(process)` | thread count and memory frames, for `ps`. |
+
+Nothing about the fabric lives in the kernel; it is all user-space services talking over
+the Milestone 1 IPC. That is the point of the exercise: the microkernel should not need to
+know that the machine spans two hosts.
+
+#### Node identity and configuration
+
+One image boots on both nodes. A node's id is its primary MAC; its name is `prism-<last two
+MAC bytes>` until a `hostname <name>` command renames it (not persisted until `casd`
+exists). IP addresses come from the house DHCP server through `netd`.
+
 ## 4. Linux Compatibility Layer
 
 V5 described "Linux Kernel Library (LKL) enclaves executing full Linux kernels in ring 3
@@ -284,12 +343,17 @@ near-term milestones.
 | :--- | :--- | :--- | :--- |
 | **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Done** 2026-10-30 |
 | **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | **Done** 2026-10-30 (verified on QEMU and VM 124 on piper) |
-| **2** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `netd` (smoltcp + virtio-net), `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN. | **Next** |
-| **3a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
-| **3b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
-| **2'** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
-| **4** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
-| **5** | Distributed inference | CXL page migration, RDMA collectives. | Scheduled |
+| **2** | **Two nodes, one machine** | Second VM on the `host` Proxmox node. `netd` (virtio-net, smoltcp, DHCP), `fabricd` (membership, remote endpoints, name service), `procd`, cluster-aware shell. Kernel: timers, device memory, MSI-X, process destroy and exit notification. Done when, from either VM's console, `nodes` shows both, `run hello @<other>` prints in that console, `ps` on the other console shows it, and `kill` from either ends it. Section 3.5. | **Next** |
+| **2a** | Networking | Second VM created. `netd` with virtio-net and smoltcp; the two nodes exchange UDP datagrams; `ping`-style test from the shell. | Planned |
+| **2b** | Membership | `fabricd` HELLO protocol; `nodes` lists both nodes on both consoles; a stopped VM disappears within two seconds. | Planned |
+| **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | Planned |
+| **2d** | Processes | `procd`, kernel `ProcDestroy` and exit notifications; global `ps`, `run @node`, `kill`. Acceptance test above. | Planned |
+| **3** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` already exists from Milestone 2. | Planned |
+| **4a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
+| **4b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
+| **4c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
+| **5** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
+| **6** | Distributed inference | Process migration, CXL page migration, RDMA collectives, shared memory across nodes. | Scheduled |
 
 ---
 
@@ -424,6 +488,33 @@ framebuffer. The framebuffer shows the same shell for the Proxmox noVNC console.
 
 ---
 
+### ADR-012: The cluster is built entirely in user space over Milestone 1 IPC
+**Context.** Milestone 2 makes two VMs on two Proxmox hosts one machine (Section 3.5).
+The kernel could learn about nodes (distributed capabilities, kernel-level RPC), or the
+fabric could be ordinary services.
+**Decision.** User-space services only: `netd`, `fabricd`, `procd`. The kernel gains timers,
+device-memory and MSI-X capabilities, and process destroy/exit notification, none of
+which know about the network. Remote endpoints are proxies owned by `fabricd`.
+**Consequences.** The microkernel stays small and verifiable; a fabric bug cannot crash a
+node. Cross-node capability transfer is not available, so remote services are addressed by
+name, and the console proxy for remote programs is constructed by `fabricd`.
+
+### ADR-013: One shell per terminal, one global namespace
+**Context.** "One terminal" could mean a single shared shell session mirrored on every
+console, or independent sessions over shared state.
+**Decision.** Each console runs its own shell session; all sessions see the same process
+and service namespaces, and a program's output follows the terminal that launched it. This
+is the model of multiple ttys on one machine.
+**Consequences.** No session replication protocol. Two people can work on the machine at
+once from two consoles.
+
+### ADR-014: Fabric transport is UDP/IPv4 on the house LAN with DHCP
+**Context.** Nodes could talk over a private EtherType (no IP) or over IP.
+**Decision.** UDP over IPv4 with addresses from the house DHCP server; discovery by
+broadcast on port 7700. Request/reply with ids and retransmission in `fabricd`.
+**Consequences.** Works on the existing bridge with no host configuration, reaches other
+LAN hosts later (Milestone 3 needs IP anyway), and smoltcp provides the stack.
+
 ## Appendix A: Changes from V5
 
 | V5 | V6 |
@@ -436,6 +527,7 @@ framebuffer. The framebuffer shows the same shell for the Proxmox noVNC console.
 | Executable format undefined | ELF native, WASM hosted, Linux ELF via `linuxd` (3.4, ADR-007) |
 | "LKL enclaves in ring 3 MicroVMs" | Three tiers: libc port, `linuxd` personality, `vmmd` MicroVMs; LKL repositioned (Section 4, ADR-006) |
 | Network and storage stack placement undefined | User-space `netd` and `blkd` (ADR-008) |
-| Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 and 2 (Section 7) |
+| Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 to 3 (Section 7) |
+| Distribution described only as a Phase 5 inference fabric | Two-node single system image as Milestone 2 (Section 3.5, ADR-012 to ADR-014) |
 | No repository structure | Workspace layout (Section 8) |
 | IOMMU listed as a boot requirement | Required only for DMA pass-through (2.1) |

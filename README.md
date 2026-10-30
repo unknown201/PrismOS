@@ -11,7 +11,8 @@ maps to a section there.
 | :--- | :--- |
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
-| Milestone 2: nginx under the Linux ABI personality (`linuxd`) | Next |
+| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | Next, see spec section 3.5 |
+| Milestone 3: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
 
