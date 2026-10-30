@@ -1,6 +1,6 @@
 //! Minimal PCI configuration-space access through the legacy 0xCF8/0xCFC mechanism,
-//! using the IoPort capability. Bus 0 only, which is where QEMU and Proxmox put
-//! virtio devices on q35.
+//! using the IoPort capability. Walks bridges from bus 0, since Proxmox places virtio
+//! devices behind a PCI bridge on q35.
 
 use prism_abi::{Syscall, slots};
 use prism_rt::sys::{check, syscall3, syscall4};
@@ -44,27 +44,51 @@ pub fn write16(d: Device, off: u8, v: u16) {
     write32(d, off & 0xFC, new);
 }
 
-/// Find the first function on bus 0 with the given vendor and any of `device_ids`.
-pub fn find(vendor: u16, device_ids: &[u16]) -> Option<Device> {
-    for slot in 0..32u8 {
-        for func in 0..8u8 {
-            let d = Device { bus: 0, slot, func };
-            let id = read32(d, 0);
-            if id == 0xFFFF_FFFF {
-                if func == 0 {
+/// Every function reachable from bus 0, walking PCI-to-PCI bridges and PCIe root ports:
+/// (device, vendor | device << 16).
+pub fn scan() -> alloc::vec::Vec<(Device, u32)> {
+    let mut out = alloc::vec::Vec::new();
+    let mut pending: alloc::vec::Vec<u8> = alloc::vec![0];
+    let mut seen: alloc::vec::Vec<u8> = alloc::vec::Vec::new();
+    while let Some(bus) = pending.pop() {
+        if seen.contains(&bus) {
+            continue;
+        }
+        seen.push(bus);
+        for slot in 0..32u8 {
+            for func in 0..8u8 {
+                let d = Device { bus, slot, func };
+                let id = read32(d, 0);
+                if id == 0xFFFF_FFFF {
+                    if func == 0 {
+                        break;
+                    }
+                    continue;
+                }
+                let header = read8(d, 0x0E);
+                if header & 0x7F == 1 {
+                    // Bridge: secondary bus number at 0x19.
+                    let secondary = read8(d, 0x19);
+                    if secondary != 0 && !seen.contains(&secondary) {
+                        pending.push(secondary);
+                    }
+                }
+                out.push((d, id));
+                if func == 0 && header & 0x80 == 0 {
                     break;
                 }
-                continue;
-            }
-            if (id & 0xFFFF) as u16 == vendor && device_ids.contains(&((id >> 16) as u16)) {
-                return Some(d);
-            }
-            if func == 0 && read8(d, 0x0E) & 0x80 == 0 {
-                break; // single-function device
             }
         }
     }
-    None
+    out
+}
+
+/// Find the first function with the given vendor and any of `device_ids`.
+pub fn find(vendor: u16, device_ids: &[u16]) -> Option<Device> {
+    scan()
+        .into_iter()
+        .find(|(_, id)| (id & 0xFFFF) as u16 == vendor && device_ids.contains(&((id >> 16) as u16)))
+        .map(|(d, _)| d)
 }
 
 /// Physical base of BAR `n` (handles 64-bit BARs). Returns None for I/O BARs.

@@ -489,6 +489,10 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
 - Single CPU. SMP startup, per-CPU run queues and TLB shootdown are Phase 1 follow-ups.
 - The kernel's own serial writer and the console service share COM1; kernel output after
   boot is diagnostics only.
+- `netd` drives one virtio-net device with a single MSI-X vector and one receive and one
+  transmit queue; multi-queue, checksum offload and TCP come with Milestone 3.
+- Proxmox attaches virtio devices behind a PCI bridge (`pci.0` is a bridge at 0:30.0 on
+  the `pcie.0` root); the PCI scan therefore walks bridges from bus 0.
 
 ---
 
@@ -511,7 +515,7 @@ near-term milestones.
 | **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Done** 2026-10-30 |
 | **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | **Done** 2026-10-30 (verified on QEMU and VM 124 on piper) |
 | **2** | **Two nodes, one machine** | Second VM on the `host` Proxmox node. `netd`, `fabricd`, `procd`, cluster-aware shell, two-level scheduling with manifest-driven placement, telemetry, inspection API and process migration. Sections 3.5 to 3.7. Done when the acceptance tests of 2d and 2f pass from both consoles. | **Next** |
-| **2a** | Networking | Second VM created. `netd` with virtio-net and smoltcp; the two nodes exchange UDP datagrams; `ping`-style test from the shell. | Planned |
+| **2a** | Networking | Second VM created. `netd` with virtio-net and smoltcp; the two nodes exchange UDP datagrams; `ping`-style test from the shell. | **Done** 2026-10-30: VM 124 (piper, 10.20.25.137) and VM 126 (host, 10.20.25.82) ping each other at under 1 ms |
 | **2b** | Membership | `fabricd` HELLO protocol with latency measurement; `nodes` lists both nodes and the round-trip on both consoles; a stopped VM disappears within two seconds. | Planned |
 | **2c** | Remote endpoints and names | Request/reply transport; name service; `echo` through a remote console proxy. | Planned |
 | **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | Planned |

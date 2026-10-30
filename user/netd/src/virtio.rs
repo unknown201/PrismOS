@@ -248,7 +248,7 @@ impl Nic {
     /// on every device interrupt (MSI-X vector 0 shared by all queues).
     pub fn init(irq_ntf: CapSlot, irq_bits: u64) -> Option<Nic> {
         let dev = pci::find(VIRTIO_VENDOR, &VIRTIO_NET_IDS)?;
-        dprintln!("netd: virtio-net at pci 0:{}.{}", dev.slot, dev.func);
+        dprintln!("netd: virtio-net at pci {}:{}.{}", dev.bus, dev.slot, dev.func);
 
         let mut common = None;
         let mut notify = None;

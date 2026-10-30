@@ -11,7 +11,7 @@ maps to a section there.
 | :--- | :--- |
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
-| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | Next, see spec section 3.5 |
+| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Stage 2a (networking) done: VM 124 on piper and VM 126 on host ping each other through `netd`. |
 | Milestone 3: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
@@ -27,7 +27,8 @@ user/
   prism-rt     user runtime: _start, syscalls, caps, memory, threads, IPC
   init         root process: loads services from the ramdisk, hands out capabilities
   console      COM1 + PS/2 keyboard + framebuffer; serves the console protocol
-  shell        the Milestone 1 shell
+  shell        the Milestone 1 shell (+ `net`, `ping`)
+  netd         virtio-net (modern PCI, MSI-X) + smoltcp + DHCP; UDP over IPC
 tools/xtask    build driver (host)
 vm/            piper VM scripts
 docs/          specification and history
@@ -44,7 +45,7 @@ cargo xtask build            # kernel + user programs + ramdisk + out/prismos.im
 cargo xtask run              # boot in QEMU, serial on stdio
 cargo xtask run --display    # same, with the framebuffer window
 cargo xtask test             # boot in QEMU, drive the shell over a TCP serial port, check output
-cargo xtask deploy           # flash the image onto the piper VM (ID 124) and restart it
+cargo xtask deploy [--node piper|host|all]   # flash the VM(s): 124 on piper, 126 on host (default all)
 cargo xtask clippy
 ```
 
@@ -71,5 +72,5 @@ use `cargo xtask test`, which talks to the serial port over TCP, or press Enter 
 
 ## Shell commands
 
-`help`, `echo`, `uptime`, `caps`, `clear`, `yield`, `fault` (null dereference: the kernel
-kills the shell thread and the console stays up), `panic`.
+`help`, `echo`, `uptime`, `caps`, `net`, `ping <ipv4>`, `clear`, `yield`, `fault` (null
+dereference: the kernel kills the shell thread and the console stays up), `panic`.
