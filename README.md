@@ -12,7 +12,8 @@ maps to a section there.
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
 | Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Stages 2a to 2d done: the two VMs form one process space. `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `where` and `kill` work from either console. Stages 2e (telemetry, inspection API) and 2f (adaptive migration) remain. |
-| Milestone 3: nginx under the Linux ABI personality (`linuxd`) | Planned |
+| Milestone 3: packages and updates (repository container on piper, `pkgd`, A/B kernel slots, `pkg update` across the cluster) | Planned, spec section 5.6 |
+| Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
 

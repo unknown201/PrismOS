@@ -178,7 +178,7 @@ PrismOS nodes that share a network form one machine. "One machine" means exactly
 
 What it does not mean, yet: no shared memory across nodes and no fault tolerance beyond
 reporting a node as gone. Process migration is part of Milestone 2 (Section 3.6.1); the
-remote memory tier is Phase 6.
+remote memory tier is Phase 7.
 
 #### Components
 
@@ -250,7 +250,7 @@ as a whole.
 runs. "Memory on one node, CPU on another" at page granularity is a **remote memory tier**:
 frames backed by another node and faulted in over the network (and later CXL/RDMA). It costs
 at least one network round trip per cold page, so it is never chosen automatically; a
-manifest opts a component in. It is Phase 6 work and is listed here so that the placement
+manifest opts a component in. It is Phase 7 work and is listed here so that the placement
 API carries the concept from day one.
 
 **Devices are services.** A GPU, NIC or disk is driven by a service on the node that owns
@@ -328,7 +328,7 @@ them through the `placement` service name like any other service.
 ### 3.7 Application Manifest
 
 Every program ships with a manifest, `<name>.manifest.toml` next to it in the ramdisk and,
-from Phase 4, inside its signed CAS object (V5's dependency manifest and this one are the
+from Phase 5a, inside its signed CAS object (V5's dependency manifest and this one are the
 same file). The manifest describes what the program needs and how much freedom the
 scheduler has. Absent manifest means one component, `placement = "auto"`, no requirements.
 
@@ -369,7 +369,7 @@ to = "gpu"
 latency = "200us"            # target one-way; the scheduler weighs affinity by this
 bandwidth = "high"
 
-[dependencies]               # V5 Section 5.4: pinned by digest from Phase 4
+[dependencies]               # V5 Section 5.4: pinned by digest from Phase 5a
 libtensor = "blake3:8f434346648f6b96df89dda901c5176b10a6d83961dd..."
 ```
 
@@ -476,7 +476,7 @@ V5 Section 5.4.5 is kept in full in intent. Summary of the enforced rules:
    layer; identical read-only text pages map to shared physical frames across processes.
 
 The milestone path does not yet implement signing or deduplication. The ramdisk is a plain
-`ustar` archive, and `init` loads from it directly. `casd` replaces that in Phase 3a.
+`ustar` archive, and `init` loads from it directly. `casd` replaces that in Phase 5a.
 
 ### 5.5 Known gaps after Milestone 1
 
@@ -512,6 +512,47 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
 
 ---
 
+### 5.6 Packages and Updates (Milestone 3)
+
+Everything above the bootloader is a package, and the machine updates itself the way
+`apt` or `npm` updates a system: resolve, fetch, verify, install, activate, roll back.
+
+**Repository.** An LXC container on piper (`prism-pkg`, one service per container as the
+house convention has it) serves a static repository over HTTP: an index (`index.json`:
+package name, version, BLAKE3 digest, size, dependencies, target node features) and the
+package files. `cargo xtask publish` builds packages from the workspace and pushes them to
+the container; `prod-prox` can expose the repository as `pkg.example.com` later.
+
+**Package format.** A `ustar` archive holding `package.toml` (name, version, kind,
+dependencies, the component manifest where applicable), the binaries, and a detached
+signature. `kind` is `kernel`, `service`, `program` or `manifest-only`. The digest in the
+index is the digest of the archive, so a package is also a CAS object (Section 5.4) and the
+Phase 5a store is the package cache.
+
+**`pkgd`** on every node (`pkg` on the shell): keeps the installed set and the local cache,
+fetches over TCP through `netd` (smoltcp's TCP socket; the first TCP user, which Milestone
+4 also needs), verifies digests before anything is unpacked, and installs:
+
+- **programs and manifests**: dropped into the local store; `procd` loads from the store
+  before the ramdisk, so the next `run` uses the new version.
+- **services**: installed into the store, then restarted in place by `procd` (`init` is the
+  supervisor for the core set); a service that fails to come up is rolled back to the
+  previous version automatically.
+- **kernel and bootloader**: written to the inactive boot slot of an A/B pair on the boot
+  disk (two kernel files and two ramdisks on the ESP; `boot.json` selects the slot), the slot
+  is marked "trial", and the node reboots. The first successful `pkgd` start on the new
+  kernel marks the slot good; a failure to reach that point within a boot timeout makes the
+  bootloader fall back to the previous slot.
+
+**Cluster semantics.** `pkg update` on one console updates every node, one node at a time,
+waiting for each to rejoin the fabric before the next, so the machine never loses both
+halves at once. Versions are visible per node in `nodes`, and a mixed-version cluster is
+tolerated for services whose protocol version matches.
+
+**Dependencies on earlier work.** Needs TCP in `netd`, a block-device service (`blkd`) and
+a writable file system for the store on the boot disk, and `casd`-style digests. The
+ramdisk stays as the fallback image a node boots when the store is unusable.
+
 ## 6. Verification Strategy
 
 Unchanged from V5 in intent. Kani proofs target the capability table, the scheduler's queue
@@ -537,12 +578,13 @@ near-term milestones.
 | **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | **Done** 2026-10-30 on VM 124 and VM 126: `run hello @prism-5fb6` from piper printed on piper's console; `run infer` put `gpu` on the node tagged `gpu` and `compute` on the other; `ps` identical on both; `where` gives the reason; cross-node `kill` works |
 | **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | Planned |
 | **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | Planned |
-| **3** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` already exists from Milestone 2. | Planned |
-| **4a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
-| **4b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
-| **4c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
-| **5** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
-| **6** | Distributed inference | Process migration, CXL page migration, RDMA collectives, shared memory across nodes. | Scheduled |
+| **3** | **Packages and updates** | A package repository in an LXC container on piper (`prism-pkg`) and a `pkgd` service on every node. Everything above the bootloader ships as a package: kernel, services, programs and manifests. `pkg list/install/update/remove` on the shell; the whole OS updates itself the way `apt` or `npm` does, with A/B boot slots for the kernel and restart-in-place for services. Section 5.6. | Planned |
+| **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` and TCP already exist from Milestones 2 and 3. | Planned |
+| **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
+| **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
+| **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
+| **6** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
+| **7** | Distributed inference | Process migration, CXL page migration, RDMA collectives, shared memory across nodes. | Scheduled |
 
 ---
 
@@ -740,7 +782,8 @@ the scheduler, and in all three cases `where` says exactly why it is where it is
 | Executable format undefined | ELF native, WASM hosted, Linux ELF via `linuxd` (3.4, ADR-007) |
 | "LKL enclaves in ring 3 MicroVMs" | Three tiers: libc port, `linuxd` personality, `vmmd` MicroVMs; LKL repositioned (Section 4, ADR-006) |
 | Network and storage stack placement undefined | User-space `netd` and `blkd` (ADR-008) |
-| Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 to 3 (Section 7) |
+| Phases 1 to 3 marked Complete | Roadmap reset with Milestones 1 to 4 (Section 7) |
+| No package or update mechanism | Package repository container, `pkgd`, A/B kernel slots as Milestone 3 (Section 5.6) |
 | Distribution described only as a Phase 5 inference fabric | Two-node single system image with two-level scheduling, manifests and migration as Milestone 2 (Sections 3.5 to 3.7, ADR-012 to ADR-016) |
 | No repository structure | Workspace layout (Section 8) |
 | IOMMU listed as a boot requirement | Required only for DMA pass-through (2.1) |
