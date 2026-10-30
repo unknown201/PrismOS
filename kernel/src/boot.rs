@@ -38,6 +38,7 @@ pub struct Ramdisk {
     pub len: usize,
 }
 
+#[allow(dead_code)] // rsdp and kernel placement are for ACPI parsing and symbolisation
 pub struct BootInfo {
     pub phys_offset: VirtAddr,
     pub regions: &'static [MemoryRegion],

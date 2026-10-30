@@ -58,5 +58,7 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
 
     let _root = root::create(&info);
     kprintln!("kernel: entering scheduler");
+    // From here on the framebuffer belongs to the console service.
+    console::fb::set_enabled(false);
     sched::start();
 }

@@ -123,10 +123,12 @@ impl CapTable {
             .ok_or(Error::InvalidCap)
     }
 
+    #[allow(dead_code)]
     pub fn len(&self) -> usize {
         self.slots.iter().filter(|s| s.is_some()).count()
     }
 
+    #[allow(dead_code)]
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }

@@ -22,6 +22,7 @@ pub fn init(info: &BootInfo) {
     unsafe { HEAP.lock().init(virt.as_mut_ptr::<u8>(), HEAP_SIZE) };
 }
 
+#[allow(dead_code)]
 pub fn used() -> usize {
     HEAP.lock().used()
 }

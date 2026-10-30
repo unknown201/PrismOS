@@ -46,6 +46,7 @@ pub const VECTOR_SYSCALL: u64 = 0x100;
 
 impl TrapFrame {
     #[inline]
+    #[allow(clippy::wrong_self_convention)]
     pub fn from_user(&self) -> bool {
         self.cs & 3 == 3
     }

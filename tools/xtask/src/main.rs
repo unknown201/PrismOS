@@ -2,12 +2,14 @@
 //!
 //!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
 //!   cargo xtask run   [--release] [--display] [--kvm]   build, then boot in QEMU
+//!   cargo xtask test  [--release]      build, boot in QEMU, drive the shell over TCP serial
 //!   cargo xtask deploy [--release]     build, ship the image to the piper VM, restart it
 //!   cargo xtask clippy                 clippy for every target
 //!
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
 
 mod image;
+mod test;
 
 use std::env;
 use std::fs;
@@ -63,11 +65,21 @@ fn main() {
             build_all(&root, &out, &opts);
             deploy(&root, &out);
         }
+        "test" => {
+            build_all(&root, &out, &opts);
+            let qemu = find_qemu();
+            let (code, vars) = find_ovmf(&qemu, &out);
+            let ok = test::run(&qemu, &code, &vars, &out.join("prismos.img"));
+            println!("xtask: test {}", if ok { "PASSED" } else { "FAILED" });
+            if !ok {
+                std::process::exit(1);
+            }
+        }
         "clippy" => {
             clippy(&root);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|deploy|clippy] [--release] [--display] [--kvm]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|clippy] [--release] [--display] [--kvm]");
             std::process::exit(2);
         }
     }

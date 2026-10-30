@@ -31,6 +31,7 @@ unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
     }
 }
 
+#[allow(dead_code)] // `frame` keeps the mapping's memory alive; read by unmap bookkeeping later
 pub struct Mapping {
     pub vaddr: u64,
     pub count: u64,
@@ -72,6 +73,7 @@ impl AddressSpace {
         })
     }
 
+    #[allow(dead_code)]
     pub fn l4(&self) -> PhysAddr {
         self.l4
     }
@@ -104,7 +106,7 @@ impl AddressSpace {
         count: u64,
         rights: Rights,
     ) -> Result<(), MapError> {
-        if vaddr % 4096 != 0 || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         if offset + count > frame.count as u64 {
@@ -135,7 +137,7 @@ impl AddressSpace {
     }
 
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<(), MapError> {
-        if vaddr % 4096 != 0 || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         let mut table = self.table();

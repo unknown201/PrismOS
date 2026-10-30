@@ -157,7 +157,7 @@ fn run(con: &Console, cmd: &str) {
         "fault" => {
             con.write("dereferencing 0x0...\r\n");
             // SAFETY: deliberately not safe; this is the test.
-            unsafe { core::ptr::read_volatile(0 as *const u64) };
+            unsafe { core::ptr::read_volatile(core::ptr::null::<u64>()) };
         }
         "panic" => panic!("shell panic requested by user"),
         _ => cprint!(con, "unknown command: {name} (try `help`)\r\n"),

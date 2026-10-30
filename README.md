@@ -1,0 +1,74 @@
+# PrismOS
+
+A capability-based microkernel operating system in Rust, built as a set of small Cargo
+packages that come together into one bootable image. The design lives in
+[docs/PrismOS-Specification-V6.md](docs/PrismOS-Specification-V6.md); every component below
+maps to a section there.
+
+## Status
+
+| Milestone | State |
+| :--- | :--- |
+| Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
+| Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
+| Milestone 2: nginx under the Linux ABI personality (`linuxd`) | Next |
+
+## Layout
+
+```
+kernel/        prism-core   the microkernel (x86_64-unknown-none)
+crates/
+  prism-abi    syscall numbers, errors, rights, IPC buffer layout (kernel + user)
+  prism-elf    ELF64 / static-PIE loader (kernel + user)
+  prism-tar    ustar ramdisk reader/writer
+  prism-fbtext framebuffer text renderer
+user/
+  prism-rt     user runtime: _start, syscalls, caps, memory, threads, IPC
+  init         root process: loads services from the ramdisk, hands out capabilities
+  console      COM1 + PS/2 keyboard + framebuffer; serves the console protocol
+  shell        the Milestone 1 shell
+tools/xtask    build driver (host)
+vm/            piper VM scripts
+docs/          specification and history
+```
+
+## Building and running
+
+Requirements: stable Rust (the `rust-toolchain.toml` adds the targets and components),
+QEMU with OVMF for local runs (`winget install SoftwareFreedomConservancy.QEMU` on Windows,
+`apt install qemu-system-x86 ovmf` on Debian).
+
+```bash
+cargo xtask build            # kernel + user programs + ramdisk + out/prismos.img
+cargo xtask run              # boot in QEMU, serial on stdio
+cargo xtask run --display    # same, with the framebuffer window
+cargo xtask test             # boot in QEMU, drive the shell over a TCP serial port, check output
+cargo xtask deploy           # flash the image onto the piper VM (ID 124) and restart it
+cargo xtask clippy
+```
+
+The first `build` compiles the rust-osdev UEFI bootloader once into `out/bootloader/`.
+
+On piper, attach to the serial console with `qm terminal 124`, or watch the framebuffer in
+the Proxmox web console. The VM was created with [vm/create-vm.sh](vm/create-vm.sh).
+
+Typing on Windows into `cargo xtask run` loses carriage returns to QEMU's stdio handling;
+use `cargo xtask test`, which talks to the serial port over TCP, or press Enter twice.
+
+## How a boot works
+
+1. OVMF loads `efi/boot/bootx64.efi` (the rust-osdev bootloader) from the GPT image.
+2. The bootloader loads `kernel-x86_64` and `ramdisk`, maps all physical memory, hands over a
+   framebuffer and jumps to `prism-core`.
+3. `prism-core` sets up the CPU, memory, APIC and scheduler, then loads `/init` from the
+   ramdisk as the root process with capabilities to all memory, I/O ports, interrupts, the
+   framebuffer and the ramdisk.
+4. `init` creates an endpoint, spawns `console` with the hardware capabilities and the
+   receive side of the endpoint, and `shell` with the send side.
+5. `shell` subscribes to input notifications and runs commands; everything it prints goes
+   through IPC to `console`, which writes COM1 and the framebuffer.
+
+## Shell commands
+
+`help`, `echo`, `uptime`, `caps`, `clear`, `yield`, `fault` (null dereference: the kernel
+kills the shell thread and the console stays up), `panic`.

@@ -70,6 +70,7 @@ impl FrameObj {
     }
 
     /// Kernel view of the frames through the physical-memory window.
+    #[allow(clippy::mut_from_ref)] // the window is the kernel's; callers serialise use
     pub fn as_slice_mut(&self) -> &mut [u8] {
         // SAFETY: the frames are owned by this object and mapped in the physical window;
         // callers hold the only kernel-side reference while writing.
@@ -139,6 +140,7 @@ impl IoPortRange {
 // ---------------------------------------------------------------------------------------
 // IPC objects
 
+#[allow(dead_code)] // ids are for diagnostics and the future revocation tree
 pub struct Endpoint {
     pub id: u64,
     /// Threads blocked in send/call, oldest first.
@@ -157,6 +159,7 @@ impl Endpoint {
     }
 }
 
+#[allow(dead_code)]
 pub struct Notification {
     pub id: u64,
     pub word: AtomicU64,
@@ -173,6 +176,7 @@ impl Notification {
     }
 }
 
+#[allow(dead_code)]
 pub struct Interrupt {
     pub gsi: u8,
     pub vector: u8,
@@ -189,6 +193,7 @@ impl Drop for Interrupt {
 // ---------------------------------------------------------------------------------------
 // Processes and threads
 
+#[allow(dead_code)] // pid/flags are read once FOREIGN_ABI and ProcDestroy land
 pub struct Process {
     pub pid: u64,
     pub name: Mutex<String>,
@@ -290,6 +295,7 @@ pub struct Thread {
 }
 
 #[derive(Clone)]
+#[allow(dead_code)] // consulted when a blocked thread is destroyed (ProcDestroy)
 pub enum BlockedOn {
     Endpoint(Arc<Endpoint>),
     Notification(Arc<Notification>),
@@ -297,6 +303,7 @@ pub enum BlockedOn {
 
 impl Thread {
     /// Kernel-side pointer to the IPC buffer (the `IpcBuffer` inside the thread block).
+    #[allow(clippy::mut_from_ref)] // one CPU, interrupts off: no concurrent access
     pub fn ipc_buffer(&self) -> Option<&mut prism_abi::IpcBuffer> {
         let f = self.ipc_frame.as_ref()?;
         let block = f.virt().as_mut_ptr::<prism_abi::ThreadBlock>();

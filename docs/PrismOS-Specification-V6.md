@@ -252,6 +252,18 @@ V5 Section 5.4.5 is kept in full in intent. Summary of the enforced rules:
 The milestone path does not yet implement signing or deduplication. The ramdisk is a plain
 `ustar` archive, and `init` loads from it directly. `casd` replaces that in Phase 3a.
 
+### 5.5 Known gaps after Milestone 1
+
+- `init` does not yet restart a service whose thread died (a `fault` in the shell leaves no
+  shell). The supervisor loop in `init` is the first Milestone 2 task.
+- Capability revocation and `ProcDestroy` are unimplemented; memory mapped into a process is
+  only reclaimed when the process's objects drop.
+- User pointers passed to `DebugLog` and `ProcSetName` are range-checked but an unmapped
+  page faults in the kernel instead of returning `Fault`.
+- Single CPU. SMP startup, per-CPU run queues and TLB shootdown are Phase 1 follow-ups.
+- The kernel's own serial writer and the console service share COM1; kernel output after
+  boot is diagnostics only.
+
 ---
 
 ## 6. Verification Strategy
@@ -270,9 +282,9 @@ near-term milestones.
 
 | Phase | Milestone | Scope | Status |
 | :--- | :--- | :--- | :--- |
-| **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Active** |
-| **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | Planned |
-| **2** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `netd` (smoltcp + virtio-net), `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN. | Planned |
+| **0** | Foundation | Workspace, build tooling (`xtask`), UEFI boot on QEMU and on the `piper` Proxmox VM, serial and framebuffer output, frame allocator, heap, interrupts, timer. | **Done** 2026-10-30 |
+| **1** | **Interactive shell** | Processes, threads, scheduler, capability tables, endpoints, notifications, syscall ABI, ELF loading from ramdisk, `init`, `console` (serial + framebuffer + PS/2 keyboard), `shell`. Done when a human can type commands at a prompt over the VM's serial console and see them on the framebuffer. | **Done** 2026-10-30 (verified on QEMU and VM 124 on piper) |
+| **2** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `netd` (smoltcp + virtio-net), `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN. | **Next** |
 | **3a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **3b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
 | **2'** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
@@ -378,6 +390,27 @@ receive their device's `DeviceMemory`, `IoPort` and `Interrupt` capabilities fro
 `devmgr`).
 **Consequences.** Kernel stays free of protocol code. Each stack can be restarted
 independently.
+
+### ADR-010: Interrupts are masked at the I/O APIC on delivery and unmasked by `IrqAck`
+**Context.** A user-space driver cannot quiet its device before the kernel acknowledges the
+local APIC, so a level-triggered line (and, under QEMU, an edge line re-raised on every
+register access) storms the CPU.
+**Decision.** On a user interrupt the kernel masks the pin, sends EOI and signals the
+bound `Notification`. The driver services the device and calls `IrqAck`, which unmasks the
+pin. Pins are programmed level-triggered, active-high, so a still-pending device fires
+again immediately after the ack.
+**Consequences.** No interrupt storms, no lost interrupts, one extra syscall per interrupt.
+Polarity and trigger overrides from the ACPI MADT are a follow-up.
+
+### ADR-011: `extern "x86-interrupt"` is not used; entry stubs are naked assembly
+**Context.** The `x86-interrupt` ABI is still unstable on the stable toolchain, and the
+kernel needs the full register file at every entry for context switching and `FOREIGN_ABI`
+syscall redirection anyway.
+**Decision.** Every vector has a naked stub that normalises the stack into a `TrapFrame`;
+the `syscall` entry builds the same frame. The dispatcher returns the frame to resume, and
+returning a different thread's frame is the context switch.
+**Consequences.** One code path for interrupts, exceptions and syscalls; exits always use
+`iretq`.
 
 ### ADR-009: Development and first deployment target is a Proxmox VM on `piper`
 **Context.** Section 2.1 tiers. The house Proxmox host `piper` runs KVM with nested

@@ -29,6 +29,7 @@ pub fn force_unlock() {
 }
 
 /// Non-blocking read of one byte, if available.
+#[allow(dead_code)]
 pub fn try_read() -> Option<u8> {
     with_port(|p| p.try_receive().ok()).flatten()
 }

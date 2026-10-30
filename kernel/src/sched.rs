@@ -258,6 +258,7 @@ pub fn start() -> ! {
 }
 
 /// Snapshot for diagnostics: (name, state, priority) per known thread.
+#[allow(dead_code)]
 pub fn snapshot() -> Vec<(String, ThreadState, u8)> {
     let sched = SCHED.lock();
     let mut out = Vec::new();

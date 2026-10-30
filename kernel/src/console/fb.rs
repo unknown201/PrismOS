@@ -2,6 +2,7 @@
 //! `console` service; the kernel keeps this for boot and panic output.
 
 use core::fmt;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, RasterizedChar, get_raster, get_raster_width};
 use spin::Mutex;
@@ -22,6 +23,13 @@ pub struct FbConsole {
 }
 
 static CONSOLE: Mutex<Option<FbConsole>> = Mutex::new(None);
+/// The kernel draws on the framebuffer only until user space (the console service) owns
+/// it; panics turn it back on.
+static ENABLED: AtomicBool = AtomicBool::new(true);
+
+pub fn set_enabled(on: bool) {
+    ENABLED.store(on, Ordering::Relaxed);
+}
 
 pub fn init(fb: Framebuffer) {
     let mut c = FbConsole {
@@ -36,6 +44,9 @@ pub fn init(fb: Framebuffer) {
 }
 
 pub fn with_console<R>(f: impl FnOnce(&mut FbConsole) -> R) -> Option<R> {
+    if !ENABLED.load(Ordering::Relaxed) {
+        return None;
+    }
     x86_64::instructions::interrupts::without_interrupts(|| {
         let mut guard = CONSOLE.lock();
         guard.as_mut().map(f)

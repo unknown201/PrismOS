@@ -5,6 +5,7 @@ use x86_64::VirtAddr;
 use x86_64::registers::model_specific::{GsBase, KernelGsBase};
 
 #[repr(C)]
+#[allow(dead_code)] // fields are read by the assembly entry paths
 pub struct PerCpu {
     /// [0] Pointer to this block (lets Rust code find it from GS).
     pub self_ptr: *const PerCpu,
@@ -42,7 +43,7 @@ pub fn init_bsp() {
 pub fn get() -> &'static mut PerCpu {
     // SAFETY: single CPU; interrupts are disabled whenever the kernel runs, so there is
     // no concurrent access.
-    unsafe { &mut *(&raw mut BSP) }
+    unsafe { &mut *core::ptr::addr_of_mut!(BSP) }
 }
 
 pub fn set_kernel_stack(top: VirtAddr) {

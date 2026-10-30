@@ -6,6 +6,7 @@ fn panic(info: &PanicInfo) -> ! {
     x86_64::instructions::interrupts::disable();
     crate::arch::x86_64::serial::force_unlock();
     crate::console::fb::force_unlock();
+    crate::console::fb::set_enabled(true);
     crate::kprintln!();
     crate::kprintln!("*** KERNEL PANIC ***");
     if let Some(loc) = info.location() {
