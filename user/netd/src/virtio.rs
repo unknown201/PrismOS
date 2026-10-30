@@ -31,7 +31,6 @@ const STATUS_FAILED: u8 = 128;
 const F_NET_MAC: u64 = 1 << 5;
 const F_VERSION_1: u64 = 1 << 32;
 
-const DESC_F_NEXT: u16 = 1;
 const DESC_F_WRITE: u16 = 2;
 
 /// virtio_net_hdr with VERSION_1: 12 bytes, all zero for plain frames.
@@ -226,6 +225,7 @@ impl Queue {
         unsafe { write_volatile(self.notify_addr, queue_index) };
     }
 
+    #[allow(clippy::mut_from_ref)] // the buffer area is owned by this queue; callers hold &mut Nic
     pub fn buffer(&self, i: u16) -> &mut [u8] {
         // SAFETY: buffer i is inside the mapped buffer area owned by this queue.
         unsafe { core::slice::from_raw_parts_mut((self.buffers_va + i as u64 * BUF_LEN as u64) as *mut u8, BUF_LEN) }
@@ -430,6 +430,3 @@ fn bind_msi(ntf: CapSlot, bits: u64) -> Option<(CapSlot, u32, u32)> {
     let slot = check(r).ok()? as CapSlot;
     Some((slot, (second >> 32) as u32, second as u32))
 }
-
-#[allow(dead_code)]
-const _: [(); 0] = [(); (DESC_F_NEXT as usize) * 0];
