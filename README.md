@@ -12,7 +12,7 @@ maps to a section there.
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
 | Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Done. The two VMs form one machine: `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `top`, `where`, `explain` and `kill` work from either console, every node gossips CPU, run-queue, memory and RTT telemetry four times a second, and a movable program on a node that becomes loaded is migrated to the idle node within seconds with its state intact (`run burn` to see it). |
-| Milestone 3: packages and updates | In progress. Stage 3a done: `cargo xtask publish` builds stripped packages with BLAKE3 digests and pushes them to the `prism-pkg` container (10.20.25.101); `pkg list/install/update` on any node fetches over TCP, verifies, and `run` uses the installed version. Stage 3b done: `blkd` drives virtio-blk and `pkgd` persists installed packages on a store partition, so they survive reboots. Kernel and service updates (3c) remain (spec section 5.6). |
+| Milestone 3: packages and updates | Done. Stage 3a: `cargo xtask publish` builds stripped packages with BLAKE3 digests and pushes them to the `prism-pkg` container (10.20.25.101); `pkg list/install/update` on any node fetches over TCP, verifies, and `run` uses the installed version. Stage 3b: `blkd` drives virtio-blk and `pkgd` keeps a content-addressed store on a disk partition, so installs survive reboots. Stage 3c: service packages are restarted in place by `init` with a rollback window, kernel packages are written into the ESP and booted with `svc reboot`, and `pkg update @all` updates every node. Every shell command is itself a package and a process (spec section 5.6). |
 | Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
@@ -29,7 +29,8 @@ user/
   prism-rt     user runtime: _start, syscalls, caps, memory, threads, IPC
   init         root process: loads services from the ramdisk, hands out capabilities
   console      COM1 + PS/2 keyboard + framebuffer; serves the console protocol
-  shell        the Milestone 1 shell (+ `net`, `ping`)
+  shell        line editor and launcher: every command is a program run through procd
+  commands/    one binary per shell command (help, echo, nodes, ps, run, pkg, svc, cas, ...)
   netd         virtio-net (modern PCI, MSI-X) + smoltcp + DHCP; UDP over IPC
   fabricd      membership (HELLO/PING on UDP 7700), RTT, features, name service, proxy endpoints
   procd        process table, spawning from the ramdisk, manifests, placement, kill/exit tracking
@@ -84,6 +85,6 @@ use `cargo xtask test`, which talks to the serial port over TCP, or press Enter 
 `help`, `echo`, `uptime`, `caps`, `net`, `nodes`, `ping <node|ipv4>`, `hostname <name>`,
 `services`, `say <node> <text>`, `run <prog> [args] [@node]`, `ps`, `kill <node:pid>`,
 `where <node:pid>`, `top`, `explain <prog> [@node]`, `feature add|del <tag>`,
-`pkg list|install|update|remove|repo|info`,
+`pkg list|install|update [@all]|remove|repo|info|kernel`, `svc list|reboot`, `cas ls|refs|verify`,
 `clear`, `yield`, `fault` (null dereference: the kernel kills the shell thread and the
 console stays up), `panic`.

@@ -522,6 +522,33 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   disk); a shared-frame bulk path is the follow-up.
 - The Proxmox VMs were switched from virtio-scsi to virtio-blk (`virtio0`), matching the
   driver; `vm/create-vm.sh` creates new VMs that way.
+- **Commands are packages.** Every entry in `help`, `help` included, is a program of its
+  own (`user/commands`, one binary each) with a manifest declaring the services it needs
+  (`net`, `fabric`, `procd`, `pkgd`, `svc`); `procd` grants exactly those endpoints in a
+  fixed slot layout. The shell is a line editor and launcher that asks `procd` to run the
+  line and waits for the process to exit. Finished commands are pruned from `ps`.
+- **The store is the CAS from Section 5.4.** Objects are named by BLAKE3 digest
+  (`/cas/objects/xx/yyyy...`), identical content is stored once, refs map
+  `name@version` to a digest, and an object is re-hashed when read back; a mismatch is
+  logged as a security violation and the ref is refused. `cas ls|refs|verify` show it.
+  Objects are never reclaimed yet (`cas gc` is a follow-up) and packages are unsigned.
+- **Supervision.** `init` owns every service endpoint, so a restarted service keeps its
+  clients. A service package is installed by `pkgd`, which hands the binary to `init` as
+  a frame; `init` starts the new instance, kills the old one, and keeps the old binary for
+  a 5 s trial: a death on trial rolls back, a death later restarts the same binary. The
+  console and the shell are supervised but not safely restartable yet (the shell's input
+  subscription belongs to the old console instance).
+- **Kernel updates** write the package's `kernel-x86_64` over the fixed 4 MiB slot file
+  on the FAT16 ESP (cluster chain followed through the FAT, only the needed sectors
+  written) and `svc reboot` resets the machine. There is one slot: a kernel that fails to
+  boot is recovered by `cargo xtask deploy`. A/B slots and a boot-success mark need a
+  bootloader of our own.
+- **Priorities.** New threads inherit their creator's priority. Services run at 12 and
+  the commands they spawn at 11 or below. Before this, a service's helper thread sat at 8
+  below the service's own threads and a shared spinlock deadlocked under priority
+  inversion; user-space mutexes still spin, so the rule is "helpers inherit".
+- **The user runtime heap grows on demand** (256 KiB chunks mapped into a reserved 256 MiB
+  range) instead of a fixed arena; `init` keeps whole service binaries for rollback.
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -609,10 +636,10 @@ near-term milestones.
 | **2d** | Processes and placement | `procd`, kernel `ProcDestroy` and exit notifications, manifests, scored placement at start, multi-component programs split across nodes. Acceptance: from either console, `nodes` shows both; `run hello @other` prints there; `ps` on the other console shows it; `kill` from either ends it; `run infer` with a two-component manifest lands the components on different nodes and `where` explains why. | **Done** 2026-10-30 on VM 124 and VM 126: `run hello @prism-5fb6` from piper printed on piper's console; `run infer` put `gpu` on the node tagged `gpu` and `compute` on the other; `ps` identical on both; `where` gives the reason; cross-node `kill` works |
 | **2e** | Telemetry and inspection | `SchedInfo`, 250 ms telemetry, latency and traffic matrices, `top`, `where`, `explain`, `placement.subscribe`. | **Done** 2026-10-30 (partial: per-node CPU busy, run-queue depth, free memory and RTT every 250 ms; per-process CPU time and IPC counts; `top`, `explain`, `where`, `subscribe`. The pairwise latency matrix and the IPC traffic matrix between components are deferred to 2f, where the mover first needs them) |
 | **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | **Done** 2026-10-30: under `run burn` the movable programs moved to the other node within 7 s, a 62 KB blob with a 35 ms pause; the heartbeat counter continued (19 on the old node, 20 on the new) on the launching console; `where` lists the move |
-| **3** | **Packages and updates** | **In progress.** A package repository in an LXC container on piper (`prism-pkg`) and a `pkgd` service on every node. Everything above the bootloader ships as a package: kernel, services, programs and manifests. `pkg list/install/update/remove` on the shell; the whole OS updates itself the way `apt` or `npm` does, with A/B boot slots for the kernel and restart-in-place for services. Section 5.6. | Planned |
+| **3** | **Packages and updates** | **Done** 2026-10-31. A package repository in an LXC container on piper (`prism-pkg`) and a `pkgd` service on every node. Everything above the bootloader ships as a package: kernel, services, programs and manifests. `pkg list/install/update/remove` on the shell; the whole OS updates itself the way `apt` or `npm` does, with A/B boot slots for the kernel and restart-in-place for services. Section 5.6. | Planned |
 | **3a** | Repository and program packages | `prism-pkg` LXC container (127 on piper, nginx, `/srv/pkg`), `cargo xtask publish` (stripped binaries, ustar packages, `index.txt` with BLAKE3), TCP client sockets in `netd`, `pkgd` with `pkg list/install/update/remove/repo/info`, `procd` loads programs and manifests from installed packages before the ramdisk. Store is RAM-only. | **Done** 2026-10-30: `pkg install hello` in 4 to 8 ms on both VMs, `run hello` ran the packaged build; a banner change published as a new version was picked up by `pkg update` without reflashing |
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
-| **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP with a trial flag; cluster-wide `pkg update` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so the first version is single-slot with reflash as recovery. | Planned |
+| **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` and TCP already exist from Milestones 2 and 3. | Planned |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
