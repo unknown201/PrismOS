@@ -37,6 +37,7 @@ const LOCAL_CONSOLE: CapSlot = slots::ARG2;
 const PKGD: CapSlot = slots::ARG3;
 const NET: CapSlot = slots::ARG4;
 const LINUXD: CapSlot = slots::ARG6;
+const FSD: CapSlot = slots::ARG7;
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
@@ -52,6 +53,7 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
             "procd" => (slots::ARG0, slots::ARG3),
             "pkgd" => (PKGD, slots::ARG4),
             "svc" => (slots::ARG5, slots::ARG5),
+            "fs" => (FSD, slots::ARG6),
             _ => continue,
         };
         g.push(loader::Grant(src, dst, Rights::SEND | Rights::GRANT));

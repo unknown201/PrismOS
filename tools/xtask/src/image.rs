@@ -19,6 +19,8 @@ use std::process::{Command, Stdio};
 pub const BOOTLOADER_VERSION: &str = "0.11.17";
 /// Size of the package store partition.
 pub const STORE_MIB: u64 = 32;
+/// The shared file system partition (`fsd`), formatted on first boot.
+pub const DATA_MIB: u64 = 32;
 /// The kernel file on the ESP is padded to this size so a kernel package can be written
 /// into its clusters in place (stage 3c, single boot slot).
 pub const KERNEL_SLOT: u64 = 4 * 1024 * 1024;
@@ -147,7 +149,8 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .unwrap();
     let partition_size = fs::metadata(fat_image).unwrap().len();
     let store_size = STORE_MIB * 1024 * 1024;
-    let disk_size = partition_size + store_size + 1024 * 128;
+    let data_size = DATA_MIB * 1024 * 1024;
+    let disk_size = partition_size + store_size + data_size + 1024 * 128;
     disk.set_len(disk_size).unwrap();
 
     let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
@@ -169,6 +172,8 @@ fn create_gpt(fat_image: &Path, out: &Path) {
     let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
     g.add_partition("prism-store", store_size, gpt::partition_types::LINUX_FS, 0, None)
         .expect("add store partition");
+    g.add_partition("prism-data", data_size, gpt::partition_types::LINUX_FS, 0, None)
+        .expect("add data partition");
     g.write().expect("write GPT");
 
     disk.seek(io::SeekFrom::Start(start)).unwrap();

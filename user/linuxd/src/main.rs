@@ -15,6 +15,7 @@ mod linux;
 mod loader;
 mod mm;
 mod net;
+mod remote;
 mod sys;
 mod task;
 mod vfs;

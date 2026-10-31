@@ -408,6 +408,7 @@ pub mod slots {
     pub const ARG4: CapSlot = 12;
     pub const ARG5: CapSlot = 13;
     pub const ARG6: CapSlot = 14;
+    pub const ARG7: CapSlot = 15;
     /// First slot programs may use freely.
     pub const FIRST_FREE: CapSlot = 16;
 }
@@ -601,6 +602,50 @@ pub mod blk {
     pub const PART_STORE: u64 = 0;
     /// The EFI system partition, for kernel updates (`pkgd` only).
     pub const PART_ESP: u64 = 1;
+    /// The shared file system partition (`fsd`).
+    pub const PART_DATA: u64 = 2;
+}
+
+/// Shared file system protocol (`fsd`, spec Section 4.2 / 5.7): one writable, persistent
+/// tree per node on the `prism-data` partition, used by Prism programs (`fs` command) and
+/// mounted at `/data` in every Linux process. Error replies carry the errno as the label
+/// (2 ENOENT, 5 EIO, 17 EEXIST, 20 ENOTDIR, 21 EISDIR, 22 EINVAL, 28 ENOSPC, 39 ENOTEMPTY)
+/// and the message as bytes. Paths are absolute within the file system.
+pub mod fs {
+    /// Request: bytes = path. Reply: data[0] = kind (KIND_*), data[1] = size, data[2] = inode,
+    /// data[3] = mtime (seconds).
+    pub const STAT: u64 = 1;
+    /// Request: data[0] = flags (OPEN_*), bytes = path. Reply: data[0] = inode, data[1] = size.
+    pub const OPEN: u64 = 2;
+    /// Request: data[0] = inode, data[1] = offset, data[2] = max bytes. Reply: bytes from data[0].
+    pub const READ: u64 = 3;
+    /// Request: data[0] = inode, data[1] = offset (u64::MAX = append), bytes from data[2].
+    /// Reply: data[0] = bytes written, data[1] = new size.
+    pub const WRITE: u64 = 4;
+    /// Request: data[0] = inode, data[1] = new size.
+    pub const TRUNCATE: u64 = 5;
+    /// Request: bytes = path.
+    pub const MKDIR: u64 = 6;
+    /// Request: data[0] = 1 to remove a directory, bytes = path.
+    pub const UNLINK: u64 = 7;
+    /// Request: bytes = `from to`.
+    pub const RENAME: u64 = 8;
+    /// Request: data[0] = first entry index, bytes = path. Reply: data[0] = entries in this
+    /// reply, data[1] = total entries; bytes from data[2] = `kind size name ` per entry
+    /// (kind `f` or `d`).
+    pub const READDIR: u64 = 9;
+    /// Reply: data[0] = total blocks, data[1] = free blocks, data[2] = block size,
+    /// data[3] = inodes in use, data[4] = inodes total.
+    pub const INFO: u64 = 10;
+    /// Request: data[0] = inode. Reply as STAT.
+    pub const FSTAT: u64 = 11;
+    pub const KIND_FILE: u64 = 1;
+    pub const KIND_DIR: u64 = 2;
+    pub const OPEN_CREATE: u64 = 1;
+    pub const OPEN_TRUNC: u64 = 2;
+    pub const OPEN_EXCL: u64 = 4;
+    /// Largest payload per READ/WRITE (three header words).
+    pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
 }
 
 /// Package manager protocol (`pkgd`, spec Section 5.6).

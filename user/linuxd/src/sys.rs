@@ -10,7 +10,10 @@ use prism_rt::{ipc, sys};
 
 use crate::linux::*;
 use crate::task::{Action, Fd, FdKind, Regs, Task, Wait};
+use crate::remote;
 use crate::vfs::{Dev, Kind};
+
+const EXDEV: i64 = 18;
 
 type R = Result<i64, i64>;
 
@@ -491,6 +494,22 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         }
         FdKind::Socket(_) => crate::net::read(t, _ti, fd, buf, len),
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
+        FdKind::Remote(ino) => {
+            let out = match t.mm.slice(buf, len) {
+                Ok(s) => s,
+                Err(e) => return Action::Ret(-e),
+            };
+            match remote::read(ino, pos, out) {
+                Ok(k) => {
+                    if let Ok(f) = t.fd_mut(fd) {
+                        f.pos += k as u64;
+                    }
+                    Action::Ret(k as i64)
+                }
+                Err(e) => Action::Ret(-e),
+            }
+        }
+        FdKind::RemoteDir(_) => Action::Ret(-EISDIR),
         FdKind::EventFd(e) => {
             if len < 8 || !t.mm.check(buf, 8) {
                 return Action::Ret(-EINVAL);
@@ -534,7 +553,10 @@ fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     let kind = f.kind.clone();
     let pos = at.unwrap_or(f.pos);
     let out = t.mm.slice(buf, len)?;
-    let k = fd_node_read(t, &kind, pos, out)?;
+    let k = match kind {
+        FdKind::Remote(ino) => remote::read(ino, pos, out)?,
+        _ => fd_node_read(t, &kind, pos, out)?,
+    };
     if at.is_none() {
         t.fd_mut(fd)?.pos += k as u64;
     }
@@ -574,6 +596,19 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             Kind::Symlink(_) => Err(EINVAL),
         },
         FdKind::Socket(_) => crate::net::write(t, fd, data),
+        FdKind::Remote(ino) => {
+            if flags & O_ACCMODE == O_RDONLY {
+                return Err(EBADF);
+            }
+            let off = if flags & O_APPEND != 0 { u64::MAX } else { at.unwrap_or(pos) };
+            let k = remote::write(ino, off, data)?;
+            if at.is_none() {
+                let new_pos = if off == u64::MAX { remote::fstat(ino).map(|s| s.size).unwrap_or(0) } else { off + k as u64 };
+                t.fd_mut(fd)?.pos = new_pos;
+            }
+            Ok(k as i64)
+        }
+        FdKind::RemoteDir(_) => Err(EISDIR),
         FdKind::EventFd(e) => {
             if data.len() < 8 {
                 return Err(EINVAL);
@@ -633,8 +668,52 @@ fn dir_of(t: &Task, dirfd: u64) -> Result<usize, i64> {
     }
 }
 
+/// A path on the shared file system, when `path` relative to `dirfd` is under the mount.
+fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+    if dirfd as i64 != AT_FDCWD
+        && let Ok(f) = t.fd(dirfd)
+        && let FdKind::RemoteDir(dir) = &f.kind
+    {
+        let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}{}/{}", remote::MOUNT, dir.trim_end_matches('/'), path) };
+        return Ok(t.vfs.mount_rel(t.cwd, &joined));
+    }
+    let base = dir_of(t, dirfd)?;
+    Ok(t.vfs.mount_rel(base, path))
+}
+
+fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
+    let existing = remote::stat(rel);
+    let is_dir = existing.as_ref().map(|s| s.is_dir).unwrap_or(false);
+    if flags & O_DIRECTORY != 0 || is_dir {
+        if !is_dir {
+            return Err(if existing.is_ok() { ENOTDIR } else { ENOENT });
+        }
+        if flags & O_ACCMODE != O_RDONLY {
+            return Err(EISDIR);
+        }
+        let fd = t.alloc_fd(FdKind::RemoteDir(String::from(rel)), flags)?;
+        return Ok(fd as i64);
+    }
+    let mut oflags = 0;
+    if flags & O_CREAT != 0 {
+        oflags |= prism_abi::fs::OPEN_CREATE;
+    }
+    if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
+        oflags |= prism_abi::fs::OPEN_TRUNC;
+    }
+    if flags & O_EXCL != 0 {
+        oflags |= prism_abi::fs::OPEN_EXCL;
+    }
+    let (ino, _) = remote::open(rel, oflags)?;
+    let fd = t.alloc_fd(FdKind::Remote(ino), flags)?;
+    Ok(fd as i64)
+}
+
 fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some(rel) = remote_path(t, dirfd, &path)? {
+        return open_remote(t, &rel, flags);
+    }
     let base = dir_of(t, dirfd)?;
     let (parent, name, node) = t.vfs.resolve(base, &path, true)?;
     let node = match node {
@@ -681,9 +760,11 @@ fn close(t: &mut Task, fd: u64) -> R {
 
 fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
     let f = t.fd(fd)?;
-    let size = match f.kind {
-        FdKind::Node(n) => t.vfs.nodes[n].data.len() as i64,
-        FdKind::Dir(n) => t.vfs.nodes[n].children.len() as i64,
+    let size = match &f.kind {
+        FdKind::Node(n) => t.vfs.nodes[*n].data.len() as i64,
+        FdKind::Dir(n) => t.vfs.nodes[*n].children.len() as i64,
+        FdKind::Remote(ino) => remote::fstat(*ino)?.size as i64,
+        FdKind::RemoteDir(_) => 0,
         _ => return Err(ESPIPE),
     };
     let cur = f.pos as i64;
@@ -733,13 +814,36 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
     match kind {
         FdKind::Console => write_stat(t, addr, S_IFCHR | 0o620, 0, 1),
         FdKind::Node(n) | FdKind::Dir(n) => stat_node(t, n, addr),
+        FdKind::Remote(ino) => {
+            let s = remote::fstat(ino)?;
+            write_remote_stat(t, addr, &s)
+        }
+        FdKind::RemoteDir(p) => {
+            let s = remote::stat(&p)?;
+            write_remote_stat(t, addr, &s)
+        }
         FdKind::Socket(_) => write_stat(t, addr, S_IFSOCK | 0o777, 0, 1),
         _ => write_stat(t, addr, S_IFIFO | 0o600, 0, 1),
     }
 }
 
+fn write_remote_stat(t: &mut Task, addr: u64, s: &remote::Stat) -> R {
+    let mode = if s.is_dir { S_IFDIR | 0o755 } else { S_IFREG | 0o644 };
+    write_stat(t, addr, mode, if s.is_dir { 4096 } else { s.size }, 0x1_0000 + s.ino)?;
+    // mtime from the file system rather than "now".
+    let b = t.mm.slice(addr, 144)?;
+    for o in [72, 88, 104] {
+        b[o..o + 8].copy_from_slice(&s.mtime.to_le_bytes());
+    }
+    Ok(0)
+}
+
 fn stat_path(t: &mut Task, dirfd: u64, path: u64, addr: u64, follow: bool) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some(rel) = remote_path(t, dirfd, &path)? {
+        let s = remote::stat(&rel)?;
+        return write_remote_stat(t, addr, &s);
+    }
     let base = dir_of(t, dirfd)?;
     let node = t.vfs.resolve(base, &path, follow)?.2.ok_or(ENOENT)?;
     stat_node(t, node, addr)
@@ -761,8 +865,19 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
         match t.fd(a[0])?.kind.clone() {
             FdKind::Node(n) | FdKind::Dir(n) => (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2),
             FdKind::Console => (S_IFCHR | 0o620, 0, 1),
+            FdKind::Remote(ino) => {
+                let s = remote::fstat(ino)?;
+                (S_IFREG | 0o644, s.size, 0x1_0000 + s.ino)
+            }
+            FdKind::RemoteDir(p) => {
+                let s = remote::stat(&p)?;
+                (S_IFDIR | 0o755, 4096, 0x1_0000 + s.ino)
+            }
             _ => (S_IFSOCK | 0o777, 0, 1),
         }
+    } else if let Some(rel) = remote_path(t, a[0], &path)? {
+        let s = remote::stat(&rel)?;
+        (if s.is_dir { S_IFDIR | 0o755 } else { S_IFREG | 0o644 }, if s.is_dir { 4096 } else { s.size }, 0x1_0000 + s.ino)
     } else {
         let base = dir_of(t, a[0])?;
         let n = t.vfs.resolve(base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?.2.ok_or(ENOENT)?;
@@ -781,6 +896,10 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
 
 fn access(t: &mut Task, dirfd: u64, path: u64) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some(rel) = remote_path(t, dirfd, &path)? {
+        remote::stat(&rel)?;
+        return Ok(0);
+    }
     let base = dir_of(t, dirfd)?;
     t.vfs.resolve(base, &path, true)?.2.ok_or(ENOENT)?;
     Ok(0)
@@ -829,6 +948,9 @@ fn fchdir(t: &mut Task, fd: u64) -> R {
 
 fn chdir(t: &mut Task, path: u64) -> R {
     let path = t.mm.cstr(path)?;
+    if t.vfs.mount_rel(t.cwd, &path).is_some_and(|r| r != "/") {
+        return Err(EACCES); // the working directory stays in the private tree
+    }
     let node = t.vfs.resolve(t.cwd, &path, true)?.2.ok_or(ENOENT)?;
     if !t.vfs.nodes[node].is_dir() {
         return Err(ENOTDIR);
@@ -839,6 +961,10 @@ fn chdir(t: &mut Task, path: u64) -> R {
 
 fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some(rel) = remote_path(t, dirfd, &path)? {
+        remote::mkdir(&rel)?;
+        return Ok(0);
+    }
     let base = dir_of(t, dirfd)?;
     let (parent, name, node) = t.vfs.resolve(base, &path, true)?;
     if node.is_some() {
@@ -850,6 +976,10 @@ fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
 
 fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some(rel) = remote_path(t, dirfd, &path)? {
+        remote::unlink(&rel, flags & AT_REMOVEDIR != 0)?;
+        return Ok(0);
+    }
     let base = dir_of(t, dirfd)?;
     let (parent, name, _) = t.vfs.resolve(base, &path, false)?;
     t.vfs.unlink(parent, &name, flags & AT_REMOVEDIR != 0)?;
@@ -858,6 +988,14 @@ fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
 
 fn renameat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64) -> R {
     let (from, to) = (t.mm.cstr(from)?, t.mm.cstr(to)?);
+    match (remote_path(t, fromfd, &from)?, remote_path(t, tofd, &to)?) {
+        (Some(f), Some(d)) => {
+            remote::rename(&f, &d)?;
+            return Ok(0);
+        }
+        (None, None) => {}
+        _ => return Err(EXDEV),
+    }
     let (fb, tb) = (dir_of(t, fromfd)?, dir_of(t, tofd)?);
     let (fp, fname, _) = t.vfs.resolve(fb, &from, false)?;
     let (tp, tname, _) = t.vfs.resolve(tb, &to, false)?;
@@ -869,10 +1007,19 @@ fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
     let node = if by_fd {
         match t.fd(what)?.kind {
             FdKind::Node(n) => n,
+            FdKind::Remote(ino) => {
+                remote::truncate(ino, len)?;
+                return Ok(0);
+            }
             _ => return Err(EINVAL),
         }
     } else {
         let path = t.mm.cstr(what)?;
+        if let Some(rel) = t.vfs.mount_rel(t.cwd, &path) {
+            let (ino, _) = remote::open(&rel, 0)?;
+            remote::truncate(ino, len)?;
+            return Ok(0);
+        }
         t.vfs.resolve(t.cwd, &path, true)?.2.ok_or(ENOENT)?
     };
     match t.vfs.nodes[node].kind {
@@ -886,18 +1033,27 @@ fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
 
 fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     let f = t.fd(fd)?;
-    let FdKind::Dir(dir) = f.kind else { return Err(ENOTDIR) };
     let mut pos = f.pos as usize;
+    // "." and ".." first, then the children.
+    let entries: Vec<(String, u8, u64)> = match &f.kind {
+        FdKind::Dir(dir) => {
+            let mut v = alloc::vec![(String::from("."), DT_DIR, *dir as u64 + 2), (String::from(".."), DT_DIR, 1)];
+            for (name, idx) in &t.vfs.nodes[*dir].children {
+                v.push((name.clone(), t.vfs.nodes[*idx].dtype(), *idx as u64 + 2));
+            }
+            v
+        }
+        FdKind::RemoteDir(p) => {
+            let mut v = alloc::vec![(String::from("."), DT_DIR, 0x1_0000), (String::from(".."), DT_DIR, 1)];
+            for (k, (is_dir, _, name)) in remote::readdir(p)?.into_iter().enumerate() {
+                v.push((name, if is_dir { DT_DIR } else { DT_REG }, 0x2_0000 + k as u64));
+            }
+            v
+        }
+        _ => return Err(ENOTDIR),
+    };
     let out = t.mm.slice(buf, len)?;
     let mut written = 0usize;
-    // "." and ".." first, then the children.
-    let entries: Vec<(String, u8, u64)> = {
-        let mut v = alloc::vec![(String::from("."), DT_DIR, dir as u64 + 2), (String::from(".."), DT_DIR, 1)];
-        for (name, idx) in &t.vfs.nodes[dir].children {
-            v.push((name.clone(), t.vfs.nodes[*idx].dtype(), *idx as u64 + 2));
-        }
-        v
-    };
     while pos < entries.len() {
         let (name, dtype, ino) = &entries[pos];
         let reclen = (19 + name.len() + 1).next_multiple_of(8);
@@ -1018,12 +1174,22 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
 fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let (out_fd, in_fd, off_ptr, count) = (a[0], a[1], a[2], a[3]);
     let f = t.fd(in_fd)?;
-    let FdKind::Node(n) = f.kind else { return Err(EINVAL) };
     let pos = if off_ptr != 0 { t.mm.read_u64(off_ptr)? } else { f.pos };
-    let data = &t.vfs.nodes[n].data;
-    let from = (pos as usize).min(data.len());
-    let k = (data.len() - from).min(count as usize);
-    let chunk = data[from..from + k].to_vec();
+    let chunk = match f.kind {
+        FdKind::Node(n) => {
+            let data = &t.vfs.nodes[n].data;
+            let from = (pos as usize).min(data.len());
+            let k = (data.len() - from).min(count as usize);
+            data[from..from + k].to_vec()
+        }
+        FdKind::Remote(ino) => {
+            let mut buf = alloc::vec![0u8; (count as usize).min(64 * 1024)];
+            let k = remote::read(ino, pos, &mut buf)?;
+            buf.truncate(k);
+            buf
+        }
+        _ => return Err(EINVAL),
+    };
     let written = node_write(t, out_fd, &chunk, None)?;
     if off_ptr != 0 {
         t.mm.write_u64(off_ptr, pos + written as u64)?;

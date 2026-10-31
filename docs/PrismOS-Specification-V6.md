@@ -435,10 +435,16 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   subscribed to it) and by the request loop re-runs the parked syscall, which is
   side-effect free until it succeeds, and resumes the thread with `ForeignResume`.
   `EPOLLET` is emulated by reporting an fd only when its readiness bits changed.
+- **Files.** The package's rootfs archive is unpacked into a private RAM tree per process
+  (`/etc/nginx/nginx.conf`, `/www`). The node's **shared file system** (Section 5.7,
+  `fsd`) is mounted at `/data`: `linuxd` routes every path under it (`open`, `stat`,
+  `getdents64`, `mkdir`, `unlink`, `rename`, `truncate`, reads, writes, `sendfile`) to
+  `fsd` over IPC, so a file written with `fs write` on the shell is served by nginx and
+  nginx's access log is readable with `fs cat`, before and after a reboot.
 - **Not yet:** `fork`/`clone`/`execve`/threads (nginx runs with `master_process off`;
   `clone` needs a way to set a new thread's fs base and registers), `socketpair`, pipes,
-  UDP and IPv6 sockets, signal delivery, a shared or persistent file system (writes go to the
-  process's private RAM copy), lazy page mapping, and migration of foreign processes.
+  UDP and IPv6 sockets, signal delivery, `mmap` of `/data` files, `chdir` into `/data`,
+  lazy page mapping, and migration of foreign processes.
 
 Each Linux program ships as a `linux` package: the static binary built by `linux/build.sh`
 in the `prism-pkg` container (`cargo xtask linux`), its manifest with `abi = "linux"` and
@@ -578,9 +584,9 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   range) instead of a fixed arena; `init` keeps whole service binaries for rollback.
 - **Linux personality limits (Milestone 4).** One Linux thread per process (no
   `fork`/`clone`/`execve`; nginx runs `master_process off`), no `socketpair`/pipes/UDP/IPv6,
-  signals are recorded but never delivered, the file system is a private RAM copy of the
-  package's rootfs archive (a shared, `blkd`-backed file system is the follow-up), `mmap`
-  is eager (no lazy faults), socket data crosses `netd` in 936-byte IPC chunks (the bulk
+  signals are recorded but never delivered, the private tree is a RAM copy of the
+  package's rootfs archive (only `/data` is shared and persistent), `mmap` is eager (no
+  lazy faults), socket data crosses `netd` in 936-byte IPC chunks (the bulk
   shared-frame path is still the open item from 3a), wall-clock time starts at a fixed
   2026-10-31 epoch (no RTC), `EPOLLET` is emulated, and foreign processes are pinned to the
   node that started them (`movable = false`).
@@ -646,6 +652,31 @@ tolerated for services whose protocol version matches.
 a writable file system for the store on the boot disk, and `casd`-style digests. The
 ramdisk stays as the fallback image a node boots when the store is unusable.
 
+### 5.7 The shared file system (`fsd`)
+
+Every node has one writable, persistent tree on the `prism-data` GPT partition (32 MiB in
+the image, formatted by `fsd` on first boot), served by `fsd` over the `fs` protocol
+(`prism-abi::fs`): `STAT`, `OPEN` (create/truncate/excl), `READ`/`WRITE` by inode and
+offset, `TRUNCATE`, `MKDIR`, `UNLINK`, `RENAME`, `READDIR`, `INFO`. `fsd` is stateless per
+client (positions live in the caller), so the shell's `fs` command, `procd`-granted
+programs (`services = ["fs"]`) and every Linux process (mounted at `/data` by `linuxd`) see
+the same files.
+
+On disk: 4 KiB blocks, block 0 the superblock (`PRSMFS01`), then the block bitmap, 1024
+inodes of 128 bytes (type, mode, size, mtime, 10 direct, one indirect and one
+double-indirect pointer, so files up to 1 GiB), then data. Directories are arrays of
+64-byte entries (inode, type, 56-byte name). Writes are write-through to `blkd` (one IPC
+per sector) in the order bitmap, data, inode, directory entry, through a 4 MiB block cache;
+there is no journal, so a crash in the middle of an update can leave an unreferenced block
+or inode (an `fsck` is a follow-up). The file system is per node: `fs` on one node does not
+see the other node's tree, and a program placed on the other node reads that node's
+`/data`. Cluster-wide names come with the CAS/`casd` work in Milestone 5a.
+
+**Done 2026-10-31.** On QEMU and on both VMs: `fs mkdir /www`, `fs write /www/hello.html
+...` on the shell, `run nginx`, `GET /data/hello.html` served it and `GET /data/` listed
+the directory (autoindex); `fs cat /access.log` showed nginx's log lines; after a stop and
+start of the VM the files and the log were still there.
+
 ## 6. Verification Strategy
 
 Unchanged from V5 in intent. Kani proofs target the capability table, the scheduler's queue
@@ -679,6 +710,7 @@ near-term milestones.
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
+| **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
 | **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |

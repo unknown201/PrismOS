@@ -69,7 +69,7 @@ impl Node {
 impl Vfs {
     pub fn new() -> Vfs {
         let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)] };
-        for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
+        for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin", "/data"] {
             let _ = v.mkdir_p(d);
         }
         for (name, dev) in [("null", Dev::Null), ("zero", Dev::Zero), ("urandom", Dev::Urandom), ("random", Dev::Urandom), ("tty", Dev::Tty), ("console", Dev::Tty), ("stdin", Dev::Tty), ("stdout", Dev::Tty), ("stderr", Dev::Tty)] {
@@ -244,6 +244,27 @@ impl Vfs {
         self.nodes[from_dir].children.retain(|(n, _)| n != from);
         self.nodes[to_dir].children.push((to.to_string(), i));
         Ok(())
+    }
+
+    /// If `path` (relative to directory node `base`) lies inside the shared file system
+    /// mount, the path inside that file system (absolute, starting with `/`).
+    pub fn mount_rel(&self, base: usize, path: &str) -> Option<String> {
+        let abs = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", self.path_of(base), path) };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in abs.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                x => parts.push(x),
+            }
+        }
+        let mount = crate::remote::MOUNT.trim_start_matches('/');
+        if parts.first().copied() != Some(mount) {
+            return None;
+        }
+        Some(alloc::format!("/{}", parts[1..].join("/")))
     }
 
     /// Absolute path of a directory node (for getcwd).

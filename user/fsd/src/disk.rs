@@ -1,0 +1,509 @@
+//! The on-disk format and a write-through block cache over `blkd`.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use prism_abi::{CapSlot, blk};
+use prism_rt::ipc;
+
+pub const BLOCK: usize = 4096;
+const SECTORS_PER_BLOCK: u64 = (BLOCK / blk::SECTOR) as u64;
+pub const INODES: u64 = 1024;
+const INODE_SIZE: usize = 128;
+const INODES_PER_BLOCK: u64 = (BLOCK / INODE_SIZE) as u64;
+pub const ROOT_INO: u64 = 1;
+pub const KIND_FILE: u32 = 1;
+pub const KIND_DIR: u32 = 2;
+const DIRECT: usize = 10; // 32 + 10 * 8 = 112; indirect at 112, double indirect at 120
+const PTRS_PER_BLOCK: u64 = (BLOCK / 8) as u64;
+const DIRENT: usize = 64;
+const NAME_MAX: usize = 56;
+const MAGIC: &[u8; 8] = b"PRSMFS01";
+/// Blocks kept in memory (write-through, so eviction never loses data).
+const CACHE_BLOCKS: usize = 1024;
+
+#[derive(Clone, Default)]
+pub struct Inode {
+    pub kind: u32,
+    pub mode: u32,
+    pub size: u64,
+    pub mtime: u64,
+    pub nlink: u32,
+    pub direct: [u64; DIRECT],
+    pub indirect: u64,
+    pub dindirect: u64,
+}
+
+impl Inode {
+    fn from_bytes(b: &[u8]) -> Inode {
+        let w = |o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+        let mut i = Inode {
+            kind: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            mode: u32::from_le_bytes(b[4..8].try_into().unwrap()),
+            size: w(8),
+            mtime: w(16),
+            nlink: u32::from_le_bytes(b[24..28].try_into().unwrap()),
+            ..Inode::default()
+        };
+        for (k, d) in i.direct.iter_mut().enumerate() {
+            *d = w(32 + k * 8);
+        }
+        i.indirect = w(32 + DIRECT * 8);
+        i.dindirect = w(40 + DIRECT * 8);
+        i
+    }
+
+    fn to_bytes(&self) -> [u8; INODE_SIZE] {
+        let mut b = [0u8; INODE_SIZE];
+        b[0..4].copy_from_slice(&self.kind.to_le_bytes());
+        b[4..8].copy_from_slice(&self.mode.to_le_bytes());
+        b[8..16].copy_from_slice(&self.size.to_le_bytes());
+        b[16..24].copy_from_slice(&self.mtime.to_le_bytes());
+        b[24..28].copy_from_slice(&self.nlink.to_le_bytes());
+        for (k, d) in self.direct.iter().enumerate() {
+            b[32 + k * 8..40 + k * 8].copy_from_slice(&d.to_le_bytes());
+        }
+        b[32 + DIRECT * 8..40 + DIRECT * 8].copy_from_slice(&self.indirect.to_le_bytes());
+        b[40 + DIRECT * 8..48 + DIRECT * 8].copy_from_slice(&self.dindirect.to_le_bytes());
+        b
+    }
+}
+
+pub struct Disk {
+    blk: CapSlot,
+    pub total_blocks: u64,
+    bitmap_block: u64,
+    bitmap_blocks: u64,
+    inode_block: u64,
+    data_block: u64,
+    cache: Vec<(u64, Vec<u8>)>,
+    cache_next: usize,
+    free_cache: Option<u64>,
+}
+
+impl Disk {
+    pub fn open(blk: CapSlot) -> Result<Disk, String> {
+        let r = ipc::Message::new(blk::INFO).call(blk).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        let sectors = r.word(3);
+        if r.label() != 0 || sectors == 0 {
+            return Err(String::from("no prism-data partition"));
+        }
+        let total_blocks = sectors / SECTORS_PER_BLOCK;
+        let bitmap_blocks = total_blocks.div_ceil(8 * BLOCK as u64);
+        let inode_blocks = INODES / INODES_PER_BLOCK;
+        Ok(Disk {
+            blk,
+            total_blocks,
+            bitmap_block: 1,
+            bitmap_blocks,
+            inode_block: 1 + bitmap_blocks,
+            data_block: 1 + bitmap_blocks + inode_blocks,
+            cache: Vec::new(),
+            cache_next: 0,
+            free_cache: None,
+        })
+    }
+
+    // --- raw blocks ------------------------------------------------------------------------
+
+    fn read_block(&mut self, n: u64) -> Result<Vec<u8>, String> {
+        if let Some((_, d)) = self.cache.iter().find(|(k, _)| *k == n) {
+            return Ok(d.clone());
+        }
+        let mut data = alloc::vec![0u8; BLOCK];
+        for s in 0..SECTORS_PER_BLOCK {
+            let r = ipc::Message::new(blk::READ).word(n * SECTORS_PER_BLOCK + s).word(blk::PART_DATA).call(self.blk).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+            if r.label() != 0 {
+                return Err(alloc::format!("read block {n} failed"));
+            }
+            let at = (s as usize) * blk::SECTOR;
+            if r.bytes_at(0, &mut data[at..at + blk::SECTOR]) != blk::SECTOR {
+                return Err(String::from("short read"));
+            }
+        }
+        self.insert_cache(n, data.clone());
+        Ok(data)
+    }
+
+    fn write_block(&mut self, n: u64, data: &[u8]) -> Result<(), String> {
+        for s in 0..SECTORS_PER_BLOCK as usize {
+            let r = ipc::Message::new(blk::WRITE)
+                .word(n * SECTORS_PER_BLOCK + s as u64)
+                .word(blk::PART_DATA)
+                .bytes(&data[s * blk::SECTOR..(s + 1) * blk::SECTOR])
+                .call(self.blk)
+                .map_err(|e| alloc::format!("blkd: {e:?}"))?;
+            if r.label() != 0 {
+                return Err(alloc::format!("write block {n} failed"));
+            }
+        }
+        if let Some((_, d)) = self.cache.iter_mut().find(|(k, _)| *k == n) {
+            d.copy_from_slice(data);
+        } else {
+            self.insert_cache(n, data.to_vec());
+        }
+        Ok(())
+    }
+
+    fn insert_cache(&mut self, n: u64, data: Vec<u8>) {
+        if self.cache.len() < CACHE_BLOCKS {
+            self.cache.push((n, data));
+        } else {
+            self.cache[self.cache_next] = (n, data);
+            self.cache_next = (self.cache_next + 1) % CACHE_BLOCKS;
+        }
+    }
+
+    // --- superblock -------------------------------------------------------------------------
+
+    /// True when a valid superblock is on the partition.
+    pub fn read_superblock(&mut self) -> Result<bool, String> {
+        let b = self.read_block(0)?;
+        if &b[0..8] != MAGIC {
+            return Ok(false);
+        }
+        let total = u64::from_le_bytes(b[16..24].try_into().unwrap());
+        if total == 0 || total > self.total_blocks {
+            return Err(String::from("superblock geometry does not fit the partition"));
+        }
+        self.total_blocks = total;
+        Ok(true)
+    }
+
+    pub fn format(&mut self, now: u64) -> Result<(), String> {
+        let zero = alloc::vec![0u8; BLOCK];
+        for b in 0..self.data_block {
+            self.write_block(b, &zero)?;
+        }
+        // Metadata blocks are in use.
+        for b in 0..self.data_block {
+            self.set_bit(b, true)?;
+        }
+        let root = Inode { kind: KIND_DIR, mode: 0o755, size: 0, mtime: now, nlink: 1, ..Inode::default() };
+        self.write_inode(ROOT_INO, &root)?;
+        let mut sb = alloc::vec![0u8; BLOCK];
+        sb[0..8].copy_from_slice(MAGIC);
+        sb[8..12].copy_from_slice(&1u32.to_le_bytes());
+        sb[12..16].copy_from_slice(&(BLOCK as u32).to_le_bytes());
+        sb[16..24].copy_from_slice(&self.total_blocks.to_le_bytes());
+        sb[24..32].copy_from_slice(&INODES.to_le_bytes());
+        sb[32..40].copy_from_slice(&self.data_block.to_le_bytes());
+        self.write_block(0, &sb)
+    }
+
+    // --- bitmap -----------------------------------------------------------------------------
+
+    fn set_bit(&mut self, block: u64, used: bool) -> Result<(), String> {
+        let bb = self.bitmap_block + block / (8 * BLOCK as u64);
+        let mut b = self.read_block(bb)?;
+        let bit = block % (8 * BLOCK as u64);
+        let (byte, mask) = ((bit / 8) as usize, 1u8 << (bit % 8));
+        if used {
+            b[byte] |= mask;
+        } else {
+            b[byte] &= !mask;
+        }
+        self.write_block(bb, &b)?;
+        if !used {
+            self.free_cache = None;
+        }
+        Ok(())
+    }
+
+    fn alloc_block(&mut self) -> Result<Option<u64>, String> {
+        let start = self.free_cache.unwrap_or(self.data_block);
+        for bb in 0..self.bitmap_blocks {
+            let b = self.read_block(self.bitmap_block + bb)?;
+            for (i, byte) in b.iter().enumerate() {
+                if *byte == 0xFF {
+                    continue;
+                }
+                for bit in 0..8 {
+                    let block = bb * 8 * BLOCK as u64 + (i as u64) * 8 + bit;
+                    if block < start || block >= self.total_blocks {
+                        continue;
+                    }
+                    if byte & (1 << bit) == 0 {
+                        self.set_bit(block, true)?;
+                        self.free_cache = Some(block + 1);
+                        let zero = alloc::vec![0u8; BLOCK];
+                        self.write_block(block, &zero)?;
+                        return Ok(Some(block));
+                    }
+                }
+            }
+        }
+        if self.free_cache.is_some() {
+            // Wrap around once.
+            self.free_cache = None;
+            return self.alloc_block();
+        }
+        Ok(None)
+    }
+
+    pub fn free_blocks(&mut self) -> u64 {
+        let mut used = 0u64;
+        for bb in 0..self.bitmap_blocks {
+            if let Ok(b) = self.read_block(self.bitmap_block + bb) {
+                used += b.iter().map(|x| x.count_ones() as u64).sum::<u64>();
+            }
+        }
+        self.total_blocks.saturating_sub(used)
+    }
+
+    // --- inodes -----------------------------------------------------------------------------
+
+    pub fn read_inode(&mut self, n: u64) -> Result<Inode, String> {
+        if n == 0 || n >= INODES {
+            return Err(String::from("bad inode"));
+        }
+        let b = self.read_block(self.inode_block + n / INODES_PER_BLOCK)?;
+        let at = (n % INODES_PER_BLOCK) as usize * INODE_SIZE;
+        Ok(Inode::from_bytes(&b[at..at + INODE_SIZE]))
+    }
+
+    pub fn write_inode(&mut self, n: u64, ino: &Inode) -> Result<(), String> {
+        let bn = self.inode_block + n / INODES_PER_BLOCK;
+        let mut b = self.read_block(bn)?;
+        let at = (n % INODES_PER_BLOCK) as usize * INODE_SIZE;
+        b[at..at + INODE_SIZE].copy_from_slice(&ino.to_bytes());
+        self.write_block(bn, &b)
+    }
+
+    pub fn alloc_inode(&mut self) -> Result<Option<u64>, String> {
+        for n in 2..INODES {
+            if self.read_inode(n)?.kind == 0 {
+                return Ok(Some(n));
+            }
+        }
+        Ok(None)
+    }
+
+    pub fn free_inode(&mut self, n: u64) -> Result<(), String> {
+        self.write_inode(n, &Inode::default())
+    }
+
+    pub fn inodes_used(&mut self) -> u64 {
+        (1..INODES).filter(|n| self.read_inode(*n).map(|i| i.kind != 0).unwrap_or(false)).count() as u64
+    }
+
+    // --- file blocks --------------------------------------------------------------------------
+
+    fn ptr_at(&mut self, block: u64, i: u64) -> Result<u64, String> {
+        let b = self.read_block(block)?;
+        let at = (i * 8) as usize;
+        Ok(u64::from_le_bytes(b[at..at + 8].try_into().unwrap()))
+    }
+
+    fn set_ptr(&mut self, block: u64, i: u64, v: u64) -> Result<(), String> {
+        let mut b = self.read_block(block)?;
+        let at = (i * 8) as usize;
+        b[at..at + 8].copy_from_slice(&v.to_le_bytes());
+        self.write_block(block, &b)
+    }
+
+    /// Data block number holding file block `index`, 0 when unallocated (a hole).
+    fn block_at(&mut self, ino: &Inode, index: u64) -> Result<u64, String> {
+        if index < DIRECT as u64 {
+            return Ok(ino.direct[index as usize]);
+        }
+        let i = index - DIRECT as u64;
+        if i < PTRS_PER_BLOCK {
+            if ino.indirect == 0 {
+                return Ok(0);
+            }
+            return self.ptr_at(ino.indirect, i);
+        }
+        let i = i - PTRS_PER_BLOCK;
+        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK || ino.dindirect == 0 {
+            return Ok(0);
+        }
+        let l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+        if l1 == 0 {
+            return Ok(0);
+        }
+        self.ptr_at(l1, i % PTRS_PER_BLOCK)
+    }
+
+    /// Ensure file block `index` is allocated; returns its block number. Err("full").
+    fn ensure_block(&mut self, ino: &mut Inode, index: u64) -> Result<u64, String> {
+        let existing = self.block_at(ino, index)?;
+        if existing != 0 {
+            return Ok(existing);
+        }
+        let new = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+        if index < DIRECT as u64 {
+            ino.direct[index as usize] = new;
+            return Ok(new);
+        }
+        let i = index - DIRECT as u64;
+        if i < PTRS_PER_BLOCK {
+            if ino.indirect == 0 {
+                ino.indirect = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+            }
+            self.set_ptr(ino.indirect, i, new)?;
+            return Ok(new);
+        }
+        let i = i - PTRS_PER_BLOCK;
+        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK {
+            return Err(String::from("full"));
+        }
+        if ino.dindirect == 0 {
+            ino.dindirect = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+        }
+        let mut l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+        if l1 == 0 {
+            l1 = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+            self.set_ptr(ino.dindirect, i / PTRS_PER_BLOCK, l1)?;
+        }
+        self.set_ptr(l1, i % PTRS_PER_BLOCK, new)?;
+        Ok(new)
+    }
+
+    pub fn read_data(&mut self, ino: &Inode, off: u64, out: &mut [u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < out.len() {
+            let pos = off + done as u64;
+            let (bi, bo) = (pos / BLOCK as u64, (pos % BLOCK as u64) as usize);
+            let n = (BLOCK - bo).min(out.len() - done);
+            let block = self.block_at(ino, bi)?;
+            if block == 0 {
+                out[done..done + n].fill(0);
+            } else {
+                let b = self.read_block(block)?;
+                out[done..done + n].copy_from_slice(&b[bo..bo + n]);
+            }
+            done += n;
+        }
+        Ok(())
+    }
+
+    pub fn write_data(&mut self, n: u64, ino: &mut Inode, off: u64, data: &[u8]) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < data.len() {
+            let pos = off + done as u64;
+            let (bi, bo) = (pos / BLOCK as u64, (pos % BLOCK as u64) as usize);
+            let k = (BLOCK - bo).min(data.len() - done);
+            let block = self.ensure_block(ino, bi)?;
+            let mut b = self.read_block(block)?;
+            b[bo..bo + k].copy_from_slice(&data[done..done + k]);
+            self.write_block(block, &b)?;
+            done += k;
+        }
+        if off + data.len() as u64 > ino.size {
+            ino.size = off + data.len() as u64;
+        }
+        // Pointers may have changed; the caller writes the inode after setting mtime.
+        let _ = n;
+        Ok(())
+    }
+
+    pub fn truncate(&mut self, _n: u64, ino: &mut Inode, size: u64) -> Result<(), String> {
+        if size >= ino.size {
+            ino.size = size;
+            return Ok(());
+        }
+        let keep = size.div_ceil(BLOCK as u64);
+        let have = ino.size.div_ceil(BLOCK as u64);
+        for index in keep..have {
+            let block = self.block_at(ino, index)?;
+            if block != 0 {
+                self.set_bit(block, false)?;
+                if index < DIRECT as u64 {
+                    ino.direct[index as usize] = 0;
+                } else if index - (DIRECT as u64) < PTRS_PER_BLOCK {
+                    self.set_ptr(ino.indirect, index - DIRECT as u64, 0)?;
+                } else {
+                    let i = index - DIRECT as u64 - PTRS_PER_BLOCK;
+                    let l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+                    if l1 != 0 {
+                        self.set_ptr(l1, i % PTRS_PER_BLOCK, 0)?;
+                    }
+                }
+            }
+        }
+        if keep <= DIRECT as u64 && ino.indirect != 0 {
+            self.set_bit(ino.indirect, false)?;
+            ino.indirect = 0;
+        }
+        if keep <= DIRECT as u64 + PTRS_PER_BLOCK && ino.dindirect != 0 {
+            for j in 0..PTRS_PER_BLOCK {
+                let l1 = self.ptr_at(ino.dindirect, j)?;
+                if l1 != 0 {
+                    self.set_bit(l1, false)?;
+                }
+            }
+            self.set_bit(ino.dindirect, false)?;
+            ino.dindirect = 0;
+        }
+        ino.size = size;
+        Ok(())
+    }
+
+    // --- directories ---------------------------------------------------------------------------
+
+    fn dir_entries(&mut self, ino: &Inode) -> Result<Vec<u8>, String> {
+        let mut out = alloc::vec![0u8; ino.size as usize];
+        self.read_data(ino, 0, &mut out)?;
+        Ok(out)
+    }
+
+    /// (name, inode, kind) of every live entry.
+    pub fn dir_list(&mut self, ino: &Inode) -> Result<Vec<(String, u64, u32)>, String> {
+        let raw = self.dir_entries(ino)?;
+        let mut v = Vec::new();
+        for e in raw.as_chunks::<DIRENT>().0 {
+            let child = u32::from_le_bytes(e[0..4].try_into().unwrap()) as u64;
+            if child == 0 {
+                continue;
+            }
+            let kind = e[4] as u32;
+            let len = (e[5] as usize).min(NAME_MAX);
+            let name = String::from(core::str::from_utf8(&e[8..8 + len]).unwrap_or("?"));
+            v.push((name, child, kind));
+        }
+        Ok(v)
+    }
+
+    pub fn dir_count(&mut self, ino: &Inode) -> Result<usize, String> {
+        Ok(self.dir_list(ino)?.len())
+    }
+
+    pub fn dir_find(&mut self, ino: &Inode, name: &str) -> Result<Option<u64>, String> {
+        Ok(self.dir_list(ino)?.into_iter().find(|(n, _, _)| n == name).map(|(_, c, _)| c))
+    }
+
+    pub fn dir_add(&mut self, dir_no: u64, dir: &mut Inode, name: &str, child: u64, kind: u32) -> Result<(), String> {
+        if name.len() > NAME_MAX {
+            return Err(String::from("name too long"));
+        }
+        let raw = self.dir_entries(dir)?;
+        let slot = raw.as_chunks::<DIRENT>().0.iter().position(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == 0);
+        let at = match slot {
+            Some(i) => i * DIRENT,
+            None => raw.len(),
+        };
+        let mut e = [0u8; DIRENT];
+        e[0..4].copy_from_slice(&(child as u32).to_le_bytes());
+        e[4] = kind as u8;
+        e[5] = name.len() as u8;
+        e[8..8 + name.len()].copy_from_slice(name.as_bytes());
+        self.write_data(dir_no, dir, at as u64, &e)?;
+        dir.mtime = dir.mtime.max(1);
+        self.write_inode(dir_no, dir)
+    }
+
+    pub fn dir_remove(&mut self, dir_no: u64, dir: &mut Inode, name: &str) -> Result<(), String> {
+        let raw = self.dir_entries(dir)?;
+        for (i, e) in raw.as_chunks::<DIRENT>().0.iter().enumerate() {
+            let child = u32::from_le_bytes(e[0..4].try_into().unwrap());
+            let len = (e[5] as usize).min(NAME_MAX);
+            if child != 0 && &e[8..8 + len] == name.as_bytes() {
+                let zero = [0u8; DIRENT];
+                self.write_data(dir_no, dir, (i * DIRENT) as u64, &zero)?;
+                return self.write_inode(dir_no, dir);
+            }
+        }
+        Err(String::from("not found"))
+    }
+}

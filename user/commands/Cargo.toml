@@ -21,6 +21,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "fs"
+path = "src/bin/fs.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "echo"
 path = "src/bin/echo.rs"
 test = false
