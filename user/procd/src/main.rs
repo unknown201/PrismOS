@@ -38,6 +38,8 @@ const PKGD: CapSlot = slots::ARG3;
 const NET: CapSlot = slots::ARG4;
 const LINUXD: CapSlot = slots::ARG6;
 const FSD: CapSlot = slots::ARG7;
+/// `gpud`'s endpoint (init grants it at the first free slot; the ARG slots are taken).
+const GPUD: CapSlot = slots::FIRST_FREE;
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
@@ -54,6 +56,7 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
             "pkgd" => (PKGD, slots::ARG4),
             "svc" => (slots::ARG5, slots::ARG5),
             "fs" => (FSD, slots::ARG6),
+            "gpu" => (GPUD, slots::ARG7),
             _ => continue,
         };
         g.push(loader::Grant(src, dst, Rights::SEND | Rights::GRANT));

@@ -3,7 +3,8 @@
 //! buffering, fabric and procd helpers, and the command implementations.
 //!
 //! Capability slots a command receives from `procd` (declared in its manifest):
-//! ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd, ARG5 svc, ARG6 fs.
+//! ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd, ARG5 svc, ARG6 fs,
+//! ARG7 gpu.
 
 #![no_std]
 

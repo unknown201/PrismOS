@@ -1,0 +1,274 @@
+//! `gpud`: the native GPU service (Milestone 5). NVIDIA Turing, starting with the RTX 2060
+//! (TU106) of the `host` node.
+//!
+//! Stage G0: find the card on the PCI bus, map its register BAR, wait for the on-card boot
+//! firmware, identify chip and memory, read the VBIOS, and answer `prism_abi::gpu` (info,
+//! register peek/poke, ROM summary) for the `gpu` shell command. Later stages boot the GSP
+//! firmware through this service and run compute on the card.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+mod rom;
+
+use alloc::string::String;
+
+use prism_abi::{CapSlot, Rights, gpu, slots};
+use prism_rt::{dprintln, ipc, mem, sys};
+use prism_virtio::pci;
+
+prism_rt::entry!(main);
+
+const NVIDIA: u16 = 0x10DE;
+const CLASS_DISPLAY: u8 = 0x03;
+
+// Registers (BAR0 offsets), from nouveau and the nova-core driver.
+/// Chip identification: bits 28:20 chipset (0x166 = TU106), bits 7:0 revision.
+const NV_PMC_BOOT_0: u32 = 0x00_0000;
+const NV_PMC_BOOT_42: u32 = 0x00_0A00;
+/// Local memory range: bits 9:4 magnitude, 3:0 scale, size = mag << (scale + 20); bit 30
+/// says ECC takes one unit in sixteen.
+const NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE: u32 = 0x10_0CE0;
+/// Written by the GPU's own boot firmware (GFW): progress, 0xff = done. Readable from the
+/// CPU only once FWSEC lowered the privilege level of the scratch group (the mask below).
+const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT: u32 = 0x11_8234;
+const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK: u32 = 0x11_8128;
+/// Written by GFW: usable frame buffer in MiB.
+const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x11_83A4;
+
+/// A mapped memory BAR.
+pub struct Bar {
+    base: *mut u8,
+    pub len: u64,
+}
+
+impl Bar {
+    pub fn rd32(&self, off: u32) -> u32 {
+        // SAFETY: off is within the mapped BAR (callers check); MMIO reads are volatile.
+        unsafe { core::ptr::read_volatile(self.base.add(off as usize) as *const u32) }
+    }
+    pub fn wr32(&self, off: u32, v: u32) {
+        // SAFETY: as above.
+        unsafe { core::ptr::write_volatile(self.base.add(off as usize) as *mut u32, v) }
+    }
+}
+
+struct Gpu {
+    dev: pci::Device,
+    bar0: Bar,
+    bars: [(u64, u64); 3],
+    boot0: u32,
+    boot42: u32,
+    chipset: u32,
+    name: &'static str,
+    gfw: u32,
+    vram: u64,
+    usable_mb: u32,
+    rom: rom::Rom,
+}
+
+fn chip_name(chipset: u32) -> &'static str {
+    match chipset {
+        0x162 => "TU102",
+        0x164 => "TU104",
+        0x166 => "TU106",
+        0x167 => "TU117",
+        0x168 => "TU116",
+        0x170 => "GA100",
+        0x172 => "GA102",
+        0x173 => "GA103",
+        0x174 => "GA104",
+        0x175 => "GA106",
+        0x176 => "GA107",
+        0x192 => "AD102",
+        0x193 => "AD103",
+        0x194 => "AD104",
+        0x196 => "AD106",
+        0x197 => "AD107",
+        _ => "unknown",
+    }
+}
+
+/// Size of memory BAR `n` by the write-ones probe (the card is idle; the kernel keeps no
+/// PCI resource records). Returns (base, size); size 0 for an absent or I/O BAR.
+fn bar_probe(d: pci::Device, n: u8) -> (u64, u64) {
+    let off = 0x10 + n * 4;
+    let lo = pci::read32(d, off);
+    if lo & 1 == 1 || lo == 0 {
+        return (0, 0);
+    }
+    let is64 = (lo >> 1) & 3 == 2;
+    let hi = if is64 { pci::read32(d, off + 4) } else { 0 };
+    pci::write32(d, off, 0xFFFF_FFFF);
+    let lo_mask = pci::read32(d, off) & !0xF;
+    pci::write32(d, off, lo);
+    let mut size_mask = lo_mask as u64;
+    if is64 {
+        pci::write32(d, off + 4, 0xFFFF_FFFF);
+        let hi_mask = pci::read32(d, off + 4);
+        pci::write32(d, off + 4, hi);
+        size_mask |= (hi_mask as u64) << 32;
+    } else {
+        size_mask |= 0xFFFF_FFFF << 32;
+    }
+    let base = (lo & !0xF) as u64 | ((hi as u64) << 32);
+    (base, (!size_mask).wrapping_add(1))
+}
+
+fn find_gpu() -> Option<pci::Device> {
+    pci::scan().into_iter().find(|(d, id)| (id & 0xFFFF) as u16 == NVIDIA && (pci::read32(*d, 0x08) >> 24) as u8 == CLASS_DISPLAY).map(|(d, _)| d)
+}
+
+fn map_bar(base: u64, len: u64) -> Result<Bar, String> {
+    let pages = len.div_ceil(4096);
+    let cap = mem::devmem_create(base, pages).map_err(|e| alloc::format!("device memory {base:#x}+{len:#x}: {e:?}"))?;
+    let va = mem::map_frame(cap, pages, Rights::RW).map_err(|e| alloc::format!("map BAR: {e:?}"))?;
+    Ok(Bar { base: va as *mut u8, len })
+}
+
+fn probe() -> Result<Gpu, String> {
+    let dev = find_gpu().ok_or("no NVIDIA display controller on the PCI bus")?;
+    let id = pci::read32(dev, 0x00);
+    let bars = [bar_probe(dev, 0), bar_probe(dev, 1), bar_probe(dev, 3)];
+    dprintln!(
+        "gpud: NVIDIA device {:04x} at pci {}:{}.{}; BAR0 {:#x}+{:#x} BAR1 {:#x}+{:#x} BAR3 {:#x}+{:#x}",
+        id >> 16,
+        dev.bus,
+        dev.slot,
+        dev.func,
+        bars[0].0,
+        bars[0].1,
+        bars[1].0,
+        bars[1].1,
+        bars[2].0,
+        bars[2].1
+    );
+    if bars[0].1 < 0x100_0000 {
+        return Err(alloc::format!("BAR0 is {:#x} bytes, expected 16 MiB of registers", bars[0].1));
+    }
+    pci::enable(dev);
+    let bar0 = map_bar(bars[0].0, bars[0].1)?;
+    let boot0 = bar0.rd32(NV_PMC_BOOT_0);
+    if boot0 == 0xFFFF_FFFF || boot0 == 0 {
+        return Err(alloc::format!("BOOT_0 reads {boot0:#010x}: the card is not responding"));
+    }
+    let chipset = (boot0 >> 20) & 0x1FF;
+    // The card's own boot firmware runs after reset (and after the VFIO function reset that
+    // hands the card to this VM); wait for it before touching anything it owns.
+    let t0 = sys::uptime_us();
+    let read_gfw = || {
+        if bar0.rd32(NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK) & 1 != 0 {
+            bar0.rd32(NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_0_GFW_BOOT) & 0xFF
+        } else {
+            0x100 // not readable yet
+        }
+    };
+    let mut gfw = read_gfw();
+    while gfw != 0xFF && sys::uptime_us() - t0 < 4_000_000 {
+        sys::yield_now();
+        gfw = read_gfw();
+    }
+    let lmr = bar0.rd32(NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE);
+    let mut vram = (((lmr >> 4) & 0x3F) as u64) << ((lmr & 0xF) + 20);
+    if lmr & 0x4000_0000 != 0 {
+        vram = vram / 16 * 15;
+    }
+    let usable_mb = bar0.rd32(NV_USABLE_FB_SIZE_IN_MB);
+    let rom = rom::Rom::read(&bar0);
+    let boot42 = bar0.rd32(NV_PMC_BOOT_42);
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom })
+}
+
+fn main(_arg: u64) {
+    match probe() {
+        Ok(g) => {
+            dprintln!(
+                "gpud: {} (chipset {:#x}, BOOT_0 {:#010x}), GFW boot {}, {} MiB VRAM ({} MiB usable), VBIOS {}{}",
+                g.name,
+                g.chipset,
+                g.boot0,
+                if g.gfw == 0xFF { "done" } else { "NOT done" },
+                g.vram >> 20,
+                g.usable_mb,
+                if g.rom.bios_version.is_empty() { "?" } else { &g.rom.bios_version },
+                g.rom.error.as_ref().map(|e| alloc::format!(" (ROM: {e})")).unwrap_or_default()
+            );
+            serve(g, slots::ARG0);
+        }
+        Err(e) => {
+            dprintln!("gpud: {e}; serving nothing");
+            serve_none(slots::ARG0, &e);
+        }
+    }
+}
+
+fn serve_none(ep: CapSlot, why: &str) -> ! {
+    let _ = ipc::recv(ep).expect("recv");
+    loop {
+        let _ = ipc::Message::new(1).bytes(why.as_bytes()).reply_recv(ep).expect("reply_recv");
+    }
+}
+
+fn serve(g: Gpu, ep: CapSlot) -> ! {
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        let reply = match msg.label() {
+            gpu::INFO => {
+                let text = alloc::format!(
+                    "{} pci {}:{}.{} vbios {}",
+                    g.name,
+                    g.dev.bus,
+                    g.dev.slot,
+                    g.dev.func,
+                    if g.rom.bios_version.is_empty() { "?" } else { &g.rom.bios_version }
+                );
+                ipc::Message::new(0)
+                    .word(g.boot0 as u64)
+                    .word(g.chipset as u64)
+                    .word(g.vram)
+                    .word(g.usable_mb as u64)
+                    .word(g.gfw as u64)
+                    .word(g.bars[0].0)
+                    .word(g.bars[0].1)
+                    .word(g.bars[1].0)
+                    .word(g.bars[1].1)
+                    .word(g.bars[2].0)
+                    .word(g.bars[2].1)
+                    .word(g.boot42 as u64)
+                    .bytes(text.as_bytes())
+            }
+            gpu::READ => {
+                let off = msg.word(0);
+                if off.is_multiple_of(4) && off + 4 <= g.bar0.len {
+                    ipc::Message::new(0).word(g.bar0.rd32(off as u32) as u64)
+                } else {
+                    ipc::Message::new(1).bytes(b"offset outside BAR0")
+                }
+            }
+            gpu::WRITE => {
+                let (off, v) = (msg.word(0), msg.word(1) as u32);
+                if off.is_multiple_of(4) && off + 4 <= g.bar0.len {
+                    g.bar0.wr32(off as u32, v);
+                    ipc::Message::new(0).word(g.bar0.rd32(off as u32) as u64)
+                } else {
+                    ipc::Message::new(1).bytes(b"offset outside BAR0")
+                }
+            }
+            gpu::BIOS => {
+                let s = g.rom.summary();
+                let (from, mut out) = (msg.word(0) as usize, alloc::vec::Vec::new());
+                if from < s.len() {
+                    out.extend_from_slice(&s.as_bytes()[from..(from + gpu::MAX_BYTES).min(s.len())]);
+                }
+                ipc::Message::new(0).word(s.len() as u64).bytes(&out)
+            }
+            other => {
+                dprintln!("gpud: unknown request {other}");
+                ipc::Message::new(1).bytes(b"unknown request")
+            }
+        };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}

@@ -82,6 +82,7 @@ fn main(_arg: u64) {
     let svc_ep = ipc::endpoint_create().expect("svc endpoint");
     let linux_ep = ipc::endpoint_create().expect("linux endpoint");
     let fs_ep = ipc::endpoint_create().expect("fs endpoint");
+    let gpu_ep = ipc::endpoint_create().expect("gpu endpoint");
 
     let pool = Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL);
     let hw = [
@@ -129,6 +130,10 @@ fn main(_arg: u64) {
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
+    start_service(&archive, "gpud", &[
+        pool.clone(), hw[0].clone(), hw[1].clone(),
+        Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+    ]);
     start_service(&archive, "linuxd", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
@@ -147,6 +152,8 @@ fn main(_arg: u64) {
         Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
         Grant(linux_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
         Grant(fs_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
+        // The ARG slots are full: the GPU service sits at the first free slot.
+        Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "shell", &[
         pool.clone(),

@@ -163,3 +163,9 @@ name = "svc"
 path = "src/bin/svc.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "gpu"
+path = "src/bin/gpu.rs"
+test = false
+bench = false

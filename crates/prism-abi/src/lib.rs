@@ -661,6 +661,23 @@ pub mod fs {
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
 }
 
+/// GPU service protocol (`gpud`, Milestone 5): the node's NVIDIA card.
+pub mod gpu {
+    /// Reply label 0: data[0] BOOT_0, [1] chipset, [2] VRAM bytes, [3] usable MiB (GFW),
+    /// [4] GFW boot progress (0xff = done), [5..=10] BAR0/1/3 base and size, [11] BOOT_42;
+    /// bytes from data[12] = a text line (chip, PCI address, VBIOS version). Label 1: bytes =
+    /// why there is no GPU.
+    pub const INFO: u64 = 1;
+    /// Request: data[0] = BAR0 offset. Reply: data[0] = the 32-bit register.
+    pub const READ: u64 = 2;
+    /// Request: data[0] = BAR0 offset, data[1] = value. Reply: data[0] = the register after.
+    pub const WRITE: u64 = 3;
+    /// Request: data[0] = byte offset into the text. Reply: data[0] = total length, bytes
+    /// from data[1] = a slice of the VBIOS summary text.
+    pub const BIOS: u64 = 4;
+    pub const MAX_BYTES: usize = 400;
+}
+
 /// Package manager protocol (`pkgd`, spec Section 5.6).
 pub mod pkg {
     /// Reply bytes: one line per package `name version kind size installed updatable`.

@@ -1,0 +1,18 @@
+[package]
+name = "gpud"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS GPU service: native NVIDIA (Turing) driver, stage G0: discovery, registers, VBIOS"
+
+[[bin]]
+name = "gpud"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-virtio.workspace = true
+spin.workspace = true

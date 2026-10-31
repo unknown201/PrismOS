@@ -1,0 +1,4 @@
+[program]
+name = "gpu"
+kind = "command"
+services = ["gpu"]

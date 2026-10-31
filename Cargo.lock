@@ -278,6 +278,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "gpud"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-rt",
+ "prism-virtio",
+ "spin",
+]
+
+[[package]]
 name = "hash32"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

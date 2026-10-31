@@ -9,6 +9,7 @@ members = [
     "crates/prism-virtio",
     "user/prism-rt",
     "user/init",
+    "user/gpud",
     "user/console",
     "user/shell",
     "user/netd",
