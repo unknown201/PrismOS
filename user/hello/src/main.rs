@@ -39,7 +39,7 @@ fn main(_arg: u64) {
     }
 
     say(&alloc::format!(
-        "\r\nhello from {node}{}{} (build {})\r\n",
+        "\r\nhello v2 from {node}{}{} (build {})\r\n",
         if tag.is_empty() { "" } else { ": " },
         tag,
         option_env!("PRISM_BUILD").unwrap_or("dev")

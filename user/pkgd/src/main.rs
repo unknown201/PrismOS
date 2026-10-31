@@ -68,7 +68,15 @@ fn tcp_call(label: u64, m: ipc::Message) -> Result<ipc::Reply, String> {
 
 /// GET `path` from the repository; returns the body.
 fn http_get(ip: u32, port: u16, host: &str, path: &str) -> Result<Vec<u8>, String> {
-    let ntf = STATE.lock().ntf;
+    // One notification per fetch: a timer armed by an earlier attempt then signals a dead
+    // object instead of the next fetch.
+    let ntf = ipc::notification_create().map_err(|e| alloc::format!("{e:?}"))?;
+    let r = http_get_inner(ip, port, host, path, ntf);
+    let _ = cap::delete(ntf);
+    r
+}
+
+fn http_get_inner(ip: u32, port: u16, host: &str, path: &str, ntf: CapSlot) -> Result<Vec<u8>, String> {
     let r = tcp_call(net::TCP_CONNECT, ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64))?;
     if r.label() != 0 {
         return Err(match r.label() {
@@ -88,6 +96,8 @@ fn http_get(ip: u32, port: u16, host: &str, path: &str) -> Result<Vec<u8>, Strin
         let _ = ipc::timer_set(ntf, FETCH_TIMEOUT_MS, BIT_TIMEOUT);
         let mut sent = 0;
         let req = request.as_bytes();
+        let t_start = sys::uptime_ms();
+        let mut waits = 0u32;
         while sent < req.len() {
             let r = tcp_call(net::TCP_SEND, ipc::Message::new(net::TCP_SEND).word(h).bytes(&req[sent..]))?;
             if r.label() != 0 {
@@ -96,7 +106,10 @@ fn http_get(ip: u32, port: u16, host: &str, path: &str) -> Result<Vec<u8>, Strin
             let n = r.word(0) as usize;
             if n == 0 {
                 let bits = ipc::wait(ntf).unwrap_or(0);
+                waits += 1;
                 if bits & BIT_TIMEOUT != 0 || sys::uptime_ms() > deadline {
+                    let st = tcp_call(net::TCP_RECV, ipc::Message::new(net::TCP_RECV).word(h)).map(|r| r.word(0)).unwrap_or(99);
+                    dprintln!("pkgd: send timeout: bits={bits:#x} after {} ms, {waits} waits, tcp state {st}", sys::uptime_ms() - t_start);
                     return Err(String::from("timeout while sending"));
                 }
             }
@@ -146,7 +159,6 @@ fn http_get(ip: u32, port: u16, host: &str, path: &str) -> Result<Vec<u8>, Strin
         Ok(data)
     })();
     let _ = tcp_call(net::TCP_CLOSE, ipc::Message::new(net::TCP_CLOSE).word(h));
-    let _ = ipc::poll(ntf); // drain stale bits
     result
 }
 
