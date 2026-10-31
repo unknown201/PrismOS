@@ -175,7 +175,9 @@ fn probe() -> Result<Gpu, String> {
     if lmr & 0x4000_0000 != 0 {
         vram = vram / 16 * 15;
     }
-    let usable_mb = bar0.rd32(NV_USABLE_FB_SIZE_IN_MB);
+    // Turing reports its frame buffer through the local memory range; the GFW scratch word
+    // exists from Ampere on (it reads as a priv error here).
+    let usable_mb = if chipset >= 0x170 { bar0.rd32(NV_USABLE_FB_SIZE_IN_MB) } else { (vram >> 20) as u32 };
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
     Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom })

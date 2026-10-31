@@ -129,14 +129,17 @@ impl Rom {
             let pcir_len = self.u16_at(pcir + 0x0A) as usize;
             let mut len = self.u16_at(pcir + 0x10) as usize * 512;
             let kind = self.data[pcir + 0x14];
-            let last = self.data[pcir + 0x15] & 0x80 != 0;
-            // An NVIDIA extension (NPDE) may give the real sub-image length.
+            let mut last = self.data[pcir + 0x15] & 0x80 != 0;
+            // An NVIDIA extension (NPDE) right after the PCIR gives the real sub-image length
+            // and its own last-image flag, which wins over the PCIR's (an EFI image may say
+            // "last" while the FWSEC image still follows).
             let npde = (pcir + pcir_len + 0xF) & !0xF;
             self.ensure(bar0, npde + 16)?;
             if &self.data[npde..npde + 4] == b"NPDE" {
                 let sub = self.u16_at(npde + 8) as usize * 512;
                 if sub != 0 {
                     len = sub;
+                    last = self.data[npde + 10] & 0x80 != 0;
                 }
             }
             if len == 0 {

@@ -525,7 +525,7 @@ longer the path to the GPU. The native path, `gpud` (`user/gpud`), follows what 
 NVIDIA kernel module, nouveau and the Linux `nova-core` driver (Rust, GSP-based, Turing and
 later) do, in stages that each show something on the console:
 
-- **G0 Discovery (done, pending the card).** `gpud` finds the display controller on the PCI
+- **G0 Discovery (done 2026-10-31 on the card).** `gpud` finds the display controller on the PCI
   bus, maps its 16 MiB register BAR as device memory, waits for the card's own boot firmware
   (GFW, scratch group 05 after FWSEC lowers its privilege level), decodes `BOOT_0` (chipset
   0x166 = TU106), reads the local memory range and the usable frame buffer size, parses the
@@ -554,10 +554,11 @@ the card's single MSI (not MSI-X), large pinned system memory with known physica
 for GSP's heap and queues, and the documented development-mode exception to the IOMMU rule
 (Proxmox's IOMMU bounds the card to the VM; PrismOS has no IOMMU driver yet).
 
-Host facts: the RTX 2060 is `hostpci0` of the docker VM 150 on 10.20.25.5, not of the
-stopped `ollama` VM, so it moves to the PrismOS VM 126 only once VM 150 releases it; VM 126
-then needs `hostpci0: 0000:01:00,pcie=1` and about 4 GB of RAM (the host shows ~2 GB
-available with a 9 GB reclaimable ZFS ARC). The WASM UI is deferred by the owner's decision
+Host facts: the RTX 2060 was `hostpci0` of the docker VM 150 on 10.20.25.5; on 2026-10-31
+VM 150 was shut down, the card removed from it and attached to the PrismOS VM 126
+(`hostpci0: 0000:01:00,pcie=1`, memory 4096), and VM 150 restarted without it. In the VM
+the card's BARs land at 0x81000000 (registers), 0x7000000000 (frame buffer window, 256 MiB)
+and 0x7010000000 (32 MiB); its interrupt is a single MSI. The WASM UI is deferred by the owner's decision
 and the Linux-personality stages 4g and later wait behind Milestone 5.
 
 ### 4.4 Where LKL fits
@@ -820,7 +821,7 @@ near-term milestones.
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest (for workloads that need a Linux kernel; not the GPU path). | Planned |
-| **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **In progress** 2026-10-31: built, degrades cleanly on nodes without a card; the RTX 2060 is still held by the docker VM 150 |
+| **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **Done** 2026-10-31 on the RTX 2060 (moved from the docker VM to VM 126): `gpu` reports TU106, BOOT_0 0x166000a1, GFW boot done, 6144 MiB of VRAM, BARs at 0x81000000/0x7000000000/0x7010000000, VBIOS 90.06.2E.40.1F; `gpu bios` lists PC-AT, EFI, two FWSEC and the NBSI image (319 KB) and 17 BIT tokens with the falcon data pointer; nodes without a card answer every `gpu` command with the reason |
 | **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware as a package, ucode descriptors and signatures. | Planned |
 | **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | Planned |
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, BAR1, semaphore round trip. | Planned |
