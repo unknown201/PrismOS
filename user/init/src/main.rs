@@ -80,6 +80,7 @@ fn main(_arg: u64) {
     let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
     let procd_ep = ipc::endpoint_create().expect("procd endpoint");
     let svc_ep = ipc::endpoint_create().expect("svc endpoint");
+    let linux_ep = ipc::endpoint_create().expect("linux endpoint");
 
     let pool = Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL);
     let hw = [
@@ -122,6 +123,11 @@ fn main(_arg: u64) {
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
+    start_service(&archive, "linuxd", &[
+        pool.clone(),
+        Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+    ]);
     start_service(&archive, "procd", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -132,6 +138,7 @@ fn main(_arg: u64) {
         Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
+        Grant(linux_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "shell", &[
         pool.clone(),

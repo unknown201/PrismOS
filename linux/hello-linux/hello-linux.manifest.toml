@@ -1,0 +1,11 @@
+# A static musl Linux binary (linux/hello/hello.c) run under the Linux ABI personality
+# (spec Section 4.2). `run hello-linux a b` prints its arguments and exits with 7.
+[program]
+name = "hello-linux"
+abi = "linux"
+
+[[component]]
+name = "hello-linux"
+binary = "hello-linux"
+latency_class = "interactive"
+trace = false

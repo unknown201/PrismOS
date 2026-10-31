@@ -101,6 +101,9 @@ pub enum Syscall {
     ProcImport = 69,
     /// (irq_control): reset the machine. Never returns.
     Reboot = 70,
+    /// Finish a parked foreign syscall: a = thread cap; the caller's IPC buffer is the
+    /// reply (same labels as a supervisor reply).
+    ForeignResume = 71,
 
     // IPC
     /// () -> Endpoint cap
@@ -174,6 +177,7 @@ impl Syscall {
             68 => ProcExport,
             69 => ProcImport,
             70 => Reboot,
+            71 => ForeignResume,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -403,6 +407,7 @@ pub mod slots {
     pub const ARG3: CapSlot = 11;
     pub const ARG4: CapSlot = 12;
     pub const ARG5: CapSlot = 13;
+    pub const ARG6: CapSlot = 14;
     /// First slot programs may use freely.
     pub const FIRST_FREE: CapSlot = 16;
 }
@@ -490,6 +495,81 @@ pub mod net {
     pub const TCP_SUBSCRIBE: u64 = 14;
     pub const TCP_OPEN: u64 = 0;
     pub const TCP_FINISHED: u64 = 1;
+
+    // TCP server sockets (Milestone 4).
+    /// Request: data[0] = port, data[1] = backlog (1..=8). Reply label 0: data[0] = listener
+    /// handle. Label 1: port in use or no address yet.
+    pub const TCP_LISTEN: u64 = 15;
+    /// Request: data[0] = listener handle. Reply label 0: data[0] = connection handle,
+    /// data[1] = remote ipv4, data[2] = remote port; label 2: nothing to accept yet.
+    pub const TCP_ACCEPT: u64 = 16;
+    /// Request: data[0] = handle. Reply label 0: data[0] = readiness bits (READY_*),
+    /// data[1] = local ipv4, data[2] = local port, data[3] = remote ipv4, data[4] = remote
+    /// port, data[5] = bytes waiting to be received.
+    pub const TCP_INFO: u64 = 17;
+    /// Request: data[0] = handle. Graceful close (FIN); the handle stays until TCP_CLOSE.
+    pub const TCP_SHUTDOWN: u64 = 18;
+    pub const READY_RECV: u64 = 1; // data waiting, or a connection to accept
+    pub const READY_SEND: u64 = 2;
+    pub const READY_OPEN: u64 = 4;
+    pub const READY_FINISHED: u64 = 8; // the peer closed its side
+    pub const READY_ERROR: u64 = 16; // reset or aborted
+}
+
+/// Foreign-ABI supervision (spec Section 4.2). A process created with
+/// `ProcFlags::FOREIGN_ABI` never has its syscalls interpreted: the kernel turns each one
+/// into a `call` on the process's supervisor endpoint, with the thread's registers in the
+/// IPC buffer, and resumes the thread with what the supervisor replies.
+pub mod foreign {
+    /// Message label from the kernel: a syscall. Badge = (pid << 16) | thread index.
+    pub const SYSCALL: u64 = 1;
+    /// Message label from the kernel: a fault (page fault etc.) the thread cannot continue
+    /// from. data = registers as below, then FAULT_* words.
+    pub const FAULT: u64 = 2;
+    /// Register words in a syscall/fault message, in this order.
+    pub const R_RAX: usize = 0;
+    pub const R_RDI: usize = 1;
+    pub const R_RSI: usize = 2;
+    pub const R_RDX: usize = 3;
+    pub const R_R10: usize = 4;
+    pub const R_R8: usize = 5;
+    pub const R_R9: usize = 6;
+    pub const R_RIP: usize = 7;
+    pub const R_RSP: usize = 8;
+    pub const R_RBP: usize = 9;
+    pub const R_RBX: usize = 10;
+    pub const R_R12: usize = 11;
+    pub const R_R13: usize = 12;
+    pub const R_R14: usize = 13;
+    pub const R_R15: usize = 14;
+    pub const R_FS_BASE: usize = 15;
+    pub const R_COUNT: usize = 16;
+    /// Fault words after the registers: vector, error code, address.
+    pub const FAULT_VECTOR: usize = 16;
+    pub const FAULT_CODE: usize = 17;
+    pub const FAULT_ADDR: usize = 18;
+
+    /// Reply label: resume with data[0] in rax (and data[1] in rdx).
+    pub const REPLY_RETURN: u64 = 1;
+    /// Reply label: resume with all R_* words loaded into the thread's registers.
+    pub const REPLY_REGISTERS: u64 = 2;
+    /// Reply label: terminate the thread (exit/exit_group).
+    pub const REPLY_KILL: u64 = 3;
+    /// Reply label: leave the thread blocked; the supervisor finishes the syscall later
+    /// with `Syscall::ForeignResume` on the thread capability (blocking syscalls).
+    pub const REPLY_PARK: u64 = 4;
+}
+
+/// `linuxd` protocol (spec Section 4.2). Labels sit above the kernel's `foreign` labels.
+pub mod linux {
+    /// Start a Linux program in a prepared `FOREIGN_ABI` process whose supervisor is
+    /// `linuxd`. caps = [process, console, ELF frame, rootfs tar frame (optional)];
+    /// data[0] = ELF bytes, data[1] = rootfs bytes, data[2] = priority, data[3] = trace;
+    /// bytes from data[4] = `argc\0arg0\0arg1\0...env0\0env1\0`. Reply label 0: data[0] =
+    /// Linux pid; label 1: bytes = error text.
+    pub const EXEC: u64 = 0x100;
+    /// Reply: bytes = one line per Linux process.
+    pub const LIST: u64 = 0x101;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).

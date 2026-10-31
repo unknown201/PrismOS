@@ -1,0 +1,11 @@
+# epoll echo server (linux/echo-linux/echo.c), the Milestone 4b network test: `run echo-linux`
+# listens on TCP port 80 of this node and echoes every line back.
+[program]
+name = "echo-linux"
+abi = "linux"
+
+[[component]]
+name = "echo-linux"
+binary = "echo-linux"
+latency_class = "interactive"
+trace = false

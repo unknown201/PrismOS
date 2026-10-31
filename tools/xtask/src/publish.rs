@@ -85,6 +85,27 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
         let data = stripped(kernel).unwrap_or_else(|| fs::read(kernel).expect("read kernel"));
         packages.push(make_package("kernel", &version, "kernel", &[("kernel-x86_64".to_string(), data)]));
     }
+    // Linux programs: the static binary, its manifest and its root file system archive.
+    if let Ok(dir) = fs::read_dir(root.join("linux")) {
+        for entry in dir.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            let manifest = entry.path().join(format!("{name}.manifest.toml"));
+            let bin = out.join("linux").join(&name);
+            if !manifest.is_file() {
+                continue;
+            }
+            if !bin.is_file() {
+                eprintln!("xtask: {name}: no binary in out/linux (run `cargo xtask linux`), skipping");
+                continue;
+            }
+            let mut files = vec![(name.clone(), fs::read(&bin).unwrap()), (format!("{name}.manifest.toml"), fs::read(&manifest).unwrap())];
+            let rootfs = out.join("linux").join(format!("{name}-rootfs.tar"));
+            if rootfs.is_file() {
+                files.push((format!("{name}-rootfs.tar"), fs::read(&rootfs).unwrap()));
+            }
+            packages.push(make_package(&name, &version, "linux", &files));
+        }
+    }
     for name in manifests {
         let m = manifests_dir.join(format!("{name}.manifest.toml"));
         if !m.exists() {

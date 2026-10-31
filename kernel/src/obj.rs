@@ -334,6 +334,8 @@ pub struct Thread {
     pub sched: Mutex<SchedState>,
     /// TSC cycles this thread has run (accounted at every context switch).
     pub cpu_cycles: AtomicU64,
+    /// User FS base for foreign-ABI threads (their TLS); native threads use the IPC page.
+    pub fs_base: AtomicU64,
     /// The thread whose `call` we received and must `reply` to.
     pub reply_to: Mutex<Option<Arc<Thread>>>,
     /// While blocked on an endpoint or notification: which one (for cleanup on exit).
@@ -351,6 +353,11 @@ pub enum BlockedOn {
 }
 
 impl Thread {
+    /// Threads of a FOREIGN_ABI process: syscalls go to the supervisor.
+    pub fn is_foreign(&self) -> bool {
+        self.process.as_ref().is_some_and(|p| p.flags.contains(ProcFlags::FOREIGN_ABI))
+    }
+
     /// Kernel-side pointer to the IPC buffer (the `IpcBuffer` inside the thread block).
     #[allow(clippy::mut_from_ref)] // one CPU, interrupts off: no concurrent access
     pub fn ipc_buffer(&self) -> Option<&mut prism_abi::IpcBuffer> {

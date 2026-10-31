@@ -399,25 +399,52 @@ software that is recompiled against PrismOS. No fork; `posix_spawn` only.
 
 ### 4.2 Tier 2: Linux ABI personality (`linuxd`)
 
-The primary compatibility path and the one Milestone 2 (nginx) targets.
+The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026-10-31.**
 
-- A `Process` can be created with the `FOREIGN_ABI` attribute. The kernel then does not
-  interpret the process's `syscall` instructions. It saves the register state and delivers it as
-  an IPC message on the process's **supervisor endpoint**; the supervisor replies with the
-  register state to resume with. This is the same mechanism as seL4 fault endpoints and Linux
-  `seccomp` user notification.
-- `linuxd` holds the supervisor endpoint for every Linux process. It loads static Linux ELF
-  binaries, implements the Linux syscall surface (files, sockets, `epoll`, `mmap`, signals,
-  `clone`/`fork`, `execve`) on top of PrismOS services, and keeps Linux-side state (file
-  descriptor tables, process tree, signal masks).
-- `fork` is implemented by `linuxd` through a kernel `process_clone` operation that duplicates
-  an address space copy-on-write. Until that lands, nginx runs with `master_process off`.
-- The network stack is `netd` (smoltcp over virtio-net). `linuxd` maps BSD sockets to `netd`
-  IPC. Files come from `casd` (read-only CAS) and a writable scratch file system in `blkd`.
+- A `Process` created with `ProcFlags::FOREIGN_ABI` never has its `syscall` instructions
+  interpreted. The kernel copies the thread's registers (rax, the six argument registers,
+  rip, rsp, rbp, rbx, r12 to r15, fs base) into the thread's IPC buffer and performs a
+  `call` on the process's **supervisor endpoint** (`ProcSetSupervisor`), badge =
+  `pid << 16 | thread index`. The supervisor's reply is one of: `REPLY_RETURN` (rax only,
+  every other register preserved as the Linux ABI requires), `REPLY_REGISTERS` (all of the
+  above, also used to set the fs base for TLS), `REPLY_KILL`, or `REPLY_PARK`, which leaves
+  the thread blocked until the supervisor finishes the call later with `ForeignResume`
+  (thread capability, reply in the caller's IPC buffer). User faults in a foreign process are
+  delivered the same way with a `FAULT` label (vector, error code, address). This is the
+  seL4 fault-endpoint / `seccomp` user-notification model (`kernel/src/foreign.rs`).
+- `linuxd` (`user/linuxd`) is the supervisor. `procd` creates the process (so exit tracking,
+  `ps` and `kill` are unchanged), points its supervisor at `linuxd`, and sends `linux::EXEC`
+  with the process, the console, the ELF and an optional root-file-system archive. `linuxd`
+  loads static, non-PIE x86_64 ELF binaries (`argv`/`envp`/auxv on a 2 MiB stack), and
+  implements the syscall subset nginx needs: memory (`brk`, `mmap`, `munmap`, `mprotect`),
+  files on a per-process RAM file system seeded from the archive (`open*`, `read*`,
+  `write*`, `stat*`, `getdents64`, `mkdir`, `unlink`, `rename`, `fcntl`, `dup*`, `ioctl`,
+  `sendfile`), process and time (`uname`, `getpid`, `clock_gettime`, `nanosleep`,
+  `prlimit64`, `sched_getaffinity`, signals recorded but never delivered), `eventfd`, and
+  BSD sockets (`socket`, `bind`, `listen`, `accept4`, `connect`, `recvfrom`, `sendto`,
+  `sendmsg`, `shutdown`, `getsockname`, `getpeername`, `*sockopt`) plus `epoll` and `poll`
+  on `netd`'s TCP API, which gained server sockets for this (`TCP_LISTEN` with a backlog of
+  listening smoltcp sockets, `TCP_ACCEPT`, `TCP_INFO` readiness bits, `TCP_SHUTDOWN`).
+- **Memory mirror.** Every frame `linuxd` maps into a Linux process is also mapped into
+  `linuxd` at `0x1000_0000_0000 + task_slot * 4 TiB + address`, so a user pointer is a
+  plain offset for the supervisor; Linux processes are confined to the low 4 TiB. There is
+  no page-fault-driven lazy mapping yet: `mmap` allocates and zeroes eagerly.
+- **Blocking.** `linuxd`'s request loop never blocks. A syscall that must wait (accept,
+  recv, `epoll_wait`, `poll`, `nanosleep`, `futex`, console read) is parked; an event thread
+  woken by kernel timers, by `netd` readiness notifications (every socket handle is
+  subscribed to it) and by the request loop re-runs the parked syscall, which is
+  side-effect free until it succeeds, and resumes the thread with `ForeignResume`.
+  `EPOLLET` is emulated by reporting an fd only when its readiness bits changed.
+- **Not yet:** `fork`/`clone`/`execve`/threads (nginx runs with `master_process off`;
+  `clone` needs a way to set a new thread's fs base and registers), `socketpair`, pipes,
+  UDP and IPv6 sockets, signal delivery, a shared or persistent file system (writes go to the
+  process's private RAM copy), lazy page mapping, and migration of foreign processes.
 
-Scope for nginx: roughly sixty syscalls. This is the same approach gVisor and WSL1 take, and it
-needs no hardware virtualization, which keeps it usable inside nested or virtualization-less
-environments.
+Each Linux program ships as a `linux` package: the static binary built by `linux/build.sh`
+in the `prism-pkg` container (`cargo xtask linux`), its manifest with `abi = "linux"` and
+`rootfs = "<name>-rootfs.tar"`, and the archive. Scope for nginx was about sixty syscalls;
+`linuxd` answers 95. This is the gVisor / WSL1 approach and needs no hardware
+virtualization.
 
 ### 4.3 Tier 3: MicroVMs (`vmmd`, Phase 3b)
 
@@ -549,6 +576,14 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   inversion; user-space mutexes still spin, so the rule is "helpers inherit".
 - **The user runtime heap grows on demand** (256 KiB chunks mapped into a reserved 256 MiB
   range) instead of a fixed arena; `init` keeps whole service binaries for rollback.
+- **Linux personality limits (Milestone 4).** One Linux thread per process (no
+  `fork`/`clone`/`execve`; nginx runs `master_process off`), no `socketpair`/pipes/UDP/IPv6,
+  signals are recorded but never delivered, the file system is a private RAM copy of the
+  package's rootfs archive (a shared, `blkd`-backed file system is the follow-up), `mmap`
+  is eager (no lazy faults), socket data crosses `netd` in 936-byte IPC chunks (the bulk
+  shared-frame path is still the open item from 3a), wall-clock time starts at a fixed
+  2026-10-31 epoch (no RTC), `EPOLLET` is emulated, and foreign processes are pinned to the
+  node that started them (`movable = false`).
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -640,7 +675,10 @@ near-term milestones.
 | **3a** | Repository and program packages | `prism-pkg` LXC container (127 on piper, nginx, `/srv/pkg`), `cargo xtask publish` (stripped binaries, ustar packages, `index.txt` with BLAKE3), TCP client sockets in `netd`, `pkgd` with `pkg list/install/update/remove/repo/info`, `procd` loads programs and manifests from installed packages before the ramdisk. Store is RAM-only. | **Done** 2026-10-30: `pkg install hello` in 4 to 8 ms on both VMs, `run hello` ran the packaged build; a banner change published as a new version was picked up by `pkg update` without reflashing |
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
-| **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` and TCP already exist from Milestones 2 and 3. | Planned |
+| **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
+| **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
+| **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |
+| **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
 | **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
@@ -819,6 +857,26 @@ co-location or by proxy, as the manifest allows.
 **Consequences.** Splitting a program is an explicit act of the program's author (declaring
 components), not something the scheduler invents by cutting an address space. That keeps the
 cost model honest and the kernel simple. Migration is at process granularity.
+
+### ADR-017: Foreign-ABI syscalls as IPC with a parked-thread resume
+
+**Decision.** A `FOREIGN_ABI` thread's syscall is a kernel-made `call` on its supervisor
+endpoint carrying the register file; the supervisor replies with a return value, a full
+register set, a kill, or parks the thread and resumes it later with `ForeignResume`. The
+supervisor sees the process's memory through a fixed-offset mirror mapping.
+
+**Why.** The kernel stays free of Linux knowledge (ADR-004) and the full trap frame
+(ADR-011) already holds everything a personality needs. Parking keeps the personality's
+request loop single-threaded and non-blocking while blocking syscalls wait on timers or
+network readiness; re-running a parked syscall is correct because the blocking calls are
+side-effect free until they succeed. The mirror avoids a copy-in/copy-out API and makes a
+user pointer an address the personality can read directly.
+
+**Consequences.** One IPC round trip per syscall (tens of microseconds; nginx makes about
+twenty per request). Lazy page mapping and `fork` need kernel help (fault-driven mapping is
+already delivered as a `FAULT` message; copy-on-write address-space cloning is not built).
+The supervisor must preserve every register except rax on `REPLY_RETURN`: the first nginx
+run crashed in musl's `sysconf` when rdx was zeroed with the native two-value convention.
 
 ### ADR-016: Manifest-driven placement with fixed, hint and auto modes
 **Context.** Placement must be hintable or fixed per application, and every decision must

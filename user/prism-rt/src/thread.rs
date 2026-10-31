@@ -31,6 +31,21 @@ pub fn process_info(process: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|threads| (threads, pages))
 }
 
+/// Route `process`'s syscalls and faults to `endpoint` (FOREIGN_ABI processes).
+pub fn process_set_supervisor(process: CapSlot, endpoint: CapSlot) -> Result<()> {
+    check(syscall2(Syscall::ProcSetSupervisor, process as u64, endpoint as u64)).map(|_| ())
+}
+
+/// The kernel's pid of `process` (foreign-ABI supervisor badges carry it).
+pub fn process_kernel_pid(process: CapSlot) -> Result<u64> {
+    check(syscall2(Syscall::ProcGetInfo, process as u64, 1))
+}
+
+/// Finish a parked foreign syscall on `thread`; the current IPC buffer is the reply.
+pub fn foreign_resume(thread: CapSlot) -> Result<()> {
+    check(syscall1(Syscall::ForeignResume, thread as u64)).map(|_| ())
+}
+
 pub fn process_freeze(process: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::ProcFreeze, process as u64))
 }

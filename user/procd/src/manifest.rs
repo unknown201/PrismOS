@@ -24,6 +24,8 @@ pub struct Component {
     /// Local scheduler priority from `latency_class` (realtime 12, interactive 8, batch 4).
     pub priority: u64,
     /// Service endpoints to grant: `net`, `fabric`, `procd`, `pkgd` (console is always granted).
+    /// Also carries the component's flavour: `linux` (run under `linuxd`), `rootfs=<file>`
+    /// (its root file system archive), `trace` (log every syscall).
     pub services: Vec<String>,
 }
 
@@ -108,6 +110,7 @@ impl Manifest {
                     "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
                     "services" => program_services = parse_array(value),
                     "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
+                    "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },
                 Section::Component => {
@@ -120,6 +123,21 @@ impl Manifest {
                         "services" => c.services = parse_array(value),
                         "prefer" => c.prefer = parse_array(value),
                         "movable" => c.movable = value == "true",
+                        "abi" => {
+                            if parse_string(value).as_deref() == Some("linux") {
+                                c.services.push(String::from("linux"));
+                            }
+                        }
+                        "rootfs" => {
+                            if let Some(f) = parse_string(value) {
+                                c.services.push(alloc::format!("rootfs={f}"));
+                            }
+                        }
+                        "trace" => {
+                            if value == "true" {
+                                c.services.push(String::from("trace"));
+                            }
+                        }
                         "latency_class" => {
                             c.priority = match parse_string(value).as_deref() {
                                 Some("realtime") => 12,
@@ -146,8 +164,11 @@ impl Manifest {
             m.components = Manifest::single(program, "").components;
         }
         for c in &mut m.components {
-            if c.services.is_empty() {
-                c.services = program_services.clone();
+            // Program-level services and flags apply to every component.
+            for s in &program_services {
+                if !c.services.contains(s) {
+                    c.services.push(s.clone());
+                }
             }
             if c.binary.is_empty() {
                 c.binary = c.name.clone();
@@ -155,7 +176,8 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux") {
+                // Foreign-ABI processes are not migratable yet (their supervisor is local).
                 c.movable = false;
             }
         }

@@ -1,0 +1,274 @@
+//! A private in-memory file system per Linux process, seeded from the program's rootfs
+//! archive. Writes live in RAM for the life of the process (spec 5.5 lists a `blkd`-backed
+//! shared file system as a follow-up).
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::linux::*;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Dev {
+    Null,
+    Zero,
+    Urandom,
+    Tty,
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)] // symlinks arrive with tar typeflag support
+pub enum Kind {
+    Dir,
+    File,
+    Symlink(String),
+    Char(Dev),
+}
+
+pub struct Node {
+    pub kind: Kind,
+    pub mode: u32,
+    pub data: Vec<u8>,
+    pub children: Vec<(String, usize)>,
+}
+
+pub struct Vfs {
+    pub nodes: Vec<Node>,
+}
+
+pub const ROOT: usize = 0;
+
+impl Node {
+    fn new(kind: Kind, mode: u32) -> Node {
+        Node { kind, mode, data: Vec::new(), children: Vec::new() }
+    }
+
+    pub fn is_dir(&self) -> bool {
+        matches!(self.kind, Kind::Dir)
+    }
+
+    pub fn mode_bits(&self) -> u32 {
+        let t = match self.kind {
+            Kind::Dir => S_IFDIR,
+            Kind::File => S_IFREG,
+            Kind::Symlink(_) => S_IFLNK,
+            Kind::Char(_) => S_IFCHR,
+        };
+        t | (self.mode & 0o7777)
+    }
+
+    pub fn dtype(&self) -> u8 {
+        match self.kind {
+            Kind::Dir => DT_DIR,
+            Kind::File => DT_REG,
+            Kind::Symlink(_) => DT_LNK,
+            Kind::Char(_) => DT_CHR,
+        }
+    }
+}
+
+impl Vfs {
+    pub fn new() -> Vfs {
+        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)] };
+        for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
+            let _ = v.mkdir_p(d);
+        }
+        for (name, dev) in [("null", Dev::Null), ("zero", Dev::Zero), ("urandom", Dev::Urandom), ("random", Dev::Urandom), ("tty", Dev::Tty), ("console", Dev::Tty), ("stdin", Dev::Tty), ("stdout", Dev::Tty), ("stderr", Dev::Tty)] {
+            let p = v.lookup("/dev").unwrap();
+            let _ = v.create(p, name, Kind::Char(dev), 0o666);
+        }
+        v.put_file("/etc/passwd", b"root:x:0:0:root:/root:/bin/sh\nnobody:x:65534:65534:nobody:/nonexistent:/bin/false\nnginx:x:100:101:nginx:/var/lib/nginx:/bin/false\nwww-data:x:33:33:www-data:/var/www:/bin/false\n");
+        v.put_file("/etc/group", b"root:x:0:\nnobody:x:65534:\nnogroup:x:65534:\nnginx:x:101:\nwww-data:x:33:\n");
+        v.put_file("/etc/hostname", b"prism\n");
+        v.put_file("/etc/hosts", b"127.0.0.1 localhost\n");
+        v.put_file("/etc/resolv.conf", b"nameserver 10.20.25.1\n");
+        v.put_file("/etc/localtime", b"TZif2");
+        v.put_file("/proc/self/exe", b"");
+        v.put_file("/proc/cpuinfo", b"processor\t: 0\nvendor_id\t: PrismOS\nmodel name\t: virtual\n");
+        v.put_file("/proc/meminfo", b"MemTotal:        1048576 kB\nMemFree:          524288 kB\n");
+        v.put_file("/proc/sys/kernel/ngroups_max", b"65536\n");
+        v.put_file("/proc/sys/kernel/osrelease", b"6.1.0-prism\n");
+        v.put_file("/proc/sys/kernel/pid_max", b"32768\n");
+        v.put_file("/proc/sys/net/core/somaxconn", b"4096\n");
+        v
+    }
+
+    /// Seed from a ustar archive (directories implied by file paths).
+    pub fn load_tar(&mut self, tar: &[u8]) -> usize {
+        let mut n = 0;
+        for e in prism_tar::Archive::new(tar).entries() {
+            let name = e.name.trim_start_matches("./").trim_start_matches('/');
+            if name.is_empty() {
+                continue;
+            }
+            if name.ends_with('/') {
+                let _ = self.mkdir_p(&alloc::format!("/{}", name.trim_end_matches('/')));
+            } else {
+                self.put_file(&alloc::format!("/{name}"), e.data);
+                n += 1;
+            }
+        }
+        n
+    }
+
+    fn put_file(&mut self, path: &str, data: &[u8]) {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+        let parent = if dir.is_empty() { ROOT } else { self.mkdir_p(dir).unwrap_or(ROOT) };
+        match self.child(parent, name) {
+            Some(i) => {
+                self.nodes[i].kind = Kind::File;
+                self.nodes[i].data = data.to_vec();
+            }
+            None => {
+                let i = self.create(parent, name, Kind::File, 0o644).unwrap_or(ROOT);
+                self.nodes[i].data = data.to_vec();
+            }
+        }
+    }
+
+    fn mkdir_p(&mut self, path: &str) -> Result<usize, i64> {
+        let mut cur = ROOT;
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            cur = match self.child(cur, part) {
+                Some(i) => i,
+                None => self.create(cur, part, Kind::Dir, 0o755)?,
+            };
+        }
+        Ok(cur)
+    }
+
+    pub fn child(&self, dir: usize, name: &str) -> Option<usize> {
+        self.nodes[dir].children.iter().find(|(n, _)| n == name).map(|(_, i)| *i)
+    }
+
+    pub fn create(&mut self, dir: usize, name: &str, kind: Kind, mode: u32) -> Result<usize, i64> {
+        if !self.nodes[dir].is_dir() {
+            return Err(ENOTDIR);
+        }
+        if self.child(dir, name).is_some() {
+            return Err(EEXIST);
+        }
+        if name.is_empty() || name == "." || name == ".." || name.contains('/') {
+            return Err(EINVAL);
+        }
+        let i = self.nodes.len();
+        self.nodes.push(Node::new(kind, mode));
+        self.nodes[dir].children.push((name.to_string(), i));
+        Ok(i)
+    }
+
+    /// Resolve `path` relative to `base` (a directory node) following symlinks.
+    /// Returns (parent dir, final component, node if it exists).
+    pub fn resolve(&self, base: usize, path: &str, follow_last: bool) -> Result<(usize, String, Option<usize>), i64> {
+        self.resolve_depth(base, path, follow_last, 0)
+    }
+
+    fn resolve_depth(&self, base: usize, path: &str, follow_last: bool, depth: u32) -> Result<(usize, String, Option<usize>), i64> {
+        if depth > 8 {
+            return Err(ELOOP);
+        }
+        let mut cur = if path.starts_with('/') { ROOT } else { base };
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty() && *p != ".").collect();
+        if parts.is_empty() {
+            return Ok((cur, String::from("."), Some(cur)));
+        }
+        let mut parents = alloc::vec![cur];
+        for (k, part) in parts.iter().enumerate() {
+            let last = k + 1 == parts.len();
+            if !self.nodes[cur].is_dir() {
+                return Err(ENOTDIR);
+            }
+            if *part == ".." {
+                parents.pop();
+                cur = *parents.last().unwrap_or(&ROOT);
+                if last {
+                    return Ok((cur, String::from("."), Some(cur)));
+                }
+                continue;
+            }
+            match self.child(cur, part) {
+                None => {
+                    return if last { Ok((cur, part.to_string(), None)) } else { Err(ENOENT) };
+                }
+                Some(i) => {
+                    if let Kind::Symlink(target) = &self.nodes[i].kind
+                        && (!last || follow_last)
+                    {
+                        let (p, n, node) = self.resolve_depth(cur, target, true, depth + 1)?;
+                        let Some(node) = node else { return Err(ENOENT) };
+                        if last {
+                            return Ok((p, n, Some(node)));
+                        }
+                        cur = node;
+                        parents.push(cur);
+                        continue;
+                    }
+                    if last {
+                        return Ok((cur, part.to_string(), Some(i)));
+                    }
+                    cur = i;
+                    parents.push(cur);
+                }
+            }
+        }
+        Err(ENOENT)
+    }
+
+    pub fn lookup(&self, path: &str) -> Result<usize, i64> {
+        self.resolve(ROOT, path, true)?.2.ok_or(ENOENT)
+    }
+
+    pub fn unlink(&mut self, dir: usize, name: &str, rmdir: bool) -> Result<(), i64> {
+        let i = self.child(dir, name).ok_or(ENOENT)?;
+        let is_dir = self.nodes[i].is_dir();
+        if rmdir && !is_dir {
+            return Err(ENOTDIR);
+        }
+        if !rmdir && is_dir {
+            return Err(EISDIR);
+        }
+        if is_dir && !self.nodes[i].children.is_empty() {
+            return Err(ENOTEMPTY);
+        }
+        self.nodes[dir].children.retain(|(n, _)| n != name);
+        Ok(())
+    }
+
+    pub fn rename(&mut self, from_dir: usize, from: &str, to_dir: usize, to: &str) -> Result<(), i64> {
+        let i = self.child(from_dir, from).ok_or(ENOENT)?;
+        if let Some(existing) = self.child(to_dir, to) {
+            if self.nodes[existing].is_dir() && !self.nodes[existing].children.is_empty() {
+                return Err(ENOTEMPTY);
+            }
+            self.nodes[to_dir].children.retain(|(n, _)| n != to);
+        }
+        self.nodes[from_dir].children.retain(|(n, _)| n != from);
+        self.nodes[to_dir].children.push((to.to_string(), i));
+        Ok(())
+    }
+
+    /// Absolute path of a directory node (for getcwd).
+    pub fn path_of(&self, node: usize) -> String {
+        fn walk(v: &Vfs, cur: usize, target: usize, acc: &mut Vec<String>) -> bool {
+            if cur == target {
+                return true;
+            }
+            for (name, child) in &v.nodes[cur].children {
+                if v.nodes[*child].is_dir() {
+                    acc.push(name.clone());
+                    if walk(v, *child, target, acc) {
+                        return true;
+                    }
+                    acc.pop();
+                }
+            }
+            false
+        }
+        let mut acc = Vec::new();
+        if node == ROOT || !walk(self, ROOT, node, &mut acc) {
+            return String::from("/");
+        }
+        alloc::format!("/{}", acc.join("/"))
+    }
+}
+
+pub const ELOOP: i64 = 40;

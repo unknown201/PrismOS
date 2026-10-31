@@ -36,6 +36,10 @@ pub fn handle(frame: &mut TrapFrame) -> *mut TrapFrame {
     let Some(cur) = sched::current() else {
         panic!("syscall with no current thread");
     };
+    if cur.is_foreign() {
+        crate::foreign::on_syscall(&cur, frame);
+        return sched::finish(frame);
+    }
     let result = match Syscall::from_u64(frame.rax) {
         Some(n) => dispatch(&cur, n, frame),
         None => Err(Error::InvalidSyscall),
@@ -231,6 +235,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::ProcGetInfo => {
             let target = target_process(cur, a)?;
+            if b == 1 {
+                // Variant: the kernel pid (what foreign-ABI badges carry).
+                return ok(target.pid);
+            }
             let pages: u64 = target.space.lock().mappings.iter().map(|m| m.count).sum();
             f.rdx = pages;
             ok(target.live_threads.load(core::sync::atomic::Ordering::Relaxed) as u64)
@@ -319,6 +327,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 return Err(Error::Busy);
             }
             sched::make_ready(&t);
+            ok(0)
+        }
+        Syscall::ForeignResume => {
+            let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;
+            crate::foreign::resume(cur, &t)?;
             ok(0)
         }
         Syscall::ThreadSetPriority => {
@@ -539,6 +552,7 @@ pub fn create_thread(
             frozen_blocked: false,
         }),
         cpu_cycles: core::sync::atomic::AtomicU64::new(0),
+        fs_base: core::sync::atomic::AtomicU64::new(0),
         reply_to: spin::Mutex::new(None),
         blocked_on: spin::Mutex::new(None),
         wants_reply: spin::Mutex::new(false),

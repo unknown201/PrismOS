@@ -11,6 +11,7 @@ extern crate alloc;
 mod arch;
 mod boot;
 mod cap;
+mod foreign;
 mod console;
 mod ipc;
 mod log;

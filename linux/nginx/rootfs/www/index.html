@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>nginx on PrismOS</title>
+<style>
+body { font-family: system-ui, sans-serif; max-width: 42em; margin: 4em auto; padding: 0 1em; color: #222; }
+code { background: #f3f3f3; padding: 0 .3em; }
+.k { color: #777; }
+</style>
+</head>
+<body>
+<h1>nginx on PrismOS</h1>
+<p>This page is served by an unmodified, statically linked <strong>nginx</strong> binary running
+as a <em>foreign-ABI</em> process: every Linux system call it makes is delivered by the
+PrismOS microkernel to the <code>linuxd</code> personality service, which answers it with the
+capability services underneath (the console, <code>netd</code>'s TCP sockets, a private RAM
+file system).</p>
+<p class="k">Milestone 4 &middot; spec section 4.2</p>
+</body>
+</html>

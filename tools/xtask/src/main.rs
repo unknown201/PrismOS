@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -27,7 +27,7 @@ const PACKAGED_PROGRAMS: &[&str] = &["hello", "help", "echo", "uptime", "caps", 
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).
-const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd"];
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -113,6 +113,9 @@ fn main() {
         "clippy" => {
             clippy(&root);
         }
+        "linux" => {
+            linux_build(&root, &out, &NODES[0]);
+        }
         "publish" => {
             let build = build_id(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
@@ -127,7 +130,7 @@ fn main() {
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -213,6 +216,25 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
         let repo = repo.trim();
         if !repo.is_empty() {
             tar.add_file("pkg.conf", format!("repo={repo}\n").as_bytes());
+        }
+    }
+    // Linux programs built in the package container (`linux/`), when fetched to out/linux.
+    if let Ok(dir) = fs::read_dir(out.join("linux")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&name, &fs::read(&path).expect("read linux file"));
+            }
+        }
+    }
+    if let Ok(dir) = fs::read_dir(root.join("linux")) {
+        for entry in dir.flatten() {
+            let manifest = entry.path().join(format!("{}.manifest.toml", entry.file_name().to_string_lossy()));
+            if manifest.is_file() {
+                let name = manifest.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&name, &fs::read(&manifest).expect("read linux manifest"));
+            }
         }
     }
     // Manifests ride along next to the binaries they describe (spec Section 3.7).
@@ -348,6 +370,64 @@ fn ssh(node: &Node, args: &[&str]) -> Command {
     c.args(["-i", SSH_KEY, "-o", "BatchMode=yes", node.ssh]);
     c.args(args);
     c
+}
+
+/// Build the Linux programs under `linux/` as static musl binaries in the package container
+/// (it has musl-gcc; Windows has not), fetch them into `out/linux/`, and archive each
+/// program's `rootfs/` directory next to them. `build`/`publish` pick them up from there.
+fn linux_build(root: &Path, out: &Path, node: &Node) {
+    let ct = fs::read_to_string(root.join("vm").join("pkg-container.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "127".into());
+    fs::create_dir_all(out.join("linux")).unwrap();
+    let src_tar = out.join("linux-src.tar");
+    let mut tar = Command::new("tar");
+    tar.args(["--exclude=out", "-cf"]).arg(&src_tar).arg("-C").arg(root).arg("linux");
+    status_ok(tar.status().expect("tar"), "archive linux sources");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q"]).arg(&src_tar).arg(format!("{}:/root/linux-src.tar", node.ssh));
+    status_ok(scp.status().expect("scp"), "scp linux sources");
+    println!("xtask: building Linux programs in {} container {ct}", node.name);
+    let script = format!(
+        "set -e; pct push {ct} /root/linux-src.tar /root/linux-src.tar; \
+         pct exec {ct} -- sh -c 'cd /root && tar --no-same-owner --no-same-permissions -xf linux-src.tar && sh linux/build.sh'; \
+         rm -rf /root/linux-out && mkdir /root/linux-out; \
+         for f in $(pct exec {ct} -- ls /root/linux/out); do pct pull {ct} /root/linux/out/$f /root/linux-out/$f; done"
+    );
+    status_ok(ssh(node, &[&script]).status().expect("ssh"), "build in container");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q", "-r"]).arg(format!("{}:/root/linux-out/.", node.ssh)).arg(out.join("linux"));
+    status_ok(scp.status().expect("scp"), "fetch linux binaries");
+    // Root file systems.
+    for entry in fs::read_dir(root.join("linux")).unwrap().flatten() {
+        let rootfs = entry.path().join("rootfs");
+        if !rootfs.is_dir() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let mut b = prism_tar::write::Builder::new();
+        let mut files = Vec::new();
+        collect_files(&rootfs, &rootfs, &mut files);
+        files.sort();
+        for rel in &files {
+            b.add_file(rel, &fs::read(rootfs.join(rel)).unwrap());
+        }
+        let path = out.join("linux").join(format!("{name}-rootfs.tar"));
+        fs::write(&path, b.finish()).unwrap();
+        println!("xtask: {} ({} files)", path.display(), files.len());
+    }
+    for e in fs::read_dir(out.join("linux")).unwrap().flatten() {
+        println!("xtask: out/linux/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+}
+
+fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    for e in fs::read_dir(dir).unwrap().flatten() {
+        let p = e.path();
+        if p.is_dir() {
+            collect_files(base, &p, out);
+        } else {
+            out.push(p.strip_prefix(base).unwrap().to_string_lossy().replace('\\', "/"));
+        }
+    }
 }
 
 /// Ship `out/prismos.img` to a node and write it over its VM's boot disk. The VM must

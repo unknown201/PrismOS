@@ -151,8 +151,13 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
     }
     // Replies may carry capabilities (e.g. a server handing out a notification).
     transfer(cur, &caller, 0, true);
-    caller.set_return(0, 0);
-    sched::make_ready(&caller);
+    if caller.is_foreign() {
+        // The reply is the result of a redirected syscall (spec 4.2).
+        crate::foreign::on_reply(&caller);
+    } else {
+        caller.set_return(0, 0);
+        sched::make_ready(&caller);
+    }
     Ok(())
 }
 

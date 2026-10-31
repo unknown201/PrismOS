@@ -1,0 +1,14 @@
+# nginx (linux/build.sh builds it as a static musl binary) under the Linux ABI personality
+# (spec Section 4.2). `run nginx` serves /www from the rootfs archive on TCP port 80 of the
+# node it lands on; `run nginx @host` picks the node.
+[program]
+name = "nginx"
+abi = "linux"
+
+[[component]]
+name = "nginx"
+binary = "nginx"
+args = "-c /etc/nginx/nginx.conf"
+rootfs = "nginx-rootfs.tar"
+latency_class = "interactive"
+trace = false

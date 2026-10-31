@@ -13,7 +13,7 @@ maps to a section there.
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
 | Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Done. The two VMs form one machine: `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `top`, `where`, `explain` and `kill` work from either console, every node gossips CPU, run-queue, memory and RTT telemetry four times a second, and a movable program on a node that becomes loaded is migrated to the idle node within seconds with its state intact (`run burn` to see it). |
 | Milestone 3: packages and updates | Done. Stage 3a: `cargo xtask publish` builds stripped packages with BLAKE3 digests and pushes them to the `prism-pkg` container (10.20.25.101); `pkg list/install/update` on any node fetches over TCP, verifies, and `run` uses the installed version. Stage 3b: `blkd` drives virtio-blk and `pkgd` keeps a content-addressed store on a disk partition, so installs survive reboots. Stage 3c: service packages are restarted in place by `init` with a rollback window, kernel packages are written into the ESP and booted with `svc reboot`, and `pkg update @all` updates every node. Every shell command is itself a package and a process (spec section 5.6). |
-| Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Planned |
+| Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Done. `FOREIGN_ABI` processes have their syscalls delivered by the kernel to `linuxd` as IPC messages; `linuxd` loads static musl Linux binaries and answers 95 syscalls on top of the console, `netd` TCP sockets (now with listen/accept) and a per-process RAM file system. `run nginx` starts an unmodified static nginx 1.26.3 serving a page on port 80 of that node; `run hello-linux`, `run echo-linux` are the smaller tests. Linux programs are built with `cargo xtask linux` in the package container and ship as `linux` packages (spec section 4.2, ADR-017). |
 
 ## Layout
 
@@ -37,7 +37,9 @@ user/
   hello        test program (`--loop` keeps running until killed, `--burn` loads the CPU)
   pkgd         package manager: HTTP over netd TCP, BLAKE3 verification, persistent store
   blkd         virtio-blk driver serving the prism-store partition sector by sector
+  linuxd       Linux ABI personality: supervises FOREIGN_ABI processes, Linux syscalls (spec 4.2)
   manifests/   `<program>.manifest.toml` files packed into the ramdisk (`infer`, `burn`)
+linux/         Linux programs (static musl): build.sh, hello-linux, echo-linux, nginx (+ rootfs/)
 tools/xtask    build driver (host)
 vm/            piper VM scripts
 docs/          specification and history
@@ -56,6 +58,7 @@ cargo xtask run --display    # same, with the framebuffer window
 cargo xtask test             # boot in QEMU, drive the shell over a TCP serial port, check output
 cargo xtask deploy [--node piper|host|all]   # flash the VM(s): 124 on piper, 126 on host (default all)
 cargo xtask publish          # build packages + index.txt, push to the prism-pkg container (vm/pkg-repo.txt)
+cargo xtask linux            # build linux/* as static musl binaries in the container, fetch to out/linux/
 cargo xtask clippy
 ```
 
@@ -86,5 +89,6 @@ use `cargo xtask test`, which talks to the serial port over TCP, or press Enter 
 `services`, `say <node> <text>`, `run <prog> [args] [@node]`, `ps`, `kill <node:pid>`,
 `where <node:pid>`, `top`, `explain <prog> [@node]`, `feature add|del <tag>`,
 `pkg list|install|update [@all]|remove|repo|info|kernel`, `svc list|reboot`, `cas ls|refs|verify`,
+`run nginx|hello-linux|echo-linux [@node]` (Linux programs under `linuxd`),
 `clear`, `yield`, `fault` (null dereference: the kernel kills the shell thread and the
 console stays up), `panic`.

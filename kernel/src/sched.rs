@@ -93,6 +93,7 @@ pub fn init() {
             frozen_blocked: false,
         }),
         cpu_cycles: AtomicU64::new(0),
+        fs_base: AtomicU64::new(0),
         reply_to: Mutex::new(None),
         blocked_on: Mutex::new(None),
         wants_reply: Mutex::new(false),
@@ -281,7 +282,8 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
     if let Some(p) = &next.process {
         p.space.lock().activate();
         percpu::set_kernel_stack(next.kstack.top());
-        FsBase::write(VirtAddr::new(next.ipc_vaddr));
+        let fs = if next.is_foreign() { next.fs_base.load(Ordering::Relaxed) } else { next.ipc_vaddr };
+        FsBase::write(VirtAddr::new(fs));
     } else {
         percpu::set_kernel_stack(next.kstack.top());
     }

@@ -1,0 +1,158 @@
+//! Foreign-ABI supervision (spec Section 4.2): a `FOREIGN_ABI` process's syscalls and
+//! faults are delivered to its supervisor endpoint as messages, and the thread resumes
+//! with whatever the supervisor replies. This is the mechanism `linuxd` builds on.
+
+use alloc::sync::Arc;
+use core::sync::atomic::Ordering;
+
+use prism_abi::foreign::*;
+use prism_abi::{Error, Rights};
+
+use crate::arch::x86_64::trap::TrapFrame;
+use crate::cap::{Capability, Object};
+use crate::ipc;
+use crate::obj::{Thread, ThreadState};
+use crate::sched;
+
+fn badge_for(t: &Thread) -> u64 {
+    let pid = t.process.as_ref().map(|p| p.pid).unwrap_or(0);
+    (pid << 16) | t.index as u64
+}
+
+fn fill_registers(t: &Thread, frame: &TrapFrame, label: u64) -> bool {
+    let Some(buf) = t.ipc_buffer() else { return false };
+    buf.label = label;
+    buf.cap_count = 0;
+    buf.data[R_RAX] = frame.rax;
+    buf.data[R_RDI] = frame.rdi;
+    buf.data[R_RSI] = frame.rsi;
+    buf.data[R_RDX] = frame.rdx;
+    buf.data[R_R10] = frame.r10;
+    buf.data[R_R8] = frame.r8;
+    buf.data[R_R9] = frame.r9;
+    buf.data[R_RIP] = frame.rip;
+    buf.data[R_RSP] = frame.rsp;
+    buf.data[R_RBP] = frame.rbp;
+    buf.data[R_RBX] = frame.rbx;
+    buf.data[R_R12] = frame.r12;
+    buf.data[R_R13] = frame.r13;
+    buf.data[R_R14] = frame.r14;
+    buf.data[R_R15] = frame.r15;
+    buf.data[R_FS_BASE] = t.fs_base.load(Ordering::Relaxed);
+    buf.len = R_COUNT as u32;
+    true
+}
+
+/// Send the message in the thread's IPC buffer to the supervisor as a `call`. Returns
+/// false when there is no supervisor (the thread is then killed by the caller).
+fn call_supervisor(t: &Arc<Thread>) -> bool {
+    let Some(p) = &t.process else { return false };
+    let Some(ep) = p.supervisor.lock().clone() else { return false };
+    let cap = Capability {
+        object: Object::Endpoint(ep.clone()),
+        rights: Rights::SEND,
+        badge: badge_for(t),
+    };
+    // Always blocks (the supervisor replies through `on_reply`), unless the supervisor is
+    // already waiting, in which case the thread parks in BlockedReply straight away.
+    let _ = ipc::send(t, &ep, &cap, true);
+    true
+}
+
+/// A redirected syscall from the current (foreign) thread.
+pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
+    if !fill_registers(t, frame, SYSCALL) || !call_supervisor(t) {
+        crate::kprintln!("{}: foreign syscall {} with no supervisor; thread killed", t.name(), frame.rax);
+        sched::exit_current();
+    }
+}
+
+/// A fault in the current (foreign) thread. Returns true when it was delivered.
+pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
+    if !fill_registers(t, frame, FAULT) {
+        return false;
+    }
+    if let Some(buf) = t.ipc_buffer() {
+        buf.data[FAULT_VECTOR] = frame.vector;
+        buf.data[FAULT_CODE] = frame.error_code;
+        buf.data[FAULT_ADDR] = addr;
+        buf.len = (FAULT_ADDR + 1) as u32;
+    }
+    call_supervisor(t)
+}
+
+/// `ForeignResume`: the supervisor finishes a parked syscall with the message in its own
+/// IPC buffer.
+pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
+    if !t.is_foreign() || t.state() != ThreadState::BlockedReply || t.reply_to.lock().is_some() {
+        return Err(Error::Busy);
+    }
+    let (Some(src), Some(dst)) = (cur.ipc_buffer(), t.ipc_buffer()) else {
+        return Err(Error::InvalidArgument);
+    };
+    dst.label = src.label;
+    let len = (src.len as usize).min(prism_abi::IPC_DATA_WORDS);
+    dst.len = len as u32;
+    dst.data[..len].copy_from_slice(&src.data[..len]);
+    dst.cap_count = 0;
+    on_reply(t);
+    Ok(())
+}
+
+/// The supervisor replied to `t`'s message: load the result and let it run.
+pub fn on_reply(t: &Arc<Thread>) {
+    let Some(buf) = t.ipc_buffer() else {
+        sched::kill_thread(t);
+        return;
+    };
+    match buf.label {
+        REPLY_PARK => {
+            // Stays BlockedReply with no one to reply; `ForeignResume` finishes it.
+        }
+        REPLY_KILL => {
+            sched::kill_thread(t);
+        }
+        REPLY_REGISTERS => {
+            let mut s = t.sched.lock();
+            // SAFETY: the thread is blocked; its frame sits at the top of its own kernel stack.
+            let f = unsafe { &mut *s.saved_frame };
+            s.pending_ret = None;
+            f.rax = buf.data[R_RAX];
+            f.rdi = buf.data[R_RDI];
+            f.rsi = buf.data[R_RSI];
+            f.rdx = buf.data[R_RDX];
+            f.r10 = buf.data[R_R10];
+            f.r8 = buf.data[R_R8];
+            f.r9 = buf.data[R_R9];
+            f.rip = buf.data[R_RIP];
+            f.rsp = buf.data[R_RSP];
+            f.rbp = buf.data[R_RBP];
+            f.rbx = buf.data[R_RBX];
+            f.r12 = buf.data[R_R12];
+            f.r13 = buf.data[R_R13];
+            f.r14 = buf.data[R_R14];
+            f.r15 = buf.data[R_R15];
+            drop(s);
+            t.fs_base.store(buf.data[R_FS_BASE], Ordering::Relaxed);
+            if t.state() == ThreadState::BlockedReply {
+                sched::make_ready(t);
+            }
+        }
+        _ => {
+            // Only rax changes: the Linux ABI preserves every other register across a
+            // syscall (rcx/r11 are clobbered by the instruction itself).
+            let rax = if buf.len > 0 { buf.data[0] } else { Error::Fault as i64 as u64 };
+            {
+                let mut s = t.sched.lock();
+                s.pending_ret = None;
+                if !s.saved_frame.is_null() {
+                    // SAFETY: the thread is blocked; its frame sits on its own kernel stack.
+                    unsafe { (*s.saved_frame).rax = rax };
+                }
+            }
+            if t.state() == ThreadState::BlockedReply {
+                sched::make_ready(t);
+            }
+        }
+    }
+}

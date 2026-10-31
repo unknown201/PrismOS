@@ -41,12 +41,93 @@ struct Datagram {
     data: Vec<u8>,
 }
 
-/// A client TCP connection owned by some service.
+/// A TCP connection or listener owned by some service.
 struct TcpConn {
     handle: SocketHandle,
     subscriber: Option<(CapSlot, u64)>,
     /// Last state reported, to signal only on change.
     last: (bool, bool, bool), // (can_recv, can_send, open)
+    /// Listener this socket was created for (one of its backlog), until accepted.
+    listener_of: Option<usize>,
+    /// A listener entry: the port, its backlog sockets live in `tcp` with `listener_of`.
+    listening_port: Option<u16>,
+    /// Closed gracefully; freed once the socket is no longer open.
+    closing: bool,
+}
+
+impl TcpConn {
+    fn new(handle: SocketHandle) -> TcpConn {
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, closing: false }
+    }
+}
+
+fn new_tcp_socket(rx_kib: usize, tx_kib: usize) -> tcp::Socket<'static> {
+    let rx = tcp::SocketBuffer::new(vec![0u8; rx_kib * 1024]);
+    let tx = tcp::SocketBuffer::new(vec![0u8; tx_kib * 1024]);
+    tcp::Socket::new(rx, tx)
+}
+
+fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, conn: TcpConn) -> usize {
+    match tcp.iter().position(|c| c.is_none()) {
+        Some(i) => {
+            tcp[i] = Some(conn);
+            i
+        }
+        None => {
+            tcp.push(Some(conn));
+            tcp.len() - 1
+        }
+    }
+}
+
+/// Add one listening socket for listener `lidx` on `port`.
+fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<TcpConn>>, lidx: usize, port: u16) -> bool {
+    let mut sock = new_tcp_socket(16, 16);
+    if sock.listen(port).is_err() {
+        return false;
+    }
+    let handle = sockets.add(sock);
+    let mut c = TcpConn::new(handle);
+    c.listener_of = Some(lidx);
+    tcp_insert(tcp, c);
+    true
+}
+
+/// A backlog socket that completed its handshake and can be handed out by `accept`.
+fn acceptable(s: &tcp::Socket<'_>) -> bool {
+    !matches!(s.state(), tcp::State::Listen | tcp::State::SynReceived | tcp::State::SynSent | tcp::State::Closed | tcp::State::TimeWait)
+}
+
+/// The peer will send nothing more (and this is not just a handshake in progress).
+fn peer_finished(s: &tcp::Socket<'_>) -> bool {
+    !s.may_recv() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived)
+}
+
+/// Readiness bits (`net::READY_*`) of a connection or listener.
+fn readiness(sockets: &mut SocketSet<'static>, tcp: &[Option<TcpConn>], idx: usize) -> u64 {
+    let Some(c) = tcp.get(idx).and_then(|c| c.as_ref()) else { return net::READY_ERROR };
+    if c.listening_port.is_some() {
+        let pending = tcp.iter().flatten().any(|k| k.listener_of == Some(idx) && acceptable(sockets.get::<tcp::Socket>(k.handle)));
+        return net::READY_OPEN | if pending { net::READY_RECV } else { 0 };
+    }
+    let s = sockets.get::<tcp::Socket>(c.handle);
+    let mut bits = 0;
+    if s.can_recv() {
+        bits |= net::READY_RECV;
+    }
+    if s.can_send() {
+        bits |= net::READY_SEND;
+    }
+    if s.is_open() {
+        bits |= net::READY_OPEN;
+    }
+    if peer_finished(s) {
+        bits |= net::READY_FINISHED;
+    }
+    if matches!(s.state(), tcp::State::Closed) && !c.closing {
+        bits |= net::READY_ERROR;
+    }
+    bits
 }
 
 struct Stack {
@@ -225,15 +306,41 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
         }
     }
     // TCP connections: notify owners on readiness changes, free fully closed sockets.
-    for slot in tcp.iter_mut() {
-        let Some(c) = slot else { continue };
-        let s = sockets.get_mut::<tcp::Socket>(c.handle);
-        let now = (s.can_recv(), s.can_send(), s.is_open());
+    for i in 0..tcp.len() {
+        let Some(c) = &tcp[i] else { continue };
+        let now = if c.listening_port.is_some() {
+            let pending = tcp.iter().flatten().any(|k| k.listener_of == Some(i) && acceptable(sockets.get::<tcp::Socket>(k.handle)));
+            (pending, false, true)
+        } else {
+            let s = sockets.get::<tcp::Socket>(c.handle);
+            (s.can_recv() || peer_finished(s), s.can_send(), s.is_open())
+        };
+        let c = tcp[i].as_mut().unwrap();
         if now != c.last {
             c.last = now;
             if let Some((ntf, bits)) = c.subscriber {
                 let _ = ipc::signal(ntf, bits);
             }
+        }
+        // Backlog sockets wake their listener's subscriber, not their own.
+        if let Some(l) = c.listener_of
+            && now.2
+            && acceptable(sockets.get::<tcp::Socket>(c.handle))
+            && let Some(Some(lc)) = tcp.get_mut(l)
+            && !lc.last.0
+        {
+            lc.last.0 = true;
+            if let Some((ntf, bits)) = lc.subscriber {
+                let _ = ipc::signal(ntf, bits);
+            }
+        }
+        let c = tcp[i].as_ref().unwrap();
+        if c.closing && !sockets.get::<tcp::Socket>(c.handle).is_open() {
+            sockets.remove(c.handle);
+            if let Some((ntf, _)) = c.subscriber {
+                let _ = cap::delete(ntf);
+            }
+            tcp[i] = None;
         }
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
@@ -370,25 +477,12 @@ fn serve(ep: CapSlot) -> ! {
                     if my_ip.is_none() {
                         return Err(2);
                     }
-                    let rx = tcp::SocketBuffer::new(vec![0u8; 32 * 1024]);
-                    let tx = tcp::SocketBuffer::new(vec![0u8; 8 * 1024]);
-                    let mut sock = tcp::Socket::new(rx, tx);
+                    let mut sock = new_tcp_socket(32, 8);
                     let local = *next_port;
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
                     sock.connect(iface.context(), (Ipv4Address::from_bits(ip), port), local).map_err(|_| 1u64)?;
                     let handle = sockets.add(sock);
-                    let conn = TcpConn { handle, subscriber: None, last: (false, false, true) };
-                    let idx = match tcp.iter().position(|c| c.is_none()) {
-                        Some(i) => {
-                            tcp[i] = Some(conn);
-                            i
-                        }
-                        None => {
-                            tcp.push(Some(conn));
-                            tcp.len() - 1
-                        }
-                    };
-                    Ok(idx as u64)
+                    Ok(tcp_insert(tcp, TcpConn::new(handle)) as u64)
                 })();
                 drop(st);
                 let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
@@ -422,7 +516,7 @@ fn serve(ep: CapSlot) -> ! {
                     (Some(c), Some(sockets)) => {
                         let s = sockets.get_mut::<tcp::Socket>(c.handle);
                         let n = if s.can_recv() { s.recv_slice(&mut scratch[..net::MAX_BYTES]).unwrap_or(0) } else { 0 };
-                        let finished = n == 0 && !s.may_recv();
+                        let finished = n == 0 && peer_finished(s);
                         drop(st);
                         let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
                         ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).bytes(&scratch[..n])
@@ -437,12 +531,136 @@ fn serve(ep: CapSlot) -> ! {
                 if let (Some(slot), Some(sockets)) = (tcp.get_mut(h), sockets.as_mut())
                     && let Some(c) = slot.take()
                 {
-                    sockets.get_mut::<tcp::Socket>(c.handle).abort();
-                    sockets.remove(c.handle);
+                    if let Some((ntf, _)) = c.subscriber {
+                        let _ = cap::delete(ntf);
+                    }
+                    if c.listening_port.is_some() {
+                        // Free the backlog too.
+                        sockets.remove(c.handle);
+                        for slot in tcp.iter_mut() {
+                            if let Some(k) = slot
+                                && k.listener_of == Some(h)
+                            {
+                                sockets.get_mut::<tcp::Socket>(k.handle).abort();
+                                sockets.remove(k.handle);
+                                *slot = None;
+                            }
+                        }
+                    } else {
+                        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                        if s.is_open() && s.may_send() {
+                            // Let queued data and the FIN go out; freed when closed.
+                            s.close();
+                            let mut c = c;
+                            c.closing = true;
+                            c.subscriber = None;
+                            *slot = Some(c);
+                        } else {
+                            s.abort();
+                            sockets.remove(c.handle);
+                        }
+                    }
                 }
                 drop(st);
                 let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
                 ipc::Message::new(0)
+            }
+            net::TCP_SHUTDOWN => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { sockets, tcp, .. } = &mut *st;
+                if let (Some(Some(c)), Some(sockets)) = (tcp.get(h), sockets.as_mut()) {
+                    sockets.get_mut::<tcp::Socket>(c.handle).close();
+                }
+                drop(st);
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                ipc::Message::new(0)
+            }
+            net::TCP_LISTEN => {
+                let port = msg.word(0) as u16;
+                let backlog = (msg.word(1) as usize).clamp(1, 8);
+                let mut st = STACK.lock();
+                let result = (|| {
+                    let Stack { sockets, tcp, ip: my_ip, .. } = &mut *st;
+                    let Some(sockets) = sockets.as_mut() else { return Err(1u64) };
+                    if my_ip.is_none() || port == 0 || port == FABRIC_PORT {
+                        return Err(1);
+                    }
+                    if tcp.iter().flatten().any(|c| c.listening_port == Some(port)) {
+                        return Err(1);
+                    }
+                    // The listener entry has a placeholder socket of its own (never used).
+                    let handle = sockets.add(new_tcp_socket(1, 1));
+                    let mut l = TcpConn::new(handle);
+                    l.listening_port = Some(port);
+                    l.last = (false, false, true);
+                    let lidx = tcp_insert(tcp, l);
+                    for _ in 0..backlog {
+                        if !add_backlog_socket(sockets, tcp, lidx, port) {
+                            return Err(1);
+                        }
+                    }
+                    Ok(lidx as u64)
+                })();
+                drop(st);
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                match result {
+                    Ok(h) => ipc::Message::new(0).word(h),
+                    Err(e) => ipc::Message::new(e),
+                }
+            }
+            net::TCP_ACCEPT => {
+                let lidx = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let result = (|| {
+                    let Stack { sockets, tcp, .. } = &mut *st;
+                    let Some(sockets) = sockets.as_mut() else { return Err(1u64) };
+                    let port = tcp.get(lidx).and_then(|c| c.as_ref()).and_then(|c| c.listening_port).ok_or(1u64)?;
+                    let ready = tcp
+                        .iter()
+                        .position(|k| k.as_ref().is_some_and(|k| k.listener_of == Some(lidx) && acceptable(sockets.get::<tcp::Socket>(k.handle))))
+                        .ok_or(2u64)?;
+                    let c = tcp[ready].as_mut().unwrap();
+                    c.listener_of = None;
+                    c.last = (false, false, true);
+                    let s = sockets.get::<tcp::Socket>(c.handle);
+                    let (rip, rport) = match s.remote_endpoint() {
+                        Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),
+                        _ => (0, 0),
+                    };
+                    // Keep the backlog full.
+                    add_backlog_socket(sockets, tcp, lidx, port);
+                    if let Some(Some(l)) = tcp.get_mut(lidx) {
+                        l.last.0 = false;
+                    }
+                    Ok((ready as u64, rip as u64, rport as u64))
+                })();
+                drop(st);
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                match result {
+                    Ok((h, ip, port)) => ipc::Message::new(0).word(h).word(ip).word(port),
+                    Err(e) => ipc::Message::new(e),
+                }
+            }
+            net::TCP_INFO => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { sockets, tcp, ip: my_ip, .. } = &mut *st;
+                match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
+                    (Some(c), Some(sockets)) => {
+                        let bits = readiness(sockets, tcp, h);
+                        let s = sockets.get::<tcp::Socket>(c.handle);
+                        let local_ip = my_ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
+                        let lport = c.listening_port.or_else(|| s.local_endpoint().map(|e| e.port)).unwrap_or(0);
+                        let (rip, rport) = match s.remote_endpoint() {
+                            Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),
+                            _ => (0, 0),
+                        };
+                        let waiting = if c.listening_port.is_some() { 0 } else { s.recv_queue() };
+                        ipc::Message::new(0).word(bits).word(local_ip as u64).word(lport as u64).word(rip as u64).word(rport as u64).word(waiting as u64)
+                    }
+                    _ => ipc::Message::new(1),
+                }
             }
             net::TCP_SUBSCRIBE => {
                 let h = msg.word(0) as usize;

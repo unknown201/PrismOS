@@ -1,0 +1,19 @@
+[package]
+name = "linuxd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS Linux ABI personality: supervises FOREIGN_ABI processes and implements the Linux x86_64 syscall subset (spec Section 4.2)"
+
+[[bin]]
+name = "linuxd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-tar.workspace = true
+prism-elf.workspace = true
+spin.workspace = true

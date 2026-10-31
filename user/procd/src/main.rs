@@ -36,6 +36,7 @@ const FABRIC: CapSlot = slots::ARG1;
 const LOCAL_CONSOLE: CapSlot = slots::ARG2;
 const PKGD: CapSlot = slots::ARG3;
 const NET: CapSlot = slots::ARG4;
+const LINUXD: CapSlot = slots::ARG6;
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
@@ -267,7 +268,11 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
     let fb = *FB.lock();
     let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
-    let res = loader::spawn(
+    let is_linux = services.iter().any(|s| s == "linux");
+    let res = if is_linux {
+        spawn_linux(binary, &elf_bytes, args, con, priority, services)
+    } else {
+        loader::spawn(
         &elf_bytes,
         &loader::SpawnSpec {
             binary,
@@ -277,7 +282,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             grants: &service_grants(services, con),
             priority,
         },
-    );
+    )
+    };
     if owned {
         let _ = cap::delete(con);
     }
@@ -304,6 +310,70 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
     }
     Ok(pid)
+}
+
+/// Copy `data` into a fresh frame (for handing files to another service).
+fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
+    let pages = (data.len() as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("frame: {e:?}"))?;
+    // SAFETY: pages writable pages mapped at va.
+    unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) };
+    let _ = mem::unmap_from(0, va, pages);
+    Ok(frame)
+}
+
+/// Start a Linux program (spec Section 4.2): create the FOREIGN_ABI process, make `linuxd`
+/// its supervisor and hand it the ELF, the root file system and the console. We keep the
+/// process capability, so exit tracking, `ps` and `kill` work as for native programs.
+fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String]) -> Result<CapSlot, String> {
+    let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let _ = thread::process_set_name(process, binary);
+    thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+    let elf_frame = frame_with(elf)?;
+    let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).and_then(|f| file_bytes(f).map(|(d, _)| d));
+    let rootfs_frame = match &rootfs {
+        Some(d) => Some(frame_with(d)?),
+        None => None,
+    };
+    let trace = services.iter().any(|s| s == "trace");
+    // argv: the program name, then the manifest/command-line words.
+    let mut argv: Vec<&str> = alloc::vec![binary];
+    argv.extend(args.split_whitespace());
+    let mut blob = alloc::format!("{}\0", argv.len());
+    for a in &argv {
+        blob.push_str(a);
+        blob.push('\0');
+    }
+    for e in ["HOME=/root", "PATH=/bin:/usr/bin", "TERM=vt100", "USER=root"] {
+        blob.push_str(e);
+        blob.push('\0');
+    }
+    let mut m = ipc::Message::new(prism_abi::linux::EXEC)
+        .word(elf.len() as u64)
+        .word(rootfs.as_ref().map(|d| d.len()).unwrap_or(0) as u64)
+        .word(priority.min(11))
+        .word(trace as u64)
+        .bytes(blob.as_bytes())
+        .cap(process)
+        .cap(con)
+        .cap(elf_frame);
+    if let Some(f) = rootfs_frame {
+        m = m.cap(f);
+    }
+    let r = m.call(LINUXD);
+    let _ = cap::delete(elf_frame);
+    if let Some(f) = rootfs_frame {
+        let _ = cap::delete(f);
+    }
+    let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;
+    if r.label() != 0 {
+        let mut b = [0u8; 256];
+        let n = r.bytes_at(0, &mut b);
+        let _ = thread::process_destroy(process);
+        let _ = cap::delete(process);
+        return Err(alloc::format!("linuxd: {}", core::str::from_utf8(&b[..n]).unwrap_or("exec failed")));
+    }
+    Ok(process)
 }
 
 #[allow(clippy::too_many_arguments)] // a SpawnRequest struct comes with the next refactor
