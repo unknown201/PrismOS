@@ -518,6 +518,46 @@ kernel exposes a `VCpu` object backed by VT-x/AMD-V; `vmmd` provides virtio devi
 PrismOS services and runs a stock Linux guest. This is the "MicroVM isolation" V5 referred to
 and is where LKL-free, full-kernel compatibility lives.
 
+**Milestone 5 (planned 2026-10-31): an LLM on the GPU inside PrismOS.** The first MicroVM
+workload is llama.cpp with CUDA on the RTX 2060 of the `host` node, because no GPU driver can
+live in a PrismOS service: the card is driven by the NVIDIA kernel module of a Linux guest that
+PrismOS runs and to which it assigns the device. The design:
+
+- **`VCpu` (kernel).** `VmCreate` makes a guest address space (EPT, built from `Frame`s the
+  VMM maps at guest-physical addresses), `VcpuCreate`/`VcpuRun` run one virtual CPU from the
+  calling thread, KVM-style: `VcpuRun` enters the guest and returns with the exit reason and
+  the registers the VMM needs (I/O port access, MMIO through an EPT violation, CPUID, MSR, HLT,
+  external interrupt), the VMM handles it and calls `VcpuRun` again. The VMM injects guest
+  interrupts through the run arguments. Host interrupts preempt the guest like any thread (the
+  exit returns to the scheduler, not to the VMM). The kernel programs VMXON, the VMCS, EPT with
+  VPID, and nothing else: the guest's APIC, timer, PCI bus and devices are the VMM's. Both
+  Proxmox hosts expose VT-x with EPT to their VMs (`cpu: host`, nested enabled), so the
+  hypervisor is developed on the nodes, not on QEMU TCG.
+- **`vmmd` (service) and `vm run` (shell).** Direct boot of a Linux `bzImage` plus initramfs
+  through the 64-bit boot protocol (no firmware), an 8250 serial port on I/O ports for the
+  guest console (multiplexed onto the PrismOS console as `vm attach`), a local APIC with
+  timer, a PCI host bridge over the ECAM window, `virtio-blk` backed by a partition of a second
+  disk through `blkd` and `virtio-net` through `netd` sockets. One vCPU (PrismOS runs one CPU).
+- **Device assignment (`devmgr`-lite).** The GPU reaches the PrismOS VM as a PCI device
+  (Proxmox `hostpci0`). `vmmd` proxies its configuration space to the guest, maps its BARs
+  into the EPT as device memory, traps the MSI-X table so the guest's vectors are rebound to
+  host vectors (`IrqBindMsi`) and injected, and lays the guest's RAM out identity-mapped
+  (guest-physical = PrismOS-physical) so the card's DMA lands where the guest's driver pointed
+  it without an IOMMU of our own. Section 2.1's rule (no IOMMU, no pass-through) gets a
+  documented development-mode exception for this: Proxmox's IOMMU already bounds the card to
+  the PrismOS VM, so the exposure is PrismOS's own memory, accepted on a development node.
+- **The workload.** A Debian guest image (open NVIDIA kernel module, CUDA runtime, llama.cpp
+  built with CUDA, a 7B or 8B Q4 GGUF) on the second disk; `vm run llm` boots it and
+  `llama-cli` answers a prompt from the PrismOS console with tokens per second on the card;
+  then `llama-server` over `virtio-net` so the `infer` manifest's `gpu` component is this VM.
+
+Host facts recorded for the plan: the RTX 2060 is bound to `vfio-pci` on 10.20.25.5 for
+the stopped `ollama` VM 123, which is freed for PrismOS; VM 126 needs about 8 GB of RAM (1 GB
+for PrismOS, 6 GB for the guest), the host has ~1.8 GB available with a 9 GB reclaimable ZFS
+ARC, so the ARC cap or the docker VM's 12 GB must give; the `prismos` disk is 74 MB and a
+second 32 GB disk carries the guest image. The WASM UI is deferred by the owner's decision
+and the Linux-personality stages 4g and later wait behind Milestone 5.
+
 ### 4.4 Where LKL fits
 
 LKL is an optional implementation strategy *inside* `linuxd` for reusing Linux's file system
@@ -777,8 +817,11 @@ near-term milestones.
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
-| **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
-| **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
+| **5b-1** | Hypervisor core | Kernel `VmCreate`/`VcpuCreate`/`VcpuRun`: VMXON, VMCS, EPT with VPID, exits returned KVM-style (I/O, MMIO, CPUID, MSR, HLT, interrupt window), interrupt injection; a bare-metal test guest that prints through an emulated serial port. Section 4.3. | **Next** (planned 2026-10-31) |
+| **5b-2** | `vmmd` boots Linux | Direct `bzImage` boot, 8250 console, local APIC and timer, PCI host bridge, `virtio-blk` on a second disk through `blkd`, `virtio-net` through `netd`; `vm run|attach|kill` on the shell; a Debian guest reaches a shell inside PrismOS on VM 126. | Planned |
+| **5c-1** | GPU assignment | The RTX 2060 (Proxmox `hostpci0`) passed into the guest: config-space proxy, BARs in the EPT, MSI-X trapped and rebound, identity-mapped guest RAM; development-mode exception to the IOMMU rule; `nvidia-smi` sees the card inside PrismOS. | Planned |
+| **5c-2** | llama.cpp on the GPU | Guest image with the open NVIDIA module, CUDA, llama.cpp and a 7B/8B Q4 model; `vm run llm` answers a prompt from the PrismOS console with tokens per second; `llama-server` reachable over the LAN as the `infer` manifest's `gpu` component. | Planned |
+| **5c-3** | Hardware pass-through proper | IOMMU driver, DACs, `devmgr`, device-scoped grants replacing the development-mode exception. | Planned |
 | **6** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
 | **7** | Distributed inference | Process migration, CXL page migration, RDMA collectives, shared memory across nodes. | Scheduled |
 
