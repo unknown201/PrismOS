@@ -212,6 +212,9 @@ pub struct Process {
     /// Signalled with `bits` when `live_threads` reaches zero.
     pub exit_notification: Mutex<Option<(Arc<Notification>, u64)>>,
     pub destroyed: core::sync::atomic::AtomicBool,
+    /// Strong references to frozen or freshly imported threads, which sit in no run or
+    /// wait queue and would otherwise be freed before `ProcResume`.
+    pub parked: Mutex<Vec<Arc<Thread>>>,
 }
 
 impl Process {
@@ -230,6 +233,7 @@ impl Process {
             ipc_ops: AtomicU64::new(0),
             exit_notification: Mutex::new(None),
             destroyed: core::sync::atomic::AtomicBool::new(false),
+            parked: Mutex::new(Vec::new()),
         }))
     }
 }
@@ -272,6 +276,8 @@ pub enum ThreadState {
     /// Sent a call; waiting for the receiver's reply.
     BlockedReply,
     BlockedNotification,
+    /// Stopped for migration (`ProcFreeze`); never scheduled until `ProcResume`.
+    Frozen,
     Dead,
 }
 
@@ -307,6 +313,8 @@ pub struct SchedState {
     pub saved_frame: *mut TrapFrame,
     /// Pending return value to deliver in rax when the thread resumes from a block.
     pub pending_ret: Option<(u64, u64)>,
+    /// Set by `ProcFreeze` when the thread was blocked in a syscall at freeze time.
+    pub frozen_blocked: bool,
 }
 
 // SAFETY: `saved_frame` points into the owning thread's kernel stack; it is only

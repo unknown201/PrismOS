@@ -26,9 +26,20 @@ fn main(_arg: u64) {
     let node = info.node();
     let args = info.args();
     let looping = args.split_whitespace().any(|a| a == "--loop");
-    let tag: alloc::string::String = args.split_whitespace().filter(|a| *a != "--loop").collect::<alloc::vec::Vec<_>>().join(" ");
+    let burning = args.split_whitespace().any(|a| a == "--burn");
+    let tag: alloc::string::String = args.split_whitespace().filter(|a| *a != "--loop" && *a != "--burn").collect::<alloc::vec::Vec<_>>().join(" ");
+    if burning {
+        say(&alloc::format!("\r\nburning CPU on {node} until killed\r\n"));
+        let mut x: u64 = 1;
+        loop {
+            // Pure computation: no syscalls, so this thread never yields voluntarily.
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            core::hint::black_box(x);
+        }
+    }
 
     say(&alloc::format!("\r\nhello from {node}{}{}\r\n", if tag.is_empty() { "" } else { ": " }, tag));
+    let _ = node;
     if !looping {
         return;
     }
@@ -38,6 +49,9 @@ fn main(_arg: u64) {
         let _ = ipc::timer_set(ntf, 2000, 1);
         let _ = ipc::wait(ntf);
         n += 1;
+        // Re-read the node name each time: after a migration the ProgramInfo page says
+        // where we are now, while `n` keeps counting from before the move.
+        let node = ProgramInfo::current().node();
         say(&alloc::format!("[{node}{}{}] alive {n} ({} s)\r\n", if tag.is_empty() { "" } else { " " }, tag, sys::uptime_ms() / 1000));
     }
 }

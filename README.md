@@ -11,8 +11,8 @@ maps to a section there.
 | :--- | :--- |
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
-| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Stages 2a to 2e done: the two VMs form one process space. `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `top`, `where`, `explain` and `kill` work from either console, and every node gossips CPU, run-queue, memory and RTT telemetry four times a second. Stage 2f (adaptive migration) remains. |
-| Milestone 3: packages and updates (repository container on piper, `pkgd`, A/B kernel slots, `pkg update` across the cluster) | Planned, spec section 5.6 |
+| Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Done. The two VMs form one machine: `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `top`, `where`, `explain` and `kill` work from either console, every node gossips CPU, run-queue, memory and RTT telemetry four times a second, and a movable program on a node that becomes loaded is migrated to the idle node within seconds with its state intact (`run burn` to see it). |
+| Milestone 3: packages and updates (repository container on piper, `pkgd`, A/B kernel slots, `pkg update` across the cluster) | Next, spec section 5.6 |
 | Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
@@ -33,7 +33,7 @@ user/
   fabricd      membership (HELLO/PING on UDP 7700), RTT, features, name service, proxy endpoints
   procd        process table, spawning from the ramdisk, manifests, placement, kill/exit tracking
   hello        test program (`--loop` keeps running until killed)
-  manifests/   `<program>.manifest.toml` files packed into the ramdisk
+  manifests/   `<program>.manifest.toml` files packed into the ramdisk (`infer`, `burn`)
 tools/xtask    build driver (host)
 vm/            piper VM scripts
 docs/          specification and history

@@ -14,13 +14,21 @@ mod loader;
 mod manifest;
 
 use alloc::string::{String, ToString};
+#[allow(unused_imports)]
+use alloc::vec;
 use alloc::vec::Vec;
 
 use manifest::{Manifest, Placement};
 use prism_abi::{CapSlot, Rights, fabric, procd, slots};
 use prism_abi::{PROGRAM_INFO_MAGIC, ProgramInfo};
-use prism_rt::{cap, dprintln, ipc, sys, thread};
+use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
+
+const MOVE_WINDOW_MS: u64 = 2000;
+const MOVE_VOTES: u32 = 3;
+const MOVE_HYSTERESIS: i64 = 300;
+/// Free memory above this does not improve a node's score (spec 3.6: fit, not surplus).
+const MEM_CAP_MIB: u64 = 512;
 
 prism_rt::entry!(main);
 
@@ -35,6 +43,28 @@ struct Proc {
     state: u64,
     /// Notifications to signal on state changes (`placement.subscribe`).
     watchers: Vec<(CapSlot, u64)>,
+    movable: bool,
+    priority: u64,
+    console_ref: String,
+    /// Placement history, oldest first ("created here: reason", "moved from X: gain N").
+    history: Vec<String>,
+    /// Consecutive windows in which another node scored better by more than the margin.
+    votes: u32,
+}
+
+/// An inbound migration being assembled.
+struct Transfer {
+    id: u64,
+    label: String,
+    reason: String,
+    console_ref: String,
+    priority: u64,
+    movable: bool,
+    history: String,
+    blob_cap: CapSlot,
+    blob_va: u64,
+    total: usize,
+    received: usize,
 }
 
 fn notify_watchers(p: &Proc) {
@@ -48,6 +78,8 @@ struct Table {
     next_pid: u64,
     procs: Vec<Proc>,
     exit_ntf: CapSlot,
+    transfers: Vec<Transfer>,
+    next_transfer: u64,
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table {
@@ -55,6 +87,8 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     next_pid: 1,
     procs: Vec::new(),
     exit_ntf: 0,
+    transfers: Vec::new(),
+    next_transfer: 1,
 });
 
 static RAMDISK: Mutex<(u64, usize)> = Mutex::new((0, 0));
@@ -108,6 +142,11 @@ fn cluster_nodes() -> Vec<Node> {
 
 // --- placement ------------------------------------------------------------------------------------
 
+/// The scoring function shared by initial placement and the mover.
+fn node_score(n: &Node, siblings: i64) -> i64 {
+    n.free_mib.min(MEM_CAP_MIB) as i64 - 256 * siblings - 4 * n.cpu_pct as i64 + if n.is_self { 16 } else { 0 }
+}
+
 /// Pick a node for one component. `already` counts components of the same program per
 /// node (spread). Returns (node name, reason).
 fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String, u32)]) -> Result<(String, String), String> {
@@ -150,8 +189,8 @@ fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String
     let mut best: Option<(i64, &Node, String)> = None;
     for n in &eligible {
         let siblings = already.iter().find(|(name, _)| *name == n.name).map(|(_, k)| *k).unwrap_or(0) as i64;
-        let score = n.free_mib as i64 - 256 * siblings - 4 * n.cpu_pct as i64 + if n.is_self { 16 } else { 0 };
-        let why = alloc::format!("free {} MiB, cpu {}%, {} sibling(s){}", n.free_mib, n.cpu_pct, siblings, if n.is_self { ", local" } else { "" });
+        let score = node_score(n, siblings);
+        let why = alloc::format!("free {} MiB, cpu {}%, {} sibling(s){}", n.free_mib.min(MEM_CAP_MIB), n.cpu_pct, siblings, if n.is_self { ", local" } else { "" });
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, n, why));
         }
@@ -175,7 +214,7 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
     r.caps().first().map(|&c| (c, true))
 }
 
-fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64) -> Result<u64, String> {
+fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool) -> Result<u64, String> {
     let node = TABLE.lock().node.clone();
     let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
     let fb = *FB.lock();
@@ -208,12 +247,18 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
         watchers: Vec::new(),
+        movable,
+        priority,
+        console_ref: String::from(console_ref),
+        history: alloc::vec![alloc::format!("created on {node}: {reason}")],
+        votes: 0,
     });
     dprintln!("procd: {node}:{pid} {label} started ({reason})");
     Ok(pid)
 }
 
-fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64) -> Result<u64, String> {
+#[allow(clippy::too_many_arguments)] // a SpawnRequest struct comes with the next refactor
+fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool) -> Result<u64, String> {
     let target = alloc::format!("procd@{node}");
     let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
     if r.label() != 0 {
@@ -221,7 +266,7 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
     let ep = *r.caps().first().ok_or("lookup returned no cap")?;
     let (program, component) = label.split_once('/').unwrap_or((label, label));
-    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0");
+    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0{}\0", movable as u8);
     let res = ipc::Message::new(procd::SPAWN).bytes(blob.as_bytes()).call(ep);
     let _ = cap::delete(ep);
     let r = res.map_err(|e| alloc::format!("{e:?}"))?;
@@ -287,9 +332,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64,
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let pid = if node == my_node {
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority)?
+            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable)?
         } else {
-            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority)?
+            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable)?
         };
         match placed.iter_mut().find(|(n, _)| *n == node) {
             Some((_, k)) => *k += 1,
@@ -355,6 +400,8 @@ fn main(_arg: u64) {
         t.exit_ntf = exit_ntf;
     }
     thread::spawn(reaper_thread, exit_ntf as u64).expect("reaper");
+    let mover_ntf = ipc::notification_create().expect("mover notification");
+    thread::spawn(mover_thread, mover_ntf as u64).expect("mover");
 
     // Publish ourselves so other nodes can start components here.
     let send_side = cap::copy(0, slots::ARG0, 0, Rights::SEND).expect("procd send cap");
@@ -365,7 +412,7 @@ fn main(_arg: u64) {
 }
 
 fn serve(ep: CapSlot) -> ! {
-    let mut scratch = [0u8; 480];
+    let mut scratch = [0u8; 1024];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
@@ -382,12 +429,13 @@ fn serve(ep: CapSlot) -> ! {
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (binary, args, console_ref, program, component, reason, prio) =
-                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let (binary, args, console_ref, program, component, reason, prio, mov) =
+                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let label = if program == component { program.to_string() } else { alloc::format!("{program}/{component}") };
                 let priority: u64 = prio.parse().unwrap_or(8);
+                let movable = mov != "0";
                 let (binary, args, console_ref, reason) = (binary.to_string(), args.to_string(), console_ref.to_string(), reason.to_string());
-                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority) {
+                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable) {
                     Ok(pid) => ipc::Message::new(0).word(pid),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -454,10 +502,47 @@ fn serve(ep: CapSlot) -> ! {
                 let t = TABLE.lock();
                 match t.procs.iter().find(|p| p.pid == pid) {
                     Some(p) => {
-                        let blob = alloc::format!("{}\0{}\0", p.label, p.reason);
-                        ipc::Message::new(0).word(p.state).bytes(blob.as_bytes())
+                        let mut blob = alloc::format!("{}\0{}\0", p.label, p.reason);
+                        for h in &p.history {
+                            blob.push_str(h);
+                            blob.push('\0');
+                        }
+                        ipc::Message::new(0).word(p.state).word(p.movable as u64).bytes(blob.as_bytes())
                     }
                     None => ipc::Message::new(1),
+                }
+            }
+            procd::MIGRATE_BEGIN => {
+                let total = msg.word(0) as usize;
+                let n = msg.bytes_at(1, &mut scratch);
+                let mut f = scratch[..n].split(|&b| b == 0);
+                let (label, reason, console_ref, prio, mov, history) =
+                    (field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string());
+                match begin_transfer(total, label, reason, console_ref, prio.parse().unwrap_or(8), mov != "0", history) {
+                    Ok(id) => ipc::Message::new(0).word(id),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::MIGRATE_CHUNK => {
+                let id = msg.word(0);
+                let offset = msg.word(1) as usize;
+                let n = msg.bytes_at(2, &mut scratch);
+                let mut t = TABLE.lock();
+                match t.transfers.iter_mut().find(|x| x.id == id) {
+                    Some(x) if offset + n <= x.total => {
+                        // SAFETY: blob_va maps `total` writable bytes owned by this transfer.
+                        unsafe { core::ptr::copy_nonoverlapping(scratch.as_ptr(), (x.blob_va + offset as u64) as *mut u8, n) };
+                        x.received += n;
+                        ipc::Message::new(0)
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            procd::MIGRATE_END => {
+                let id = msg.word(0);
+                match end_transfer(id) {
+                    Ok(pid) => ipc::Message::new(0).word(pid),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             other => {
@@ -466,6 +551,223 @@ fn serve(ep: CapSlot) -> ! {
             }
         };
         msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}
+
+// --- migration: receiving side ------------------------------------------------------------------
+
+fn begin_transfer(total: usize, label: String, reason: String, console_ref: String, priority: u64, movable: bool, history: String) -> Result<u64, String> {
+    if total == 0 || total > 48 << 20 {
+        return Err(alloc::format!("blob size {total} out of range"));
+    }
+    let pages = (total as u64).div_ceil(4096);
+    let (blob_cap, blob_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("blob frames: {e:?}"))?;
+    let mut t = TABLE.lock();
+    let id = t.next_transfer;
+    t.next_transfer += 1;
+    t.transfers.push(Transfer {
+        id,
+        label,
+        reason,
+        console_ref,
+        priority,
+        movable,
+        history,
+        blob_cap,
+        blob_va,
+        total,
+        received: 0,
+    });
+    Ok(id)
+}
+
+fn end_transfer(id: u64) -> Result<u64, String> {
+    let tr = {
+        let mut t = TABLE.lock();
+        let i = t.transfers.iter().position(|x| x.id == id).ok_or("unknown transfer")?;
+        t.transfers.swap_remove(i)
+    };
+    let result = (|| {
+        if tr.received < tr.total {
+            return Err(alloc::format!("incomplete transfer: {} of {} bytes", tr.received, tr.total));
+        }
+        let node = TABLE.lock().node.clone();
+        let (con, owned) = console_cap(&tr.console_ref, &node).ok_or_else(|| alloc::format!("console {} not found", tr.console_ref))?;
+        let process = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+        let _ = thread::process_set_name(process, tr.label.split('/').next_back().unwrap_or("moved"));
+        // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
+        let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total) };
+        let reserved: u64 = (1 << slots::SELF_PROCESS) | (1 << slots::MEMORY_POOL) | (1 << slots::ARG0);
+        let threads = thread::process_import(process, blob, reserved).map_err(|e| alloc::format!("import: {e:?}"))?;
+        cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
+        cap::copy(process, slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL).map_err(|e| alloc::format!("pool cap: {e:?}"))?;
+        cap::copy(process, con, slots::ARG0, Rights::SEND | Rights::GRANT).map_err(|e| alloc::format!("console cap: {e:?}"))?;
+        if owned {
+            let _ = cap::delete(con);
+        }
+        // ProgramInfo page with this node's name.
+        let fb = *FB.lock();
+        loader::write_program_info(process, fb, "", &node).map_err(|e| alloc::format!("info page: {e:?}"))?;
+        thread::process_resume(process).map_err(|e| alloc::format!("resume: {e:?}"))?;
+        let mut t = TABLE.lock();
+        let pid = t.next_pid;
+        t.next_pid += 1;
+        let _ = thread::process_set_exit_notification(process, t.exit_ntf, 1);
+        let mut history: Vec<String> = tr.history.split('\n').filter(|h| !h.is_empty()).map(String::from).collect();
+        history.push(alloc::format!("arrived on {node} at {} s with {threads} thread(s)", sys::uptime_ms() / 1000));
+        t.procs.push(Proc {
+            pid,
+            cap: process,
+            label: tr.label.clone(),
+            reason: tr.reason.clone(),
+            state: procd::STATE_RUNNING,
+            watchers: Vec::new(),
+            movable: tr.movable,
+            priority: tr.priority,
+            console_ref: tr.console_ref.clone(),
+            history,
+            votes: 0,
+        });
+        dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads)", tr.label, tr.total);
+        Ok(pid)
+    })();
+    let _ = mem::unmap_from(0, tr.blob_va, (tr.total as u64).div_ceil(4096));
+    let _ = cap::delete(tr.blob_cap);
+    result
+}
+
+// --- migration: sending side and the mover ------------------------------------------------------
+
+/// Move local process `pid` to `node`. On failure the process is resumed where it is.
+fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
+    let (cap, label, reason, console_ref, priority, movable, history, my_node) = {
+        let t = TABLE.lock();
+        let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
+        (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone())
+    };
+    let t0 = sys::uptime_us();
+    thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
+    let attempt = (|| {
+        let size = thread::process_export_size(cap).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
+        let pages = (size as u64).div_ceil(4096);
+        let (buf_cap, buf_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("export buffer: {e:?}"))?;
+        // SAFETY: `pages` writable pages mapped at buf_va.
+        let buf = unsafe { core::slice::from_raw_parts_mut(buf_va as *mut u8, (pages * 4096) as usize) };
+        let n = thread::process_export(cap, buf).map_err(|e| alloc::format!("export: {e:?}"))? as usize;
+        let blob = &buf[..n];
+
+        let target = alloc::format!("procd@{node}");
+        let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("no procd on {node}"));
+        }
+        let ep = *r.caps().first().ok_or("lookup returned no cap")?;
+        let result = (|| {
+            let meta = alloc::format!("{label}\0{reason}\0{console_ref}\0{priority}\0{}\0{history}\0", movable as u8);
+            let r = ipc::Message::new(procd::MIGRATE_BEGIN).word(n as u64).bytes(meta.as_bytes()).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
+            if r.label() != 0 {
+                return Err(remote_error(&r, "begin refused"));
+            }
+            let id = r.word(0);
+            let chunk = (fabric::MAX_PROXY_WORDS - 3) * 8;
+            let mut off = 0;
+            while off < n {
+                let end = (off + chunk).min(n);
+                let r = ipc::Message::new(procd::MIGRATE_CHUNK).word(id).word(off as u64).bytes(&blob[off..end]).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
+                if r.label() != 0 {
+                    return Err(remote_error(&r, "chunk refused"));
+                }
+                off = end;
+            }
+            let r = ipc::Message::new(procd::MIGRATE_END).word(id).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
+            if r.label() != 0 {
+                return Err(remote_error(&r, "import failed"));
+            }
+            Ok((r.word(0), n))
+        })();
+        let _ = cap::delete(ep);
+        let _ = mem::unmap_from(0, buf_va, pages);
+        let _ = cap::delete(buf_cap);
+        result
+    })();
+    match attempt {
+        Ok((new_pid, bytes)) => {
+            let _ = thread::process_destroy(cap);
+            let mut t = TABLE.lock();
+            if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
+                p.state = procd::STATE_MOVED;
+                p.reason = alloc::format!("moved to {node}:{new_pid} (gain {gain})");
+                p.history.push(alloc::format!("moved to {node}:{new_pid}: gain {gain}, {bytes} bytes, {} ms pause", (sys::uptime_us() - t0) / 1000));
+                notify_watchers(p);
+            }
+            dprintln!("procd: {my_node}:{pid} {label} moved to {node}:{new_pid} ({bytes} bytes in {} ms)", (sys::uptime_us() - t0) / 1000);
+            Ok(new_pid)
+        }
+        Err(e) => {
+            let _ = thread::process_resume(cap);
+            let mut t = TABLE.lock();
+            if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
+                p.history.push(alloc::format!("move to {node} failed: {e}"));
+                p.votes = 0;
+            }
+            dprintln!("procd: {my_node}:{pid} move to {node} failed: {e}");
+            Err(e)
+        }
+    }
+}
+
+fn remote_error(r: &ipc::Reply, what: &str) -> String {
+    if r.label() == fabric::PROXY_ERROR {
+        return alloc::format!("{what}: fabric error {}", r.word(0));
+    }
+    let mut b = [0u8; 300];
+    let n = r.bytes_at(0, &mut b);
+    alloc::format!("{what}: {}", core::str::from_utf8(&b[..n]).unwrap_or("?"))
+}
+
+/// Every window: re-score movable local processes; move one when another node has
+/// scored better by more than the margin for MOVE_VOTES consecutive windows.
+extern "C" fn mover_thread(ntf: u64) -> ! {
+    let ntf = ntf as CapSlot;
+    loop {
+        let _ = ipc::timer_set(ntf, MOVE_WINDOW_MS, 1);
+        let _ = ipc::wait(ntf);
+        let nodes = cluster_nodes();
+        if nodes.len() < 2 {
+            continue;
+        }
+        let Some(me) = nodes.iter().find(|n| n.is_self) else { continue };
+        let mut decision: Option<(u64, String, i64)> = None;
+        {
+            let mut t = TABLE.lock();
+            // Siblings per node for spread: count running processes of the same program.
+            for p in t.procs.iter_mut() {
+                if p.state != procd::STATE_RUNNING || !p.movable {
+                    continue;
+                }
+                let here = node_score(me, 0);
+                let mut best: Option<(&Node, i64)> = None;
+                for n in nodes.iter().filter(|n| !n.is_self) {
+                    let s = node_score(n, 0) - 16; // no local bonus for a remote candidate
+                    if best.is_none_or(|(_, b)| s > b) {
+                        best = Some((n, s));
+                    }
+                }
+                let Some((cand, score)) = best else { continue };
+                let gain = score - here;
+                if gain > MOVE_HYSTERESIS {
+                    p.votes += 1;
+                    if p.votes >= MOVE_VOTES && decision.is_none() {
+                        decision = Some((p.pid, cand.name.clone(), gain));
+                    }
+                } else {
+                    p.votes = 0;
+                }
+            }
+        }
+        if let Some((pid, node, gain)) = decision {
+            let _ = migrate(pid, &node, gain);
+        }
     }
 }
 

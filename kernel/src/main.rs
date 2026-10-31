@@ -14,6 +14,7 @@ mod cap;
 mod console;
 mod ipc;
 mod log;
+mod migrate;
 mod mm;
 mod obj;
 mod panic;
@@ -35,6 +36,13 @@ pub static BOOTLOADER_CONFIG: BootloaderConfig = {
 };
 
 bootloader_api::entry_point!(kernel_main, config = &BOOTLOADER_CONFIG);
+
+/// True while `ProcResume` is waking frozen threads (lets `make_ready` accept them).
+pub static MIGRATE_RESUMING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn migrate_resuming() -> bool {
+    MIGRATE_RESUMING.load(core::sync::atomic::Ordering::Relaxed)
+}
 
 fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     arch::x86_64::serial::init();

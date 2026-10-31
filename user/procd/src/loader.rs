@@ -20,6 +20,36 @@ pub struct SpawnSpec<'a> {
     pub priority: u64,
 }
 
+/// Map a fresh read-only ProgramInfo page into `process`.
+pub fn write_program_info(process: CapSlot, framebuffer: FramebufferInfo, args: &str, node: &str) -> Result<(), String> {
+    let (info_frame, info_va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("info page: {e:?}"))?;
+    let mut pi = ProgramInfo {
+        magic: PROGRAM_INFO_MAGIC,
+        framebuffer,
+        ramdisk_len: 0,
+        ramdisk_frames: 0,
+        memory_pool_frames: 0,
+        args_len: 0,
+        args: [0; 128],
+        node_len: 0,
+        node: [0; 32],
+    };
+    let a = args.as_bytes();
+    let n = a.len().min(128);
+    pi.args[..n].copy_from_slice(&a[..n]);
+    pi.args_len = n as u32;
+    let nb = node.as_bytes();
+    let n = nb.len().min(32);
+    pi.node[..n].copy_from_slice(&nb[..n]);
+    pi.node_len = n as u32;
+    // SAFETY: fresh writable page large enough for ProgramInfo.
+    unsafe { (info_va as *mut ProgramInfo).write(pi) };
+    let _ = mem::unmap_from(0, info_va, 1);
+    mem::map_into(process, info_frame, PROGRAM_INFO_ADDR, Rights::READ, 0, 1).map_err(|e| alloc::format!("map info: {e:?}"))?;
+    let _ = cap::delete(info_frame);
+    Ok(())
+}
+
 /// Returns our capability to the new process, or an error message.
 pub fn spawn(archive: &prism_tar::Archive, spec: &SpawnSpec) -> Result<CapSlot, String> {
     let entry = archive
@@ -58,31 +88,7 @@ pub fn spawn(archive: &prism_tar::Archive, spec: &SpawnSpec) -> Result<CapSlot, 
     mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
         .map_err(|e| alloc::format!("map stack: {e:?}"))?;
 
-    let (info_frame, info_va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("info page: {e:?}"))?;
-    let mut pi = ProgramInfo {
-        magic: PROGRAM_INFO_MAGIC,
-        framebuffer: spec.framebuffer,
-        ramdisk_len: 0,
-        ramdisk_frames: 0,
-        memory_pool_frames: 0,
-        args_len: 0,
-        args: [0; 128],
-        node_len: 0,
-        node: [0; 32],
-    };
-    let a = spec.args.as_bytes();
-    let n = a.len().min(128);
-    pi.args[..n].copy_from_slice(&a[..n]);
-    pi.args_len = n as u32;
-    let nb = spec.node.as_bytes();
-    let n = nb.len().min(32);
-    pi.node[..n].copy_from_slice(&nb[..n]);
-    pi.node_len = n as u32;
-    // SAFETY: fresh writable page large enough for ProgramInfo.
-    unsafe { (info_va as *mut ProgramInfo).write(pi) };
-    let _ = mem::unmap_from(0, info_va, 1);
-    mem::map_into(process, info_frame, PROGRAM_INFO_ADDR, Rights::READ, 0, 1)
-        .map_err(|e| alloc::format!("map info: {e:?}"))?;
+    write_program_info(process, spec.framebuffer, spec.args, spec.node)?;
 
     cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
     for Grant(src, dst, rights) in spec.grants {

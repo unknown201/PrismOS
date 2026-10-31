@@ -54,12 +54,24 @@ fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], Error> {
         return Ok(&[]);
     }
     let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
-    if end > USER_END || len > 1 << 20 {
+    if end > USER_END || len > 64 << 20 {
         return Err(Error::InvalidArgument);
     }
     // SAFETY: range checked to be in user space of the current (active) address space.
     // An unmapped page faults in the kernel; that is reported as a kernel bug for now.
     Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+}
+
+fn user_slice_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Error> {
+    if len == 0 {
+        return Ok(&mut []);
+    }
+    let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
+    if end > USER_END || len > 64 << 20 {
+        return Err(Error::InvalidArgument);
+    }
+    // SAFETY: range checked to lie in the current address space's user half.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
 }
 
 /// Resolve a process argument: 0 means the caller's own process.
@@ -206,6 +218,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             for t in &threads {
                 sched::kill_thread(t);
             }
+            target.parked.lock().clear();
             // Release everything the process referenced (proxies, frames, endpoints).
             *target.caps.lock() = crate::cap::CapTable::new();
             ok(threads.len() as u64)
@@ -221,6 +234,45 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let pages: u64 = target.space.lock().mappings.iter().map(|m| m.count).sum();
             f.rdx = pages;
             ok(target.live_threads.load(core::sync::atomic::Ordering::Relaxed) as u64)
+        }
+        Syscall::ProcFreeze => {
+            let target = target_process(cur, a)?;
+            if Arc::ptr_eq(&target, &proc_) {
+                return Err(Error::InvalidArgument);
+            }
+            ok(crate::migrate::freeze(&target)?)
+        }
+        Syscall::ProcResume => {
+            let target = target_process(cur, a)?;
+            crate::MIGRATE_RESUMING.store(true, core::sync::atomic::Ordering::Relaxed);
+            let r = crate::migrate::resume(&target);
+            crate::MIGRATE_RESUMING.store(false, core::sync::atomic::Ordering::Relaxed);
+            ok(r?)
+        }
+        Syscall::ProcExport => {
+            let target = target_process(cur, a)?;
+            if Arc::ptr_eq(&target, &proc_) {
+                return Err(Error::InvalidArgument);
+            }
+            let needed = if c == 0 {
+                crate::migrate::export(&target, None)?
+            } else {
+                let buf = user_slice_mut(b, c)?;
+                let n = crate::migrate::export(&target, Some(buf))?;
+                if n > c as usize {
+                    return Err(Error::OutOfMemory);
+                }
+                n
+            };
+            ok(needed as u64)
+        }
+        Syscall::ProcImport => {
+            let target = target_process(cur, a)?;
+            if Arc::ptr_eq(&target, &proc_) {
+                return Err(Error::InvalidArgument);
+            }
+            let blob = user_slice(b, c)?;
+            ok(crate::migrate::import(&target, &proc_, blob, d)?)
         }
         Syscall::PoolInfo => {
             let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
@@ -475,6 +527,7 @@ pub fn create_thread(
             slice_left: sched::SLICE_TICKS,
             saved_frame: frame_ptr,
             pending_ret: None,
+            frozen_blocked: false,
         }),
         cpu_cycles: core::sync::atomic::AtomicU64::new(0),
         reply_to: spin::Mutex::new(None),

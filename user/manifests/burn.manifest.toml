@@ -1,0 +1,11 @@
+# CPU load generator for the stage 2f test: pinned to wherever it is started (`run burn`
+# or `run burn @node`), never migrated, so it drives the launching node's CPU to 100 %.
+[program]
+name = "burn"
+
+[[component]]
+name = "burn"
+binary = "hello"
+args = "--burn"
+placement = "fixed"
+latency_class = "batch"

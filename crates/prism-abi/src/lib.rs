@@ -91,6 +91,14 @@ pub enum Syscall {
     ProcGetInfo = 38,
     /// (process) -> CPU time in microseconds; rdx = IPC operations performed
     ProcGetStats = 39,
+    /// (process): make every Frozen or Suspended thread runnable (blocked ones see Interrupted)
+    ProcResume = 66,
+    /// (process): stop all threads at their current syscall/trap boundary
+    ProcFreeze = 67,
+    /// (process, buf, len) -> bytes needed; len 0 only measures. Process must be frozen.
+    ProcExport = 68,
+    /// (process, buf, len, reserved_slot_mask) -> threads created (suspended)
+    ProcImport = 69,
 
     // IPC
     /// () -> Endpoint cap
@@ -159,6 +167,10 @@ impl Syscall {
             37 => ProcSetExitNotification,
             38 => ProcGetInfo,
             39 => ProcGetStats,
+            66 => ProcResume,
+            67 => ProcFreeze,
+            68 => ProcExport,
+            69 => ProcImport,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -199,6 +211,8 @@ pub enum Error {
     Busy = -13,
     Fault = -14,
     Unsupported = -15,
+    /// The process holds device or foreign capabilities and cannot be migrated.
+    NotMovable = -16,
 }
 
 impl Error {
@@ -220,6 +234,7 @@ impl Error {
             -13 => Busy,
             -14 => Fault,
             -15 => Unsupported,
+            -16 => NotMovable,
             _ => return None,
         })
     }
@@ -311,7 +326,7 @@ pub const PRIORITY_MAX: u64 = 15;
 pub const PRIORITY_DEFAULT: u64 = 8;
 
 /// IPC buffer layout. One page per thread, starting with the thread block.
-pub const IPC_DATA_WORDS: usize = 60;
+pub const IPC_DATA_WORDS: usize = 120;
 pub const IPC_CAP_SLOTS: usize = 4;
 /// Bytes that fit in `data` when a message carries raw bytes.
 pub const IPC_DATA_BYTES: usize = IPC_DATA_WORDS * 8;
@@ -488,7 +503,7 @@ pub mod fabric {
     pub const MAX_NODES: usize = 16;
     pub const MAX_SERVICES_PER_NODE: usize = 8;
     /// Data words a proxied message may carry (bounded by one UDP datagram through netd).
-    pub const MAX_PROXY_WORDS: usize = 40;
+    pub const MAX_PROXY_WORDS: usize = 100;
     /// Reply label a proxy uses when the remote call did not complete; data[0] = reason.
     pub const PROXY_ERROR: u64 = u64::MAX;
     pub const ERR_TIMEOUT: u64 = 1;
@@ -517,8 +532,16 @@ pub mod procd {
     /// one line per component `component: node (reason)`; label 1: bytes = error.
     pub const EXPLAIN: u64 = 6;
     /// Request: data[0] = pid (local), one Notification cap (SEND), data[1] = bits.
-    /// Signalled on every state change of that process (exit, kill, and later moves).
+    /// Signalled on every state change of that process (exit, kill, move).
     pub const SUBSCRIBE: u64 = 7;
+    /// Node to node. bytes = `label\0reason\0console_ref\0priority\0movable\0history\0`,
+    /// data[0] = total blob bytes. Reply label 0: data[0] = transfer id.
+    pub const MIGRATE_BEGIN: u64 = 8;
+    /// Node to node. data[0] = transfer id, data[1] = offset, bytes from data[2].
+    pub const MIGRATE_CHUNK: u64 = 9;
+    /// Node to node. data[0] = transfer id. Reply label 0: data[0] = new pid; else bytes = error.
+    pub const MIGRATE_END: u64 = 10;
+    pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;
     pub const STATE_KILLED: u64 = 2;

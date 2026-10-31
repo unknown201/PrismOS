@@ -31,6 +31,29 @@ pub fn process_info(process: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|threads| (threads, pages))
 }
 
+pub fn process_freeze(process: CapSlot) -> Result<u64> {
+    check(syscall1(Syscall::ProcFreeze, process as u64))
+}
+
+pub fn process_resume(process: CapSlot) -> Result<u64> {
+    check(syscall1(Syscall::ProcResume, process as u64))
+}
+
+/// Serialise a frozen process into `buf`; returns bytes needed (even if larger than buf).
+pub fn process_export(process: CapSlot, buf: &mut [u8]) -> Result<u64> {
+    check(syscall3(Syscall::ProcExport, process as u64, buf.as_mut_ptr() as u64, buf.len() as u64))
+}
+
+/// Measure the blob size a frozen process would export.
+pub fn process_export_size(process: CapSlot) -> Result<u64> {
+    check(syscall3(Syscall::ProcExport, process as u64, 0, 0))
+}
+
+/// Rebuild a process from a blob; `reserved` bits mark slots the caller will fill.
+pub fn process_import(process: CapSlot, blob: &[u8], reserved: u64) -> Result<u64> {
+    check(syscall4(Syscall::ProcImport, process as u64, blob.as_ptr() as u64, blob.len() as u64, reserved))
+}
+
 /// (CPU microseconds, IPC operations) of a process.
 pub fn process_stats(process: CapSlot) -> Result<(u64, u64)> {
     let (r, ops) = syscall1_2(Syscall::ProcGetStats, process as u64);

@@ -276,6 +276,7 @@ fn ps(con: &Console) {
                     let state = match r.word(base + 1) {
                         procd::STATE_RUNNING => "running",
                         procd::STATE_EXITED => "exited",
+                        procd::STATE_MOVED => "moved",
                         _ => "killed",
                     };
                     let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} {}\r\n", alloc::format!("{node}:{}", r.word(base)), state, r.word(base + 2), label, reason);
@@ -422,12 +423,22 @@ fn where_cmd(con: &Console, rest: &str) {
     };
     match ipc::Message::new(procd::WHERE).word(pid).call(ep) {
         Ok(r) if r.label() == 0 => {
-            let mut b = [0u8; 300];
-            let n = r.bytes_at(1, &mut b);
+            let mut b = [0u8; 800];
+            let n = r.bytes_at(2, &mut b);
             let mut it = b[..n].split(|&x| x == 0);
             let label = it.next().and_then(|x| core::str::from_utf8(x).ok()).unwrap_or("?");
             let reason = it.next().and_then(|x| core::str::from_utf8(x).ok()).unwrap_or("?");
-            cprint!(con, "{node}:{pid} {label}\r\n  placed on {node} because: {reason}\r\n  moves so far: 0 (migration is stage 2f)\r\n");
+            let state = match r.word(0) {
+                procd::STATE_RUNNING => "running",
+                procd::STATE_EXITED => "exited",
+                procd::STATE_MOVED => "moved",
+                _ => "killed",
+            };
+            let mut o = Out(con, String::new());
+            let _ = write!(o, "{node}:{pid} {label} ({state}, {})\r\n  now: {reason}\r\n  history:\r\n", if r.word(1) != 0 { "movable" } else { "pinned" });
+            for h in it.filter(|h| !h.is_empty()) {
+                let _ = write!(o, "    {}\r\n", core::str::from_utf8(h).unwrap_or("?"));
+            }
         }
         Ok(_) => cprint!(con, "{node}:{pid}: unknown process\r\n"),
         Err(e) => cprint!(con, "procd: {e:?}\r\n"),

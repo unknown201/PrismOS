@@ -8,7 +8,7 @@ use prism_abi::Rights;
 use x86_64::registers::control::Cr3;
 use x86_64::structures::paging::mapper::{MapToError, UnmapError};
 use x86_64::structures::paging::{
-    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB,
+    FrameAllocator, Mapper, OffsetPageTable, Page, PageTable, PageTableFlags, PhysFrame, Size4KiB, Translate,
 };
 use x86_64::{PhysAddr, VirtAddr};
 
@@ -35,6 +35,8 @@ unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
 pub struct Mapping {
     pub vaddr: u64,
     pub count: u64,
+    /// First page of `frame` that this mapping uses.
+    pub offset: u64,
     pub frame: Arc<FrameObj>,
 }
 
@@ -131,6 +133,7 @@ impl AddressSpace {
         self.mappings.push(Mapping {
             vaddr,
             count,
+            offset,
             frame: frame.clone(),
         });
         Ok(())
@@ -154,6 +157,27 @@ impl AddressSpace {
         self.mappings
             .retain(|m| !(m.vaddr >= vaddr && m.vaddr + m.count * 4096 <= end));
         Ok(())
+    }
+
+    /// Rights of the mapping at `vaddr`, from the page-table flags.
+    pub fn rights_at(&mut self, vaddr: u64) -> Option<Rights> {
+        let table = self.table();
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr));
+        let flags = table.translate_page(page).ok().map(|_| ()).and_then(|_| {
+            use x86_64::structures::paging::mapper::TranslateResult;
+            match table.translate(VirtAddr::new(vaddr)) {
+                TranslateResult::Mapped { flags, .. } => Some(flags),
+                _ => None,
+            }
+        })?;
+        let mut r = Rights::READ;
+        if flags.contains(PageTableFlags::WRITABLE) {
+            r |= Rights::WRITE;
+        }
+        if !flags.contains(PageTableFlags::NO_EXECUTE) {
+            r |= Rights::EXEC;
+        }
+        Some(r)
     }
 
     /// Switch the CPU to this address space.

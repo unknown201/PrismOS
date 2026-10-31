@@ -90,6 +90,7 @@ pub fn init() {
             slice_left: SLICE_TICKS,
             saved_frame: frame_ptr,
             pending_ret: None,
+            frozen_blocked: false,
         }),
         cpu_cycles: AtomicU64::new(0),
         reply_to: Mutex::new(None),
@@ -111,6 +112,14 @@ pub fn current_name() -> String {
 pub fn make_ready(t: &Arc<Thread>) {
     let prio = {
         let mut s = t.sched.lock();
+        if matches!(s.state, ThreadState::Dead) {
+            return;
+        }
+        if s.state == ThreadState::Frozen && !crate::migrate_resuming() {
+            // A wake-up for a frozen thread: remember it was no longer blocked.
+            s.frozen_blocked = false;
+            return;
+        }
         s.state = ThreadState::Ready;
         s.slice_left = SLICE_TICKS;
         s.priority as usize
