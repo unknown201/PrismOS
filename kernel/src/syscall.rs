@@ -303,6 +303,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 return Err(Error::InvalidArgument);
             }
             let t = create_thread(&target, b, c, d, ipc_frame)?;
+            // Helper threads run at their creator's level: a service's poll thread must not
+            // sit below the service's own threads, or a spinlock they share deadlocks.
+            let inherited = cur.sched.lock().priority;
+            t.sched.lock().priority = inherited;
             let slot = proc_
                 .caps
                 .lock()

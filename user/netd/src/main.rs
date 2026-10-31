@@ -404,7 +404,10 @@ fn serve(ep: CapSlot) -> ! {
                     let mut st = STACK.lock();
                     let Stack { sockets, tcp, .. } = &mut *st;
                     match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
-                        (Some(c), Some(sockets)) => sockets.get_mut::<tcp::Socket>(c.handle).send_slice(&scratch[..n]).unwrap_or(0),
+                        (Some(c), Some(sockets)) => {
+                            let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                            s.send_slice(&scratch[..n]).unwrap_or(0)
+                        }
                         _ => usize::MAX,
                     }
                 };

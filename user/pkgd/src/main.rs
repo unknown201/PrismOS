@@ -167,10 +167,12 @@ mod esp {
             return Err(alloc::format!("new kernel ({} bytes) exceeds the ESP slot ({size} bytes)", data.len()));
         }
         let clusters = chain(&f, first)?;
-        let cluster_bytes = (f.sectors_per_cluster * 512) as usize;
+        // Write the new bytes plus one zeroed sector; the rest of the slot keeps stale
+        // bytes, which the bootloader never reads (it follows the ELF headers).
+        let needed = data.len() + 512;
         let mut written = 0usize;
         let mut sec = [0u8; 512];
-        for c in &clusters {
+        'clusters: for c in &clusters {
             let lba0 = f.data_start + (*c as u64 - 2) * f.sectors_per_cluster;
             for s in 0..f.sectors_per_cluster {
                 sec.fill(0);
@@ -179,20 +181,14 @@ mod esp {
                     let end = (off + 512).min(data.len());
                     sec[..end - off].copy_from_slice(&data[off..end]);
                 }
-                if off < size as usize {
-                    write(lba0 + s, &sec)?;
-                }
+                write(lba0 + s, &sec)?;
                 written += 512;
-                if written >= size as usize {
-                    break;
+                if written >= needed || written >= size as usize {
+                    break 'clusters;
                 }
-            }
-            let _ = cluster_bytes;
-            if written >= size as usize {
-                break;
             }
         }
-        Ok((size, clusters.len()))
+        Ok((size, written / 512))
     }
 }
 const BIT_TCP: u64 = 1 << 0;
@@ -752,7 +748,7 @@ fn install(name: &str) -> Result<String, String> {
     if e.kind == "kernel" {
         let kernel = files.iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d.clone()).ok_or("kernel package has no kernel-x86_64")?;
         let (slot, clusters) = esp::write_kernel(&kernel)?;
-        dprintln!("pkgd: kernel {} written to the ESP ({} bytes into a {slot}-byte slot, {clusters} clusters); reboot to run it", e.version, kernel.len());
+        dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
         let mut st = STATE.lock();
         if let Some(store) = st.store.as_mut() {
             let _ = store.put(&e.name, &e.version, &e.kind, &digest, &data);

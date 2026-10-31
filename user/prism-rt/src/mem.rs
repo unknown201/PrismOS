@@ -85,20 +85,85 @@ pub fn map_frame(frame: CapSlot, pages: u64, rights: Rights) -> Result<u64> {
 }
 
 pub mod heap {
-    use linked_list_allocator::LockedHeap;
+    //! A growing heap: a reserved virtual range that is backed by frames on demand. The
+    //! allocator is a linked-list heap over that range; when an allocation fails, the next
+    //! chunk of the range is mapped and the heap extended (chunks are contiguous, so one
+    //! allocator region suffices).
 
-    // Static arena for the first milestone. Grows through `MemAlloc` later.
-    const HEAP_SIZE: usize = 512 * 1024;
-    #[repr(align(4096))]
-    #[allow(dead_code)]
-    struct Arena([u8; HEAP_SIZE]);
-    static mut ARENA: Arena = Arena([0; HEAP_SIZE]);
+    use core::alloc::{GlobalAlloc, Layout};
+
+    use linked_list_allocator::Heap;
+    use prism_abi::{PAGE_SIZE, Rights};
+    use spin::Mutex;
+
+    /// Start of the heap range (below the stacks and IPC pages, above program images).
+    const HEAP_BASE: u64 = 0x0000_2000_0000_0000;
+    /// Maximum heap per process.
+    const HEAP_MAX: u64 = 256 << 20;
+    const CHUNK: u64 = 256 << 10;
+
+    struct State {
+        heap: Heap,
+        mapped: u64,
+    }
+
+    struct GrowHeap(Mutex<State>);
 
     #[global_allocator]
-    static HEAP: LockedHeap = LockedHeap::empty();
+    static HEAP: GrowHeap = GrowHeap(Mutex::new(State {
+        heap: Heap::empty(),
+        mapped: 0,
+    }));
+
+    /// Map `bytes` more at the end of the range. Returns false when out of memory.
+    fn grow(st: &mut State, bytes: u64) -> bool {
+        let want = bytes.div_ceil(CHUNK) * CHUNK;
+        if st.mapped + want > HEAP_MAX {
+            return false;
+        }
+        let pages = want / PAGE_SIZE;
+        let Ok(frame) = super::alloc_frames(pages) else { return false };
+        let va = HEAP_BASE + st.mapped;
+        if super::map_into(0, frame, va, Rights::RW, 0, pages).is_err() {
+            return false;
+        }
+        if st.mapped == 0 {
+            // SAFETY: the range [va, va + want) was just mapped writable for us.
+            unsafe { st.heap.init(va as *mut u8, want as usize) };
+        } else {
+            // SAFETY: the new chunk directly follows the current heap region.
+            unsafe { st.heap.extend(want as usize) };
+        }
+        st.mapped += want;
+        true
+    }
+
+    unsafe impl GlobalAlloc for GrowHeap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            let mut st = self.0.lock();
+            loop {
+                if let Ok(p) = st.heap.allocate_first_fit(layout) {
+                    return p.as_ptr();
+                }
+                let need = (layout.size() as u64 + layout.align() as u64).max(CHUNK);
+                if !grow(&mut st, need) {
+                    return core::ptr::null_mut();
+                }
+            }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            if let Some(nn) = core::ptr::NonNull::new(ptr) {
+                // SAFETY: ptr came from allocate_first_fit with this layout.
+                unsafe { self.0.lock().heap.deallocate(nn, layout) };
+            }
+        }
+    }
 
     pub fn init() {
-        // SAFETY: ARENA is handed to the allocator exactly once, before main runs.
-        unsafe { HEAP.lock().init(core::ptr::addr_of_mut!(ARENA) as *mut u8, HEAP_SIZE) };
+        let mut st = HEAP.0.lock();
+        if st.mapped == 0 {
+            let _ = grow(&mut st, CHUNK);
+        }
     }
 }
