@@ -1,0 +1,10 @@
+[package]
+name = "prism-virtio"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "virtio 1.0 PCI transport, MSI-X setup and split virtqueues for PrismOS user-space drivers"
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true

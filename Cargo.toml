@@ -6,6 +6,7 @@ members = [
     "crates/prism-tar",
     "crates/prism-elf",
     "crates/prism-fbtext",
+    "crates/prism-virtio",
     "user/prism-rt",
     "user/init",
     "user/console",
@@ -15,6 +16,7 @@ members = [
     "user/procd",
     "user/hello",
     "user/pkgd",
+    "user/blkd",
     "tools/xtask",
 ]
 # `cargo build` at the root only builds the host tool. Kernel and user packages are
@@ -31,6 +33,7 @@ prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
 prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
+prism-virtio = { path = "crates/prism-virtio" }
 prism-rt = { path = "user/prism-rt" }
 bootloader_api = "0.11.17"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }

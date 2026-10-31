@@ -515,6 +515,13 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   a retry. Capabilities to other processes' objects are re-granted by `procd` from the
   spawn record (console only, today). The blob travels in 776-byte proxied messages; a
   shared-frame bulk path is the follow-up when programs grow past a few MiB.
+- The store is a 32 MiB partition inside the boot image, so `cargo xtask deploy` (which
+  reflashes the whole disk) also empties it; that is the intended "fresh install" path.
+  Removed packages leave their sectors in place until a compaction pass exists. Writes go
+  one 512-byte sector per IPC call (about 1.2 s for a 54 KB package on the Proxmox LVM
+  disk); a shared-frame bulk path is the follow-up.
+- The Proxmox VMs were switched from virtio-scsi to virtio-blk (`virtio0`), matching the
+  driver; `vm/create-vm.sh` creates new VMs that way.
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -604,7 +611,7 @@ near-term milestones.
 | **2f** | Adaptive placement | Process migration (`ProcFreeze`/`Export`/`Import`), re-scoring every 2 s with hysteresis, cost model. Acceptance: a `movable` compute component started on the loaded node moves to the idle node within 10 s of load appearing, with the move visible in `where`'s history and the program's output uninterrupted. | **Done** 2026-10-30: under `run burn` the movable programs moved to the other node within 7 s, a 62 KB blob with a 35 ms pause; the heartbeat counter continued (19 on the old node, 20 on the new) on the launching console; `where` lists the move |
 | **3** | **Packages and updates** | **In progress.** A package repository in an LXC container on piper (`prism-pkg`) and a `pkgd` service on every node. Everything above the bootloader ships as a package: kernel, services, programs and manifests. `pkg list/install/update/remove` on the shell; the whole OS updates itself the way `apt` or `npm` does, with A/B boot slots for the kernel and restart-in-place for services. Section 5.6. | Planned |
 | **3a** | Repository and program packages | `prism-pkg` LXC container (127 on piper, nginx, `/srv/pkg`), `cargo xtask publish` (stripped binaries, ustar packages, `index.txt` with BLAKE3), TCP client sockets in `netd`, `pkgd` with `pkg list/install/update/remove/repo/info`, `procd` loads programs and manifests from installed packages before the ramdisk. Store is RAM-only. | **Done** 2026-10-30: `pkg install hello` in 4 to 8 ms on both VMs, `run hello` ran the packaged build; a banner change published as a new version was picked up by `pkg update` without reflashing |
-| **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot; `pkg` state per node visible in `nodes`. | Planned |
+| **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP with a trial flag; cluster-wide `pkg update` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so the first version is single-slot with reflash as recovery. | Planned |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, `blkd` (virtio-blk) with a scratch file system, static musl nginx serving a page to a browser on the LAN; `netd` and TCP already exist from Milestones 2 and 3. | Planned |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |

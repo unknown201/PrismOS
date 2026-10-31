@@ -11,11 +11,12 @@ MEM="${3:-2048}"
 qm create "$VMID" --name prismos --ostype other \
   --machine q35 --bios ovmf --cpu host --cores 2 --memory "$MEM" \
   --scsihw virtio-scsi-pci \
-  --net0 virtio,bridge=vmbr0,firewall=1 \
   --serial0 socket --vga std \
+  --net0 virtio,bridge=vmbr0,firewall=1 \
   --onboot 0 --tags prismos \
   --description 'PrismOS development VM. Boot disk is flashed by `cargo xtask deploy`.'
 qm set "$VMID" --efidisk0 local-lvm:1,efitype=4m,pre-enrolled-keys=0
 qm disk import "$VMID" "$IMG" local-lvm --format raw
-qm set "$VMID" --scsi0 local-lvm:vm-"$VMID"-disk-1 --boot order=scsi0
+# virtio-blk (not SCSI): PrismOS's blkd drives virtio-blk, as the local QEMU does.
+qm set "$VMID" --virtio0 local-lvm:vm-"$VMID"-disk-1 --boot order=virtio0
 qm config "$VMID"

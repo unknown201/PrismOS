@@ -11,7 +11,7 @@ IMG_SIZE=$(stat -c %s "$IMG")
 DISK_SIZE=$(blockdev --getsize64 "$DISK")
 if [ "$IMG_SIZE" -gt "$DISK_SIZE" ]; then
   echo "image ($IMG_SIZE) larger than disk ($DISK_SIZE); resizing"
-  qm disk resize "$VMID" scsi0 "+$(( (IMG_SIZE - DISK_SIZE + 1048575) / 1048576 ))M"
+  qm disk resize "$VMID" virtio0 "+$(( (IMG_SIZE - DISK_SIZE + 1048575) / 1048576 ))M"
 fi
 if qm status "$VMID" | grep -q running; then qm stop "$VMID" --timeout 10 || true; fi
 dd if="$IMG" of="$DISK" bs=4M conv=fsync status=none

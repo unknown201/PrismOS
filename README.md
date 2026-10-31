@@ -12,7 +12,7 @@ maps to a section there.
 | Phase 0: UEFI boot, memory, interrupts, timer | Done (QEMU and the `piper` Proxmox VM) |
 | Milestone 1: interactive shell over the serial console | Done. `init` → `console` → `shell` as three isolated processes talking over kernel IPC. |
 | Milestone 2: two VMs on two Proxmox hosts as one machine (shared process and service namespace, `run @node`, output follows the terminal) | In progress, see spec sections 3.5 to 3.7. Done. The two VMs form one machine: `run hello @node` starts a program on the other VM with its output on the launching console, `run infer` splits a two-component manifest across the nodes by feature and score, `ps`, `top`, `where`, `explain` and `kill` work from either console, every node gossips CPU, run-queue, memory and RTT telemetry four times a second, and a movable program on a node that becomes loaded is migrated to the idle node within seconds with its state intact (`run burn` to see it). |
-| Milestone 3: packages and updates | In progress. Stage 3a done: `cargo xtask publish` builds stripped packages with BLAKE3 digests and pushes them to the `prism-pkg` container (10.20.25.101); `pkg list/install/update` on any node fetches over TCP, verifies, and `run` uses the installed version. Persistent store and kernel/service updates remain (spec section 5.6). |
+| Milestone 3: packages and updates | In progress. Stage 3a done: `cargo xtask publish` builds stripped packages with BLAKE3 digests and pushes them to the `prism-pkg` container (10.20.25.101); `pkg list/install/update` on any node fetches over TCP, verifies, and `run` uses the installed version. Stage 3b done: `blkd` drives virtio-blk and `pkgd` persists installed packages on a store partition, so they survive reboots. Kernel and service updates (3c) remain (spec section 5.6). |
 | Milestone 4: nginx under the Linux ABI personality (`linuxd`) | Planned |
 
 ## Layout
@@ -24,6 +24,7 @@ crates/
   prism-elf    ELF64 / static-PIE loader (kernel + user)
   prism-tar    ustar ramdisk reader/writer
   prism-fbtext framebuffer text renderer
+  prism-virtio virtio 1.0 PCI transport, MSI-X and chained virtqueues for drivers
 user/
   prism-rt     user runtime: _start, syscalls, caps, memory, threads, IPC
   init         root process: loads services from the ramdisk, hands out capabilities
@@ -33,7 +34,8 @@ user/
   fabricd      membership (HELLO/PING on UDP 7700), RTT, features, name service, proxy endpoints
   procd        process table, spawning from the ramdisk, manifests, placement, kill/exit tracking
   hello        test program (`--loop` keeps running until killed, `--burn` loads the CPU)
-  pkgd         package manager: HTTP over netd TCP, BLAKE3 verification, in-memory store
+  pkgd         package manager: HTTP over netd TCP, BLAKE3 verification, persistent store
+  blkd         virtio-blk driver serving the prism-store partition sector by sector
   manifests/   `<program>.manifest.toml` files packed into the ramdisk (`infer`, `burn`)
 tools/xtask    build driver (host)
 vm/            piper VM scripts

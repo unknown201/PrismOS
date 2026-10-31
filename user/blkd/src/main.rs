@@ -1,0 +1,221 @@
+//! `blkd`: virtio-blk driver (spec ADR-008). Stage 3b.
+//!
+//! Finds the `prism-store` partition in the boot disk's GPT and serves it one 512-byte
+//! sector per IPC call (`prism_abi::blk`). Clients never see the rest of the disk.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+
+use prism_abi::{CapSlot, blk, slots};
+use prism_rt::{dprintln, ipc};
+use prism_virtio::{BLK_IDS, Buf, DmaBuf, Transport, Virtqueue};
+
+prism_rt::entry!(main);
+
+const BIT_IRQ: u64 = 1 << 0;
+const REQ_IN: u32 = 0;
+const REQ_OUT: u32 = 1;
+const SECTOR: usize = 512;
+const STORE_NAME: &str = "prism-store";
+/// Sectors per request through the queue (the IPC path moves one at a time).
+const MAX_SECTORS: usize = 8;
+
+struct Disk {
+    t: Transport,
+    q: Virtqueue,
+    /// Request area: header (16) at 0, status (1) at 16, data from 512.
+    req: DmaBuf,
+    ntf: CapSlot,
+    capacity: u64,
+    store_start: u64,
+    store_sectors: u64,
+}
+
+impl Disk {
+    fn io(&mut self, write: bool, lba: u64, data: &mut [u8]) -> Result<(), String> {
+        let sectors = data.len() / SECTOR;
+        if sectors == 0 || sectors > MAX_SECTORS || !data.len().is_multiple_of(SECTOR) {
+            return Err(String::from("bad length"));
+        }
+        if lba + sectors as u64 > self.capacity {
+            return Err(String::from("beyond capacity"));
+        }
+        let area = self.req.as_slice();
+        area[0..4].copy_from_slice(&(if write { REQ_OUT } else { REQ_IN }).to_le_bytes());
+        area[4..8].fill(0);
+        area[8..16].copy_from_slice(&lba.to_le_bytes());
+        area[16] = 0xFF;
+        if write {
+            area[512..512 + data.len()].copy_from_slice(data);
+        }
+        let chain = [
+            Buf { pa: self.req.pa, len: 16, device_writes: false },
+            Buf { pa: self.req.pa + 512, len: data.len() as u32, device_writes: !write },
+            Buf { pa: self.req.pa + 16, len: 1, device_writes: true },
+        ];
+        let head = self.q.submit(&chain).ok_or("queue full")?;
+        self.q.kick();
+        loop {
+            let _ = ipc::wait(self.ntf);
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, self.t.irq_cap as u64);
+            while let Some((h, _)) = self.q.pop_used() {
+                if h == head {
+                    let status = self.req.as_slice()[16];
+                    if status != 0 {
+                        return Err(alloc::format!("device status {status}"));
+                    }
+                    if !write {
+                        data.copy_from_slice(&self.req.as_slice()[512..512 + data.len()]);
+                    }
+                    return Ok(());
+                }
+            }
+        }
+    }
+
+    fn read(&mut self, lba: u64, data: &mut [u8]) -> Result<(), String> {
+        self.io(false, lba, data)
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8]) -> Result<(), String> {
+        let mut tmp = alloc::vec![0u8; data.len()];
+        tmp.copy_from_slice(data);
+        self.io(true, lba, &mut tmp)
+    }
+
+    /// Locate the store partition through the GPT.
+    fn find_store(&mut self) -> Result<(u64, u64), String> {
+        let mut hdr = [0u8; SECTOR];
+        self.read(1, &mut hdr)?;
+        if &hdr[0..8] != b"EFI PART" {
+            return Err(String::from("no GPT header"));
+        }
+        let entries_lba = u64::from_le_bytes(hdr[72..80].try_into().unwrap());
+        let n = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
+        let esz = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
+        if !(128..=SECTOR).contains(&esz) {
+            return Err(String::from("unexpected GPT entry size"));
+        }
+        let per_sector = SECTOR / esz;
+        let mut sec = [0u8; SECTOR];
+        for i in 0..n.min(128) {
+            if i % per_sector == 0 {
+                self.read(entries_lba + (i / per_sector) as u64, &mut sec)?;
+            }
+            let e = &sec[(i % per_sector) * esz..(i % per_sector) * esz + 128];
+            if e[0..16].iter().all(|&b| b == 0) {
+                continue;
+            }
+            let first = u64::from_le_bytes(e[32..40].try_into().unwrap());
+            let last = u64::from_le_bytes(e[40..48].try_into().unwrap());
+            let name: String = e[56..128]
+                .chunks(2)
+                .map(|c| u16::from_le_bytes([c[0], c[1]]))
+                .take_while(|&u| u != 0)
+                .filter_map(|u| char::from_u32(u as u32))
+                .collect();
+            if name == STORE_NAME {
+                return Ok((first, last + 1 - first));
+            }
+        }
+        Err(String::from("no prism-store partition"))
+    }
+}
+
+fn main(_arg: u64) {
+    let ntf = ipc::notification_create().expect("blk notification");
+    let Some(t) = Transport::open(&BLK_IDS, ntf, BIT_IRQ) else {
+        dprintln!("blkd: no virtio-blk device; serving nothing");
+        serve_none(slots::ARG0);
+    };
+    if let Err(e) = t.negotiate(0) {
+        dprintln!("blkd: {e}");
+        serve_none(slots::ARG0);
+    }
+    let capacity = t.device_cfg.r64(0);
+    let Some(q) = Virtqueue::new(&t, 0, 64) else {
+        dprintln!("blkd: queue 0 unavailable");
+        serve_none(slots::ARG0);
+    };
+    t.driver_ok();
+    let req = DmaBuf::new(2).expect("request buffer");
+    let mut disk = Disk {
+        t,
+        q,
+        req,
+        ntf,
+        capacity,
+        store_start: 0,
+        store_sectors: 0,
+    };
+    match disk.find_store() {
+        Ok((start, sectors)) => {
+            disk.store_start = start;
+            disk.store_sectors = sectors;
+            dprintln!(
+                "blkd: virtio-blk at pci {}:{}.{}, {} MiB; prism-store at lba {} ({} MiB)",
+                disk.t.dev.bus,
+                disk.t.dev.slot,
+                disk.t.dev.func,
+                capacity / 2048,
+                start,
+                sectors / 2048
+            );
+        }
+        Err(e) => dprintln!("blkd: disk {} MiB but {e}; store unavailable", capacity / 2048),
+    }
+    serve(&mut disk, slots::ARG0);
+}
+
+fn serve_none(ep: CapSlot) -> ! {
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        let reply = match msg.label() {
+            blk::INFO => ipc::Message::new(0).word(0),
+            _ => ipc::Message::new(1).bytes(b"no block device"),
+        };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}
+
+fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
+    let mut sector = [0u8; SECTOR];
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        let reply = match msg.label() {
+            blk::INFO => ipc::Message::new(0).word(disk.store_sectors).word(disk.capacity),
+            blk::READ => {
+                let lba = msg.word(0);
+                if disk.store_sectors == 0 || lba >= disk.store_sectors {
+                    ipc::Message::new(1).bytes(b"out of range")
+                } else {
+                    match disk.read(disk.store_start + lba, &mut sector) {
+                        Ok(()) => ipc::Message::new(0).bytes(&sector),
+                        Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                    }
+                }
+            }
+            blk::WRITE => {
+                let lba = msg.word(0);
+                let n = msg.bytes_at(1, &mut sector);
+                if disk.store_sectors == 0 || lba >= disk.store_sectors || n != SECTOR {
+                    ipc::Message::new(1).bytes(b"out of range or short sector")
+                } else {
+                    match disk.write(disk.store_start + lba, &sector) {
+                        Ok(()) => ipc::Message::new(0),
+                        Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                    }
+                }
+            }
+            other => {
+                dprintln!("blkd: unknown request {other}");
+                ipc::Message::new(u64::MAX)
+            }
+        };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}

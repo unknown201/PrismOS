@@ -1,0 +1,18 @@
+[package]
+name = "blkd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS block service: virtio-blk driver exposing the prism-store partition sector by sector"
+
+[[bin]]
+name = "blkd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-virtio.workspace = true
+spin.workspace = true

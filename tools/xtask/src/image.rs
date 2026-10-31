@@ -4,6 +4,8 @@
 //!   efi/boot/bootx64.efi   the rust-osdev `bootloader` UEFI stage
 //!   kernel-x86_64          PrismCore ELF
 //!   ramdisk                ustar archive of user programs
+//! and a second partition `prism-store` (STORE_MIB, zeroed) that `blkd` serves and `pkgd`
+//! formats on first use. Flashing an image therefore starts with an empty store.
 //!
 //! The bootloader binary is built once with `cargo install bootloader-x86_64-uefi`. Its
 //! dependencies use nightly features, so only that child process runs with
@@ -15,6 +17,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const BOOTLOADER_VERSION: &str = "0.11.17";
+/// Size of the package store partition.
+pub const STORE_MIB: u64 = 32;
 
 pub fn ensure_uefi_bootloader(out: &Path) -> PathBuf {
     let root = out.join("bootloader");
@@ -131,7 +135,8 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .open(out)
         .unwrap();
     let partition_size = fs::metadata(fat_image).unwrap().len();
-    let disk_size = partition_size + 1024 * 64;
+    let store_size = STORE_MIB * 1024 * 1024;
+    let disk_size = partition_size + store_size + 1024 * 128;
     disk.set_len(disk_size).unwrap();
 
     let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
@@ -151,6 +156,8 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .add_partition("boot", partition_size, gpt::partition_types::EFI, 0, None)
         .expect("add ESP");
     let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
+    g.add_partition("prism-store", store_size, gpt::partition_types::LINUX_FS, 0, None)
+        .expect("add store partition");
     g.write().expect("write GPT");
 
     disk.seek(io::SeekFrom::Start(start)).unwrap();

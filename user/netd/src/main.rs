@@ -9,8 +9,8 @@
 
 extern crate alloc;
 
-mod pci;
 mod virtio;
+use prism_virtio::pci;
 
 use alloc::collections::VecDeque;
 use alloc::vec;

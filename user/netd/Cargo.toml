@@ -15,6 +15,7 @@ bench = false
 prism-rt.workspace = true
 prism-abi.workspace = true
 spin.workspace = true
+prism-virtio.workspace = true
 smoltcp = { version = "0.14", default-features = false, features = [
     "alloc", "medium-ethernet", "proto-ipv4", "proto-dhcpv4",
     "socket-udp", "socket-tcp", "socket-dhcpv4", "socket-icmp", "auto-icmp-echo-reply",

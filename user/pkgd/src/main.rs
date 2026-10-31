@@ -22,6 +22,7 @@ use spin::Mutex;
 prism_rt::entry!(main);
 
 const NET: CapSlot = slots::ARG1;
+const BLK: CapSlot = slots::ARG2;
 const BIT_TCP: u64 = 1 << 0;
 const BIT_TIMEOUT: u64 = 1 << 1;
 const FETCH_TIMEOUT_MS: u64 = 15_000;
@@ -50,6 +51,7 @@ struct State {
     index: Vec<IndexEntry>,
     installed: Vec<Installed>,
     ntf: CapSlot,
+    store: Option<store::Store>,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
@@ -57,7 +59,233 @@ static STATE: Mutex<State> = Mutex::new(State {
     index: Vec::new(),
     installed: Vec::new(),
     ntf: 0,
+    store: None,
 });
+
+/// The on-disk store (spec Section 5.6), over `blkd`'s sector service.
+///
+/// Sector 0: superblock `PRSMSTR1`, version u32, entries u32, next_free u64, capacity u64.
+/// Sectors 1..=16: 64 directory entries of 128 bytes:
+///   flags u8 (1 = used), name_len u8, ver_len u8, kind u8, size u32, start_lba u64,
+///   digest [u8; 32], name [u8; 40], version [u8; 32], reserved [u8; 8].
+/// Data from sector 17: whole package archives, sector aligned. Space is not reclaimed on
+/// remove (a compaction pass is a follow-up).
+mod store {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use prism_abi::blk;
+    use prism_rt::ipc;
+
+    use super::BLK;
+
+    const MAGIC: &[u8; 8] = b"PRSMSTR1";
+    const ENTRIES: usize = 64;
+    const ENTRY: usize = 128;
+    const DIR_SECTORS: u64 = 16;
+    const DATA_START: u64 = 1 + DIR_SECTORS;
+
+    pub struct Record {
+        pub name: String,
+        pub version: String,
+        pub kind: String,
+        pub digest: String,
+        pub archive: Vec<u8>,
+    }
+
+    pub struct Store {
+        pub sectors: u64,
+        next_free: u64,
+    }
+
+    fn read(lba: u64) -> Result<[u8; 512], String> {
+        let r = ipc::Message::new(blk::READ).word(lba).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("read lba {lba} failed"));
+        }
+        let mut s = [0u8; 512];
+        if r.bytes_at(0, &mut s) != 512 {
+            return Err(alloc::format!("short read at lba {lba}"));
+        }
+        Ok(s)
+    }
+
+    fn write(lba: u64, data: &[u8; 512]) -> Result<(), String> {
+        let r = ipc::Message::new(blk::WRITE).word(lba).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("write lba {lba} failed"));
+        }
+        Ok(())
+    }
+
+    fn hex_to_bytes(h: &str) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        for (i, pair) in h.as_bytes().chunks(2).take(32).enumerate() {
+            let s = core::str::from_utf8(pair).unwrap_or("00");
+            out[i] = u8::from_str_radix(s, 16).unwrap_or(0);
+        }
+        out
+    }
+
+    fn bytes_to_hex(b: &[u8]) -> String {
+        let mut s = String::with_capacity(b.len() * 2);
+        for x in b {
+            s.push_str(&alloc::format!("{x:02x}"));
+        }
+        s
+    }
+
+    impl Store {
+        /// Open the store, formatting it when the superblock is missing. Returns the
+        /// store and every record it holds.
+        pub fn open() -> Result<(Store, Vec<Record>), String> {
+            let info = ipc::Message::new(blk::INFO).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+            let sectors = info.word(0);
+            if sectors < DATA_START + 64 {
+                return Err(String::from("no store partition"));
+            }
+            let sb = read(0)?;
+            let mut st = Store { sectors, next_free: DATA_START };
+            if &sb[0..8] != MAGIC {
+                st.format()?;
+                return Ok((st, Vec::new()));
+            }
+            st.next_free = u64::from_le_bytes(sb[16..24].try_into().unwrap()).max(DATA_START);
+            let mut records = Vec::new();
+            for i in 0..ENTRIES {
+                let sec = read(1 + (i / 4) as u64)?;
+                let e = &sec[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+                if e[0] & 1 == 0 {
+                    continue;
+                }
+                let name_len = (e[1] as usize).min(40);
+                let ver_len = (e[2] as usize).min(32);
+                let kind = match e[3] {
+                    1 => "program",
+                    2 => "manifest",
+                    _ => "other",
+                };
+                let size = u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize;
+                let start = u64::from_le_bytes(e[8..16].try_into().unwrap());
+                let digest = bytes_to_hex(&e[16..48]);
+                let name = String::from(core::str::from_utf8(&e[48..48 + name_len]).unwrap_or("?"));
+                let version = String::from(core::str::from_utf8(&e[88..88 + ver_len]).unwrap_or("?"));
+                let mut archive = Vec::with_capacity(size);
+                let nsec = (size as u64).div_ceil(512);
+                for s in 0..nsec {
+                    archive.extend_from_slice(&read(start + s)?);
+                }
+                archive.truncate(size);
+                records.push(Record { name, version, kind: String::from(kind), digest, archive });
+            }
+            Ok((st, records))
+        }
+
+        fn write_superblock(&self) -> Result<(), String> {
+            let mut sb = [0u8; 512];
+            sb[0..8].copy_from_slice(MAGIC);
+            sb[8..12].copy_from_slice(&1u32.to_le_bytes());
+            sb[12..16].copy_from_slice(&(ENTRIES as u32).to_le_bytes());
+            sb[16..24].copy_from_slice(&self.next_free.to_le_bytes());
+            sb[24..32].copy_from_slice(&self.sectors.to_le_bytes());
+            write(0, &sb)
+        }
+
+        pub fn format(&mut self) -> Result<(), String> {
+            let zero = [0u8; 512];
+            for i in 0..DIR_SECTORS {
+                write(1 + i, &zero)?;
+            }
+            self.next_free = DATA_START;
+            self.write_superblock()
+        }
+
+        /// Persist a package: data first, then the directory entry, then the superblock.
+        pub fn put(&mut self, name: &str, version: &str, kind: &str, digest: &str, archive: &[u8]) -> Result<(), String> {
+            let nsec = (archive.len() as u64).div_ceil(512);
+            if self.next_free + nsec > self.sectors {
+                return Err(alloc::format!("store full ({} of {} sectors used)", self.next_free, self.sectors));
+            }
+            let start = self.next_free;
+            let mut sec = [0u8; 512];
+            for s in 0..nsec {
+                sec.fill(0);
+                let off = (s * 512) as usize;
+                let end = (off + 512).min(archive.len());
+                sec[..end - off].copy_from_slice(&archive[off..end]);
+                write(start + s, &sec)?;
+            }
+            // Directory: reuse the entry with this name, else the first free one.
+            let mut chosen: Option<usize> = None;
+            let mut first_free: Option<usize> = None;
+            for i in 0..ENTRIES {
+                let d = read(1 + (i / 4) as u64)?;
+                let e = &d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+                if e[0] & 1 == 0 {
+                    first_free.get_or_insert(i);
+                } else {
+                    let n = (e[1] as usize).min(40);
+                    if core::str::from_utf8(&e[48..48 + n]).unwrap_or("") == name {
+                        chosen = Some(i);
+                        break;
+                    }
+                }
+            }
+            let i = chosen.or(first_free).ok_or("directory full (64 packages)")?;
+            let mut d = read(1 + (i / 4) as u64)?;
+            let e = &mut d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+            e.fill(0);
+            e[0] = 1;
+            let nb = &name.as_bytes()[..name.len().min(40)];
+            let vb = &version.as_bytes()[..version.len().min(32)];
+            e[1] = nb.len() as u8;
+            e[2] = vb.len() as u8;
+            e[3] = match kind {
+                "program" => 1,
+                "manifest" => 2,
+                _ => 0,
+            };
+            e[4..8].copy_from_slice(&(archive.len() as u32).to_le_bytes());
+            e[8..16].copy_from_slice(&start.to_le_bytes());
+            e[16..48].copy_from_slice(&hex_to_bytes(digest));
+            e[48..48 + nb.len()].copy_from_slice(nb);
+            e[88..88 + vb.len()].copy_from_slice(vb);
+            write(1 + (i / 4) as u64, &d)?;
+            self.next_free = start + nsec;
+            self.write_superblock()
+        }
+
+        pub fn remove(&mut self, name: &str) -> Result<bool, String> {
+            for i in 0..ENTRIES {
+                let mut d = read(1 + (i / 4) as u64)?;
+                let e = &mut d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+                if e[0] & 1 == 1 {
+                    let n = (e[1] as usize).min(40);
+                    if core::str::from_utf8(&e[48..48 + n]).unwrap_or("") == name {
+                        e[0] = 0;
+                        write(1 + (i / 4) as u64, &d)?;
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// Unpack an archive into (file name, bytes) pairs, skipping package.toml.
+fn unpack(data: &[u8]) -> Vec<(String, Vec<u8>)> {
+    let archive = prism_tar::Archive::new(data);
+    let mut files = Vec::new();
+    for entry in archive.entries() {
+        let fname = entry.name.trim_start_matches("./");
+        if fname == "package.toml" || fname.is_empty() {
+            continue;
+        }
+        files.push((String::from(fname), entry.data.to_vec()));
+    }
+    files
+}
 
 // --- HTTP over netd TCP -------------------------------------------------------------------------
 
@@ -237,19 +465,21 @@ fn install(name: &str) -> Result<String, String> {
     if digest != e.digest {
         return Err(alloc::format!("{name}: BLAKE3 mismatch (got {}.., index {}..)", &digest[..12], &e.digest[..12]));
     }
-    let archive = prism_tar::Archive::new(&data);
-    let mut files = Vec::new();
-    for entry in archive.entries() {
-        let fname = entry.name.trim_start_matches("./");
-        if fname == "package.toml" || fname.is_empty() {
-            continue;
-        }
-        files.push((String::from(fname), entry.data.to_vec()));
-    }
+    let files = unpack(&data);
     if files.is_empty() {
         return Err(alloc::format!("{name}: archive has no files"));
     }
     let mut st = STATE.lock();
+    let persisted = match st.store.as_mut() {
+        Some(store) => match store.put(&e.name, &e.version, &e.kind, &digest, &data) {
+            Ok(()) => "persisted",
+            Err(err) => {
+                dprintln!("pkgd: {}: not persisted: {err}", e.name);
+                "RAM only"
+            }
+        },
+        None => "RAM only (no store)",
+    };
     st.installed.retain(|i| i.name != name);
     st.installed.push(Installed {
         name: e.name.clone(),
@@ -258,7 +488,7 @@ fn install(name: &str) -> Result<String, String> {
         digest: digest.clone(),
         files,
     });
-    dprintln!("pkgd: installed {} {} ({} bytes, {}..)", e.name, e.version, data.len(), &digest[..12]);
+    dprintln!("pkgd: installed {} {} ({} bytes, {}.., {persisted})", e.name, e.version, data.len(), &digest[..12]);
     Ok(alloc::format!("{} {} {}", e.name, e.version, digest))
 }
 
@@ -328,6 +558,26 @@ fn main(_arg: u64) {
         Some((ip, port)) => dprintln!("pkgd: repository {}:{port}", ipv4_str(ip)),
         None => dprintln!("pkgd: no repository configured"),
     }
+    // Persistent store: load what survived the last boot.
+    match store::Store::open() {
+        Ok((st, records)) => {
+            let mut s = STATE.lock();
+            for r in records {
+                let files = unpack(&r.archive);
+                dprintln!("pkgd: restored {} {} ({} files) from the store", r.name, r.version, files.len());
+                s.installed.push(Installed {
+                    name: r.name,
+                    version: r.version,
+                    kind: r.kind,
+                    digest: r.digest,
+                    files,
+                });
+            }
+            dprintln!("pkgd: store {} MiB, {} package(s) installed", st.sectors / 2048, s.installed.len());
+            s.store = Some(st);
+        }
+        Err(e) => dprintln!("pkgd: no persistent store ({e}); installs are RAM only"),
+    }
     serve(slots::ARG0);
 }
 
@@ -358,6 +608,9 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STATE.lock();
                 let before = st.installed.len();
                 st.installed.retain(|i| i.name != name);
+                if let Some(store) = st.store.as_mut() {
+                    let _ = store.remove(name);
+                }
                 if st.installed.len() < before { ipc::Message::new(0) } else { ipc::Message::new(1).bytes(b"not installed") }
             }
             pkg::SET_REPO => {
@@ -402,6 +655,10 @@ fn serve(ep: CapSlot) -> ! {
                     Some((ip, port)) => alloc::format!("repository {}:{port}\n", ipv4_str(ip)),
                     None => String::from("repository: none\n"),
                 };
+                out.push_str(&match &st.store {
+                    Some(s) => alloc::format!("store: {} MiB on disk\n", s.sectors / 2048),
+                    None => String::from("store: none (installs are RAM only)\n"),
+                });
                 for i in &st.installed {
                     out.push_str(&alloc::format!("{} {} {} {}.. ({} files)\n", i.name, i.version, i.kind, &i.digest[..12], i.files.len()));
                 }

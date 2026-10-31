@@ -92,6 +92,20 @@ fn main(_arg: u64) {
         }
     }
 
+    let blk_ep = ipc::endpoint_create().expect("blk endpoint");
+    let blkd = spawn(
+        &archive,
+        "blkd",
+        &info.framebuffer,
+        &[
+            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+            Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
+            Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
+            Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        ],
+    );
+    dprintln!("init: blkd started (process cap {blkd})");
+
     let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
     let pkgd = spawn(
         &archive,
@@ -102,6 +116,7 @@ fn main(_arg: u64) {
             Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
             Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
             Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+            Grant(blk_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: pkgd started (process cap {pkgd})");

@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
 const PACKAGED_PROGRAMS: &[&str] = &["hello"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).

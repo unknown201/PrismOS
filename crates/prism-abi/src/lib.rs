@@ -489,6 +489,18 @@ pub mod net {
     pub const TCP_FINISHED: u64 = 1;
 }
 
+/// Block service protocol (`blkd`): the `prism-store` partition, one 512-byte sector per
+/// call. LBAs are relative to the partition.
+pub mod blk {
+    /// Reply: data[0] = store sectors (0 = no store), data[1] = disk capacity in sectors.
+    pub const INFO: u64 = 1;
+    /// Request: data[0] = lba. Reply label 0: 512 bytes from data[0].
+    pub const READ: u64 = 2;
+    /// Request: data[0] = lba, 512 bytes from data[1]. Reply label 0 ok.
+    pub const WRITE: u64 = 3;
+    pub const SECTOR: usize = 512;
+}
+
 /// Package manager protocol (`pkgd`, spec Section 5.6).
 pub mod pkg {
     /// Reply bytes: one line per package `name version kind size installed updatable`.

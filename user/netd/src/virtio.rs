@@ -11,6 +11,8 @@ use prism_rt::sys::{check, syscall3_2};
 use prism_rt::{dprintln, mem};
 
 use crate::pci;
+#[allow(unused_imports)]
+use prism_virtio as _;
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 /// Transitional (0x1000) and modern (0x1041) virtio-net ids.
