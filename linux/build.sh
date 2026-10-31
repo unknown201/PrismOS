@@ -38,5 +38,25 @@ if [ ! -x "out/nginx" ] || [ "${REBUILD_NGINX:-0}" = 1 ]; then
     cd ..
     cp "nginx-$NGINX_VER/conf/mime.types" nginx/rootfs/etc/nginx/mime.types 2>/dev/null || true
 fi
+# BusyBox: static, with the standalone shell (applets run by re-executing /proc/self/exe).
+BUSYBOX_VER="${BUSYBOX_VER:-1.36.1}"
+if [ ! -x "out/busybox" ] || [ "${REBUILD_BUSYBOX:-0}" = 1 ]; then
+    echo "== busybox $BUSYBOX_VER"
+    if [ ! -d "busybox-$BUSYBOX_VER" ]; then
+        curl -fsSL "https://busybox.net/downloads/busybox-$BUSYBOX_VER.tar.bz2" | tar xj
+    fi
+    cd "busybox-$BUSYBOX_VER"
+    make defconfig > /dev/null
+    sed -i -e 's/^# CONFIG_STATIC is not set/CONFIG_STATIC=y/' \
+        -e 's/^CONFIG_TC=y/# CONFIG_TC is not set/' \
+        -e 's/^# CONFIG_FEATURE_SH_STANDALONE is not set/CONFIG_FEATURE_SH_STANDALONE=y/' \
+        -e 's/^# CONFIG_FEATURE_PREFER_APPLETS is not set/CONFIG_FEATURE_PREFER_APPLETS=y/' \
+        -e 's|^CONFIG_EXTRA_CFLAGS=.*|CONFIG_EXTRA_CFLAGS="-idirafter /usr/include/x86_64-linux-gnu -idirafter /usr/include"|' .config
+    # musl-gcc does not see the kernel headers (linux/*.h, asm/*.h); the -idirafter above
+    # finds them behind musl's own headers.
+    make CC="$CC" -j"$(nproc)" > make.log 2>&1 || { tail -30 make.log; exit 1; }
+    cp busybox ../out/busybox
+    cd ..
+fi
 strip out/hello-linux out/echo-linux out/fork-linux
 ls -l out/

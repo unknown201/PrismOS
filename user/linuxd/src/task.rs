@@ -9,6 +9,7 @@ use prism_abi::foreign::*;
 use prism_rt::cap;
 
 use crate::mm::Mm;
+use crate::signal::SigInfo;
 use crate::vfs::Vfs;
 
 /// The register words of a supervisor message, in message order.
@@ -50,7 +51,14 @@ pub enum Wait {
     Poll { deadline: Option<u64> },
     /// wait4: re-run when a child exits.
     Child,
+    /// pause / rt_sigsuspend: until a signal is delivered (`old_mask` is restored then).
+    Suspend { old_mask: u64 },
+    /// rt_sigtimedwait: until one of `set` is pending (written to `info` when non-zero).
+    Sigset { set: u64, info: u64, deadline: Option<u64> },
 }
+
+/// sigaltstack(2) state of a thread: (ss_sp, ss_size, disabled).
+pub type AltStack = (u64, u64, bool);
 
 pub struct LThread {
     /// Kernel thread index within the process (low 16 bits of the badge).
@@ -61,6 +69,20 @@ pub struct LThread {
     pub wait: Option<Wait>,
     /// Registers at the parking syscall (for the eventual reply).
     pub regs: Regs,
+    /// True while we hold this thread's syscall or fault message (its reply decides what
+    /// it does next, so no `ForeignInterrupt` is needed to reach it).
+    pub in_syscall: bool,
+    /// Blocked signals (per thread, as on Linux).
+    pub sigmask: u64,
+    /// Thread-directed signals not yet taken.
+    pub pending: Vec<(u64, SigInfo)>,
+    pub altstack: AltStack,
+}
+
+impl LThread {
+    pub fn new(index: u32, tid: u32, cap: CapSlot, sigmask: u64) -> LThread {
+        LThread { index, tid, cap, clear_child_tid: 0, wait: None, regs: Regs::default(), in_syscall: false, sigmask, pending: Vec::new(), altstack: (0, 0, true) }
+    }
 }
 
 /// How a syscall ends.
@@ -98,13 +120,33 @@ pub enum FdKind {
     RemoteDir(alloc::string::String),
     /// One end (0 or 1) of an AF_UNIX socket pair (index into `local::PAIRS`).
     Local(usize, usize),
+    /// One end (0 = read, 1 = write) of a pipe (index into `pipe::PIPES`).
+    Pipe(usize, usize),
+    /// timerfd(2) (index into `Task::timerfds`).
+    TimerFd(usize),
 }
+
+/// An interval timer: when it next fires (uptime, microseconds) and its period (0 = once).
+#[derive(Clone, Copy, Default)]
+pub struct Timer {
+    pub deadline: Option<u64>,
+    pub interval: u64,
+    /// timerfd: expirations not yet read.
+    pub expirations: u64,
+}
+
+/// A live child: (Linux pid, its process group).
+pub type Child = (u32, u32);
+/// An exited child not yet collected: (pid, process group, wait status).
+pub type Zombie = (u32, u32, i32);
 
 pub struct Task {
     pub kpid: u64,
     pub pid: u32,
     /// Linux parent pid: 1 for programs started by `procd` and for orphans.
     pub ppid: u32,
+    pub pgid: u32,
+    pub sid: u32,
     pub name: String,
     pub process: CapSlot,
     pub console: CapSlot,
@@ -118,8 +160,13 @@ pub struct Task {
     pub exit_code: i32,
     /// Non-zero when the process ended by a signal (wait status = the signal number).
     pub exit_signal: i32,
-    pub sigmask: u64,
+    /// Per signal: handler, flags, restorer, mask (the kernel `sigaction` layout).
     pub sigactions: Vec<[u64; 4]>,
+    /// Process-directed signals not yet taken by a thread.
+    pub pending: Vec<(u64, SigInfo)>,
+    /// setitimer(ITIMER_REAL) / alarm.
+    pub itimer: Timer,
+    pub timerfds: Vec<Timer>,
     pub sockets: Vec<Option<crate::net::Socket>>,
     pub epolls: Vec<Option<crate::net::Epoll>>,
     pub eventfds: Vec<u64>,
@@ -127,9 +174,9 @@ pub struct Task {
     pub syscalls: u64,
     /// Scheduling priority of its threads (from the manifest).
     pub priority: u64,
-    /// Live children (Linux pids) and exited ones not yet collected: (pid, wait status).
-    pub children: Vec<u32>,
-    pub zombies: Vec<(u32, i32)>,
+    /// Live children and exited ones not yet collected.
+    pub children: Vec<Child>,
+    pub zombies: Vec<Zombie>,
     /// The executable image (`/proc/self/exe`; shared with forked children).
     pub exe: Arc<Vec<u8>>,
 }
@@ -162,6 +209,10 @@ impl Task {
         self.threads.iter().position(|t| t.index == index)
     }
 
+    pub fn thread_by_tid(&self, tid: u32) -> Option<usize> {
+        self.threads.iter().position(|t| t.tid == tid)
+    }
+
     /// Release every capability we hold for this task.
     pub fn release(&mut self) {
         for t in &self.threads {
@@ -174,8 +225,10 @@ impl Task {
             s.close();
         }
         for f in self.fds.iter().flatten() {
-            if let FdKind::Local(p, e) = f.kind {
-                crate::local::release(p, e);
+            match f.kind {
+                FdKind::Local(p, e) => crate::local::release(p, e),
+                FdKind::Pipe(p, e) => crate::pipe::release(p, e),
+                _ => {}
             }
         }
     }
@@ -183,8 +236,10 @@ impl Task {
     /// The descriptor table of a forked child (shared objects gain a reference).
     pub fn fork_fds(&self) -> Vec<Option<Fd>> {
         for f in self.fds.iter().flatten() {
-            if let FdKind::Local(p, e) = f.kind {
-                crate::local::retain(p, e);
+            match f.kind {
+                FdKind::Local(p, e) => crate::local::retain(p, e),
+                FdKind::Pipe(p, e) => crate::pipe::retain(p, e),
+                _ => {}
             }
         }
         self.fds.clone()

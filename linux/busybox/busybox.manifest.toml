@@ -1,0 +1,14 @@
+# BusyBox (linux/build.sh builds it as a static musl binary with the standalone shell)
+# under the Linux ABI personality. `run busybox` runs the shell test script from the rootfs
+# archive; `run busybox sh -c ...` or `run busybox ls /` run other applets.
+[program]
+name = "busybox"
+abi = "linux"
+
+[[component]]
+name = "busybox"
+binary = "busybox"
+args = "sh /test/pipeline.sh"
+rootfs = "busybox-rootfs.tar"
+latency_class = "interactive"
+trace = false

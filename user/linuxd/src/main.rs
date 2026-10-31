@@ -4,7 +4,7 @@
 //! to `EXEC` a static Linux ELF in it. From then on every `syscall` the process makes
 //! arrives here as an IPC message carrying its registers; we answer with a return value,
 //! new registers, a kill, or park the thread and finish the call later from the event
-//! thread (`ForeignResume`).
+//! thread (`ForeignResume`). Signals ride on the same replies (`signal.rs`).
 
 #![no_std]
 #![no_main]
@@ -16,8 +16,10 @@ mod loader;
 mod local;
 mod mm;
 mod net;
+mod pipe;
 mod process;
 mod remote;
+mod signal;
 mod sys;
 mod task;
 mod vfs;
@@ -32,7 +34,8 @@ use prism_abi::{CapSlot, Rights, linux as proto, slots};
 use prism_rt::{cap, dprintln, ipc, mem, thread};
 use spin::Mutex;
 
-use task::{Action, Fd, FdKind, LThread, Regs, Task, Wait};
+use signal::{Delivered, SigInfo};
+use task::{Action, Fd, FdKind, LThread, Regs, Task, Timer, Wait};
 
 prism_rt::entry!(main);
 
@@ -43,6 +46,19 @@ pub struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State { tasks: Vec::new(), next_pid: 100 });
+
+/// The task table. Syscall handlers hold it across IPC calls to other services (fsd, netd,
+/// the console), so a contender yields the CPU instead of spinning: a spinning thread at
+/// the services' priority would starve the very service the holder is waiting for and turn
+/// a millisecond write into seconds.
+fn lock_state() -> spin::MutexGuard<'static, State> {
+    loop {
+        if let Some(g) = STATE.try_lock() {
+            return g;
+        }
+        prism_rt::sys::yield_now();
+    }
+}
 static EVENT_NTF: AtomicU32 = AtomicU32::new(0);
 /// Notification bits: a kick from the main loop, or a readiness change from netd.
 pub const BIT_KICK: u64 = 1;
@@ -58,7 +74,7 @@ pub fn kick() {
 }
 
 fn main(_arg: u64) {
-    STATE.lock().tasks.resize_with(mm::MAX_TASKS, || None);
+    lock_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
     EVENT_NTF.store(ntf, Ordering::Relaxed);
     thread::spawn(event_thread, ntf as u64).expect("event thread");
@@ -99,7 +115,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let elf = take_frame(elf_cap, elf_len).ok_or("cannot map the ELF frame")?;
     let rootfs = rootfs_cap.and_then(|c| take_frame(c, rootfs_len));
 
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     reclaim_dead(&mut st);
     let slot = st.tasks.iter().position(|t| t.is_none()).ok_or("too many Linux processes")?;
     let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
@@ -129,6 +145,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         kpid,
         pid,
         ppid: 1,
+        pgid: pid,
+        sid: pid,
         name: name.clone(),
         process,
         console,
@@ -137,12 +155,14 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         fds,
         cwd,
         umask: 0o022,
-        threads: alloc::vec![LThread { index, tid: pid, cap: tcap, clear_child_tid: 0, wait: None, regs: Regs::default() }],
+        threads: alloc::vec![LThread::new(index, pid, tcap, 0)],
         exited: false,
         exit_code: 0,
         exit_signal: 0,
-        sigmask: 0,
         sigactions: alloc::vec![[0u64; 4]; linux::NSIG],
+        pending: Vec::new(),
+        itimer: Timer::default(),
+        timerfds: Vec::new(),
         sockets: Vec::new(),
         epolls: Vec::new(),
         eventfds: Vec::new(),
@@ -174,14 +194,25 @@ fn reclaim_dead(st: &mut State) {
     }
 }
 
-/// A task ended: `how` is "exited" (exit/exit_group), "faulted", "signalled" (kill from a
-/// Linux process) or "killed" (its kernel process died behind our back, e.g. `kill` on the
-/// shell). Its parent gets the wait status; its children are orphaned, or taken down with it
-/// when it was killed from outside, so `kill nginx` ends the workers too.
+/// End a task with signal `sig` (its default action, or SIGKILL): destroy the kernel process
+/// and account for it.
+pub fn terminate(st: &mut State, slot: usize, sig: u64) {
+    if let Some(t) = st.tasks[slot].as_mut() {
+        t.exited = true;
+        t.exit_signal = sig as i32;
+        let _ = thread::process_destroy(t.process);
+        finish(st, slot, "signalled");
+    }
+}
+
+/// A task ended: `how` is "exited" (exit/exit_group), "faulted", "signalled" (a signal's
+/// default action) or "killed" (its kernel process died behind our back, e.g. `kill` on the
+/// shell). Its parent gets the wait status and SIGCHLD; its children are orphaned, or taken
+/// down with it when it was killed from outside, so `kill nginx` ends the workers too.
 pub fn finish(st: &mut State, slot: usize, how: &str) {
     let Some(mut t) = st.tasks[slot].take() else { return };
     if how == "killed" && t.exit_signal == 0 {
-        t.exit_signal = process::SIGKILL;
+        t.exit_signal = signal::SIGKILL as i32;
     }
     if t.trace || how != "exited" {
         dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
@@ -202,10 +233,23 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
         }
     }
     let status = if t.exit_signal != 0 { t.exit_signal } else { (t.exit_code & 0xff) << 8 };
-    if let Some(p) = st.tasks.iter_mut().flatten().find(|p| p.pid == t.ppid) {
-        p.children.retain(|&c| c != t.pid);
-        p.zombies.push((t.pid, status));
+    let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.pid == t.ppid)) else { return };
+    let p = st.tasks[ps].as_mut().unwrap();
+    p.children.retain(|&(c, _)| c != t.pid);
+    // A parent that ignores SIGCHLD (or asks for SA_NOCLDWAIT) does not collect children.
+    let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
+    if reaps {
+        p.zombies.push((t.pid, t.pgid, status));
         kick();
+    }
+    let info = SigInfo {
+        code: if t.exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
+        pid: t.pid,
+        status: if t.exit_signal != 0 { t.exit_signal } else { t.exit_code & 0xff },
+        addr: 0,
+    };
+    if let signal::Outcome::Terminate(sig) = signal::send(p, None, signal::SIGCHLD, info) {
+        terminate(st, ps, sig);
     }
 }
 
@@ -226,11 +270,34 @@ fn reply_for(act: &Action, regs: &Regs) -> ipc::Message<'static> {
     }
 }
 
+/// Before thread `ti` returns to user mode: take a pending signal, if one is deliverable.
+/// `act` is how its syscall ended; the returned action is what the reply carries.
+fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action {
+    let interrupted = match &act {
+        Action::Ret(v) => {
+            regs.0[R_RAX] = *v as u64;
+            None
+        }
+        Action::Regs => None,
+        Action::Park(w) => Some(signal::Interrupted::for_wait(regs, w)),
+        Action::Kill => return act,
+    };
+    match signal::deliver(t, ti, regs, interrupted) {
+        Delivered::None => act,
+        Delivered::Frame => Action::Regs,
+        Delivered::Terminate(sig) => {
+            t.exited = true;
+            t.exit_signal = sig as i32;
+            Action::Kill
+        }
+    }
+}
+
 fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let mut regs = Regs::from_msg(msg);
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) else {
         dprintln!("linuxd: syscall from unknown process {kpid}; killed");
         return ipc::Message::new(REPLY_KILL);
@@ -240,12 +307,17 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
         dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
         return ipc::Message::new(REPLY_KILL);
     };
+    t.threads[ti].in_syscall = true;
     let act = if process::handles(regs.nr()) {
         process::dispatch(&mut st, slot, ti, &mut regs)
     } else {
         sys::dispatch(st.tasks[slot].as_mut().unwrap(), ti, &mut regs)
     };
-    let t = st.tasks[slot].as_mut().unwrap();
+    // The task may be gone (a signal sent to itself ended it) or the thread may have left.
+    let Some(t) = st.tasks[slot].as_mut() else { return ipc::Message::new(REPLY_KILL) };
+    let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
+    let act = with_signals(t, ti, &mut regs, act);
+    t.threads[ti].in_syscall = false;
     match &act {
         Action::Park(w) => {
             t.threads[ti].wait = Some(w.clone());
@@ -265,26 +337,57 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
     reply_for(&act, &regs)
 }
 
+/// The kernel interrupted a running thread for us (`ForeignInterrupt`): deliver what is
+/// pending, or let it continue unchanged.
+fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
+    let badge = msg.badge();
+    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
+    let mut regs = Regs::from_msg(msg);
+    let mut st = lock_state();
+    let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) else { return ipc::Message::new(REPLY_KILL) };
+    let t = st.tasks[slot].as_mut().unwrap();
+    let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
+    let act = with_signals(t, ti, &mut regs, Action::Regs);
+    if matches!(act, Action::Kill) {
+        finish(&mut st, slot, "signalled");
+    }
+    reply_for(&act, &regs)
+}
+
 fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
-    let kpid = badge >> 16;
+    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let (vector, code, addr, rip) = (msg.word(FAULT_VECTOR), msg.word(FAULT_CODE), msg.word(FAULT_ADDR), msg.word(R_RIP));
-    let mut st = STATE.lock();
+    let mut regs = Regs::from_msg(msg);
+    let mut st = lock_state();
     if let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) {
         let t = st.tasks[slot].as_mut().unwrap();
-        let what = match vector {
-            14 => "segmentation fault",
-            13 => "general protection fault",
-            6 => "illegal instruction",
-            0 => "divide error",
-            _ => "fault",
+        let (what, sig) = match vector {
+            14 => ("segmentation fault", signal::SIGSEGV),
+            13 => ("general protection fault", signal::SIGSEGV),
+            6 => ("illegal instruction", signal::SIGILL),
+            0 | 16 | 19 => ("arithmetic fault", signal::SIGFPE),
+            17 => ("alignment fault", signal::SIGBUS),
+            _ => ("fault", signal::SIGSEGV),
         };
+        // A handler for the fault's signal gets the registers of the faulting instruction.
+        if let Some(ti) = t.thread_by_index(index)
+            && signal::has_handler(t, sig)
+        {
+            t.threads[ti].pending.push((sig, SigInfo { code: signal::SEGV_MAPERR, pid: 0, status: 0, addr }));
+            if let Delivered::Frame = signal::deliver(t, ti, &mut regs, None) {
+                if t.trace {
+                    dprintln!("linuxd: {}: {what} at {rip:#x} (addr {addr:#x}) delivered as signal {sig}", t.name);
+                }
+                return reply_for(&Action::Regs, &regs);
+            }
+        }
         let line = alloc::format!("{}: {what} at {rip:#x} (addr {addr:#x}, err {code:#x})\n", t.name);
         sys::console_write(t.console, line.as_bytes());
         dprintln!("linuxd: {}", line.trim_end());
         t.exited = true;
-        t.exit_code = 128 + 11;
-        t.exit_signal = process::SIGSEGV;
+        t.exit_code = 128 + sig as i32;
+        t.exit_signal = sig as i32;
         finish(&mut st, slot, "faulted");
     }
     ipc::Message::new(REPLY_KILL)
@@ -295,6 +398,7 @@ fn serve(ep: CapSlot) -> ! {
     loop {
         let reply = match msg.label() {
             SYSCALL => handle_syscall(&msg),
+            INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
             proto::EXEC => match exec(&msg) {
                 Ok(pid) => ipc::Message::new(0).word(pid as u64),
@@ -304,7 +408,7 @@ fn serve(ep: CapSlot) -> ! {
                 }
             },
             proto::LIST => {
-                let st = STATE.lock();
+                let st = lock_state();
                 let mut m = ipc::Message::new(0);
                 let mut text = String::new();
                 for t in st.tasks.iter().flatten() {
@@ -327,13 +431,150 @@ fn serve(ep: CapSlot) -> ! {
     }
 }
 
-// --- the event thread: timers, console input, network readiness ------------------------------
+// --- resuming parked threads --------------------------------------------------------------------
 
-fn resume_with(capslot: CapSlot, v: i64) {
-    let _ = ipc::Message::new(REPLY_RETURN).word(v as u64);
+/// Resume a parked thread with full registers (a signal frame, or a result with a frame on top).
+pub fn resume_regs(capslot: CapSlot, regs: &Regs) {
+    let mut m = ipc::Message::new(REPLY_REGISTERS);
+    for w in regs.0 {
+        m = m.word(w);
+    }
+    let _ = m;
     if let Err(e) = thread::foreign_resume(capslot) {
         dprintln!("linuxd: resume failed: {e:?}");
     }
+}
+
+/// A parked syscall of thread `ti` finished with `v`: resume the thread, through a signal
+/// handler first when one is due. The caller has cleared `wait`.
+pub fn resume_thread(t: &mut Task, ti: usize, v: i64) {
+    let mut regs = t.threads[ti].regs;
+    regs.0[R_RAX] = v as u64;
+    match signal::deliver(t, ti, &mut regs, None) {
+        Delivered::Frame => resume_regs(t.threads[ti].cap, &regs),
+        Delivered::Terminate(sig) => {
+            // The default action ends the process; `reclaim_dead` accounts for it.
+            t.exited = true;
+            t.exit_signal = sig as i32;
+            let _ = thread::process_destroy(t.process);
+        }
+        Delivered::None => {
+            let _ = ipc::Message::new(REPLY_RETURN).word(v as u64);
+            if let Err(e) = thread::foreign_resume(t.threads[ti].cap) {
+                dprintln!("linuxd: resume failed: {e:?}");
+            }
+        }
+    }
+}
+
+/// Can thread `ti`'s wait complete now? Returns the syscall result if so; `next` collects the
+/// earliest deadline to wake for otherwise.
+pub fn check_thread(t: &mut Task, ti: usize, now: u64) -> Option<i64> {
+    let mut unused = u64::MAX;
+    check_thread_next(t, ti, now, &mut unused)
+}
+
+fn check_thread_next(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Option<i64> {
+    let w = t.threads[ti].wait.clone()?;
+    let track = |d: Option<u64>, next: &mut u64| {
+        if let Some(d) = d {
+            *next = (*next).min(d);
+        }
+    };
+    match w {
+        Wait::Sleep(d) => {
+            if now >= d {
+                Some(0)
+            } else {
+                track(Some(d), next);
+                None
+            }
+        }
+        Wait::Stdin { buf, len } => match sys::console_read(t.console, len as usize) {
+            Some(data) if !data.is_empty() => {
+                let _ = t.mm.write_bytes(buf, &data);
+                Some(data.len() as i64)
+            }
+            _ => {
+                track(Some(now + 50_000), next);
+                None
+            }
+        },
+        Wait::Futex { deadline, .. } => {
+            if deadline.is_some_and(|d| now >= d) {
+                Some(-linux::ETIMEDOUT)
+            } else {
+                track(deadline, next);
+                None
+            }
+        }
+        Wait::Socket { .. } | Wait::Epoll { .. } | Wait::Poll { .. } => {
+            let (r, d) = net::check_wait(t, ti, &w, now);
+            track(d, next);
+            r
+        }
+        Wait::Child => {
+            let a = t.threads[ti].regs.args();
+            match process::wait4(t, a) {
+                Action::Ret(v) => Some(v),
+                _ => None,
+            }
+        }
+        Wait::Suspend { .. } => None,
+        Wait::Sigset { set, info, deadline } => {
+            if let Some((sig, si)) = signal::dequeue_from_set(t, ti, set) {
+                if info != 0 {
+                    let _ = signal::write_siginfo(t, info, sig, &si);
+                }
+                Some(sig as i64)
+            } else if deadline.is_some_and(|d| now >= d) {
+                Some(-linux::EAGAIN)
+            } else {
+                track(deadline, next);
+                None
+            }
+        }
+    }
+}
+
+/// Interval timers of a task: fire what is due (SIGALRM, timerfd expirations) and report the
+/// next deadline. Returns the signal to terminate with when SIGALRM's default action applies.
+fn check_timers(t: &mut Task, now: u64, next: &mut u64) -> Option<u64> {
+    let mut term = None;
+    if let Some(d) = t.itimer.deadline {
+        if now >= d {
+            t.itimer.deadline = if t.itimer.interval > 0 { Some(d + t.itimer.interval) } else { None };
+            if let signal::Outcome::Terminate(sig) = signal::send(t, None, signal::SIGALRM, SigInfo { code: signal::SI_KERNEL, ..SigInfo::default() }) {
+                term = Some(sig);
+            }
+        }
+        if let Some(d) = t.itimer.deadline {
+            *next = (*next).min(d);
+        }
+    }
+    let mut fired = false;
+    for tf in t.timerfds.iter_mut() {
+        if let Some(d) = tf.deadline {
+            if now >= d {
+                fired = true;
+                if let Some(elapsed) = (now - d).checked_div(tf.interval) {
+                    let periods = elapsed + 1;
+                    tf.expirations += periods;
+                    tf.deadline = Some(d + periods * tf.interval);
+                } else {
+                    tf.expirations += 1;
+                    tf.deadline = None;
+                }
+            }
+            if let Some(d) = tf.deadline {
+                *next = (*next).min(d);
+            }
+        }
+    }
+    if fired {
+        kick();
+    }
+    term
 }
 
 extern "C" fn event_thread(ntf: u64) -> ! {
@@ -342,62 +583,25 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         let _ = ipc::wait(ntf);
         let now = sys::now_us();
         let mut next = u64::MAX;
-        let mut st = STATE.lock();
+        let mut st = lock_state();
         let mut any_task = false;
         for slot in 0..st.tasks.len() {
-            let Some(t) = st.tasks[slot].as_mut() else { continue };
+            if st.tasks[slot].is_none() {
+                continue;
+            }
             any_task = true;
-            for ti in 0..t.threads.len() {
-                let Some(w) = t.threads[ti].wait.clone() else { continue };
-                let track = |d: Option<u64>, next: &mut u64| {
-                    if let Some(d) = d {
-                        *next = (*next).min(d);
-                    }
-                };
-                let result: Option<i64> = match w {
-                    Wait::Sleep(d) => {
-                        if now >= d {
-                            Some(0)
-                        } else {
-                            track(Some(d), &mut next);
-                            None
-                        }
-                    }
-                    Wait::Stdin { buf, len } => match sys::console_read(t.console, len as usize) {
-                        Some(data) if !data.is_empty() => {
-                            let _ = t.mm.write_bytes(buf, &data);
-                            Some(data.len() as i64)
-                        }
-                        _ => {
-                            track(Some(now + 50_000), &mut next);
-                            None
-                        }
-                    },
-                    Wait::Futex { deadline, .. } => {
-                        if deadline.is_some_and(|d| now >= d) {
-                            Some(-linux::ETIMEDOUT)
-                        } else {
-                            track(deadline, &mut next);
-                            None
-                        }
-                    }
-                    Wait::Socket { .. } | Wait::Epoll { .. } | Wait::Poll { .. } => {
-                        let (r, d) = net::check_wait(t, ti, &w, now);
-                        track(d, &mut next);
-                        r
-                    }
-                    Wait::Child => {
-                        let a = t.threads[ti].regs.args();
-                        match process::wait4(t, a) {
-                            Action::Ret(v) => Some(v),
-                            _ => None,
-                        }
-                    }
-                };
-                if let Some(v) = result {
+            if let Some(sig) = check_timers(st.tasks[slot].as_mut().unwrap(), now, &mut next) {
+                terminate(&mut st, slot, sig);
+                continue;
+            }
+            let t = st.tasks[slot].as_mut().unwrap();
+            let mut ti = 0;
+            while ti < t.threads.len() {
+                if let Some(v) = check_thread_next(t, ti, now, &mut next) {
                     t.threads[ti].wait = None;
-                    resume_with(t.threads[ti].cap, v);
+                    resume_thread(t, ti, v);
                 }
+                ti += 1;
             }
         }
         if any_task {

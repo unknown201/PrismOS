@@ -97,6 +97,8 @@ pub fn init() {
         reply_to: Mutex::new(None),
         blocked_on: Mutex::new(None),
         wants_reply: Mutex::new(false),
+        interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fpu: crate::obj::FpuArea::initial(),
     });
     SCHED.lock().idle = Some(idle);
 }
@@ -262,6 +264,13 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
         sched.current = Some(next);
         return frame;
     }
+    if let Some(c) = &cur
+        && c.process.is_some()
+    {
+        // SAFETY: the area is this thread's own, 16-byte aligned, and nothing else touches
+        // it while we run with interrupts disabled.
+        unsafe { core::arch::asm!("fxsave64 [{0}]", in(reg) c.fpu.as_ptr(), options(nostack, preserves_flags)) };
+    }
     switch_to(&mut sched, next)
 }
 
@@ -284,6 +293,8 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
         percpu::set_kernel_stack(next.kstack.top());
         let fs = if next.is_foreign() { next.fs_base.load(Ordering::Relaxed) } else { next.ipc_vaddr };
         FsBase::write(VirtAddr::new(fs));
+        // SAFETY: a valid fxsave64 image (initial or saved by `finish`), 16-byte aligned.
+        unsafe { core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)) };
     } else {
         percpu::set_kernel_stack(next.kstack.top());
     }

@@ -9,8 +9,9 @@ use prism_abi::foreign::*;
 use prism_rt::{ipc, sys};
 
 use crate::linux::*;
-use crate::task::{Action, Fd, FdKind, Regs, Task, Wait};
 use crate::remote;
+use crate::signal;
+use crate::task::{Action, Fd, FdKind, Regs, Task, Timer, Wait};
 use crate::vfs::{Dev, Kind};
 
 const EXDEV: i64 = 18;
@@ -79,9 +80,19 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
         SYS_GETPPID => ret(Ok(t.ppid as i64)),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => ret(Ok(0)),
-        SYS_SETUID | SYS_SETGID | SYS_SETGROUPS | SYS_SETPGID => ret(Ok(0)),
+        SYS_SETUID | SYS_SETGID | SYS_SETGROUPS => ret(Ok(0)),
         SYS_GETGROUPS => ret(Ok(0)),
-        SYS_GETPGRP | SYS_SETSID => ret(Ok(t.pid as i64)),
+        SYS_GETPGRP => ret(Ok(t.pgid as i64)),
+        SYS_GETSID => ret(Ok(t.sid as i64)),
+        SYS_SETSID => {
+            if t.pid == t.pgid {
+                ret(Err(EPERM)) // already a group leader
+            } else {
+                t.pgid = t.pid;
+                t.sid = t.pid;
+                ret(Ok(t.pid as i64))
+            }
+        }
         SYS_UMASK => {
             let old = t.umask;
             t.umask = a[0] as u32 & 0o777;
@@ -89,8 +100,15 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         }
         SYS_UNAME => ret(uname(t, a[0])),
         SYS_RT_SIGACTION => ret(sigaction(t, a)),
-        SYS_RT_SIGPROCMASK => ret(sigprocmask(t, a)),
-        SYS_SIGALTSTACK | SYS_PRCTL => ret(Ok(0)),
+        SYS_RT_SIGPROCMASK => ret(signal::sigprocmask(t, ti, a[0], a[1], a[2])),
+        SYS_RT_SIGRETURN => match signal::sigreturn(t, ti, regs) {
+            Ok(()) => Action::Regs,
+            Err(e) => ret(Err(e)),
+        },
+        SYS_RT_SIGPENDING => ret(signal::sigpending(t, ti, a[0])),
+        SYS_RT_SIGTIMEDWAIT => sigtimedwait(t, ti, a),
+        SYS_SIGALTSTACK => ret(signal::sigaltstack(t, ti, a[0], a[1])),
+        SYS_PRCTL => ret(Ok(0)),
         SYS_SCHED_GETAFFINITY => ret(if a[1] >= 8 {
             // One CPU in the mask (musl counts the bits for sysconf(_SC_NPROCESSORS_ONLN)).
             t.mm.slice(a[2], 8).map(|s| {
@@ -101,7 +119,16 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         } else {
             Err(EINVAL)
         }),
-        SYS_RT_SIGSUSPEND | SYS_PAUSE => Action::Park(Wait::Sleep(u64::MAX)),
+        SYS_PAUSE => Action::Park(Wait::Suspend { old_mask: t.threads[ti].sigmask }),
+        SYS_RT_SIGSUSPEND => match t.mm.read_u64(a[0]) {
+            Ok(mask) => {
+                // The mask applies while waiting; the handler's return restores the old one.
+                let old_mask = t.threads[ti].sigmask;
+                t.threads[ti].sigmask = mask & !((1 << 8) | (1 << 18));
+                Action::Park(Wait::Suspend { old_mask })
+            }
+            Err(e) => ret(Err(e)),
+        },
         SYS_SCHED_YIELD => ret(Ok(0)),
         SYS_GETRLIMIT => ret(write_rlimit(t, a[0], a[1])),
         SYS_SETRLIMIT => ret(Ok(0)),
@@ -139,9 +166,18 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
 
         // --- files
         SYS_READ => read(t, ti, a[0], a[1], a[2]),
-        SYS_WRITE => ret(write(t, a[0], a[1], a[2])),
+        SYS_WRITE => match t.mm.slice(a[1], a[2]) {
+            Ok(data) => {
+                let data = data.to_vec();
+                write_action(t, ti, a[0], &data)
+            }
+            Err(e) => ret(Err(e)),
+        },
         SYS_READV => readv(t, ti, a),
-        SYS_WRITEV => ret(writev(t, a[0], a[1], a[2])),
+        SYS_WRITEV => match gather(t, a[1], a[2]) {
+            Ok(data) => write_action(t, ti, a[0], &data),
+            Err(e) => ret(Err(e)),
+        },
         SYS_PREAD64 => ret(pread(t, a[0], a[1], a[2], Some(a[3]))),
         SYS_PWRITE64 => ret(pwrite(t, a[0], a[1], a[2], Some(a[3]))),
         SYS_OPEN => ret(openat(t, AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32)),
@@ -183,7 +219,8 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             0
         })),
         SYS_SENDFILE => ret(sendfile(t, a)),
-        SYS_PIPE | SYS_PIPE2 => ret(Err(ENOSYS)),
+        SYS_PIPE => ret(crate::pipe::pipe2(t, a[0], 0)),
+        SYS_PIPE2 => ret(crate::pipe::pipe2(t, a[0], a[1] as u32)),
 
         // --- sockets (stage 4b)
         SYS_SOCKET | SYS_BIND | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG
@@ -192,8 +229,21 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         | SYS_SELECT | SYS_PSELECT6 => crate::net::syscall(t, ti, nr, a, regs),
         SYS_EVENTFD2 | SYS_EVENTFD => ret(eventfd(t, a[0], if nr == SYS_EVENTFD2 { a[1] as u32 } else { 0 })),
 
-        // --- processes (clone/fork/execve/wait4/kill live in process.rs)
-        SYS_SETITIMER | SYS_GETITIMER | SYS_ALARM => ret(Ok(0)),
+        // --- timers (clone/fork/execve/wait4/kill live in process.rs)
+        SYS_SETITIMER => ret(setitimer(t, a[0], a[1], a[2])),
+        SYS_GETITIMER => {
+            let it = t.itimer;
+            ret(if a[0] == 0 { write_itimerval(t, a[1], &it) } else { Ok(0) })
+        }
+        SYS_ALARM => {
+            let left = t.itimer.deadline.map(|d| d.saturating_sub(now_us()).div_ceil(1_000_000)).unwrap_or(0);
+            t.itimer = Timer { deadline: if a[0] > 0 { Some(now_us() + a[0] * 1_000_000) } else { None }, interval: 0, expirations: 0 };
+            crate::kick();
+            ret(Ok(left as i64))
+        }
+        SYS_TIMERFD_CREATE => ret(timerfd_create(t, a[0], a[1] as u32)),
+        SYS_TIMERFD_SETTIME => ret(timerfd_settime(t, a)),
+        SYS_TIMERFD_GETTIME => ret(timerfd_gettime(t, a[0], a[1])),
         _ => {
             prism_rt::dprintln!("linuxd: {}: unsupported syscall {nr} ({})", t.name, name(nr));
             ret(Err(ENOSYS))
@@ -296,21 +346,121 @@ fn sigaction(t: &mut Task, a: [u64; 6]) -> R {
     Ok(0)
 }
 
-fn sigprocmask(t: &mut Task, a: [u64; 6]) -> R {
-    let old = t.sigmask;
-    if a[1] != 0 {
-        let set = t.mm.read_u64(a[1])?;
-        t.sigmask = match a[0] {
-            SIG_BLOCK => old | set,
-            SIG_UNBLOCK => old & !set,
-            SIG_SETMASK => set,
-            _ => return Err(EINVAL),
-        };
+/// rt_sigtimedwait(set, info, timeout, sigsetsize): a pending signal from `set` is taken
+/// as the result (it never runs a handler).
+fn sigtimedwait(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
+    let set = match t.mm.read_u64(a[0]) {
+        Ok(s) => s,
+        Err(e) => return Action::Ret(-e),
+    };
+    if let Some((sig, si)) = signal::dequeue_from_set(t, ti, set) {
+        if a[1] != 0
+            && let Err(e) = signal::write_siginfo(t, a[1], sig, &si)
+        {
+            return Action::Ret(-e);
+        }
+        return Action::Ret(sig as i64);
     }
-    if a[2] != 0 {
-        t.mm.write_u64(a[2], old)?;
+    let deadline = match read_timespec(t, a[2]) {
+        Ok(0) if a[2] == 0 => None,
+        Ok(0) => return Action::Ret(-EAGAIN),
+        Ok(us) => Some(now_us() + us),
+        Err(e) => return Action::Ret(-e),
+    };
+    Action::Park(Wait::Sigset { set, info: a[1], deadline })
+}
+
+// --- interval timers ------------------------------------------------------------------------
+
+fn read_timeval(t: &Task, addr: u64) -> Result<u64, i64> {
+    let sec = t.mm.read_u64(addr)?;
+    let usec = t.mm.read_u64(addr + 8)?;
+    if (sec as i64) < 0 || usec >= 1_000_000 {
+        return Err(EINVAL);
+    }
+    Ok(sec.saturating_mul(1_000_000).saturating_add(usec))
+}
+
+fn write_itimerval(t: &mut Task, addr: u64, timer: &Timer) -> R {
+    if addr == 0 {
+        return Ok(0);
+    }
+    let left = timer.deadline.map(|d| d.saturating_sub(now_us())).unwrap_or(0);
+    for (i, v) in [timer.interval, left].iter().enumerate() {
+        t.mm.write_u64(addr + i as u64 * 16, v / 1_000_000)?;
+        t.mm.write_u64(addr + i as u64 * 16 + 8, v % 1_000_000)?;
     }
     Ok(0)
+}
+
+/// setitimer(ITIMER_REAL): SIGALRM when it expires. Virtual and profiling timers are accepted
+/// and never fire.
+fn setitimer(t: &mut Task, which: u64, new: u64, old: u64) -> R {
+    if which != 0 {
+        return Ok(0);
+    }
+    let prev = t.itimer;
+    if new != 0 {
+        let interval = read_timeval(t, new)?;
+        let value = read_timeval(t, new + 16)?;
+        t.itimer = Timer { deadline: if value > 0 { Some(now_us() + value) } else { None }, interval, expirations: 0 };
+        crate::kick();
+    }
+    write_itimerval(t, old, &prev)
+}
+
+fn timerfd_create(t: &mut Task, clock: u64, flags: u32) -> R {
+    if !matches!(clock, CLOCK_REALTIME | CLOCK_MONOTONIC | CLOCK_BOOTTIME) {
+        return Err(EINVAL);
+    }
+    let i = t.timerfds.len();
+    t.timerfds.push(Timer::default());
+    Ok(t.alloc_fd(FdKind::TimerFd(i), flags & (O_NONBLOCK | O_CLOEXEC))? as i64)
+}
+
+fn timerfd_of(t: &Task, fd: u64) -> Result<usize, i64> {
+    match t.fd(fd)?.kind {
+        FdKind::TimerFd(i) => Ok(i),
+        _ => Err(EINVAL),
+    }
+}
+
+fn write_itimerspec(t: &mut Task, addr: u64, timer: &Timer) -> R {
+    if addr == 0 {
+        return Ok(0);
+    }
+    let left = timer.deadline.map(|d| d.saturating_sub(now_us())).unwrap_or(0);
+    for (i, v) in [timer.interval, left].iter().enumerate() {
+        t.mm.write_u64(addr + i as u64 * 16, v / 1_000_000)?;
+        t.mm.write_u64(addr + i as u64 * 16 + 8, (v % 1_000_000) * 1000)?;
+    }
+    Ok(0)
+}
+
+/// timerfd_settime(fd, flags, new, old): `new` is an itimerspec (interval, then value);
+/// TFD_TIMER_ABSTIME (1) makes the value a CLOCK_REALTIME/MONOTONIC instant.
+fn timerfd_settime(t: &mut Task, a: [u64; 6]) -> R {
+    let i = timerfd_of(t, a[0])?;
+    let prev = t.timerfds[i];
+    let interval = read_timespec(t, a[2])?;
+    let value = read_timespec(t, a[2] + 16)?;
+    let deadline = if value == 0 {
+        None
+    } else if a[1] & 1 != 0 {
+        // Absolute: realtime instants are converted through the fixed epoch base.
+        Some(if value > EPOCH_BASE_S * 1_000_000 { value - EPOCH_BASE_S * 1_000_000 } else { value })
+    } else {
+        Some(now_us() + value)
+    };
+    t.timerfds[i] = Timer { deadline, interval, expirations: 0 };
+    crate::kick();
+    write_itimerspec(t, a[3], &prev)
+}
+
+fn timerfd_gettime(t: &mut Task, fd: u64, cur: u64) -> R {
+    let i = timerfd_of(t, fd)?;
+    let timer = t.timerfds[i];
+    write_itimerspec(t, cur, &timer)
 }
 
 fn write_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
@@ -516,6 +666,38 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
                 Err(e) => Action::Ret(-e),
             }
         }
+        FdKind::Pipe(p, end) => {
+            if end != 0 {
+                return Action::Ret(-EBADF);
+            }
+            let out = match t.mm.slice(buf, len) {
+                Ok(s) => s,
+                Err(e) => return Action::Ret(-e),
+            };
+            match crate::pipe::read(p, out) {
+                Ok(Some(n)) => Action::Ret(n as i64),
+                Ok(None) => {
+                    if f.flags & O_NONBLOCK != 0 {
+                        Action::Ret(-EAGAIN)
+                    } else {
+                        Action::Park(Wait::Socket { deadline: None })
+                    }
+                }
+                Err(e) => Action::Ret(-e),
+            }
+        }
+        FdKind::TimerFd(i) => {
+            if len < 8 || !t.mm.check(buf, 8) {
+                return Action::Ret(-EINVAL);
+            }
+            let n = t.timerfds[i].expirations;
+            if n == 0 {
+                return if f.flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
+            }
+            t.timerfds[i].expirations = 0;
+            let _ = t.mm.write_u64(buf, n);
+            Action::Ret(8)
+        }
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
         FdKind::Remote(ino) => {
             let out = match t.mm.slice(buf, len) {
@@ -644,9 +826,47 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
     }
 }
 
-fn write(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
-    let data = t.mm.slice(buf, len)?.to_vec();
-    node_write(t, fd, &data, None)
+/// write/writev: a pipe may block (the event thread re-runs the call) and a write with no
+/// reader raises SIGPIPE in the writer, as does a closed socket pair.
+fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
+    let f = match t.fd(fd) {
+        Ok(f) => f,
+        Err(e) => return Action::Ret(-e),
+    };
+    let (kind, nonblock) = (f.kind.clone(), f.flags & O_NONBLOCK != 0);
+    let r = match kind {
+        FdKind::Pipe(p, end) => {
+            if end != 1 {
+                return Action::Ret(-EBADF);
+            }
+            match crate::pipe::write(p, data) {
+                Ok(Some(n)) => Ok(n as i64),
+                Ok(None) => return if nonblock { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) },
+                Err(e) => Err(e),
+            }
+        }
+        _ => node_write(t, fd, data, None),
+    };
+    if r == Err(EPIPE) {
+        let info = signal::SigInfo { code: signal::SI_KERNEL, ..Default::default() };
+        if let signal::Outcome::Terminate(sig) = signal::send(t, Some(ti), signal::SIGPIPE, info) {
+            t.exited = true;
+            t.exit_signal = sig as i32;
+            return Action::Kill;
+        }
+    }
+    ret(r)
+}
+
+/// The bytes of an iovec array.
+fn gather(t: &Task, iov: u64, n: u64) -> Result<Vec<u8>, i64> {
+    let mut data = Vec::new();
+    for i in 0..n.min(1024) {
+        let base = t.mm.read_u64(iov + i * 16)?;
+        let len = t.mm.read_u64(iov + i * 16 + 8)?;
+        data.extend_from_slice(t.mm.slice(base, len)?);
+    }
+    Ok(data)
 }
 
 fn pwrite(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
@@ -662,6 +882,7 @@ fn iovecs(t: &Task, iov: u64, n: u64) -> Result<Vec<(u64, u64)>, i64> {
         .collect())
 }
 
+#[allow(dead_code)]
 fn writev(t: &mut Task, fd: u64, iov: u64, n: u64) -> R {
     let mut data = Vec::new();
     for (base, len) in iovecs(t, iov, n)? {
@@ -777,6 +998,7 @@ pub fn close(t: &mut Task, fd: u64) -> R {
     match f.kind {
         FdKind::Socket(s) => crate::net::close_socket(t, s),
         FdKind::Local(p, e) => crate::local::release(p, e),
+        FdKind::Pipe(p, e) => crate::pipe::release(p, e),
         _ => {}
     }
     // A closed descriptor leaves every epoll set it was in (as on Linux).
@@ -1141,6 +1363,7 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
     match kind {
         FdKind::Socket(s) => crate::net::socket_dup(t, s),
         FdKind::Local(p, e) => crate::local::retain(p, e),
+        FdKind::Pipe(p, e) => crate::pipe::retain(p, e),
         _ => {}
     }
     match to {
@@ -1179,8 +1402,12 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
             s[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // c_lflag: ICANON|ECHO|ISIG...
             Ok(0)
         }
-        (FdKind::Socket(_) | FdKind::Local(..), FIOASYNC) => Ok(0),
-        (FdKind::Socket(_) | FdKind::Local(..), FIONBIO) => {
+        (FdKind::Socket(_) | FdKind::Local(..) | FdKind::Pipe(..), FIOASYNC) => Ok(0),
+        (FdKind::Pipe(p, _), FIONREAD) => {
+            t.mm.write_u32(arg, crate::pipe::readable(p) as u32)?;
+            Ok(0)
+        }
+        (FdKind::Socket(_) | FdKind::Local(..) | FdKind::Pipe(..), FIONBIO) => {
             let on = t.mm.read_u64(arg)? as u32 != 0;
             let f = t.fd_mut(fd)?;
             if on {

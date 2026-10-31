@@ -71,7 +71,8 @@ pub fn load(m: &mut Mm, elf_bytes: &[u8], argv: &[String], envp: &[String], rand
         .map(|s| s.vaddr + (phoff - s.offset))
         .ok_or_else(|| String::from("program headers not in a loaded segment"))?;
 
-    // Stack.
+    // The signal trampoline (signal.rs) and the stack.
+    crate::signal::map_trampoline(m).map_err(|e| alloc::format!("trampoline: errno {e}"))?;
     let stack_base = mm::STACK_TOP - mm::STACK_SIZE;
     m.map_anon(Some(stack_base), mm::STACK_SIZE, PROT_READ | PROT_WRITE).map_err(|e| alloc::format!("stack: errno {e}"))?;
 

@@ -343,6 +343,34 @@ pub struct Thread {
     /// While in `call`: the message to be transferred when a receiver shows up is in our
     /// IPC buffer; this records whether we want a reply.
     pub wants_reply: Mutex<bool>,
+    /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
+    /// mode from an interrupt.
+    pub interrupt_pending: core::sync::atomic::AtomicBool,
+    /// x87/SSE state while the thread is switched out (`fxsave64` image).
+    pub fpu: FpuArea,
+}
+
+/// A 512-byte, 16-byte-aligned `fxsave64` image. Written and read only by the scheduler
+/// on the single CPU with interrupts disabled.
+#[repr(C, align(16))]
+pub struct FpuArea(pub core::cell::UnsafeCell<[u8; 512]>);
+
+// SAFETY: see above; the scheduler is the only accessor and runs with interrupts off.
+unsafe impl Sync for FpuArea {}
+
+impl FpuArea {
+    /// The state a fresh thread starts with: x87 control word 0x37F (all exceptions
+    /// masked, extended precision) and MXCSR 0x1F80 (all SIMD exceptions masked).
+    pub fn initial() -> FpuArea {
+        let mut b = [0u8; 512];
+        b[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
+        b[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        FpuArea(core::cell::UnsafeCell::new(b))
+    }
+
+    pub fn as_ptr(&self) -> *mut u8 {
+        self.0.get() as *mut u8
+    }
 }
 
 #[derive(Clone)]

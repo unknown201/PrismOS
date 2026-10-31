@@ -104,6 +104,10 @@ pub enum Syscall {
     /// Finish a parked foreign syscall: a = thread cap; the caller's IPC buffer is the
     /// reply (same labels as a supervisor reply).
     ForeignResume = 71,
+    /// (thread): make a running foreign thread call its supervisor with an `INTERRUPT`
+    /// message at its next return to user mode (signal delivery to a thread that is not
+    /// in a syscall). The flag is cleared by any supervisor reply.
+    ForeignInterrupt = 72,
 
     // IPC
     /// () -> Endpoint cap
@@ -178,6 +182,7 @@ impl Syscall {
             69 => ProcImport,
             70 => Reboot,
             71 => ForeignResume,
+            72 => ForeignInterrupt,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -527,6 +532,10 @@ pub mod foreign {
     /// Message label from the kernel: a fault (page fault etc.) the thread cannot continue
     /// from. data = registers as below, then FAULT_* words.
     pub const FAULT: u64 = 2;
+    /// Message label from the kernel: the thread was interrupted on its way back to user
+    /// mode after `ForeignInterrupt`; data = registers. Reply with `REPLY_REGISTERS`
+    /// (unchanged registers to continue, or a signal frame), `REPLY_PARK` or `REPLY_KILL`.
+    pub const INTERRUPT: u64 = 3;
     /// Register words in a syscall/fault message, in this order.
     pub const R_RAX: usize = 0;
     pub const R_RDI: usize = 1;
@@ -544,11 +553,15 @@ pub mod foreign {
     pub const R_R14: usize = 13;
     pub const R_R15: usize = 14;
     pub const R_FS_BASE: usize = 15;
-    pub const R_COUNT: usize = 16;
+    /// rcx and r11 are clobbered by `syscall` itself, but a signal handler entered from an
+    /// interrupt must find them intact, so they travel too.
+    pub const R_RCX: usize = 16;
+    pub const R_R11: usize = 17;
+    pub const R_COUNT: usize = 18;
     /// Fault words after the registers: vector, error code, address.
-    pub const FAULT_VECTOR: usize = 16;
-    pub const FAULT_CODE: usize = 17;
-    pub const FAULT_ADDR: usize = 18;
+    pub const FAULT_VECTOR: usize = 18;
+    pub const FAULT_CODE: usize = 19;
+    pub const FAULT_ADDR: usize = 20;
 
     /// Reply label: resume with data[0] in rax (and data[1] in rdx).
     pub const REPLY_RETURN: u64 = 1;

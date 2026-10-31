@@ -403,13 +403,17 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
 
 - A `Process` created with `ProcFlags::FOREIGN_ABI` never has its `syscall` instructions
   interpreted. The kernel copies the thread's registers (rax, the six argument registers,
-  rip, rsp, rbp, rbx, r12 to r15, fs base) into the thread's IPC buffer and performs a
-  `call` on the process's **supervisor endpoint** (`ProcSetSupervisor`), badge =
-  `pid << 16 | thread index`. The supervisor's reply is one of: `REPLY_RETURN` (rax only,
-  every other register preserved as the Linux ABI requires), `REPLY_REGISTERS` (all of the
-  above, also used to set the fs base for TLS), `REPLY_KILL`, or `REPLY_PARK`, which leaves
-  the thread blocked until the supervisor finishes the call later with `ForeignResume`
-  (thread capability, reply in the caller's IPC buffer). User faults in a foreign process are
+  rip, rsp, rbp, rbx, r12 to r15, fs base, and rcx/r11 for signal frames) into the thread's
+  IPC buffer and performs a `call` on the process's **supervisor endpoint**
+  (`ProcSetSupervisor`), badge = `pid << 16 | thread index`. The supervisor's reply is one
+  of: `REPLY_RETURN` (rax only, every other register preserved as the Linux ABI requires),
+  `REPLY_REGISTERS` (all of the above, also used to set the fs base for TLS), `REPLY_KILL`,
+  or `REPLY_PARK`, which leaves the thread blocked until the supervisor finishes the call
+  later with `ForeignResume` (thread capability, reply in the caller's IPC buffer).
+  `ForeignInterrupt` (thread capability) makes a running foreign thread call the supervisor
+  with an `INTERRUPT` message (same register words) at its next return to user mode from an
+  interrupt; the flag is cleared by any supervisor reply. The kernel saves and restores each
+  thread's x87/SSE state (`fxsave64`) at the context switch. User faults in a foreign process are
   delivered the same way with a `FAULT` label (vector, error code, address). This is the
   seL4 fault-endpoint / `seccomp` user-notification model (`kernel/src/foreign.rs`).
 - `linuxd` (`user/linuxd`) is the supervisor. `procd` creates the process (so exit tracking,
@@ -457,7 +461,7 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   `/proc/self/exe`) into the cleared address space of the calling process, closes
   `O_CLOEXEC` descriptors and resets handlers. `wait4` collects zombies (`WNOHANG` or
   parked until a child ends); `kill`/`tgkill` end the target with the signal as its wait
-  status (signals ignored by default are dropped; handlers cannot run yet). `getppid`,
+  status (handlers run since stage 4f). `getppid`,
   `socketpair(AF_UNIX, SOCK_STREAM)` with message boundaries and `SCM_RIGHTS` descriptor
   passing (`local.rs`) complete what an nginx master needs: `run nginx` now runs
   `master_process on` with two forked workers accepting on the shared listening socket.
@@ -465,15 +469,46 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   shows it as `nginx (+2 children)` with the tree's thread count, and killing it from the
   shell takes its descendants down with it (a parent that exits normally orphans them to
   ppid 1).
-- **Not yet:** pipes, UDP and IPv6 sockets, signal delivery (handlers), copy-on-write
-  `fork`, `execve` of a multi-threaded process with running threads, process groups,
+- **Signals, pipes, timers and process groups** (stage 4f, `signal.rs`, `pipe.rs`). A
+  signal is queued for a thread (`tgkill`, a fault) or for the process (`kill`, `SIGCHLD`,
+  `SIGALRM`, `SIGPIPE`) and taken by a thread that does not block it when that thread is
+  about to return to user mode: at the end of a syscall we are answering, when a parked
+  syscall is abandoned on its behalf (`EINTR`, or a transparent restart under `SA_RESTART`
+  for read/write/accept/wait4/futex; sleeps and polls always return `EINTR`), or, for a
+  thread that is running, after the kernel interrupts it (`ForeignInterrupt`, delivered as an
+  `INTERRUPT` message at the next timer tick). Delivery builds the Linux `rt_sigframe`
+  (ucontext with the saved registers and mask, siginfo, an fxsave area) on the thread's
+  stack or its `sigaltstack`, blocks the signal and `sa_mask` for the handler, and enters a
+  one-page trampoline mapped into every Linux process that saves the SSE/x87 state before
+  jumping to the handler and restores it before `rt_sigreturn`, which pops the frame back
+  into the registers and the mask. Per-thread masks (`rt_sigprocmask`), `rt_sigsuspend` and
+  `pause` (parked until a handler runs, the old mask restored afterwards), `rt_sigpending`,
+  `rt_sigtimedwait` (takes a pending signal as its result), `sigaltstack`, default actions
+  (terminate, or ignore for `SIGCHLD`/`SIGURG`/`SIGWINCH`/`SIGCONT`; stop signals are
+  dropped), `SA_RESETHAND`, `SA_NODEFER`, `SIG_IGN` of `SIGCHLD` (no zombies), `SIGSEGV`,
+  `SIGBUS`, `SIGILL` and `SIGFPE` from faults when a handler is installed (with `si_addr`).
+  `alarm`/`setitimer(ITIMER_REAL)` raise `SIGALRM` from the event thread's deadlines;
+  `timerfd_create/settime/gettime` give readable, pollable expiration counts. `pipe`/`pipe2`
+  are 64 KiB byte streams shared across `fork` (EOF when the last writer closes, `EPIPE`
+  plus `SIGPIPE` when the last reader has). Process groups and sessions (`setpgid`,
+  `getpgid`, `getpgrp`, `setsid`, `getsid`) make `kill(0)`, `kill(-pgid)`, `kill(-1)`,
+  `wait4(0)` and `wait4(-pgid)` work. `run busybox` runs a BusyBox shell script through
+  pipelines, `$(...)`, background jobs, `trap` and `kill`; nginx's master now reaps and
+  replaces workers, and `run nginx -s reload|quit|stop` from a second process signals the
+  master through the pid file on `/data`. Testing this found a scheduling trap in `linuxd`:
+  its task table is a spin lock held across IPC calls to `fsd`, `netd` and the console, and
+  the event thread spinning on it at the services' priority starved `fsd` for seconds while
+  the holder waited for an `fsd` write; contenders now yield instead of spinning.
+- **Not yet:** UDP and IPv6 sockets, copy-on-write `fork`, `execve` of a multi-threaded
+  process with running threads, stop/continue signals and job control, `signalfd`,
   `mmap` of `/data` files, `chdir` into `/data`, lazy page mapping, and migration of
-  foreign processes.
+  foreign processes. The gaps are listed with their designs in `out/design-review.md`
+  (Linux compatibility: next steps).
 
 Each Linux program ships as a `linux` package: the static binary built by `linux/build.sh`
 in the `prism-pkg` container (`cargo xtask linux`), its manifest with `abi = "linux"` and
 `rootfs = "<name>-rootfs.tar"`, and the archive. Scope for nginx was about sixty syscalls;
-`linuxd` answers 103. This is the gVisor / WSL1 approach and needs no hardware
+`linuxd` answers 147. This is the gVisor / WSL1 approach and needs no hardware
 virtualization.
 
 ### 4.3 Tier 3: MicroVMs (`vmmd`, Phase 3b)
@@ -610,14 +645,14 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   copy-on-write; a few milliseconds for nginx's 5 MiB), a process may create at most 256
   threads over its life (kernel thread indices are not reused) and 64 at a time, forked
   children are not `procd` processes (they are counted into their program's `ps` row and
-  die with it, but cannot be addressed or moved individually), no pipes/UDP/IPv6, signals
-  end a process or are dropped but handlers never run (so `kill` of a worker is abrupt and
-  nginx's master, parked in `sigsuspend`, never reaps or restarts workers), process groups
-  are not modelled, the private tree is a RAM copy of the package's rootfs archive (only
-  `/data` is shared and persistent), `mmap` is eager (no lazy faults), socket data crosses
-  `netd` in 936-byte IPC chunks (the bulk shared-frame path is still the open item from
-  3a), wall-clock time starts at a fixed 2026-10-31 epoch (no RTC), `EPOLLET` is emulated,
-  and foreign processes are pinned to the node that started them (`movable = false`).
+  die with it, but cannot be addressed or moved individually), no UDP/IPv6, a signal for a
+  running thread waits for the next timer tick (`ForeignInterrupt` is delivered from the
+  interrupt path, not with an IPI), stop/continue signals are dropped and there is no job
+  control, the private tree is a RAM copy of the package's rootfs archive (only `/data` is
+  shared and persistent), `mmap` is eager (no lazy faults), socket data crosses `netd` in
+  936-byte IPC chunks (the bulk shared-frame path is still the open item from 3a),
+  wall-clock time starts at a fixed 2026-10-31 epoch (no RTC), `EPOLLET` is emulated, and
+  foreign processes are pinned to the node that started them (`movable = false`).
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -740,6 +775,7 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
+| **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
 | **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
@@ -865,7 +901,10 @@ syscall redirection anyway.
 the `syscall` entry builds the same frame. The dispatcher returns the frame to resume, and
 returning a different thread's frame is the context switch.
 **Consequences.** One code path for interrupts, exceptions and syscalls; exits always use
-`iretq`.
+`iretq`. The frame holds the general registers only; the x87/SSE state is saved with
+`fxsave64` into a per-thread area when the scheduler switches threads and restored with
+`fxrstor64` before the next one runs (added in stage 4f, when signal handlers made the
+missing save visible).
 
 ### ADR-009: Development and first deployment target is a Proxmox VM on `piper`
 **Context.** Section 2.1 tiers. The house Proxmox host `piper` runs KVM with nested
@@ -943,6 +982,14 @@ cheaper. Threads needed two small kernel additions: `ThreadCreate` returns the t
 sets the child's full register set and fs base before the first instruction runs. The
 supervisor must preserve every register except rax on `REPLY_RETURN`: the first nginx run
 crashed in musl's `sysconf` when rdx was zeroed with the native two-value convention.
+Signals (stage 4f) needed one more kernel verb, `ForeignInterrupt`, so a signal can reach a
+thread that is not in a syscall: the kernel flags the thread and, at its next return to
+user mode from an interrupt, sends an `INTERRUPT` message instead; the supervisor answers
+with the registers of a signal frame or unchanged. Everything else about signals (queues,
+masks, frames, `sigreturn`, restarts, the SSE-saving trampoline page) is personality code.
+Building those frames exposed that the kernel never saved the FPU state across context
+switches; it now does (`fxsave64`/`fxrstor64` per thread), which every multi-threaded
+program needed anyway.
 
 ### ADR-016: Manifest-driven placement with fixed, hint and auto modes
 **Context.** Placement must be hintable or fixed per application, and every decision must

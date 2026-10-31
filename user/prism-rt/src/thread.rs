@@ -46,6 +46,12 @@ pub fn foreign_resume(thread: CapSlot) -> Result<()> {
     check(syscall1(Syscall::ForeignResume, thread as u64)).map(|_| ())
 }
 
+/// Make a running foreign thread call its supervisor (`INTERRUPT`) at its next return to
+/// user mode.
+pub fn foreign_interrupt(thread: CapSlot) -> Result<()> {
+    check(syscall1(Syscall::ForeignInterrupt, thread as u64)).map(|_| ())
+}
+
 pub fn process_freeze(process: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::ProcFreeze, process as u64))
 }

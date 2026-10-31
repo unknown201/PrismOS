@@ -1,5 +1,5 @@
-//! Processes and threads (spec Section 4.2): `clone` threads, `fork`, `execve`, `wait4`
-//! and `kill`.
+//! Processes and threads (spec Section 4.2): `clone` threads, `fork`, `execve`, `wait4`,
+//! `kill` and process groups.
 //!
 //! A Linux thread is another kernel thread of the same `FOREIGN_ABI` process: we create it
 //! suspended, load the parent's registers into it with `ForeignResume` and start it. A
@@ -17,8 +17,9 @@ use prism_abi::{CapSlot, ProcFlags, Rights, slots};
 use prism_rt::{cap, dprintln, ipc, mem, thread};
 
 use crate::linux::*;
+use crate::signal::{self, SigInfo};
 use crate::task::{Action, LThread, Regs, Task, Wait};
-use crate::{State, finish, loader, net, remote, sys};
+use crate::{State, loader, net, remote, sys, terminate};
 
 // clone(2)
 const CLONE_VM: u64 = 0x100;
@@ -32,20 +33,11 @@ const WNOHANG: u64 = 1;
 const E2BIG: i64 = 7;
 const ENOEXEC: i64 = 8;
 
-// signals
-pub const SIGKILL: i32 = 9;
-pub const SIGSEGV: i32 = 11;
-const SIGSTOP: u64 = 19;
-const SIGTSTP: u64 = 20;
-const SIGCHLD: u64 = 17;
-const SIGCONT: u64 = 18;
-const SIGURG: u64 = 23;
-const SIGWINCH: u64 = 28;
-const SIG_IGN: u64 = 1;
+pub const SIGKILL: i32 = signal::SIGKILL as i32;
 
 /// The syscalls handled here (they may touch more than the calling task).
 pub fn handles(nr: u64) -> bool {
-    matches!(nr, SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_EXECVE | SYS_WAIT4 | SYS_KILL | SYS_TGKILL)
+    matches!(nr, SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_EXECVE | SYS_WAIT4 | SYS_KILL | SYS_TGKILL | SYS_TKILL | SYS_SETPGID | SYS_GETPGID)
 }
 
 fn ret(r: Result<i64, i64>) -> Action {
@@ -60,16 +52,19 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
     let a = regs.args();
     st.tasks[slot].as_mut().unwrap().syscalls += 1;
     let act = match nr {
-        SYS_CLONE if a[0] & CLONE_VM != 0 && a[0] & CLONE_THREAD != 0 => ret(clone_thread(st, slot, regs, a)),
+        SYS_CLONE if a[0] & CLONE_VM != 0 && a[0] & CLONE_THREAD != 0 => ret(clone_thread(st, slot, ti, regs, a)),
         // fork, vfork and clone without a shared address space all copy the process.
-        SYS_CLONE | SYS_FORK | SYS_VFORK => ret(fork(st, slot, regs)),
+        SYS_CLONE | SYS_FORK | SYS_VFORK => ret(fork(st, slot, ti, regs)),
         SYS_EXECVE => execve(st.tasks[slot].as_mut().unwrap(), ti, regs, a),
         SYS_WAIT4 => wait4(st.tasks[slot].as_mut().unwrap(), a),
-        SYS_KILL => kill(st, slot, a[0] as i32 as i64, a[1]),
-        SYS_TGKILL => kill(st, slot, a[0] as i32 as i64, a[2]),
+        SYS_KILL => kill(st, slot, ti, a[0] as i32 as i64, a[1]),
+        SYS_TGKILL => tgkill(st, slot, ti, a[0] as i32 as i64, a[1] as i32 as i64, a[2]),
+        SYS_TKILL => tgkill(st, slot, ti, -1, a[0] as i32 as i64, a[1]),
+        SYS_SETPGID => ret(setpgid(st, slot, a[0] as i32 as i64, a[1] as i32 as i64)),
+        SYS_GETPGID => ret(getpgid(st, slot, a[0] as i32 as i64)),
         _ => Action::Ret(-ENOSYS),
     };
-    let t = st.tasks[slot].as_mut().unwrap();
+    let Some(t) = st.tasks[slot].as_mut() else { return act };
     if t.trace && (!matches!(act, Action::Park(_)) || t.threads.get(ti).is_some_and(|th| th.wait.is_none())) {
         let v = match &act {
             Action::Ret(v) => alloc::format!("{v}"),
@@ -107,7 +102,7 @@ fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
     thread::foreign_resume(tcap).map_err(|_| EAGAIN)
 }
 
-fn clone_thread(st: &mut State, slot: usize, regs: &Regs, a: [u64; 6]) -> Result<i64, i64> {
+fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]) -> Result<i64, i64> {
     let (flags, stack, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
     let t = st.tasks[slot].as_mut().unwrap();
     if stack == 0 || !t.mm.check(stack - 8, 8) {
@@ -133,14 +128,9 @@ fn clone_thread(st: &mut State, slot: usize, regs: &Regs, a: [u64; 6]) -> Result
     if flags & CLONE_CHILD_SETTID != 0 {
         t.mm.write_u32(ctid, tid)?;
     }
-    t.threads.push(LThread {
-        index,
-        tid,
-        cap: tcap,
-        clear_child_tid: if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 },
-        wait: None,
-        regs: Regs::default(),
-    });
+    let mut th = LThread::new(index, tid, tcap, t.threads[ti].sigmask);
+    th.clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
+    t.threads.push(th);
     st.next_pid += 1;
     thread::start(tcap).map_err(|_| EAGAIN)?;
     Ok(tid as i64)
@@ -159,12 +149,12 @@ pub fn thread_exit(t: &mut Task, ti: usize) {
 
 // --- fork ---------------------------------------------------------------------------------------
 
-fn fork(st: &mut State, slot: usize, regs: &Regs) -> Result<i64, i64> {
+fn fork(st: &mut State, slot: usize, ti: usize, regs: &Regs) -> Result<i64, i64> {
     let new_slot = st.tasks.iter().position(|t| t.is_none()).ok_or(EAGAIN)?;
     let pid = st.next_pid;
     let parent = st.tasks[slot].as_mut().unwrap();
     let process = thread::process_create(ProcFlags::FOREIGN_ABI).map_err(|_| EAGAIN)?;
-    let child = match make_child(parent, new_slot, pid, process, regs) {
+    let child = match make_child(parent, new_slot, pid, ti, process, regs) {
         Ok(c) => c,
         Err(e) => {
             let _ = thread::process_destroy(process);
@@ -173,14 +163,14 @@ fn fork(st: &mut State, slot: usize, regs: &Regs) -> Result<i64, i64> {
         }
     };
     st.next_pid += 1;
-    parent.children.push(pid);
+    parent.children.push((pid, child.pgid));
     let tcap = child.threads[0].cap;
     st.tasks[new_slot] = Some(child);
     thread::start(tcap).map_err(|_| EAGAIN)?;
     Ok(pid as i64)
 }
 
-fn make_child(parent: &mut Task, slot: usize, pid: u32, process: CapSlot, regs: &Regs) -> Result<Task, i64> {
+fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
     thread::process_set_supervisor(process, slots::ARG0).map_err(|_| EAGAIN)?;
     let kpid = thread::process_kernel_pid(process).map_err(|_| EAGAIN)?;
@@ -196,10 +186,15 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, process: CapSlot, regs: 
     let mut child_regs = *regs;
     child_regs.0[R_RAX] = 0;
     load_registers(tcap, &child_regs)?;
+    // The child's one thread is the forking thread: same mask and alternate stack.
+    let mut th = LThread::new(index, pid, tcap, parent.threads[ti].sigmask);
+    th.altstack = parent.threads[ti].altstack;
     Ok(Task {
         kpid,
         pid,
         ppid: parent.pid,
+        pgid: parent.pgid,
+        sid: parent.sid,
         name: parent.name.clone(),
         process,
         console,
@@ -208,12 +203,14 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, process: CapSlot, regs: 
         fds: parent.fork_fds(),
         cwd: parent.cwd,
         umask: parent.umask,
-        threads: alloc::vec![LThread { index, tid: pid, cap: tcap, clear_child_tid: 0, wait: None, regs: Regs::default() }],
+        threads: alloc::vec![th],
         exited: false,
         exit_code: 0,
         exit_signal: 0,
-        sigmask: parent.sigmask,
         sigactions: parent.sigactions.clone(),
+        pending: Vec::new(),
+        itimer: Default::default(), // interval timers are not inherited
+        timerfds: parent.timerfds.clone(),
         sockets: net::fork_sockets(&parent.sockets),
         epolls: parent.epolls.clone(),
         eventfds: parent.eventfds.clone(),
@@ -226,14 +223,20 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, process: CapSlot, regs: 
     })
 }
 
-// --- wait4 and kill ---------------------------------------------------------------------------
+// --- wait4 ----------------------------------------------------------------------------------------
 
 pub fn wait4(t: &mut Task, a: [u64; 6]) -> Action {
     let (pid, status, options, rusage) = (a[0] as i32 as i64, a[1], a[2], a[3]);
-    // pid 0 and pid < -1 select process groups, which are not modelled: any child.
-    let wanted = |c: u32| pid <= 0 || c as i64 == pid;
-    if let Some(i) = t.zombies.iter().position(|z| wanted(z.0)) {
-        let (zpid, st) = t.zombies.remove(i);
+    // pid > 0: that child; -1: any; 0: our process group; < -1: that process group.
+    let own = t.pgid;
+    let wanted = move |c: u32, pg: u32| match pid {
+        -1 => true,
+        0 => pg == own,
+        p if p > 0 => c as i64 == p,
+        p => pg as i64 == -p,
+    };
+    if let Some(i) = t.zombies.iter().position(|z| wanted(z.0, z.1)) {
+        let (zpid, _, st) = t.zombies.remove(i);
         if status != 0
             && let Err(e) = t.mm.write_u32(status, st as u32)
         {
@@ -246,7 +249,7 @@ pub fn wait4(t: &mut Task, a: [u64; 6]) -> Action {
         }
         return Action::Ret(zpid as i64);
     }
-    if !t.children.iter().any(|&c| wanted(c)) {
+    if !t.children.iter().any(|&(c, pg)| wanted(c, pg)) {
         return Action::Ret(-ECHILD);
     }
     if options & WNOHANG != 0 {
@@ -255,39 +258,127 @@ pub fn wait4(t: &mut Task, a: [u64; 6]) -> Action {
     Action::Park(Wait::Child)
 }
 
-/// `kill`/`tgkill`: signals are not delivered yet (spec 5.5), so a terminating signal ends the
-/// target; signals ignored by default are dropped.
-fn kill(st: &mut State, slot: usize, pid: i64, sig: u64) -> Action {
-    if pid <= 0 {
-        return Action::Ret(0); // process groups: not modelled
+// --- signals between processes ---------------------------------------------------------------------
+
+/// Send `sig` to the task in `target` from the caller in `slot` (thread `ti`). The caller's
+/// own process ending is reported through `Action::Kill` so its reply ends the thread.
+fn signal_task(st: &mut State, slot: usize, ti: usize, target: usize, thread: Option<usize>, sig: u64, info: SigInfo) -> Option<Action> {
+    let tt = st.tasks[target].as_mut()?;
+    match signal::send(tt, thread, sig, info) {
+        signal::Outcome::Done => None,
+        signal::Outcome::Terminate(sig) => {
+            if target == slot {
+                tt.exited = true;
+                tt.exit_signal = sig as i32;
+                let _ = ti;
+                Some(Action::Kill)
+            } else {
+                terminate(st, target, sig);
+                None
+            }
+        }
     }
-    let Some(target) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid as i64 == pid)) else {
+}
+
+/// kill(2): pid > 0 one process, 0 the caller's process group, -1 every process but the
+/// caller, < -1 that process group.
+fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
+    if sig >= NSIG as u64 {
+        return Action::Ret(-EINVAL);
+    }
+    let me = st.tasks[slot].as_ref().unwrap();
+    let (my_pid, my_pgid) = (me.pid, me.pgid);
+    let targets: Vec<usize> = (0..st.tasks.len())
+        .filter(|&i| {
+            st.tasks[i].as_ref().is_some_and(|t| match pid {
+                p if p > 0 => t.pid as i64 == p,
+                0 => t.pgid == my_pgid,
+                -1 => t.pid != my_pid,
+                p => t.pgid as i64 == -p,
+            })
+        })
+        .collect();
+    if targets.is_empty() {
+        return Action::Ret(-ESRCH);
+    }
+    if sig == 0 {
+        return Action::Ret(0);
+    }
+    let info = SigInfo { code: signal::SI_USER, pid: my_pid, status: 0, addr: 0 };
+    let mut act = Action::Ret(0);
+    // Ourselves last, so the others are signalled even when we end.
+    for target in targets.iter().filter(|&&t| t != slot).chain(targets.iter().filter(|&&t| t == slot)) {
+        if let Some(a) = signal_task(st, slot, ti, *target, None, sig, info) {
+            act = a;
+        }
+    }
+    act
+}
+
+/// tgkill(tgid, tid, sig) and tkill(tid, sig) (tgid -1): a signal for one thread.
+fn tgkill(st: &mut State, slot: usize, ti: usize, tgid: i64, tid: i64, sig: u64) -> Action {
+    if sig >= NSIG as u64 || tid <= 0 {
+        return Action::Ret(-EINVAL);
+    }
+    let my_pid = st.tasks[slot].as_ref().unwrap().pid;
+    let Some((target, th)) = (0..st.tasks.len()).find_map(|i| {
+        let t = st.tasks[i].as_ref()?;
+        if tgid > 0 && t.pid as i64 != tgid {
+            return None;
+        }
+        t.thread_by_tid(tid as u32).map(|th| (i, th))
+    }) else {
         return Action::Ret(-ESRCH);
     };
     if sig == 0 {
         return Action::Ret(0);
     }
-    if sig >= NSIG as u64 {
-        return Action::Ret(-EINVAL);
+    let info = SigInfo { code: signal::SI_TKILL, pid: my_pid, status: 0, addr: 0 };
+    signal_task(st, slot, ti, target, Some(th), sig, info).unwrap_or(Action::Ret(0))
+}
+
+// --- process groups ----------------------------------------------------------------------------------
+
+fn setpgid(st: &mut State, slot: usize, pid: i64, pgid: i64) -> Result<i64, i64> {
+    if pgid < 0 {
+        return Err(EINVAL);
     }
-    let tt = st.tasks[target].as_mut().unwrap();
-    let handler = tt.sigactions[sig as usize][0];
-    let ignored_by_default = matches!(sig, SIGCHLD | SIGCONT | SIGURG | SIGWINCH | SIGSTOP | SIGTSTP);
-    if handler == SIG_IGN || (handler == 0 && ignored_by_default) {
-        return Action::Ret(0);
+    let my_pid = st.tasks[slot].as_ref().unwrap().pid;
+    let pid = if pid == 0 { my_pid as i64 } else { pid };
+    let pgid = if pgid == 0 { pid } else { pgid };
+    let target = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid as i64 == pid)).ok_or(ESRCH)?;
+    let tt = st.tasks[target].as_ref().unwrap();
+    // Only ourselves or a child of ours (one that has not called exec is the POSIX rule; we
+    // do not track that).
+    if tt.pid != my_pid && tt.ppid != my_pid {
+        return Err(ESRCH);
     }
-    if handler > SIG_IGN && sig != SIGKILL as u64 {
-        dprintln!("linuxd: {} pid {pid}: signal {sig} has a handler, which cannot run yet; the process ends", tt.name);
+    if tt.pid == tt.sid {
+        return Err(EPERM); // a session leader
     }
-    tt.exited = true;
-    tt.exit_signal = sig as i32;
-    if target == slot {
-        // Ourselves: the caller's Kill reply ends the thread and `finish` takes the rest.
-        return Action::Kill;
+    let sid = tt.sid;
+    // The group must exist in this session (or be a new one named after the process).
+    if pgid != pid && !st.tasks.iter().flatten().any(|t| t.pgid as i64 == pgid && t.sid == sid) {
+        return Err(EPERM);
     }
-    let _ = thread::process_destroy(tt.process);
-    finish(st, target, "signalled");
-    Action::Ret(0)
+    let (tpid, ppid) = {
+        let tt = st.tasks[target].as_mut().unwrap();
+        tt.pgid = pgid as u32;
+        (tt.pid, tt.ppid)
+    };
+    if let Some(p) = st.tasks.iter_mut().flatten().find(|p| p.pid == ppid)
+        && let Some(c) = p.children.iter_mut().find(|c| c.0 == tpid)
+    {
+        c.1 = pgid as u32;
+    }
+    Ok(0)
+}
+
+fn getpgid(st: &State, slot: usize, pid: i64) -> Result<i64, i64> {
+    if pid == 0 {
+        return Ok(st.tasks[slot].as_ref().unwrap().pgid as i64);
+    }
+    st.tasks.iter().flatten().find(|t| t.pid as i64 == pid).map(|t| t.pgid as i64).ok_or(ESRCH)
 }
 
 // --- execve -------------------------------------------------------------------------------------
@@ -383,11 +474,14 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
             let _ = sys::close(t, fd as u64);
         }
     }
+    // Handlers reset to the default, ignored signals stay ignored, the mask and pending
+    // signals survive, the alternate stack does not (as on Linux).
     for s in t.sigactions.iter_mut() {
-        if s[0] > SIG_IGN {
+        if s[0] > signal::SIG_IGN {
             *s = [0; 4];
         }
     }
+    t.threads[ti].altstack = (0, 0, true);
     t.name = argv.first().cloned().unwrap_or(path);
     t.threads[ti].clear_child_tid = 0;
     *regs = Regs::default();

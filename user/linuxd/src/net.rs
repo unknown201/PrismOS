@@ -211,11 +211,14 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
         FdKind::Socket(si) => {
             let Some(Some(s)) = t.sockets.get(*si) else { return EPOLLERR | EPOLLHUP };
             match s.state {
-                SockState::Listening(h) => match info(h) {
-                    Some(i) if i[0] & net::READY_RECV != 0 => EPOLLIN,
-                    Some(_) => 0,
-                    None => EPOLLERR,
-                },
+                SockState::Listening(h) => {
+                    let i = info(h);
+                    match i {
+                        Some(i) if i[0] & net::READY_RECV != 0 => EPOLLIN,
+                        Some(_) => 0,
+                        None => EPOLLERR,
+                    }
+                }
                 SockState::Connected(h) => match info(h) {
                     Some(i) => {
                         let bits = i[0];
@@ -246,6 +249,14 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
         FdKind::Node(_) | FdKind::Dir(_) | FdKind::Remote(_) | FdKind::RemoteDir(_) => EPOLLIN | EPOLLOUT,
         FdKind::EventFd(e) => EPOLLOUT | if t.eventfds.get(*e).copied().unwrap_or(0) > 0 { EPOLLIN } else { 0 },
         FdKind::Local(p, e) => crate::local::ready(*p, *e),
+        FdKind::Pipe(p, e) => crate::pipe::ready(*p, *e),
+        FdKind::TimerFd(i) => {
+            if t.timerfds.get(*i).is_some_and(|tf| tf.expirations > 0) {
+                EPOLLIN
+            } else {
+                0
+            }
+        }
         FdKind::Epoll(_) => 0,
     }
 }

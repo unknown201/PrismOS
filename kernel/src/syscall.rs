@@ -336,6 +336,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             crate::foreign::resume(cur, &t)?;
             ok(0)
         }
+        Syscall::ForeignInterrupt => {
+            let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;
+            if !t.is_foreign() {
+                return Err(Error::InvalidArgument);
+            }
+            t.interrupt_pending.store(true, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
         Syscall::ThreadSetPriority => {
             let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;
             if b > prism_abi::PRIORITY_MAX {
@@ -558,6 +566,8 @@ pub fn create_thread(
         reply_to: spin::Mutex::new(None),
         blocked_on: spin::Mutex::new(None),
         wants_reply: spin::Mutex::new(false),
+        interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fpu: crate::obj::FpuArea::initial(),
     });
     process.threads.lock().push(Arc::downgrade(&t));
     process.live_threads.fetch_add(1, Ordering::Relaxed);

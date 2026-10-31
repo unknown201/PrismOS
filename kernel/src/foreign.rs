@@ -39,6 +39,8 @@ fn fill_registers(t: &Thread, frame: &TrapFrame, label: u64) -> bool {
     buf.data[R_R14] = frame.r14;
     buf.data[R_R15] = frame.r15;
     buf.data[R_FS_BASE] = t.fs_base.load(Ordering::Relaxed);
+    buf.data[R_RCX] = frame.rcx;
+    buf.data[R_R11] = frame.r11;
     buf.len = R_COUNT as u32;
     true
 }
@@ -61,14 +63,39 @@ fn call_supervisor(t: &Arc<Thread>) -> bool {
 
 /// A redirected syscall from the current (foreign) thread.
 pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
+    // The supervisor sees the thread now; a requested interrupt is moot.
+    t.interrupt_pending.store(false, Ordering::Relaxed);
     if !fill_registers(t, frame, SYSCALL) || !call_supervisor(t) {
         crate::kprintln!("{}: foreign syscall {} with no supervisor; thread killed", t.name(), frame.rax);
         sched::exit_current();
     }
 }
 
+/// `ForeignInterrupt` was requested and the current (foreign) thread is about to return to
+/// user mode from an interrupt: call the supervisor with its registers instead.
+pub fn on_interrupt(t: &Arc<Thread>, frame: &mut TrapFrame) {
+    if !fill_registers(t, frame, INTERRUPT) || !call_supervisor(t) {
+        t.interrupt_pending.store(false, Ordering::Relaxed);
+    }
+}
+
+/// Deliver a pending `ForeignInterrupt` if `frame` returns the current thread to user mode.
+pub fn check_interrupt(frame: &mut TrapFrame) {
+    if !frame.from_user() {
+        return;
+    }
+    if let Some(cur) = sched::current()
+        && cur.is_foreign()
+        && cur.state() == ThreadState::Running
+        && cur.interrupt_pending.swap(false, Ordering::Relaxed)
+    {
+        on_interrupt(&cur, frame);
+    }
+}
+
 /// A fault in the current (foreign) thread. Returns true when it was delivered.
 pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
+    t.interrupt_pending.store(false, Ordering::Relaxed);
     if !fill_registers(t, frame, FAULT) {
         return false;
     }
@@ -104,6 +131,8 @@ pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
 
 /// The supervisor replied to `t`'s message: load the result and let it run.
 pub fn on_reply(t: &Arc<Thread>) {
+    // Whatever was pending, the supervisor has just decided what the thread does next.
+    t.interrupt_pending.store(false, Ordering::Relaxed);
     let Some(buf) = t.ipc_buffer() else {
         sched::kill_thread(t);
         return;
@@ -135,6 +164,10 @@ pub fn on_reply(t: &Arc<Thread>) {
             f.r13 = buf.data[R_R13];
             f.r14 = buf.data[R_R14];
             f.r15 = buf.data[R_R15];
+            if buf.len as usize > R_R11 {
+                f.rcx = buf.data[R_RCX];
+                f.r11 = buf.data[R_R11];
+            }
             drop(s);
             t.fs_base.store(buf.data[R_FS_BASE], Ordering::Relaxed);
             if t.state() == ThreadState::BlockedReply {

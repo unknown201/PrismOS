@@ -120,6 +120,9 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
             apic::end_of_interrupt();
         }
     }
+    if frame.vector >= 32 {
+        crate::foreign::check_interrupt(frame);
+    }
     crate::sched::finish(frame)
 }
 
