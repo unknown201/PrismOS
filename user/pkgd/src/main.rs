@@ -265,6 +265,9 @@ mod store {
     const REF_SECTORS: u64 = 32;
     const DATA_START: u64 = REF_LBA + REF_SECTORS;
 
+    /// (name, version, kind, digest, installed)
+    pub type RefEntry = (String, String, String, String, bool);
+
     pub struct Record {
         pub name: String,
         pub version: String,
@@ -412,7 +415,7 @@ mod store {
         }
 
         /// Every ref: (name, version, kind, digest, installed).
-        pub fn refs(&self) -> Result<Vec<(String, String, String, String, bool)>, String> {
+        pub fn refs(&self) -> Result<Vec<RefEntry>, String> {
             let mut out = Vec::new();
             for i in 0..REFS {
                 let sec = read(REF_LBA + (i / 4) as u64)?;

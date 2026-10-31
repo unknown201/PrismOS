@@ -62,6 +62,7 @@ fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String,
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], services: &[(String, PathBuf)], kernel: &Path, manifests: &[&str], node: &super::Node) {
     let version = format!("0.1.0-{build}");
     let manifests_dir = root.join("user").join("manifests");
