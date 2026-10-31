@@ -19,9 +19,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
+/// Shell commands, built from the `prism-commands` package (one binary each).
+const COMMANDS: &[&str] = &["help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
-const PACKAGED_PROGRAMS: &[&str] = &["hello"];
+const PACKAGED_PROGRAMS: &[&str] = &["hello", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 
@@ -164,9 +166,10 @@ fn build_id(root: &Path) -> String {
 
 fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
     let mut c = cargo();
+    let package = if COMMANDS.contains(&pkg) { "prism-commands" } else { pkg };
     c.current_dir(root)
         .env("PRISM_BUILD", build_id(root))
-        .args(["build", "--package", pkg, "--target", TARGET]);
+        .args(["build", "--package", package, "--bin", pkg, "--target", TARGET]);
     if opts.release {
         c.arg("--release");
     }

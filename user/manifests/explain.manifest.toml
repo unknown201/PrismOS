@@ -1,0 +1,4 @@
+[program]
+name = "explain"
+kind = "command"
+services = ["procd"]

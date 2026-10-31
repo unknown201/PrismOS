@@ -134,6 +134,7 @@ fn main(_arg: u64) {
             Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
             Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
             Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+            Grant(net_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: procd started (process cap {procd})");

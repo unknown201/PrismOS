@@ -519,6 +519,9 @@ pub mod pkg {
     pub const FILE: u64 = 6;
     /// Reply bytes: repository address and the installed set.
     pub const INFO: u64 = 7;
+    /// Request bytes: `ls` (objects as /cas/objects/xx/yyyy paths), `refs` (name@version ->
+    /// digest), or `verify` (re-hash every object). Reply bytes: text.
+    pub const CAS: u64 = 8;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

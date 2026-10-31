@@ -1,0 +1,153 @@
+[package]
+name = "prism-commands"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The shell's commands, one program each"
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+
+[[bin]]
+name = "help"
+path = "src/bin/help.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "echo"
+path = "src/bin/echo.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "uptime"
+path = "src/bin/uptime.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "caps"
+path = "src/bin/caps.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "net"
+path = "src/bin/net.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "nodes"
+path = "src/bin/nodes.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ping"
+path = "src/bin/ping.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "hostname"
+path = "src/bin/hostname.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "services"
+path = "src/bin/services.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "say"
+path = "src/bin/say.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "run"
+path = "src/bin/run.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "ps"
+path = "src/bin/ps.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "kill"
+path = "src/bin/kill.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "where"
+path = "src/bin/where.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "top"
+path = "src/bin/top.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "explain"
+path = "src/bin/explain.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "feature"
+path = "src/bin/feature.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "pkg"
+path = "src/bin/pkg.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "clear"
+path = "src/bin/clear.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "yield"
+path = "src/bin/yield.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "fault"
+path = "src/bin/fault.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "panic"
+path = "src/bin/panic.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "cas"
+path = "src/bin/cas.rs"
+test = false
+bench = false

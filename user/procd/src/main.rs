@@ -35,6 +35,27 @@ prism_rt::entry!(main);
 const FABRIC: CapSlot = slots::ARG1;
 const LOCAL_CONSOLE: CapSlot = slots::ARG2;
 const PKGD: CapSlot = slots::ARG3;
+const NET: CapSlot = slots::ARG4;
+
+/// Capability grants for a component's declared services, in the shell's slot layout:
+/// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
+fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
+    let mut g = alloc::vec![
+        loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+        loader::Grant(console, slots::ARG0, Rights::SEND | Rights::GRANT),
+    ];
+    for s in services {
+        let (src, dst) = match s.as_str() {
+            "net" => (NET, slots::ARG1),
+            "fabric" => (FABRIC, slots::ARG2),
+            "procd" => (slots::ARG0, slots::ARG3),
+            "pkgd" => (PKGD, slots::ARG4),
+            _ => continue,
+        };
+        g.push(loader::Grant(src, dst, Rights::SEND | Rights::GRANT));
+    }
+    g
+}
 
 /// A file by name: an installed package's copy wins over the ramdisk's.
 fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
@@ -73,6 +94,8 @@ struct Proc {
     history: Vec<String>,
     /// Consecutive windows in which another node scored better by more than the margin.
     votes: u32,
+    /// Shell commands: no start/exit lines in the kernel log.
+    quiet: bool,
 }
 
 /// An inbound migration being assembled.
@@ -237,7 +260,8 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
     r.caps().first().map(|&c| (c, true))
 }
 
-fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool) -> Result<u64, String> {
+#[allow(clippy::too_many_arguments)]
+fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool) -> Result<u64, String> {
     let node = TABLE.lock().node.clone();
     let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
     let fb = *FB.lock();
@@ -249,10 +273,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             args,
             node: &node,
             framebuffer: fb,
-            grants: &[
-                loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-                loader::Grant(con, slots::ARG0, Rights::SEND | Rights::GRANT),
-            ],
+            grants: &service_grants(services, con),
             priority,
         },
     );
@@ -276,13 +297,16 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         console_ref: String::from(console_ref),
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
         votes: 0,
+        quiet,
     });
-    dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
+    if !quiet {
+        dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
+    }
     Ok(pid)
 }
 
 #[allow(clippy::too_many_arguments)] // a SpawnRequest struct comes with the next refactor
-fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool) -> Result<u64, String> {
+fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String]) -> Result<u64, String> {
     let target = alloc::format!("procd@{node}");
     let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
     if r.label() != 0 {
@@ -290,7 +314,7 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
     let ep = *r.caps().first().ok_or("lookup returned no cap")?;
     let (program, component) = label.split_once('/').unwrap_or((label, label));
-    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0{}\0", movable as u8);
+    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0{}\0{}\0", movable as u8, services.join(","));
     let res = ipc::Message::new(procd::SPAWN).bytes(blob.as_bytes()).call(ep);
     let _ = cap::delete(ep);
     let r = res.map_err(|e| alloc::format!("{e:?}"))?;
@@ -355,10 +379,11 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64,
         let (node, reason) = place(c, hint, &nodes, &placed)?;
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
+        let quiet = manifest.kind == "command";
         let pid = if node == my_node {
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable)?
+            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services, quiet)?
         } else {
-            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable)?
+            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services)?
         };
         match placed.iter_mut().find(|(n, _)| *n == node) {
             Some((_, k)) => *k += 1,
@@ -384,7 +409,9 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 && threads == 0
             {
                 p.state = procd::STATE_EXITED;
-                dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
+                if !p.quiet {
+                    dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
+                }
                 notify_watchers(p);
             }
         }
@@ -453,22 +480,26 @@ fn serve(ep: CapSlot) -> ! {
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (binary, args, console_ref, program, component, reason, prio, mov) =
-                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let (binary, args, console_ref, program, component, reason, prio, mov, svcs) =
+                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let label = if program == component { program.to_string() } else { alloc::format!("{program}/{component}") };
                 let priority: u64 = prio.parse().unwrap_or(8);
                 let movable = mov != "0";
+                let services: Vec<String> = svcs.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
                 let (binary, args, console_ref, reason) = (binary.to_string(), args.to_string(), console_ref.to_string(), reason.to_string());
-                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable) {
+                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable, &services, false) {
                     Ok(pid) => ipc::Message::new(0).word(pid),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             procd::LIST => {
-                let t = TABLE.lock();
-                let mut m = ipc::Message::new(0).word(t.procs.len().min(8) as u64);
+                let mut t = TABLE.lock();
+                // Finished shell commands are not worth a row.
+                t.procs.retain(|p| !(p.quiet && p.state != procd::STATE_RUNNING));
+                let listed: Vec<&Proc> = t.procs.iter().rev().take(8).collect();
+                let mut m = ipc::Message::new(0).word(listed.len() as u64);
                 let mut names: Vec<u8> = Vec::new();
-                for p in t.procs.iter().rev().take(8) {
+                for p in listed {
                     let threads = thread::process_info(p.cap).map(|(th, _)| th).unwrap_or(0);
                     let cpu_ms = thread::process_stats(p.cap).map(|(us, _)| us / 1000).unwrap_or(0);
                     m = m.word(p.pid).word(p.state).word(threads).word(cpu_ms);
@@ -512,6 +543,9 @@ fn serve(ep: CapSlot) -> ! {
                         let mut t = TABLE.lock();
                         match t.procs.iter_mut().find(|p| p.pid == pid) {
                             Some(p) => {
+                                if p.state != procd::STATE_RUNNING {
+                                    let _ = ipc::signal(ntf, bits);
+                                }
                                 p.watchers.push((ntf, bits));
                                 ipc::Message::new(0)
                             }
@@ -651,6 +685,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             console_ref: tr.console_ref.clone(),
             history,
             votes: 0,
+            quiet: false,
         });
         dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads)", tr.label, tr.total);
         Ok(pid)
@@ -669,6 +704,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
         let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
         (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone())
     };
+    let _ = &history;
     let t0 = sys::uptime_us();
     thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
     let attempt = (|| {

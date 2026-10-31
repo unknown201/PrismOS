@@ -1,0 +1,4 @@
+[program]
+name = "ping"
+kind = "command"
+services = ["fabric"]

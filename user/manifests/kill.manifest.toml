@@ -1,0 +1,4 @@
+[program]
+name = "kill"
+kind = "command"
+services = ["fabric", "procd"]

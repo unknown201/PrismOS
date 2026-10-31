@@ -1,0 +1,4 @@
+[program]
+name = "where"
+kind = "command"
+services = ["fabric", "procd"]

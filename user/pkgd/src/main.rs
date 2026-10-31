@@ -62,14 +62,21 @@ static STATE: Mutex<State> = Mutex::new(State {
     store: None,
 });
 
-/// The on-disk store (spec Section 5.6), over `blkd`'s sector service.
+/// The content-addressed store (spec Sections 5.4 and 5.6) over `blkd`'s sector service.
 ///
-/// Sector 0: superblock `PRSMSTR1`, version u32, entries u32, next_free u64, capacity u64.
-/// Sectors 1..=16: 64 directory entries of 128 bytes:
-///   flags u8 (1 = used), name_len u8, ver_len u8, kind u8, size u32, start_lba u64,
-///   digest [u8; 32], name [u8; 40], version [u8; 32], reserved [u8; 8].
-/// Data from sector 17: whole package archives, sector aligned. Space is not reclaimed on
-/// remove (a compaction pass is a follow-up).
+/// Every stored thing is an *object* named by its BLAKE3 digest, exactly as `/cas/objects/
+/// e3/b0c4...` in the spec; identical content is stored once. *Refs* give objects human
+/// names: `name@version -> digest`, with the installed flag. An object is re-hashed when it
+/// is read back, and a mismatch is a security violation: the ref is refused, not loaded.
+///
+/// Layout, 512-byte sectors:
+///   0        superblock: `PRSMCAS1`, version u32, objects u32, refs u32, next_free u64,
+///            capacity u64
+///   1..=32   object table, 256 entries of 64 bytes: flags u8, kind u8, pad u16, size u32,
+///            start_lba u64, digest [u8; 32], reserved [u8; 16]
+///   33..=64  ref table, 128 entries of 128 bytes: flags u8, name_len u8, ver_len u8,
+///            kind u8, digest [u8; 32], name [u8; 40], version [u8; 32], reserved [u8; 20]
+///   65..     object data, sector aligned. Unreferenced objects stay until `cas gc` exists.
 mod store {
     use alloc::string::String;
     use alloc::vec::Vec;
@@ -79,11 +86,16 @@ mod store {
 
     use super::BLK;
 
-    const MAGIC: &[u8; 8] = b"PRSMSTR1";
-    const ENTRIES: usize = 64;
-    const ENTRY: usize = 128;
-    const DIR_SECTORS: u64 = 16;
-    const DATA_START: u64 = 1 + DIR_SECTORS;
+    const MAGIC: &[u8; 8] = b"PRSMCAS1";
+    const OBJECTS: usize = 256;
+    const OBJ_ENTRY: usize = 64;
+    const OBJ_LBA: u64 = 1;
+    const OBJ_SECTORS: u64 = 32;
+    const REFS: usize = 128;
+    const REF_ENTRY: usize = 128;
+    const REF_LBA: u64 = OBJ_LBA + OBJ_SECTORS;
+    const REF_SECTORS: u64 = 32;
+    const DATA_START: u64 = REF_LBA + REF_SECTORS;
 
     pub struct Record {
         pub name: String,
@@ -91,6 +103,13 @@ mod store {
         pub kind: String,
         pub digest: String,
         pub archive: Vec<u8>,
+    }
+
+    #[derive(Clone)]
+    pub struct ObjectInfo {
+        pub digest: String,
+        pub size: u32,
+        pub start_lba: u64,
     }
 
     pub struct Store {
@@ -118,7 +137,7 @@ mod store {
         Ok(())
     }
 
-    fn hex_to_bytes(h: &str) -> [u8; 32] {
+    pub fn hex_to_bytes(h: &str) -> [u8; 32] {
         let mut out = [0u8; 32];
         for (i, pair) in h.as_bytes().chunks(2).take(32).enumerate() {
             let s = core::str::from_utf8(pair).unwrap_or("00");
@@ -127,7 +146,7 @@ mod store {
         out
     }
 
-    fn bytes_to_hex(b: &[u8]) -> String {
+    pub fn bytes_to_hex(b: &[u8]) -> String {
         let mut s = String::with_capacity(b.len() * 2);
         for x in b {
             s.push_str(&alloc::format!("{x:02x}"));
@@ -135,9 +154,23 @@ mod store {
         s
     }
 
+    /// `/cas/objects/<2 hex>/<62 hex>`, the spec's path form of a digest.
+    pub fn object_path(digest: &str) -> String {
+        if digest.len() >= 2 { alloc::format!("/cas/objects/{}/{}", &digest[..2], &digest[2..]) } else { String::from("/cas/objects/?") }
+    }
+
+    fn read_data(start: u64, size: usize) -> Result<Vec<u8>, String> {
+        let mut data = Vec::with_capacity(size);
+        for s in 0..(size as u64).div_ceil(512) {
+            data.extend_from_slice(&read(start + s)?);
+        }
+        data.truncate(size);
+        Ok(data)
+    }
+
     impl Store {
         /// Open the store, formatting it when the superblock is missing. Returns the
-        /// store and every record it holds.
+        /// store and every installed ref whose object verifies.
         pub fn open() -> Result<(Store, Vec<Record>), String> {
             let info = ipc::Message::new(blk::INFO).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
             let sectors = info.word(0);
@@ -150,33 +183,24 @@ mod store {
                 st.format()?;
                 return Ok((st, Vec::new()));
             }
-            st.next_free = u64::from_le_bytes(sb[16..24].try_into().unwrap()).max(DATA_START);
+            st.next_free = u64::from_le_bytes(sb[20..28].try_into().unwrap()).max(DATA_START);
+            let objects = st.objects()?;
             let mut records = Vec::new();
-            for i in 0..ENTRIES {
-                let sec = read(1 + (i / 4) as u64)?;
-                let e = &sec[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
-                if e[0] & 1 == 0 {
+            for (name, version, kind, digest, installed) in st.refs()? {
+                if !installed {
                     continue;
                 }
-                let name_len = (e[1] as usize).min(40);
-                let ver_len = (e[2] as usize).min(32);
-                let kind = match e[3] {
-                    1 => "program",
-                    2 => "manifest",
-                    _ => "other",
+                let Some(obj) = objects.iter().find(|o| o.digest == digest) else {
+                    super::dprintln!("cas: ref {name}@{version} points at a missing object {}..", &digest[..12]);
+                    continue;
                 };
-                let size = u32::from_le_bytes(e[4..8].try_into().unwrap()) as usize;
-                let start = u64::from_le_bytes(e[8..16].try_into().unwrap());
-                let digest = bytes_to_hex(&e[16..48]);
-                let name = String::from(core::str::from_utf8(&e[48..48 + name_len]).unwrap_or("?"));
-                let version = String::from(core::str::from_utf8(&e[88..88 + ver_len]).unwrap_or("?"));
-                let mut archive = Vec::with_capacity(size);
-                let nsec = (size as u64).div_ceil(512);
-                for s in 0..nsec {
-                    archive.extend_from_slice(&read(start + s)?);
+                let archive = read_data(obj.start_lba, obj.size as usize)?;
+                let actual = bytes_to_hex(blake3::hash(&archive).as_bytes());
+                if actual != digest {
+                    super::dprintln!("cas: SECURITY VIOLATION: object {} does not hash to its name ({}..); ref {name}@{version} refused", object_path(&digest), &actual[..12]);
+                    continue;
                 }
-                archive.truncate(size);
-                records.push(Record { name, version, kind: String::from(kind), digest, archive });
+                records.push(Record { name, version, kind, digest, archive });
             }
             Ok((st, records))
         }
@@ -185,57 +209,124 @@ mod store {
             let mut sb = [0u8; 512];
             sb[0..8].copy_from_slice(MAGIC);
             sb[8..12].copy_from_slice(&1u32.to_le_bytes());
-            sb[12..16].copy_from_slice(&(ENTRIES as u32).to_le_bytes());
-            sb[16..24].copy_from_slice(&self.next_free.to_le_bytes());
-            sb[24..32].copy_from_slice(&self.sectors.to_le_bytes());
+            sb[12..16].copy_from_slice(&(OBJECTS as u32).to_le_bytes());
+            sb[16..20].copy_from_slice(&(REFS as u32).to_le_bytes());
+            sb[20..28].copy_from_slice(&self.next_free.to_le_bytes());
+            sb[28..36].copy_from_slice(&self.sectors.to_le_bytes());
             write(0, &sb)
         }
 
         pub fn format(&mut self) -> Result<(), String> {
             let zero = [0u8; 512];
-            for i in 0..DIR_SECTORS {
-                write(1 + i, &zero)?;
+            for i in OBJ_LBA..DATA_START {
+                write(i, &zero)?;
             }
             self.next_free = DATA_START;
             self.write_superblock()
         }
 
-        /// Persist a package: data first, then the directory entry, then the superblock.
-        pub fn put(&mut self, name: &str, version: &str, kind: &str, digest: &str, archive: &[u8]) -> Result<(), String> {
-            let nsec = (archive.len() as u64).div_ceil(512);
-            if self.next_free + nsec > self.sectors {
-                return Err(alloc::format!("store full ({} of {} sectors used)", self.next_free, self.sectors));
+        /// Every object in the table.
+        pub fn objects(&self) -> Result<Vec<ObjectInfo>, String> {
+            let mut out = Vec::new();
+            for i in 0..OBJECTS {
+                let sec = read(OBJ_LBA + (i / 8) as u64)?;
+                let e = &sec[(i % 8) * OBJ_ENTRY..(i % 8 + 1) * OBJ_ENTRY];
+                if e[0] & 1 == 0 {
+                    continue;
+                }
+                out.push(ObjectInfo {
+                    size: u32::from_le_bytes(e[4..8].try_into().unwrap()),
+                    start_lba: u64::from_le_bytes(e[8..16].try_into().unwrap()),
+                    digest: bytes_to_hex(&e[16..48]),
+                });
             }
-            let start = self.next_free;
-            let mut sec = [0u8; 512];
-            for s in 0..nsec {
-                sec.fill(0);
-                let off = (s * 512) as usize;
-                let end = (off + 512).min(archive.len());
-                sec[..end - off].copy_from_slice(&archive[off..end]);
-                write(start + s, &sec)?;
+            Ok(out)
+        }
+
+        /// Every ref: (name, version, kind, digest, installed).
+        pub fn refs(&self) -> Result<Vec<(String, String, String, String, bool)>, String> {
+            let mut out = Vec::new();
+            for i in 0..REFS {
+                let sec = read(REF_LBA + (i / 4) as u64)?;
+                let e = &sec[(i % 4) * REF_ENTRY..(i % 4 + 1) * REF_ENTRY];
+                if e[0] & 1 == 0 {
+                    continue;
+                }
+                let name_len = (e[1] as usize).min(40);
+                let ver_len = (e[2] as usize).min(32);
+                let kind = match e[3] {
+                    1 => "program",
+                    2 => "manifest",
+                    3 => "command",
+                    4 => "service",
+                    5 => "kernel",
+                    _ => "other",
+                };
+                let digest = bytes_to_hex(&e[4..36]);
+                let name = String::from(core::str::from_utf8(&e[36..36 + name_len]).unwrap_or("?"));
+                let version = String::from(core::str::from_utf8(&e[76..76 + ver_len]).unwrap_or("?"));
+                out.push((name, version, String::from(kind), digest, e[0] & 2 != 0));
             }
-            // Directory: reuse the entry with this name, else the first free one.
+            Ok(out)
+        }
+
+        /// Store `archive` as the object named by `digest` (no-op when present), then point
+        /// the ref `name` at it, replacing an older ref of the same name.
+        pub fn put(&mut self, name: &str, version: &str, kind: &str, digest: &str, archive: &[u8]) -> Result<bool, String> {
+            // Object.
+            let objects = self.objects()?;
+            let deduped = objects.iter().any(|o| o.digest == digest);
+            if !deduped {
+                let nsec = (archive.len() as u64).div_ceil(512);
+                if self.next_free + nsec > self.sectors {
+                    return Err(alloc::format!("store full ({} of {} sectors used)", self.next_free, self.sectors));
+                }
+                let start = self.next_free;
+                let mut sec = [0u8; 512];
+                for s in 0..nsec {
+                    sec.fill(0);
+                    let off = (s * 512) as usize;
+                    let end = (off + 512).min(archive.len());
+                    sec[..end - off].copy_from_slice(&archive[off..end]);
+                    write(start + s, &sec)?;
+                }
+                let slot = (0..OBJECTS)
+                    .find(|&i| {
+                        read(OBJ_LBA + (i / 8) as u64).map(|sec| sec[(i % 8) * OBJ_ENTRY] & 1 == 0).unwrap_or(false)
+                    })
+                    .ok_or("object table full (256 objects)")?;
+                let mut d = read(OBJ_LBA + (slot / 8) as u64)?;
+                let e = &mut d[(slot % 8) * OBJ_ENTRY..(slot % 8 + 1) * OBJ_ENTRY];
+                e.fill(0);
+                e[0] = 1;
+                e[4..8].copy_from_slice(&(archive.len() as u32).to_le_bytes());
+                e[8..16].copy_from_slice(&start.to_le_bytes());
+                e[16..48].copy_from_slice(&hex_to_bytes(digest));
+                write(OBJ_LBA + (slot / 8) as u64, &d)?;
+                self.next_free = start + nsec;
+                self.write_superblock()?;
+            }
+            // Ref: reuse the entry with this name, else the first free one.
             let mut chosen: Option<usize> = None;
             let mut first_free: Option<usize> = None;
-            for i in 0..ENTRIES {
-                let d = read(1 + (i / 4) as u64)?;
-                let e = &d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+            for i in 0..REFS {
+                let d = read(REF_LBA + (i / 4) as u64)?;
+                let e = &d[(i % 4) * REF_ENTRY..(i % 4 + 1) * REF_ENTRY];
                 if e[0] & 1 == 0 {
                     first_free.get_or_insert(i);
                 } else {
                     let n = (e[1] as usize).min(40);
-                    if core::str::from_utf8(&e[48..48 + n]).unwrap_or("") == name {
+                    if core::str::from_utf8(&e[36..36 + n]).unwrap_or("") == name {
                         chosen = Some(i);
                         break;
                     }
                 }
             }
-            let i = chosen.or(first_free).ok_or("directory full (64 packages)")?;
-            let mut d = read(1 + (i / 4) as u64)?;
-            let e = &mut d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+            let i = chosen.or(first_free).ok_or("ref table full (128 refs)")?;
+            let mut d = read(REF_LBA + (i / 4) as u64)?;
+            let e = &mut d[(i % 4) * REF_ENTRY..(i % 4 + 1) * REF_ENTRY];
             e.fill(0);
-            e[0] = 1;
+            e[0] = 1 | 2;
             let nb = &name.as_bytes()[..name.len().min(40)];
             let vb = &version.as_bytes()[..version.len().min(32)];
             e[1] = nb.len() as u8;
@@ -243,32 +334,48 @@ mod store {
             e[3] = match kind {
                 "program" => 1,
                 "manifest" => 2,
+                "command" => 3,
+                "service" => 4,
+                "kernel" => 5,
                 _ => 0,
             };
-            e[4..8].copy_from_slice(&(archive.len() as u32).to_le_bytes());
-            e[8..16].copy_from_slice(&start.to_le_bytes());
-            e[16..48].copy_from_slice(&hex_to_bytes(digest));
-            e[48..48 + nb.len()].copy_from_slice(nb);
-            e[88..88 + vb.len()].copy_from_slice(vb);
-            write(1 + (i / 4) as u64, &d)?;
-            self.next_free = start + nsec;
-            self.write_superblock()
+            e[4..36].copy_from_slice(&hex_to_bytes(digest));
+            e[36..36 + nb.len()].copy_from_slice(nb);
+            e[76..76 + vb.len()].copy_from_slice(vb);
+            write(REF_LBA + (i / 4) as u64, &d)?;
+            Ok(deduped)
         }
 
+        /// Clear the installed flag of a ref (the object stays for later reuse).
         pub fn remove(&mut self, name: &str) -> Result<bool, String> {
-            for i in 0..ENTRIES {
-                let mut d = read(1 + (i / 4) as u64)?;
-                let e = &mut d[(i % 4) * ENTRY..(i % 4 + 1) * ENTRY];
+            for i in 0..REFS {
+                let mut d = read(REF_LBA + (i / 4) as u64)?;
+                let e = &mut d[(i % 4) * REF_ENTRY..(i % 4 + 1) * REF_ENTRY];
                 if e[0] & 1 == 1 {
                     let n = (e[1] as usize).min(40);
-                    if core::str::from_utf8(&e[48..48 + n]).unwrap_or("") == name {
-                        e[0] = 0;
-                        write(1 + (i / 4) as u64, &d)?;
+                    if core::str::from_utf8(&e[36..36 + n]).unwrap_or("") == name {
+                        e[0] &= !2;
+                        write(REF_LBA + (i / 4) as u64, &d)?;
                         return Ok(true);
                     }
                 }
             }
             Ok(false)
+        }
+
+        /// Re-hash every object; returns (ok, bad) counts and the bad paths.
+        pub fn verify(&self) -> Result<(usize, Vec<String>), String> {
+            let mut ok = 0;
+            let mut bad = Vec::new();
+            for o in self.objects()? {
+                let data = read_data(o.start_lba, o.size as usize)?;
+                if bytes_to_hex(blake3::hash(&data).as_bytes()) == o.digest {
+                    ok += 1;
+                } else {
+                    bad.push(object_path(&o.digest));
+                }
+            }
+            Ok((ok, bad))
         }
     }
 }
@@ -472,7 +579,8 @@ fn install(name: &str) -> Result<String, String> {
     let mut st = STATE.lock();
     let persisted = match st.store.as_mut() {
         Some(store) => match store.put(&e.name, &e.version, &e.kind, &digest, &data) {
-            Ok(()) => "persisted",
+            Ok(true) => "object already in the store, ref updated",
+            Ok(false) => "stored",
             Err(err) => {
                 dprintln!("pkgd: {}: not persisted: {err}", e.name);
                 "RAM only"
@@ -649,6 +757,44 @@ fn serve(ep: CapSlot) -> ! {
                     None => ipc::Message::new(1),
                 }
             }
+            pkg::CAS => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let sub = core::str::from_utf8(&scratch[..n]).unwrap_or("ls").trim();
+                let st = STATE.lock();
+                let Some(store) = st.store.as_ref() else {
+                    drop(st);
+                    msg = ipc::Message::new(1).bytes(b"no store").reply_recv(ep).expect("reply_recv");
+                    continue;
+                };
+                let text: Result<String, String> = match sub {
+                    "ls" => store.objects().map(|objs| {
+                        let mut t = String::new();
+                        for o in objs {
+                            t.push_str(&alloc::format!("{} {} bytes\n", store::object_path(&o.digest), o.size));
+                        }
+                        t
+                    }),
+                    "refs" => store.refs().map(|refs| {
+                        let mut t = String::new();
+                        for (name, version, kind, digest, installed) in refs {
+                            t.push_str(&alloc::format!("{name}@{version} {kind} -> blake3:{}.. {}\n", &digest[..16], if installed { "installed" } else { "removed" }));
+                        }
+                        t
+                    }),
+                    _ => store.verify().map(|(ok, bad)| {
+                        let mut t = alloc::format!("{ok} object(s) verified\n");
+                        for b in bad {
+                            t.push_str(&alloc::format!("CORRUPT {b}\n"));
+                        }
+                        t
+                    }),
+                };
+                drop(st);
+                match text {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
             pkg::INFO => {
                 let st = STATE.lock();
                 let mut out = match st.repo {
@@ -656,7 +802,7 @@ fn serve(ep: CapSlot) -> ! {
                     None => String::from("repository: none\n"),
                 };
                 out.push_str(&match &st.store {
-                    Some(s) => alloc::format!("store: {} MiB on disk\n", s.sectors / 2048),
+                    Some(s) => alloc::format!("store: content-addressed, {} MiB on disk\n", s.sectors / 2048),
                     None => String::from("store: none (installs are RAM only)\n"),
                 });
                 for i in &st.installed {

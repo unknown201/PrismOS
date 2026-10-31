@@ -1,0 +1,4 @@
+[program]
+name = "pkg"
+kind = "command"
+services = ["pkgd"]

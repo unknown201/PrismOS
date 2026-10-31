@@ -23,11 +23,15 @@ pub struct Component {
     pub movable: bool,
     /// Local scheduler priority from `latency_class` (realtime 12, interactive 8, batch 4).
     pub priority: u64,
+    /// Service endpoints to grant: `net`, `fabric`, `procd`, `pkgd` (console is always granted).
+    pub services: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Manifest {
     pub name: String,
+    /// `program` (default), `command` (quiet: no start/exit log lines), `service`, ...
+    pub kind: String,
     pub components: Vec<Component>,
 }
 
@@ -36,6 +40,7 @@ impl Manifest {
     pub fn single(program: &str, args: &str) -> Manifest {
         Manifest {
             name: String::from(program),
+            kind: String::from("program"),
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -45,6 +50,7 @@ impl Manifest {
                 placement: Placement::Auto,
                 movable: true,
                 priority: 8,
+                services: Vec::new(),
             }],
         }
     }
@@ -52,6 +58,7 @@ impl Manifest {
     pub fn parse(program: &str, text: &str) -> Result<Manifest, String> {
         let mut m = Manifest {
             name: String::from(program),
+            kind: String::from("program"),
             components: Vec::new(),
         };
         #[derive(PartialEq)]
@@ -62,6 +69,7 @@ impl Manifest {
             Other,
         }
         let mut section = Section::None;
+        let mut program_services: Vec<String> = Vec::new();
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -78,6 +86,7 @@ impl Manifest {
                         placement: Placement::Auto,
                         movable: true,
                         priority: 8,
+                        services: Vec::new(),
                     });
                     Section::Component
                 } else {
@@ -95,11 +104,12 @@ impl Manifest {
             let key = key.trim();
             let value = value.trim();
             match section {
-                Section::Program => {
-                    if key == "name" {
-                        m.name = parse_string(value).unwrap_or_else(|| String::from(program));
-                    }
-                }
+                Section::Program => match key {
+                    "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
+                    "services" => program_services = parse_array(value),
+                    "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
+                    _ => {}
+                },
                 Section::Component => {
                     let c = m.components.last_mut().unwrap();
                     match key {
@@ -107,6 +117,7 @@ impl Manifest {
                         "binary" => c.binary = parse_string(value).unwrap_or_default(),
                         "args" => c.args = parse_string(value).unwrap_or_default(),
                         "requires" => c.requires = parse_array(value),
+                        "services" => c.services = parse_array(value),
                         "prefer" => c.prefer = parse_array(value),
                         "movable" => c.movable = value == "true",
                         "latency_class" => {
@@ -131,9 +142,13 @@ impl Manifest {
             }
         }
         if m.components.is_empty() {
-            return Err(String::from("manifest declares no components"));
+            // A manifest without components describes a single program of that name.
+            m.components = Manifest::single(program, "").components;
         }
         for c in &mut m.components {
+            if c.services.is_empty() {
+                c.services = program_services.clone();
+            }
             if c.binary.is_empty() {
                 c.binary = c.name.clone();
             }

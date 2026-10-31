@@ -1,0 +1,37 @@
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use prism_commands::Console;
+
+prism_rt::entry!(main);
+
+const HELP_TEXT: &str = "commands (each one is a package and runs as its own process):\r\n\
+  help            this text\r\n\
+  echo <text>     print text\r\n\
+  uptime          seconds since boot\r\n\
+  caps            this process's capabilities\r\n\
+  net             link, MAC and IPv4 address\r\n\
+  nodes           cluster members, round trip, load and features\r\n\
+  ping <node|ip>  measured round trip to a node\r\n\
+  hostname <name> rename this node\r\n\
+  services        cluster service names\r\n\
+  say <node> <text>  print on another node's console\r\n\
+  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n\
+  ps              every process on every node\r\n\
+  kill <node:pid> end a process anywhere\r\n\
+  where <node:pid>  why a process is where it is, and its moves\r\n\
+  top             node load and processes by CPU time\r\n\
+  explain <prog> [@node]  dry-run placement\r\n\
+  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
+  pkg list|install <n>|update|remove <n>|repo <ip>|info  packages\r\n\
+  cas ls|refs|verify  the content-addressed store\r\n\
+  clear           clear the screen\r\n\
+  yield           give up the CPU once\r\n\
+  fault           dereference a null pointer (the kernel kills this process)\r\n\
+  panic           Rust panic in this process\r\n";
+
+fn main(_arg: u64) {
+    Console::new().write(HELP_TEXT);
+}

@@ -1,0 +1,4 @@
+[program]
+name = "run"
+kind = "command"
+services = ["procd"]
