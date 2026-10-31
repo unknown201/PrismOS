@@ -33,6 +33,8 @@ struct Disk {
     capacity: u64,
     store_start: u64,
     store_sectors: u64,
+    esp_start: u64,
+    esp_sectors: u64,
 }
 
 impl Disk {
@@ -87,8 +89,8 @@ impl Disk {
         self.io(true, lba, &mut tmp)
     }
 
-    /// Locate the store partition through the GPT.
-    fn find_store(&mut self) -> Result<(u64, u64), String> {
+    /// Locate a partition by GPT name.
+    fn find_partition(&mut self, wanted: &str) -> Result<(u64, u64), String> {
         let mut hdr = [0u8; SECTOR];
         self.read(1, &mut hdr)?;
         if &hdr[0..8] != b"EFI PART" {
@@ -118,11 +120,11 @@ impl Disk {
                 .take_while(|&u| u != 0)
                 .filter_map(|u| char::from_u32(u as u32))
                 .collect();
-            if name == STORE_NAME {
+            if name == wanted {
                 return Ok((first, last + 1 - first));
             }
         }
-        Err(String::from("no prism-store partition"))
+        Err(alloc::format!("no {wanted} partition"))
     }
 }
 
@@ -151,8 +153,14 @@ fn main(_arg: u64) {
         capacity,
         store_start: 0,
         store_sectors: 0,
+        esp_start: 0,
+        esp_sectors: 0,
     };
-    match disk.find_store() {
+    if let Ok((start, sectors)) = disk.find_partition("boot") {
+        disk.esp_start = start;
+        disk.esp_sectors = sectors;
+    }
+    match disk.find_partition(STORE_NAME) {
         Ok((start, sectors)) => {
             disk.store_start = start;
             disk.store_sectors = sectors;
@@ -187,13 +195,14 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
-            blk::INFO => ipc::Message::new(0).word(disk.store_sectors).word(disk.capacity),
+            blk::INFO => ipc::Message::new(0).word(disk.store_sectors).word(disk.capacity).word(disk.esp_sectors),
             blk::READ => {
                 let lba = msg.word(0);
-                if disk.store_sectors == 0 || lba >= disk.store_sectors {
+                let (start, len) = if msg.word(1) == blk::PART_ESP { (disk.esp_start, disk.esp_sectors) } else { (disk.store_start, disk.store_sectors) };
+                if len == 0 || lba >= len {
                     ipc::Message::new(1).bytes(b"out of range")
                 } else {
-                    match disk.read(disk.store_start + lba, &mut sector) {
+                    match disk.read(start + lba, &mut sector) {
                         Ok(()) => ipc::Message::new(0).bytes(&sector),
                         Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                     }
@@ -201,11 +210,12 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
             }
             blk::WRITE => {
                 let lba = msg.word(0);
-                let n = msg.bytes_at(1, &mut sector);
-                if disk.store_sectors == 0 || lba >= disk.store_sectors || n != SECTOR {
+                let (start, len) = if msg.word(1) == blk::PART_ESP { (disk.esp_start, disk.esp_sectors) } else { (disk.store_start, disk.store_sectors) };
+                let n = msg.bytes_at(2, &mut sector);
+                if len == 0 || lba >= len || n != SECTOR {
                     ipc::Message::new(1).bytes(b"out of range or short sector")
                 } else {
-                    match disk.write(disk.store_start + lba, &sector) {
+                    match disk.write(start + lba, &sector) {
                         Ok(()) => ipc::Message::new(0),
                         Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                     }

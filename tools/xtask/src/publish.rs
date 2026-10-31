@@ -62,7 +62,7 @@ fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String,
     }
 }
 
-pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], manifests: &[&str], node: &super::Node) {
+pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], services: &[(String, PathBuf)], kernel: &Path, manifests: &[&str], node: &super::Node) {
     let version = format!("0.1.0-{build}");
     let manifests_dir = root.join("user").join("manifests");
     let mut packages: Vec<Package> = Vec::new();
@@ -75,6 +75,14 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
             files.push((format!("{name}.manifest.toml"), fs::read(&m).unwrap()));
         }
         packages.push(make_package(name, &version, "program", &files));
+    }
+    for (name, path) in services {
+        let data = stripped(path).unwrap_or_else(|| fs::read(path).expect("read service binary"));
+        packages.push(make_package(name, &version, "service", &[(name.clone(), data)]));
+    }
+    {
+        let data = stripped(kernel).unwrap_or_else(|| fs::read(kernel).expect("read kernel"));
+        packages.push(make_package("kernel", &version, "kernel", &[("kernel-x86_64".to_string(), data)]));
     }
     for name in manifests {
         let m = manifests_dir.join(format!("{name}.manifest.toml"));

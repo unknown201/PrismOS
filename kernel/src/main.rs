@@ -52,7 +52,7 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     }
 
     kprintln!();
-    kprintln!("PrismCore {} starting", env!("CARGO_PKG_VERSION"));
+    kprintln!("PrismCore {} starting (build {})", env!("CARGO_PKG_VERSION"), option_env!("PRISM_BUILD").unwrap_or("dev"));
     kprintln!(
         "physical memory mapped at {:#x}, {} usable MiB, ramdisk {} KiB",
         info.phys_offset.as_u64(),

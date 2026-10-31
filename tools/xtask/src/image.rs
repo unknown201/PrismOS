@@ -19,6 +19,9 @@ use std::process::{Command, Stdio};
 pub const BOOTLOADER_VERSION: &str = "0.11.17";
 /// Size of the package store partition.
 pub const STORE_MIB: u64 = 32;
+/// The kernel file on the ESP is padded to this size so a kernel package can be written
+/// into its clusters in place (stage 3c, single boot slot).
+pub const KERNEL_SLOT: u64 = 4 * 1024 * 1024;
 
 pub fn ensure_uefi_bootloader(out: &Path) -> PathBuf {
     let root = out.join("bootloader");
@@ -81,10 +84,16 @@ core::arch::global_asm!(
 
 pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_img: &Path) {
     let fat_path = out_img.with_extension("fat");
+    // Kernel slot: stripped and zero padded to KERNEL_SLOT.
+    let padded = out_img.with_file_name("kernel-slot.bin");
+    let mut k = crate::publish::stripped(kernel).unwrap_or_else(|| fs::read(kernel).expect("read kernel"));
+    assert!(k.len() as u64 <= KERNEL_SLOT, "kernel ({} bytes) exceeds the {KERNEL_SLOT}-byte slot", k.len());
+    k.resize(KERNEL_SLOT as usize, 0);
+    fs::write(&padded, &k).expect("write padded kernel");
     create_fat(
         &[
             ("efi/boot/bootx64.efi", efi_loader),
-            ("kernel-x86_64", kernel),
+            ("kernel-x86_64", &padded),
             ("ramdisk", ramdisk),
         ],
         &fat_path,
@@ -108,7 +117,9 @@ fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
     fat_file.set_len(size).unwrap();
     fatfs::format_volume(
         &fat_file,
-        fatfs::FormatVolumeOptions::new().volume_label(*b"PRISMOS    "),
+        fatfs::FormatVolumeOptions::new()
+            .volume_label(*b"PRISMOS    ")
+            .fat_type(fatfs::FatType::Fat16),
     )
     .expect("format FAT");
     let fs = fatfs::FileSystem::new(&fat_file, fatfs::FsOptions::new()).expect("open FAT");

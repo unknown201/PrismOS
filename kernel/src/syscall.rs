@@ -274,6 +274,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let blob = user_slice(b, c)?;
             ok(crate::migrate::import(&target, &proc_, blob, d)?)
         }
+        Syscall::Reboot => {
+            proc_.caps.lock().irq_control(a as u32)?;
+            crate::kprintln!("kernel: reboot requested by {}", cur.name());
+            crate::arch::x86_64::reboot();
+        }
         Syscall::PoolInfo => {
             let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
             ok(pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64)

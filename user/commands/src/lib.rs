@@ -111,8 +111,98 @@ const FABRIC: CapSlot = slots::ARG2;
 const PROCD: CapSlot = slots::ARG3;
 const PKGD: CapSlot = slots::ARG4;
 
+/// `pkg update @all`: update every node, this one last, one at a time.
+fn pkg_update_all(con: &Console) {
+    let nodes = node_names();
+    let mut order: Vec<(String, bool)> = nodes.iter().enumerate().map(|(i, n)| (n.clone(), i == 0)).collect();
+    order.rotate_left(1); // self last
+    for (node, is_self) in order {
+        let (ep, owned) = if is_self {
+            (PKGD, false)
+        } else {
+            let q = alloc::format!("pkgd@{node}");
+            match ipc::Message::new(fabric::LOOKUP).bytes(q.as_bytes()).call(FABRIC) {
+                Ok(r) if r.label() == 0 => (*r.caps().first().unwrap_or(&0), true),
+                _ => {
+                    cprint!(con, "{node}: no pkgd reachable\r\n");
+                    continue;
+                }
+            }
+        };
+        match ipc::Message::new(pkg::UPDATE).call(ep) {
+            Ok(r) => {
+                let mut b = [0u8; 936];
+                let n = r.bytes_at(0, &mut b);
+                let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+                let mut o = Out(con, String::new());
+                if r.label() == fabric::PROXY_ERROR {
+                    let _ = write!(o, "{node}: fabric error {}\r\n", r.word(0));
+                } else {
+                    for line in text.lines() {
+                        let _ = write!(o, "{node}: {line}\r\n");
+                    }
+                }
+            }
+            Err(e) => cprint!(con, "{node}: {e:?}\r\n"),
+        }
+        if owned {
+            let _ = cap::delete(ep);
+        }
+    }
+}
+
+pub fn svc_cmd(con: &Console, rest: &str) {
+    let (op, _arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let label = match op {
+        "list" | "" => prism_abi::svc::LIST,
+        "reboot" => prism_abi::svc::REBOOT,
+        _ => {
+            cprint!(con, "usage: svc list | reboot\r\n");
+            return;
+        }
+    };
+    if label == prism_abi::svc::REBOOT {
+        con.write("rebooting this node...\r\n");
+    }
+    match ipc::Message::new(label).call(slots::ARG5) {
+        Ok(r) => {
+            let mut b = [0u8; 936];
+            let n = r.bytes_at(0, &mut b);
+            let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+            let mut o = Out(con, String::new());
+            if label == prism_abi::svc::LIST {
+                let _ = write!(o, "{:<10} {:<10} GEN\r\n", "SERVICE", "STATE");
+                for line in text.lines() {
+                    let f: Vec<&str> = line.split_whitespace().collect();
+                    if f.len() == 3 {
+                        let _ = write!(o, "{:<10} {:<10} {}\r\n", f[0], f[1], f[2]);
+                    }
+                }
+            } else {
+                let _ = write!(o, "{text}\r\n");
+            }
+        }
+        Err(e) => cprint!(con, "init: {e:?}\r\n"),
+    }
+}
+
 pub fn pkg_cmd(con: &Console, rest: &str) {
     let (op, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    if op == "update" && arg.trim() == "@all" {
+        pkg_update_all(con);
+        return;
+    }
+    if op == "kernel" {
+        match ipc::Message::new(pkg::KERNEL_INFO).call(PKGD) {
+            Ok(r) => {
+                let mut b = [0u8; 200];
+                let n = r.bytes_at(0, &mut b);
+                cprint!(con, "{}\r\n", core::str::from_utf8(&b[..n]).unwrap_or("?"));
+            }
+            Err(e) => cprint!(con, "pkgd: {e:?}\r\n"),
+        }
+        return;
+    }
     let (label, payload): (u64, &str) = match op {
         "list" | "" => (pkg::LIST, ""),
         "install" => (pkg::INSTALL, arg.trim()),

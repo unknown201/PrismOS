@@ -151,3 +151,9 @@ name = "cas"
 path = "src/bin/cas.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "svc"
+path = "src/bin/svc.rs"
+test = false
+bench = false

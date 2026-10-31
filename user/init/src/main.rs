@@ -1,24 +1,53 @@
-//! `init`: the root process. Loads services from the ramdisk, hands out capabilities, and
-//! wires them together (spec Section 3.3). Everything here is policy; the kernel only
-//! knows how to start this one program.
+//! `init`: the root process and service supervisor (spec Sections 3.3 and 5.6).
+//!
+//! Boot: load the core services from the ramdisk, hand out capabilities, wire them
+//! together, publish the console. Afterwards: serve the `svc` protocol (restart a service
+//! in place with a new binary, roll back when it dies inside the trial window, restart a
+//! crashed service, reboot the node) and watch service exits.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+use alloc::string::String;
 use alloc::vec::Vec;
 
+use prism_abi::svc::ROLLBACK_MS;
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, fabric, slots,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, fabric, slots, svc,
 };
-use prism_rt::{cap, dprintln, ipc, mem, thread};
+use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
+use spin::Mutex;
 
 prism_rt::entry!(main);
 
 /// A capability to hand to a child: (slot in our table, slot in the child's table, rights).
+#[derive(Clone)]
 struct Grant(CapSlot, CapSlot, Rights);
+
+struct Service {
+    name: String,
+    process: CapSlot,
+    grants: Vec<Grant>,
+    /// The binary now running, and the one before it (for rollback) while on trial.
+    current: Vec<u8>,
+    previous: Option<Vec<u8>>,
+    trial_until: u64,
+    generation: u32,
+    state: &'static str,
+}
+
+struct Supervisor {
+    services: Vec<Service>,
+    framebuffer: FramebufferInfo,
+    exit_ntf: CapSlot,
+}
+
+static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
+const BIT_EXIT: u64 = 1 << 0;
+const BIT_TIMER: u64 = 1 << 1;
 
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
@@ -31,59 +60,48 @@ fn main(_arg: u64) {
         info.framebuffer.height
     );
 
-    // Ramdisk.
     let rd_va = mem::map_frame(slots::RAMDISK, info.ramdisk_frames, Rights::READ).expect("map ramdisk");
     // SAFETY: the kernel mapped exactly ramdisk_frames pages for us, read-only.
     let rd = unsafe { core::slice::from_raw_parts(rd_va as *const u8, info.ramdisk_len as usize) };
     let archive = prism_tar::Archive::new(rd);
-    let names: Vec<&str> = archive.entries().map(|e| e.name).collect();
-    dprintln!("init: ramdisk contains {:?}", names);
 
-    // The console endpoint: the console service receives on it, clients send to it.
+    let exit_ntf = ipc::notification_create().expect("exit notification");
+    *SUP.lock() = Some(Supervisor {
+        services: Vec::new(),
+        framebuffer: info.framebuffer,
+        exit_ntf,
+    });
+
+    // Endpoints are owned here, so a restarted service picks up the same clients.
     let console_ep = ipc::endpoint_create().expect("console endpoint");
-
-    let console = spawn(
-        &archive,
-        "console",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
-            Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
-            Grant(slots::FRAMEBUFFER, slots::FRAMEBUFFER, Rights::RW | Rights::MAP),
-            Grant(console_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: console started (process cap {console})");
-
     let net_ep = ipc::endpoint_create().expect("net endpoint");
-    let netd = spawn(
-        &archive,
-        "netd",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
-            Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
-            Grant(net_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: netd started (process cap {netd})");
-
     let fabric_ep = ipc::endpoint_create().expect("fabric endpoint");
-    let fabricd = spawn(
-        &archive,
-        "fabricd",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: fabricd started (process cap {fabricd})");
-    // Publish the console in the cluster namespace. init owns the endpoint, so init is
-    // the one that names it (spec Section 3.5).
+    let blk_ep = ipc::endpoint_create().expect("blk endpoint");
+    let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
+    let procd_ep = ipc::endpoint_create().expect("procd endpoint");
+    let svc_ep = ipc::endpoint_create().expect("svc endpoint");
+
+    let pool = Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL);
+    let hw = [
+        Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
+        Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
+    ];
+
+    start_service(&archive, "console", &[
+        pool.clone(), hw[0].clone(), hw[1].clone(),
+        Grant(slots::FRAMEBUFFER, slots::FRAMEBUFFER, Rights::RW | Rights::MAP),
+        Grant(console_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+    ]);
+    start_service(&archive, "netd", &[
+        pool.clone(), hw[0].clone(), hw[1].clone(),
+        Grant(net_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+    ]);
+    start_service(&archive, "fabricd", &[
+        pool.clone(),
+        Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+    ]);
+    // Publish the console in the cluster namespace: init owns the endpoint, so init names it.
     {
         let send_side = cap::copy(0, console_ep, 0, Rights::SEND).expect("console send cap");
         match ipc::Message::new(fabric::REGISTER).bytes(b"console").cap(send_side).call(fabric_ep) {
@@ -91,95 +109,195 @@ fn main(_arg: u64) {
             other => dprintln!("init: registering console failed: {:?}", other.map(|r| r.label())),
         }
     }
+    start_service(&archive, "blkd", &[
+        pool.clone(), hw[0].clone(), hw[1].clone(),
+        Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+    ]);
+    start_service(&archive, "pkgd", &[
+        pool.clone(),
+        Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+        Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(blk_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+    ]);
+    start_service(&archive, "procd", &[
+        pool.clone(),
+        Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+        // procd publishes a SEND copy of its own endpoint, so it needs SEND too.
+        Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+        Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(net_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
+    ]);
+    start_service(&archive, "shell", &[
+        pool.clone(),
+        Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+    ]);
 
-    let blk_ep = ipc::endpoint_create().expect("blk endpoint");
-    let blkd = spawn(
-        &archive,
-        "blkd",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(slots::IRQ_CONTROL, slots::IRQ_CONTROL, Rights::ALL),
-            Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
-            Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: blkd started (process cap {blkd})");
+    thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
+    serve(svc_ep);
+}
 
-    let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
-    let pkgd = spawn(
-        &archive,
-        "pkgd",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
-            Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-            Grant(blk_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: pkgd started (process cap {pkgd})");
+/// Load a core service from the ramdisk and record it for supervision.
+fn start_service(archive: &prism_tar::Archive, name: &str, grants: &[Grant]) {
+    let entry = archive.find(name).unwrap_or_else(|| panic!("init: {name} not in ramdisk"));
+    let bytes = entry.data.to_vec();
+    let fb = SUP.lock().as_ref().unwrap().framebuffer;
+    let process = spawn(&bytes, name, &fb, grants).unwrap_or_else(|e| panic!("init: {name}: {e}"));
+    let exit_ntf = SUP.lock().as_ref().unwrap().exit_ntf;
+    let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
+    dprintln!("init: {name} started (process cap {process})");
+    let mut g = SUP.lock();
+    g.as_mut().unwrap().services.push(Service {
+        name: String::from(name),
+        process,
+        grants: grants.to_vec(),
+        current: bytes,
+        previous: None,
+        trial_until: 0,
+        generation: 1,
+        state: "running",
+    });
+}
 
-    let procd_ep = ipc::endpoint_create().expect("procd endpoint");
-    let procd = spawn(
-        &archive,
-        "procd",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
-            // procd publishes a SEND copy of its own endpoint, so it needs SEND too.
-            Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-            Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-            Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-            Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
-            Grant(net_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: procd started (process cap {procd})");
+/// Replace a running service with `bytes`. The old binary is kept for rollback until the
+/// trial window passes; `trial` false means this is itself a rollback or crash restart.
+fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Result<String, String> {
+    let (old_process, grants, fb, exit_ntf) = {
+        let g = SUP.lock();
+        let s = g.as_ref().unwrap();
+        let svc = s.services.iter().find(|x| x.name == name).ok_or_else(|| alloc::format!("{name}: not a supervised service"))?;
+        (svc.process, svc.grants.clone(), s.framebuffer, s.exit_ntf)
+    };
+    let process = spawn(&bytes, name, &fb, &grants)?;
+    let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
+    let _ = thread::process_destroy(old_process);
+    let _ = cap::delete(old_process);
+    let mut g = SUP.lock();
+    let s = g.as_mut().unwrap();
+    let svc = s.services.iter_mut().find(|x| x.name == name).unwrap();
+    let old = core::mem::replace(&mut svc.current, bytes);
+    svc.process = process;
+    svc.generation += 1;
+    let generation = svc.generation;
+    if trial {
+        svc.previous = Some(old);
+        svc.trial_until = sys::uptime_ms() + ROLLBACK_MS;
+        svc.state = "trial";
+        let _ = ipc::timer_set(exit_ntf, ROLLBACK_MS + 100, BIT_TIMER);
+    } else {
+        svc.previous = None;
+        svc.state = "running";
+    }
+    dprintln!("init: {name} restarted ({reason}), generation {generation}{}", if trial { ", on trial" } else { "" });
+    Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }))
+}
 
-    let shell = spawn(
-        &archive,
-        "shell",
-        &info.framebuffer,
-        &[
-            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-            Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
-            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-            Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-            Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
-            Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
-        ],
-    );
-    dprintln!("init: shell started (process cap {shell})");
-
-    // Nothing else to do yet: park forever on a notification nobody signals. Later this
-    // becomes the service supervisor loop.
-    let park = ipc::notification_create().expect("park notification");
+/// Watches exits: a service that dies on trial is rolled back; one that dies later is
+/// restarted with the same binary. Timers promote trials to "running".
+extern "C" fn watch_thread(ntf: u64) -> ! {
+    let ntf = ntf as CapSlot;
     loop {
-        let _ = ipc::wait(park);
+        let bits = ipc::wait(ntf).unwrap_or(0);
+        let now = sys::uptime_ms();
+        let mut actions: Vec<(String, Vec<u8>, &'static str)> = Vec::new();
+        {
+            let mut g = SUP.lock();
+            let s = g.as_mut().unwrap();
+            for svc in s.services.iter_mut() {
+                let dead = thread::process_info(svc.process).map(|(t, _)| t == 0).unwrap_or(true);
+                if dead && svc.state != "dead" {
+                    if svc.state == "trial" && svc.previous.is_some() {
+                        let prev = svc.previous.take().unwrap();
+                        svc.state = "dead";
+                        actions.push((svc.name.clone(), prev, "rolled back: new version died on trial"));
+                    } else {
+                        svc.state = "dead";
+                        actions.push((svc.name.clone(), svc.current.clone(), "restarted after a crash"));
+                    }
+                } else if svc.state == "trial" && bits & BIT_TIMER != 0 && now >= svc.trial_until {
+                    svc.state = "running";
+                    svc.previous = None;
+                    dprintln!("init: {} generation {} promoted", svc.name, svc.generation);
+                }
+            }
+        }
+        for (name, bytes, why) in actions {
+            if let Err(e) = restart_service(&name, bytes, why, false) {
+                dprintln!("init: {name}: {why} failed: {e}");
+            }
+        }
     }
 }
 
-/// Load `name` from the ramdisk into a new process, grant it capabilities, start its
-/// first thread. Returns our capability to the new process.
-fn spawn(archive: &prism_tar::Archive, name: &str, fb: &FramebufferInfo, grants: &[Grant]) -> CapSlot {
-    let entry = archive
-        .find(name)
-        .unwrap_or_else(|| panic!("init: {name} not in ramdisk"));
-    let elf = prism_elf::Elf::parse(entry.data).unwrap_or_else(|e| panic!("init: {name}: {e:?}"));
-    let pages = elf.page_count();
+fn serve(ep: CapSlot) -> ! {
+    let mut scratch = [0u8; 256];
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        let reply = match msg.label() {
+            svc::RESTART => {
+                let n = msg.bytes_at(1, &mut scratch);
+                let name = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
+                let len = msg.word(0) as usize;
+                match msg.caps().first() {
+                    Some(&frame) => {
+                        let pages = (len as u64).div_ceil(4096).max(1);
+                        let result = mem::map_frame(frame, pages, Rights::READ).map_err(|e| alloc::format!("{e:?}")).and_then(|va| {
+                            // SAFETY: pages read-only pages mapped at va holding len bytes.
+                            let bytes = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
+                            let _ = mem::unmap_from(0, va, pages);
+                            restart_service(&name, bytes, "package update", true)
+                        });
+                        let _ = cap::delete(frame);
+                        match result {
+                            Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                            Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                        }
+                    }
+                    None => ipc::Message::new(1).bytes(b"no binary"),
+                }
+            }
+            svc::LIST => {
+                let g = SUP.lock();
+                let mut t = String::new();
+                for s in &g.as_ref().unwrap().services {
+                    t.push_str(&alloc::format!("{} {} {}\n", s.name, s.state, s.generation));
+                }
+                ipc::Message::new(0).bytes(t.as_bytes())
+            }
+            svc::REBOOT => {
+                dprintln!("init: rebooting");
+                let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
+                ipc::Message::new(1).bytes(b"reboot failed")
+            }
+            other => {
+                dprintln!("init: unknown request {other}");
+                ipc::Message::new(u64::MAX)
+            }
+        };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}
 
-    // Build the image in memory we can write, then hand the frames to the child with the
-    // right permissions per page.
-    let (image, image_va) = mem::alloc_mapped(pages).expect("image frames");
+/// Load an ELF into a new process with the given grants, start its first thread.
+fn spawn(elf_bytes: &[u8], name: &str, fb: &FramebufferInfo, grants: &[Grant]) -> Result<CapSlot, String> {
+    let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{e:?}"))?;
+    let pages = elf.page_count();
+    let (image, image_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("image frames: {e:?}"))?;
     // SAFETY: we just mapped `pages` writable pages at image_va.
     let image_bytes = unsafe { core::slice::from_raw_parts_mut(image_va as *mut u8, (pages * PAGE_SIZE) as usize) };
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
-    let entry_point = elf.populate(image_bytes, load_base).expect("relocate");
+    let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
-    let process = thread::process_create(ProcFlags::empty()).expect("process");
+    let process = thread::process_create(ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, name);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);
@@ -193,18 +311,15 @@ fn spawn(archive: &prism_tar::Archive, name: &str, fb: &FramebufferInfo, grants:
         if x {
             rights |= Rights::EXEC;
         }
-        mem::map_into(process, image, load_base + page * PAGE_SIZE, rights, page, 1).expect("map image page");
+        mem::map_into(process, image, load_base + page * PAGE_SIZE, rights, page, 1).map_err(|e| alloc::format!("map image: {e:?}"))?;
     }
-    // We no longer need the image in our own space.
     let _ = mem::unmap_from(0, image_va, pages);
 
-    // Stack.
     let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
-    let stack = mem::alloc_frames(stack_pages).expect("stack frames");
-    mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages).expect("map stack");
+    let stack = mem::alloc_frames(stack_pages).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages).map_err(|e| alloc::format!("map stack: {e:?}"))?;
 
-    // ProgramInfo page.
-    let (info_frame, info_va) = mem::alloc_mapped(1).expect("info page");
+    let (info_frame, info_va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("info page: {e:?}"))?;
     let pi = ProgramInfo {
         magic: PROGRAM_INFO_MAGIC,
         framebuffer: *fb,
@@ -219,17 +334,17 @@ fn spawn(archive: &prism_tar::Archive, name: &str, fb: &FramebufferInfo, grants:
     // SAFETY: fresh writable page large enough for ProgramInfo.
     unsafe { (info_va as *mut ProgramInfo).write(pi) };
     let _ = mem::unmap_from(0, info_va, 1);
-    mem::map_into(process, info_frame, PROGRAM_INFO_ADDR, Rights::READ, 0, 1).expect("map info page");
+    mem::map_into(process, info_frame, PROGRAM_INFO_ADDR, Rights::READ, 0, 1).map_err(|e| alloc::format!("map info: {e:?}"))?;
 
-    // Capabilities: the child's own process cap, then whatever we were asked to grant.
-    cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).expect("self cap");
+    cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
     for Grant(src, dst, rights) in grants {
-        cap::copy(process, *src, *dst, *rights).unwrap_or_else(|e| panic!("init: grant {src}->{dst} for {name}: {e:?}"));
+        cap::copy(process, *src, *dst, *rights).map_err(|e| alloc::format!("grant {src}->{dst}: {e:?}"))?;
     }
 
-    // First thread.
-    let ipc_frame = mem::alloc_frames(1).expect("ipc frame");
-    let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame).expect("thread");
-    thread::start(t).expect("start");
-    process
+    let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
+    let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame).map_err(|e| alloc::format!("thread: {e:?}"))?;
+    let _ = thread::set_priority(t, 12);
+    thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
+    let _ = cap::delete(t);
+    Ok(process)
 }

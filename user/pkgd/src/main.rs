@@ -23,6 +23,178 @@ prism_rt::entry!(main);
 
 const NET: CapSlot = slots::ARG1;
 const BLK: CapSlot = slots::ARG2;
+const SVC: CapSlot = slots::ARG3;
+const FABRIC: CapSlot = slots::ARG4;
+
+/// Kernel file on the ESP: a FAT16 volume written by xtask with `kernel-x86_64` padded to
+/// a fixed slot size, so an update overwrites the file's clusters in place.
+mod esp {
+    use alloc::string::String;
+    use alloc::vec::Vec;
+
+    use prism_abi::blk;
+    use prism_rt::ipc;
+
+    use super::BLK;
+
+    fn read(lba: u64) -> Result<[u8; 512], String> {
+        let r = ipc::Message::new(blk::READ).word(lba).word(blk::PART_ESP).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("esp read lba {lba} failed"));
+        }
+        let mut s = [0u8; 512];
+        if r.bytes_at(0, &mut s) != 512 {
+            return Err(String::from("short esp read"));
+        }
+        Ok(s)
+    }
+
+    fn write(lba: u64, data: &[u8; 512]) -> Result<(), String> {
+        let r = ipc::Message::new(blk::WRITE).word(lba).word(blk::PART_ESP).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("esp write lba {lba} failed"));
+        }
+        Ok(())
+    }
+
+    struct Fat {
+        sectors_per_cluster: u64,
+        fat_start: u64,
+        fat_sectors: u64,
+        root_start: u64,
+        root_sectors: u64,
+        data_start: u64,
+    }
+
+    fn bpb() -> Result<Fat, String> {
+        let b = read(0)?;
+        let bytes_per_sector = u16::from_le_bytes([b[11], b[12]]) as u64;
+        if bytes_per_sector != 512 {
+            return Err(alloc::format!("ESP sector size {bytes_per_sector}"));
+        }
+        let sectors_per_cluster = b[13] as u64;
+        let reserved = u16::from_le_bytes([b[14], b[15]]) as u64;
+        let fats = b[16] as u64;
+        let root_entries = u16::from_le_bytes([b[17], b[18]]) as u64;
+        let fat_sectors = u16::from_le_bytes([b[22], b[23]]) as u64;
+        if fat_sectors == 0 || root_entries == 0 {
+            return Err(String::from("ESP is not FAT12/16 (xtask formats it FAT16)"));
+        }
+        let root_sectors = (root_entries * 32).div_ceil(512);
+        let root_start = reserved + fats * fat_sectors;
+        Ok(Fat {
+            sectors_per_cluster,
+            fat_start: reserved,
+            fat_sectors,
+            root_start,
+            root_sectors,
+            data_start: root_start + root_sectors,
+        })
+    }
+
+    /// (first cluster, size) of `kernel-x86_64` in the root directory, matched by its long name.
+    fn find_kernel(f: &Fat) -> Result<(u32, u32), String> {
+        let mut lfn = String::new();
+        for s in 0..f.root_sectors {
+            let sec = read(f.root_start + s)?;
+            for e in sec.chunks(32) {
+                if e[0] == 0 {
+                    return Err(String::from("kernel-x86_64 not in the ESP root directory"));
+                }
+                if e[0] == 0xE5 {
+                    lfn.clear();
+                    continue;
+                }
+                if e[11] == 0x0F {
+                    // Long-name entry: 13 UCS-2 chars at 1..11, 14..26, 28..32; sequence in e[0].
+                    let mut part = String::new();
+                    for range in [1..11, 14..26, 28..32] {
+                        for c in e[range].chunks(2) {
+                            let u = u16::from_le_bytes([c[0], c[1]]);
+                            if u == 0 || u == 0xFFFF {
+                                break;
+                            }
+                            part.push(char::from_u32(u as u32).unwrap_or('?'));
+                        }
+                    }
+                    lfn = part + &lfn; // entries come last-part first
+                    continue;
+                }
+                let name = lfn.clone();
+                lfn.clear();
+                if name == "kernel-x86_64" {
+                    let cluster = u16::from_le_bytes([e[26], e[27]]) as u32 | ((u16::from_le_bytes([e[20], e[21]]) as u32) << 16);
+                    let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
+                    return Ok((cluster, size));
+                }
+            }
+        }
+        Err(String::from("kernel-x86_64 not in the ESP root directory"))
+    }
+
+    fn chain(f: &Fat, first: u32) -> Result<Vec<u32>, String> {
+        let mut out = Vec::new();
+        let mut c = first;
+        let mut cache: Option<(u64, [u8; 512])> = None;
+        while (2..0xFFF8).contains(&c) {
+            out.push(c);
+            let off = c as u64 * 2;
+            let lba = f.fat_start + off / 512;
+            let sec = match &cache {
+                Some((l, s)) if *l == lba => *s,
+                _ => {
+                    let s = read(lba)?;
+                    cache = Some((lba, s));
+                    s
+                }
+            };
+            let i = (off % 512) as usize;
+            c = u16::from_le_bytes([sec[i], sec[i + 1]]) as u32;
+            if out.len() > 65536 {
+                return Err(String::from("FAT chain loop"));
+            }
+        }
+        let _ = f.fat_sectors;
+        Ok(out)
+    }
+
+    /// Overwrite the kernel file's clusters with `data` (zero padded). Fails when the file
+    /// is smaller than `data`: the slot size is fixed by xtask.
+    pub fn write_kernel(data: &[u8]) -> Result<(u32, usize), String> {
+        let f = bpb()?;
+        let (first, size) = find_kernel(&f)?;
+        if data.len() > size as usize {
+            return Err(alloc::format!("new kernel ({} bytes) exceeds the ESP slot ({size} bytes)", data.len()));
+        }
+        let clusters = chain(&f, first)?;
+        let cluster_bytes = (f.sectors_per_cluster * 512) as usize;
+        let mut written = 0usize;
+        let mut sec = [0u8; 512];
+        for c in &clusters {
+            let lba0 = f.data_start + (*c as u64 - 2) * f.sectors_per_cluster;
+            for s in 0..f.sectors_per_cluster {
+                sec.fill(0);
+                let off = written;
+                if off < data.len() {
+                    let end = (off + 512).min(data.len());
+                    sec[..end - off].copy_from_slice(&data[off..end]);
+                }
+                if off < size as usize {
+                    write(lba0 + s, &sec)?;
+                }
+                written += 512;
+                if written >= size as usize {
+                    break;
+                }
+            }
+            let _ = cluster_bytes;
+            if written >= size as usize {
+                break;
+            }
+        }
+        Ok((size, clusters.len()))
+    }
+}
 const BIT_TCP: u64 = 1 << 0;
 const BIT_TIMEOUT: u64 = 1 << 1;
 const FETCH_TIMEOUT_MS: u64 = 15_000;
@@ -118,7 +290,7 @@ mod store {
     }
 
     fn read(lba: u64) -> Result<[u8; 512], String> {
-        let r = ipc::Message::new(blk::READ).word(lba).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        let r = ipc::Message::new(blk::READ).word(lba).word(blk::PART_STORE).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
         if r.label() != 0 {
             return Err(alloc::format!("read lba {lba} failed"));
         }
@@ -130,7 +302,7 @@ mod store {
     }
 
     fn write(lba: u64, data: &[u8; 512]) -> Result<(), String> {
-        let r = ipc::Message::new(blk::WRITE).word(lba).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        let r = ipc::Message::new(blk::WRITE).word(lba).word(blk::PART_STORE).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
         if r.label() != 0 {
             return Err(alloc::format!("write lba {lba} failed"));
         }
@@ -576,6 +748,19 @@ fn install(name: &str) -> Result<String, String> {
     if files.is_empty() {
         return Err(alloc::format!("{name}: archive has no files"));
     }
+    // Kernel packages go to the ESP, not the process store.
+    if e.kind == "kernel" {
+        let kernel = files.iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d.clone()).ok_or("kernel package has no kernel-x86_64")?;
+        let (slot, clusters) = esp::write_kernel(&kernel)?;
+        dprintln!("pkgd: kernel {} written to the ESP ({} bytes into a {slot}-byte slot, {clusters} clusters); reboot to run it", e.version, kernel.len());
+        let mut st = STATE.lock();
+        if let Some(store) = st.store.as_mut() {
+            let _ = store.put(&e.name, &e.version, &e.kind, &digest, &data);
+        }
+        st.installed.retain(|i| i.name != name);
+        st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: digest.clone(), files: Vec::new() });
+        return Ok(alloc::format!("{} {} {} (written to the ESP; `svc reboot` to boot it)", e.name, e.version, digest));
+    }
     let mut st = STATE.lock();
     let persisted = match st.store.as_mut() {
         Some(store) => match store.put(&e.name, &e.version, &e.kind, &digest, &data) {
@@ -597,6 +782,27 @@ fn install(name: &str) -> Result<String, String> {
         files,
     });
     dprintln!("pkgd: installed {} {} ({} bytes, {}.., {persisted})", e.name, e.version, data.len(), &digest[..12]);
+    drop(st);
+    // A service package replaces the running instance through the supervisor.
+    if e.kind == "service" {
+        let binary = unpack(&data).into_iter().find(|(f, _)| *f == e.name).map(|(_, d)| d).ok_or("service package has no binary")?;
+        let pages = (binary.len() as u64).div_ceil(4096).max(1);
+        let (frame, va) = mem::alloc_mapped(pages).map_err(|err| alloc::format!("{err:?}"))?;
+        // SAFETY: pages writable pages mapped at va.
+        unsafe { core::ptr::copy_nonoverlapping(binary.as_ptr(), va as *mut u8, binary.len()) };
+        let _ = mem::unmap_from(0, va, pages);
+        let r = ipc::Message::new(prism_abi::svc::RESTART).word(binary.len() as u64).bytes(e.name.as_bytes()).cap(frame).call(SVC);
+        let _ = cap::delete(frame);
+        let mut b = [0u8; 200];
+        return match r {
+            Ok(r) => {
+                let n = r.bytes_at(0, &mut b);
+                let t = core::str::from_utf8(&b[..n]).unwrap_or("");
+                if r.label() == 0 { Ok(alloc::format!("{} {} {} ({t})", e.name, e.version, digest)) } else { Err(alloc::format!("installed but restart failed: {t}")) }
+            }
+            Err(err) => Ok(alloc::format!("{} {} {} (restart requested: {err:?})", e.name, e.version, digest)),
+        };
+    }
     Ok(alloc::format!("{} {} {}", e.name, e.version, digest))
 }
 
@@ -665,6 +871,10 @@ fn main(_arg: u64) {
     match STATE.lock().repo {
         Some((ip, port)) => dprintln!("pkgd: repository {}:{port}", ipv4_str(ip)),
         None => dprintln!("pkgd: no repository configured"),
+    }
+    // Reachable as `pkgd@<node>` for cluster-wide updates.
+    if let Ok(send_side) = cap::copy(0, slots::ARG0, 0, Rights::SEND) {
+        let _ = ipc::Message::new(prism_abi::fabric::REGISTER).bytes(b"pkgd").cap(send_side).call(FABRIC);
     }
     // Persistent store: load what survived the last boot.
     match store::Store::open() {
@@ -794,6 +1004,10 @@ fn serve(ep: CapSlot) -> ! {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
+            }
+            pkg::KERNEL_INFO => {
+                let v = STATE.lock().installed.iter().find(|i| i.kind == "kernel").map(|i| i.version.clone());
+                ipc::Message::new(0).bytes(match v { Some(v) => alloc::format!("kernel {v}"), None => String::from("kernel unknown (ramdisk build)") }.as_bytes())
             }
             pkg::INFO => {
                 let st = STATE.lock();

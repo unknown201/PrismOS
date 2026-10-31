@@ -35,6 +35,25 @@ pub fn init_interrupts(info: &BootInfo) {
     apic::init(info);
 }
 
+/// Reset the machine: the PCI reset register, then the keyboard controller, then a
+/// triple fault as the last resort.
+pub fn reboot() -> ! {
+    use x86_64::instructions::port::Port;
+    // SAFETY: standard reset mechanisms; the machine is going away.
+    unsafe {
+        Port::<u8>::new(0xCF9).write(0x06);
+        for _ in 0..100_000 {
+            core::hint::spin_loop();
+        }
+        Port::<u8>::new(0x64).write(0xFE);
+        for _ in 0..100_000 {
+            core::hint::spin_loop();
+        }
+        x86_64::instructions::tables::lidt(&x86_64::structures::DescriptorTablePointer { limit: 0, base: x86_64::VirtAddr::new(0) });
+        core::arch::asm!("int3", options(noreturn));
+    }
+}
+
 pub fn halt_loop() -> ! {
     loop {
         x86_64::instructions::hlt();

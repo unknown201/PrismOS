@@ -50,6 +50,7 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
             "fabric" => (FABRIC, slots::ARG2),
             "procd" => (slots::ARG0, slots::ARG3),
             "pkgd" => (PKGD, slots::ARG4),
+            "svc" => (slots::ARG5, slots::ARG5),
             _ => continue,
         };
         g.push(loader::Grant(src, dst, Rights::SEND | Rights::GRANT));

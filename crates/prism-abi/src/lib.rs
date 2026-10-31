@@ -99,6 +99,8 @@ pub enum Syscall {
     ProcExport = 68,
     /// (process, buf, len, reserved_slot_mask) -> threads created (suspended)
     ProcImport = 69,
+    /// (irq_control): reset the machine. Never returns.
+    Reboot = 70,
 
     // IPC
     /// () -> Endpoint cap
@@ -171,6 +173,7 @@ impl Syscall {
             67 => ProcFreeze,
             68 => ProcExport,
             69 => ProcImport,
+            70 => Reboot,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -489,16 +492,35 @@ pub mod net {
     pub const TCP_FINISHED: u64 = 1;
 }
 
+/// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).
+pub mod svc {
+    /// Request: bytes = service name, one Frame cap holding the new binary, data[0] = len.
+    /// init kills the running instance and starts the new binary with the same
+    /// capabilities; if it dies within ROLLBACK_MS, the previous binary is restarted.
+    /// Reply label 0 bytes = report; label 1 bytes = error.
+    pub const RESTART: u64 = 1;
+    /// Reply bytes: one line per service `name state generation`.
+    pub const LIST: u64 = 2;
+    /// Reboot this node (after a kernel update). No reply.
+    pub const REBOOT: u64 = 3;
+    pub const ROLLBACK_MS: u64 = 5000;
+}
+
 /// Block service protocol (`blkd`): the `prism-store` partition, one 512-byte sector per
 /// call. LBAs are relative to the partition.
 pub mod blk {
-    /// Reply: data[0] = store sectors (0 = no store), data[1] = disk capacity in sectors.
+    /// Reply: data[0] = store sectors (0 = no store), data[1] = disk capacity in sectors,
+    /// data[2] = ESP sectors (0 = none).
     pub const INFO: u64 = 1;
-    /// Request: data[0] = lba. Reply label 0: 512 bytes from data[0].
+    /// Request: data[0] = lba, data[1] = partition (PART_STORE or PART_ESP).
+    /// Reply label 0: 512 bytes from data[0].
     pub const READ: u64 = 2;
-    /// Request: data[0] = lba, 512 bytes from data[1]. Reply label 0 ok.
+    /// Request: data[0] = lba, data[1] = partition, 512 bytes from data[2]. Reply 0 ok.
     pub const WRITE: u64 = 3;
     pub const SECTOR: usize = 512;
+    pub const PART_STORE: u64 = 0;
+    /// The EFI system partition, for kernel updates (`pkgd` only).
+    pub const PART_ESP: u64 = 1;
 }
 
 /// Package manager protocol (`pkgd`, spec Section 5.6).
@@ -522,6 +544,8 @@ pub mod pkg {
     /// Request bytes: `ls` (objects as /cas/objects/xx/yyyy paths), `refs` (name@version ->
     /// digest), or `verify` (re-hash every object). Reply bytes: text.
     pub const CAS: u64 = 8;
+    /// Reply bytes: `kernel <version>` of the kernel file on the ESP, or `unknown`.
+    pub const KERNEL_INFO: u64 = 9;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

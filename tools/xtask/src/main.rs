@@ -19,13 +19,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
-const COMMANDS: &[&str] = &["help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
+const COMMANDS: &[&str] = &["help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
-const PACKAGED_PROGRAMS: &[&str] = &["hello", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas"];
+const PACKAGED_PROGRAMS: &[&str] = &["hello", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
+/// Core services published as `service` packages (restarted in place by init).
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -44,6 +46,8 @@ struct Opts {
     display: bool,
     kvm: bool,
     node: Option<String>,
+    /// `--break <service>`: publish that service built to fail at start (rollback test).
+    break_service: Option<String>,
     extra: Vec<String>,
 }
 
@@ -55,6 +59,7 @@ fn main() {
         display: false,
         kvm: false,
         node: None,
+        break_service: None,
         extra: Vec::new(),
     };
     let mut args = args.peekable();
@@ -64,6 +69,7 @@ fn main() {
             "--display" => opts.display = true,
             "--kvm" => opts.kvm = true,
             "--node" => opts.node = args.next(),
+            "--break" => opts.break_service = args.next(),
             other => opts.extra.push(other.to_string()),
         }
     }
@@ -113,7 +119,12 @@ fn main() {
                 .iter()
                 .map(|p| (p.to_string(), build_target_pkg(&root, p, &opts)))
                 .collect();
-            publish::publish(&root, &out, &build, &bins, PACKAGED_MANIFESTS, &NODES[0]);
+            let services: Vec<(String, PathBuf)> = PACKAGED_SERVICES
+                .iter()
+                .map(|p| (p.to_string(), build_target_pkg(&root, p, &opts)))
+                .collect();
+            let kernel = build_target_pkg(&root, "prism-core", &opts);
+            publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
             eprintln!("usage: cargo xtask [build|run|test|deploy|publish|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
@@ -170,6 +181,12 @@ fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
     c.current_dir(root)
         .env("PRISM_BUILD", build_id(root))
         .args(["build", "--package", package, "--bin", pkg, "--target", TARGET]);
+    if opts.break_service.as_deref() == Some(pkg) {
+        c.env("PRISM_BREAK", pkg);
+        println!("xtask: building {pkg} BROKEN on purpose (PRISM_BREAK)");
+    } else {
+        c.env_remove("PRISM_BREAK");
+    }
     if opts.release {
         c.arg("--release");
     }
@@ -372,8 +389,11 @@ fn clippy(root: &Path) {
         "prism-rt",
     ]);
     for p in USER_PROGRAMS {
-        c.args(["--package", p]);
+        if !COMMANDS.contains(p) {
+            c.args(["--package", p]);
+        }
     }
+    c.args(["--package", "prism-commands"]);
     c.args(["--", "-D", "warnings"]);
     status_ok(c.status().expect("clippy"), "clippy (target)");
     let mut h = cargo();

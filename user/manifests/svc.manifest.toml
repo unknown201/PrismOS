@@ -1,0 +1,4 @@
+[program]
+name = "svc"
+kind = "command"
+services = ["svc"]

@@ -604,6 +604,12 @@ fn proxy_cap(node_id: u64, service: &str) -> Option<CapSlot> {
 // --- server ------------------------------------------------------------------------------------
 
 fn main(_arg: u64) {
+    // `cargo xtask publish --break fabricd` builds this package to die at start, to show
+    // the supervisor rolling back a bad service update.
+    if option_env!("PRISM_BREAK") == Some("fabricd") {
+        dprintln!("fabric: deliberately broken build; exiting");
+        return;
+    }
     let (mac, ip) = match ipc::Message::new(net::INFO).call(NET) {
         Ok(r) => (r.word(0), r.word(1) as u32),
         Err(e) => {
