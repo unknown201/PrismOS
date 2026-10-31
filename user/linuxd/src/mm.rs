@@ -278,6 +278,40 @@ impl Mm {
         new
     }
 
+    /// A copy of this address space for a forked child in `slot`/`process`: every mapping
+    /// gets fresh frames holding the same bytes, with the same protection.
+    pub fn fork(&self, slot: usize, process: CapSlot) -> Result<Mm, i64> {
+        let mut m = Mm::new(slot, process);
+        m.brk_start = self.brk_start;
+        m.brk = self.brk;
+        m.mmap_cursor = self.mmap_cursor;
+        for v in &self.vmas {
+            let len = v.end - v.start;
+            let pages = len / PAGE_SIZE;
+            let frame = mem::alloc_frames(pages).map_err(|_| ENOMEM)?;
+            let fr = Arc::new(FrameRef(frame));
+            mem::map_into(0, frame, m.mirror + v.start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+            // SAFETY: both ranges are mapped in our mirrors (the parent's for the life of
+            // this call, the child's just now) and do not overlap.
+            unsafe { core::ptr::copy_nonoverlapping((self.mirror + v.start) as *const u8, (m.mirror + v.start) as *mut u8, len as usize) };
+            mem::map_into(process, frame, v.start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
+            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: fr, frame_off: 0 });
+        }
+        Ok(m)
+    }
+
+    /// Drop every mapping (`execve`).
+    pub fn clear(&mut self) {
+        for v in self.vmas.drain(..) {
+            let pages = (v.end - v.start) / PAGE_SIZE;
+            let _ = mem::unmap_from(self.process, v.start, pages);
+            let _ = mem::unmap_from(0, self.mirror + v.start, pages);
+        }
+        self.brk_start = 0;
+        self.brk = 0;
+        self.mmap_cursor = MMAP_TOP;
+    }
+
     pub fn mapped_pages(&self) -> u64 {
         self.vmas.iter().map(|v| (v.end - v.start) / PAGE_SIZE).sum()
     }

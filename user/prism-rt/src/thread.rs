@@ -89,6 +89,13 @@ pub fn create(process: CapSlot, entry: u64, stack_top: u64, arg: u64, ipc_frame:
     .map(|v| v as CapSlot)
 }
 
+/// `create`, also returning the thread's index within its process (the low 16 bits of a
+/// foreign-ABI supervisor badge).
+pub fn create_indexed(process: CapSlot, entry: u64, stack_top: u64, arg: u64, ipc_frame: CapSlot) -> Result<(CapSlot, u32)> {
+    let (r, index) = syscall5_2(Syscall::ThreadCreate, process as u64, entry, stack_top, arg, ipc_frame as u64);
+    check(r).map(|v| (v as CapSlot, index as u32))
+}
+
 pub fn start(thread: CapSlot) -> Result<()> {
     check(syscall1(Syscall::ThreadStart, thread as u64)).map(|_| ())
 }

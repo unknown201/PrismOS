@@ -82,9 +82,12 @@ pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
 }
 
 /// `ForeignResume`: the supervisor finishes a parked syscall with the message in its own
-/// IPC buffer.
+/// IPC buffer. On a thread that was created and not yet started, a `REPLY_REGISTERS`
+/// message loads its initial registers instead (how `clone` children get the parent's
+/// state); the thread stays suspended until `ThreadStart`.
 pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
-    if !t.is_foreign() || t.state() != ThreadState::BlockedReply || t.reply_to.lock().is_some() {
+    let state = t.state();
+    if !t.is_foreign() || !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.lock().is_some() {
         return Err(Error::Busy);
     }
     let (Some(src), Some(dst)) = (cur.ipc_buffer(), t.ipc_buffer()) else {

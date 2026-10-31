@@ -11,6 +11,8 @@ echo "== hello-linux"
 $CC -static -no-pie -O2 -o out/hello-linux hello-linux/hello.c
 echo "== echo-linux"
 $CC -static -no-pie -O2 -o out/echo-linux echo-linux/echo.c
+echo "== fork-linux"
+$CC -static -no-pie -O2 -pthread -o out/fork-linux fork-linux/fork.c
 
 # nginx: a static build without the modules that need PCRE/zlib/OpenSSL.
 NGINX_VER="${NGINX_VER:-1.26.3}"
@@ -36,5 +38,5 @@ if [ ! -x "out/nginx" ] || [ "${REBUILD_NGINX:-0}" = 1 ]; then
     cd ..
     cp "nginx-$NGINX_VER/conf/mime.types" nginx/rootfs/etc/nginx/mime.types 2>/dev/null || true
 fi
-strip out/hello-linux out/echo-linux
+strip out/hello-linux out/echo-linux out/fork-linux
 ls -l out/

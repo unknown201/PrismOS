@@ -77,7 +77,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_MADVISE | SYS_MSYNC => ret(Ok(0)),
         SYS_GETPID => ret(Ok(t.pid as i64)),
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
-        SYS_GETPPID => ret(Ok(1)),
+        SYS_GETPPID => ret(Ok(t.ppid as i64)),
         SYS_GETUID | SYS_GETGID | SYS_GETEUID | SYS_GETEGID => ret(Ok(0)),
         SYS_SETUID | SYS_SETGID | SYS_SETGROUPS | SYS_SETPGID => ret(Ok(0)),
         SYS_GETGROUPS => ret(Ok(0)),
@@ -101,7 +101,6 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         } else {
             Err(EINVAL)
         }),
-        SYS_KILL | SYS_TGKILL => ret(Ok(0)),
         SYS_RT_SIGSUSPEND | SYS_PAUSE => Action::Park(Wait::Sleep(u64::MAX)),
         SYS_SCHED_YIELD => ret(Ok(0)),
         SYS_GETRLIMIT => ret(write_rlimit(t, a[0], a[1])),
@@ -193,8 +192,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         | SYS_SELECT | SYS_PSELECT6 => crate::net::syscall(t, ti, nr, a, regs),
         SYS_EVENTFD2 | SYS_EVENTFD => ret(eventfd(t, a[0], if nr == SYS_EVENTFD2 { a[1] as u32 } else { 0 })),
 
-        // --- processes
-        SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_EXECVE | SYS_WAIT4 => ret(Err(ENOSYS)),
+        // --- processes (clone/fork/execve/wait4/kill live in process.rs)
         SYS_SETITIMER | SYS_GETITIMER | SYS_ALARM => ret(Ok(0)),
         _ => {
             prism_rt::dprintln!("linuxd: {}: unsupported syscall {nr} ({})", t.name, name(nr));
@@ -415,21 +413,24 @@ fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
             let _ = ti;
             Action::Park(Wait::Futex { addr, deadline })
         }
-        FUTEX_WAKE => {
-            let mut n = 0;
-            for th in t.threads.iter_mut() {
-                if matches!(th.wait, Some(Wait::Futex { addr: w, .. }) if w == addr) && n < val {
-                    th.wait = Some(Wait::Sleep(0)); // wakes with 0 at the next event pass
-                    n += 1;
-                }
-            }
-            if n > 0 {
-                crate::kick();
-            }
-            Action::Ret(n as i64)
-        }
+        FUTEX_WAKE => Action::Ret(futex_wake(t, addr, val) as i64),
         _ => Action::Ret(-ENOSYS),
     }
+}
+
+/// Wake up to `max` threads parked in FUTEX_WAIT on `addr`; returns how many.
+pub fn futex_wake(t: &mut Task, addr: u64, max: u32) -> u32 {
+    let mut n = 0;
+    for th in t.threads.iter_mut() {
+        if matches!(th.wait, Some(Wait::Futex { addr: w, .. }) if w == addr) && n < max {
+            th.wait = Some(Wait::Sleep(0)); // wakes with 0 at the next event pass
+            n += 1;
+        }
+    }
+    if n > 0 {
+        crate::kick();
+    }
+    n
 }
 
 // --- file descriptors ---------------------------------------------------------------------
@@ -493,6 +494,28 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             }
         }
         FdKind::Socket(_) => crate::net::read(t, _ti, fd, buf, len),
+        FdKind::Local(p, e) => {
+            let out = match t.mm.slice(buf, len) {
+                Ok(s) => s,
+                Err(e) => return Action::Ret(-e),
+            };
+            match crate::local::read(p, e, out) {
+                Ok(Some((n, fds))) => {
+                    for (fp, fe) in fds {
+                        crate::local::release(fp, fe); // read(2) drops passed descriptors
+                    }
+                    Action::Ret(n as i64)
+                }
+                Ok(None) => {
+                    if f.flags & O_NONBLOCK != 0 {
+                        Action::Ret(-EAGAIN)
+                    } else {
+                        Action::Park(Wait::Socket { deadline: None })
+                    }
+                }
+                Err(e) => Action::Ret(-e),
+            }
+        }
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
         FdKind::Remote(ino) => {
             let out = match t.mm.slice(buf, len) {
@@ -596,6 +619,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             Kind::Symlink(_) => Err(EINVAL),
         },
         FdKind::Socket(_) => crate::net::write(t, fd, data),
+        FdKind::Local(p, e) => crate::local::write(p, e, data, Vec::new()),
         FdKind::Remote(ino) => {
             if flags & O_ACCMODE == O_RDONLY {
                 return Err(EBADF);
@@ -748,10 +772,12 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     Ok(fd as i64)
 }
 
-fn close(t: &mut Task, fd: u64) -> R {
+pub fn close(t: &mut Task, fd: u64) -> R {
     let f = t.fds.get_mut(fd as usize).and_then(|f| f.take()).ok_or(EBADF)?;
-    if let FdKind::Socket(s) = f.kind {
-        crate::net::close_socket(t, s);
+    match f.kind {
+        FdKind::Socket(s) => crate::net::close_socket(t, s),
+        FdKind::Local(p, e) => crate::local::release(p, e),
+        _ => {}
     }
     // A closed descriptor leaves every epoll set it was in (as on Linux).
     crate::net::forget_fd(t, fd);
@@ -822,7 +848,7 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
             let s = remote::stat(&p)?;
             write_remote_stat(t, addr, &s)
         }
-        FdKind::Socket(_) => write_stat(t, addr, S_IFSOCK | 0o777, 0, 1),
+        FdKind::Socket(_) | FdKind::Local(..) => write_stat(t, addr, S_IFSOCK | 0o777, 0, 1),
         _ => write_stat(t, addr, S_IFIFO | 0o600, 0, 1),
     }
 }
@@ -1112,8 +1138,10 @@ fn fcntl(t: &mut Task, fd: u64, cmd: u32, arg: u64) -> R {
 fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
     let f = t.fd(fd)?;
     let (kind, fl) = (f.kind.clone(), f.flags & !O_CLOEXEC);
-    if let FdKind::Socket(s) = kind {
-        crate::net::socket_dup(t, s);
+    match kind {
+        FdKind::Socket(s) => crate::net::socket_dup(t, s),
+        FdKind::Local(p, e) => crate::local::retain(p, e),
+        _ => {}
     }
     match to {
         None => Ok(t.alloc_fd(kind, fl | flags)? as i64),
@@ -1151,7 +1179,8 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
             s[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // c_lflag: ICANON|ECHO|ISIG...
             Ok(0)
         }
-        (FdKind::Socket(_), FIONBIO) => {
+        (FdKind::Socket(_) | FdKind::Local(..), FIOASYNC) => Ok(0),
+        (FdKind::Socket(_) | FdKind::Local(..), FIONBIO) => {
             let on = t.mm.read_u64(arg)? as u32 != 0;
             let f = t.fd_mut(fd)?;
             if on {
@@ -1164,6 +1193,10 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
         (FdKind::Socket(s), FIONREAD) => {
             let n = crate::net::readable_bytes(t, s);
             t.mm.write_u32(arg, n as u32)?;
+            Ok(0)
+        }
+        (FdKind::Local(p, e), FIONREAD) => {
+            t.mm.write_u32(arg, crate::local::readable(p, e) as u32)?;
             Ok(0)
         }
         (FdKind::Node(_), _) | (FdKind::Dir(_), _) => Err(ENOTTY),

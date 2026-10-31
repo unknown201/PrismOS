@@ -1,6 +1,7 @@
 //! Linux processes and threads as the personality sees them.
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use prism_abi::CapSlot;
@@ -28,6 +29,9 @@ impl Regs {
     pub fn arg(&self, i: usize) -> u64 {
         self.0[[R_RDI, R_RSI, R_RDX, R_R10, R_R8, R_R9][i]]
     }
+    pub fn args(&self) -> [u64; 6] {
+        [self.arg(0), self.arg(1), self.arg(2), self.arg(3), self.arg(4), self.arg(5)]
+    }
 }
 
 /// What a parked thread is waiting for.
@@ -44,6 +48,8 @@ pub enum Wait {
     /// epoll_wait / poll: re-run when netd signals or the deadline passes.
     Epoll { deadline: Option<u64> },
     Poll { deadline: Option<u64> },
+    /// wait4: re-run when a child exits.
+    Child,
 }
 
 pub struct LThread {
@@ -66,6 +72,7 @@ pub enum Action {
     Park(Wait),
 }
 
+#[derive(Clone)]
 pub struct Fd {
     pub kind: FdKind,
     pub flags: u32,
@@ -89,11 +96,15 @@ pub enum FdKind {
     Remote(u64),
     /// A directory on the shared file system (its path there).
     RemoteDir(alloc::string::String),
+    /// One end (0 or 1) of an AF_UNIX socket pair (index into `local::PAIRS`).
+    Local(usize, usize),
 }
 
 pub struct Task {
     pub kpid: u64,
     pub pid: u32,
+    /// Linux parent pid: 1 for programs started by `procd` and for orphans.
+    pub ppid: u32,
     pub name: String,
     pub process: CapSlot,
     pub console: CapSlot,
@@ -105,6 +116,8 @@ pub struct Task {
     pub threads: Vec<LThread>,
     pub exited: bool,
     pub exit_code: i32,
+    /// Non-zero when the process ended by a signal (wait status = the signal number).
+    pub exit_signal: i32,
     pub sigmask: u64,
     pub sigactions: Vec<[u64; 4]>,
     pub sockets: Vec<Option<crate::net::Socket>>,
@@ -112,6 +125,13 @@ pub struct Task {
     pub eventfds: Vec<u64>,
     pub trace: bool,
     pub syscalls: u64,
+    /// Scheduling priority of its threads (from the manifest).
+    pub priority: u64,
+    /// Live children (Linux pids) and exited ones not yet collected: (pid, wait status).
+    pub children: Vec<u32>,
+    pub zombies: Vec<(u32, i32)>,
+    /// The executable image (`/proc/self/exe`; shared with forked children).
+    pub exe: Arc<Vec<u8>>,
 }
 
 impl Task {
@@ -153,5 +173,20 @@ impl Task {
         for s in self.sockets.iter_mut().flatten() {
             s.close();
         }
+        for f in self.fds.iter().flatten() {
+            if let FdKind::Local(p, e) = f.kind {
+                crate::local::release(p, e);
+            }
+        }
+    }
+
+    /// The descriptor table of a forked child (shared objects gain a reference).
+    pub fn fork_fds(&self) -> Vec<Option<Fd>> {
+        for f in self.fds.iter().flatten() {
+            if let FdKind::Local(p, e) = f.kind {
+                crate::local::retain(p, e);
+            }
+        }
+        self.fds.clone()
     }
 }

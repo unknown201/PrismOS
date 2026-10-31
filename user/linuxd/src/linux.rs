@@ -29,6 +29,7 @@ pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
 pub const ENOTSOCK: i64 = 88;
 pub const EOPNOTSUPP: i64 = 95;
+pub const EPROTONOSUPPORT: i64 = 93;
 pub const EAFNOSUPPORT: i64 = 97;
 pub const EADDRINUSE: i64 = 98;
 pub const EADDRNOTAVAIL: i64 = 99;
@@ -101,6 +102,7 @@ pub const TCGETS: u64 = 0x5401;
 pub const TIOCGWINSZ: u64 = 0x5413;
 pub const FIONBIO: u64 = 0x5421;
 pub const FIONREAD: u64 = 0x541B;
+pub const FIOASYNC: u64 = 0x5452;
 
 // clocks
 pub const CLOCK_REALTIME: u64 = 0;

@@ -1,0 +1,11 @@
+# Threads and processes test (linux/fork-linux/fork.c), Milestone 4e: `run fork-linux` runs
+# four pthreads, forks, waits, re-executes itself and kills a child.
+[program]
+name = "fork-linux"
+abi = "linux"
+
+[[component]]
+name = "fork-linux"
+binary = "fork-linux"
+latency_class = "interactive"
+trace = false

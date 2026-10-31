@@ -91,6 +91,19 @@ pub fn syscall5(n: Syscall, a: u64, b: u64, c: u64, d: u64, e: u64) -> i64 {
     ret
 }
 
+/// Five arguments, two results (rax, rdx).
+#[inline(always)]
+pub fn syscall5_2(n: Syscall, a: u64, b: u64, c: u64, d: u64, e: u64) -> (i64, u64) {
+    let ret: i64;
+    let second: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             inlateout("rdx") c => second, in("r10") d, in("r8") e, out("rcx") _, out("r11") _,
+             options(nostack));
+    }
+    (ret, second)
+}
+
 #[inline(always)]
 pub fn syscall6(n: Syscall, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
     let ret: i64;

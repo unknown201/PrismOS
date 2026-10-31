@@ -4,6 +4,7 @@
 //! readiness change in `netd` wakes the event thread, which re-runs the parked syscall
 //! (accept, recv, epoll_wait, poll are side-effect free until they succeed).
 
+use alloc::collections::BTreeMap;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -23,7 +24,6 @@ const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_NONBLOCK: u64 = 0x800;
 const SOCK_CLOEXEC: u64 = 0x8_0000;
-const EPROTONOSUPPORT: i64 = 93;
 
 const EPOLL_CTL_ADD: u64 = 1;
 const EPOLL_CTL_DEL: u64 = 2;
@@ -37,7 +37,42 @@ const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
 
 static MY_IP: AtomicU32 = AtomicU32::new(0);
+/// `netd` handles referenced by more than one task (after `fork`): handle -> tasks. A handle
+/// that is absent belongs to one task.
+static HANDLE_REFS: spin::Mutex<BTreeMap<u64, u32>> = spin::Mutex::new(BTreeMap::new());
 
+fn retain_handle(h: u64) {
+    *HANDLE_REFS.lock().entry(h).or_insert(1) += 1;
+}
+
+/// Drop one task's reference; true when it was the last.
+fn release_handle(h: u64) -> bool {
+    let mut m = HANDLE_REFS.lock();
+    match m.get_mut(&h) {
+        Some(n) if *n > 1 => {
+            *n -= 1;
+            false
+        }
+        Some(_) => {
+            m.remove(&h);
+            true
+        }
+        None => true,
+    }
+}
+
+/// The socket table of a forked child: the same sockets, sharing the `netd` handles.
+pub fn fork_sockets(parent: &[Option<Socket>]) -> Vec<Option<Socket>> {
+    let v = parent.to_vec();
+    for s in v.iter().flatten() {
+        if let Some(h) = s.handle() {
+            retain_handle(h);
+        }
+    }
+    v
+}
+
+#[derive(Clone, Copy)]
 pub enum SockState {
     Unbound,
     Bound(u16),
@@ -45,6 +80,7 @@ pub enum SockState {
     Connected(u64),
 }
 
+#[derive(Clone)]
 pub struct Socket {
     pub state: SockState,
     pub refs: u32,
@@ -60,13 +96,16 @@ impl Socket {
     }
 
     pub fn close(&mut self) {
-        if let Some(h) = self.handle() {
+        if let Some(h) = self.handle()
+            && release_handle(h)
+        {
             let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(NETD);
         }
         self.state = SockState::Unbound;
     }
 }
 
+#[derive(Clone)]
 pub struct EpItem {
     fd: u64,
     events: u32,
@@ -75,6 +114,7 @@ pub struct EpItem {
     last: u32,
 }
 
+#[derive(Clone)]
 pub struct Epoll {
     items: Vec<EpItem>,
 }
@@ -205,6 +245,7 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
         FdKind::Console => EPOLLOUT,
         FdKind::Node(_) | FdKind::Dir(_) | FdKind::Remote(_) | FdKind::RemoteDir(_) => EPOLLIN | EPOLLOUT,
         FdKind::EventFd(e) => EPOLLOUT | if t.eventfds.get(*e).copied().unwrap_or(0) > 0 { EPOLLIN } else { 0 },
+        FdKind::Local(p, e) => crate::local::ready(*p, *e),
         FdKind::Epoll(_) => 0,
     }
 }
@@ -218,7 +259,7 @@ fn deadline_ms(timeout: i64) -> Option<u64> {
 pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) -> Action {
     let r: Result<i64, i64> = match nr {
         SYS_SOCKET => socket(t, a[0], a[1], a[2]),
-        SYS_SOCKETPAIR => Err(ENOSYS),
+        SYS_SOCKETPAIR => crate::local::socketpair(t, a),
         SYS_BIND => bind(t, a[0], a[1], a[2]),
         SYS_LISTEN => listen(t, a[0], a[1]),
         SYS_ACCEPT => return accept(t, ti, a[0], a[1], a[2], 0),
@@ -233,10 +274,25 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
         }
         SYS_SENDMSG => sendmsg(t, a[0], a[1]),
         SYS_RECVFROM => return read(t, ti, a[0], a[1], a[2]),
-        SYS_RECVMSG => recvmsg(t, ti, a[0], a[1]),
-        SYS_SHUTDOWN => shutdown(t, a[0]),
+        SYS_RECVMSG => return recvmsg(t, ti, a[0], a[1]),
+        SYS_SHUTDOWN => match t.fd(a[0]).map(|f| f.kind.clone()) {
+            Ok(FdKind::Local(..)) => Ok(0),
+            _ => shutdown(t, a[0]),
+        },
         SYS_GETSOCKNAME => sockname(t, a[0], a[1], a[2], false),
         SYS_GETPEERNAME => sockname(t, a[0], a[1], a[2], true),
+        SYS_SETSOCKOPT | SYS_GETSOCKOPT if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Local(..))) => {
+            let mut r = Ok(0);
+            if nr == SYS_GETSOCKOPT {
+                if a[3] != 0 {
+                    r = r.and(t.mm.write_u32(a[3], 0).map(|_| 0));
+                }
+                if a[4] != 0 {
+                    r = r.and(t.mm.write_u32(a[4], 4).map(|_| 0));
+                }
+            }
+            r
+        }
         SYS_SETSOCKOPT => sock_of(t, a[0]).map(|_| 0),
         SYS_GETSOCKOPT => getsockopt(t, a),
         SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
@@ -456,15 +512,41 @@ fn sendmsg(t: &mut Task, fd: u64, msg: u64) -> Result<i64, i64> {
     for (base, len) in msghdr_iov(t, msg)? {
         data.extend_from_slice(t.mm.slice(base, len)?);
     }
+    if let FdKind::Local(p, e) = t.fd(fd)?.kind {
+        let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
+        let fds = if control != 0 { crate::local::fds_from_cmsg(t, control, controllen) } else { Vec::new() };
+        return crate::local::write(p, e, &data, fds);
+    }
     write(t, fd, &data)
 }
 
-fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64) -> Result<i64, i64> {
+/// recvmsg on a socket or a pair end. `Ok(None)`: nothing yet (the caller parks or EAGAINs).
+fn recvmsg_into(t: &mut Task, fd: u64, msg: u64) -> Result<Option<i64>, i64> {
+    let Some((base, len)) = msghdr_iov(t, msg)?.into_iter().find(|(_, l)| *l > 0) else { return Ok(Some(0)) };
+    t.mm.write_u32(msg + 48, 0)?; // msg_flags: nothing truncated
+    if let FdKind::Local(p, e) = t.fd(fd)?.kind {
+        let out = t.mm.slice(base, len)?;
+        let Some((n, fds)) = crate::local::read(p, e, out)? else { return Ok(None) };
+        let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
+        let written = crate::local::fds_to_cmsg(t, fds, control, controllen);
+        t.mm.write_u64(msg + 40, written)?;
+        return Ok(Some(n as i64));
+    }
     let si = sock_of(t, fd)?;
-    let Some((base, len)) = msghdr_iov(t, msg)?.into_iter().find(|(_, l)| *l > 0) else { return Ok(0) };
-    match recv_into(t, si, base, len)? {
-        Some(n) => Ok(n),
-        None => Err(EAGAIN),
+    recv_into(t, si, base, len)
+}
+
+fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64) -> Action {
+    match recvmsg_into(t, fd, msg) {
+        Ok(Some(n)) => Action::Ret(n),
+        Ok(None) => {
+            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+                Action::Ret(-EAGAIN)
+            } else {
+                Action::Park(Wait::Socket { deadline: None })
+            }
+        }
+        Err(e) => Action::Ret(-e),
     }
 }
 

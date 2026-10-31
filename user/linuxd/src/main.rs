@@ -13,14 +13,17 @@ extern crate alloc;
 
 mod linux;
 mod loader;
+mod local;
 mod mm;
 mod net;
+mod process;
 mod remote;
 mod sys;
 mod task;
 mod vfs;
 
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
@@ -33,9 +36,10 @@ use task::{Action, Fd, FdKind, LThread, Regs, Task, Wait};
 
 prism_rt::entry!(main);
 
-struct State {
-    tasks: Vec<Option<Task>>,
-    next_pid: u32,
+pub struct State {
+    pub tasks: Vec<Option<Task>>,
+    /// Next Linux pid/tid (one namespace, as on Linux).
+    pub next_pid: u32,
 }
 
 static STATE: Mutex<State> = Mutex::new(State { tasks: Vec::new(), next_pid: 100 });
@@ -113,11 +117,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);
     let loaded = loader::load(&mut m, &elf, &argv, &envp, &random)?;
-    drop(elf);
-
-    let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
-    let tcap = thread::create(process, loaded.entry, loaded.rsp, 0, ipc_frame).map_err(|e| alloc::format!("thread: {e:?}"))?;
-    let _ = thread::set_priority(tcap, priority.clamp(1, 11));
+    let priority = priority.clamp(1, 11);
+    let (tcap, index) = process::new_thread(process, loaded.entry, loaded.rsp, priority).map_err(|e| alloc::format!("thread: errno {e}"))?;
 
     let mut fds = Vec::new();
     for _ in 0..3 {
@@ -127,6 +128,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     st.tasks[slot] = Some(Task {
         kpid,
         pid,
+        ppid: 1,
         name: name.clone(),
         process,
         console,
@@ -135,9 +137,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         fds,
         cwd,
         umask: 0o022,
-        threads: alloc::vec![LThread { index: 0, tid: pid, cap: tcap, clear_child_tid: 0, wait: None, regs: Regs::default() }],
+        threads: alloc::vec![LThread { index, tid: pid, cap: tcap, clear_child_tid: 0, wait: None, regs: Regs::default() }],
         exited: false,
         exit_code: 0,
+        exit_signal: 0,
         sigmask: 0,
         sigactions: alloc::vec![[0u64; 4]; linux::NSIG],
         sockets: Vec::new(),
@@ -145,6 +148,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         eventfds: Vec::new(),
         trace,
         syscalls: 0,
+        priority,
+        children: Vec::new(),
+        zombies: Vec::new(),
+        exe: Arc::new(elf),
     });
     drop(st);
     thread::start(tcap).map_err(|e| alloc::format!("start: {e:?}"))?;
@@ -167,16 +174,38 @@ fn reclaim_dead(st: &mut State) {
     }
 }
 
-fn finish(st: &mut State, slot: usize, how: &str) {
-    if let Some(mut t) = st.tasks[slot].take() {
-        if t.trace || how != "exited" {
-            dprintln!("linuxd: {} pid {} {how} (code {}, {} syscalls)", t.name, t.pid, t.exit_code, t.syscalls);
+/// A task ended: `how` is "exited" (exit/exit_group), "faulted", "signalled" (kill from a
+/// Linux process) or "killed" (its kernel process died behind our back, e.g. `kill` on the
+/// shell). Its parent gets the wait status; its children are orphaned, or taken down with it
+/// when it was killed from outside, so `kill nginx` ends the workers too.
+pub fn finish(st: &mut State, slot: usize, how: &str) {
+    let Some(mut t) = st.tasks[slot].take() else { return };
+    if how == "killed" && t.exit_signal == 0 {
+        t.exit_signal = process::SIGKILL;
+    }
+    if t.trace || how != "exited" {
+        dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
+    }
+    if t.threads.len() > 1 || how == "signalled" {
+        // exit_group with other threads alive: take the whole process down.
+        let _ = thread::process_destroy(t.process);
+    }
+    t.release();
+    let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.tasks[i].as_ref().is_some_and(|c| c.ppid == t.pid)).collect();
+    for cs in child_slots {
+        let c = st.tasks[cs].as_mut().unwrap();
+        if how == "killed" {
+            let _ = thread::process_destroy(c.process);
+            finish(st, cs, "killed");
+        } else {
+            c.ppid = 1;
         }
-        if t.threads.len() > 1 {
-            // exit_group with other threads alive: take the whole process down.
-            let _ = thread::process_destroy(t.process);
-        }
-        t.release();
+    }
+    let status = if t.exit_signal != 0 { t.exit_signal } else { (t.exit_code & 0xff) << 8 };
+    if let Some(p) = st.tasks.iter_mut().flatten().find(|p| p.pid == t.ppid) {
+        p.children.retain(|&c| c != t.pid);
+        p.zombies.push((t.pid, status));
+        kick();
     }
 }
 
@@ -211,7 +240,12 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
         dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
         return ipc::Message::new(REPLY_KILL);
     };
-    let act = sys::dispatch(t, ti, &mut regs);
+    let act = if process::handles(regs.nr()) {
+        process::dispatch(&mut st, slot, ti, &mut regs)
+    } else {
+        sys::dispatch(st.tasks[slot].as_mut().unwrap(), ti, &mut regs)
+    };
+    let t = st.tasks[slot].as_mut().unwrap();
     match &act {
         Action::Park(w) => {
             t.threads[ti].wait = Some(w.clone());
@@ -219,11 +253,11 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
             kick();
         }
         Action::Kill => {
-            let exited = t.exited;
-            if exited {
-                finish(&mut st, slot, "exited");
+            if t.exited {
+                let how = if t.exit_signal != 0 { "signalled" } else { "exited" };
+                finish(&mut st, slot, how);
             } else {
-                t.threads.remove(ti);
+                process::thread_exit(t, ti);
             }
         }
         _ => {}
@@ -250,6 +284,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         dprintln!("linuxd: {}", line.trim_end());
         t.exited = true;
         t.exit_code = 128 + 11;
+        t.exit_signal = process::SIGSEGV;
         finish(&mut st, slot, "faulted");
     }
     ipc::Message::new(REPLY_KILL)
@@ -273,7 +308,8 @@ fn serve(ep: CapSlot) -> ! {
                 let mut m = ipc::Message::new(0);
                 let mut text = String::new();
                 for t in st.tasks.iter().flatten() {
-                    text.push_str(&alloc::format!("{} pid {} threads {} fds {} pages {} syscalls {}\n", t.name, t.pid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
+                    // One line per task: name pid ppid kernel-pid threads fds pages syscalls.
+                    text.push_str(&alloc::format!("{} {} {} {} {} {} {} {}\n", t.name.rsplit('/').next().unwrap_or("?"), t.pid, t.ppid, t.kpid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
                 }
                 m = m.bytes(text.as_bytes());
                 m
@@ -349,6 +385,13 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                         let (r, d) = net::check_wait(t, ti, &w, now);
                         track(d, &mut next);
                         r
+                    }
+                    Wait::Child => {
+                        let a = t.threads[ti].regs.args();
+                        match process::wait4(t, a) {
+                            Action::Ret(v) => Some(v),
+                            _ => None,
+                        }
                     }
                 };
                 if let Some(v) = result {

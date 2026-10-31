@@ -314,6 +314,46 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     Ok(pid)
 }
 
+/// A Linux process as `linuxd` lists it.
+struct LinuxTask {
+    pid: u32,
+    ppid: u32,
+    kpid: u64,
+    threads: u64,
+}
+
+/// Every Linux process on this node (programs and their forked children).
+fn linux_tasks() -> Vec<LinuxTask> {
+    let mut out = Vec::new();
+    let Ok(r) = ipc::Message::new(prism_abi::linux::LIST).call(LINUXD) else { return out };
+    let mut b = [0u8; 960];
+    let n = r.bytes_at(0, &mut b);
+    for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
+        let f: Vec<&str> = line.split(' ').collect();
+        if f.len() >= 5
+            && let (Ok(pid), Ok(ppid), Ok(kpid), Ok(threads)) = (f[1].parse(), f[2].parse(), f[3].parse(), f[4].parse())
+        {
+            out.push(LinuxTask { pid, ppid, kpid, threads });
+        }
+    }
+    out
+}
+
+/// (processes, threads) in the tree rooted at Linux pid `root`.
+fn linux_tree(all: &[LinuxTask], root: u32) -> (u64, u64) {
+    let mut procs = 0;
+    let mut threads = 0;
+    let mut stack = vec![root];
+    while let Some(pid) = stack.pop() {
+        if let Some(t) = all.iter().find(|t| t.pid == pid) {
+            procs += 1;
+            threads += t.threads;
+            stack.extend(all.iter().filter(|c| c.ppid == pid && c.pid != pid).map(|c| c.pid));
+        }
+    }
+    (procs, threads)
+}
+
 /// Copy `data` into a fresh frame (for handing files to another service).
 fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
     let pages = (data.len() as u64).div_ceil(4096).max(1);
@@ -566,6 +606,7 @@ fn serve(ep: CapSlot) -> ! {
                 }
             }
             procd::LIST => {
+                let linux = linux_tasks();
                 let mut t = TABLE.lock();
                 // Finished shell commands are not worth a row.
                 t.procs.retain(|p| !(p.quiet && p.state != procd::STATE_RUNNING));
@@ -573,10 +614,22 @@ fn serve(ep: CapSlot) -> ! {
                 let mut m = ipc::Message::new(0).word(listed.len() as u64);
                 let mut names: Vec<u8> = Vec::new();
                 for p in listed {
-                    let threads = thread::process_info(p.cap).map(|(th, _)| th).unwrap_or(0);
+                    let mut threads = thread::process_info(p.cap).map(|(th, _)| th).unwrap_or(0);
                     let cpu_ms = thread::process_stats(p.cap).map(|(us, _)| us / 1000).unwrap_or(0);
-                    m = m.word(p.pid).word(p.state).word(threads).word(cpu_ms);
                     names.extend_from_slice(p.label.as_bytes());
+                    // A Linux program's forked children live in linuxd: count them into the row.
+                    if p.state == procd::STATE_RUNNING
+                        && !linux.is_empty()
+                        && let Ok(kpid) = thread::process_kernel_pid(p.cap)
+                        && let Some(root) = linux.iter().find(|l| l.kpid == kpid)
+                    {
+                        let (procs, th) = linux_tree(&linux, root.pid);
+                        threads = th;
+                        if procs > 1 {
+                            names.extend_from_slice(alloc::format!(" (+{} children)", procs - 1).as_bytes());
+                        }
+                    }
+                    m = m.word(p.pid).word(p.state).word(threads).word(cpu_ms);
                     names.push(0);
                     let r = &p.reason;
                     names.extend_from_slice(&r.as_bytes()[..r.len().min(40)]);

@@ -441,15 +441,39 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   `getdents64`, `mkdir`, `unlink`, `rename`, `truncate`, reads, writes, `sendfile`) to
   `fsd` over IPC, so a file written with `fs write` on the shell is served by nginx and
   nginx's access log is readable with `fs cat`, before and after a reboot.
-- **Not yet:** `fork`/`clone`/`execve`/threads (nginx runs with `master_process off`;
-  `clone` needs a way to set a new thread's fs base and registers), `socketpair`, pipes,
-  UDP and IPv6 sockets, signal delivery, `mmap` of `/data` files, `chdir` into `/data`,
-  lazy page mapping, and migration of foreign processes.
+- **Processes and threads** (stage 4e, `user/linuxd/src/process.rs`). A Linux thread is
+  another kernel thread of the same `FOREIGN_ABI` process: `clone(CLONE_THREAD)` creates it
+  suspended (`ThreadCreate` now also returns the thread's index, the low half of its badge),
+  loads the parent's registers with rax = 0, the new stack and the `CLONE_SETTLS` fs base
+  through `ForeignResume` (accepted on a not-yet-started foreign thread), then starts it;
+  `CLONE_PARENT_SETTID`, `CLONE_CHILD_SETTID` and `CLONE_CHILD_CLEARTID` (the tid word is
+  cleared and futex-woken when the thread exits) make musl's `pthread_create` and
+  `pthread_join` work. `fork` (also `vfork` and `clone` without `CLONE_VM`) creates a new
+  `FOREIGN_ABI` process supervised by `linuxd`, copies every mapping into fresh frames
+  through the mirror (no copy-on-write yet), clones the descriptor table (sockets keep
+  sharing their `netd` handle through a reference count, socket-pair ends likewise), the
+  private file tree, signal state and cwd, and starts one thread with the parent's
+  registers and rax = 0. `execve` loads a new image (from the private tree, `/data` or
+  `/proc/self/exe`) into the cleared address space of the calling process, closes
+  `O_CLOEXEC` descriptors and resets handlers. `wait4` collects zombies (`WNOHANG` or
+  parked until a child ends); `kill`/`tgkill` end the target with the signal as its wait
+  status (signals ignored by default are dropped; handlers cannot run yet). `getppid`,
+  `socketpair(AF_UNIX, SOCK_STREAM)` with message boundaries and `SCM_RIGHTS` descriptor
+  passing (`local.rs`) complete what an nginx master needs: `run nginx` now runs
+  `master_process on` with two forked workers accepting on the shared listening socket.
+  Children stay inside the personality: `procd` tracks the program it started, `ps`
+  shows it as `nginx (+2 children)` with the tree's thread count, and killing it from the
+  shell takes its descendants down with it (a parent that exits normally orphans them to
+  ppid 1).
+- **Not yet:** pipes, UDP and IPv6 sockets, signal delivery (handlers), copy-on-write
+  `fork`, `execve` of a multi-threaded process with running threads, process groups,
+  `mmap` of `/data` files, `chdir` into `/data`, lazy page mapping, and migration of
+  foreign processes.
 
 Each Linux program ships as a `linux` package: the static binary built by `linux/build.sh`
 in the `prism-pkg` container (`cargo xtask linux`), its manifest with `abi = "linux"` and
 `rootfs = "<name>-rootfs.tar"`, and the archive. Scope for nginx was about sixty syscalls;
-`linuxd` answers 95. This is the gVisor / WSL1 approach and needs no hardware
+`linuxd` answers 103. This is the gVisor / WSL1 approach and needs no hardware
 virtualization.
 
 ### 4.3 Tier 3: MicroVMs (`vmmd`, Phase 3b)
@@ -582,14 +606,18 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   inversion; user-space mutexes still spin, so the rule is "helpers inherit".
 - **The user runtime heap grows on demand** (256 KiB chunks mapped into a reserved 256 MiB
   range) instead of a fixed arena; `init` keeps whole service binaries for rollback.
-- **Linux personality limits (Milestone 4).** One Linux thread per process (no
-  `fork`/`clone`/`execve`; nginx runs `master_process off`), no `socketpair`/pipes/UDP/IPv6,
-  signals are recorded but never delivered, the private tree is a RAM copy of the
-  package's rootfs archive (only `/data` is shared and persistent), `mmap` is eager (no
-  lazy faults), socket data crosses `netd` in 936-byte IPC chunks (the bulk
-  shared-frame path is still the open item from 3a), wall-clock time starts at a fixed
-  2026-10-31 epoch (no RTC), `EPOLLET` is emulated, and foreign processes are pinned to the
-  node that started them (`movable = false`).
+- **Linux personality limits (Milestone 4).** `fork` copies the whole address space (no
+  copy-on-write; a few milliseconds for nginx's 5 MiB), a process may create at most 256
+  threads over its life (kernel thread indices are not reused) and 64 at a time, forked
+  children are not `procd` processes (they are counted into their program's `ps` row and
+  die with it, but cannot be addressed or moved individually), no pipes/UDP/IPv6, signals
+  end a process or are dropped but handlers never run (so `kill` of a worker is abrupt and
+  nginx's master, parked in `sigsuspend`, never reaps or restarts workers), process groups
+  are not modelled, the private tree is a RAM copy of the package's rootfs archive (only
+  `/data` is shared and persistent), `mmap` is eager (no lazy faults), socket data crosses
+  `netd` in 936-byte IPC chunks (the bulk shared-frame path is still the open item from
+  3a), wall-clock time starts at a fixed 2026-10-31 epoch (no RTC), `EPOLLET` is emulated,
+  and foreign processes are pinned to the node that started them (`movable = false`).
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -711,6 +739,7 @@ near-term milestones.
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot |
+| **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest. | Planned |
 | **5c** | Hardware pass-through | IOMMU driver, DACs, `devmgr`, GPU direct access. | Planned |
@@ -905,10 +934,15 @@ side-effect free until they succeed. The mirror avoids a copy-in/copy-out API an
 user pointer an address the personality can read directly.
 
 **Consequences.** One IPC round trip per syscall (tens of microseconds; nginx makes about
-twenty per request). Lazy page mapping and `fork` need kernel help (fault-driven mapping is
-already delivered as a `FAULT` message; copy-on-write address-space cloning is not built).
-The supervisor must preserve every register except rax on `REPLY_RETURN`: the first nginx
-run crashed in musl's `sysconf` when rdx was zeroed with the native two-value convention.
+twenty per request). Lazy page mapping needs kernel help (fault-driven mapping is already
+delivered as a `FAULT` message). `fork` did not: the supervisor creates a second
+`FOREIGN_ABI` process and copies the mappings through its mirror, which costs a few
+milliseconds per fork of nginx and would want copy-on-write frames from the kernel to get
+cheaper. Threads needed two small kernel additions: `ThreadCreate` returns the thread index
+(the badge) and `ForeignResume` loads a suspended thread's registers, so the personality
+sets the child's full register set and fs base before the first instruction runs. The
+supervisor must preserve every register except rax on `REPLY_RETURN`: the first nginx run
+crashed in musl's `sysconf` when rdx was zeroed with the native two-value convention.
 
 ### ADR-016: Manifest-driven placement with fixed, hint and auto modes
 **Context.** Placement must be hintable or fixed per application, and every decision must

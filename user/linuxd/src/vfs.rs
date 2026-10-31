@@ -24,6 +24,7 @@ pub enum Kind {
     Char(Dev),
 }
 
+#[derive(Clone)]
 pub struct Node {
     pub kind: Kind,
     pub mode: u32,
@@ -31,6 +32,7 @@ pub struct Node {
     pub children: Vec<(String, usize)>,
 }
 
+#[derive(Clone)]
 pub struct Vfs {
     pub nodes: Vec<Node>,
 }

@@ -315,6 +315,8 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             // sit below the service's own threads, or a spinlock they share deadlocks.
             let inherited = cur.sched.lock().priority;
             t.sched.lock().priority = inherited;
+            // The index within the process rides in rdx (foreign-ABI badges carry it).
+            f.rdx = t.index as u64;
             let slot = proc_
                 .caps
                 .lock()
