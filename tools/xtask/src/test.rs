@@ -15,7 +15,7 @@ struct Case {
 }
 
 const CASES: &[Case] = &[
-    Case { command: "help", expect: "commands:" },
+    Case { command: "help", expect: "help            this text" },
     Case { command: "echo hello prism", expect: "\nhello prism" },
     Case { command: "uptime", expect: " s\r\n" },
     Case { command: "caps", expect: "slot  8: Endpoint" },
