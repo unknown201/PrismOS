@@ -5,10 +5,12 @@
 //!   cargo xtask test  [--release]      build, boot in QEMU, drive the shell over TCP serial
 //!   cargo xtask deploy [--release] [--node piper|host|all]   build, flash the VM(s), restart
 //!   cargo xtask clippy                 clippy for every target
+//!   cargo xtask publish [--release]    build packages, write the index, push to the repository container
 //!
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
 
 mod image;
+mod publish;
 mod test;
 
 use std::env;
@@ -17,7 +19,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd"];
+/// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
+const PACKAGED_PROGRAMS: &[&str] = &["hello"];
+/// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
+const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -99,8 +105,16 @@ fn main() {
         "clippy" => {
             clippy(&root);
         }
+        "publish" => {
+            let build = build_id(&root);
+            let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
+                .iter()
+                .map(|p| (p.to_string(), build_target_pkg(&root, p, &opts)))
+                .collect();
+            publish::publish(&root, &out, &build, &bins, PACKAGED_MANIFESTS, &NODES[0]);
+        }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -129,9 +143,29 @@ fn profile_dir(opts: &Opts) -> &'static str {
 }
 
 /// Build one package for the bare-metal target and return the path of its binary.
+/// Short identifier baked into binaries (`PRISM_BUILD`): git short hash plus a dirty flag.
+fn build_id(root: &Path) -> String {
+    let sha = Command::new("git")
+        .args(["rev-parse", "--short=7", "HEAD"])
+        .current_dir(root)
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_else(|| "nogit".into());
+    let dirty = Command::new("git")
+        .args(["status", "--porcelain", "--untracked-files=no"])
+        .current_dir(root)
+        .output()
+        .map(|o| !o.stdout.is_empty())
+        .unwrap_or(false);
+    if dirty { format!("{sha}+") } else { sha }
+}
+
 fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
     let mut c = cargo();
     c.current_dir(root)
+        .env("PRISM_BUILD", build_id(root))
         .args(["build", "--package", pkg, "--target", TARGET]);
     if opts.release {
         c.arg("--release");
@@ -151,8 +185,15 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     let mut tar = prism_tar::write::Builder::new();
     for prog in USER_PROGRAMS {
         let bin = build_target_pkg(root, prog, opts);
-        let data = fs::read(&bin).expect("read user binary");
+        let data = publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"));
         tar.add_file(prog, &data);
+    }
+    // Repository address for pkgd, if the operator recorded one.
+    if let Ok(repo) = fs::read_to_string(root.join("vm").join("pkg-repo.txt")) {
+        let repo = repo.trim();
+        if !repo.is_empty() {
+            tar.add_file("pkg.conf", format!("repo={repo}\n").as_bytes());
+        }
     }
     // Manifests ride along next to the binaries they describe (spec Section 3.7).
     if let Ok(dir) = fs::read_dir(root.join("user").join("manifests")) {

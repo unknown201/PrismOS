@@ -51,11 +51,8 @@ pub fn write_program_info(process: CapSlot, framebuffer: FramebufferInfo, args: 
 }
 
 /// Returns our capability to the new process, or an error message.
-pub fn spawn(archive: &prism_tar::Archive, spec: &SpawnSpec) -> Result<CapSlot, String> {
-    let entry = archive
-        .find(spec.binary)
-        .ok_or_else(|| alloc::format!("{} is not in the ramdisk", spec.binary))?;
-    let elf = prism_elf::Elf::parse(entry.data).map_err(|e| alloc::format!("{}: {e:?}", spec.binary))?;
+pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
+    let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{}: {e:?}", spec.binary))?;
     let pages = elf.page_count();
 
     let (image, image_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("image frames: {e:?}"))?;

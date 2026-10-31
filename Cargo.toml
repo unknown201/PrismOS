@@ -14,6 +14,7 @@ members = [
     "user/fabricd",
     "user/procd",
     "user/hello",
+    "user/pkgd",
     "tools/xtask",
 ]
 # `cargo build` at the root only builds the host tool. Kernel and user packages are

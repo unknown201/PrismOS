@@ -34,6 +34,29 @@ prism_rt::entry!(main);
 
 const FABRIC: CapSlot = slots::ARG1;
 const LOCAL_CONSOLE: CapSlot = slots::ARG2;
+const PKGD: CapSlot = slots::ARG3;
+
+/// A file by name: an installed package's copy wins over the ramdisk's.
+fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
+    if let Ok(r) = ipc::Message::new(prism_abi::pkg::FILE).bytes(name.as_bytes()).call(PKGD)
+        && r.label() == 0
+        && let Some(&frame) = r.caps().first()
+    {
+        let len = r.word(0) as usize;
+        let pages = (len as u64).div_ceil(4096).max(1);
+        let out = mem::map_frame(frame, pages, Rights::READ).ok().map(|va| {
+            // SAFETY: pages read-only pages mapped at va, holding len bytes.
+            let data = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
+            let _ = mem::unmap_from(0, va, pages);
+            data
+        });
+        let _ = cap::delete(frame);
+        if let Some(data) = out {
+            return Some((data, "package"));
+        }
+    }
+    archive().find(name).map(|e| (e.data.to_vec(), "ramdisk"))
+}
 
 struct Proc {
     pid: u64,
@@ -218,8 +241,9 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     let node = TABLE.lock().node.clone();
     let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
     let fb = *FB.lock();
+    let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
     let res = loader::spawn(
-        &archive(),
+        &elf_bytes,
         &loader::SpawnSpec {
             binary,
             args,
@@ -253,7 +277,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
         votes: 0,
     });
-    dprintln!("procd: {node}:{pid} {label} started ({reason})");
+    dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
     Ok(pid)
 }
 
@@ -282,11 +306,11 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
 }
 
 fn load_manifest(program: &str, args: &str) -> Result<Manifest, String> {
-    match archive().find(&alloc::format!("{program}.manifest.toml")) {
-        Some(e) => Manifest::parse(program, core::str::from_utf8(e.data).map_err(|_| "manifest is not UTF-8")?),
+    match file_bytes(&alloc::format!("{program}.manifest.toml")) {
+        Some((data, _)) => Manifest::parse(program, core::str::from_utf8(&data).map_err(|_| "manifest is not UTF-8")?),
         None => {
-            if archive().find(program).is_none() {
-                return Err(alloc::format!("{program}: no such program in the ramdisk"));
+            if file_bytes(program).is_none() {
+                return Err(alloc::format!("{program}: not installed and not in the ramdisk"));
             }
             Ok(Manifest::single(program, args))
         }

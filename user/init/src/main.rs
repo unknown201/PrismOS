@@ -92,6 +92,20 @@ fn main(_arg: u64) {
         }
     }
 
+    let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
+    let pkgd = spawn(
+        &archive,
+        "pkgd",
+        &info.framebuffer,
+        &[
+            Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
+            Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+            Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+            Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        ],
+    );
+    dprintln!("init: pkgd started (process cap {pkgd})");
+
     let procd_ep = ipc::endpoint_create().expect("procd endpoint");
     let procd = spawn(
         &archive,
@@ -104,6 +118,7 @@ fn main(_arg: u64) {
             Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
             Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
             Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+            Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: procd started (process cap {procd})");
@@ -118,6 +133,7 @@ fn main(_arg: u64) {
             Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
             Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
             Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+            Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
         ],
     );
     dprintln!("init: shell started (process cap {shell})");

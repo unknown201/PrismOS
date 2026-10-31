@@ -1,0 +1,116 @@
+//! `cargo xtask publish`: build packages from the workspace, write `index.txt` with BLAKE3
+//! digests, and push everything to the `prism-pkg` container on piper (spec Section 5.6).
+//!
+//! Package: a ustar archive with `package.toml` plus the files. Index line:
+//! `name version kind file size blake3hex`.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+/// Strip debug info from a target binary with the toolchain's llvm-objcopy; None if the
+/// tool is missing (callers fall back to the unstripped file).
+pub fn stripped(bin: &Path) -> Option<Vec<u8>> {
+    let sysroot = Command::new("rustc").args(["--print", "sysroot"]).output().ok()?;
+    let sysroot = PathBuf::from(String::from_utf8_lossy(&sysroot.stdout).trim());
+    let host = std::env::var("HOST_TRIPLE").unwrap_or_else(|_| {
+        if cfg!(windows) { "x86_64-pc-windows-msvc".into() } else { "x86_64-unknown-linux-gnu".into() }
+    });
+    let objcopy = sysroot.join("lib").join("rustlib").join(&host).join("bin").join(if cfg!(windows) { "llvm-objcopy.exe" } else { "llvm-objcopy" });
+    if !objcopy.exists() {
+        return None;
+    }
+    let out = bin.with_extension("stripped");
+    let status = Command::new(objcopy)
+        .arg("--strip-debug")
+        .arg(bin)
+        .arg(&out)
+        .stdout(Stdio::null())
+        .status()
+        .ok()?;
+    if !status.success() {
+        return None;
+    }
+    fs::read(&out).ok()
+}
+
+struct Package {
+    name: String,
+    version: String,
+    kind: &'static str,
+    file: String,
+    bytes: Vec<u8>,
+    digest: String,
+}
+
+fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String, Vec<u8>)]) -> Package {
+    let mut tar = prism_tar::write::Builder::new();
+    let toml = format!("[package]\nname = \"{name}\"\nversion = \"{version}\"\nkind = \"{kind}\"\n");
+    tar.add_file("package.toml", toml.as_bytes());
+    for (fname, data) in files {
+        tar.add_file(fname, data);
+    }
+    let bytes = tar.finish();
+    let digest = blake3::hash(&bytes).to_hex().to_string();
+    Package {
+        name: name.into(),
+        version: version.into(),
+        kind,
+        file: format!("{name}-{version}.tar"),
+        bytes,
+        digest,
+    }
+}
+
+pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)], manifests: &[&str], node: &super::Node) {
+    let version = format!("0.1.0-{build}");
+    let manifests_dir = root.join("user").join("manifests");
+    let mut packages: Vec<Package> = Vec::new();
+
+    for (name, path) in bins {
+        let data = stripped(path).unwrap_or_else(|| fs::read(path).expect("read binary"));
+        let mut files = vec![(name.clone(), data)];
+        let m = manifests_dir.join(format!("{name}.manifest.toml"));
+        if m.exists() {
+            files.push((format!("{name}.manifest.toml"), fs::read(&m).unwrap()));
+        }
+        packages.push(make_package(name, &version, "program", &files));
+    }
+    for name in manifests {
+        let m = manifests_dir.join(format!("{name}.manifest.toml"));
+        if !m.exists() {
+            eprintln!("xtask: no manifest for {name}, skipping");
+            continue;
+        }
+        packages.push(make_package(name, &version, "manifest", &[(format!("{name}.manifest.toml"), fs::read(&m).unwrap())]));
+    }
+
+    let dir = out.join("pkg");
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let mut index = String::from("# name version kind file size blake3\n");
+    for p in &packages {
+        fs::write(dir.join(&p.file), &p.bytes).unwrap();
+        index.push_str(&format!("{} {} {} {} {} {}\n", p.name, p.version, p.kind, p.file, p.bytes.len(), p.digest));
+        println!("xtask: package {} {} ({} bytes, {}..)", p.name, p.version, p.bytes.len(), &p.digest[..12]);
+    }
+    fs::write(dir.join("index.txt"), &index).unwrap();
+
+    // Ship to the container: scp to the host, then pct push each file into /srv/pkg.
+    let ct = fs::read_to_string(root.join("vm").join("pkg-container.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "127".into());
+    println!("xtask: uploading {} packages to {} container {ct}", packages.len(), node.name);
+    let mut scp = Command::new("scp");
+    scp.args(["-i", super::SSH_KEY, "-o", "BatchMode=yes", "-r"]).arg(&dir).arg(format!("{}:/root/pkg-upload", node.ssh));
+    super::status_ok(scp.status().expect("scp"), "scp packages");
+    let mut script = String::from("set -e; cd /root/pkg-upload; for f in *; do pct push ");
+    script.push_str(&ct);
+    script.push_str(" \"$f\" \"/srv/pkg/$f\" >/dev/null; done; rm -rf /root/pkg-upload; pct exec ");
+    script.push_str(&ct);
+    script.push_str(" -- sh -c 'ls -l /srv/pkg | tail -n +2 | wc -l; hostname -I'");
+    let status = Command::new("ssh")
+        .args(["-i", super::SSH_KEY, "-o", "BatchMode=yes", node.ssh, &script])
+        .status()
+        .expect("ssh");
+    super::status_ok(status, "push packages");
+    println!("xtask: index.txt and {} package files are live", packages.len());
+}

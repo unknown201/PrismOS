@@ -10,7 +10,7 @@ use alloc::vec::Vec;
 use core::fmt::Write;
 
 use prism_abi::console::{CLEAR, MAX_BYTES, READ, SUBSCRIBE, WRITE};
-use prism_abi::{fabric, net, procd};
+use prism_abi::{fabric, net, pkg, procd};
 use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, ipc, sys};
 
@@ -133,6 +133,65 @@ fn main(_arg: u64) {
 
 const FABRIC: CapSlot = slots::ARG2;
 const PROCD: CapSlot = slots::ARG3;
+const PKGD: CapSlot = slots::ARG4;
+
+fn pkg_cmd(con: &Console, rest: &str) {
+    let (op, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let (label, payload): (u64, &str) = match op {
+        "list" | "" => (pkg::LIST, ""),
+        "install" => (pkg::INSTALL, arg.trim()),
+        "update" => (pkg::UPDATE, ""),
+        "remove" => (pkg::REMOVE, arg.trim()),
+        "repo" => (pkg::SET_REPO, arg.trim()),
+        "info" => (pkg::INFO, ""),
+        _ => {
+            cprint!(con, "usage: pkg list | install <name> | update | remove <name> | repo <ip[:port]> | info\r\n");
+            return;
+        }
+    };
+    let t0 = sys::uptime_ms();
+    match ipc::Message::new(label).bytes(payload.as_bytes()).call(PKGD) {
+        Ok(r) => {
+            let mut b = [0u8; 936];
+            let n = r.bytes_at(0, &mut b);
+            let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+            let mut o = Out(con, String::new());
+            if r.label() != 0 {
+                let _ = write!(o, "pkg {op}: {}\r\n", if text.is_empty() { "failed" } else { text });
+                return;
+            }
+            match label {
+                pkg::LIST => {
+                    let _ = write!(o, "{:<12} {:<16} {:<9} {:>8}  STATE\r\n", "PACKAGE", "VERSION", "KIND", "SIZE");
+                    for line in text.lines() {
+                        let f: Vec<&str> = line.split_whitespace().collect();
+                        if f.len() < 6 {
+                            continue;
+                        }
+                        let state = match (f[4], f[5]) {
+                            ("1", "1") => "installed, update available",
+                            ("1", _) => "installed",
+                            _ => "available",
+                        };
+                        let _ = write!(o, "{:<12} {:<16} {:<9} {:>8}  {}\r\n", f[0], f[1], f[2], f[3], state);
+                    }
+                }
+                pkg::INSTALL => {
+                    let _ = write!(o, "installed {} in {} ms\r\n", text, sys::uptime_ms() - t0);
+                }
+                _ => {
+                    for line in text.lines() {
+                        let _ = write!(o, "{line}\r\n");
+                    }
+                    if text.is_empty() {
+                        let _ = write!(o, "ok\r\n");
+                    }
+                }
+            }
+        }
+        Err(e) => cprint!(con, "pkgd: {e:?}\r\n"),
+    }
+}
 
 fn fmt_rtt(us: u64) -> String {
     if us == u64::MAX {
@@ -545,7 +604,7 @@ fn run(con: &Console, cmd: &str) {
     match name {
         "help" => cprint!(
             con,
-            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n  ps              every process on every node\r\n  kill <node:pid> end a process anywhere\r\n  where <node:pid>  why a process is where it is\r\n  top             node load and processes by CPU time\r\n  explain <prog> [@node]  dry-run placement of a program\r\n  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
+            "commands:\r\n  help            this text\r\n  echo <text>     print text\r\n  uptime          milliseconds since boot\r\n  caps            list this process's capabilities\r\n  net             link, MAC and IPv4 address from netd\r\n  nodes           cluster members, round trip and uptime\r\n  ping <node|ip>  measured round trip to a node\r\n  hostname <name> rename this node\r\n  services        cluster service names\r\n  say <node> <text>  print on another node's console (remote endpoint)\r\n  run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n  ps              every process on every node\r\n  kill <node:pid> end a process anywhere\r\n  where <node:pid>  why a process is where it is\r\n  top             node load and processes by CPU time\r\n  pkg list|install <n>|update|remove <n>|repo <ip>|info  packages from the repository\r\n  explain <prog> [@node]  dry-run placement of a program\r\n  feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n  clear           clear the screen\r\n  yield           give up the CPU once\r\n  fault           dereference a null pointer (kernel kills this thread)\r\n  panic           Rust panic in the shell\r\n"
         ),
         "net" => match ipc::Message::new(net::INFO).call(slots::ARG1) {
             Ok(r) => {
@@ -571,6 +630,7 @@ fn run(con: &Console, cmd: &str) {
         "kill" => kill_cmd(con, rest),
         "where" => where_cmd(con, rest),
         "top" => top(con),
+        "pkg" => pkg_cmd(con, rest),
         "explain" => explain_cmd(con, rest),
         "feature" => feature_cmd(con, rest),
         "say" => say(con, rest),

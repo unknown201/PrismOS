@@ -1,0 +1,19 @@
+[package]
+name = "pkgd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS package manager: fetches packages over HTTP, verifies BLAKE3 digests, serves files to procd"
+
+[[bin]]
+name = "pkgd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-tar.workspace = true
+spin.workspace = true
+blake3 = { version = "1", default-features = false }

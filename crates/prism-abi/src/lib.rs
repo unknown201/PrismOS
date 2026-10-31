@@ -398,6 +398,8 @@ pub mod slots {
     pub const ARG1: CapSlot = 9;
     pub const ARG2: CapSlot = 10;
     pub const ARG3: CapSlot = 11;
+    pub const ARG4: CapSlot = 12;
+    pub const ARG5: CapSlot = 13;
     /// First slot programs may use freely.
     pub const FIRST_FREE: CapSlot = 16;
 }
@@ -468,6 +470,43 @@ pub mod net {
     pub const SUBSCRIBE: u64 = 4;
     /// Maximum payload bytes per datagram through IPC.
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
+
+    // TCP client sockets (Milestone 3).
+    /// Request: data[0] = ipv4, data[1] = port. Reply label 0: data[0] = handle.
+    pub const TCP_CONNECT: u64 = 10;
+    /// Request: data[0] = handle, bytes from data[1]. Reply label 0: data[0] = bytes queued
+    /// (less than sent when the window is full; 0 = try again after a notification).
+    pub const TCP_SEND: u64 = 11;
+    /// Request: data[0] = handle. Reply label 0: data[0] = state (0 open, 1 finished:
+    /// no more data will arrive), bytes from data[1].
+    pub const TCP_RECV: u64 = 12;
+    /// Request: data[0] = handle.
+    pub const TCP_CLOSE: u64 = 13;
+    /// Request: data[0] = handle, data[1] = bits, one Notification cap (SEND). Signalled
+    /// when data can be received, data can be sent, or the connection changes state.
+    pub const TCP_SUBSCRIBE: u64 = 14;
+    pub const TCP_OPEN: u64 = 0;
+    pub const TCP_FINISHED: u64 = 1;
+}
+
+/// Package manager protocol (`pkgd`, spec Section 5.6).
+pub mod pkg {
+    /// Reply bytes: one line per package `name version kind size installed updatable`.
+    pub const LIST: u64 = 1;
+    /// Request bytes: package name. Reply label 0 bytes = `name version digest`; 1 = error.
+    pub const INSTALL: u64 = 2;
+    /// Reinstall every installed package whose repository digest changed. Reply bytes.
+    pub const UPDATE: u64 = 3;
+    /// Request bytes: package name.
+    pub const REMOVE: u64 = 4;
+    /// Request bytes: `ip:port` of the repository.
+    pub const SET_REPO: u64 = 5;
+    /// Request bytes: file name (a program binary or `<name>.manifest.toml`). Reply
+    /// label 0: one Frame cap holding the file, data[0] = length, bytes = package version.
+    /// Label 1: not installed.
+    pub const FILE: u64 = 6;
+    /// Reply bytes: repository address and the installed set.
+    pub const INFO: u64 = 7;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

@@ -21,7 +21,7 @@ use prism_abi::{CapSlot, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, udp};
+use smoltcp::socket::{dhcpv4, tcp, udp};
 use smoltcp::time::Instant;
 use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
@@ -41,7 +41,17 @@ struct Datagram {
     data: Vec<u8>,
 }
 
+/// A client TCP connection owned by some service.
+struct TcpConn {
+    handle: SocketHandle,
+    subscriber: Option<(CapSlot, u64)>,
+    /// Last state reported, to signal only on change.
+    last: (bool, bool, bool), // (can_recv, can_send, open)
+}
+
 struct Stack {
+    tcp: Vec<Option<TcpConn>>,
+    next_port: u16,
     nic: Option<virtio::Nic>,
     iface: Option<Interface>,
     sockets: Option<SocketSet<'static>>,
@@ -56,6 +66,8 @@ struct Stack {
 }
 
 static STACK: Mutex<Stack> = Mutex::new(Stack {
+    tcp: Vec::new(),
+    next_port: 49152,
     nic: None,
     iface: None,
     sockets: None,
@@ -146,7 +158,7 @@ impl phy::TxToken for TxToken<'_> {
 // --- poll thread -------------------------------------------------------------------------------
 
 fn poll_once(st: &mut Stack) -> Option<u64> {
-    let Stack { nic, iface, sockets, dhcp, udp, ip, gateway, dhcp_done, inbound, subscribers, started_ms } = st;
+    let Stack { nic, iface, sockets, dhcp, udp, ip, gateway, dhcp_done, inbound, subscribers, started_ms, tcp, .. } = st;
     let (Some(nic), Some(iface), Some(sockets)) = (nic.as_mut(), iface.as_mut(), sockets.as_mut()) else { return None };
     let ts = now();
     let mut dev = NicDevice(nic);
@@ -210,6 +222,18 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
         // Bound the queue if nobody drains it.
         while inbound.len() > 64 {
             inbound.pop_front();
+        }
+    }
+    // TCP connections: notify owners on readiness changes, free fully closed sockets.
+    for slot in tcp.iter_mut() {
+        let Some(c) = slot else { continue };
+        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+        let now = (s.can_recv(), s.can_send(), s.is_open());
+        if now != c.last {
+            c.last = now;
+            if let Some((ntf, bits)) = c.subscriber {
+                let _ = ipc::signal(ntf, bits);
+            }
         }
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
@@ -334,6 +358,106 @@ fn serve(ep: CapSlot) -> ! {
                 match d {
                     Some(d) => ipc::Message::new(0).word(d.src_ip as u64).word(d.src_port as u64).bytes(&d.data),
                     None => ipc::Message::new(0).word(0).word(0).bytes(&[]),
+                }
+            }
+            net::TCP_CONNECT => {
+                let ip = msg.word(0) as u32;
+                let port = msg.word(1) as u16;
+                let mut st = STACK.lock();
+                let result = (|| {
+                    let Stack { iface, sockets, tcp, next_port, ip: my_ip, .. } = &mut *st;
+                    let (Some(iface), Some(sockets)) = (iface.as_mut(), sockets.as_mut()) else { return Err(2u64) };
+                    if my_ip.is_none() {
+                        return Err(2);
+                    }
+                    let rx = tcp::SocketBuffer::new(vec![0u8; 32 * 1024]);
+                    let tx = tcp::SocketBuffer::new(vec![0u8; 8 * 1024]);
+                    let mut sock = tcp::Socket::new(rx, tx);
+                    let local = *next_port;
+                    *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
+                    sock.connect(iface.context(), (Ipv4Address::from_bits(ip), port), local).map_err(|_| 1u64)?;
+                    let handle = sockets.add(sock);
+                    let conn = TcpConn { handle, subscriber: None, last: (false, false, true) };
+                    let idx = match tcp.iter().position(|c| c.is_none()) {
+                        Some(i) => {
+                            tcp[i] = Some(conn);
+                            i
+                        }
+                        None => {
+                            tcp.push(Some(conn));
+                            tcp.len() - 1
+                        }
+                    };
+                    Ok(idx as u64)
+                })();
+                drop(st);
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                match result {
+                    Ok(h) => ipc::Message::new(0).word(h),
+                    Err(e) => ipc::Message::new(e),
+                }
+            }
+            net::TCP_SEND => {
+                let h = msg.word(0) as usize;
+                let n = msg.bytes_at(1, &mut scratch);
+                let queued = {
+                    let mut st = STACK.lock();
+                    let Stack { sockets, tcp, .. } = &mut *st;
+                    match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
+                        (Some(c), Some(sockets)) => sockets.get_mut::<tcp::Socket>(c.handle).send_slice(&scratch[..n]).unwrap_or(0),
+                        _ => usize::MAX,
+                    }
+                };
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                if queued == usize::MAX { ipc::Message::new(1) } else { ipc::Message::new(0).word(queued as u64) }
+            }
+            net::TCP_RECV => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { sockets, tcp, .. } = &mut *st;
+                match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
+                    (Some(c), Some(sockets)) => {
+                        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                        let n = if s.can_recv() { s.recv_slice(&mut scratch[..net::MAX_BYTES]).unwrap_or(0) } else { 0 };
+                        let finished = n == 0 && !s.may_recv();
+                        drop(st);
+                        let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                        ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).bytes(&scratch[..n])
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            net::TCP_CLOSE => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { sockets, tcp, .. } = &mut *st;
+                if let (Some(slot), Some(sockets)) = (tcp.get_mut(h), sockets.as_mut())
+                    && let Some(c) = slot.take()
+                {
+                    sockets.get_mut::<tcp::Socket>(c.handle).abort();
+                    sockets.remove(c.handle);
+                }
+                drop(st);
+                let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                ipc::Message::new(0)
+            }
+            net::TCP_SUBSCRIBE => {
+                let h = msg.word(0) as usize;
+                let bits = msg.word(1);
+                match msg.caps().first() {
+                    Some(&cap) => {
+                        let mut st = STACK.lock();
+                        match st.tcp.get_mut(h).and_then(|c| c.as_mut()) {
+                            Some(c) => {
+                                if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
+                                    let _ = cap::delete(old);
+                                }
+                                ipc::Message::new(0)
+                            }
+                            None => ipc::Message::new(1),
+                        }
+                    }
+                    None => ipc::Message::new(1),
                 }
             }
             net::SUBSCRIBE => match msg.caps().first() {

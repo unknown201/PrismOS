@@ -38,7 +38,12 @@ fn main(_arg: u64) {
         }
     }
 
-    say(&alloc::format!("\r\nhello from {node}{}{}\r\n", if tag.is_empty() { "" } else { ": " }, tag));
+    say(&alloc::format!(
+        "\r\nhello from {node}{}{} (build {})\r\n",
+        if tag.is_empty() { "" } else { ": " },
+        tag,
+        option_env!("PRISM_BUILD").unwrap_or("dev")
+    ));
     let _ = node;
     if !looping {
         return;

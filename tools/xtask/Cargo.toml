@@ -9,3 +9,4 @@ description = "PrismOS build driver: cargo xtask build | image | run | deploy"
 prism-tar = { workspace = true, features = ["write"] }
 fatfs = "0.3"
 gpt = "3"
+blake3 = "1"
