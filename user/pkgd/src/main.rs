@@ -16,7 +16,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, Rights, net, pkg, slots};
-use prism_rt::{cap, dprintln, ipc, mem, sys};
+use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
 
 prism_rt::entry!(main);
@@ -476,6 +476,13 @@ fn install(name: &str) -> Result<String, String> {
         // SAFETY: pages writable pages mapped at va.
         unsafe { core::ptr::copy_nonoverlapping(binary.as_ptr(), va as *mut u8, binary.len()) };
         let _ = mem::unmap_from(0, va, pages);
+        if e.name == "pkgd" {
+            // Our own update: the client must get its reply before init replaces us, so a
+            // helper thread asks for the restart a moment later.
+            *SELF_RESTART.lock() = Some((frame, binary.len()));
+            thread::spawn(self_restart_thread, 0).map_err(|err| alloc::format!("restart thread: {err:?}"))?;
+            return Ok(alloc::format!("{} {} {} (pkgd restarts itself in a moment)", e.name, e.version, digest));
+        }
         let r = ipc::Message::new(prism_abi::svc::RESTART).word(binary.len() as u64).bytes(e.name.as_bytes()).cap(frame).call(SVC);
         let _ = cap::delete(frame);
         let mut b = [0u8; 200];
@@ -506,12 +513,30 @@ fn list_text() -> Result<String, String> {
     Ok(out)
 }
 
+/// The frame holding our own replacement binary, handed to init after the reply went out.
+static SELF_RESTART: Mutex<Option<(CapSlot, usize)>> = Mutex::new(None);
+
+extern "C" fn self_restart_thread(_: u64) -> ! {
+    let t0 = sys::uptime_ms();
+    while sys::uptime_ms() < t0 + 500 {
+        sys::yield_now();
+    }
+    if let Some((frame, len)) = SELF_RESTART.lock().take() {
+        let _ = ipc::Message::new(prism_abi::svc::RESTART).word(len as u64).bytes(b"pkgd").cap(frame).call(SVC);
+    }
+    loop {
+        sys::yield_now();
+    }
+}
+
 /// Bring every package the repository offers to its repository version: installed ones
 /// whose digest changed, and the ramdisk's own programs, services, manifests and kernel,
 /// which count as installed at the ramdisk's build (`build.txt`). After `cargo xtask
 /// publish`, `pkg update @all` is how the nodes move on without a flash.
 fn update_all() -> Result<String, String> {
-    let entries = refresh_index()?;
+    let mut entries = refresh_index()?;
+    // pkgd last: its own update restarts it.
+    entries.sort_by_key(|e| e.name == "pkgd");
     let (installed, build): (Vec<(String, String)>, String) = {
         let st = STATE.lock();
         (st.installed.iter().map(|i| (i.name.clone(), i.digest.clone())).collect(), st.ramdisk_build.clone())
