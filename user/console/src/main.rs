@@ -181,6 +181,8 @@ fn main(_arg: u64) {
     dprintln!("console: ready ({}x{} framebuffer, COM1, PS/2)", fb.width, fb.height);
 
     let ep = slots::ARG0;
+    // Tells readers this is a new console (after a package update) with no subscribers yet.
+    let instance = prism_rt::sys::uptime_ms().max(1);
     let mut scratch = [0u8; MAX_BYTES];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
@@ -202,7 +204,7 @@ fn main(_arg: u64) {
                     scratch[i] = b;
                 }
                 drop(sh);
-                ipc::Message::new(0).bytes(&scratch[..n])
+                ipc::Message::new(0).word(instance).bytes(&scratch[..n])
             }
             SUBSCRIBE => {
                 let n = ipc::notification_create().expect("subscriber notification");

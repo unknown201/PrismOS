@@ -9,6 +9,7 @@ extern crate alloc;
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::cell::Cell;
 
 use prism_abi::console::{MAX_BYTES, READ, SUBSCRIBE, WRITE};
 use prism_abi::{CapSlot, procd, slots};
@@ -20,7 +21,11 @@ const PROCD: CapSlot = slots::ARG3;
 
 struct Console {
     ep: CapSlot,
-    input_ntf: CapSlot,
+    /// The input notification the current console instance signals (0 before the first
+    /// subscription).
+    input_ntf: Cell<CapSlot>,
+    /// The console instance we are subscribed to; a restarted console has a new one.
+    instance: Cell<u64>,
 }
 
 impl Console {
@@ -30,17 +35,41 @@ impl Console {
         }
     }
 
+    /// Ask the (possibly new) console instance to signal us when input arrives.
+    fn subscribe(&self) {
+        if let Ok(r) = ipc::Message::new(SUBSCRIBE).call(self.ep)
+            && let Some(&n) = r.caps().first()
+        {
+            let old = self.input_ntf.replace(n);
+            if old != 0 {
+                let _ = cap::delete(old);
+            }
+        }
+    }
+
     /// Block until at least one byte of input is available; return what was read.
     fn read(&self) -> Vec<u8> {
         let mut buf = [0u8; MAX_BYTES];
         loop {
             if let Ok(r) = ipc::Message::new(READ).call(self.ep) {
-                let n = r.bytes_at(0, &mut buf);
+                if r.word(0) != self.instance.get() {
+                    // A restarted console (package update) starts with no subscribers.
+                    self.instance.set(r.word(0));
+                    self.subscribe();
+                }
+                let n = r.bytes_at(1, &mut buf);
                 if n > 0 {
                     return buf[..n].to_vec();
                 }
             }
-            let _ = ipc::wait(self.input_ntf);
+            let ntf = self.input_ntf.get();
+            if ntf == 0 {
+                prism_rt::sys::yield_now();
+                continue;
+            }
+            // Wake once a second anyway, to notice a console that was replaced.
+            let _ = ipc::timer_set(ntf, 1000, 1 << 1);
+            let _ = ipc::wait(ntf);
         }
     }
 }
@@ -85,9 +114,8 @@ fn launch(con: &Console, line: &str, exit_ntf: CapSlot) {
 
 fn main(_arg: u64) {
     let ep = slots::ARG0;
-    let sub = ipc::Message::new(SUBSCRIBE).call(ep).expect("subscribe to console");
-    let input_ntf = *sub.caps().first().expect("console returned no notification");
-    let con = Console { ep, input_ntf };
+    let con = Console { ep, input_ntf: Cell::new(0), instance: Cell::new(0) };
+    con.subscribe();
     let exit_ntf = ipc::notification_create().expect("exit notification");
 
     con.write("\r\nPrismOS 0.1.0 shell. Type `help`.\r\n");

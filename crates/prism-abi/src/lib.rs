@@ -866,7 +866,8 @@ pub mod procd {
 pub mod console {
     /// data[0] = byte count, bytes packed from data[1].
     pub const WRITE: u64 = 1;
-    /// Reply: data[0] = byte count (may be 0), bytes packed from data[1].
+    /// Reply: data[0] = the console instance (changes when the console is restarted by a
+    /// package update: subscribers are gone, subscribe again), bytes packed from data[1].
     pub const READ: u64 = 2;
     /// Reply carries one Notification cap signalled whenever input arrives.
     pub const SUBSCRIBE: u64 = 3;
