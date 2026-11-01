@@ -48,7 +48,7 @@ fn main(_arg: u64) {
                 _ => String::from("<node>"),
             };
             let locked = ipc::Message::new(fs::STAT).bytes(TOKEN_FILE.as_bytes()).call(FSD).map(|r| r.label() == 0).unwrap_or(false);
-            cprint!(&con, "web interface: http://{addr}:8080/\r\n");
+            cprint!(&con, "web interface: https://{addr}/ (TLS, with the node's certificate) or http://{addr}:8080/\r\n");
             if locked {
                 cprint!(&con, "access: token required (set with `web token <secret>`, `web token off` opens it)\r\n");
             } else {

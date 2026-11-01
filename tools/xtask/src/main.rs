@@ -130,6 +130,9 @@ fn main() {
                 std::process::exit(1);
             }
         }
+        "cert" => {
+            cert_ensure(&root, &out, true);
+        }
         "publish" => {
             let build = build_id(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
@@ -145,7 +148,7 @@ fn main() {
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -216,6 +219,54 @@ fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
         .join(pkg)
 }
 
+/// The web interface's TLS certificate: a CA in vm/ca (made once, import vm/ca/ca.crt into
+/// the browser) signs a P-256 certificate for the names in vm/cert-sans.txt into out/cert
+/// (DER, as webd reads it). Needs `openssl` on the path; `force` remakes the leaf.
+fn cert_ensure(root: &Path, out: &Path, force: bool) {
+    let dir = out.join("cert");
+    if !force && dir.join("web.crt").is_file() && dir.join("web.key").is_file() {
+        return;
+    }
+    let openssl = |args: &[&str], cwd: &Path| -> bool {
+        Command::new("openssl").args(args).current_dir(cwd).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null()).status().map(|s| s.success()).unwrap_or(false)
+    };
+    if !openssl(&["version"], root) {
+        println!("xtask: openssl not found; the web interface stays plain HTTP (install openssl and run `cargo xtask cert`)");
+        return;
+    }
+    let ca = root.join("vm").join("ca");
+    fs::create_dir_all(&ca).unwrap();
+    fs::create_dir_all(&dir).unwrap();
+    if !ca.join("ca.key").is_file() {
+        let ok = openssl(&["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", "ca.key"], &ca)
+            && openssl(&["req", "-x509", "-new", "-key", "ca.key", "-sha256", "-days", "3650", "-subj", "/CN=PrismOS CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.crt"], &ca);
+        if !ok {
+            eprintln!("xtask: making the CA failed");
+            return;
+        }
+        println!("xtask: new certificate authority in vm/ca (import vm/ca/ca.crt into the browser)");
+    }
+    let sans_file = root.join("vm").join("cert-sans.txt");
+    if !sans_file.is_file() {
+        fs::write(&sans_file, "IP:10.20.25.82,IP:10.20.25.137,IP:127.0.0.1,IP:10.0.2.15,DNS:localhost,DNS:prism-5fb6,DNS:prism-f0b3\n").unwrap();
+    }
+    let sans = fs::read_to_string(&sans_file).unwrap().trim().to_string();
+    fs::write(dir.join("ext.cnf"), format!("subjectAltName={sans}\nextendedKeyUsage=serverAuth\nkeyUsage=digitalSignature\nbasicConstraints=CA:FALSE\n")).unwrap();
+    let ok = openssl(&["ecparam", "-genkey", "-name", "prime256v1", "-noout", "-out", "web.key.pem"], &dir)
+        && openssl(&["req", "-new", "-key", "web.key.pem", "-subj", "/CN=PrismOS node", "-out", "web.csr"], &dir)
+        && openssl(&["x509", "-req", "-in", "web.csr", "-CA", ca.join("ca.crt").to_str().unwrap(), "-CAkey", ca.join("ca.key").to_str().unwrap(), "-CAcreateserial", "-days", "825", "-sha256", "-extfile", "ext.cnf", "-out", "web.crt.pem"], &dir)
+        && openssl(&["x509", "-in", "web.crt.pem", "-outform", "DER", "-out", "web.crt"], &dir)
+        && openssl(&["pkcs8", "-topk8", "-nocrypt", "-in", "web.key.pem", "-outform", "DER", "-out", "web.key"], &dir);
+    if ok {
+        let _ = fs::copy(ca.join("ca.crt"), dir.join("ca.crt"));
+        println!("xtask: certificate for {sans} in out/cert");
+    } else {
+        eprintln!("xtask: making the certificate failed");
+        let _ = fs::remove_file(dir.join("web.crt"));
+        let _ = fs::remove_file(dir.join("web.key"));
+    }
+}
+
 /// Build the web interface (`ui/`, a wasm32 cdylib) into out/ui: app.wasm plus the static
 /// files of ui/web. False (with a note) when the wasm target is missing.
 fn build_ui(root: &Path, out: &Path) -> bool {
@@ -284,6 +335,14 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 tar.add_file(&format!("cuda/{name}"), &fs::read(&path).expect("read cubin"));
             }
+        }
+    }
+    // The web interface's certificate and key (`cargo xtask cert`), as etc/<name>.
+    cert_ensure(root, out, false);
+    for name in ["web.crt", "web.key"] {
+        let p = out.join("cert").join(name);
+        if p.is_file() {
+            tar.add_file(&format!("etc/{name}"), &fs::read(&p).expect("read certificate"));
         }
     }
     // The web interface (`ui/`): app.wasm and its loader, served by webd as ui/<name>.

@@ -417,12 +417,16 @@ fn write(rest: &str) -> Result<(), String> {
 const TOKEN_FILE: &str = "/etc/web.token";
 
 /// A small file's contents through ordinary reads, None if it does not exist.
+pub fn read_file_small(path: &str) -> Option<Vec<u8>> {
+    read_small(path)
+}
+
 fn read_small(path: &str) -> Option<Vec<u8>> {
     let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).ok()?;
     if r.label() != 0 {
         return None;
     }
-    let (ino, size) = (r.word(0), (r.word(1) as usize).min(4096));
+    let (ino, size) = (r.word(0), (r.word(1) as usize).min(16384));
     let mut data = Vec::with_capacity(size);
     let mut buf = [0u8; fs::MAX_BYTES];
     while data.len() < size {

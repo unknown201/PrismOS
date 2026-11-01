@@ -91,8 +91,13 @@ fn percent_decode(s: &str) -> String {
 }
 
 pub fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
+    response_with(status, content_type, "", body)
+}
+
+/// `extra` is zero or more complete header lines, each ending in CRLF.
+pub fn response_with(status: &str, content_type: &str, extra: &str, body: &[u8]) -> Vec<u8> {
     let mut out = alloc::format!(
-        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-cache\r\n{extra}Connection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();

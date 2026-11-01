@@ -14,8 +14,10 @@
 
 extern crate alloc;
 
+mod entropy;
 mod http;
 mod ops;
+mod tls;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -34,6 +36,7 @@ pub const PKGD: CapSlot = slots::ARG4;
 pub const SVC: CapSlot = slots::ARG5;
 pub const FSD: CapSlot = slots::ARG6;
 const PORT: u64 = 8080;
+const TLS_PORT: u64 = 443;
 
 /// Notification bits of the network thread.
 const BIT_CONSOLE: u64 = 1 << 0;
@@ -69,9 +72,11 @@ pub struct Shared {
     pub sessions: Vec<Session>,
     pub net_ntf: CapSlot,
     pub node: String,
+    /// A certificate was found and port 443 is open.
+    pub https: bool,
 }
 
-pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net_ntf: 0, node: String::new() });
+pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net_ntf: 0, node: String::new(), https: false });
 
 // --- the console side: programs talk to us like they talk to the console service --------------
 
@@ -163,8 +168,12 @@ enum Upload {
 
 struct Conn {
     handle: u64,
+    /// Application bytes in and out (decrypted when the connection is TLS).
     rx: Vec<u8>,
     tx: Vec<u8>,
+    /// Encrypted bytes for the socket (TLS only; plain connections send `tx` directly).
+    wire: Vec<u8>,
+    tls: Option<tls::Tls>,
     ws: bool,
     close_after_flush: bool,
     closed: bool,
@@ -179,8 +188,13 @@ struct Conn {
 }
 
 impl Conn {
-    fn new(handle: u64, now: u64) -> Conn {
-        Conn { handle, rx: Vec::new(), tx: Vec::new(), ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None }
+    fn new(handle: u64, now: u64, tls: Option<tls::Tls>) -> Conn {
+        Conn { handle, rx: Vec::new(), tx: Vec::new(), wire: Vec::new(), tls, ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None }
+    }
+
+    /// Bytes queued for the socket, whichever buffer holds them.
+    fn queued(&self) -> usize {
+        self.tx.len() + self.wire.len()
     }
 
     fn frame(&mut self) -> Option<(CapSlot, u64)> {
@@ -207,14 +221,14 @@ fn subscribe(handle: u64, bits: u64, ntf: CapSlot) {
     }
 }
 
-fn listen(ntf: CapSlot) -> u64 {
+fn listen(ntf: CapSlot, port: u64) -> u64 {
     loop {
-        if let Ok(r) = ipc::Message::new(net::TCP_LISTEN).word(PORT).word(8).call(NETD)
+        if let Ok(r) = ipc::Message::new(net::TCP_LISTEN).word(port).word(8).call(NETD)
             && r.label() == 0
         {
             let h = r.word(0);
             subscribe(h, BIT_LISTEN, ntf);
-            dprintln!("webd: listening on port {PORT}");
+            dprintln!("webd: listening on port {port}");
             return h;
         }
         // No address yet: netd is still waiting for DHCP.
@@ -223,9 +237,58 @@ fn listen(ntf: CapSlot) -> u64 {
     }
 }
 
+/// The TLS configuration from the certificate on the file system or in the ramdisk.
+fn tls_config() -> Option<alloc::sync::Arc<rustls::ServerConfig>> {
+    let cert = ops::read_file_small("/etc/web.crt").or_else(|| ramdisk_file("etc/web.crt"))?;
+    let key = ops::read_file_small("/etc/web.key").or_else(|| ramdisk_file("etc/web.key"))?;
+    match tls::config(cert, key) {
+        Ok(c) => Some(c),
+        Err(e) => {
+            dprintln!("webd: no TLS: {e}");
+            None
+        }
+    }
+}
+
+/// Accept everything waiting on a listener.
+fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerConfig>>, conns: &mut [Option<Conn>], ntf: CapSlot, now: u64) {
+    while let Ok(r) = ipc::Message::new(net::TCP_ACCEPT).word(listener).call(NETD) {
+        if r.label() != 0 {
+            break;
+        }
+        let handle = r.word(0);
+        let tls = match tls_cfg {
+            Some(cfg) => match tls::Tls::new(cfg) {
+                Ok(t) => Some(t),
+                Err(e) => {
+                    dprintln!("webd: {e}");
+                    let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
+                    continue;
+                }
+            },
+            None => None,
+        };
+        match conns.iter().position(|c| c.is_none()) {
+            Some(i) => {
+                subscribe(handle, 1 << (CONN_BIT0 + i as u32), ntf);
+                conns[i] = Some(Conn::new(handle, now, tls));
+            }
+            None => {
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
+            }
+        }
+    }
+}
+
 extern "C" fn net_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
-    let listener = listen(ntf);
+    let listener = listen(ntf, PORT);
+    let tls_cfg = tls_config();
+    let tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
+    if tls_listener.is_none() {
+        dprintln!("webd: no certificate (cargo xtask cert); HTTPS is off");
+    }
+    SHARED.lock().https = tls_listener.is_some();
     let mut conns: Vec<Option<Conn>> = (0..MAX_CONNS).map(|_| None).collect();
     let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut buf = [0u8; net::MAX_BYTES];
@@ -243,20 +306,9 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         let now = sys::uptime_ms();
 
         // New connections.
-        while let Ok(r) = ipc::Message::new(net::TCP_ACCEPT).word(listener).call(NETD) {
-            if r.label() != 0 {
-                break;
-            }
-            let handle = r.word(0);
-            match conns.iter().position(|c| c.is_none()) {
-                Some(i) => {
-                    subscribe(handle, 1 << (CONN_BIT0 + i as u32), ntf);
-                    conns[i] = Some(Conn::new(handle, now));
-                }
-                None => {
-                    let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
-                }
-            }
+        accept_all(listener, None, &mut conns, ntf, now);
+        if let Some(l) = tls_listener {
+            accept_all(l, tls_cfg.as_ref(), &mut conns, ntf, now);
         }
 
         // Programs that finished (procd signalled, or once a second).
@@ -267,7 +319,19 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         for (i, slot) in conns.iter_mut().enumerate() {
             let Some(c) = slot.as_mut() else { continue };
             let mut finished = false;
-            if c.upload.is_some() {
+            if c.tls.is_some() {
+                // Encrypted bytes come in through the frame and out of rustls into rx.
+                finished = receive_tls(c);
+                if c.upload.is_some() && !c.rx.is_empty() {
+                    let body = core::mem::take(&mut c.rx);
+                    upload_bytes(c, &body);
+                    busy = true;
+                }
+                if finished && c.upload.is_some() {
+                    abandon(c);
+                    c.respond("400 Bad Request", "upload ended early\n");
+                }
+            } else if c.upload.is_some() {
                 // A body streams straight into the frame, then into the file or the store.
                 finished = receive_upload(c);
                 busy = true;
@@ -305,7 +369,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                         if !body.is_empty() {
                             upload_bytes(c, &body);
                         }
-                        if c.upload.is_some() {
+                        if c.upload.is_some() && c.tls.is_none() {
                             finished = finished || receive_upload(c);
                         }
                         busy = true;
@@ -356,7 +420,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                 }
             }
             // A download: keep the connection fed from the file.
-            if c.download.is_some() && c.tx.len() < TX_HIGH {
+            if c.download.is_some() && c.queued() < TX_HIGH {
                 pump_download(c);
                 busy = true;
             }
@@ -367,7 +431,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                 c.closed = true;
             }
             flush(c, &mut busy);
-            if c.closed || (c.close_after_flush && c.tx.is_empty()) {
+            if c.closed || (c.close_after_flush && c.queued() == 0) {
                 let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(NETD);
                 abandon(c);
                 let orphans: Vec<Session> = {
@@ -390,20 +454,35 @@ extern "C" fn net_thread(ntf: u64) -> ! {
 }
 
 /// Send what the socket takes; the rest waits for READY_SEND. Big runs go through the frame.
+/// On a TLS connection the application bytes are encrypted into `wire` first.
 fn flush(c: &mut Conn, busy: &mut bool) {
-    while !c.tx.is_empty() && !c.closed {
-        let n = c.tx.len();
-        let sent = if n > 900 && c.upload.is_none() && let Some((cap, va)) = c.frame() {
+    if let Some(t) = c.tls.as_mut() {
+        if c.close_after_flush && c.tx.is_empty() && !t.closed {
+            t.close();
+        }
+        if (!c.tx.is_empty() || !t.closed && c.close_after_flush) && let Err(e) = t.pump(&mut c.rx, &mut c.tx, &mut c.wire) {
+            dprintln!("webd: {e}");
+            c.closed = true;
+        }
+    }
+    let uses_wire = c.tls.is_some();
+    loop {
+        let buf = if uses_wire { &c.wire } else { &c.tx };
+        if buf.is_empty() || c.closed {
+            break;
+        }
+        let n = buf.len();
+        let sent = if n > 900 && c.upload.is_none() && let Some((cap, va)) = c.frame {
             let n = n.min(FRAME_BYTES);
             // SAFETY: FRAME_PAGES writable pages mapped at va; n <= FRAME_BYTES.
-            unsafe { core::ptr::copy_nonoverlapping(c.tx.as_ptr(), va as *mut u8, n) };
+            unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), va as *mut u8, n) };
             match ipc::Message::new(net::TCP_SEND_FRAME).word(c.handle).word(n as u64).word(0).cap(cap).call(NETD) {
                 Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
                 _ => None,
             }
         } else {
             let n = n.min(900);
-            match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&c.tx[..n]).call(NETD) {
+            match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&buf[..n]).call(NETD) {
                 Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
                 _ => None,
             }
@@ -411,8 +490,9 @@ fn flush(c: &mut Conn, busy: &mut bool) {
         match sent {
             Some(0) => break,
             Some(q) => {
-                let q = q.min(c.tx.len());
-                c.tx.drain(..q);
+                let b = if uses_wire { &mut c.wire } else { &mut c.tx };
+                let q = q.min(b.len());
+                b.drain(..q);
                 if c.download.is_some() {
                     *busy = true;
                 }
@@ -420,6 +500,80 @@ fn flush(c: &mut Conn, busy: &mut bool) {
             None => c.closed = true,
         }
     }
+    if n_frame_wanted(c) {
+        let _ = c.frame();
+    }
+}
+
+/// A connection about to move a lot of data gets its frame before the first big send.
+fn n_frame_wanted(c: &Conn) -> bool {
+    c.frame.is_none() && (c.queued() > 900 || c.download.is_some())
+}
+
+/// Receive encrypted bytes through the frame and run rustls; true when the peer finished.
+fn receive_tls(c: &mut Conn) -> bool {
+    let mut finished = false;
+    let frame = c.frame();
+    let mut raw = Vec::new();
+    let mut buf = [0u8; net::MAX_BYTES];
+    loop {
+        if let Some((cap, va)) = frame
+            && c.upload.is_none()
+        {
+            let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(FRAME_BYTES as u64).word(0).cap(cap).call(NETD) else {
+                c.closed = true;
+                break;
+            };
+            if r.label() != 0 {
+                c.closed = true;
+                break;
+            }
+            let n = r.word(1) as usize;
+            if r.word(0) == net::TCP_FINISHED {
+                finished = true;
+            }
+            if n == 0 {
+                break;
+            }
+            // SAFETY: FRAME_PAGES pages mapped at va, n bytes just written by netd.
+            raw.extend_from_slice(unsafe { core::slice::from_raw_parts(va as *const u8, n) });
+            if n < FRAME_BYTES {
+                break;
+            }
+        } else {
+            // The frame holds an upload in progress: small reads keep it intact.
+            let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(NETD) else {
+                c.closed = true;
+                break;
+            };
+            if r.label() != 0 {
+                c.closed = true;
+                break;
+            }
+            let n = r.bytes_at(1, &mut buf);
+            if r.word(0) == net::TCP_FINISHED {
+                finished = true;
+            }
+            if n == 0 {
+                break;
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+    }
+    if let Some(t) = c.tls.as_mut() {
+        if !raw.is_empty() {
+            c.since = sys::uptime_ms();
+            t.feed(&raw);
+        }
+        if let Err(e) = t.pump(&mut c.rx, &mut c.tx, &mut c.wire) {
+            dprintln!("webd: {e}");
+            c.closed = true;
+        }
+        if t.peer_closed {
+            finished = true;
+        }
+    }
+    finished
 }
 
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
@@ -429,14 +583,16 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
     match (req.method.as_str(), path) {
         ("GET", "/auth") => {
             let state = if authed { "ok" } else { "locked" };
-            c.tx.extend_from_slice(&http::response("200 OK", "text/plain", state.as_bytes()));
+            let https = if SHARED.lock().https { "X-Prism-Https: 1\r\n" } else { "" };
+            c.tx.extend_from_slice(&http::response_with("200 OK", "text/plain", https, state.as_bytes()));
             c.close_after_flush = true;
         }
         ("POST", "/login") => {
             let token = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
             let token = token.trim();
             if ops::token_matches(token) {
-                let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000\r\nConnection: close\r\n\r\n");
+                let secure = if c.tls.is_some() { "; Secure" } else { "" };
+                let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
                 c.tx.extend_from_slice(head.as_bytes());
             } else {
                 c.tx.extend_from_slice(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");

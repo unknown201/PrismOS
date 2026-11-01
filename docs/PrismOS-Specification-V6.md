@@ -949,11 +949,27 @@ but relay. Two parts:
   answer 401, and only the page itself is served. `POST /login` with the token sets an
   `HttpOnly; SameSite=Strict` cookie for thirty days and `POST /logout` clears it; the
   interface shows a login pane until then. Without a token the interface is open, as the
-  serial console is: the house LAN is the boundary. Everything is plain HTTP for now: a
-  token on the wire is as exposed as the LAN is, so TLS in `netd` comes before any
-  identity provider (OAuth/OIDC needs HTTPS redirects, a TLS client to exchange codes,
-  signature verification and a clock; it stays an option behind the same `authorized`
-  check once those exist).
+  serial console is: the house LAN is the boundary.
+- **TLS.** `webd` also listens on 443 with TLS 1.3 through `rustls` and a pure-Rust crypto
+  provider (`rustls-rustcrypto`: x25519, ChaCha20-Poly1305 and AES-GCM, HKDF-SHA256, ECDSA
+  P-256), built for the node like any other crate; the RustCrypto SIMD paths are turned
+  off for the target in `.cargo/config.toml` since the target has no SSE. rustls's
+  unbuffered API is driven from the socket loop (`user/webd/src/tls.rs`): socket bytes in,
+  records out, application data to and from the same HTTP and WebSocket code as the plain
+  port. Random bytes come from `entropy.rs`: `rdrand` where the CPU has it, otherwise
+  time-stamp-counter jitter around yields and syscalls, hashed into a ChaCha20 stream that
+  is re-keyed every 64 KiB; `getrandom`'s custom backend points the crypto crates at it.
+  The certificate is made by `cargo xtask cert` with `openssl`: a CA in `vm/ca` (made once;
+  import `vm/ca/ca.crt` into the browser) signs a P-256 certificate for the names in
+  `vm/cert-sans.txt` (the node addresses, `localhost`, QEMU's `10.0.2.15`); `build` ships
+  `etc/web.crt` and `etc/web.key` in the ramdisk and `webd` prefers `/etc/web.crt` and
+  `/etc/web.key` on the file system when they exist. With a certificate present the login
+  cookie is `Secure`, `/auth` carries `X-Prism-Https: 1`, and the page moves itself from
+  `http://node:8080/` to `https://node/` (not on localhost, where the QEMU tests stay plain).
+  The node has no wall clock yet, so rustls is told a fixed time inside the certificate's
+  validity; it only needs one for tickets, which are not issued. OAuth/OIDC can now sit
+  behind the same `authorized` check once a TLS client and a clock exist; it is not the
+  default, since a node should log its operator in with the internet down.
 - **The `ui` package** (`ui/`) is a Rust `cdylib` built for `wasm32-unknown-unknown` by
   `cargo xtask ui` (`build` and `publish` run it too) with no bindings generator: four
   exports (`ui_alloc`, `ui_init`, `ui_event`, `ui_tick`) and four imports (`js_html`,
@@ -975,9 +991,11 @@ streaming back and the prompt returning when they exit, `hello --loop` shows up 
 Processes and dies from its Kill button, the file browser walks `/cas` and opens files.
 Upload, download and the token login were added the same day and checked in QEMU (a 3 MiB
 file and a 1 MB object round-trip byte for byte; `web token` locks the socket, files and
-objects behind the cookie and `web token off` opens them again). Known gaps: one HTTP
-request per connection; `pkg info`-style long text replies are cut at one IPC message;
-no TLS, so the token travels in clear on the LAN; no rate limit on `/login`.
+objects behind the cookie and `web token off` opens them again), then TLS: in QEMU the
+page, the socket, a 3 MiB upload (0.7 s) and download (0.3 s) and the Secure cookie all
+work over `https://` against the PrismOS CA. Known gaps: one HTTP request per connection;
+`pkg info`-style long text replies are cut at one IPC message; no rate limit on `/login`;
+the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 
 ## 6. Verification Strategy
 
@@ -1009,7 +1027,7 @@ near-term milestones.
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
 | **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes. `pkg update @all` after `cargo xtask publish` brought both nodes from the ramdisk build to the repository build: 45 packages each (programs, manifests, kernel to the ESP, every service restarted in place, pkgd itself last), the shell prompt back on both consoles, `cas ls` showing the installed refs over the ramdisk ones. Known gaps: the fabric proxy answers a remote update with its 1 s request timeout although the node completes it; unreferenced objects are never collected; services come back from the ramdisk at the next boot (3c) |
-| **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes; then upload/download of files and store objects through frames (`TCP_RECV_FRAME`/`TCP_SEND_FRAME`, `READ_FRAME`/`WRITE_FRAME`, `CAS_PUT_*`) and a token login (`web token <secret>`, cookie) |
+| **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes; then upload/download of files and store objects through frames (`TCP_RECV_FRAME`/`TCP_SEND_FRAME`, `READ_FRAME`/`WRITE_FRAME`, `CAS_PUT_*`) and a token login (`web token <secret>`, cookie); then TLS 1.3 on 443 with rustls and pure-Rust crypto, certificates from `cargo xtask cert` |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |

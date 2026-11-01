@@ -4,3 +4,5 @@
 *.fd
 ovmf/
 .vscode/
+vm/ca/
+vm/cert-sans.txt

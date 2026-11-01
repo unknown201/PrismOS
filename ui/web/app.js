@@ -68,7 +68,15 @@ function connect() {
 
 // Ask whether this browser may connect; a locked node shows the login pane instead.
 function start() {
-  fetch("/auth").then((r) => r.text()).then((t) => { pass(8, "auth\t" + t); if (t === "ok") connect(); }).catch(() => setTimeout(start, 2000));
+  fetch("/auth").then((r) => {
+    // A node with a certificate is used over TLS; plain HTTP stays for localhost tests.
+    const local = location.hostname === "127.0.0.1" || location.hostname === "localhost";
+    if (location.protocol === "http:" && r.headers.get("X-Prism-Https") === "1" && !local) {
+      location.replace("https://" + location.hostname + "/");
+      return "moving";
+    }
+    return r.text();
+  }).then((t) => { if (t === "moving") return; pass(8, "auth\t" + t); if (t === "ok") connect(); }).catch(() => setTimeout(start, 2000));
 }
 
 document.addEventListener("click", (e) => {
