@@ -432,7 +432,8 @@ fn linux_build(root: &Path, out: &Path, node: &Node) {
     }
 }
 
-/// The GSP firmware set for Turing (the 535.113.01 series nouveau uses) from linux-firmware,
+/// The GSP firmware set for Turing (the 535.113.01 series nouveau uses, plus the ACR falcon
+/// bootloader that carries FWSEC into the GSP falcon) from linux-firmware,
 /// cloned sparsely in the package container and fetched into out/firmware for the ramdisk.
 /// The files are NVIDIA's, redistributable under linux-firmware's LICENCE.nvidia.
 fn firmware_fetch(root: &Path, out: &Path, node: &Node) {
@@ -440,7 +441,7 @@ fn firmware_fetch(root: &Path, out: &Path, node: &Node) {
     fs::create_dir_all(out.join("firmware")).unwrap();
     println!("xtask: fetching the Turing GSP firmware in {} container {ct}", node.name);
     let script = format!(
-        "set -e; pct exec {ct} -- sh -c 'cd /root && if [ ! -d linux-firmware ]; then git clone -q --depth 1 --filter=blob:none --sparse https://gitlab.com/kernel-firmware/linux-firmware.git; fi;          cd linux-firmware && git sparse-checkout set nvidia/tu102/gsp > /dev/null && rm -rf /root/firmware-out && mkdir /root/firmware-out &&          cp -L nvidia/tu102/gsp/booter_load-535.113.01.bin nvidia/tu102/gsp/booter_unload-535.113.01.bin nvidia/tu102/gsp/bootloader-535.113.01.bin nvidia/tu102/gsp/gsp-535.113.01.bin /root/firmware-out/ && ls -l /root/firmware-out';          rm -rf /root/firmware-out && mkdir /root/firmware-out;          for f in $(pct exec {ct} -- ls /root/firmware-out); do pct pull {ct} /root/firmware-out/$f /root/firmware-out/$f; done"
+        "set -e; pct exec {ct} -- sh -c 'cd /root && if [ ! -d linux-firmware ]; then git clone -q --depth 1 --filter=blob:none --sparse https://gitlab.com/kernel-firmware/linux-firmware.git; fi;          cd linux-firmware && git sparse-checkout set nvidia/tu102/gsp nvidia/tu102/acr > /dev/null && rm -rf /root/firmware-out && mkdir /root/firmware-out &&          cp -L nvidia/tu102/gsp/booter_load-535.113.01.bin nvidia/tu102/gsp/booter_unload-535.113.01.bin nvidia/tu102/gsp/bootloader-535.113.01.bin nvidia/tu102/gsp/gsp-535.113.01.bin /root/firmware-out/ && cp -L nvidia/tu102/acr/bl.bin /root/firmware-out/acr_bl.bin && ls -l /root/firmware-out';          rm -rf /root/firmware-out && mkdir /root/firmware-out;          for f in $(pct exec {ct} -- ls /root/firmware-out); do pct pull {ct} /root/firmware-out/$f /root/firmware-out/$f; done"
     );
     status_ok(ssh(node, &[&script]).status().expect("ssh"), "fetch firmware in container");
     let mut scp = Command::new("scp");

@@ -678,6 +678,10 @@ pub mod gpu {
     /// Same paging as BIOS: the GSP firmware set as parsed (FWSEC from the VBIOS, booter,
     /// bootloader and GSP-RM from the ramdisk).
     pub const FIRMWARE: u64 = 5;
+    /// Boot GSP-RM on the card (stage G2) the first time it is asked; same paging as BIOS:
+    /// the text is the boot report (layout, FWSEC-FRTS, booter, RPC progress, and what the
+    /// firmware says the card is). One attempt per `gpud` lifetime.
+    pub const BOOT: u64 = 6;
     pub const MAX_BYTES: usize = 400;
 }
 

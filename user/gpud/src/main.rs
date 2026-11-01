@@ -11,7 +11,10 @@
 
 extern crate alloc;
 
+mod dma;
+mod falcon;
 mod fw;
+mod gsp;
 mod rom;
 
 use alloc::string::String;
@@ -40,6 +43,7 @@ const NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK: u32 = 0x11_8128;
 const NV_USABLE_FB_SIZE_IN_MB: u32 = 0x11_83A4;
 
 /// A mapped memory BAR.
+#[derive(Clone, Copy)]
 pub struct Bar {
     base: *mut u8,
     pub len: u64,
@@ -69,6 +73,10 @@ struct Gpu {
     usable_mb: u32,
     rom: rom::Rom,
     fw: fw::Set,
+    /// GSP-RM once `gpu boot` ran (kept for the memory the card goes on using).
+    gsp: Option<gsp::Gsp>,
+    /// The boot report, empty until the first `gpu boot`.
+    boot_report: String,
 }
 
 fn chip_name(chipset: u32) -> &'static str {
@@ -183,7 +191,7 @@ fn probe() -> Result<Gpu, String> {
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
     let fw = fw::load(&rom, &bar0, chipset);
-    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw })
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new() })
 }
 
 fn main(_arg: u64) {
@@ -222,7 +230,7 @@ fn serve_none(ep: CapSlot, why: &str) -> ! {
     }
 }
 
-fn serve(g: Gpu, ep: CapSlot) -> ! {
+fn serve(mut g: Gpu, ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
@@ -267,8 +275,18 @@ fn serve(g: Gpu, ep: CapSlot) -> ! {
                     ipc::Message::new(1).bytes(b"offset outside BAR0")
                 }
             }
-            gpu::BIOS | gpu::FIRMWARE => {
-                let s = if msg.label() == gpu::BIOS { g.rom.summary() } else { g.fw.summary() };
+            gpu::BIOS | gpu::FIRMWARE | gpu::BOOT => {
+                if msg.label() == gpu::BOOT && g.boot_report.is_empty() {
+                    let bdf = ((g.dev.bus as u32) << 8) | ((g.dev.slot as u32) << 3) | g.dev.func as u32;
+                    let (gsp, report) = gsp::boot(g.bar0, &g.bars, bdf, g.vram, &g.fw);
+                    g.gsp = gsp;
+                    g.boot_report = report;
+                }
+                let s = match msg.label() {
+                    gpu::BIOS => g.rom.summary(),
+                    gpu::FIRMWARE => g.fw.summary(),
+                    _ => g.boot_report.clone(),
+                };
                 let (from, mut out) = (msg.word(0) as usize, alloc::vec::Vec::new());
                 if from < s.len() {
                     out.extend_from_slice(&s.as_bytes()[from..(from + gpu::MAX_BYTES).min(s.len())]);

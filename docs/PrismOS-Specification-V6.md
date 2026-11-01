@@ -545,10 +545,26 @@ later) do, in stages that each show something on the console:
   `gpu fw` prints the set; on the RTX 2060 it is complete: FWSEC v2 with 0x9600 bytes of IMEM
   and 0x420 of DMEM, booters with one 16-byte signature each, bootloader desc v4, GSP-RM
   23.7 MB in 5796 pages.
-- **G2 GSP boot.** Falcon loading through IMEM/DMEM and DMA, FWSEC-FRTS to carve the WPR2
-  region in VRAM, the booter on SEC2 to load and start GSP-RM, the libos arguments, radix3
-  page tables and command/message queues in system memory; `gpud` receives GSP's init done
-  and `NV2080_CTRL_CMD_GPU_GET_INFO` names the card from inside PrismOS. The hardest stage.
+- **G2 GSP boot (done 2026-11-01).** `gpu boot` runs `gsp::boot` (`user/gpud/src/gsp.rs`,
+  with `falcon.rs` for the falcon microcontrollers and `dma.rs` for card-visible memory),
+  nouveau's `tu102_gsp_oneinit`/`tu102_gsp_init` sequence for the 535 series: the frame
+  buffer layout (VGA workspace, FRTS 1 MiB, bootloader, GSP-RM image, a 105 MiB RM heap,
+  WPR2 covering them, a 1 MiB non-WPR heap below) written into a `GspFwWprMeta`; the image,
+  its signature, the bootloader, a radix-3 page table of the image, the libos arguments
+  (three 64 KiB log buffers and the RM arguments naming the shared memory) and the shared
+  memory (page table, 256 KiB command queue, 256 KiB message queue) in physically contiguous
+  frames; `GSP_SET_SYSTEM_INFO` and `SET_REGISTRY` queued before the firmware runs;
+  FWSEC-FRTS from the VBIOS carried into the GSP falcon by the ACR bootloader (`acr/bl.bin`,
+  now part of `cargo xtask firmware`) with the FRTS command patched into its DMEMMAPPER
+  buffer, verified through `NV_PBUS_SW_SCRATCH(0xe)` and the WPR2 registers; the GSP falcon
+  reset with the libos arguments in its mailboxes; `booter_load` on SEC2 with the WPR meta's
+  address, loaded by programmed I/O (non-secure and secure IMEM blocks, DMEM, production
+  signature patched in); then the message queue polled with the CPU sequencer scripts
+  executed (register writes, polls, delays, GSP core reset/start/halt/resume) until
+  `GSP_INIT_DONE`, and `GET_GSP_STATIC_INFO` answered. On the RTX 2060 the whole boot takes
+  1.2 s and the firmware reports "NVIDIA GeForce RTX 2060 (TU106-A)", 6144 MiB, five FB
+  regions, and the internal client/device/subdevice handles G3 builds on. Interrupts are
+  not used yet (`gpud` polls); the GSP's memory stays mapped for the life of the service.
 - **G3 Objects.** RM clients, device, subdevice, VRAM and system memory objects, a VA space,
   a channel group and a `TURING_CHANNEL_GPFIFO_A` channel with a `TURING_COMPUTE_A` object,
   BAR1 mapping for CPU access; a semaphore release and wait round trip.
@@ -834,7 +850,7 @@ near-term milestones.
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest (for workloads that need a Linux kernel; not the GPU path). | Planned |
 | **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **Done** 2026-10-31 on the RTX 2060 (moved from the docker VM to VM 126): `gpu` reports TU106, BOOT_0 0x166000a1, GFW boot done, 6144 MiB of VRAM, BARs at 0x81000000/0x7000000000/0x7010000000, VBIOS 90.06.2E.40.1F; `gpu bios` lists PC-AT, EFI, two FWSEC and the NBSI image (319 KB) and 17 BIT tokens with the falcon data pointer; nodes without a card answer every `gpu` command with the reason |
 | **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware in the ramdisk, ucode descriptors and signatures, `gpu fw`. | **Done** 2026-11-01 on the RTX 2060: `gpu fw` reports the 535.113.01 set complete (FWSEC v2 from the VBIOS with its DMEMMAPPER interface, two booters, bootloader, GSP-RM 23.7 MB with the Turing signature) |
-| **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | Planned |
+| **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | **Done** 2026-11-01 on the RTX 2060: `gpu boot` reaches `GSP_INIT_DONE` in 1.2 s and `GET_GSP_STATIC_INFO` says "NVIDIA GeForce RTX 2060 (TU106-A)" |
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, BAR1, semaphore round trip. | Planned |
 | **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, output read over BAR1. | Planned |
 | **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | Planned |

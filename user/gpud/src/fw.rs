@@ -9,6 +9,9 @@
 //!   (RISC-V, for the GSP core) and **GSP-RM** (an ELF whose `.fwimage` section is the
 //!   firmware and `.fwsignature_tu10x` its Turing signature) come from linux-firmware,
 //!   fetched by `cargo xtask firmware` into the ramdisk as `fw/<name>`.
+//! - The **ACR bootloader** (`acr/bl.bin`, also from linux-firmware) is the small falcon
+//!   program that DMAs FWSEC into the GSP falcon's IMEM and DMEM and jumps to it (the v2
+//!   FWSEC descriptor has no self-loading header).
 
 #![allow(dead_code)] // the images and signatures are loaded by the GSP boot stage
 
@@ -196,6 +199,11 @@ pub struct Fwsec {
     pub imem_load_size: u32,
     pub dmem_load_size: u32,
     pub imem_phys_base: u32,
+    pub imem_virt_base: u32,
+    pub imem_sec_base: u32,
+    pub imem_sec_size: u32,
+    /// v2: where the DMEM image starts in `ucode` (v3: right after the IMEM image).
+    pub dmem_offset: u32,
     pub dmem_phys_base: u32,
     pub interface_offset: u32,
     pub pkc_data_offset: u32,
@@ -254,6 +262,10 @@ fn fwsec(rom: &Rom) -> Result<Fwsec, String> {
             f.interface_offset = w(4);
             f.imem_phys_base = w(5);
             f.imem_load_size = w(6);
+            f.imem_virt_base = w(7);
+            f.imem_sec_base = w(8);
+            f.imem_sec_size = w(9);
+            f.dmem_offset = w(10);
             f.dmem_phys_base = w(11);
             f.dmem_load_size = w(12);
         }
@@ -265,6 +277,10 @@ fn fwsec(rom: &Rom) -> Result<Fwsec, String> {
             f.interface_offset = w(3);
             f.imem_phys_base = w(4);
             f.imem_load_size = w(5);
+            f.imem_virt_base = w(6);
+            f.imem_sec_base = w(4);
+            f.imem_sec_size = w(5);
+            f.dmem_offset = w(5);
             f.dmem_phys_base = w(7);
             f.dmem_load_size = w(8);
             f.engine_id_mask = u16_at(b, d + 36).unwrap_or(0);
@@ -279,7 +295,7 @@ fn fwsec(rom: &Rom) -> Result<Fwsec, String> {
     let total = (f.imem_load_size + f.dmem_load_size) as usize;
     f.ucode = b.get(d + size..d + size + total).ok_or("FWSEC ucode past the ROM")?.to_vec();
     // The application interface table in DMEM: find the DMEMMAPPER (id 4).
-    let dmem_start = if version == 3 { f.imem_load_size as usize } else { w(10) as usize };
+    let dmem_start = f.dmem_offset as usize;
     let dmem = &f.ucode[dmem_start.min(f.ucode.len())..];
     let ifo = f.interface_offset as usize;
     if let (Some(&1), Some(&ihdr), Some(&ilen), Some(&icnt)) = (dmem.get(ifo), dmem.get(ifo + 1), dmem.get(ifo + 2), dmem.get(ifo + 3)) {
@@ -303,9 +319,33 @@ fn fwsec(rom: &Rom) -> Result<Fwsec, String> {
     Ok(f)
 }
 
+/// The ACR falcon bootloader (`nvfw_bl_desc` + image): loads FWSEC through DMA.
+#[derive(Clone, Default)]
+pub struct AcrBl {
+    /// The code, loaded at the top of IMEM with tags from `start_tag`.
+    pub code: Vec<u8>,
+    pub start_tag: u32,
+    pub dmem_load_off: u32,
+    pub data: Vec<u8>,
+}
+
+fn acr_bl(b: &[u8]) -> Result<AcrBl, String> {
+    let h = bin_hdr(b)?;
+    let d = |i: usize| u32_at(b, h.header_offset as usize + i * 4).unwrap_or(0);
+    let (start_tag, dmem_load_off, code_off, code_size, data_off, data_size) = (d(0), d(1), d(2), d(3), d(4), d(5));
+    let img = &b[h.data_offset as usize..(h.data_offset + h.data_size) as usize];
+    let code = img.get(code_off as usize..(code_off + code_size) as usize).ok_or("ACR bootloader code past the image")?.to_vec();
+    let data = img.get(data_off as usize..(data_off + data_size) as usize).ok_or("ACR bootloader data past the image")?.to_vec();
+    if code.is_empty() || !code.len().is_multiple_of(256) {
+        return Err(alloc::format!("ACR bootloader code is {} bytes, not whole 256-byte blocks", code.len()));
+    }
+    Ok(AcrBl { code, start_tag, dmem_load_off, data })
+}
+
 /// Everything the GSP boot needs, or what went wrong finding it.
 pub struct Set {
     pub fwsec: Result<Fwsec, String>,
+    pub acr_bl: Result<AcrBl, String>,
     pub booter_load: Result<HsImage, String>,
     pub booter_unload: Result<HsImage, String>,
     pub bootloader: Result<Bootloader, String>,
@@ -320,6 +360,7 @@ impl Default for Set {
         const MISSING: &str = "not loaded";
         Set {
             fwsec: Err(String::from(MISSING)),
+            acr_bl: Err(String::from(MISSING)),
             booter_load: Err(String::from(MISSING)),
             booter_unload: Err(String::from(MISSING)),
             bootloader: Err(String::from(MISSING)),
@@ -350,6 +391,7 @@ pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
     }
     let Some(rd) = ramdisk() else {
         let e = String::from("no ramdisk mapped");
+        set.acr_bl = Err(e.clone());
         set.booter_load = Err(e.clone());
         set.booter_unload = Err(e.clone());
         set.bootloader = Err(e.clone());
@@ -360,6 +402,7 @@ pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
     let file = |name: &str| -> Result<&'static [u8], String> {
         archive.find(&alloc::format!("fw/{name}-{VERSION}.bin")).map(|e| e.data).ok_or_else(|| alloc::format!("fw/{name}-{VERSION}.bin not in the ramdisk (run `cargo xtask firmware`)"))
     };
+    set.acr_bl = archive.find("fw/acr_bl.bin").map(|e| e.data).ok_or_else(|| String::from("fw/acr_bl.bin not in the ramdisk (run `cargo xtask firmware`)")).and_then(acr_bl);
     set.booter_load = file("booter_load").and_then(|b| hs_image("booter_load", b));
     set.booter_unload = file("booter_unload").and_then(|b| hs_image("booter_unload", b));
     set.bootloader = file("bootloader").and_then(bootloader);
@@ -369,7 +412,7 @@ pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
 
 impl Set {
     pub fn complete(&self) -> bool {
-        self.fwsec.is_ok() && self.booter_load.is_ok() && self.booter_unload.is_ok() && self.bootloader.is_ok() && self.gsp.is_ok()
+        self.fwsec.is_ok() && self.acr_bl.is_ok() && self.booter_load.is_ok() && self.booter_unload.is_ok() && self.bootloader.is_ok() && self.gsp.is_ok()
     }
 
     /// The `gpu fw` report.
@@ -379,8 +422,8 @@ impl Set {
         match &self.fwsec {
             Ok(f) => {
                 s.push_str(&alloc::format!(
-                    "  FWSEC (VBIOS): descriptor v{} at {:#x}, IMEM {:#x} @ {:#x}, DMEM {:#x} @ {:#x}, interface {:#x}\n",
-                    f.desc_version, f.desc_offset, f.imem_load_size, f.imem_phys_base, f.dmem_load_size, f.dmem_phys_base, f.interface_offset
+                    "  FWSEC (VBIOS): descriptor v{} at {:#x}, IMEM {:#x} @ {:#x} (virt {:#x}, secure {:#x}+{:#x}), DMEM {:#x} @ {:#x} (image offset {:#x}), interface {:#x}\n",
+                    f.desc_version, f.desc_offset, f.imem_load_size, f.imem_phys_base, f.imem_virt_base, f.imem_sec_base, f.imem_sec_size, f.dmem_load_size, f.dmem_phys_base, f.dmem_offset, f.interface_offset
                 ));
                 if f.desc_version == 3 {
                     s.push_str(&alloc::format!(
@@ -397,6 +440,10 @@ impl Set {
                 }
             }
             Err(e) => s.push_str(&alloc::format!("  FWSEC (VBIOS): {e}\n")),
+        }
+        match &self.acr_bl {
+            Ok(b) => s.push_str(&alloc::format!("  ACR bootloader: code {} bytes at tag {:#x}, data {} bytes (DMEM {:#x})\n", b.code.len(), b.start_tag, b.data.len(), b.dmem_load_off)),
+            Err(e) => s.push_str(&alloc::format!("  ACR bootloader: {e}\n")),
         }
         for b in [&self.booter_load, &self.booter_unload] {
             match b {

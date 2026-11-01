@@ -1,5 +1,5 @@
 //! `gpu`: the node's GPU through `gpud` (Milestone 5): identification, register peek and
-//! poke, and the VBIOS image table.
+//! poke, the VBIOS image table, the firmware set, and booting GSP-RM.
 #![no_std]
 #![no_main]
 
@@ -15,7 +15,7 @@ use prism_rt::ipc;
 prism_rt::entry!(main);
 
 const GPUD: prism_abi::CapSlot = slots::ARG7;
-const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw\r\n";
+const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
     let mut b = [0u8; 256];
@@ -105,6 +105,7 @@ fn main(_arg: u64) {
         },
         (Some("bios"), _, _) => bios(&con, gpu::BIOS),
         (Some("fw"), _, _) => bios(&con, gpu::FIRMWARE),
+        (Some("boot"), _, _) => bios(&con, gpu::BOOT),
         _ => con.write(USAGE),
     }
 }
