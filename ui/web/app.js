@@ -1,6 +1,7 @@
 // The thin host of the PrismOS web interface: loads app.wasm, hands it DOM events and
-// WebSocket messages as UTF-8 byte ranges, and sets the HTML it renders. Everything else
-// lives in the WASM module (ui/src/lib.rs).
+// WebSocket messages as UTF-8 byte ranges, and sets the HTML it renders. Logging in,
+// uploading and downloading are HTTP, so the browser carries the cookie and streams the
+// file. Everything else lives in the WASM module (ui/src/lib.rs).
 "use strict";
 let wasm = null, ws = null;
 const enc = new TextEncoder(), dec = new TextDecoder();
@@ -23,11 +24,36 @@ const imports = {
       const el = document.getElementById(id);
       if (!el) return;
       el.innerHTML = str(htmlPtr, htmlLen);
-      if (id === "view") { const cmd = document.getElementById("cmd"); if (cmd) cmd.focus(); }
+      if (id === "view") { const f = document.getElementById("cmd") || document.getElementById("login"); if (f) f.focus(); }
     },
     js_send(ptr, len) { if (ws && ws.readyState === 1) ws.send(str(ptr, len)); },
     js_scroll(idPtr, idLen) { const el = document.getElementById(str(idPtr, idLen)); if (el) el.scrollTop = el.scrollHeight; },
     js_log(ptr, len) { console.log(str(ptr, len)); },
+    // POST the token; an empty token logs out. The module hears `auth\tok|bad|locked`.
+    js_login(ptr, len) {
+      const token = str(ptr, len);
+      fetch(token === "" ? "/logout" : "/login", { method: "POST", body: token }).then((r) => {
+        if (token === "") { if (ws) ws.close(); start(); return; }
+        if (r.status === 204) { pass(8, "auth\tok"); connect(); } else { pass(8, "auth\tbad"); }
+      }).catch(() => pass(8, "auth\tbad"));
+    },
+    // Pick a file and PUT it to url + its name; progress and the result come back as events.
+    js_upload(ptr, len) {
+      const url = str(ptr, len);
+      const inp = document.createElement("input");
+      inp.type = "file";
+      inp.onchange = () => {
+        const f = inp.files[0];
+        if (!f) return;
+        const x = new XMLHttpRequest();
+        x.open("PUT", url + encodeURIComponent(f.name));
+        x.upload.onprogress = (e) => pass(8, "upload\t" + f.name + "\t" + (e.lengthComputable ? Math.round(100 * e.loaded / e.total) + "%" : "sending"));
+        x.onload = () => pass(8, "upload\t" + f.name + "\t" + (x.status < 300 ? "done: " + x.responseText.trim() : "failed: " + x.status + " " + x.responseText.trim()));
+        x.onerror = () => pass(8, "upload\t" + f.name + "\tfailed");
+        x.send(f);
+      };
+      inp.click();
+    },
   },
 };
 
@@ -36,8 +62,13 @@ function connect() {
   ws.binaryType = "arraybuffer";
   ws.onopen = () => pass(6, "");
   ws.onmessage = (e) => { if (typeof e.data === "string") pass(1, e.data); else pass(2, new Uint8Array(e.data)); };
-  ws.onclose = () => { pass(7, ""); setTimeout(connect, 2000); };
+  ws.onclose = () => { pass(7, ""); setTimeout(start, 2000); };
   ws.onerror = () => ws.close();
+}
+
+// Ask whether this browser may connect; a locked node shows the login pane instead.
+function start() {
+  fetch("/auth").then((r) => r.text()).then((t) => { pass(8, "auth\t" + t); if (t === "ok") connect(); }).catch(() => setTimeout(start, 2000));
 }
 
 document.addEventListener("click", (e) => {
@@ -60,5 +91,5 @@ setInterval(() => { if (wasm) wasm.ui_tick(); }, 2000);
 fetch("app.wasm").then((r) => r.arrayBuffer()).then((buf) => WebAssembly.instantiate(buf, imports)).then((r) => {
   wasm = r.instance.exports;
   wasm.ui_init();
-  connect();
+  start();
 }).catch((e) => { document.getElementById("view").textContent = "failed to load app.wasm: " + e; });

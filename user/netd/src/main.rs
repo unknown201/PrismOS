@@ -563,6 +563,43 @@ fn serve(ep: CapSlot) -> ! {
                 }
                 reply
             }
+            net::TCP_SEND_FRAME => {
+                let (h, len, off) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2) as usize);
+                let frame = msg.caps().first().copied();
+                let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::READ).ok().map(|va| (va, pages))));
+                let reply = match mapped {
+                    Some((va, pages)) if off + len <= (pages * 4096) as usize => {
+                        // SAFETY: pages read-only pages mapped at va until unmapped below.
+                        let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
+                        let queued = {
+                            let mut st = STACK.lock();
+                            let Stack { sockets, tcp, .. } = &mut *st;
+                            match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
+                                (Some(c), Some(sockets)) => {
+                                    let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                                    Some(s.send_slice(data).unwrap_or(0))
+                                }
+                                _ => None,
+                            }
+                        };
+                        let _ = mem::unmap_from(0, va, pages);
+                        let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                        match queued {
+                            Some(n) => ipc::Message::new(0).word(n as u64),
+                            None => ipc::Message::new(1),
+                        }
+                    }
+                    Some((va, pages)) => {
+                        let _ = mem::unmap_from(0, va, pages);
+                        ipc::Message::new(1)
+                    }
+                    None => ipc::Message::new(1),
+                };
+                if let Some(f) = frame {
+                    let _ = cap::delete(f);
+                }
+                reply
+            }
             net::TCP_CLOSE => {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();

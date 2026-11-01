@@ -2,7 +2,7 @@
 //! frames `id<TAB>kind<TAB>payload` (`ok`, `rows` as TSV lines, `started`, `done`, `err`)
 //! and, for program output, binary frames `[id as u32 LE][bytes]`.
 
-use alloc::string::String;
+use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, Rights, fabric, fs, pkg, procd, slots};
@@ -410,4 +410,110 @@ fn write(rest: &str) -> Result<(), String> {
         off += chunk.len() as u64;
     }
     Ok(())
+}
+
+// --- access ----------------------------------------------------------------------------------------
+
+const TOKEN_FILE: &str = "/etc/web.token";
+
+/// A small file's contents through ordinary reads, None if it does not exist.
+fn read_small(path: &str) -> Option<Vec<u8>> {
+    let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    let (ino, size) = (r.word(0), (r.word(1) as usize).min(4096));
+    let mut data = Vec::with_capacity(size);
+    let mut buf = [0u8; fs::MAX_BYTES];
+    while data.len() < size {
+        let r = ipc::Message::new(fs::READ).word(ino).word(data.len() as u64).word(fs::MAX_BYTES as u64).call(FSD).ok()?;
+        let n = r.bytes_at(0, &mut buf);
+        if n == 0 {
+            break;
+        }
+        data.extend_from_slice(&buf[..n]);
+    }
+    Some(data)
+}
+
+/// The BLAKE3 hex of the token the operator set, if any (`web token <secret>`).
+fn token_hash() -> Option<String> {
+    let data = read_small(TOKEN_FILE)?;
+    let s = String::from_utf8_lossy(&data).trim().to_lowercase();
+    if s.len() == 64 { Some(s) } else { None }
+}
+
+/// Does this token open the interface? Always, when none was set.
+pub fn token_matches(token: &str) -> bool {
+    match token_hash() {
+        None => true,
+        Some(h) => !token.is_empty() && crate::http::hex(blake3::hash(token.as_bytes()).as_bytes()) == h,
+    }
+}
+
+/// Is a request with this `prism` cookie allowed in?
+pub fn authorized(cookie: Option<&str>) -> bool {
+    match token_hash() {
+        None => true,
+        Some(h) => cookie.is_some_and(|c| !c.is_empty() && crate::http::hex(blake3::hash(c.as_bytes()).as_bytes()) == h),
+    }
+}
+
+// --- transfers ---------------------------------------------------------------------------------------
+
+/// Open a file for download: (inode, size, name).
+pub fn open_file(path: &str) -> Result<(u64, u64, String), String> {
+    if path.is_empty() {
+        return Err(String::from("no path"));
+    }
+    let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
+    if r.label() != 0 {
+        return Err(errtext(&r));
+    }
+    let name = path.rsplit('/').next().unwrap_or(path).to_string();
+    Ok((r.word(0), r.word(1), name))
+}
+
+/// Open a store object (by ref name or digest prefix) for download: (inode, size, name).
+pub fn open_object(id: &str) -> Result<(u64, u64, String), String> {
+    let r = ipc::Message::new(pkg::CAS_GET).bytes(id.as_bytes()).call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
+    if r.label() != 0 {
+        return Err(errtext(&r));
+    }
+    let mut b = [0u8; 400];
+    let n = r.bytes_at(1, &mut b);
+    let mut parts = b[..n].split(|&c| c == 0);
+    let digest = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    let path = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    let refs = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    // Named after its first ref (`name@version [tags]`), else its digest.
+    let name = refs.split_whitespace().next().map(|r| r.split('@').next().unwrap_or(r).to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| alloc::format!("{}.bin", &digest[..16.min(digest.len())]));
+    let (ino, size, _) = open_file(&path)?;
+    Ok((ino, size, name))
+}
+
+/// Create (or truncate) a file for upload; the inode.
+pub fn create_file(path: &str) -> Result<u64, String> {
+    if path.is_empty() || !path.starts_with('/') {
+        return Err(String::from("expected an absolute path"));
+    }
+    let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
+    if r.label() != 0 {
+        return Err(errtext(&r));
+    }
+    Ok(r.word(0))
+}
+
+/// Start a streamed object in the store; the transfer id.
+pub fn begin_object(name: &str, tags: &str) -> Result<u64, String> {
+    if name.is_empty() {
+        return Err(String::from("expected a name"));
+    }
+    let tags = if tags.is_empty() { "file" } else { tags };
+    let s = alloc::format!("{name} - {tags}");
+    let r = ipc::Message::new(pkg::CAS_PUT_BEGIN).bytes(s.as_bytes()).call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
+    if r.label() != 0 {
+        return Err(errtext(&r));
+    }
+    Ok(r.word(0))
 }

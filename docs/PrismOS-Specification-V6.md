@@ -935,6 +935,25 @@ but relay. Two parts:
   subscribes to the process's exit and tells the tab `done` once `procd` no longer lists
   it running. Remote components (`@node`) still get a console by name, since capabilities do
   not cross nodes yet.
+- **Files and objects stream through frames.** `GET /file?path=` and `GET /object?id=`
+  (a ref name or digest prefix) answer with `Content-Disposition: attachment` and feed the
+  connection from `fsd` `READ_FRAME` in 256 KiB pieces, keeping half a megabyte queued;
+  `PUT /file?path=` and `PUT /object?name=&tags=` receive the body with `netd`'s
+  `TCP_RECV_FRAME` straight into a per-connection frame and hand each full frame to
+  `WRITE_FRAME` or `CAS_PUT_CHUNK`, so a gigabyte model uploads from a browser into the
+  store as a tagged object without ever being whole in memory. `netd` gained
+  `TCP_SEND_FRAME` for the way out. In QEMU a 3 MiB upload takes 0.3 s and the download
+  0.1 s.
+- **Access.** `web token <secret>` on the console stores the token's BLAKE3 hash in
+  `/etc/web.token`; from then on `GET /auth` says `locked`, the socket, files and objects
+  answer 401, and only the page itself is served. `POST /login` with the token sets an
+  `HttpOnly; SameSite=Strict` cookie for thirty days and `POST /logout` clears it; the
+  interface shows a login pane until then. Without a token the interface is open, as the
+  serial console is: the house LAN is the boundary. Everything is plain HTTP for now: a
+  token on the wire is as exposed as the LAN is, so TLS in `netd` comes before any
+  identity provider (OAuth/OIDC needs HTTPS redirects, a TLS client to exchange codes,
+  signature verification and a clock; it stays an option behind the same `authorized`
+  check once those exist).
 - **The `ui` package** (`ui/`) is a Rust `cdylib` built for `wasm32-unknown-unknown` by
   `cargo xtask ui` (`build` and `publish` run it too) with no bindings generator: four
   exports (`ui_alloc`, `ui_init`, `ui_event`, `ui_tick`) and four imports (`js_html`,
@@ -945,15 +964,20 @@ but relay. Two parts:
   their telemetry, packages with install/update/remove/run, the store's objects with their
   refs, the shared file system (breadcrumbs, filter, sort, view, create, remove) and the
   services. Tables sort by column and filter as you type; processes, nodes and services
-  refresh every two seconds while shown.
+  refresh every two seconds while shown. Files and objects have Download links (the cookie
+  travels with them) and Upload buttons (the page PUTs the chosen file with progress in
+  the status line); the store pane uploads as a plain `file` object or as a `model,gguf`
+  one.
 
 **Done 2026-11-01.** In QEMU (port 8088 forwarded) and on both VMs: the page loads from the
 ramdisk's `ui` files, commands typed in the browser run on the node with their output
 streaming back and the prompt returning when they exit, `hello --loop` shows up under
 Processes and dies from its Kill button, the file browser walks `/cas` and opens files.
-Known gaps: no authentication (the house LAN is the boundary, as for the serial console);
-one HTTP request per connection; `pkg info`-style long text replies are cut at one IPC
-message; the interface is not yet served over TLS.
+Upload, download and the token login were added the same day and checked in QEMU (a 3 MiB
+file and a 1 MB object round-trip byte for byte; `web token` locks the socket, files and
+objects behind the cookie and `web token off` opens them again). Known gaps: one HTTP
+request per connection; `pkg info`-style long text replies are cut at one IPC message;
+no TLS, so the token travels in clear on the LAN; no rate limit on `/login`.
 
 ## 6. Verification Strategy
 
@@ -985,7 +1009,7 @@ near-term milestones.
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
 | **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes. `pkg update @all` after `cargo xtask publish` brought both nodes from the ramdisk build to the repository build: 45 packages each (programs, manifests, kernel to the ESP, every service restarted in place, pkgd itself last), the shell prompt back on both consoles, `cas ls` showing the installed refs over the ramdisk ones. Known gaps: the fabric proxy answers a remote update with its 1 s request timeout although the node completes it; unreferenced objects are never collected; services come back from the ramdisk at the next boot (3c) |
-| **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes |
+| **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes; then upload/download of files and store objects through frames (`TCP_RECV_FRAME`/`TCP_SEND_FRAME`, `READ_FRAME`/`WRITE_FRAME`, `CAS_PUT_*`) and a token login (`web token <secret>`, cookie) |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |

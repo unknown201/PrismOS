@@ -5,15 +5,18 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 /// A parsed request head.
-pub struct Request<'a> {
-    pub method: &'a str,
-    pub path: &'a str,
+pub struct Request {
+    pub method: String,
+    pub path: String,
     pub upgrade: bool,
-    pub ws_key: Option<&'a str>,
+    pub ws_key: Option<String>,
+    pub content_length: Option<u64>,
+    /// The `prism` cookie's value, if any.
+    pub cookie: Option<String>,
 }
 
 /// Parse the head if it is complete; (request, bytes consumed).
-pub fn parse_request(buf: &[u8]) -> Option<(Request<'_>, usize)> {
+pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
     let end = buf.windows(4).position(|w| w == b"\r\n\r\n")? + 4;
     let head = core::str::from_utf8(&buf[..end]).ok()?;
     let mut lines = head.split("\r\n");
@@ -21,6 +24,8 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request<'_>, usize)> {
     let (method, path) = (first.next()?, first.next()?);
     let mut upgrade = false;
     let mut ws_key = None;
+    let mut content_length = None;
+    let mut cookie = None;
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -28,9 +33,61 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request<'_>, usize)> {
             upgrade = true;
         } else if k.eq_ignore_ascii_case("sec-websocket-key") {
             ws_key = Some(v);
+        } else if k.eq_ignore_ascii_case("content-length") {
+            content_length = v.parse().ok();
+        } else if k.eq_ignore_ascii_case("cookie") {
+            for part in v.split(';') {
+                if let Some(val) = part.trim().strip_prefix("prism=") {
+                    cookie = Some(val.trim());
+                }
+            }
         }
     }
-    Some((Request { method, path, upgrade, ws_key }, end))
+    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from) }, end))
+}
+
+/// The value of `key` in a query string, percent-decoded.
+pub fn query(q: &str, key: &str) -> String {
+    for part in q.split('&') {
+        if let Some((k, v)) = part.split_once('=')
+            && k == key
+        {
+            return percent_decode(v);
+        }
+    }
+    String::new()
+}
+
+fn percent_decode(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'%' if i + 2 < b.len() => {
+                let h = core::str::from_utf8(&b[i + 1..i + 3]).ok().and_then(|h| u8::from_str_radix(h, 16).ok());
+                match h {
+                    Some(v) => {
+                        out.push(v);
+                        i += 3;
+                    }
+                    None => {
+                        out.push(b'%');
+                        i += 1;
+                    }
+                }
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            c => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 pub fn response(status: &str, content_type: &str, body: &[u8]) -> Vec<u8> {
@@ -206,6 +263,14 @@ impl Sha1 {
         }
         out
     }
+}
+
+pub fn hex(b: &[u8]) -> String {
+    let mut s = String::with_capacity(b.len() * 2);
+    for x in b {
+        s.push_str(&alloc::format!("{x:02x}"));
+    }
+    s
 }
 
 pub fn base64(data: &[u8]) -> String {

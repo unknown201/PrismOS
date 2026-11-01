@@ -468,6 +468,7 @@ dependencies = [
 name = "prism-commands"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "prism-abi",
  "prism-rt",
 ]
@@ -763,6 +764,7 @@ dependencies = [
 name = "webd"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "prism-abi",
  "prism-rt",
  "prism-tar",

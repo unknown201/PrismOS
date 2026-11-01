@@ -1,0 +1,4 @@
+[program]
+name = "web"
+kind = "command"
+services = ["net", "fs"]

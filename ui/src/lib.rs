@@ -18,6 +18,25 @@ unsafe extern "C" {
     fn js_send(text: *const u8, len: usize);
     fn js_scroll(id: *const u8, id_len: usize);
     fn js_log(text: *const u8, len: usize);
+    fn js_login(token: *const u8, len: usize);
+    fn js_upload(url: *const u8, len: usize);
+}
+fn login(token: &str) {
+    unsafe { js_login(token.as_ptr(), token.len()) }
+}
+fn upload(url: &str) {
+    unsafe { js_upload(url.as_ptr(), url.len()) }
+}
+
+fn url_encode(s: &str) -> String {
+    let mut o = String::new();
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'/' | b'~' => o.push(b as char),
+            _ => o.push_str(&format!("%{b:02X}")),
+        }
+    }
+    o
 }
 
 fn set_html(id: &str, html: &str) {
@@ -162,6 +181,8 @@ struct App {
     status: String,
     connected: bool,
     node: String,
+    /// `locked` shows the login pane; `open` means no token is set on the node.
+    auth: String,
 }
 
 const TERM_KEEP: usize = 200 * 1024;
@@ -184,6 +205,7 @@ impl App {
             status: String::from("connecting"),
             connected: false,
             node: String::new(),
+            auth: String::from("checking"),
         }
     }
 
@@ -383,6 +405,15 @@ impl App {
                 self.term.clear();
                 self.term_push("prism> ");
             }
+            "upload" => {
+                if a == "files" {
+                    upload(&format!("/file?path={}", url_encode(&join(&self.path, ""))));
+                } else {
+                    let tags = if b.is_empty() { "file" } else { b };
+                    upload(&format!("/object?tags={}&name=", url_encode(tags)));
+                }
+            }
+            "logout" => login(""),
             _ => {}
         }
     }
@@ -413,6 +444,7 @@ impl App {
                 self.refresh(Pane::Files);
                 self.render_view();
             }
+            "login" => login(value.trim()),
             "mkdir" => {
                 let p = join(&self.path, value.trim());
                 self.request("mkdir", &p, Pending::Action("mkdir", vec![Pane::Files]));
@@ -420,6 +452,40 @@ impl App {
             "newfile" => {
                 let p = join(&self.path, value.trim());
                 self.request("write", &format!("{p}\t"), Pending::Action("create", vec![Pane::Files]));
+            }
+            _ => {}
+        }
+    }
+
+    /// `auth\t<state>` or `upload\t<name>\t<progress>` from the page.
+    fn on_host(&mut self, text: &str) {
+        let mut f = text.splitn(3, '\t');
+        match (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("")) {
+            ("auth", state, _) => {
+                let was_locked = self.auth == "locked";
+                self.auth = match state {
+                    "bad" => {
+                        self.status = String::from("wrong token");
+                        String::from("locked")
+                    }
+                    s => s.to_string(),
+                };
+                if self.auth == "locked" {
+                    self.connected = false;
+                    self.status = if state == "bad" { String::from("wrong token") } else { String::from("login required") };
+                }
+                if was_locked && self.auth != "locked" {
+                    self.status = String::from("logged in");
+                }
+                self.render_all();
+            }
+            ("upload", name, progress) => {
+                self.status = format!("upload {name}: {progress}");
+                self.render_header();
+                if progress.starts_with("done") {
+                    self.refresh(Pane::Files);
+                    self.refresh(Pane::Store);
+                }
             }
             _ => {}
         }
@@ -449,7 +515,8 @@ impl App {
 
     fn render_header(&self) {
         let dot = if self.connected { "on" } else { "off" };
-        set_html("status", &format!("<span class=\"dot {dot}\"></span>{}{}", esc(&self.node), if self.status.is_empty() { String::new() } else { format!(" · {}", esc(&self.status)) }));
+        let logout = if self.auth == "ok" { "<button data-ev=\"logout\" class=\"small\">Log out</button>" } else { "" };
+        set_html("status", &format!("<span class=\"dot {dot}\"></span>{}{}{logout}", esc(&self.node), if self.status.is_empty() { String::new() } else { format!(" · {}", esc(&self.status)) }));
     }
 
     fn render_tabs(&self) {
@@ -462,6 +529,11 @@ impl App {
 
     fn render_view(&self) {
         let mut h = String::new();
+        if self.auth == "locked" {
+            h.push_str("<div class=\"login\"><h2>This node requires a token</h2><p class=\"muted\">Set on the console with <code>web token &lt;secret&gt;</code>; the cookie lasts thirty days.</p><input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\"></div>");
+            set_html("view", &h);
+            return;
+        }
         match self.pane {
             Pane::Terminal => {
                 h.push_str("<div class=\"bar\"><span class=\"muted\">Programs run through procd with this tab as their console; output streams back here.</span><span class=\"grow\"></span><button data-ev=\"clear\">Clear</button></div>");
@@ -476,7 +548,7 @@ impl App {
                 h.push_str(&breadcrumb(&self.path));
                 let _ = write!(h, "<span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", esc(&t.filter));
                 h.push_str("<input data-in=\"mkdir\" data-clear placeholder=\"new directory ⏎\"><input data-in=\"newfile\" data-clear placeholder=\"new file ⏎\">");
-                h.push_str("<button data-ev=\"refresh:files\">Refresh</button></div>");
+                h.push_str("<button data-ev=\"upload:files\">Upload…</button><button data-ev=\"refresh:files\">Refresh</button></div>");
                 h.push_str("<div id=\"table\"></div><div id=\"viewer\"></div>");
                 set_html("view", &h);
                 self.render_table();
@@ -485,6 +557,9 @@ impl App {
             p => {
                 let t = &self.tables[&p];
                 let _ = write!(h, "<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", p.title(), esc(&t.filter));
+                if p == Pane::Store {
+                    h.push_str("<button data-ev=\"upload:store:file\">Upload object…</button><button data-ev=\"upload:store:model,gguf\">Upload model…</button>");
+                }
                 let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div><div id=\"table\"></div>", p.key());
                 set_html("view", &h);
                 self.render_table();
@@ -556,7 +631,7 @@ impl App {
                     if kind == "d" {
                         let _ = write!(h, "<td>📁</td><td class=\"num\">{}</td><td><a data-ev=\"cd:{}\">{}/</a></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&full));
                     } else {
-                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"actions\"><button data-ev=\"rm:{}\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&full));
+                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a><button data-ev=\"rm:{}\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&url_encode(&full)), esc(name), esc(&full));
                     }
                 }
                 _ => {
@@ -591,6 +666,11 @@ impl App {
                         }
                         Pane::Nodes => {
                             let _ = write!(h, "<button data-ev=\"run:nodes:{}\">nodes here</button>", esc(&r[0]));
+                        }
+                        Pane::Store => {
+                            let digest = r[0].trim_end_matches('.');
+                            let name = r.get(2).and_then(|refs| refs.split_whitespace().next()).map(|n| n.split('@').next().unwrap_or(n)).unwrap_or(digest);
+                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(digest), esc(name));
                         }
                         _ => {}
                     }
@@ -675,6 +755,7 @@ pub extern "C" fn ui_event(kind: u32, ptr: *mut u8, len: usize) {
             }
             6 => app.on_open(),
             7 => app.on_close(),
+            8 => app.on_host(&String::from_utf8_lossy(&data)),
             _ => {}
         }
     });

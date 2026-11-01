@@ -13,6 +13,7 @@ bench = false
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true
+blake3 = { version = "1", default-features = false }
 
 [[bin]]
 name = "help"
@@ -173,5 +174,11 @@ bench = false
 [[bin]]
 name = "llm"
 path = "src/bin/llm.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "web"
+path = "src/bin/web.rs"
 test = false
 bench = false

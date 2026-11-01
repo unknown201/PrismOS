@@ -524,6 +524,10 @@ pub mod net {
     /// frame, cap[0] = a Frame to fill. Reply label 0: data[0] = state (TCP_*), data[1] =
     /// bytes written. netd drops its copy of the cap.
     pub const TCP_RECV_FRAME: u64 = 19;
+    /// Bulk send: data[0] = handle, data[1] = bytes, data[2] = byte offset into the frame,
+    /// cap[0] = a Frame holding them. Reply label 0: data[0] = bytes queued (0 = the window
+    /// is full, try again after a notification). netd drops its copy of the cap.
+    pub const TCP_SEND_FRAME: u64 = 20;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with

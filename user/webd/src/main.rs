@@ -3,7 +3,9 @@
 //! tab to the OS: programs run through `procd` with a console that is a badged copy of this
 //! service's endpoint, so their output streams back to the tab that started them, and the
 //! tables of the interface are answered straight from `procd`, `fabricd`, `pkgd`, `init` and
-//! `fsd`. The browser does the rendering; this service only relays.
+//! `fsd`. Files and store objects stream in and out through frames (`PUT`/`GET /file`,
+//! `/object`). Access is a token the operator sets with `web token <secret>`, carried in a
+//! cookie after `POST /login`. The browser does the rendering; this service only relays.
 //!
 //! Two threads: the main thread is the console every web-started program writes to (its
 //! endpoint, badge = the command id), the network thread owns the sockets.
@@ -19,7 +21,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, console, net, slots};
+use prism_abi::{CapSlot, Rights, console, fs, net, pkg, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
 
@@ -42,6 +44,11 @@ const CONN_BIT0: u32 = 8;
 const MAX_CONNS: usize = 48;
 /// A connection that sent nothing for this long and is not a WebSocket is dropped.
 const IDLE_MS: u64 = 15_000;
+/// Per-connection frame for streamed uploads, downloads and bulk sends.
+const FRAME_BYTES: usize = 256 << 10;
+const FRAME_PAGES: u64 = (FRAME_BYTES / 4096) as u64;
+/// Keep this much of a download queued in the connection.
+const TX_HIGH: usize = 512 << 10;
 
 /// A web-started program's console: the badge on its console cap is the command id the
 /// browser chose, so its output finds its way back.
@@ -139,6 +146,21 @@ fn main(_arg: u64) {
 
 // --- the network side -----------------------------------------------------------------------------
 
+/// A file or store object on its way to the browser.
+struct Download {
+    ino: u64,
+    off: u64,
+    size: u64,
+}
+
+/// A request body on its way into a file or the store.
+enum Upload {
+    /// (inode, bytes written so far)
+    File(u64, u64),
+    /// A store transfer id (`CAS_PUT_BEGIN`).
+    Object(u64),
+}
+
 struct Conn {
     handle: u64,
     rx: Vec<u8>,
@@ -147,6 +169,35 @@ struct Conn {
     close_after_flush: bool,
     closed: bool,
     since: u64,
+    /// (cap, va): allocated when a transfer needs it.
+    frame: Option<(CapSlot, u64)>,
+    /// Bytes of the current upload sitting in the frame.
+    filled: usize,
+    download: Option<Download>,
+    /// The upload and the body bytes still to come.
+    upload: Option<(Upload, u64)>,
+}
+
+impl Conn {
+    fn new(handle: u64, now: u64) -> Conn {
+        Conn { handle, rx: Vec::new(), tx: Vec::new(), ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None }
+    }
+
+    fn frame(&mut self) -> Option<(CapSlot, u64)> {
+        if self.frame.is_none() {
+            self.frame = mem::alloc_mapped(FRAME_PAGES).ok();
+        }
+        self.frame
+    }
+
+    fn respond(&mut self, status: &str, body: &str) {
+        self.tx.extend_from_slice(&http::response(status, "text/plain; charset=utf-8", body.as_bytes()));
+        self.close_after_flush = true;
+    }
+
+    fn remaining(&self) -> Option<u64> {
+        self.upload.as_ref().map(|(_, r)| *r)
+    }
 }
 
 fn subscribe(handle: u64, bits: u64, ntf: CapSlot) {
@@ -178,9 +229,17 @@ extern "C" fn net_thread(ntf: u64) -> ! {
     let mut conns: Vec<Option<Conn>> = (0..MAX_CONNS).map(|_| None).collect();
     let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut buf = [0u8; net::MAX_BYTES];
+    let mut busy = false;
     loop {
-        let _ = ipc::timer_set(ntf, 1000, BIT_TIMER);
-        let bits = ipc::wait(ntf).unwrap_or(0);
+        let bits = if busy {
+            // A transfer is in progress: look again at once, after giving others a turn.
+            sys::yield_now();
+            ipc::poll(ntf).unwrap_or(0)
+        } else {
+            let _ = ipc::timer_set(ntf, 1000, BIT_TIMER);
+            ipc::wait(ntf).unwrap_or(0)
+        };
+        busy = false;
         let now = sys::uptime_ms();
 
         // New connections.
@@ -192,7 +251,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             match conns.iter().position(|c| c.is_none()) {
                 Some(i) => {
                     subscribe(handle, 1 << (CONN_BIT0 + i as u32), ntf);
-                    conns[i] = Some(Conn { handle, rx: Vec::new(), tx: Vec::new(), ws: false, close_after_flush: false, closed: false, since: now });
+                    conns[i] = Some(Conn::new(handle, now));
                 }
                 None => {
                     let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
@@ -207,47 +266,50 @@ extern "C" fn net_thread(ntf: u64) -> ! {
 
         for (i, slot) in conns.iter_mut().enumerate() {
             let Some(c) = slot.as_mut() else { continue };
-            // Receive everything waiting.
             let mut finished = false;
-            loop {
-                let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(NETD) else {
-                    c.closed = true;
-                    break;
-                };
-                if r.label() != 0 {
-                    c.closed = true;
-                    break;
-                }
-                let n = r.bytes_at(1, &mut buf);
-                if n > 0 {
-                    c.rx.extend_from_slice(&buf[..n]);
-                    c.since = now;
-                }
-                if r.word(0) == net::TCP_FINISHED {
-                    finished = true;
-                }
-                if n == 0 {
-                    break;
+            if c.upload.is_some() {
+                // A body streams straight into the frame, then into the file or the store.
+                finished = receive_upload(c);
+                busy = true;
+            } else {
+                // Receive everything waiting.
+                loop {
+                    let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(NETD) else {
+                        c.closed = true;
+                        break;
+                    };
+                    if r.label() != 0 {
+                        c.closed = true;
+                        break;
+                    }
+                    let n = r.bytes_at(1, &mut buf);
+                    if n > 0 {
+                        c.rx.extend_from_slice(&buf[..n]);
+                        c.since = now;
+                    }
+                    if r.word(0) == net::TCP_FINISHED {
+                        finished = true;
+                    }
+                    if n == 0 {
+                        break;
+                    }
                 }
             }
             // HTTP request or WebSocket frames.
-            if !c.ws {
+            if !c.ws && c.upload.is_none() {
                 if let Some((req, used)) = http::parse_request(&c.rx) {
-                    if let (true, Some(key)) = (req.upgrade, req.ws_key) {
-                        c.tx.extend_from_slice(&http::ws_accept(key));
-                        c.ws = true;
-                    } else {
-                        let path = if req.path == "/" { "/index.html" } else { req.path };
-                        let name = alloc::format!("ui{}", path.split('?').next().unwrap_or(path));
-                        let body = cached_file(&mut files, &name);
-                        let resp = match body {
-                            Some(b) if req.method == "GET" => http::response("200 OK", http::content_type(path), b),
-                            _ => http::response("404 Not Found", "text/plain", b"not found\n"),
-                        };
-                        c.tx.extend_from_slice(&resp);
-                        c.close_after_flush = true;
+                    handle_request(c, &req, used, &mut files);
+                    let body: Vec<u8> = c.rx.drain(..).skip(used).collect();
+                    if c.upload.is_some() {
+                        // What arrived with the head is the first of the body.
+                        if !body.is_empty() {
+                            upload_bytes(c, &body);
+                        }
+                        if c.upload.is_some() {
+                            finished = finished || receive_upload(c);
+                        }
+                        busy = true;
                     }
-                    c.rx.drain(..used);
                 } else if c.rx.len() > 16384 || (now.saturating_sub(c.since) > IDLE_MS) {
                     c.closed = true;
                 }
@@ -293,30 +355,21 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                     ops::release(s);
                 }
             }
-            if finished && c.rx.is_empty() && !c.ws {
+            // A download: keep the connection fed from the file.
+            if c.download.is_some() && c.tx.len() < TX_HIGH {
+                pump_download(c);
+                busy = true;
+            }
+            if finished && c.rx.is_empty() && !c.ws && c.upload.is_none() {
                 c.close_after_flush = true;
             }
             if finished && c.ws {
                 c.closed = true;
             }
-            // Send what we can; the rest waits for READY_SEND.
-            while !c.tx.is_empty() && !c.closed {
-                let n = c.tx.len().min(900);
-                match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&c.tx[..n]).call(NETD) {
-                    Ok(r) if r.label() == 0 => {
-                        let q = r.word(0) as usize;
-                        if q == 0 {
-                            break;
-                        }
-                        c.tx.drain(..q);
-                    }
-                    _ => {
-                        c.closed = true;
-                    }
-                }
-            }
+            flush(c, &mut busy);
             if c.closed || (c.close_after_flush && c.tx.is_empty()) {
                 let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(NETD);
+                abandon(c);
                 let orphans: Vec<Session> = {
                     let mut sh = SHARED.lock();
                     let (mine, keep): (Vec<Session>, Vec<Session>) = sh.sessions.drain(..).partition(|s| s.conn == i);
@@ -326,9 +379,287 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                 for s in orphans {
                     ops::release(s);
                 }
+                if let Some((cap, va)) = c.frame.take() {
+                    let _ = mem::unmap_from(0, va, FRAME_PAGES);
+                    let _ = cap::delete(cap);
+                }
                 *slot = None;
             }
         }
+    }
+}
+
+/// Send what the socket takes; the rest waits for READY_SEND. Big runs go through the frame.
+fn flush(c: &mut Conn, busy: &mut bool) {
+    while !c.tx.is_empty() && !c.closed {
+        let n = c.tx.len();
+        let sent = if n > 900 && c.upload.is_none() && let Some((cap, va)) = c.frame() {
+            let n = n.min(FRAME_BYTES);
+            // SAFETY: FRAME_PAGES writable pages mapped at va; n <= FRAME_BYTES.
+            unsafe { core::ptr::copy_nonoverlapping(c.tx.as_ptr(), va as *mut u8, n) };
+            match ipc::Message::new(net::TCP_SEND_FRAME).word(c.handle).word(n as u64).word(0).cap(cap).call(NETD) {
+                Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
+                _ => None,
+            }
+        } else {
+            let n = n.min(900);
+            match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&c.tx[..n]).call(NETD) {
+                Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
+                _ => None,
+            }
+        };
+        match sent {
+            Some(0) => break,
+            Some(q) => {
+                let q = q.min(c.tx.len());
+                c.tx.drain(..q);
+                if c.download.is_some() {
+                    *busy = true;
+                }
+            }
+            None => c.closed = true,
+        }
+    }
+}
+
+/// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
+fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
+    let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    let authed = ops::authorized(req.cookie.as_deref());
+    match (req.method.as_str(), path) {
+        ("GET", "/auth") => {
+            let state = if authed { "ok" } else { "locked" };
+            c.tx.extend_from_slice(&http::response("200 OK", "text/plain", state.as_bytes()));
+            c.close_after_flush = true;
+        }
+        ("POST", "/login") => {
+            let token = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            let token = token.trim();
+            if ops::token_matches(token) {
+                let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000\r\nConnection: close\r\n\r\n");
+                c.tx.extend_from_slice(head.as_bytes());
+            } else {
+                c.tx.extend_from_slice(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            }
+            c.close_after_flush = true;
+        }
+        ("POST", "/logout") => {
+            c.tx.extend_from_slice(b"HTTP/1.1 204 No Content\r\nSet-Cookie: prism=; Path=/; HttpOnly; Max-Age=0\r\nConnection: close\r\n\r\n");
+            c.close_after_flush = true;
+        }
+        _ if !authed => {
+            if path == "/" || path.starts_with("/app.") {
+                serve_static(c, path, files);
+            } else {
+                c.respond("401 Unauthorized", "unauthorized: log in first\n");
+            }
+        }
+        ("GET", "/ws") => match req.ws_key.as_deref() {
+            Some(key) if req.upgrade => {
+                c.tx.extend_from_slice(&http::ws_accept(key));
+                c.ws = true;
+            }
+            _ => c.respond("400 Bad Request", "expected a WebSocket upgrade\n"),
+        },
+        ("GET", "/file") | ("GET", "/object") => {
+            let target = http::query(query, if path == "/file" { "path" } else { "id" });
+            let opened = if path == "/file" { ops::open_file(&target) } else { ops::open_object(&target) };
+            match opened {
+                Ok((ino, size, name)) => {
+                    let head = alloc::format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
+                        name.replace('"', "")
+                    );
+                    c.tx.extend_from_slice(head.as_bytes());
+                    if size > 0 {
+                        c.download = Some(Download { ino, off: 0, size });
+                    } else {
+                        c.close_after_flush = true;
+                    }
+                }
+                Err(e) => c.respond("404 Not Found", &alloc::format!("{e}\n")),
+            }
+        }
+        ("PUT", "/file") | ("PUT", "/object") => {
+            let Some(len) = req.content_length else {
+                c.respond("411 Length Required", "Content-Length required\n");
+                return;
+            };
+            let started = if path == "/file" {
+                ops::create_file(&http::query(query, "path")).map(|ino| Upload::File(ino, 0))
+            } else {
+                ops::begin_object(&http::query(query, "name"), &http::query(query, "tags")).map(Upload::Object)
+            };
+            match started {
+                Ok(u) => {
+                    c.upload = Some((u, len));
+                    c.filled = 0;
+                    if len == 0 {
+                        finish_upload(c);
+                    }
+                }
+                Err(e) => c.respond("400 Bad Request", &alloc::format!("{e}\n")),
+            }
+        }
+        ("GET", _) => serve_static(c, path, files),
+        _ => c.respond("405 Method Not Allowed", "method not allowed\n"),
+    }
+}
+
+fn serve_static(c: &mut Conn, path: &str, files: &mut Vec<(String, Option<Vec<u8>>)>) {
+    let path = if path == "/" { "/index.html" } else { path };
+    let name = alloc::format!("ui{path}");
+    let resp = match cached_file(files, &name) {
+        Some(b) => http::response("200 OK", http::content_type(path), b),
+        None => http::response("404 Not Found", "text/plain", b"not found\n"),
+    };
+    c.tx.extend_from_slice(&resp);
+    c.close_after_flush = true;
+}
+
+/// Receive the body of an upload straight into the frame; true when the peer finished.
+fn receive_upload(c: &mut Conn) -> bool {
+    let Some((cap, _)) = c.frame() else {
+        c.respond("500 Internal Server Error", "no frame\n");
+        c.upload = None;
+        return false;
+    };
+    let mut finished = false;
+    while let Some(remaining) = c.remaining() {
+        let want = (FRAME_BYTES - c.filled).min(remaining as usize);
+        if want == 0 {
+            break;
+        }
+        let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(want as u64).word(c.filled as u64).cap(cap).call(NETD) else {
+            c.closed = true;
+            break;
+        };
+        if r.label() != 0 {
+            c.closed = true;
+            break;
+        }
+        let n = r.word(1) as usize;
+        if r.word(0) == net::TCP_FINISHED {
+            finished = true;
+        }
+        if n == 0 {
+            break;
+        }
+        c.filled += n;
+        if let Some((_, remaining)) = c.upload.as_mut() {
+            *remaining -= n as u64;
+        }
+        if c.filled == FRAME_BYTES || c.remaining() == Some(0) {
+            write_filled(c);
+        }
+        if c.remaining() == Some(0) {
+            finish_upload(c);
+            break;
+        }
+    }
+    if finished && c.upload.is_some() {
+        // The peer stopped short of its Content-Length.
+        abandon(c);
+        c.respond("400 Bad Request", "upload ended early\n");
+    }
+    finished
+}
+
+/// Body bytes that arrived together with the request head.
+fn upload_bytes(c: &mut Conn, data: &[u8]) {
+    let Some((_, va)) = c.frame() else { return };
+    let mut off = 0;
+    while off < data.len() && c.upload.is_some() {
+        let n = (data.len() - off).min(FRAME_BYTES - c.filled);
+        // SAFETY: FRAME_PAGES writable pages mapped at va; filled + n <= FRAME_BYTES.
+        unsafe { core::ptr::copy_nonoverlapping(data[off..].as_ptr(), (va as usize + c.filled) as *mut u8, n) };
+        c.filled += n;
+        off += n;
+        if let Some((_, remaining)) = c.upload.as_mut() {
+            *remaining = remaining.saturating_sub(n as u64);
+        }
+        if c.filled == FRAME_BYTES || c.remaining() == Some(0) {
+            write_filled(c);
+        }
+    }
+    if c.remaining() == Some(0) {
+        finish_upload(c);
+    }
+}
+
+/// Hand the frame's contents to the file or the store.
+fn write_filled(c: &mut Conn) {
+    let Some((cap, _)) = c.frame else { return };
+    let n = c.filled;
+    c.filled = 0;
+    if n == 0 {
+        return;
+    }
+    let ok = match c.upload.as_mut() {
+        Some((Upload::File(ino, off), _)) => {
+            let r = ipc::Message::new(fs::WRITE_FRAME).word(*ino).word(*off).word(n as u64).cap(cap).call(FSD);
+            *off += n as u64;
+            r.map(|r| r.label() == 0).unwrap_or(false)
+        }
+        Some((Upload::Object(id), _)) => ipc::Message::new(pkg::CAS_PUT_CHUNK).word(*id).word(n as u64).cap(cap).call(PKGD).map(|r| r.label() == 0).unwrap_or(false),
+        None => true,
+    };
+    if !ok {
+        abandon(c);
+        c.respond("500 Internal Server Error", "write failed\n");
+    }
+}
+
+fn finish_upload(c: &mut Conn) {
+    match c.upload.take() {
+        Some((Upload::File(_, written), _)) => c.respond("200 OK", &alloc::format!("{written} bytes written\n")),
+        Some((Upload::Object(id), _)) => match ipc::Message::new(pkg::CAS_PUT_END).word(id).call(PKGD) {
+            Ok(r) if r.label() == 0 => {
+                let mut b = [0u8; 80];
+                let n = r.bytes_at(2, &mut b);
+                let dup = if r.word(1) != 0 { ", already in the store" } else { "" };
+                c.respond("200 OK", &alloc::format!("object blake3:{} ({} bytes){dup}\n", String::from_utf8_lossy(&b[..n]), r.word(0)));
+            }
+            _ => c.respond("500 Internal Server Error", "store refused the object\n"),
+        },
+        None => {}
+    }
+}
+
+/// Drop a transfer that will not complete (a half-written file stays; a store transfer is
+/// aborted and leaves nothing).
+fn abandon(c: &mut Conn) {
+    if let Some((Upload::Object(id), _)) = c.upload.take() {
+        let _ = ipc::Message::new(pkg::CAS_PUT_ABORT).word(id).call(PKGD);
+    }
+    c.download = None;
+}
+
+/// Read the next piece of a download into the connection's queue.
+fn pump_download(c: &mut Conn) {
+    let Some((cap, va)) = c.frame() else {
+        c.closed = true;
+        return;
+    };
+    let Some(d) = c.download.as_mut() else { return };
+    let want = ((d.size - d.off) as usize).min(FRAME_BYTES);
+    let r = ipc::Message::new(fs::READ_FRAME).word(d.ino).word(d.off).word(want as u64).word(0).cap(cap).call(FSD);
+    let n = match r {
+        Ok(r) if r.label() == 0 => r.word(0) as usize,
+        _ => 0,
+    };
+    if n == 0 {
+        // Short file or a read error: the browser sees a truncated download.
+        c.download = None;
+        c.close_after_flush = true;
+        return;
+    }
+    // SAFETY: FRAME_PAGES pages mapped at va, n bytes just written by fsd.
+    c.tx.extend_from_slice(unsafe { core::slice::from_raw_parts(va as *const u8, n) });
+    d.off += n as u64;
+    if d.off >= d.size {
+        c.download = None;
+        c.close_after_flush = true;
     }
 }
 
