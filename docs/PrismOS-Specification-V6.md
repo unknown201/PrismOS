@@ -1009,11 +1009,14 @@ the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 
 How people and programs get identity and how services decide what they may do is written
 up in `docs/proposals/2026-11-01-user-access.md`: principals as store objects, a login
-session expressed as a badge on every service capability a program receives, owner/group/
-mode on store refs and `fsd` inodes with ACL objects for exceptions, passkeys for the web
-interface, node keys for the fabric, program principals through signed manifests. Nothing
-of it is implemented yet; the serial console is physical access and the web interface has
-one admin token.
+session expressed as a badge on every service capability a program receives, an `authd`
+that compiles tag-and-rule policy (`allow run program:llm to tag:team:ml`) into a snapshot
+every service checks locally, `run` and `use` gates in `procd` so an account runs only the
+programs and services it was given, private home directories and shared spaces with
+invisible-when-unreadable directories, per-session memory sub-pools and request quotas, a
+tamper-evident audit stream, passkeys for the web interface, node keys for the fabric,
+program principals through signed manifests. Nothing of it is implemented yet; the serial
+console is physical access and the web interface has one admin token.
 
 ## 6. Verification Strategy
 
