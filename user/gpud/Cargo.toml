@@ -15,4 +15,5 @@ bench = false
 prism-rt.workspace = true
 prism-abi.workspace = true
 prism-virtio.workspace = true
+prism-tar.workspace = true
 spin.workspace = true

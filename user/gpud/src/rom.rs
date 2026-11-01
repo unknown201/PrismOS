@@ -190,6 +190,24 @@ impl Rom {
         Ok(())
     }
 
+    /// The ROM bytes read so far (the image chain, contiguous as on the card).
+    pub fn bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Pointers in the BIT 'p' token and the PMU table are ROM offsets as the firmware sees
+    /// them: the FWSEC section directly after the PC-AT image, with the EFI image skipped.
+    /// Translate one into an offset into `bytes()`.
+    pub fn fw_offset(&self, p: u32) -> Option<usize> {
+        let pcat = self.images.iter().find(|i| i.kind == TYPE_PCAT)?;
+        let p = p as usize;
+        if p < pcat.offset + pcat.len {
+            return Some(p);
+        }
+        let fwsec = self.images.iter().find(|i| i.kind == TYPE_FWSEC)?;
+        Some(p - (pcat.offset + pcat.len) + fwsec.offset)
+    }
+
     /// A text summary for `gpu bios`.
     pub fn summary(&self) -> String {
         let mut s = String::new();

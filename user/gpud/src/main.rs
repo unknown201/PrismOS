@@ -11,6 +11,7 @@
 
 extern crate alloc;
 
+mod fw;
 mod rom;
 
 use alloc::string::String;
@@ -67,6 +68,7 @@ struct Gpu {
     vram: u64,
     usable_mb: u32,
     rom: rom::Rom,
+    fw: fw::Set,
 }
 
 fn chip_name(chipset: u32) -> &'static str {
@@ -180,7 +182,8 @@ fn probe() -> Result<Gpu, String> {
     let usable_mb = if chipset >= 0x170 { bar0.rd32(NV_USABLE_FB_SIZE_IN_MB) } else { (vram >> 20) as u32 };
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
-    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom })
+    let fw = fw::load(&rom, &bar0, chipset);
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw })
 }
 
 fn main(_arg: u64) {
@@ -197,6 +200,12 @@ fn main(_arg: u64) {
                 if g.rom.bios_version.is_empty() { "?" } else { &g.rom.bios_version },
                 g.rom.error.as_ref().map(|e| alloc::format!(" (ROM: {e})")).unwrap_or_default()
             );
+            dprintln!("gpud: firmware set {}: {}", fw::VERSION, if g.fw.complete() { "complete" } else { "incomplete" });
+            if !g.fw.complete() {
+                for line in g.fw.summary().lines().skip(1) {
+                    dprintln!("gpud: {}", line.trim());
+                }
+            }
             serve(g, slots::ARG0);
         }
         Err(e) => {
@@ -258,8 +267,8 @@ fn serve(g: Gpu, ep: CapSlot) -> ! {
                     ipc::Message::new(1).bytes(b"offset outside BAR0")
                 }
             }
-            gpu::BIOS => {
-                let s = g.rom.summary();
+            gpu::BIOS | gpu::FIRMWARE => {
+                let s = if msg.label() == gpu::BIOS { g.rom.summary() } else { g.fw.summary() };
                 let (from, mut out) = (msg.word(0) as usize, alloc::vec::Vec::new());
                 if from < s.len() {
                     out.extend_from_slice(&s.as_bytes()[from..(from + gpu::MAX_BYTES).min(s.len())]);

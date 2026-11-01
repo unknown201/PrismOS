@@ -132,6 +132,7 @@ fn main(_arg: u64) {
     ]);
     start_service(&archive, "gpud", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
+        Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);
     start_service(&archive, "linuxd", &[

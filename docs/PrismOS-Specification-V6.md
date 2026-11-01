@@ -531,9 +531,20 @@ later) do, in stages that each show something on the console:
   0x166 = TU106), reads the local memory range and the usable frame buffer size, parses the
   VBIOS through the PROM window (ROM image chain, BIT table, BIOS version, the falcon data
   pointer) and answers the `gpu` shell command (`gpu`, `gpu rd|wr <reg>`, `gpu bios`).
-- **G1 Firmware.** Fetch the GSP firmware set (FWSEC from the VBIOS; booter, bootloader and
-  GSP-RM from linux-firmware, the 535 series nouveau uses) in the package container, ship it
-  as a package, parse the falcon ucode descriptors and signatures.
+- **G1 Firmware (done 2026-11-01).** `cargo xtask firmware` clones linux-firmware sparsely
+  in the package container and fetches the 535.113.01 set nouveau uses for TU10x
+  (`booter_load`, `booter_unload`, `bootloader`, `gsp`, 24 MB) into `out/firmware`; the
+  ramdisk carries them as `fw/<name>` and `gpud` reads them through the ramdisk capability.
+  `fw.rs` parses the heavy-secured booters (`nvfw_bin_hdr`, HS header v2, load header v2,
+  production signatures, fuse/engine/ucode ids), the RISC-V bootloader descriptor, the GSP-RM
+  ELF (`.fwimage`, `.fwsignature_tu10x`, `.fwversion`) and FWSEC from the VBIOS: the BIT 'p'
+  pointer and the PMU table entries are offsets in the firmware's view of the ROM, where the
+  FWSEC section follows the PC-AT image directly, so they are translated past the EFI image;
+  the type 0x85 entry gives the descriptor (v2 or v3), the IMEM and DMEM images and the
+  DMEMMAPPER application interface whose command buffer the FRTS command is written into.
+  `gpu fw` prints the set; on the RTX 2060 it is complete: FWSEC v2 with 0x9600 bytes of IMEM
+  and 0x420 of DMEM, booters with one 16-byte signature each, bootloader desc v4, GSP-RM
+  23.7 MB in 5796 pages.
 - **G2 GSP boot.** Falcon loading through IMEM/DMEM and DMA, FWSEC-FRTS to carve the WPR2
   region in VRAM, the booter on SEC2 to load and start GSP-RM, the libos arguments, radix3
   page tables and command/message queues in system memory; `gpud` receives GSP's init done
@@ -822,7 +833,7 @@ near-term milestones.
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest (for workloads that need a Linux kernel; not the GPU path). | Planned |
 | **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **Done** 2026-10-31 on the RTX 2060 (moved from the docker VM to VM 126): `gpu` reports TU106, BOOT_0 0x166000a1, GFW boot done, 6144 MiB of VRAM, BARs at 0x81000000/0x7000000000/0x7010000000, VBIOS 90.06.2E.40.1F; `gpu bios` lists PC-AT, EFI, two FWSEC and the NBSI image (319 KB) and 17 BIT tokens with the falcon data pointer; nodes without a card answer every `gpu` command with the reason |
-| **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware as a package, ucode descriptors and signatures. | Planned |
+| **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware in the ramdisk, ucode descriptors and signatures, `gpu fw`. | **Done** 2026-11-01 on the RTX 2060: `gpu fw` reports the 535.113.01 set complete (FWSEC v2 from the VBIOS with its DMEMMAPPER interface, two booters, bootloader, GSP-RM 23.7 MB with the Turing signature) |
 | **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | Planned |
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, BAR1, semaphore round trip. | Planned |
 | **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, output read over BAR1. | Planned |

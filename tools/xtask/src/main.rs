@@ -116,6 +116,9 @@ fn main() {
         "linux" => {
             linux_build(&root, &out, &NODES[0]);
         }
+        "firmware" => {
+            firmware_fetch(&root, &out, &NODES[0]);
+        }
         "publish" => {
             let build = build_id(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
@@ -130,7 +133,7 @@ fn main() {
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -216,6 +219,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
         let repo = repo.trim();
         if !repo.is_empty() {
             tar.add_file("pkg.conf", format!("repo={repo}\n").as_bytes());
+        }
+    }
+    // GPU firmware fetched by `cargo xtask firmware` (out/firmware), as fw/<name>.
+    if let Ok(dir) = fs::read_dir(out.join("firmware")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&format!("fw/{name}"), &fs::read(&path).expect("read firmware file"));
+            }
         }
     }
     // Linux programs built in the package container (`linux/`), when fetched to out/linux.
@@ -416,6 +429,25 @@ fn linux_build(root: &Path, out: &Path, node: &Node) {
     }
     for e in fs::read_dir(out.join("linux")).unwrap().flatten() {
         println!("xtask: out/linux/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+}
+
+/// The GSP firmware set for Turing (the 535.113.01 series nouveau uses) from linux-firmware,
+/// cloned sparsely in the package container and fetched into out/firmware for the ramdisk.
+/// The files are NVIDIA's, redistributable under linux-firmware's LICENCE.nvidia.
+fn firmware_fetch(root: &Path, out: &Path, node: &Node) {
+    let ct = fs::read_to_string(root.join("vm").join("pkg-container.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "127".into());
+    fs::create_dir_all(out.join("firmware")).unwrap();
+    println!("xtask: fetching the Turing GSP firmware in {} container {ct}", node.name);
+    let script = format!(
+        "set -e; pct exec {ct} -- sh -c 'cd /root && if [ ! -d linux-firmware ]; then git clone -q --depth 1 --filter=blob:none --sparse https://gitlab.com/kernel-firmware/linux-firmware.git; fi;          cd linux-firmware && git sparse-checkout set nvidia/tu102/gsp > /dev/null && rm -rf /root/firmware-out && mkdir /root/firmware-out &&          cp -L nvidia/tu102/gsp/booter_load-535.113.01.bin nvidia/tu102/gsp/booter_unload-535.113.01.bin nvidia/tu102/gsp/bootloader-535.113.01.bin nvidia/tu102/gsp/gsp-535.113.01.bin /root/firmware-out/ && ls -l /root/firmware-out';          rm -rf /root/firmware-out && mkdir /root/firmware-out;          for f in $(pct exec {ct} -- ls /root/firmware-out); do pct pull {ct} /root/firmware-out/$f /root/firmware-out/$f; done"
+    );
+    status_ok(ssh(node, &[&script]).status().expect("ssh"), "fetch firmware in container");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q", "-r"]).arg(format!("{}:/root/firmware-out/.", node.ssh)).arg(out.join("firmware"));
+    status_ok(scp.status().expect("scp"), "fetch firmware files");
+    for e in fs::read_dir(out.join("firmware")).unwrap().flatten() {
+        println!("xtask: out/firmware/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
     }
 }
 

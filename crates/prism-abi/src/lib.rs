@@ -675,6 +675,9 @@ pub mod gpu {
     /// Request: data[0] = byte offset into the text. Reply: data[0] = total length, bytes
     /// from data[1] = a slice of the VBIOS summary text.
     pub const BIOS: u64 = 4;
+    /// Same paging as BIOS: the GSP firmware set as parsed (FWSEC from the VBIOS, booter,
+    /// bootloader and GSP-RM from the ramdisk).
+    pub const FIRMWARE: u64 = 5;
     pub const MAX_BYTES: usize = 400;
 }
 

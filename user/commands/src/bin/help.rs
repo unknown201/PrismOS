@@ -29,7 +29,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   svc list|reboot  supervised services; reboot this node\r\n\
   cas ls|refs|verify  the content-addressed store\r\n\
   fs ls|cat|write|append|mkdir|rm|mv|info  the shared file system (/data in Linux programs)\r\n\
-  gpu [info]|rd <off>|wr <off> <val>|bios  the node's GPU (gpud)\r\n\
+  gpu [info]|rd <off>|wr <off> <val>|bios|fw  the node's GPU (gpud)\r\n\
   clear           clear the screen\r\n\
   yield           give up the CPU once\r\n\
   fault           dereference a null pointer (the kernel kills this process)\r\n\

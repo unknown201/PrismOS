@@ -15,7 +15,7 @@ use prism_rt::ipc;
 prism_rt::entry!(main);
 
 const GPUD: prism_abi::CapSlot = slots::ARG7;
-const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios\r\n";
+const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
     let mut b = [0u8; 256];
@@ -61,10 +61,10 @@ fn reg(con: &Console, off: u64, write: Option<u64>) {
     }
 }
 
-fn bios(con: &Console) {
+fn bios(con: &Console, label: u64) {
     let mut from = 0u64;
     loop {
-        let r = match ipc::Message::new(gpu::BIOS).word(from).call(GPUD) {
+        let r = match ipc::Message::new(label).word(from).call(GPUD) {
             Ok(r) => r,
             Err(e) => {
                 cprint!(con, "gpud: {e:?}\r\n");
@@ -103,7 +103,8 @@ fn main(_arg: u64) {
             (Some(off), Some(val)) => reg(&con, off, Some(val)),
             _ => con.write(USAGE),
         },
-        (Some("bios"), _, _) => bios(&con),
+        (Some("bios"), _, _) => bios(&con, gpu::BIOS),
+        (Some("fw"), _, _) => bios(&con, gpu::FIRMWARE),
         _ => con.write(USAGE),
     }
 }
