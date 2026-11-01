@@ -238,8 +238,33 @@ impl Fs {
             return Err((EISDIR, "is a directory"));
         }
         self.d.dir_remove(parent, &mut pino, &name).map_err(|_| (EIO, "write dir"))?;
+        if ino.nlink > 1 {
+            // Another name still reaches this file.
+            ino.nlink -= 1;
+            self.d.write_inode(n, &ino).map_err(|_| (EIO, "write inode"))?;
+            return Ok(());
+        }
         self.d.truncate(n, &mut ino, 0).map_err(|_| (EIO, "free blocks"))?;
         self.d.free_inode(n).map_err(|_| (EIO, "free inode"))?;
+        Ok(())
+    }
+
+    /// A second name for a file (a hard link): the object store uses it to show an object
+    /// at a human path without copying it.
+    fn link(&mut self, existing: &str, new: &str) -> R<()> {
+        let n = self.lookup(existing)?;
+        let mut ino = self.d.read_inode(n).map_err(|_| (EIO, "read inode"))?;
+        if ino.kind != KIND_FILE {
+            return Err((EISDIR, "not a file"));
+        }
+        let (parent, name) = self.parent_of(new)?;
+        let mut pino = self.d.read_inode(parent).map_err(|_| (EIO, "read inode"))?;
+        if self.d.dir_find(&pino, &name).map_err(|_| (EIO, "read dir"))?.is_some() {
+            return Err((EEXIST, "exists"));
+        }
+        self.d.dir_add(parent, &mut pino, &name, n, KIND_FILE).map_err(|_| (ENOSPC, "directory full"))?;
+        ino.nlink += 1;
+        self.d.write_inode(n, &ino).map_err(|_| (EIO, "write inode"))?;
         Ok(())
     }
 
@@ -260,8 +285,13 @@ impl Fs {
                 return Err((EISDIR, "target is a directory"));
             }
             self.d.dir_remove(tp, &mut tpino, &tname).map_err(|_| (EIO, "write dir"))?;
-            self.d.truncate(old, &mut oino, 0).map_err(|_| (EIO, "free blocks"))?;
-            self.d.free_inode(old).map_err(|_| (EIO, "free inode"))?;
+            if oino.nlink > 1 {
+                oino.nlink -= 1;
+                self.d.write_inode(old, &oino).map_err(|_| (EIO, "write inode"))?;
+            } else {
+                self.d.truncate(old, &mut oino, 0).map_err(|_| (EIO, "free blocks"))?;
+                self.d.free_inode(old).map_err(|_| (EIO, "free inode"))?;
+            }
             tpino = self.d.read_inode(tp).map_err(|_| (EIO, "read inode"))?;
         }
         self.d.dir_add(tp, &mut tpino, &tname, n, kind).map_err(|_| (ENOSPC, "directory full"))?;
@@ -427,6 +457,16 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 let both = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
                 let (from, to) = both.split_once('\0').unwrap_or((&both, ""));
                 let r = f.rename(from, to);
+                match flushed(f, r) {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => err(e),
+                }
+            }
+            fs::LINK => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let both = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
+                let (from, to) = both.split_once('\0').unwrap_or((&both, ""));
+                let r = f.link(from, to);
                 match flushed(f, r) {
                     Ok(()) => ipc::Message::new(0),
                     Err(e) => err(e),

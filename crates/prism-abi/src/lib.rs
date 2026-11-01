@@ -677,6 +677,9 @@ pub mod fs {
     /// offset into the frame, cap[0] = a Frame to fill. Reply label 0: data[0] = bytes read
     /// (short at the end of the file). Whole blocks go from the disk straight into the frame.
     pub const READ_FRAME: u64 = 13;
+    /// Hard link: bytes = `existing\0new` (files only). The file then has two names and is
+    /// freed when the last one goes.
+    pub const LINK: u64 = 14;
     pub const KIND_FILE: u64 = 1;
     pub const KIND_DIR: u64 = 2;
     pub const OPEN_CREATE: u64 = 1;
@@ -767,13 +770,16 @@ pub mod pkg {
     pub const FILE: u64 = 6;
     /// Reply bytes: repository address and the installed set.
     pub const INFO: u64 = 7;
-    /// Store query: bytes = `ls`, `refs` or `verify`, data[0] = byte offset into the text.
-    /// Reply label 0: data[0] = total text bytes, bytes from data[1] = a page of it.
+    /// Store query: bytes = `ls` (one line per ref then per unaliased object, each
+    /// `digest\tsize\talias\tversion\ttags\tpath`), `refs` (aliased only), `verify` or
+    /// `gc`; data[0] = byte offset into the text. Reply label 0: data[0] = total text
+    /// bytes, bytes from data[1] = a page of it.
     pub const CAS: u64 = 8;
     /// Reply bytes: `kernel <version>` of the kernel file on the ESP, or `unknown`.
     pub const KERNEL_INFO: u64 = 9;
-    /// Start storing an object in chunks. Request bytes = `name version tags` (tags comma
-    /// separated; version `-` when there is none). Reply label 0: data[0] = transfer id.
+    /// Start storing an object in chunks. Request bytes = `alias version tags [path]` (tags
+    /// comma separated; version `-` when there is none; `path` = where to link the object in
+    /// the tree, absolute). Reply label 0: data[0] = transfer id.
     pub const CAS_PUT_BEGIN: u64 = 10;
     /// Append to a transfer: data[0] = id, data[1] = bytes, cap[0] = a Frame holding them
     /// from its start. The object is hashed as it arrives.
@@ -781,12 +787,16 @@ pub mod pkg {
     /// Finish a transfer: data[0] = id. Reply label 0: data[0] = size, data[1] = 1 when the
     /// object was already in the store, bytes from data[2] = the BLAKE3 digest (hex).
     pub const CAS_PUT_END: u64 = 12;
-    /// Find an object: bytes = a ref name or a digest prefix. Reply label 0: data[0] = size,
-    /// bytes from data[1] = `digest\0path\0refs` (its path in the shared file system, so a
-    /// program with the `fs` service reads it with `fs::READ_FRAME`).
+    /// Find an object: bytes = an alias, a tree path or a digest prefix. Reply label 0:
+    /// data[0] = size, bytes from data[1] = `digest\0object-path\0refs\0tree-path` (the
+    /// object path is where it is stored, readable with `fs::READ_FRAME`; the tree path is
+    /// its human name in the file system, or empty).
     pub const CAS_GET: u64 = 13;
     /// Drop an unfinished transfer: data[0] = id.
     pub const CAS_PUT_ABORT: u64 = 14;
+    /// Link an object at a path: bytes = `what\0path` (`what` as for CAS_GET). Reply label
+    /// 0: bytes = digest.
+    pub const CAS_LINK: u64 = 15;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

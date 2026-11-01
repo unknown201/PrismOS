@@ -767,23 +767,31 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   `pkgd`'s object store (`user/pkgd/src/store.rs`) keeps every object as a file named by
   its BLAKE3 digest, `/cas/objects/xx/yyyy...`, written through `/cas/tmp` and renamed into
   place so an object is whole or absent; identical content is stored once. Refs
-  (`/cas/refs`, one line per name) point names at digests and tag them: a package's kind
-  (`command`, `service`, `manifest`, `kernel`), `model` for a GGUF file the `llm` program
-  fetched, `firmware`, `cuda`, and `ramdisk` for what the boot image carried. At boot
-  `pkgd` seeds the store from the ramdisk (88 objects, 28 MiB, written once; later boots
-  find them by digest in under a second), so `cas ls` is the node's whole picture rather
-  than only what was installed later; a package installed over a ramdisk program takes
-  over its ref. Big objects stream in through frames (`CAS_PUT_BEGIN/CHUNK/END`, hashed as
-  they arrive, `CAS_PUT_ABORT` on failure) and `CAS_GET` answers a name or digest prefix
-  with the object's path, which any program holding the `fs` service reads with
-  `READ_FRAME`: the 1.1 GiB TinyLlama model loads from the store in 7 s against 74 s over
-  the network. An object is re-hashed when a package is read back at boot and on
-  `cas verify`; a mismatch is logged as a security violation and the ref is refused.
-  `cas ls|refs|verify|get <name|digest-prefix>` on the shell. The POSIX-looking tree around
-  it (`/www`, the Linux `mounts`) is a view for programs that want paths; the objects are
-  the source of truth. Objects are never reclaimed yet (a rebuilt ramdisk leaves the old
-  binaries as unreferenced objects; `cas gc` is a follow-up), packages are unsigned, and
-  the `prism-store` partition is reserved and unused.
+  (`/cas/refs`, one line per alias) give objects their human face: an **alias** (`bin/gpu`,
+  `models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf`, `pkg/gpu`), a version, **tags** saying what
+  it is (a package's kind, `model`, `firmware`, `cuda`, `ramdisk` for what the boot image
+  carried, `package:<name>` for a file that came out of a package), and a **path**: where
+  the object is reachable in the POSIX-looking tree. The path is a hard link made by `fsd`
+  (`LINK`, link counts on inodes), so `/bin/gpu`, `/lib/firmware/gsp-535.113.01.bin`,
+  `/etc/manifests/gpu.manifest.toml`, `/models/...` and `/pkg/gpu.tar` are the objects
+  themselves, not copies, and the tree is readable without knowing a digest. At boot
+  `pkgd` seeds the store from the ramdisk (every program, manifest, firmware and kernel
+  file, written once; later boots find them by digest in under a second) and drops objects
+  no ref points at (`gc`, the previous ramdisk's binaries), so `cas ls` is the node's whole
+  picture: one line per alias with size, tags, path and object id, in alias order, and no
+  orphan digests. Installing a package stores the archive (`pkg/<name>` at
+  `/pkg/<name>.tar`) and each file in it as its own object at its place in the tree, taking
+  over the ramdisk's alias, so `/bin/gpu` is the version the node runs; removing the
+  package drops those refs and links. Big objects stream in through frames
+  (`CAS_PUT_BEGIN/CHUNK/END` with an optional path, hashed as they arrive, `CAS_PUT_ABORT`
+  on failure) and `CAS_GET` answers an alias, a path or a digest prefix with the object's
+  storage path and its tree path; `CAS_LINK` adds a path. The 1.1 GiB TinyLlama model
+  loads from the store in 7 s against 74 s over the network. An object is re-hashed when a
+  package is read back at boot and on `cas verify`; a mismatch is logged as a security
+  violation and the ref is refused. `cas ls|refs|get|link|gc|verify` and `fs ln` on the
+  shell. Aliases are visible to whoever can open the interface; per-user visibility of
+  aliases waits for user accounts. Packages are unsigned, and the `prism-store` partition
+  is reserved and unused.
 - **Supervision.** `init` owns every service endpoint, so a restarted service keeps its
   clients. A cluster update fetches and verifies every stale package before applying any
   (restarting `netd` drops the lease for a moment), applies programs before services with
@@ -1026,7 +1034,7 @@ near-term milestones.
 | **3a** | Repository and program packages | `prism-pkg` LXC container (127 on piper, nginx, `/srv/pkg`), `cargo xtask publish` (stripped binaries, ustar packages, `index.txt` with BLAKE3), TCP client sockets in `netd`, `pkgd` with `pkg list/install/update/remove/repo/info`, `procd` loads programs and manifests from installed packages before the ramdisk. Store is RAM-only. | **Done** 2026-10-30: `pkg install hello` in 4 to 8 ms on both VMs, `run hello` ran the packaged build; a banner change published as a new version was picked up by `pkg update` without reflashing |
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
-| **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes. `pkg update @all` after `cargo xtask publish` brought both nodes from the ramdisk build to the repository build: 45 packages each (programs, manifests, kernel to the ESP, every service restarted in place, pkgd itself last), the shell prompt back on both consoles, `cas ls` showing the installed refs over the ramdisk ones. Known gaps: the fabric proxy answers a remote update with its 1 s request timeout although the node completes it; unreferenced objects are never collected; services come back from the ramdisk at the next boot (3c) |
+| **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes. Aliases, tags and tree paths (hard links) came on 2026-11-01: `cas ls` is a table of `bin/gpu`, `lib/firmware/...`, `models/...`, each at its path, and `gc` drops orphans. `pkg update @all` after `cargo xtask publish` brought both nodes from the ramdisk build to the repository build: 45 packages each (programs, manifests, kernel to the ESP, every service restarted in place, pkgd itself last), the shell prompt back on both consoles, `cas ls` showing the installed refs over the ramdisk ones. Known gaps: the fabric proxy answers a remote update with its 1 s request timeout although the node completes it; unreferenced objects are never collected; services come back from the ramdisk at the next boot (3c) |
 | **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes; then upload/download of files and store objects through frames (`TCP_RECV_FRAME`/`TCP_SEND_FRAME`, `READ_FRAME`/`WRITE_FRAME`, `CAS_PUT_*`) and a token login (`web token <secret>`, cookie); then TLS 1.3 on 443 with rustls and pure-Rust crypto, certificates from `cargo xtask cert` |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |

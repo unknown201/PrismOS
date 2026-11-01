@@ -453,7 +453,7 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
         dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
         let mut st = STATE.lock();
         if let Some(store) = st.store.as_mut() {
-            let _ = store.put(&e.name, &e.version, &e.kind, digest, &data);
+            let _ = store.put(&store::package_ref(&e.name), &e.version, &e.kind, digest, &data, &alloc::format!("/pkg/{}.tar", e.name));
         }
         st.installed.retain(|i| i.name != name);
         st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: String::from(digest), files: Vec::new() });
@@ -461,9 +461,20 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
     }
     let mut st = STATE.lock();
     let persisted = match st.store.as_mut() {
-        Some(store) => match store.put(&e.name, &e.version, &e.kind, digest, &data) {
-            Ok(true) => "object already in the store, ref updated",
-            Ok(false) => "stored",
+        Some(store) => match store.put(&store::package_ref(name), &e.version, &e.kind, digest, &data, &alloc::format!("/pkg/{name}.tar")) {
+            Ok(dup) => {
+                // The package's files are objects too, at their place in the tree
+                // (`/bin/gpu`, `/etc/manifests/gpu.manifest.toml`), so the store shows
+                // what the node runs, not just archives.
+                for (fname, bytes) in &files {
+                    let alias = store::file_alias(fname);
+                    let d = hex(blake3::hash(bytes).as_bytes());
+                    if let Err(err) = store.put(&alias, &e.version, &alloc::format!("{},package:{name}", e.kind), &d, bytes, &alloc::format!("/{alias}")) {
+                        dprintln!("pkgd: {alias}: not stored: {err}");
+                    }
+                }
+                if dup { "object already in the store, ref updated" } else { "stored" }
+            }
             Err(err) => {
                 dprintln!("pkgd: {}: not persisted: {err}", e.name);
                 "RAM only"
@@ -664,6 +675,12 @@ fn main(_arg: u64) {
                 }
                 let _ = mem::unmap_from(0, va, frames);
             }
+            // Objects nothing refers to any more (previous ramdisk builds) go.
+            match st.gc() {
+                Ok((0, _)) => {}
+                Ok((n, bytes)) => dprintln!("pkgd: {n} unreferenced object(s) ({} KiB) dropped", bytes >> 10),
+                Err(e) => dprintln!("pkgd: gc: {e}"),
+            }
             dprintln!("pkgd: store: {}, {} package(s) installed", st.summary(), s.installed.len());
             s.store = Some(st);
         }
@@ -700,7 +717,7 @@ fn serve(ep: CapSlot) -> ! {
                 let before = st.installed.len();
                 st.installed.retain(|i| i.name != name);
                 if let Some(store) = st.store.as_mut() {
-                    let _ = store.remove(name);
+                    let _ = store.remove_package(name);
                 }
                 if st.installed.len() < before { ipc::Message::new(0) } else { ipc::Message::new(1).bytes(b"not installed") }
             }
@@ -748,20 +765,9 @@ fn serve(ep: CapSlot) -> ! {
                 let text: Result<String, String> = match st.store.as_ref() {
                     None => Err(String::from("no store")),
                     Some(store) => match sub {
-                        "ls" => store.objects().map(|objs| {
-                            let mut t = String::new();
-                            for o in objs {
-                                t.push_str(&alloc::format!("{}.. {:>11}  {}\n", &o.digest[..16], o.size, store.tags_of(&o.digest)));
-                            }
-                            t
-                        }),
-                        "refs" => Ok({
-                            let mut t = String::new();
-                            for (name, version, tags, digest, installed) in store.refs() {
-                                t.push_str(&alloc::format!("{} [{tags}] -> blake3:{}.. {}\n", store::label(&name, &version), &digest[..16], if installed { "installed" } else { "removed" }));
-                            }
-                            t
-                        }),
+                        "ls" => store.listing(false),
+                        "refs" => store.listing(true),
+                        "gc" => store.gc().map(|(n, bytes)| alloc::format!("{n} object(s) dropped, {} KiB freed\n", bytes >> 10)),
                         "verify" => store.verify().map(|(ok, bad)| {
                             let mut t = alloc::format!("{ok} object(s) verified\n");
                             for b in bad {
@@ -786,9 +792,9 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let text = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
                 let mut it = text.split_whitespace();
-                let (name, version, tags) = (it.next().unwrap_or(""), it.next().unwrap_or("-"), it.next().unwrap_or("other"));
+                let (name, version, tags, path) = (it.next().unwrap_or(""), it.next().unwrap_or("-"), it.next().unwrap_or("other"), it.next().unwrap_or(""));
                 let r = match STATE.lock().store.as_mut() {
-                    Some(store) if !name.is_empty() => store.put_begin(name, version, tags),
+                    Some(store) if !name.is_empty() => store.put_begin(name, version, tags, path),
                     Some(_) => Err(String::from("no name")),
                     None => Err(String::from("no store")),
                 };
@@ -834,8 +840,21 @@ fn serve(ep: CapSlot) -> ! {
                 let what = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
                 let found = STATE.lock().store.as_ref().and_then(|store| store.get(&what));
                 match found {
-                    Some((digest, size, path, refs)) => ipc::Message::new(0).word(size).bytes(alloc::format!("{digest}\0{path}\0{refs}").as_bytes()),
+                    Some((digest, size, path, refs, tree)) => ipc::Message::new(0).word(size).bytes(alloc::format!("{digest}\0{path}\0{refs}\0{tree}").as_bytes()),
                     None => ipc::Message::new(1).bytes(alloc::format!("{what}: no such object").as_bytes()),
+                }
+            }
+            pkg::CAS_LINK => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let text = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
+                let (what, path) = text.split_once('\0').unwrap_or((&text, ""));
+                let r = match STATE.lock().store.as_mut() {
+                    Some(store) => store.link(what, path),
+                    None => Err(String::from("no store")),
+                };
+                match r {
+                    Ok(digest) => ipc::Message::new(0).bytes(digest.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             pkg::KERNEL_INFO => {

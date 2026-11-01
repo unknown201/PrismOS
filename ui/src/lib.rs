@@ -127,7 +127,7 @@ impl Pane {
             Pane::Processes => &["Node", "PID", "State", "Threads", "CPU ms", "Program", "Placement"],
             Pane::Nodes => &["Node", "Address", "RTT us", "Uptime ms", "Free MiB", "CPUs", "CPU %", "Run queue", "Features"],
             Pane::Packages => &["Package", "Version", "Kind", "Size", "Installed", "Update"],
-            Pane::Store => &["Object", "Size", "Refs"],
+            Pane::Store => &["Name", "Size", "Tags", "Version", "Path", "Object"],
             Pane::Files => &["", "Size", "Name"],
             Pane::Services => &["Service", "State", "Generation"],
         }
@@ -629,7 +629,8 @@ impl App {
                     let (kind, size, name) = (r.first().map(String::as_str).unwrap_or(""), r.get(1).map(String::as_str).unwrap_or(""), r.get(2).map(String::as_str).unwrap_or(""));
                     let full = join(&self.path, name);
                     if kind == "d" {
-                        let _ = write!(h, "<td>📁</td><td class=\"num\">{}</td><td><a data-ev=\"cd:{}\">{}/</a></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&full));
+                        let _ = write!(h, "<td>📁</td><td class=\"num\"></td><td><a data-ev=\"cd:{}\">{}/</a></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(&full), esc(name), esc(&full));
+                        let _ = size;
                     } else {
                         let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a><button data-ev=\"rm:{}\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&url_encode(&full)), esc(name), esc(&full));
                     }
@@ -637,7 +638,9 @@ impl App {
                 _ => {
                     for (i, c) in r.iter().enumerate() {
                         let class = if pane.numeric(i) { " class=\"num\"" } else { "" };
-                        let _ = write!(h, "<td{class}>{}</td>", esc(c));
+                        let shown = if pane == Pane::Store && i == 5 && c.len() > 16 { format!("{}…", &c[..16]) } else if pane == Pane::Store && i == 0 && c.is_empty() { String::from("(no alias)") } else { c.clone() };
+                        let title = if pane == Pane::Store && i == 5 { format!(" title=\"{}\"", esc(c)) } else { String::new() };
+                        let _ = write!(h, "<td{class}{title}>{}</td>", esc(&shown));
                     }
                     for _ in r.len()..cols.len() {
                         h.push_str("<td></td>");
@@ -668,9 +671,12 @@ impl App {
                             let _ = write!(h, "<button data-ev=\"run:nodes:{}\">nodes here</button>", esc(&r[0]));
                         }
                         Pane::Store => {
-                            let digest = r[0].trim_end_matches('.');
-                            let name = r.get(2).and_then(|refs| refs.split_whitespace().next()).map(|n| n.split('@').next().unwrap_or(n)).unwrap_or(digest);
-                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(digest), esc(name));
+                            let alias = r[0].as_str();
+                            let digest = r.get(5).map(String::as_str).unwrap_or("");
+                            let path = r.get(4).map(String::as_str).unwrap_or("");
+                            let file = path.rsplit('/').next().filter(|n| !n.is_empty()).or_else(|| alias.rsplit('/').next().filter(|n| !n.is_empty())).unwrap_or(digest);
+                            let id = if alias.is_empty() { digest } else { alias };
+                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(id)), esc(file));
                         }
                         _ => {}
                     }

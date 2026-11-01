@@ -33,9 +33,10 @@ pub fn get(what: &str) -> Option<(String, u64, String)> {
     Some((digest, r.word(0), path))
 }
 
-/// Start storing a new object named `name` (version `-`) with `tags`; the transfer id.
+/// Start storing a new object named `name` (version `-`) with `tags`, linked at
+/// `/models/<name>`; the transfer id.
 pub fn put_begin(name: &str, tags: &str) -> Result<u64, String> {
-    let s = alloc::format!("{name} - {tags}");
+    let s = alloc::format!("{name} - {tags} /models/{name}");
     Ok(call(ipc::Message::new(pkg::CAS_PUT_BEGIN).bytes(s.as_bytes()))?.word(0))
 }
 

@@ -4,17 +4,18 @@
 //! - Objects are files named by their BLAKE3 digest: `/cas/objects/<xx>/<rest>`. A new one
 //!   is written to `/cas/tmp/<id>` and renamed into place, so an object is whole or absent.
 //!   Identical content is stored once.
-//! - Refs name objects and tag them. `/cas/refs` holds one line per ref,
-//!   `name<TAB>version<TAB>tags<TAB>digest<TAB>installed`, tags comma separated: a
-//!   package's kind (`command`, `service`, `manifest`, `kernel`), `model`, `firmware`,
-//!   `cuda`, and `ramdisk` for what the boot image carried.
+//! - Refs give objects their human face. `/cas/refs` holds one line per ref,
+//!   `alias<TAB>version<TAB>tags<TAB>digest<TAB>installed<TAB>path`: the alias is the name
+//!   people use (`bin/gpu`, `models/tinyllama-1.1b-chat-v1.0.Q8_0.gguf`, `pkg/gpu`), the
+//!   tags say what it is (a package's kind, `model`, `firmware`, `cuda`, `ramdisk` for what
+//!   the boot image carried, `package:<name>` for a file that came out of a package), and
+//!   the path is where the object is reachable in the POSIX-looking tree: a hard link made
+//!   by `fsd` (`/bin/gpu`, `/models/...`), so nothing is copied.
 //! - Big objects (a model) arrive in frames: `put_begin`, `put_chunk`, `put_end` hash and
 //!   store them chunk by chunk without holding them in memory.
 //! - An object is re-hashed when it is read back; a mismatch is a security violation and the
-//!   ref is refused, not loaded.
-//!
-//! The POSIX-looking tree around it (`/www`, Linux mounts) is a view for programs that want
-//! paths; the objects are the source of truth.
+//!   ref is refused, not loaded. `gc` drops objects no ref points at (a rebuilt ramdisk
+//!   leaves the previous binaries behind).
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -30,8 +31,22 @@ const REFS: &str = "/cas/refs";
 /// Frame for whole-object reads and writes.
 const CHUNK: usize = 4 << 20;
 
-/// (name, version, tags, digest, installed)
-pub type RefEntry = (String, String, String, String, bool);
+#[derive(Clone, Debug)]
+pub struct Ref {
+    pub name: String,
+    pub version: String,
+    pub tags: String,
+    pub digest: String,
+    pub installed: bool,
+    /// Where the object is linked in the tree, or empty.
+    pub path: String,
+}
+
+impl Ref {
+    pub fn has_tag(&self, t: &str) -> bool {
+        self.tags.split(',').any(|x| x == t)
+    }
+}
 
 /// An installed package read back from the store.
 pub struct Record {
@@ -54,13 +69,14 @@ struct Put {
     name: String,
     version: String,
     tags: String,
+    path: String,
     ino: u64,
     size: u64,
     hasher: blake3::Hasher,
 }
 
 pub struct Store {
-    refs: Vec<RefEntry>,
+    refs: Vec<Ref>,
     puts: Vec<Put>,
     next_put: u64,
 }
@@ -90,6 +106,17 @@ fn mkdir(path: &str) {
     let _ = ipc::Message::new(fs::MKDIR).bytes(path.as_bytes()).call(FSD);
 }
 
+/// Make every directory on the way to `path` (a file).
+fn mkdir_parents(path: &str) {
+    let mut acc = String::new();
+    let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    for dir in parts.iter().take(parts.len().saturating_sub(1)) {
+        acc.push('/');
+        acc.push_str(dir);
+        mkdir(&acc);
+    }
+}
+
 fn open(path: &str, create: bool) -> Result<u64, String> {
     let flags = if create { fs::OPEN_CREATE | fs::OPEN_TRUNC } else { 0 };
     Ok(call(ipc::Message::new(fs::OPEN).word(flags).bytes(path.as_bytes()))?.word(0))
@@ -98,6 +125,12 @@ fn open(path: &str, create: bool) -> Result<u64, String> {
 fn rename(from: &str, to: &str) -> Result<(), String> {
     let s = alloc::format!("{from}\0{to}");
     call(ipc::Message::new(fs::RENAME).bytes(s.as_bytes()))?;
+    Ok(())
+}
+
+fn link(existing: &str, new: &str) -> Result<(), String> {
+    let s = alloc::format!("{existing}\0{new}");
+    call(ipc::Message::new(fs::LINK).bytes(s.as_bytes()))?;
     Ok(())
 }
 
@@ -226,13 +259,29 @@ pub fn hex(b: &[u8]) -> String {
     s
 }
 
-/// Package kinds: an installed ref with one of these tags (and not `ramdisk`) is a package
-/// pkgd restores at boot.
-fn is_package(tags: &str) -> bool {
-    !tags.split(',').any(|t| t == "ramdisk") && tags.split(',').any(|t| matches!(t, "program" | "manifest" | "command" | "service" | "kernel" | "linux" | "ui"))
+/// The ref of a package archive: `pkg/<name>`; its archive is linked at `/pkg/<name>.tar`.
+pub fn package_ref(name: &str) -> String {
+    alloc::format!("pkg/{name}")
 }
 
-/// `name@version`, or just the name when the version is unknown (`-`).
+/// Where a file that came out of the ramdisk or a package belongs in the tree, by its
+/// name inside the archive: `bin/`, `etc/manifests/`, `lib/firmware/`, `lib/cuda/`,
+/// `lib/linux/`. The alias is this without the leading slash.
+pub fn file_alias(fname: &str) -> String {
+    if let Some(f) = fname.strip_prefix("fw/") {
+        alloc::format!("lib/firmware/{f}")
+    } else if let Some(f) = fname.strip_prefix("cuda/") {
+        alloc::format!("lib/cuda/{f}")
+    } else if fname.ends_with(".manifest.toml") {
+        alloc::format!("etc/manifests/{fname}")
+    } else if fname.ends_with("-rootfs.tar") {
+        alloc::format!("lib/linux/{fname}")
+    } else {
+        alloc::format!("bin/{fname}")
+    }
+}
+
+/// `alias@version`, or just the alias when the version is unknown (`-`).
 pub fn label(name: &str, version: &str) -> String {
     if version == "-" { String::from(name) } else { alloc::format!("{name}@{version}") }
 }
@@ -249,8 +298,25 @@ impl Store {
             for line in String::from_utf8_lossy(&text).lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() >= 5 {
-                    st.refs.push((String::from(f[0]), String::from(f[1]), String::from(f[2]), String::from(f[3]), f[4] == "1"));
+                    st.refs.push(Ref {
+                        name: String::from(f[0]),
+                        version: String::from(f[1]),
+                        tags: String::from(f[2]),
+                        digest: String::from(f[3]),
+                        installed: f[4] == "1",
+                        path: f.get(5).map(|s| String::from(*s)).unwrap_or_default(),
+                    });
                 }
+            }
+        }
+        // Refs written before paths existed: models get their place under /models.
+        let old_models: Vec<(String, String)> = st.refs.iter().filter(|r| r.path.is_empty() && r.installed && r.has_tag("model")).map(|r| (r.name.clone(), r.digest.clone())).collect();
+        for (name, digest) in old_models {
+            let path = alloc::format!("/models/{}", name.rsplit('/').next().unwrap_or(&name));
+            if Store::link_path(&path, &digest).is_ok()
+                && let Some(r) = st.refs.iter_mut().find(|r| r.name == name)
+            {
+                r.path = path;
             }
         }
         // Leftovers of puts a reboot interrupted.
@@ -260,43 +326,64 @@ impl Store {
             }
         }
         let mut records = Vec::new();
-        for (name, version, tags, digest, installed) in st.refs.clone() {
-            if !installed || !is_package(&tags) {
+        for r in st.refs.clone() {
+            let Some(name) = r.name.strip_prefix("pkg/") else { continue };
+            if !r.installed || r.has_tag("ramdisk") {
                 continue;
             }
-            let path = object_path(&digest);
+            let path = object_path(&r.digest);
             let mut archive = Vec::new();
             let mut hasher = blake3::Hasher::new();
             if let Err(e) = read_file(&path, |b| {
                 hasher.update(b);
                 archive.extend_from_slice(b);
             }) {
-                dprintln!("cas: ref {name}@{version} points at a missing object {}.. ({e})", &digest[..12]);
+                dprintln!("cas: ref {} points at a missing object {}.. ({e})", r.name, &r.digest[..12]);
                 continue;
             }
             let actual = hex(hasher.finalize().as_bytes());
-            if actual != digest {
-                dprintln!("cas: SECURITY VIOLATION: object {path} does not hash to its name ({}..); ref {name}@{version} refused", &actual[..12]);
+            if actual != r.digest {
+                dprintln!("cas: SECURITY VIOLATION: object {path} does not hash to its name ({}..); ref {} refused", &actual[..12], r.name);
                 continue;
             }
-            let kind = tags.split(',').next().unwrap_or("program").into();
-            records.push(Record { name, version, kind, digest, archive });
+            let kind = r.tags.split(',').next().unwrap_or("program").into();
+            records.push(Record { name: String::from(name), version: r.version.clone(), kind, digest: r.digest.clone(), archive });
         }
         Ok((st, records))
     }
 
     fn save_refs(&self) -> Result<(), String> {
         let mut text = String::new();
-        for (name, version, tags, digest, installed) in &self.refs {
-            text.push_str(&alloc::format!("{name}\t{version}\t{tags}\t{digest}\t{}\n", if *installed { 1 } else { 0 }));
+        for r in &self.refs {
+            text.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{}\t{}\n", r.name, r.version, r.tags, r.digest, if r.installed { 1 } else { 0 }, r.path));
         }
         write_small(REFS, text.as_bytes())
     }
 
-    /// Point `name` at `digest` (in memory; `save_refs` persists).
-    fn set_ref(&mut self, name: &str, version: &str, tags: &str, digest: &str) {
-        self.refs.retain(|(n, _, _, _, _)| n != name);
-        self.refs.push((String::from(name), String::from(version), String::from(tags), String::from(digest), true));
+    /// Link the object at `path` in the tree (parents made, an older entry replaced).
+    fn link_path(path: &str, digest: &str) -> Result<(), String> {
+        if path.is_empty() {
+            return Ok(());
+        }
+        mkdir_parents(path);
+        unlink(path);
+        link(&object_path(digest), path)
+    }
+
+    /// Point `name` at `digest` with its path (in memory; `save_refs` persists). An older
+    /// ref of the same name loses its path when the new one differs.
+    fn set_ref(&mut self, name: &str, version: &str, tags: &str, digest: &str, path: &str) {
+        if let Some(old) = self.refs.iter().find(|r| r.name == name)
+            && !old.path.is_empty()
+            && old.path != path
+        {
+            unlink(&old.path);
+        }
+        self.refs.retain(|r| r.name != name);
+        if let Err(e) = Store::link_path(path, digest) {
+            dprintln!("cas: {name}: not linked at {path}: {e}");
+        }
+        self.refs.push(Ref { name: String::from(name), version: String::from(version), tags: String::from(tags), digest: String::from(digest), installed: true, path: String::from(path) });
     }
 
     pub fn has_object(digest: &str) -> bool {
@@ -316,18 +403,20 @@ impl Store {
         Ok(false)
     }
 
-    /// Store `archive` as the object `digest` (computed by the caller) and point
-    /// `name@version`, tagged `tags`, at it. True when the object was already there.
-    pub fn put(&mut self, name: &str, version: &str, tags: &str, digest: &str, archive: &[u8]) -> Result<bool, String> {
-        let deduped = self.write_object(digest, archive)?;
-        self.set_ref(name, version, tags, digest);
+    /// Store `data` as the object `digest` (computed by the caller), give it the alias
+    /// `name@version` with `tags`, and link it at `path` (empty = no path). True when the
+    /// object was already there.
+    pub fn put(&mut self, name: &str, version: &str, tags: &str, digest: &str, data: &[u8], path: &str) -> Result<bool, String> {
+        let deduped = self.write_object(digest, data)?;
+        self.set_ref(name, version, tags, digest, path);
         self.save_refs()?;
         Ok(deduped)
     }
 
-    /// Everything the boot image carries becomes an object too, tagged `ramdisk` and by what
-    /// it is, so the store is the node's whole picture. A package installed over a ramdisk
-    /// program keeps its ref. Returns (objects written, bytes written).
+    /// Everything the boot image carries becomes an object with an alias and a path
+    /// (`/bin/gpu`, `/lib/firmware/...`), tagged `ramdisk` and by what it is, so the store is
+    /// the node's whole picture. A file installed from a package keeps its ref. Returns
+    /// (objects written, bytes written).
     pub fn seed_ramdisk(&mut self, archive: &prism_tar::Archive, build: &str) -> Result<(usize, u64), String> {
         let version = if build.is_empty() { String::from("-") } else { alloc::format!("0.1.0-{build}") };
         // Program kinds from their manifests.
@@ -341,7 +430,7 @@ impl Store {
         }
         let (mut n, mut bytes, mut changed) = (0usize, 0u64, false);
         for e in archive.entries() {
-            if matches!(e.name, "build.txt" | "pkg.conf") || e.data.is_empty() {
+            if matches!(e.name, "build.txt" | "pkg.conf") || e.data.is_empty() || e.name.starts_with("ui/") || e.name.starts_with("etc/") {
                 continue;
             }
             let tag = if e.name.ends_with(".manifest.toml") {
@@ -353,18 +442,19 @@ impl Store {
             } else {
                 kinds.iter().find(|(s, _)| s == e.name).map(|(_, k)| k.as_str()).unwrap_or("program")
             };
+            let alias = file_alias(e.name);
             let digest = hex(blake3::hash(e.data).as_bytes());
-            if let Some((_, _, tags, d, _)) = self.refs.iter().find(|(name, ..)| name == e.name) {
-                let from_ramdisk = tags.split(',').any(|t| t == "ramdisk");
-                if !from_ramdisk || *d == digest {
-                    continue;
-                }
+            if let Some(r) = self.refs.iter().find(|r| r.name == alias)
+                && (!r.has_tag("ramdisk") || r.digest == digest)
+            {
+                continue;
             }
             if !self.write_object(&digest, e.data)? {
                 n += 1;
                 bytes += e.data.len() as u64;
             }
-            self.set_ref(e.name, &version, &alloc::format!("{tag},ramdisk"), &digest);
+            let path = alloc::format!("/{alias}");
+            self.set_ref(&alias, &version, &alloc::format!("{tag},ramdisk"), &digest, &path);
             changed = true;
         }
         if changed {
@@ -373,14 +463,29 @@ impl Store {
         Ok((n, bytes))
     }
 
-    /// Mark `name` removed (the object stays; `verify` still covers it).
-    pub fn remove(&mut self, name: &str) -> Result<bool, String> {
+    /// Mark a package removed: its archive ref stays (removed) so `verify` still covers the
+    /// object; the files that came out of it lose their refs and paths.
+    pub fn remove_package(&mut self, name: &str) -> Result<bool, String> {
+        let archive = package_ref(name);
+        let tag = alloc::format!("package:{name}");
         let mut found = false;
         for r in self.refs.iter_mut() {
-            if r.0 == name {
-                r.4 = false;
+            if r.name == archive {
+                r.installed = false;
                 found = true;
             }
+        }
+        let mut dropped = Vec::new();
+        self.refs.retain(|r| {
+            if r.has_tag(&tag) {
+                dropped.push(r.path.clone());
+                false
+            } else {
+                true
+            }
+        });
+        for p in dropped.into_iter().filter(|p| !p.is_empty()) {
+            unlink(&p);
         }
         if found {
             self.save_refs()?;
@@ -404,19 +509,39 @@ impl Store {
         Ok(out)
     }
 
-    pub fn refs(&self) -> Vec<RefEntry> {
-        self.refs.clone()
-    }
-
-    /// The refs pointing at `digest`: `name@version [tags]`, removed ones marked.
+    /// The refs pointing at `digest`: `alias@version [tags] path`, removed ones marked.
     pub fn tags_of(&self, digest: &str) -> String {
         let mut s = Vec::new();
-        for (name, version, tags, d, installed) in &self.refs {
-            if d == digest {
-                s.push(alloc::format!("{} [{tags}]{}", label(name, version), if *installed { "" } else { " removed" }));
+        for r in &self.refs {
+            if r.digest == digest {
+                s.push(alloc::format!("{} [{}{}]{}", label(&r.name, &r.version), r.tags, if r.installed { "" } else { ",removed" }, if r.path.is_empty() { String::new() } else { alloc::format!(" {}", r.path) }));
             }
         }
         s.join(" ")
+    }
+
+    /// The listing behind `cas ls` and the web interface's Store pane: one line per ref,
+    /// then one per object no ref points at, each
+    /// `digest<TAB>size<TAB>alias<TAB>version<TAB>tags<TAB>path`.
+    pub fn listing(&self, only_refs: bool) -> Result<String, String> {
+        let objs = self.objects()?;
+        let size_of = |d: &str| objs.iter().find(|o| o.digest == d).map(|o| o.size);
+        let mut out = String::new();
+        let mut refs: Vec<&Ref> = self.refs.iter().collect();
+        refs.sort_by(|a, b| a.name.cmp(&b.name));
+        for r in refs {
+            let size = size_of(&r.digest).map(|s| alloc::format!("{s}")).unwrap_or_else(|| String::from("missing"));
+            let tags = if r.installed { r.tags.clone() } else { alloc::format!("{},removed", r.tags) };
+            out.push_str(&alloc::format!("{}\t{size}\t{}\t{}\t{tags}\t{}\n", r.digest, r.name, r.version, r.path));
+        }
+        if !only_refs {
+            for o in &objs {
+                if !self.refs.iter().any(|r| r.digest == o.digest) {
+                    out.push_str(&alloc::format!("{}\t{}\t\t\t\t\n", o.digest, o.size));
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// "N object(s), M MiB, K ref(s)".
@@ -447,12 +572,26 @@ impl Store {
         Ok((ok, bad))
     }
 
-    /// Start a streamed object for `name@version` with `tags`; the transfer id.
-    pub fn put_begin(&mut self, name: &str, version: &str, tags: &str) -> Result<u64, String> {
+    /// Drop every object no ref points at (installed or removed). (objects, bytes) freed.
+    pub fn gc(&self) -> Result<(usize, u64), String> {
+        let (mut n, mut bytes) = (0usize, 0u64);
+        for o in self.objects()? {
+            if !self.refs.iter().any(|r| r.digest == o.digest) {
+                unlink(&object_path(&o.digest));
+                n += 1;
+                bytes += o.size;
+            }
+        }
+        Ok((n, bytes))
+    }
+
+    /// Start a streamed object for alias `name@version` with `tags`, to be linked at `path`
+    /// (empty = none); the transfer id.
+    pub fn put_begin(&mut self, name: &str, version: &str, tags: &str, path: &str) -> Result<u64, String> {
         let id = self.next_put;
         self.next_put += 1;
         let ino = open(&alloc::format!("{TMP}/put-{id}"), true)?;
-        self.puts.push(Put { id, name: name.into(), version: version.into(), tags: tags.into(), ino, size: 0, hasher: blake3::Hasher::new() });
+        self.puts.push(Put { id, name: name.into(), version: version.into(), tags: tags.into(), path: path.into(), ino, size: 0, hasher: blake3::Hasher::new() });
         Ok(id)
     }
 
@@ -472,8 +611,8 @@ impl Store {
         Ok(())
     }
 
-    /// Finish transfer `id`: the object takes its digest's name and the ref is written.
-    /// (digest, size, already present).
+    /// Finish transfer `id`: the object takes its digest's name, the ref and the path are
+    /// made. (digest, size, already present).
     pub fn put_end(&mut self, id: u64) -> Result<(String, u64, bool), String> {
         let i = self.puts.iter().position(|p| p.id == id).ok_or("no such transfer")?;
         let p = self.puts.remove(i);
@@ -486,7 +625,7 @@ impl Store {
             mkdir(&alloc::format!("{OBJECTS}/{}", &digest[..2]));
             rename(&tmp, &object_path(&digest))?;
         }
-        self.set_ref(&p.name, &p.version, &p.tags, &digest);
+        self.set_ref(&p.name, &p.version, &p.tags, &digest, &p.path);
         self.save_refs()?;
         Ok((digest, p.size, deduped))
     }
@@ -498,16 +637,47 @@ impl Store {
         }
     }
 
-    /// An object by ref name or digest prefix: (digest, size, path, refs).
-    pub fn get(&self, what: &str) -> Option<(String, u64, String, String)> {
-        let digest = self
-            .refs
+    /// The digest an alias, a path or a digest prefix means.
+    fn resolve(&self, what: &str) -> Option<String> {
+        let what = what.trim();
+        self.refs
             .iter()
-            .find(|(n, _, _, _, installed)| n == what && *installed)
-            .map(|(_, _, _, d, _)| d.clone())
-            .or_else(|| self.objects().ok()?.into_iter().find(|o| o.digest.starts_with(what)).map(|o| o.digest))?;
+            .find(|r| r.installed && (r.name == what || (!r.path.is_empty() && r.path == what) || r.name == what.trim_start_matches('/')))
+            .map(|r| r.digest.clone())
+            .or_else(|| self.objects().ok()?.into_iter().find(|o| o.digest.starts_with(what)).map(|o| o.digest))
+    }
+
+    /// An object by alias, path or digest prefix: (digest, size, object path, refs text,
+    /// tree path).
+    pub fn get(&self, what: &str) -> Option<(String, u64, String, String, String)> {
+        let digest = self.resolve(what)?;
         let path = object_path(&digest);
         let (_, size) = stat(&path)?;
-        Some((digest.clone(), size, path, self.tags_of(&digest)))
+        let tree = self.refs.iter().find(|r| r.digest == digest && !r.path.is_empty()).map(|r| r.path.clone()).unwrap_or_default();
+        Some((digest.clone(), size, path, self.tags_of(&digest), tree))
+    }
+
+    /// Link an object (by alias, path or digest prefix) at one more `path`. The alias keeps
+    /// its first path as the canonical one; an object without an alias gets one named after
+    /// the path.
+    pub fn link(&mut self, what: &str, path: &str) -> Result<String, String> {
+        if !path.starts_with('/') {
+            return Err(String::from("expected an absolute path"));
+        }
+        let digest = self.resolve(what).ok_or_else(|| alloc::format!("{what}: no such object"))?;
+        Store::link_path(path, &digest)?;
+        match self.refs.iter_mut().find(|r| r.digest == digest && r.installed) {
+            Some(r) => {
+                if r.path.is_empty() {
+                    r.path = String::from(path);
+                }
+            }
+            None => {
+                let alias = String::from(path.trim_start_matches('/'));
+                self.refs.push(Ref { name: alias, version: String::from("-"), tags: String::from("file"), digest: digest.clone(), installed: true, path: String::from(path) });
+            }
+        }
+        self.save_refs()?;
+        Ok(digest)
     }
 }

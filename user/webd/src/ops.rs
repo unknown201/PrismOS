@@ -301,17 +301,13 @@ fn cas_rows() -> Result<String, String> {
             break;
         }
     }
+    // alias, size, tags, version, path, digest
     let mut out = String::new();
     for line in text.lines() {
-        let mut it = line.splitn(3, ' ');
-        let digest = it.next().unwrap_or("").trim_end_matches('.');
-        let rest = it.next().unwrap_or("").trim();
-        let (size, refs) = match rest.split_once(' ') {
-            Some((s, r)) => (s, r.trim()),
-            None => (rest, ""),
-        };
-        let refs = if refs.is_empty() { it.next().unwrap_or("").trim() } else { refs };
-        out.push_str(&alloc::format!("{digest}\t{size}\t{refs}\n"));
+        let f: Vec<&str> = line.split('\t').collect();
+        if f.len() >= 6 {
+            out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{}\t{}\n", f[2], f[1], f[4], f[3], f[5], f[0]));
+        }
     }
     Ok(out)
 }
@@ -490,8 +486,15 @@ pub fn open_object(id: &str) -> Result<(u64, u64, String), String> {
     let digest = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
     let path = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
     let refs = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
-    // Named after its first ref (`name@version [tags]`), else its digest.
-    let name = refs.split_whitespace().next().map(|r| r.split('@').next().unwrap_or(r).to_string()).filter(|n| !n.is_empty()).unwrap_or_else(|| alloc::format!("{}.bin", &digest[..16.min(digest.len())]));
+    let tree = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
+    // Named after its place in the tree, else its first alias, else its digest.
+    let name = tree
+        .rsplit('/')
+        .next()
+        .filter(|n| !n.is_empty())
+        .map(String::from)
+        .or_else(|| refs.split_whitespace().next().map(|r| r.split('@').next().unwrap_or(r).rsplit('/').next().unwrap_or(r).to_string()).filter(|n| !n.is_empty()))
+        .unwrap_or_else(|| alloc::format!("{}.bin", &digest[..16.min(digest.len())]));
     let (ino, size, _) = open_file(&path)?;
     Ok((ino, size, name))
 }
@@ -514,7 +517,9 @@ pub fn begin_object(name: &str, tags: &str) -> Result<u64, String> {
         return Err(String::from("expected a name"));
     }
     let tags = if tags.is_empty() { "file" } else { tags };
-    let s = alloc::format!("{name} - {tags}");
+    // Uploads land in the tree too: models under /models, anything else under /objects.
+    let dir = if tags.split(',').any(|t| t == "model") { "/models" } else { "/objects" };
+    let s = alloc::format!("{name} - {tags} {dir}/{name}");
     let r = ipc::Message::new(pkg::CAS_PUT_BEGIN).bytes(s.as_bytes()).call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
     if r.label() != 0 {
         return Err(errtext(&r));

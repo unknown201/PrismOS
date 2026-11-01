@@ -16,7 +16,7 @@ prism_rt::entry!(main);
 
 const FSD: prism_abi::CapSlot = slots::ARG6;
 // (bulk writes use fs::WRITE_FRAME with a Frame cap; see `gpu render`)
-const USAGE: &str = "usage: fs ls [path] | cat <path> | write <path> <text> | append <path> <text> | mkdir <path> | rm [-r] <path> | mv <from> <to> | info\r\n";
+const USAGE: &str = "usage: fs ls [path] | cat <path> | write <path> <text> | append <path> <text> | mkdir <path> | rm [-r] <path> | mv <from> <to> | ln <existing> <new> | info\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
     let mut b = [0u8; 128];
@@ -151,6 +151,10 @@ fn main(_arg: u64) {
         "mv" if words.len() == 3 => {
             let both = alloc::format!("{}\0{}", words[1], words[2]);
             simple(&con, "fs mv", ipc::Message::new(fs::RENAME).bytes(both.as_bytes()));
+        }
+        "ln" if words.len() == 3 => {
+            let both = alloc::format!("{}\0{}", words[1], words[2]);
+            simple(&con, "fs ln", ipc::Message::new(fs::LINK).bytes(both.as_bytes()));
         }
         "info" => match ipc::Message::new(fs::INFO).call(FSD) {
             Ok(r) if r.label() == 0 => {

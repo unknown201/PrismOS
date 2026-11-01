@@ -148,9 +148,9 @@ fn main(_arg: u64) {
         ["run", url, rest @ ..] if !rest.is_empty() => run(&con, url, &rest.join(" ")),
         ["models", ..] => prism_commands::llm::cas::list().map(|text| {
             let mut any = false;
-            for line in text.lines().filter(|l| l.contains("[model")) {
+            for f in text.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() >= 6 && f[4].split(',').any(|t| t == "model")) {
                 any = true;
-                cprint!(&con, "{line}\r\n");
+                cprint!(&con, "{:<44} {:>6} MiB  {}\r\n", f[2], f[1].parse::<u64>().unwrap_or(0) >> 20, f[5]);
             }
             if !any {
                 cprint!(&con, "no model objects in the store; `llm run <url> <prompt>` stores one\r\n");
