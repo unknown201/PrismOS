@@ -1005,6 +1005,16 @@ work over `https://` against the PrismOS CA. Known gaps: one HTTP request per co
 `pkg info`-style long text replies are cut at one IPC message; no rate limit on `/login`;
 the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 
+### 5.9 Principals and access (proposal)
+
+How people and programs get identity and how services decide what they may do is written
+up in `docs/proposals/2026-11-01-user-access.md`: principals as store objects, a login
+session expressed as a badge on every service capability a program receives, owner/group/
+mode on store refs and `fsd` inodes with ACL objects for exceptions, passkeys for the web
+interface, node keys for the fabric, program principals through signed manifests. Nothing
+of it is implemented yet; the serial console is physical access and the web interface has
+one admin token.
+
 ## 6. Verification Strategy
 
 Unchanged from V5 in intent. Kani proofs target the capability table, the scheduler's queue
