@@ -268,9 +268,13 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool) -> Result<u64, String> {
+fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool, console: Option<CapSlot>) -> Result<u64, String> {
     let node = TABLE.lock().node.clone();
-    let (con, owned) = console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?;
+    // A console handed over as a capability (the web interface) beats the name lookup.
+    let (con, owned) = match console {
+        Some(c) => (c, true),
+        None => console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?,
+    };
     let fb = *FB.lock();
     let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
     let is_linux = services.iter().any(|s| s == "linux");
@@ -486,7 +490,7 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
 }
 
 /// `run`: load the manifest, place every component, start them. Returns (first pid, node).
-fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64, String), String> {
+fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>) -> Result<(u64, String), String> {
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
@@ -502,7 +506,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str) -> Result<(u64,
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let quiet = manifest.kind == "command";
         let pid = if node == my_node {
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services, quiet)?
+            // Each local component gets its own copy of a handed-over console.
+            let con = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND).ok());
+            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services, quiet, con)?
         } else {
             spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services)?
         };
@@ -593,7 +599,12 @@ fn serve(ep: CapSlot) -> ! {
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (program, args, console_ref, hint) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let (program, args, console_ref, hint) = (program.to_string(), args.to_string(), console_ref.to_string(), hint.to_string());
-                match run(&program, &args, &console_ref, &hint) {
+                let console = msg.caps().first().copied();
+                let r = run(&program, &args, &console_ref, &hint, console);
+                if let Some(c) = console {
+                    let _ = cap::delete(c);
+                }
+                match r {
                     Ok((pid, node)) => ipc::Message::new(0).word(pid).bytes(node.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -608,7 +619,7 @@ fn serve(ep: CapSlot) -> ! {
                 let movable = mov != "0";
                 let services: Vec<String> = svcs.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
                 let (binary, args, console_ref, reason) = (binary.to_string(), args.to_string(), console_ref.to_string(), reason.to_string());
-                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable, &services, false) {
+                match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable, &services, false, None) {
                     Ok(pid) => ipc::Message::new(0).word(pid),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }

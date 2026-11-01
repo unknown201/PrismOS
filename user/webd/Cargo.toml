@@ -1,0 +1,17 @@
+[package]
+name = "webd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "webd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-tar.workspace = true
+spin.workspace = true

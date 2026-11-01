@@ -83,6 +83,7 @@ fn main(_arg: u64) {
     let linux_ep = ipc::endpoint_create().expect("linux endpoint");
     let fs_ep = ipc::endpoint_create().expect("fs endpoint");
     let gpu_ep = ipc::endpoint_create().expect("gpu endpoint");
+    let web_ep = ipc::endpoint_create().expect("web endpoint");
 
     let pool = Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL);
     let hw = [
@@ -158,6 +159,18 @@ fn main(_arg: u64) {
         Grant(fs_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
         // The ARG slots are full: the GPU service sits at the first free slot.
         Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
+    ]);
+    start_service(&archive, "webd", &[
+        pool.clone(),
+        Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+        // Programs started from the browser write to badged copies of this endpoint.
+        Grant(web_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
+        Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "shell", &[
         pool.clone(),

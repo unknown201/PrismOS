@@ -659,7 +659,7 @@ Host facts: the RTX 2060 was `hostpci0` of the docker VM 150 on 10.20.25.5; on 2
 VM 150 was shut down, the card removed from it and attached to the PrismOS VM 126
 (`hostpci0: 0000:01:00,pcie=1`, memory 4096), and VM 150 restarted without it. In the VM
 the card's BARs land at 0x81000000 (registers), 0x7000000000 (frame buffer window, 256 MiB)
-and 0x7010000000 (32 MiB); its interrupt is a single MSI. The WASM UI is deferred by the owner's decision
+and 0x7010000000 (32 MiB); its interrupt is a single MSI. The WASM UI arrived as the web interface of Section 5.8
 and the Linux-personality stages 4g and later wait behind Milestone 5.
 
 ### 4.4 Where LKL fits
@@ -910,6 +910,51 @@ see the other node's tree, and a program placed on the other node reads that nod
 the directory (autoindex); `fs cat /access.log` showed nginx's log lines; after a stop and
 start of the VM the files and the log were still there.
 
+### 5.8 The web interface (`webd` and the `ui` package)
+
+The interface to the machine from a browser is a WebAssembly application, so that the
+rendering, sorting, filtering and searching happen on the client and the node does nothing
+but relay. Two parts:
+
+- **`webd`** (`user/webd`), a service on every node, listens on TCP port 8080 through `netd`.
+  It serves the files of the `ui` package (`ui/index.html`, `ui/app.js`, `ui/app.wasm`;
+  an installed package wins over the ramdisk's copy, like any program) and upgrades
+  `/ws` to a WebSocket per browser tab. A tab's requests are text frames `id\top\targs`,
+  answered with `id\tkind\tpayload` (`ok`, `rows` as tab-separated lines, `started`,
+  `done`, `err`). The tables are answered straight from the services: `procd` LIST on every
+  node (through the fabric for the others), `fabricd` NODES, `pkgd` LIST and the paged
+  `CAS` listing, `init`'s service list, `fsd` READDIR/READ/MKDIR/UNLINK/WRITE; actions are
+  `kill`, `pkg install|update|remove`, file operations.
+- **Running programs.** `run <line> [@node]` goes to `procd` as an ordinary RUN, but the
+  request carries a capability: a copy of `webd`'s own endpoint minted with the command id
+  as its badge. `procd` hands that cap to the program as its console (a handed-over console
+  beats the name lookup; each local component gets its own copy), so the program's console
+  WRITEs arrive at `webd` with the badge saying which tab and command they belong to, and
+  stream back as binary frames `[id][bytes]`. READ, SUBSCRIBE and CLEAR are served the same
+  way, so a program that reads its console gets the lines typed into the tab. `webd`
+  subscribes to the process's exit and tells the tab `done` once `procd` no longer lists
+  it running. Remote components (`@node`) still get a console by name, since capabilities do
+  not cross nodes yet.
+- **The `ui` package** (`ui/`) is a Rust `cdylib` built for `wasm32-unknown-unknown` by
+  `cargo xtask ui` (`build` and `publish` run it too) with no bindings generator: four
+  exports (`ui_alloc`, `ui_init`, `ui_event`, `ui_tick`) and four imports (`js_html`,
+  `js_send`, `js_scroll`, `js_log`) that pass UTF-8 byte ranges. `app.js` is forty lines:
+  it loads the module, opens the socket, forwards clicks (`data-ev`), Enter and input
+  changes, and sets the HTML the module renders. Panes: a terminal (every command is a
+  process with the tab as its console), processes on every node with kill, nodes with
+  their telemetry, packages with install/update/remove/run, the store's objects with their
+  refs, the shared file system (breadcrumbs, filter, sort, view, create, remove) and the
+  services. Tables sort by column and filter as you type; processes, nodes and services
+  refresh every two seconds while shown.
+
+**Done 2026-11-01.** In QEMU (port 8088 forwarded) and on both VMs: the page loads from the
+ramdisk's `ui` files, commands typed in the browser run on the node with their output
+streaming back and the prompt returning when they exit, `hello --loop` shows up under
+Processes and dies from its Kill button, the file browser walks `/cas` and opens files.
+Known gaps: no authentication (the house LAN is the boundary, as for the serial console);
+one HTTP request per connection; `pkg info`-style long text replies are cut at one IPC
+message; the interface is not yet served over TLS.
+
 ## 6. Verification Strategy
 
 Unchanged from V5 in intent. Kani proofs target the capability table, the scheduler's queue
@@ -940,6 +985,7 @@ near-term milestones.
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
 | **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes. `pkg update @all` after `cargo xtask publish` brought both nodes from the ramdisk build to the repository build: 45 packages each (programs, manifests, kernel to the ESP, every service restarted in place, pkgd itself last), the shell prompt back on both consoles, `cas ls` showing the installed refs over the ramdisk ones. Known gaps: the fabric proxy answers a remote update with its 1 s request timeout although the node completes it; unreferenced objects are never collected; services come back from the ramdisk at the next boot (3c) |
+| **3e** | Web interface | `webd` serves the `ui` package (a `wasm32` application, no bindings generator) and bridges a WebSocket per tab to the OS; programs started from the browser get a badged copy of `webd`'s endpoint as their console through a capability carried in `procd` RUN. Section 5.8. | **Done** 2026-11-01 on QEMU and both VMs: terminal, processes (kill), nodes, packages (install/update/remove/run), store, files (browse, view, create, remove) and services panes |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |

@@ -21,8 +21,11 @@ members = [
     "user/commands",
     "user/linuxd",
     "user/fsd",
+    "user/webd",
     "tools/xtask",
 ]
+# The web interface is a wasm32 cdylib with its own profile; xtask builds it by manifest path.
+exclude = ["ui"]
 # `cargo build` at the root only builds the host tool. Kernel and user packages are
 # built by xtask for x86_64-unknown-none.
 default-members = ["tools/xtask"]

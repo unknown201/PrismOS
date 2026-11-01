@@ -106,6 +106,18 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
             packages.push(make_package(&name, &version, "linux", &files));
         }
     }
+    // The web interface: the files webd serves, as `ui/<name>`.
+    if let Ok(dir) = fs::read_dir(out.join("ui")) {
+        let mut files = Vec::new();
+        for entry in dir.flatten() {
+            if entry.path().is_file() {
+                files.push((format!("ui/{}", entry.file_name().to_string_lossy()), fs::read(entry.path()).unwrap()));
+            }
+        }
+        if !files.is_empty() {
+            packages.push(make_package("ui", &version, "ui", &files));
+        }
+    }
     for name in manifests {
         let m = manifests_dir.join(format!("{name}.manifest.toml"));
         if !m.exists() {

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "fsd", "gpud", "fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "fsd", "gpud", "webd", "fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -30,7 +30,7 @@ const PACKAGED_PROGRAMS: &[&str] = &["hello", "fs", "gpu", "help", "echo", "upti
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).
-const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "fsd", "gpud"];
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "fsd", "gpud", "webd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -125,6 +125,11 @@ fn main() {
         "cuda" => {
             cuda_build(&root, &out, &NODES[0]);
         }
+        "ui" => {
+            if !build_ui(&root, &out) {
+                std::process::exit(1);
+            }
+        }
         "publish" => {
             let build = build_id(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
@@ -136,10 +141,11 @@ fn main() {
                 .map(|p| (p.to_string(), build_target_pkg(&root, p, &opts)))
                 .collect();
             let kernel = build_target_pkg(&root, "prism-core", &opts);
+            build_ui(&root, &out);
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
             std::process::exit(2);
         }
     }
@@ -210,6 +216,36 @@ fn build_target_pkg(root: &Path, pkg: &str, opts: &Opts) -> PathBuf {
         .join(pkg)
 }
 
+/// Build the web interface (`ui/`, a wasm32 cdylib) into out/ui: app.wasm plus the static
+/// files of ui/web. False (with a note) when the wasm target is missing.
+fn build_ui(root: &Path, out: &Path) -> bool {
+    let mut c = cargo();
+    c.current_dir(root).args([
+        "build",
+        "--release",
+        "--manifest-path",
+        "ui/Cargo.toml",
+        "--target",
+        "wasm32-unknown-unknown",
+        "--target-dir",
+        "target/ui",
+    ]);
+    println!("xtask: building the web interface for wasm32-unknown-unknown");
+    if !c.status().map(|s| s.success()).unwrap_or(false) {
+        eprintln!("xtask: ui: wasm build failed (rustup target add wasm32-unknown-unknown?); the web interface is left out");
+        return false;
+    }
+    let dir = out.join("ui");
+    fs::create_dir_all(&dir).expect("create out/ui");
+    fs::copy(root.join("target/ui/wasm32-unknown-unknown/release/prism_ui.wasm"), dir.join("app.wasm")).expect("copy app.wasm");
+    for entry in fs::read_dir(root.join("ui").join("web")).expect("ui/web").flatten() {
+        if entry.path().is_file() {
+            fs::copy(entry.path(), dir.join(entry.file_name())).expect("copy ui file");
+        }
+    }
+    true
+}
+
 fn build_all(root: &Path, out: &Path, opts: &Opts) {
     let kernel = build_target_pkg(root, "prism-core", opts);
     fs::copy(&kernel, out.join("prism-core")).expect("copy kernel");
@@ -247,6 +283,18 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             if path.is_file() && path.extension().is_some_and(|e| e == "cubin") {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 tar.add_file(&format!("cuda/{name}"), &fs::read(&path).expect("read cubin"));
+            }
+        }
+    }
+    // The web interface (`ui/`): app.wasm and its loader, served by webd as ui/<name>.
+    if build_ui(root, out)
+        && let Ok(dir) = fs::read_dir(out.join("ui"))
+    {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&format!("ui/{name}"), &fs::read(&path).expect("read ui file"));
             }
         }
     }

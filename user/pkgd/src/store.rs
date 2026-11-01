@@ -229,7 +229,7 @@ pub fn hex(b: &[u8]) -> String {
 /// Package kinds: an installed ref with one of these tags (and not `ramdisk`) is a package
 /// pkgd restores at boot.
 fn is_package(tags: &str) -> bool {
-    !tags.split(',').any(|t| t == "ramdisk") && tags.split(',').any(|t| matches!(t, "program" | "manifest" | "command" | "service" | "kernel"))
+    !tags.split(',').any(|t| t == "ramdisk") && tags.split(',').any(|t| matches!(t, "program" | "manifest" | "command" | "service" | "kernel" | "linux" | "ui"))
 }
 
 /// `name@version`, or just the name when the version is unknown (`-`).
