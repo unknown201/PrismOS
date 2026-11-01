@@ -108,7 +108,19 @@ fn launch(con: &Console, line: &str, exit_ntf: CapSlot) {
     if let Ok(r) = ipc::Message::new(procd::SUBSCRIBE).word(pid).word(1).cap(for_procd).call(PROCD)
         && r.label() == 0
     {
-        let _ = ipc::wait(exit_ntf);
+        loop {
+            // Once a second, ask procd about the pid: a procd restarted by a package update
+            // has forgotten the process and would never signal its exit.
+            let _ = ipc::timer_set(exit_ntf, 1000, 1 << 1);
+            let bits = ipc::wait(exit_ntf).unwrap_or(1);
+            if bits & 1 != 0 {
+                break;
+            }
+            match ipc::Message::new(procd::WHERE).word(pid).call(PROCD) {
+                Ok(r) if r.label() == 0 => {}
+                _ => break,
+            }
+        }
     }
 }
 
