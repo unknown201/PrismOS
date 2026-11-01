@@ -6,6 +6,9 @@
 //!   cargo xtask deploy [--release] [--node piper|host|all]   build, flash the VM(s), restart
 //!   cargo xtask clippy                 clippy for every target
 //!   cargo xtask publish [--release]    build packages, write the index, push to the repository container
+//!   cargo xtask linux                  build linux/* in the package container into out/linux
+//!   cargo xtask firmware               fetch the Turing GSP firmware into out/firmware
+//!   cargo xtask cuda                   compile gpu/kernels/*.cu to sm_75 cubins in the package container into out/cuda
 //!
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
 
@@ -119,6 +122,9 @@ fn main() {
         "firmware" => {
             firmware_fetch(&root, &out, &NODES[0]);
         }
+        "cuda" => {
+            cuda_build(&root, &out, &NODES[0]);
+        }
         "publish" => {
             let build = build_id(&root);
             let bins: Vec<(String, PathBuf)> = PACKAGED_PROGRAMS
@@ -228,6 +234,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             if path.is_file() {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 tar.add_file(&format!("fw/{name}"), &fs::read(&path).expect("read firmware file"));
+            }
+        }
+    }
+    // GPU kernels compiled by `cargo xtask cuda` (out/cuda), as cuda/<name>.
+    if let Ok(dir) = fs::read_dir(out.join("cuda")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() && path.extension().is_some_and(|e| e == "cubin") {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&format!("cuda/{name}"), &fs::read(&path).expect("read cubin"));
             }
         }
     }
@@ -449,6 +465,35 @@ fn firmware_fetch(root: &Path, out: &Path, node: &Node) {
     status_ok(scp.status().expect("scp"), "fetch firmware files");
     for e in fs::read_dir(out.join("firmware")).unwrap().flatten() {
         println!("xtask: out/firmware/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+}
+
+/// Compile the CUDA kernels under `gpu/kernels` to sm_75 cubins with the package container's
+/// nvcc (Debian's nvidia-cuda-toolkit), fetched into out/cuda for the ramdisk, with ptxas
+/// and cuobjdump reports next to them.
+fn cuda_build(root: &Path, out: &Path, node: &Node) {
+    let ct = fs::read_to_string(root.join("vm").join("pkg-container.txt")).map(|s| s.trim().to_string()).unwrap_or_else(|_| "127".into());
+    fs::create_dir_all(out.join("cuda")).unwrap();
+    let src_tar = out.join("gpu-src.tar");
+    let mut tar = Command::new("tar");
+    tar.args(["--exclude=out", "-cf"]).arg(&src_tar).arg("-C").arg(root).arg("gpu");
+    status_ok(tar.status().expect("tar"), "archive gpu sources");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q"]).arg(&src_tar).arg(format!("{}:/root/gpu-src.tar", node.ssh));
+    status_ok(scp.status().expect("scp"), "scp gpu sources");
+    println!("xtask: compiling CUDA kernels in {} container {ct}", node.name);
+    let script = format!(
+        "set -e; pct push {ct} /root/gpu-src.tar /root/gpu-src.tar; \
+         pct exec {ct} -- sh -c 'cd /root && rm -rf gpu && tar --no-same-owner --no-same-permissions -xf gpu-src.tar && sh gpu/build.sh'; \
+         rm -rf /root/cuda-out && mkdir /root/cuda-out; \
+         for f in $(pct exec {ct} -- ls /root/gpu/out); do pct pull {ct} /root/gpu/out/$f /root/cuda-out/$f; done"
+    );
+    status_ok(ssh(node, &[&script]).status().expect("ssh"), "compile in container");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q", "-r"]).arg(format!("{}:/root/cuda-out/.", node.ssh)).arg(out.join("cuda"));
+    status_ok(scp.status().expect("scp"), "fetch cubins");
+    for e in fs::read_dir(out.join("cuda")).unwrap().flatten() {
+        println!("xtask: out/cuda/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
     }
 }
 

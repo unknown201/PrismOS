@@ -685,6 +685,10 @@ pub mod gpu {
     /// Stage G3: RM client, VA space, GR context and a `TURING_COMPUTE_A` channel, then a
     /// semaphore round trip; boots GSP-RM first if needed. Same paging; one attempt.
     pub const CHANNEL: u64 = 7;
+    /// Stage G4: launch the kernels of `cuda/hello.cubin` on the compute channel (booting
+    /// and bringing the channel up first if needed) and check the results. Same paging; a
+    /// request at offset 0 runs again, later offsets page the last report.
+    pub const RUN: u64 = 8;
     pub const MAX_BYTES: usize = 400;
 }
 

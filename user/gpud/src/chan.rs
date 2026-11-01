@@ -57,7 +57,7 @@ fn align_up(v: u64, a: u64) -> u64 {
 }
 
 /// Fermi+ method header: incrementing, `count` data words for `mthd` on subchannel `subc`.
-fn mthd(subc: u32, mthd: u32, count: u32) -> u32 {
+pub(crate) fn mthd(subc: u32, mthd: u32, count: u32) -> u32 {
     (1 << 29) | (count << 16) | (subc << 13) | (mthd >> 2)
 }
 
@@ -69,7 +69,7 @@ pub struct Vram {
 }
 
 impl Vram {
-    fn alloc(&mut self, size: u64, align: u64) -> Result<u64, String> {
+    pub fn alloc(&mut self, size: u64, align: u64) -> Result<u64, String> {
         let a = align_up(self.next, align.max(4096));
         if a + size > self.end {
             return Err(alloc::format!("VRAM exhausted: {size:#x} bytes wanted at {a:#x}, region ends {:#x}", self.end));
@@ -100,6 +100,26 @@ fn vram_zero(bar0: &Bar, pa: u64, len: u64) -> Result<(), String> {
     let back = bar0.rd32(PRAMIN + (pa & 0xF_FFFF) as u32);
     if back != 0 {
         return Err(alloc::format!("VRAM at {pa:#x} reads {back:#x} after zeroing through PRAMIN"));
+    }
+    Ok(())
+}
+
+/// Write `data` to VRAM at `pa` through the PRAMIN window (whole words; the tail is padded).
+pub fn vram_write(bar0: &Bar, pa: u64, data: &[u8]) -> Result<(), String> {
+    let mut a = pa;
+    for w in data.chunks(4) {
+        let mut word = [0u8; 4];
+        word[..w.len()].copy_from_slice(w);
+        if a & 0xF_FFFF == 0 || a == pa {
+            bar0.wr32(NV_PBUS_BAR0_WINDOW, ((a & !0xF_FFFF) >> 16) as u32);
+        }
+        bar0.wr32(PRAMIN + (a & 0xF_FFFF) as u32, u32::from_le_bytes(word));
+        a += 4;
+    }
+    let back = vram_read(bar0, pa);
+    let first = u32::from_le_bytes([data[0], *data.get(1).unwrap_or(&0), *data.get(2).unwrap_or(&0), *data.get(3).unwrap_or(&0)]);
+    if back != first {
+        return Err(alloc::format!("VRAM at {pa:#x} reads {back:#x} after writing {first:#x} through PRAMIN"));
     }
     Ok(())
 }
@@ -312,6 +332,12 @@ pub struct Rm {
     pub sem: Dma,
     pub sem_va: u64,
     pub log: String,
+    /// Stage G4 state: completion fence, compute class configured, constant bank 0 and
+    /// QMD pages (buffer, VA).
+    pub fence: u32,
+    pub compute_ready: bool,
+    pub root: Option<(Dma, u64)>,
+    pub qmd: Option<(Dma, u64)>,
 }
 
 /// Bring the RM objects and the compute channel up, then run the semaphore round trip.
@@ -377,7 +403,7 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
     chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
     chan.vmm.flush(&bar0)?;
 
-    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new() };
+    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None };
     rm.semaphore_test(g)?;
     g.note(alloc::format!("G3 up after {} ms; VRAM used {:#x}, {} page tables", (sys::uptime_us() - t0) / 1000, rm.vram.used(), rm.chan.vmm.tables()));
     rm.log = g.log[log_start..].into();
@@ -386,7 +412,7 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
 
 impl Rm {
     /// Spin until the semaphore word at `off` reads `want`, handling GSP events meanwhile.
-    fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
+    pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
         let t0 = sys::uptime_us();
         loop {
             if self.sem.read_u32(off) == want {

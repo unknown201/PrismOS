@@ -379,6 +379,12 @@ fn ramdisk() -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) })
 }
 
+/// A file from the ramdisk by its path in the archive (e.g. `cuda/hello.cubin`).
+pub fn ramdisk_file(path: &str) -> Result<&'static [u8], String> {
+    let rd = ramdisk().ok_or("no ramdisk mapped")?;
+    prism_tar::Archive::new(rd).find(path).map(|e| e.data).ok_or_else(|| alloc::format!("{path} not in the ramdisk"))
+}
+
 pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
     let mut set = Set { fwsec: fwsec(rom), ..Default::default() };
     // The fuse block answers only from Ampere on (Turing picks signatures by the falcon's

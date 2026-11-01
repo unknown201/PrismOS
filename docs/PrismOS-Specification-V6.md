@@ -588,9 +588,23 @@ later) do, in stages that each show something on the console:
   the GSP boot. Not done here: no channel group (the RM makes the TSG), no BAR1 mapping (the
   CPU reads VRAM through PRAMIN and keeps what it must read in system memory), `gpud` still
   polls the message queue.
-- **G4 First kernel.** A compute kernel compiled offline with `nvcc` to an `sm_75` cubin in
-  the package container, loaded into VRAM and launched through a QMD; its output read back
-  over BAR1.
+- **G4 First kernel (done 2026-11-01).** `cargo xtask cuda` compiles `gpu/kernels/*.cu` with
+  the package container's nvcc (Debian's nvidia-cuda-toolkit 12.4) to `sm_75` cubins in
+  `out/cuda`, shipped in the ramdisk as `cuda/<name>.cubin`. `gpu run` runs
+  `compute::demo` (`user/gpud/src/compute.rs`, with `cubin.rs` for the ELF): the cubin's
+  symbol table names the kernels, `.nv.info` gives register and stack sizes, `.nv.info.<fn>`
+  the parameter bank offset (0x160 on sm_75) and each parameter's offset and size, as Mesa's
+  `nv_cubin.c` reads them. The SASS is written into VRAM through PRAMIN and mapped; once per
+  channel the compute class gets its shared- and local-memory windows (0xfe000000 and
+  0xff000000, as NVK) and cache invalidates; per launch the CPU fills constant bank 0 (block
+  and grid dimensions at 0, parameters at the bank offset) and a QMD v2.2 (dimensions,
+  program address, register count, Turing's 32/64 KiB shared-memory carveouts, constant
+  buffer 0) and pushes `SEND_PCAS_A`/`SEND_SIGNALING_PCAS_B`, then `WAIT_FOR_IDLE` and a
+  compute report semaphore the CPU waits on (the semaphore alone ran ahead of the grid on
+  the first try). On the RTX 2060 `fill` (16 blocks of 256 threads over 4096 words) and
+  `vadd` (1024 floats) complete in about 10 µs each with every result checked by the CPU.
+  Output buffers are in system memory, so BAR1 is still not needed; kernels that want local
+  memory (a stack) are refused until the SLM area is set up.
 - **G5 Inference.** A Rust GGUF loader, tokenizer and sampler in `gpud`'s client (`infer`),
   CUDA C kernels for dequantised matrix-vector products, RMSNorm, RoPE, attention and SiLU,
   compiled offline; a 1B model answers a prompt from the PrismOS console with tokens per
@@ -872,7 +886,7 @@ near-term milestones.
 | **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware in the ramdisk, ucode descriptors and signatures, `gpu fw`. | **Done** 2026-11-01 on the RTX 2060: `gpu fw` reports the 535.113.01 set complete (FWSEC v2 from the VBIOS with its DMEMMAPPER interface, two booters, bootloader, GSP-RM 23.7 MB with the Turing signature) |
 | **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | **Done** 2026-11-01 on the RTX 2060: `gpu boot` reaches `GSP_INIT_DONE` in 1.2 s and `GET_GSP_STATIC_INFO` says "NVIDIA GeForce RTX 2060 (TU106-A)" |
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, semaphore round trip. | **Done** 2026-11-01 on the RTX 2060: `gpu chan` builds the GR golden context, schedules a compute channel and completes the host/compute semaphore round trip in 114 ms (BAR1 deferred: VRAM is reached through PRAMIN) |
-| **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, output read over BAR1. | Planned |
+| **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, results checked by the CPU. | **Done** 2026-11-01 on the RTX 2060: `gpu run` launches `fill` and `vadd` from `cuda/hello.cubin`, every value correct, about 10 µs per launch |
 | **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | Planned |
 | **5c** | Hardware pass-through proper | IOMMU driver, DACs, `devmgr`, device-scoped grants replacing the development-mode exception. | Planned |
 | **6** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
