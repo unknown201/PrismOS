@@ -520,6 +520,10 @@ pub mod net {
     pub const READY_OPEN: u64 = 4;
     pub const READY_FINISHED: u64 = 8; // the peer closed its side
     pub const READY_ERROR: u64 = 16; // reset or aborted
+    /// Bulk receive: data[0] = handle, data[1] = max bytes, data[2] = byte offset into the
+    /// frame, cap[0] = a Frame to fill. Reply label 0: data[0] = state (TCP_*), data[1] =
+    /// bytes written. netd drops its copy of the cap.
+    pub const TCP_RECV_FRAME: u64 = 19;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with
@@ -705,6 +709,29 @@ pub mod gpu {
     pub const RENDER: u64 = 9;
     pub const SCENE_RAYTRACE: u64 = 0;
     pub const SCENE_TRIANGLES: u64 = 1;
+    /// Client protocol (stage G5): the GPU for a user program.
+    /// Request: data[0] = bytes. Reply label 0: data[0] = GPU virtual address of that much
+    /// VRAM (mapped in the compute channel's VA space, 4 KiB aligned).
+    pub const MEM_ALLOC: u64 = 10;
+    /// Request: cap[0] = a Frame. Reply: data[0] = the GPU VA the frame is mapped at, data[1]
+    /// = bytes. The frame stays mapped (and alive) as long as gpud runs; kernels read and
+    /// write it directly and so does the client.
+    pub const MEM_MAP: u64 = 11;
+    /// Request: data[0] = destination GPU VA, data[1] = bytes, cap[0] = a Frame holding
+    /// them. The copy engine moves them into VRAM. Reply: data[0] = microseconds.
+    pub const MEM_UPLOAD: u64 = 12;
+    /// Request: data[0] = source GPU VA, data[1] = bytes, cap[0] = a Frame to fill.
+    pub const MEM_DOWNLOAD: u64 = 13;
+    /// Request: bytes = `<cubin>:<function>` (the cubin from the ramdisk's `cuda/`). Reply:
+    /// data[0] = kernel index for LAUNCH_LIST, data[1] = registers.
+    pub const KERNEL_LOAD: u64 = 14;
+    /// Request: data[0] = launches, cap[0] = a Frame holding LAUNCH_ENTRY bytes per launch:
+    /// u32 kernel, u32 grid[3], u32 block[3], u32 parameter count, then u64 per parameter
+    /// (the low bytes are the parameter's value). The launches run in order, each waiting
+    /// for the one before. Reply: data[0] = microseconds for the whole list.
+    pub const LAUNCH_LIST: u64 = 15;
+    pub const LAUNCH_ENTRY: usize = 128;
+    pub const LAUNCH_MAX_PARAMS: usize = 12;
     pub const MAX_BYTES: usize = 400;
 }
 

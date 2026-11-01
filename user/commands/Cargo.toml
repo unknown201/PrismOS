@@ -169,3 +169,9 @@ name = "gpu"
 path = "src/bin/gpu.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "llm"
+path = "src/bin/llm.rs"
+test = false
+bench = false

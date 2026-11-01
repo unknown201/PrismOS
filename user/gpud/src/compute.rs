@@ -15,11 +15,64 @@ use alloc::vec::Vec;
 
 use prism_rt::sys;
 
-use crate::chan::{Rm, mthd, vram_write};
+use crate::chan::{Addr, Rm, mthd, vram_write};
 use crate::cubin;
-use crate::dma::{Dma, put32};
+use crate::dma::{Dma, get32, get64, put32};
 use crate::gsp::Gsp;
 use crate::rm::TURING_COMPUTE_A;
+
+/// Launches per list before the arenas wrap.
+const SLOTS: usize = 256;
+/// The copy engine answers on subchannel 4: from Volta on the host maps subchannels to
+/// engines itself (0 graphics, 1 compute, 4 copy), and a SET_OBJECT of the copy class
+/// faults the channel (seen on the 2060), so none is pushed.
+const CE_SUBC: u32 = 4;
+/// Bytes per LAUNCH_DMA.
+const CE_CHUNK: u64 = 1 << 22;
+
+/// One kernel launch: kernel index, grid, block, parameters as little-endian words (the
+/// low bytes of each word are the parameter).
+pub struct Launch {
+    pub kernel: usize,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+    pub params: Vec<u64>,
+}
+
+impl Launch {
+    pub fn new(kernel: usize, grid: [u32; 3], block: [u32; 3], params: &[&[u8]]) -> Launch {
+        let params = params
+            .iter()
+            .map(|p| {
+                let mut w = [0u8; 8];
+                let n = p.len().min(8);
+                w[..n].copy_from_slice(&p[..n]);
+                u64::from_le_bytes(w)
+            })
+            .collect();
+        Launch { kernel, grid, block, params }
+    }
+
+    /// The client's launch list (`gpu::LAUNCH_LIST` entries).
+    pub fn parse_list(b: &[u8], count: usize, kernels: usize) -> Result<Vec<Launch>, String> {
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let e = &b[i * prism_abi::gpu::LAUNCH_ENTRY..(i + 1) * prism_abi::gpu::LAUNCH_ENTRY];
+            let kernel = get32(e, 0) as usize;
+            if kernel >= kernels {
+                return Err(alloc::format!("launch {i}: kernel {kernel} not loaded"));
+            }
+            let n = (get32(e, 28) as usize).min(prism_abi::gpu::LAUNCH_MAX_PARAMS);
+            out.push(Launch {
+                kernel,
+                grid: [get32(e, 4), get32(e, 8), get32(e, 12)],
+                block: [get32(e, 16), get32(e, 20), get32(e, 24)],
+                params: (0..n).map(|p| get64(e, 32 + p * 8)).collect(),
+            });
+        }
+        Ok(out)
+    }
+}
 
 /// The compute class sits on subchannel 1 (SET_OBJECT in `chan.rs`).
 const SUBC: u32 = 1;
@@ -104,12 +157,13 @@ impl Rm {
         ];
         let us = self.run_push(g, &words, "compute init")?;
         if self.root.is_none() {
-            let root = Dma::alloc(4096)?;
-            let root_va = self.chan.vmm.alloc_va(4096, 4096);
-            self.chan.vmm.map(root_va, root.pa, 4096, false, false, false)?;
-            let qmd = Dma::alloc(4096)?;
-            let qmd_va = self.chan.vmm.alloc_va(4096, 4096);
-            self.chan.vmm.map(qmd_va, qmd.pa, 4096, false, false, false)?;
+            // Arenas: SLOTS constant-bank-0 pages and SLOTS 256-byte QMDs.
+            let root = Dma::alloc(SLOTS * 4096)?;
+            let root_va = self.chan.vmm.alloc_va(root.len as u64, 4096);
+            self.chan.vmm.map(root_va, root.pa, root.len as u64, false, false, false)?;
+            let qmd = Dma::alloc(SLOTS * 256)?;
+            let qmd_va = self.chan.vmm.alloc_va(qmd.len as u64, 4096);
+            self.chan.vmm.map(qmd_va, qmd.pa, qmd.len as u64, false, false, false)?;
             self.chan.vmm.flush(&g.bar0)?;
             self.root = Some((root, root_va));
             self.qmd = Some((qmd, qmd_va));
@@ -147,37 +201,116 @@ impl Rm {
 
     /// Launch `k` over `grid` blocks of `block` threads with `params` (one byte slice per
     /// parameter, in declaration order). Returns the launch-to-completion time in µs.
-    pub fn launch(&mut self, g: &mut Gsp, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[&[u8]]) -> Result<u64, String> {
+    /// Run `list` in order (each launch waits for the previous one) and wait for the end.
+    /// Returns the time from doorbell to completion in µs, summed over arena-sized batches.
+    pub fn launch_list(&mut self, g: &mut Gsp, list: &[Launch]) -> Result<u64, String> {
         self.compute_init(g)?;
-        if grid.contains(&0) || block.contains(&0) || block.iter().product::<u32>() > 1024 {
-            return Err(alloc::format!("kernel {}: grid {grid:?} block {block:?} out of range", k.name));
-        }
-        if k.slm != 0 || k.crs != 0 {
-            return Err(alloc::format!("kernel {} needs local memory (slm {} crs {}), not set up yet", k.name, k.slm, k.crs));
-        }
-        let (root, root_va) = self.root.as_ref().ok_or("no root buffer")?;
-        let (qmd, qmd_va) = self.qmd.as_ref().ok_or("no QMD buffer")?;
-
-        // Constant bank 0: the cubin's initial image, block and grid dimensions, parameters.
-        let r = root.as_mut();
-        r.fill(0);
-        let n = k.cb0.len().min(r.len());
-        r[..n].copy_from_slice(&k.cb0[..n]);
-        for i in 0..3 {
-            put32(r, i * 4, block[i]);
-            put32(r, 12 + i * 4, grid[i]);
-        }
-        for (i, p) in params.iter().enumerate() {
-            let info = k.params.iter().find(|q| q.ordinal as usize == i).ok_or_else(|| alloc::format!("kernel {} has no parameter {i}", k.name))?;
-            let o = k.params_offset as usize + info.offset as usize;
-            let len = p.len().min(info.size as usize);
-            if o + len > r.len() {
-                return Err(String::from("parameters past constant bank 0"));
+        let roots_va = self.root.as_ref().ok_or("no root arena")?.1;
+        let qmds_va = self.qmd.as_ref().ok_or("no QMD arena")?.1;
+        let mut total = 0;
+        for batch in list.chunks(SLOTS) {
+            let mut words = Vec::with_capacity(batch.len() * 6);
+            let roots = &self.root.as_ref().unwrap().0;
+            let qmds = &self.qmd.as_ref().unwrap().0;
+            for (slot, l) in batch.iter().enumerate() {
+                let k = &self.kernels[l.kernel];
+                if l.grid.contains(&0) || l.block.contains(&0) || l.block.iter().product::<u32>() > 1024 {
+                    return Err(alloc::format!("kernel {}: grid {:?} block {:?} out of range", k.name, l.grid, l.block));
+                }
+                if k.slm != 0 || k.crs != 0 {
+                    return Err(alloc::format!("kernel {} needs local memory (slm {} crs {}), not set up yet", k.name, k.slm, k.crs));
+                }
+                // Constant bank 0: the cubin's image, block and grid dimensions, parameters.
+                let r = &mut roots.as_mut()[slot * 4096..(slot + 1) * 4096];
+                r.fill(0);
+                let n = k.cb0.len().min(r.len());
+                r[..n].copy_from_slice(&k.cb0[..n]);
+                for i in 0..3 {
+                    put32(r, i * 4, l.block[i]);
+                    put32(r, 12 + i * 4, l.grid[i]);
+                }
+                for (i, p) in l.params.iter().enumerate() {
+                    let info = k.params.iter().find(|q| q.ordinal as usize == i).ok_or_else(|| alloc::format!("kernel {} has no parameter {i}", k.name))?;
+                    let o = k.params_offset as usize + info.offset as usize;
+                    let len = (info.size as usize).min(8);
+                    if o + len > r.len() {
+                        return Err(String::from("parameters past constant bank 0"));
+                    }
+                    r[o..o + len].copy_from_slice(&p.to_le_bytes()[..len]);
+                }
+                let root_va = roots_va + slot as u64 * 4096;
+                let q = qmd(k, l.grid, l.block, root_va, 4096);
+                for (i, w) in q.iter().enumerate() {
+                    qmds.write_u32(slot * 256 + i * 4, *w);
+                }
+                let qmd_va = qmds_va + slot as u64 * 256;
+                words.extend([
+                    mthd(SUBC, 0x02B4, 1), // SEND_PCAS_A
+                    (qmd_va >> 8) as u32,
+                    mthd(SUBC, 0x02BC, 1), // SEND_SIGNALING_PCAS_B: INVALIDATE | SCHEDULE
+                    3,
+                    mthd(SUBC, 0x0110, 1), // WAIT_FOR_IDLE: the next launch sees this one's writes
+                    0,
+                ]);
             }
-            r[o..o + len].copy_from_slice(&p[..len]);
+            total += self.run_push(g, &words, "launch list")?;
         }
+        Ok(total)
+    }
 
-        // QMD v2.2 (field positions from clc3c0qmd.h; identical in Turing's v2.3).
+    /// Copy `len` bytes with the copy engine (either side virtual in the channel's VA
+    /// space, or a physical system-memory address). Returns the time in µs.
+    pub fn copy(&mut self, g: &mut Gsp, src: Addr, dst: Addr, len: u64) -> Result<u64, String> {
+        self.compute_init(g)?;
+        if len == 0 {
+            return Ok(0);
+        }
+        self.fence += 1;
+        let fence = self.fence;
+        let sem = self.sem_va + 0x40;
+        let mut words = Vec::new();
+        let mut flags = 2 | (1 << 2) | (1 << 7) | (1 << 8); // NON_PIPELINED, FLUSH, PITCH src and dst
+        let (mut s, mut d) = (src.addr(), dst.addr());
+        if let Addr::Phys(_) = src {
+            words.extend([mthd(CE_SUBC, 0x0260, 1), 1]); // SET_SRC_PHYS_MODE: COHERENT_SYSMEM
+            flags |= 1 << 12;
+        }
+        if let Addr::Phys(_) = dst {
+            words.extend([mthd(CE_SUBC, 0x0264, 1), 1]);
+            flags |= 1 << 13;
+        }
+        let mut rem = len;
+        while rem > 0 {
+            let n = rem.min(CE_CHUNK);
+            let last = n == rem;
+            words.extend([mthd(CE_SUBC, 0x0400, 4), (s >> 32) as u32 & 0xFF, s as u32, (d >> 32) as u32 & 0xFF, d as u32]);
+            words.extend([mthd(CE_SUBC, 0x0418, 2), n as u32, 1]); // LINE_LENGTH_IN, LINE_COUNT
+            if last {
+                words.extend([mthd(CE_SUBC, 0x0240, 3), (sem >> 32) as u32 & 0xFF, sem as u32, fence]);
+            }
+            words.extend([mthd(CE_SUBC, 0x0300, 1), flags | if last { 1 << 3 } else { 0 }]); // LAUNCH_DMA (+ RELEASE_ONE_WORD_SEMAPHORE)
+            s += n;
+            d += n;
+            rem -= n;
+        }
+        if words.len() * 4 > self.push.len {
+            return Err(alloc::format!("copy of {len} bytes needs {} pushbuffer words", words.len()));
+        }
+        for (i, w) in words.iter().enumerate() {
+            self.push.write_u32(i * 4, *w);
+        }
+        let bar0 = g.bar0;
+        let t0 = sys::uptime_us();
+        self.chan.submit(&bar0, self.push_va, words.len() as u32, self.token);
+        self.wait_sem(g, 0x40, fence, 10_000_000, "copy engine")?;
+        Ok(sys::uptime_us() - t0)
+    }
+}
+
+/// The QMD v2.2 for one launch (field positions from clc3c0qmd.h; identical in Turing's
+/// v2.3).
+fn qmd(k: &Kernel, grid: [u32; 3], block: [u32; 3], root_va: u64, root_len: u64) -> [u32; 64] {
+    {
         let mut q = [0u32; 64];
         bits(&mut q, 134, 134, 1); // SM_GLOBAL_CACHING_ENABLE
         for b in 186..=191 {
@@ -200,22 +333,12 @@ impl Rm {
         bits(&mut q, 656, 648, k.regs.max(1) as u64); // REGISTER_COUNT_V
         bits(&mut q, 663, 657, if smem > 32 * 1024 { SMEM_CONFIG_64K } else { SMEM_CONFIG_32K }); // TARGET_SM_CONFIG_SHARED_MEM_SIZE
         bits(&mut q, 959, 955, k.barriers as u64); // BARRIER_COUNT
-        bits(&mut q, 1055, 1024, *root_va); // CONSTANT_BUFFER_ADDR_LOWER(0)
+        bits(&mut q, 1055, 1024, root_va); // CONSTANT_BUFFER_ADDR_LOWER(0)
         bits(&mut q, 1072, 1056, root_va >> 32);
-        bits(&mut q, 1087, 1075, (root.len as u64) >> 4); // CONSTANT_BUFFER_SIZE_SHIFTED4(0)
+        bits(&mut q, 1087, 1075, root_len >> 4); // CONSTANT_BUFFER_SIZE_SHIFTED4(0)
         bits(&mut q, 1567, 1536, k.code_va); // PROGRAM_ADDRESS_LOWER
         bits(&mut q, 1584, 1568, k.code_va >> 32);
-        for (i, w) in q.iter().enumerate() {
-            qmd.write_u32(i * 4, *w);
-        }
-
-        let words = [
-            mthd(SUBC, 0x02B4, 1), // SEND_PCAS_A
-            (*qmd_va >> 8) as u32,
-            mthd(SUBC, 0x02BC, 1), // SEND_SIGNALING_PCAS_B: INVALIDATE | SCHEDULE
-            3,
-        ];
-        self.run_push(g, &words, &alloc::format!("kernel {}", k.name))
+        q
     }
 }
 
@@ -225,11 +348,11 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     let bytes = crate::fw::ramdisk_file("cuda/hello.cubin")?;
     let module = cubin::parse(bytes)?;
     g.note(alloc::format!("cuda/hello.cubin ({} bytes): {}", bytes.len(), module.summary()));
+    drop(module);
     rm.compute_init(g)?;
 
     // fill(out, n, mul): out[i] = i * mul + 1.
-    let f = module.find("fill").ok_or("no kernel 'fill' in the cubin")?;
-    let fill = rm.load_kernel(g, f)?;
+    let fill_i = rm.kernel(g, "hello", "fill")?;
     let n: u32 = 4096;
     let mul: u32 = 3;
     let out = Dma::alloc(n as usize * 4)?;
@@ -237,7 +360,7 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     rm.chan.vmm.map(out_va, out.pa, out.len as u64, false, false, false)?;
     rm.chan.vmm.flush(&g.bar0)?;
     let block = 256;
-    let us = rm.launch(g, &fill, [n.div_ceil(block), 1, 1], [block, 1, 1], &[&out_va.to_le_bytes(), &n.to_le_bytes(), &mul.to_le_bytes()])?;
+    let us = rm.launch_list(g, &[Launch::new(fill_i, [n.div_ceil(block), 1, 1], [block, 1, 1], &[&out_va.to_le_bytes(), &n.to_le_bytes(), &mul.to_le_bytes()])])?;
     let o = out.as_slice();
     let mut bad = 0;
     let mut first_bad = None;
@@ -263,8 +386,7 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     }
 
     // vadd(a, b, c, n) on floats.
-    let f = module.find("vadd").ok_or("no kernel 'vadd' in the cubin")?;
-    let vadd = rm.load_kernel(g, f)?;
+    let vadd_i = rm.kernel(g, "hello", "vadd")?;
     let m: u32 = 1024;
     let bufs: Vec<(Dma, u64)> = (0..3)
         .map(|_| -> Result<(Dma, u64), String> {
@@ -279,7 +401,7 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
         bufs[0].0.write_u32(i * 4, (i as f32 * 0.5).to_bits());
         bufs[1].0.write_u32(i * 4, (1000.0 - i as f32).to_bits());
     }
-    let us = rm.launch(g, &vadd, [m.div_ceil(block), 1, 1], [block, 1, 1], &[&bufs[0].1.to_le_bytes(), &bufs[1].1.to_le_bytes(), &bufs[2].1.to_le_bytes(), &m.to_le_bytes()])?;
+    let us = rm.launch_list(g, &[Launch::new(vadd_i, [m.div_ceil(block), 1, 1], [block, 1, 1], &[&bufs[0].1.to_le_bytes(), &bufs[1].1.to_le_bytes(), &bufs[2].1.to_le_bytes(), &m.to_le_bytes()])])?;
     let c = bufs[2].0.as_slice();
     let mut bad = 0;
     for i in 0..m as usize {
@@ -293,6 +415,26 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     g.note(alloc::format!("vadd: {m} floats in {us} us: c[0] = {c0}, c[9] = {c9}; {}", if bad == 0 { String::from("all correct") } else { alloc::format!("{bad} WRONG") }));
     if bad != 0 {
         return Err(String::from("vadd produced wrong values"));
+    }
+    // Copy engine round trip: 64 MiB system memory -> VRAM -> system memory.
+    let src = Dma::alloc(64 << 20)?;
+    let dst = Dma::alloc(64 << 20)?;
+    for i in (0..src.len).step_by(4096) {
+        src.write_u32(i, (i as u32).wrapping_mul(2654435761));
+    }
+    let (vram_va, _) = rm.vram_mapped(g, src.len as u64)?;
+    let up = rm.copy(g, Addr::Phys(src.pa), Addr::Virt(vram_va), src.len as u64)?;
+    let down = rm.copy(g, Addr::Virt(vram_va), Addr::Phys(dst.pa), src.len as u64)?;
+    let same = src.as_slice() == dst.as_slice();
+    g.note(alloc::format!(
+        "copy engine: {} MiB to VRAM in {up} us ({:.1} GB/s), back in {down} us ({:.1} GB/s): {}",
+        src.len >> 20,
+        src.len as f64 / up.max(1) as f64 / 1000.0,
+        src.len as f64 / down.max(1) as f64 / 1000.0,
+        if same { "identical" } else { "DIFFERENT" }
+    ));
+    if !same {
+        return Err(String::from("copy engine round trip corrupted the data"));
     }
     let _ = vec![0u8; 0];
     Ok(g.log[start..].into())

@@ -26,7 +26,7 @@ mod rom;
 use alloc::string::String;
 
 use prism_abi::{CapSlot, Rights, gpu, slots};
-use prism_rt::{dprintln, ipc, mem, sys};
+use prism_rt::{cap, dprintln, ipc, mem, sys};
 use prism_virtio::pci;
 
 prism_rt::entry!(main);
@@ -311,6 +311,71 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     ipc::Message::new(0).word(g.bar0.rd32(off as u32) as u64)
                 } else {
                     ipc::Message::new(1).bytes(b"offset outside BAR0")
+                }
+            }
+            gpu::MEM_ALLOC | gpu::MEM_MAP | gpu::MEM_UPLOAD | gpu::MEM_DOWNLOAD | gpu::KERNEL_LOAD | gpu::LAUNCH_LIST => {
+                ensure_channel(&mut g);
+                let label = msg.label();
+                let (w0, w1) = (msg.word(0), msg.word(1));
+                let cap0 = msg.caps().first().copied();
+                let mut name = [0u8; 128];
+                let n = msg.bytes_at(0, &mut name);
+                let result: Result<ipc::Message<'static>, String> = match (g.gsp.as_mut(), g.rm.as_mut()) {
+                    (Some(gsp), Some(rm)) => match label {
+                        gpu::MEM_ALLOC => rm.vram_mapped(gsp, w0).map(|(va, _)| ipc::Message::new(0).word(va)),
+                        gpu::MEM_MAP => cap0.ok_or(String::from("no frame")).and_then(|c| rm.map_frame(gsp, c)).map(|(va, len)| ipc::Message::new(0).word(va).word(len)),
+                        gpu::MEM_UPLOAD | gpu::MEM_DOWNLOAD => {
+                            let r = cap0.ok_or(String::from("no frame")).and_then(|c| {
+                                let (pa, pages) = mem::frame_info(c).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+                                if pages * 4096 < w1 {
+                                    return Err(String::from("frame smaller than the transfer"));
+                                }
+                                if label == gpu::MEM_UPLOAD {
+                                    rm.copy(gsp, chan::Addr::Phys(pa), chan::Addr::Virt(w0), w1)
+                                } else {
+                                    rm.copy(gsp, chan::Addr::Virt(w0), chan::Addr::Phys(pa), w1)
+                                }
+                            });
+                            if let Some(c) = cap0 {
+                                let _ = cap::delete(c);
+                            }
+                            r.map(|us| ipc::Message::new(0).word(us))
+                        }
+                        gpu::KERNEL_LOAD => {
+                            let s = core::str::from_utf8(&name[..n]).unwrap_or("");
+                            match s.split_once(':') {
+                                Some((cubin, func)) => rm.kernel(gsp, cubin, func).map(|i| ipc::Message::new(0).word(i as u64).word(rm.kernels[i].regs as u64)),
+                                None => Err(String::from("expected <cubin>:<function>")),
+                            }
+                        }
+                        _ => {
+                            let r = cap0.ok_or(String::from("no frame")).and_then(|c| {
+                                let (_, pages) = mem::frame_info(c).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+                                let count = w0 as usize;
+                                if pages as usize * 4096 < count * gpu::LAUNCH_ENTRY {
+                                    return Err(String::from("frame smaller than the launch list"));
+                                }
+                                let va = mem::map_frame(c, pages, Rights::READ).map_err(|e| alloc::format!("map list: {e:?}"))?;
+                                // SAFETY: pages read-only pages mapped at va until unmapped below.
+                                let list = unsafe { core::slice::from_raw_parts(va as *const u8, count * gpu::LAUNCH_ENTRY) };
+                                let launches = compute::Launch::parse_list(list, count, rm.kernels.len());
+                                let _ = mem::unmap_from(0, va, pages);
+                                launches.and_then(|l| rm.launch_list(gsp, &l))
+                            });
+                            if let Some(c) = cap0 {
+                                let _ = cap::delete(c);
+                            }
+                            r.map(|us| ipc::Message::new(0).word(us))
+                        }
+                    },
+                    _ => Err(String::from("no compute channel (see gpu chan)")),
+                };
+                match result {
+                    Ok(m) => m,
+                    Err(e) => {
+                        dprintln!("gpud: request {label}: {e}");
+                        ipc::Message::new(1).bytes(e.as_bytes())
+                    }
                 }
             }
             gpu::RENDER => {

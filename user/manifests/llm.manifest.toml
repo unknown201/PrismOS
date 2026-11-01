@@ -1,0 +1,4 @@
+[program]
+name = "llm"
+kind = "command"
+services = ["gpu", "net"]

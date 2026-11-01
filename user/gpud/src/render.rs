@@ -7,8 +7,7 @@ use alloc::vec::Vec;
 use prism_rt::sys;
 
 use crate::chan::Rm;
-use crate::compute::Kernel;
-use crate::cubin;
+use crate::compute::Launch;
 use crate::dma::{Dma, put32};
 use crate::gsp::Gsp;
 
@@ -23,15 +22,7 @@ pub struct Image {
 
 /// Kernels from `cuda/render.cubin`, loaded on first use.
 fn kernel(g: &mut Gsp, rm: &mut Rm, name: &str) -> Result<usize, String> {
-    if let Some(i) = rm.kernels.iter().position(|k| k.name == name) {
-        return Ok(i);
-    }
-    let bytes = crate::fw::ramdisk_file("cuda/render.cubin")?;
-    let module = cubin::parse(bytes)?;
-    let f = module.find(name).ok_or_else(|| alloc::format!("no kernel {name} in cuda/render.cubin"))?;
-    let k = rm.load_kernel(g, f)?;
-    rm.kernels.push(k);
-    Ok(rm.kernels.len() - 1)
+    rm.kernel(g, "render", name)
 }
 
 /// A system-memory buffer mapped into the channel's VA space.
@@ -44,10 +35,7 @@ fn mapped(g: &mut Gsp, rm: &mut Rm, bytes: usize) -> Result<(Dma, u64), String> 
 }
 
 fn launch(g: &mut Gsp, rm: &mut Rm, ki: usize, grid: [u32; 3], block: [u32; 3], params: &[&[u8]]) -> Result<u64, String> {
-    let k: *const Kernel = &rm.kernels[ki];
-    // SAFETY: kernels are only appended while no launch borrows them.
-    let k = unsafe { &*k };
-    rm.launch(g, k, grid, block, params)
+    rm.launch_list(g, &[Launch::new(ki, grid, block, params)])
 }
 
 /// Deterministic pseudo-random words for the benchmark scenes.

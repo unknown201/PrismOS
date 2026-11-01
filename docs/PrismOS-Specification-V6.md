@@ -623,10 +623,30 @@ later) do, in stages that each show something on the console:
   back once per request (`Disk::flush`, called inside each operation before its reply is
   built, because the flush's own IPC shares the thread's buffer with the reply); the same
   file now takes 45 ms.
-- **G5 Inference.** A Rust GGUF loader, tokenizer and sampler in `gpud`'s client (`infer`),
-  CUDA C kernels for dequantised matrix-vector products, RMSNorm, RoPE, attention and SiLU,
-  compiled offline; a 1B model answers a prompt from the PrismOS console with tokens per
-  second on the card. Then larger models and the `infer` manifest's `gpu` component.
+- **G5 Inference (done 2026-11-01).** `llm run <url> <prompt>` answers from the card.
+  `gpud` gained a client protocol (`gpu::MEM_ALLOC`, `MEM_MAP` of a client frame into the
+  channel's VA space, `MEM_UPLOAD`/`MEM_DOWNLOAD` through the copy engine, `KERNEL_LOAD`
+  by `<cubin>:<function>`, `LAUNCH_LIST`: a frame of launches run in order with a
+  WAIT_FOR_IDLE between them and one completion semaphore at the end), the copy engine on
+  the compute channel (`TURING_DMA_COPY_A` allocated on the channel; its methods go to
+  subchannel 4, which the host binds to the copy engine on Volta and later, a SET_OBJECT
+  of the class faults the channel: 64 MiB move in 5 ms, 12.7 GB/s either way, from a
+  physical system-memory address), and arenas of 256 constant-bank-0 pages and QMDs so a
+  whole forward pass is one request. The `llm` program (`user/commands/src/llm/`: `gpu`
+  client, streaming `http` over netd's new `TCP_RECV_FRAME`, the GGUF parser, the llama
+  SentencePiece tokenizer, and `model` with the forward pass) streams the GGUF file from
+  the package container's nginx (`/srv/pkg/models`) through a 32 MiB staging frame into one
+  VRAM region laid out like the file's data section, so every tensor is a VA offset; the
+  KV cache and activations are VRAM, the logits land in a frame the CPU reads. Kernels in
+  `gpu/kernels/llama.cu`: `embed_q8`, `rmsnorm`, `matvec_q8` (one warp per row over the
+  34-byte Q8_0 blocks), `rope`, `attention` (one block per head over the cache), `silu_mul`,
+  `add`, `argmax`; 334 launches per token for TinyLlama. On the RTX 2060 TinyLlama-1.1B-Chat
+  Q8_0 (1.1 GB) loads in 48 s (the network path, about 23 MB/s, is the limit), tokenizes a
+  39-token chat prompt in 1.2 s and generates 114 tokens in 2.7 s: **42.9 tokens per
+  second**, greedy. Programs with the `gpu` service are pinned to their node (procd's mover
+  froze the first run mid-call). Not done: sampling with temperature, a resident model
+  between runs (each `llm run` streams the file again), batched prompt processing, local
+  memory for kernels that need a stack, larger models.
 
 Kernel needs along the way: device memory above 4 GiB (BAR1 lands there), MSI binding for
 the card's single MSI (not MSI-X), large pinned system memory with known physical addresses
@@ -906,7 +926,7 @@ near-term milestones.
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, semaphore round trip. | **Done** 2026-11-01 on the RTX 2060: `gpu chan` builds the GR golden context, schedules a compute channel and completes the host/compute semaphore round trip in 114 ms (BAR1 deferred: VRAM is reached through PRAMIN) |
 | **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, results checked by the CPU. | **Done** 2026-11-01 on the RTX 2060: `gpu run` launches `fill` and `vadd` from `cuda/hello.cubin`, every value correct, about 10 µs per launch |
 | **5d-4b** | Images from the card | A GPU ray tracer and a triangle rasteriser benchmark whose images nginx serves; bulk file writes. | **Done** 2026-11-01: `gpu render rt|tri` writes BMPs to `/www` served at `/data/<name>.bmp`; 1024x768 ray trace 0.44 ms, 1 M triangles 79 ms; file writes 1000x faster through `WRITE_FRAME` |
-| **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | Planned |
+| **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | **Done** 2026-11-01: `llm run` answers with TinyLlama-1.1B Q8_0 at 42.9 tok/s on the RTX 2060 (load 48 s over the network) |
 | **5c** | Hardware pass-through proper | IOMMU driver, DACs, `devmgr`, device-scoped grants replacing the development-mode exception. | Planned |
 | **6** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |
 | **7** | Distributed inference | Process migration, CXL page migration, RDMA collectives, shared memory across nodes. | Scheduled |

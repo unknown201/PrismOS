@@ -175,6 +175,22 @@ fn ctx_bufs(info: &CtxInfo) -> Vec<CtxBuf> {
     out
 }
 
+/// One side of a copy: a GPU virtual address in the channel's VA space, or a physical
+/// system-memory address the copy engine reaches directly.
+#[derive(Clone, Copy)]
+pub enum Addr {
+    Virt(u64),
+    Phys(u64),
+}
+
+impl Addr {
+    pub fn addr(self) -> u64 {
+        match self {
+            Addr::Virt(a) | Addr::Phys(a) => a,
+        }
+    }
+}
+
 pub struct Channel {
     pub chid: u32,
     pub h: u32,
@@ -338,8 +354,11 @@ pub struct Rm {
     pub compute_ready: bool,
     pub root: Option<(Dma, u64)>,
     pub qmd: Option<(Dma, u64)>,
-    /// Kernels loaded so far (code in VRAM).
+    /// Kernels loaded so far (code in VRAM), with their `<cubin>:<function>` keys.
     pub kernels: Vec<crate::compute::Kernel>,
+    pub kernel_keys: Vec<String>,
+    /// Client frames mapped into the VA space (cap, VA, bytes): alive while gpud runs.
+    pub mapped: Vec<(prism_abi::CapSlot, u64, u64)>,
 }
 
 /// Bring the RM objects and the compute channel up, then run the semaphore round trip.
@@ -392,20 +411,26 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
     let mut chan = Channel::new(g, &mut vram, H_VASPACE + 1, 1, mthdbuf_size)?;
     chan.promote(g, &mut ctx, &mut vram, false)?;
     g.rm_alloc(H_CLIENT, chan.h, H_COMPUTE, TURING_COMPUTE_A, &[])?;
+    // A copy engine on the same channel (CE0 shares the GR runlist): uploads and downloads.
+    let mut ce = [0u8; 8];
+    put32(&mut ce, 0, 1);
+    put32(&mut ce, 4, NV2080_ENGINE_TYPE_COPY0);
+    g.rm_alloc(H_CLIENT, chan.h, H_CE, TURING_DMA_COPY_A, &ce)?;
     let r = g.rm_ctrl(H_CLIENT, chan.h, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0u8; 4])?;
     let token = u32::from_le_bytes(r[0..4].try_into().unwrap());
     g.note(alloc::format!("TURING_COMPUTE_A {H_COMPUTE:#x} on channel 1; work submit token {token:#x} (runlist {gr_runlist} << 16 | chid would be {:#x})", (gr_runlist << 16) | 1));
 
-    // Pushbuffer and semaphores in system memory, mapped into the channel's VA space.
-    let push = Dma::alloc(4096)?;
-    let push_va = chan.vmm.alloc_va(4096, 4096);
-    chan.vmm.map(push_va, push.pa, 4096, false, false, false)?;
+    // Pushbuffer (64 KiB: a whole forward pass of launches) and semaphores in system
+    // memory, mapped into the channel's VA space.
+    let push = Dma::alloc(65536)?;
+    let push_va = chan.vmm.alloc_va(push.len as u64, 4096);
+    chan.vmm.map(push_va, push.pa, push.len as u64, false, false, false)?;
     let sem = Dma::alloc(4096)?;
     let sem_va = chan.vmm.alloc_va(4096, 4096);
     chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
     chan.vmm.flush(&bar0)?;
 
-    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, kernels: Vec::new() };
+    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
     rm.semaphore_test(g)?;
     g.note(alloc::format!("G3 up after {} ms; VRAM used {:#x}, {} page tables", (sys::uptime_us() - t0) / 1000, rm.vram.used(), rm.chan.vmm.tables()));
     rm.log = g.log[log_start..].into();
@@ -413,6 +438,43 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
 }
 
 impl Rm {
+    /// A kernel by cubin and function name, loaded from the ramdisk's `cuda/<cubin>.cubin`
+    /// on first use.
+    pub fn kernel(&mut self, g: &mut Gsp, cubin: &str, name: &str) -> Result<usize, String> {
+        let key = alloc::format!("{cubin}:{name}");
+        if let Some(i) = self.kernel_keys.iter().position(|k| *k == key) {
+            return Ok(i);
+        }
+        let bytes = crate::fw::ramdisk_file(&alloc::format!("cuda/{cubin}.cubin"))?;
+        let module = crate::cubin::parse(bytes)?;
+        let f = module.find(name).ok_or_else(|| alloc::format!("no kernel {name} in cuda/{cubin}.cubin"))?;
+        let k = self.load_kernel(g, f)?;
+        self.kernels.push(k);
+        self.kernel_keys.push(key);
+        Ok(self.kernels.len() - 1)
+    }
+
+    /// VRAM mapped into the channel's VA space: (VA, physical address).
+    pub fn vram_mapped(&mut self, g: &mut Gsp, bytes: u64) -> Result<(u64, u64), String> {
+        let size = (bytes + 0xFFF) & !0xFFF;
+        let pa = self.vram.alloc(size, 4096)?;
+        let va = self.chan.vmm.alloc_va(size, 4096);
+        self.chan.vmm.map(va, pa, size, true, false, false)?;
+        self.chan.vmm.flush(&g.bar0)?;
+        Ok((va, pa))
+    }
+
+    /// A client's frame mapped into the channel's VA space; the cap is kept.
+    pub fn map_frame(&mut self, g: &mut Gsp, cap: prism_abi::CapSlot) -> Result<(u64, u64), String> {
+        let (pa, pages) = prism_rt::mem::frame_info(cap).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+        let len = pages * 4096;
+        let va = self.chan.vmm.alloc_va(len, 4096);
+        self.chan.vmm.map(va, pa, len, false, false, false)?;
+        self.chan.vmm.flush(&g.bar0)?;
+        self.mapped.push((cap, va, len));
+        Ok((va, len))
+    }
+
     /// Spin until the semaphore word at `off` reads `want`, handling GSP events meanwhile.
     pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
         let t0 = sys::uptime_us();

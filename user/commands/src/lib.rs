@@ -10,6 +10,8 @@
 
 extern crate alloc;
 
+pub mod llm;
+
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;

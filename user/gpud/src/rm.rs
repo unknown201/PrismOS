@@ -22,6 +22,8 @@ pub const FERMI_VASPACE_A: u32 = 0x90f1;
 pub const TURING_CHANNEL_GPFIFO_A: u32 = 0xc46f;
 pub const TURING_A: u32 = 0xc597;
 pub const TURING_COMPUTE_A: u32 = 0xc5c0;
+pub const TURING_DMA_COPY_A: u32 = 0xc5b5;
+pub const NV2080_ENGINE_TYPE_COPY0: u32 = 9;
 
 // Handles (nouveau's choices; the RM only needs them unique per client).
 pub const H_CLIENT: u32 = 0xc1d0_0000;
@@ -30,6 +32,7 @@ pub const H_SUBDEVICE: u32 = 0x5d1d_0000;
 pub const H_VASPACE: u32 = 0x90f1_0000;
 pub const H_THREED: u32 = 0x9700_0000;
 pub const H_COMPUTE: u32 = 0x5c00_0000;
+pub const H_CE: u32 = 0xce00_0000;
 pub fn h_chan(chid: u32) -> u32 {
     0xf1f0_0000 | chid
 }

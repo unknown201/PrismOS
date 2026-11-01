@@ -17,8 +17,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use prism_abi::net::{self, FABRIC_PORT};
-use prism_abi::{CapSlot, slots};
-use prism_rt::{cap, dprintln, ipc, sys, thread};
+use prism_abi::{CapSlot, Rights, slots};
+use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, tcp, udp};
@@ -477,7 +477,7 @@ fn serve(ep: CapSlot) -> ! {
                     if my_ip.is_none() {
                         return Err(2);
                     }
-                    let mut sock = new_tcp_socket(32, 8);
+                    let mut sock = new_tcp_socket(128, 8);
                     let local = *next_port;
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
                     sock.connect(iface.context(), (Ipv4Address::from_bits(ip), port), local).map_err(|_| 1u64)?;
@@ -523,6 +523,45 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     _ => ipc::Message::new(1),
                 }
+            }
+            net::TCP_RECV_FRAME => {
+                let (h, max, off) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2) as usize);
+                let frame = msg.caps().first().copied();
+                let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::RW).ok().map(|va| (va, pages))));
+                let reply = match mapped {
+                    Some((va, pages)) if off < (pages * 4096) as usize => {
+                        let len = ((pages * 4096) as usize - off).min(max);
+                        // SAFETY: pages writable pages mapped at va until unmapped below.
+                        let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
+                        let mut st = STACK.lock();
+                        let Stack { sockets, tcp, .. } = &mut *st;
+                        let r = match (tcp.get(h).and_then(|c| c.as_ref()), sockets.as_mut()) {
+                            (Some(c), Some(sockets)) => {
+                                let s = sockets.get_mut::<tcp::Socket>(c.handle);
+                                let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
+                                let finished = n == 0 && peer_finished(s);
+                                Some((finished, n))
+                            }
+                            _ => None,
+                        };
+                        drop(st);
+                        let _ = mem::unmap_from(0, va, pages);
+                        let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+                        match r {
+                            Some((finished, n)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).word(n as u64),
+                            None => ipc::Message::new(1),
+                        }
+                    }
+                    Some((va, pages)) => {
+                        let _ = mem::unmap_from(0, va, pages);
+                        ipc::Message::new(1)
+                    }
+                    None => ipc::Message::new(1),
+                };
+                if let Some(f) = frame {
+                    let _ = cap::delete(f);
+                }
+                reply
             }
             net::TCP_CLOSE => {
                 let h = msg.word(0) as usize;

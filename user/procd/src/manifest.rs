@@ -176,8 +176,9 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux") {
-                // Foreign-ABI processes are not migratable yet (their supervisor is local).
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux" || s == "gpu") {
+                // Foreign-ABI processes are not migratable yet (their supervisor is local),
+                // and neither is anything holding the node's GPU.
                 c.movable = false;
             }
         }
