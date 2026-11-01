@@ -220,6 +220,9 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
         let data = publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"));
         tar.add_file(prog, &data);
     }
+    // The build this ramdisk came from: pkgd treats its programs as installed at this
+    // version, so `pkg update @all` brings a node to the repository without a flash.
+    tar.add_file("build.txt", build_id(root).as_bytes());
     // Repository address for pkgd, if the operator recorded one.
     if let Ok(repo) = fs::read_to_string(root.join("vm").join("pkg-repo.txt")) {
         let repo = repo.trim();
@@ -508,10 +511,11 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
     }
 }
 
-/// Ship `out/prismos.img` to a node and write it over its VM's boot disk. The VM must
-/// already exist (see vm/create-vm.sh); this only replaces the disk contents.
+/// Ship the head of `out/prismos.img` (MBR, GPT, ESP: `prismos-head.img`) to a node and write
+/// it over the start of its VM's boot disk; the store and data partitions beyond it are
+/// kept. The VM must already exist (see vm/create-vm.sh).
 fn deploy(root: &Path, out: &Path, node: &Node) {
-    let img = out.join("prismos.img");
+    let img = out.join("prismos-head.img");
     println!("xtask: uploading {} to {}", img.display(), node.name);
     let mut scp = Command::new("scp");
     scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes"])

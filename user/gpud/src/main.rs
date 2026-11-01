@@ -25,7 +25,7 @@ mod rom;
 
 use alloc::string::String;
 
-use prism_abi::{CapSlot, Rights, gpu, slots};
+use prism_abi::{CapSlot, Rights, fabric, gpu, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys};
 use prism_virtio::pci;
 
@@ -221,6 +221,7 @@ fn main(_arg: u64) {
                 g.rom.error.as_ref().map(|e| alloc::format!(" (ROM: {e})")).unwrap_or_default()
             );
             dprintln!("gpud: firmware set {}: {}", fw::VERSION, if g.fw.complete() { "complete" } else { "incomplete" });
+            advertise_gpu();
             if !g.fw.complete() {
                 for line in g.fw.summary().lines().skip(1) {
                     dprintln!("gpud: {}", line.trim());
@@ -233,6 +234,24 @@ fn main(_arg: u64) {
             serve_none(slots::ARG0, &e);
         }
     }
+}
+
+/// Tell the fabric this node offers a GPU, so `requires = ["gpu"]` programs land here
+/// wherever they are typed. fabricd may still be starting: a few tries.
+fn advertise_gpu() {
+    for _ in 0..50 {
+        if let Ok(r) = ipc::Message::new(fabric::FEATURE_ADD).bytes(b"gpu").call(slots::ARG1)
+            && r.label() == 0
+        {
+            dprintln!("gpud: advertising the gpu feature");
+            return;
+        }
+        let t0 = sys::uptime_ms();
+        while sys::uptime_ms() - t0 < 100 {
+            sys::yield_now();
+        }
+    }
+    dprintln!("gpud: could not advertise the gpu feature");
 }
 
 fn serve_none(ep: CapSlot, why: &str) -> ! {
@@ -316,7 +335,7 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
             gpu::MEM_ALLOC | gpu::MEM_MAP | gpu::MEM_UPLOAD | gpu::MEM_DOWNLOAD | gpu::KERNEL_LOAD | gpu::LAUNCH_LIST => {
                 ensure_channel(&mut g);
                 let label = msg.label();
-                let (w0, w1) = (msg.word(0), msg.word(1));
+                let (w0, w1, w2) = (msg.word(0), msg.word(1), msg.word(2));
                 let cap0 = msg.caps().first().copied();
                 let mut name = [0u8; 128];
                 let n = msg.bytes_at(0, &mut name);
@@ -327,11 +346,12 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                         gpu::MEM_UPLOAD | gpu::MEM_DOWNLOAD => {
                             let r = cap0.ok_or(String::from("no frame")).and_then(|c| {
                                 let (pa, pages) = mem::frame_info(c).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
-                                if pages * 4096 < w1 {
+                                let off = if label == gpu::MEM_UPLOAD { w2 } else { 0 };
+                                if pages * 4096 < w1 + off {
                                     return Err(String::from("frame smaller than the transfer"));
                                 }
                                 if label == gpu::MEM_UPLOAD {
-                                    rm.copy(gsp, chan::Addr::Phys(pa), chan::Addr::Virt(w0), w1)
+                                    rm.copy(gsp, chan::Addr::Phys(pa + off), chan::Addr::Virt(w0), w1)
                                 } else {
                                     rm.copy(gsp, chan::Addr::Virt(w0), chan::Addr::Phys(pa), w1)
                                 }

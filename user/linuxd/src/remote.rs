@@ -1,6 +1,6 @@
 //! Client for `fsd`, the node's shared file system, mounted at `/data` in every Linux
-//! process. `fsd` is stateless per client: files are addressed by inode number and the
-//! position lives in the Linux fd.
+//! process (and wherever the manifest's `mounts` say). `fsd` is stateless per client: files
+//! are addressed by inode number and the position lives in the Linux fd.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -12,7 +12,7 @@ use crate::linux::EIO;
 
 const FSD: CapSlot = slots::ARG2;
 
-/// The mount point inside Linux processes.
+/// The default mount point inside Linux processes.
 pub const MOUNT: &str = "/data";
 
 pub struct Stat {

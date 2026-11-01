@@ -194,6 +194,17 @@ impl Fs {
         Ok((data.len(), ino.size))
     }
 
+    fn read_frame(&mut self, n: u64, off: u64, len: usize, frame: CapSlot, frame_off: usize) -> R<usize> {
+        let ino = self.d.read_inode(n).map_err(|_| (EIO, "read inode"))?;
+        if ino.kind != KIND_FILE {
+            return Err((EISDIR, "not a file"));
+        }
+        if off >= ino.size {
+            return Ok(0);
+        }
+        self.d.read_frame(&ino, off, len, frame, frame_off).map_err(|_| (EIO, "read data"))
+    }
+
     fn truncate(&mut self, n: u64, size: u64) -> R<()> {
         let mut ino = self.d.read_inode(n).map_err(|_| (EIO, "read inode"))?;
         if ino.kind != KIND_FILE {
@@ -340,6 +351,21 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 match flushed(f, r) {
                     Ok((k, size)) => ipc::Message::new(0).word(k as u64).word(size),
                     Err(e) => err(e),
+                }
+            }
+            fs::READ_FRAME => {
+                let (ino, off, len) = (msg.word(0), msg.word(1), msg.word(2) as usize);
+                let frame_off = if msg.len() > 3 { msg.word(3) as usize } else { 0 };
+                match msg.caps().first().copied() {
+                    Some(frame) => {
+                        let r = f.read_frame(ino, off, len, frame, frame_off);
+                        let _ = cap::delete(frame);
+                        match r {
+                            Ok(k) => ipc::Message::new(0).word(k as u64),
+                            Err(e) => err(e),
+                        }
+                    }
+                    None => err((EINVAL, "no frame")),
                 }
             }
             fs::WRITE_FRAME => {

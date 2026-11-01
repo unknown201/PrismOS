@@ -220,12 +220,16 @@ struct State {
     installed: Vec<Installed>,
     ntf: CapSlot,
     store: Option<store::Store>,
+    /// The build id of the ramdisk (`build.txt`): its programs count as installed at
+    /// version `0.1.0-<build>`.
+    ramdisk_build: String,
 }
 
 static STATE: Mutex<State> = Mutex::new(State {
     repo: None,
     index: Vec::new(),
     installed: Vec::new(),
+    ramdisk_build: String::new(),
     ntf: 0,
     store: None,
 });
@@ -820,29 +824,36 @@ fn list_text() -> Result<String, String> {
     Ok(out)
 }
 
+/// Bring every package the repository offers to its repository version: installed ones
+/// whose digest changed, and the ramdisk's own programs, services, manifests and kernel,
+/// which count as installed at the ramdisk's build (`build.txt`). After `cargo xtask
+/// publish`, `pkg update @all` is how the nodes move on without a flash.
 fn update_all() -> Result<String, String> {
     let entries = refresh_index()?;
-    let names: Vec<(String, bool)> = {
+    let (installed, build): (Vec<(String, String)>, String) = {
         let st = STATE.lock();
-        st.installed
-            .iter()
-            .map(|i| (i.name.clone(), entries.iter().any(|e| e.name == i.name && e.digest != i.digest)))
-            .collect()
+        (st.installed.iter().map(|i| (i.name.clone(), i.digest.clone())).collect(), st.ramdisk_build.clone())
     };
     let mut out = String::new();
-    for (name, stale) in names {
+    let (mut updated, mut current) = (0, 0);
+    for e in &entries {
+        let stale = match installed.iter().find(|(n, _)| *n == e.name) {
+            Some((_, digest)) => *digest != e.digest,
+            None => !build.is_empty() && !e.version.ends_with(&alloc::format!("-{build}")),
+        };
         if stale {
-            match install(&name) {
-                Ok(r) => out.push_str(&alloc::format!("updated {r}\n")),
-                Err(e) => out.push_str(&alloc::format!("failed {name}: {e}\n")),
+            match install(&e.name) {
+                Ok(r) => {
+                    updated += 1;
+                    out.push_str(&alloc::format!("updated {r}\n"));
+                }
+                Err(err) => out.push_str(&alloc::format!("failed {}: {err}\n", e.name)),
             }
         } else {
-            out.push_str(&alloc::format!("{name}: up to date\n"));
+            current += 1;
         }
     }
-    if out.is_empty() {
-        out.push_str("nothing installed\n");
-    }
+    out.push_str(&alloc::format!("{updated} updated, {current} already at the repository version (ramdisk build {})\n", if build.is_empty() { "unknown" } else { &build }));
     Ok(out)
 }
 
@@ -858,6 +869,9 @@ fn main(_arg: u64) {
     {
         // SAFETY: frames pages mapped read-only.
         let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) };
+        if let Some(b) = prism_tar::Archive::new(rd).find("build.txt") {
+            STATE.lock().ramdisk_build = String::from(core::str::from_utf8(b.data).unwrap_or("").trim());
+        }
         if let Some(conf) = prism_tar::Archive::new(rd).find("pkg.conf") {
             for line in core::str::from_utf8(conf.data).unwrap_or("").lines() {
                 if let Some(v) = line.strip_prefix("repo=") {

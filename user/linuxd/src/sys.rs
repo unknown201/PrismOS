@@ -919,8 +919,21 @@ fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> 
         && let Ok(f) = t.fd(dirfd)
         && let FdKind::RemoteDir(dir) = &f.kind
     {
-        let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}{}/{}", remote::MOUNT, dir.trim_end_matches('/'), path) };
-        return Ok(t.vfs.mount_rel(t.cwd, &joined));
+        if path.starts_with('/') {
+            return Ok(t.vfs.mount_rel(t.cwd, path));
+        }
+        // Relative to a directory already on the shared file system.
+        let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
+        for p in path.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                x => parts.push(x),
+            }
+        }
+        return Ok(Some(alloc::format!("/{}", parts.join("/"))));
     }
     let base = dir_of(t, dirfd)?;
     Ok(t.vfs.mount_rel(base, path))

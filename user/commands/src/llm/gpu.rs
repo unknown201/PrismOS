@@ -89,9 +89,9 @@ impl Gpu {
         Ok(frame.gpu_va)
     }
 
-    /// Copy `bytes` from the frame into VRAM at `dst`; returns microseconds.
-    pub fn upload(&self, dst: u64, frame: &Frame, bytes: u64) -> Result<u64, String> {
-        Ok(call(ipc::Message::new(gpu::MEM_UPLOAD).word(dst).word(bytes).cap(frame.cap))?.word(0))
+    /// Copy `bytes` from byte `off` of the frame into VRAM at `dst`; returns microseconds.
+    pub fn upload(&self, dst: u64, frame: &Frame, off: u64, bytes: u64) -> Result<u64, String> {
+        Ok(call(ipc::Message::new(gpu::MEM_UPLOAD).word(dst).word(bytes).word(off).cap(frame.cap))?.word(0))
     }
 
     pub fn download(&self, src: u64, frame: &Frame, bytes: u64) -> Result<u64, String> {

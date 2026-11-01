@@ -226,8 +226,10 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     }
                 }
             }
-            blk::WRITE_FRAME => {
-                let (lba, sectors) = (msg.word(0), msg.word(2) as usize);
+            blk::WRITE_FRAME | blk::READ_FRAME => {
+                let write = msg.label() == blk::WRITE_FRAME;
+                // Words past the message's length are stale: the offset is optional.
+                let (lba, sectors, off) = (msg.word(0), msg.word(2) as usize, if msg.len() > 3 { msg.word(3) as usize } else { 0 });
                 let (start, len) = disk.partition(msg.word(1));
                 let frame = msg.caps().first().copied();
                 let r = match frame {
@@ -236,13 +238,15 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                             Err(String::from("out of range"))
                         } else {
                             match mem::frame_info(frame) {
-                                Ok((_, pages)) if (pages * 4096) as usize >= sectors * SECTOR => match mem::map_frame(frame, pages, Rights::READ) {
+                                Ok((_, pages)) if (pages * 4096) as usize >= off + sectors * SECTOR => match mem::map_frame(frame, pages, if write { Rights::READ } else { Rights::RW }) {
                                     Ok(va) => {
-                                        // SAFETY: pages read-only pages mapped at va until unmapped below.
-                                        let data = unsafe { core::slice::from_raw_parts(va as *const u8, sectors * SECTOR) };
+                                        // SAFETY: pages pages mapped at va until unmapped below; the
+                                        // range checked above.
+                                        let data = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, sectors * SECTOR) };
                                         let mut r = Ok(());
-                                        for (i, chunk) in data.chunks(MAX_SECTORS * SECTOR).enumerate() {
-                                            r = disk.write(start + lba + (i * MAX_SECTORS) as u64, chunk);
+                                        for (i, chunk) in data.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
+                                            let at = start + lba + (i * MAX_SECTORS) as u64;
+                                            r = if write { disk.write(at, chunk) } else { disk.read(at, chunk) };
                                             if r.is_err() {
                                                 break;
                                             }

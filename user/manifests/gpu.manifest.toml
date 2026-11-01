@@ -2,3 +2,4 @@
 name = "gpu"
 kind = "command"
 services = ["gpu", "fs"]
+requires = ["gpu"]

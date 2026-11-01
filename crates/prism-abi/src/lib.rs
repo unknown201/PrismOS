@@ -619,7 +619,12 @@ pub mod blk {
     /// MAX_FRAME_SECTORS), cap[0] = a Frame holding them from offset 0. Reply 0 ok. blkd
     /// drops its copy of the cap.
     pub const WRITE_FRAME: u64 = 4;
-    pub const MAX_FRAME_SECTORS: usize = 128;
+    /// Bulk read: data[0] = lba, data[1] = partition, data[2] = sectors (at most
+    /// MAX_FRAME_SECTORS), data[3] = byte offset into the frame, cap[0] = a Frame to fill.
+    /// Reply 0 ok. blkd drops its copy of the cap.
+    pub const READ_FRAME: u64 = 5;
+    /// 1 MiB per request.
+    pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
     pub const PART_STORE: u64 = 0;
     /// The EFI system partition, for kernel updates (`pkgd` only).
@@ -664,6 +669,10 @@ pub mod fs {
     /// Bulk write: request data[0] = inode, data[1] = offset (u64::MAX = append), data[2] =
     /// bytes, cap[0] = a Frame holding them. Reply as WRITE. fsd drops its copy of the cap.
     pub const WRITE_FRAME: u64 = 12;
+    /// Bulk read: request data[0] = inode, data[1] = offset, data[2] = bytes, data[3] = byte
+    /// offset into the frame, cap[0] = a Frame to fill. Reply label 0: data[0] = bytes read
+    /// (short at the end of the file). Whole blocks go from the disk straight into the frame.
+    pub const READ_FRAME: u64 = 13;
     pub const KIND_FILE: u64 = 1;
     pub const KIND_DIR: u64 = 2;
     pub const OPEN_CREATE: u64 = 1;
@@ -717,8 +726,9 @@ pub mod gpu {
     /// = bytes. The frame stays mapped (and alive) as long as gpud runs; kernels read and
     /// write it directly and so does the client.
     pub const MEM_MAP: u64 = 11;
-    /// Request: data[0] = destination GPU VA, data[1] = bytes, cap[0] = a Frame holding
-    /// them. The copy engine moves them into VRAM. Reply: data[0] = microseconds.
+    /// Request: data[0] = destination GPU VA, data[1] = bytes, data[2] = byte offset into
+    /// the frame, cap[0] = a Frame holding them. The copy engine moves them into VRAM.
+    /// Reply: data[0] = microseconds.
     pub const MEM_UPLOAD: u64 = 12;
     /// Request: data[0] = source GPU VA, data[1] = bytes, cap[0] = a Frame to fill.
     pub const MEM_DOWNLOAD: u64 = 13;

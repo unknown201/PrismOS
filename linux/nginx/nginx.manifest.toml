@@ -10,5 +10,8 @@ name = "nginx"
 binary = "nginx"
 args = "-c /etc/nginx/nginx.conf"
 rootfs = "nginx-rootfs.tar"
+# The site root and /data are the node's shared file system: `gpu render` images and
+# anything written with `fs write /www/...` are served at the root.
+mounts = ["/www=/www", "/data=/"]
 latency_class = "interactive"
 trace = false

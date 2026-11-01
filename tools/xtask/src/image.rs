@@ -4,8 +4,12 @@
 //!   efi/boot/bootx64.efi   the rust-osdev `bootloader` UEFI stage
 //!   kernel-x86_64          PrismCore ELF
 //!   ramdisk                ustar archive of user programs
-//! and a second partition `prism-store` (STORE_MIB, zeroed) that `blkd` serves and `pkgd`
-//! formats on first use. Flashing an image therefore starts with an empty store.
+//! then `prism-store` (STORE_MIB) that `pkgd` formats on first use and `prism-data` (the rest
+//! of a DISK_GIB disk) that `fsd` formats on first use. The ESP has a fixed size, so the
+//! two later partitions start at fixed sectors: the image file is DISK_GIB (sparse), and a
+//! deploy flashes only its head (`prismos-head.img`: protective MBR, GPT, ESP), leaving the
+//! store and the data partition on the VM's disk as they were. A fresh flash therefore keeps
+//! installed packages and files; only a disk made before this layout starts empty.
 //!
 //! The bootloader binary is built once with `cargo install bootloader-x86_64-uefi`. Its
 //! dependencies use nightly features, so only that child process runs with
@@ -17,10 +21,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 pub const BOOTLOADER_VERSION: &str = "0.11.17";
+/// The whole disk (sparse locally; the VM disk is resized to it once).
+pub const DISK_GIB: u64 = 8;
+/// The ESP's fixed size (kernel slot, bootloader, ramdisk with firmware and cubins).
+pub const ESP_MIB: u64 = 128;
 /// Size of the package store partition.
-pub const STORE_MIB: u64 = 32;
-/// The shared file system partition (`fsd`), formatted on first boot.
-pub const DATA_MIB: u64 = 32;
+pub const STORE_MIB: u64 = 256;
 /// The kernel file on the ESP is padded to this size so a kernel package can be written
 /// into its clusters in place (stage 3c, single boot slot).
 pub const KERNEL_SLOT: u64 = 4 * 1024 * 1024;
@@ -102,12 +108,19 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
     );
     create_gpt(&fat_path, out_img);
     let _ = fs::remove_file(&fat_path);
+    // The head a deploy flashes: everything up to the end of the ESP.
+    let head = out_img.with_file_name("prismos-head.img");
+    let head_len = 2 * 1024 * 1024 + ESP_MIB * 1024 * 1024;
+    let mut src = File::open(out_img).expect("open image");
+    let mut dst = File::create(&head).expect("create head image");
+    io::copy(&mut io::Read::take(&mut src, head_len), &mut dst).expect("copy head");
 }
 
 fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
     const MB: u64 = 1024 * 1024;
     let needed: u64 = files.iter().map(|(_, p)| fs::metadata(p).unwrap().len()).sum();
-    let size = ((needed + 64 * 1024 - 1) / MB + 1) * MB + MB;
+    let size = ESP_MIB * MB;
+    assert!(needed + 2 * MB <= size, "ESP contents ({needed} bytes) exceed the {ESP_MIB} MiB partition");
 
     let fat_file = fs::OpenOptions::new()
         .read(true)
@@ -149,9 +162,15 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .unwrap();
     let partition_size = fs::metadata(fat_image).unwrap().len();
     let store_size = STORE_MIB * 1024 * 1024;
-    let data_size = DATA_MIB * 1024 * 1024;
-    let disk_size = partition_size + store_size + data_size + 1024 * 128;
+    let disk_size = DISK_GIB * 1024 * 1024 * 1024;
+    // Sparse: only the head and the GPT backup take space on the build machine.
+    #[cfg(windows)]
+    {
+        let _ = Command::new("fsutil").args(["sparse", "setflag"]).arg(out).stdout(Stdio::null()).stderr(Stdio::null()).status();
+    }
     disk.set_len(disk_size).unwrap();
+    // Everything after the ESP and the store, minus room for the backup GPT.
+    let data_size = disk_size - 2 * 1024 * 1024 - partition_size - store_size - 4 * 1024 * 1024;
 
     let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(
         u32::try_from((disk_size / 512) - 1).unwrap_or(0xFFFF_FFFF),

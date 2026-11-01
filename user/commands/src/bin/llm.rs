@@ -14,14 +14,14 @@ use alloc::vec::Vec;
 
 use prism_commands::llm::gpu::{Gpu, Launch};
 use prism_commands::llm::http::Stream;
-use prism_commands::llm::model::Model;
+use prism_commands::llm::model::{self, Model};
 use prism_commands::llm::tokenizer::Tokenizer;
 use prism_commands::{Console, cprint};
 use prism_rt::sys;
 
 prism_rt::entry!(main);
 
-const USAGE: &str = "usage: llm test | fetch <url> | run <url> <prompt...>\r\n";
+const USAGE: &str = "usage: llm test | fetch <url> | run <url|model-name> <prompt...> | models\r\n";
 const MAX_NEW_TOKENS: u32 = 200;
 
 fn test(con: &Console) -> Result<(), String> {
@@ -45,7 +45,7 @@ fn test(con: &Console) -> Result<(), String> {
     for i in (0..s.len()).step_by(4096) {
         s[i..i + 4].copy_from_slice(&(i as u32).wrapping_mul(2654435761).to_le_bytes());
     }
-    let up = gpu.upload(vram, &src, bytes)?;
+    let up = gpu.upload(vram, &src, 0, bytes)?;
     let down = gpu.download(vram, &dst, bytes)?;
     let same = src.bytes() == dst.bytes();
     cprint!(con, "copy engine: {} MiB to VRAM {vram:#x} in {up} us ({:.1} GB/s), back in {down} us ({:.1} GB/s): {}\r\n", bytes >> 20, bytes as f64 / up.max(1) as f64 / 1000.0, bytes as f64 / down.max(1) as f64 / 1000.0, if same { "identical" } else { "DIFFERENT" });
@@ -74,7 +74,7 @@ fn fetch(con: &Console, url: &str) -> Result<(), String> {
         if filled == 0 {
             break;
         }
-        upload_us += gpu.upload(vram + done, &staging, filled as u64)?;
+        upload_us += gpu.upload(vram + done, &staging, 0, filled as u64)?;
         done += filled as u64;
         if done % (256 << 20) < chunk {
             cprint!(con, "  {} MiB\r\n", done >> 20);
@@ -94,11 +94,14 @@ fn fetch(con: &Console, url: &str) -> Result<(), String> {
 fn run(con: &Console, url: &str, prompt: &str) -> Result<(), String> {
     let mut gpu = Gpu::new();
     let mut last = 0u64;
-    let mut model = Model::load(&mut gpu, url, |mb| {
-        if mb / 256 != last {
-            last = mb / 256;
-            con.write(&alloc::format!("  {mb} MiB\r\n"));
+    let mut model = Model::load(&mut gpu, url, |p| match p {
+        Ok(mb) => {
+            if mb / 256 != last {
+                last = mb / 256;
+                con.write(&alloc::format!("  {mb} MiB\r\n"));
+            }
         }
+        Err(note) => con.write(&alloc::format!("{note}\r\n")),
     })?;
     let hp = model.hp;
     cprint!(con, "{}: {} MiB of weights in VRAM in {} ms; {} layers, {} embd, {} heads ({} kv), ffn {}, vocab {}, ctx {}\r\n", model.gguf.str("general.name").unwrap_or("model"), model.weights_bytes >> 20, model.load_ms, hp.n_layer, hp.n_embd, hp.n_head, hp.n_kv, hp.n_ff, hp.vocab, hp.ctx);
@@ -143,6 +146,10 @@ fn main(_arg: u64) {
         ["test", ..] => test(&con),
         ["fetch", url, ..] => fetch(&con, url),
         ["run", url, rest @ ..] if !rest.is_empty() => run(&con, url, &rest.join(" ")),
+        ["models", ..] => {
+            cprint!(&con, "cached models live in {} on this node (fs ls {}); `llm run <name> ...` uses them\r\n", model::CACHE_DIR, model::CACHE_DIR);
+            Ok(())
+        }
         _ => {
             con.write(USAGE);
             Ok(())

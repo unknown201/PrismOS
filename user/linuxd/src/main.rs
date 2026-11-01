@@ -109,7 +109,11 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let mut fields = scratch[..n].split(|&b| b == 0).map(|f| String::from(core::str::from_utf8(f).unwrap_or("")));
     let argc: usize = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let argv: Vec<String> = fields.by_ref().take(argc).collect();
-    let envp: Vec<String> = fields.filter(|s| !s.is_empty()).collect();
+    let (mounts, envp): (Vec<String>, Vec<String>) = fields.filter(|s| !s.is_empty()).partition(|s| s.starts_with("mount="));
+    let mounts: Vec<(String, String)> = mounts
+        .iter()
+        .filter_map(|m| m.strip_prefix("mount=").and_then(|m| m.split_once('=')).map(|(l, f)| (String::from(l), String::from(f))))
+        .collect();
     let name = argv.first().cloned().unwrap_or_else(|| String::from("linux"));
 
     let elf = take_frame(elf_cap, elf_len).ok_or("cannot map the ELF frame")?;
@@ -122,7 +126,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let pid = st.next_pid;
     st.next_pid += 1;
 
-    let mut vfs = vfs::Vfs::new();
+    let mut vfs = vfs::Vfs::with_mounts(&mounts);
     if let Some(tar) = &rootfs {
         let files = vfs.load_tar(tar);
         if trace {

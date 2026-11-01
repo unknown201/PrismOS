@@ -393,6 +393,11 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         blob.push_str(e);
         blob.push('\0');
     }
+    // Shared file system mounts (`mounts = [...]` in the manifest), after the environment.
+    for m in services.iter().filter(|s| s.starts_with("mount=")) {
+        blob.push_str(m);
+        blob.push('\0');
+    }
     let mut m = ipc::Message::new(prism_abi::linux::EXEC)
         .word(elf.len() as u64)
         .word(rootfs.as_ref().map(|d| d.len()).unwrap_or(0) as u64)

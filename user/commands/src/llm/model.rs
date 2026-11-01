@@ -4,11 +4,86 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use super::fsio;
 use super::gguf::{self, Gguf, Tensor};
 use super::gpu::{Frame, Gpu, Launch};
 use super::http::Stream;
 
 const CHUNK: usize = 32 << 20;
+/// Models fetched over HTTP are kept here, by their file name.
+pub const CACHE_DIR: &str = "/models";
+
+/// Where the model's bytes come from.
+enum Source {
+    /// A cached file on the node's file system: (inode, position).
+    File(u64, u64),
+    /// The network, written into the cache as it arrives: (stream, cache inode, position).
+    Http(Stream, Option<u64>, u64),
+}
+
+impl Source {
+    /// Fill the staging frame from `off` with up to `max` bytes; 0 at the end.
+    fn read_into(&mut self, frame: &Frame, off: usize, max: usize) -> Result<usize, String> {
+        match self {
+            Source::File(ino, pos) => {
+                let n = fsio::read_frame(*ino, *pos, max, frame.cap, off)?;
+                *pos += n as u64;
+                Ok(n)
+            }
+            Source::Http(s, _, _) => s.read_into(frame.cap, frame.bytes(), off, max),
+        }
+    }
+
+    /// A whole chunk is complete: the HTTP source writes it to the cache.
+    fn chunk_done(&mut self, frame: &Frame, len: usize) -> Result<(), String> {
+        if let Source::Http(_, Some(ino), pos) = self {
+            fsio::write_frame(*ino, *pos, len, frame.cap)?;
+            *pos += len as u64;
+        }
+        Ok(())
+    }
+
+    fn finish(self, name: &str, note: &mut dyn FnMut(String)) {
+        if let Source::Http(_, Some(_), _) = self {
+            match fsio::rename(&alloc::format!("{CACHE_DIR}/{name}.part"), &alloc::format!("{CACHE_DIR}/{name}")) {
+                Ok(()) => note(alloc::format!("cached as {CACHE_DIR}/{name}")),
+                Err(e) => note(alloc::format!("cache rename failed: {e}")),
+            }
+        }
+    }
+}
+
+/// The cache file name of a model given by URL or by name.
+pub fn cache_name(source: &str) -> &str {
+    source.rsplit('/').next().unwrap_or(source)
+}
+
+/// Open the model: the cache when it holds the file, else the network (cached on the way).
+fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, String> {
+    let name = cache_name(source);
+    let path = alloc::format!("{CACHE_DIR}/{name}");
+    if let Some((true, size)) = fsio::stat(&path)
+        && size > 0
+    {
+        note(alloc::format!("{path}: {} MiB in the file system", size >> 20));
+        return Ok(Source::File(fsio::open(&path, false)?, 0));
+    }
+    if !source.starts_with("http://") {
+        return Err(alloc::format!("{path} is not in the file system and {source} is not a URL"));
+    }
+    let s = Stream::get(source)?;
+    fsio::mkdir(CACHE_DIR);
+    let part = alloc::format!("{path}.part");
+    let ino = match fsio::open(&part, true) {
+        Ok(i) => Some(i),
+        Err(e) => {
+            note(alloc::format!("not caching ({e})"));
+            None
+        }
+    };
+    note(alloc::format!("{source}: {} MiB over the network{}", s.content_length.unwrap_or(0) >> 20, if ino.is_some() { alloc::format!(", caching to {path}") } else { String::new() }));
+    Ok(Source::Http(s, ino, 0))
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct Hparams {
@@ -76,22 +151,25 @@ fn f32w(v: f32) -> u64 {
 }
 
 impl Model {
-    /// Stream the model at `url` into VRAM. `progress` is called with megabytes so far.
-    pub fn load(gpu: &mut Gpu, url: &str, mut progress: impl FnMut(u64)) -> Result<Model, String> {
+    /// Stream the model (a URL, or the name of a cached file) into VRAM. `progress` is
+    /// called with megabytes so far and with notes.
+    pub fn load(gpu: &mut Gpu, source: &str, mut progress: impl FnMut(Result<u64, String>)) -> Result<Model, String> {
         let t0 = prism_rt::sys::uptime_ms();
-        let mut s = Stream::get(url)?;
+        let mut s = open_source(source, &mut |s| progress(Err(s)))?;
         let staging = Gpu::frame(CHUNK as u64)?;
-        // The header, metadata and tensor table: buffer until they parse.
+        // The first chunk, whole: the header, metadata and tensor table must fit in it.
         let mut have = 0usize;
-        let g = loop {
-            let n = s.read_into(staging.cap, staging.bytes(), have, CHUNK - have)?;
-            have += n;
-            match gguf::parse(&staging.bytes()[..have]) {
-                Ok(g) => break g,
-                Err(None) if n > 0 && have < CHUNK => continue,
-                Err(None) => return Err(String::from("GGUF header longer than the staging buffer or truncated")),
-                Err(Some(e)) => return Err(e),
+        while have < CHUNK {
+            let n = s.read_into(&staging, have, CHUNK - have)?;
+            if n == 0 {
+                break;
             }
+            have += n;
+        }
+        let g = match gguf::parse(&staging.bytes()[..have]) {
+            Ok(g) => g,
+            Err(None) => return Err(String::from("GGUF header longer than the staging buffer or truncated")),
+            Err(Some(e)) => return Err(e),
         };
         let hp = Hparams {
             n_embd: g.u32("llama.embedding_length").ok_or("no llama.embedding_length")?,
@@ -140,16 +218,20 @@ impl Model {
         let output_norm = tensor_va("output_norm.weight", gguf::GGML_F32)?;
         let output = tensor_va("output.weight", gguf::GGML_Q8_0)?;
 
-        // Stream the data section: what came with the header first, then the rest.
-        let b = staging.bytes();
-        let mut filled = have.saturating_sub(data_off);
-        if filled > 0 {
-            b.copy_within(data_off..have, 0);
-        }
+        // The data section: the tail of the first chunk, then chunk by chunk.
+        let first = have.saturating_sub(data_off) as u64;
         let mut done = 0u64;
-        loop {
+        if first > 0 {
+            let n = first.min(total);
+            gpu.upload(weights, &staging, data_off as u64, n)?;
+            done = n;
+        }
+        s.chunk_done(&staging, have)?;
+        let mut filled = have;
+        while filled == CHUNK && done < total {
+            filled = 0;
             while filled < CHUNK {
-                let n = s.read_into(staging.cap, staging.bytes(), filled, CHUNK - filled)?;
+                let n = s.read_into(&staging, filled, CHUNK - filled)?;
                 if n == 0 {
                     break;
                 }
@@ -159,17 +241,15 @@ impl Model {
                 break;
             }
             let n = (filled as u64).min(total - done);
-            gpu.upload(weights + done, &staging, n)?;
+            gpu.upload(weights + done, &staging, 0, n)?;
             done += n;
-            progress(done >> 20);
-            if filled < CHUNK || done >= total {
-                break;
-            }
-            filled = 0;
+            s.chunk_done(&staging, filled)?;
+            progress(Ok(done >> 20));
         }
         if done < total {
             return Err(alloc::format!("model data ended after {done} of {total} bytes"));
         }
+        s.finish(cache_name(source), &mut |s| progress(Err(s)));
 
         let k = Kernels {
             embed: gpu.kernel("llama", "embed_q8")?.0,

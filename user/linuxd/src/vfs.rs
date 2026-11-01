@@ -35,6 +35,8 @@ pub struct Node {
 #[derive(Clone)]
 pub struct Vfs {
     pub nodes: Vec<Node>,
+    /// Shared file system mounts: (Linux path, path on the shared file system).
+    pub mounts: Vec<(String, String)>,
 }
 
 pub const ROOT: usize = 0;
@@ -70,9 +72,23 @@ impl Node {
 
 impl Vfs {
     pub fn new() -> Vfs {
-        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)] };
-        for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin", "/data"] {
+        Vfs::with_mounts(&[])
+    }
+
+    /// A root with the shared file system at the given mounts (`/data` -> `/` when none).
+    pub fn with_mounts(mounts: &[(String, String)]) -> Vfs {
+        let mounts: Vec<(String, String)> = if mounts.is_empty() {
+            alloc::vec![(String::from(crate::remote::MOUNT), String::from("/"))]
+        } else {
+            mounts.iter().map(|(l, f)| (alloc::format!("/{}", l.trim_matches('/')), alloc::format!("/{}", f.trim_matches('/')))).collect()
+        };
+        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts };
+        for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
             let _ = v.mkdir_p(d);
+        }
+        let mount_points: Vec<String> = v.mounts.iter().map(|(l, _)| l.clone()).collect();
+        for m in &mount_points {
+            let _ = v.mkdir_p(m);
         }
         for (name, dev) in [("null", Dev::Null), ("zero", Dev::Zero), ("urandom", Dev::Urandom), ("random", Dev::Urandom), ("tty", Dev::Tty), ("console", Dev::Tty), ("stdin", Dev::Tty), ("stdout", Dev::Tty), ("stderr", Dev::Tty)] {
             let p = v.lookup("/dev").unwrap();
@@ -262,11 +278,17 @@ impl Vfs {
                 x => parts.push(x),
             }
         }
-        let mount = crate::remote::MOUNT.trim_start_matches('/');
-        if parts.first().copied() != Some(mount) {
-            return None;
+        // The longest mount whose Linux path is a prefix of the path wins.
+        let mut best: Option<(usize, &str)> = None;
+        for (l, f) in &self.mounts {
+            let lp: Vec<&str> = l.split('/').filter(|s| !s.is_empty()).collect();
+            if lp.len() <= parts.len() && lp.iter().zip(parts.iter()).all(|(a, b)| a == b) && best.is_none_or(|(n, _)| lp.len() > n) {
+                best = Some((lp.len(), f.as_str()));
+            }
         }
-        Some(alloc::format!("/{}", parts[1..].join("/")))
+        let (n, f) = best?;
+        let rest = parts[n..].join("/");
+        Some(if f == "/" { alloc::format!("/{rest}") } else if rest.is_empty() { String::from(f) } else { alloc::format!("{f}/{rest}") })
     }
 
     /// Absolute path of a directory node (for getcwd).

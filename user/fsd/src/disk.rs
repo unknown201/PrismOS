@@ -17,11 +17,11 @@ const INODES_PER_BLOCK: u64 = (BLOCK / INODE_SIZE) as u64;
 pub const ROOT_INO: u64 = 1;
 pub const KIND_FILE: u32 = 1;
 pub const KIND_DIR: u32 = 2;
-const DIRECT: usize = 10; // 32 + 10 * 8 = 112; indirect at 112, double indirect at 120
+const DIRECT: usize = 9; // 32 + 9 * 8 = 104; indirect at 104, double at 112, triple at 120
 const PTRS_PER_BLOCK: u64 = (BLOCK / 8) as u64;
 const DIRENT: usize = 64;
 const NAME_MAX: usize = 56;
-const MAGIC: &[u8; 8] = b"PRSMFS01";
+const MAGIC: &[u8; 8] = b"PRSMFS02";
 /// Blocks kept in memory (write-through, so eviction never loses data).
 const CACHE_BLOCKS: usize = 1024;
 
@@ -35,6 +35,7 @@ pub struct Inode {
     pub direct: [u64; DIRECT],
     pub indirect: u64,
     pub dindirect: u64,
+    pub tindirect: u64,
 }
 
 impl Inode {
@@ -53,6 +54,7 @@ impl Inode {
         }
         i.indirect = w(32 + DIRECT * 8);
         i.dindirect = w(40 + DIRECT * 8);
+        i.tindirect = w(48 + DIRECT * 8);
         i
     }
 
@@ -68,6 +70,7 @@ impl Inode {
         }
         b[32 + DIRECT * 8..40 + DIRECT * 8].copy_from_slice(&self.indirect.to_le_bytes());
         b[40 + DIRECT * 8..48 + DIRECT * 8].copy_from_slice(&self.dindirect.to_le_bytes());
+        b[48 + DIRECT * 8..56 + DIRECT * 8].copy_from_slice(&self.tindirect.to_le_bytes());
         b
     }
 }
@@ -159,11 +162,14 @@ impl Disk {
             .word(n * SECTORS_PER_BLOCK)
             .word(blk::PART_DATA)
             .word((count as u64) * SECTORS_PER_BLOCK)
+            .word(0)
             .cap(cap)
             .call(self.blk)
             .map_err(|e| alloc::format!("blkd: {e:?}"))?;
         if r.label() != 0 {
-            return Err(alloc::format!("write blocks {n}+{count} failed"));
+            let mut t = [0u8; 64];
+            let k = r.bytes_at(0, &mut t);
+            return Err(alloc::format!("write blocks {n}+{count} failed: {}", String::from_utf8_lossy(&t[..k])));
         }
         for i in 0..count {
             let d = &data[i * BLOCK..(i + 1) * BLOCK];
@@ -403,14 +409,29 @@ impl Disk {
             return self.ptr_at(ino.indirect, i);
         }
         let i = i - PTRS_PER_BLOCK;
-        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK || ino.dindirect == 0 {
+        if i < PTRS_PER_BLOCK * PTRS_PER_BLOCK {
+            if ino.dindirect == 0 {
+                return Ok(0);
+            }
+            let l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+            if l1 == 0 {
+                return Ok(0);
+            }
+            return self.ptr_at(l1, i % PTRS_PER_BLOCK);
+        }
+        let i = i - PTRS_PER_BLOCK * PTRS_PER_BLOCK;
+        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK * PTRS_PER_BLOCK || ino.tindirect == 0 {
             return Ok(0);
         }
-        let l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+        let l1 = self.ptr_at(ino.tindirect, i / (PTRS_PER_BLOCK * PTRS_PER_BLOCK))?;
         if l1 == 0 {
             return Ok(0);
         }
-        self.ptr_at(l1, i % PTRS_PER_BLOCK)
+        let l2 = self.ptr_at(l1, (i / PTRS_PER_BLOCK) % PTRS_PER_BLOCK)?;
+        if l2 == 0 {
+            return Ok(0);
+        }
+        self.ptr_at(l2, i % PTRS_PER_BLOCK)
     }
 
     /// Ensure file block `index` is allocated; returns its block number. Err("full").
@@ -433,19 +454,96 @@ impl Disk {
             return Ok(new);
         }
         let i = i - PTRS_PER_BLOCK;
-        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK {
+        if i < PTRS_PER_BLOCK * PTRS_PER_BLOCK {
+            if ino.dindirect == 0 {
+                ino.dindirect = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+            }
+            let mut l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+            if l1 == 0 {
+                l1 = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+                self.set_ptr(ino.dindirect, i / PTRS_PER_BLOCK, l1)?;
+            }
+            self.set_ptr(l1, i % PTRS_PER_BLOCK, new)?;
+            return Ok(new);
+        }
+        let i = i - PTRS_PER_BLOCK * PTRS_PER_BLOCK;
+        if i >= PTRS_PER_BLOCK * PTRS_PER_BLOCK * PTRS_PER_BLOCK {
             return Err(String::from("full"));
         }
-        if ino.dindirect == 0 {
-            ino.dindirect = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+        if ino.tindirect == 0 {
+            ino.tindirect = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
         }
-        let mut l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
+        let (i1, i2, i3) = (i / (PTRS_PER_BLOCK * PTRS_PER_BLOCK), (i / PTRS_PER_BLOCK) % PTRS_PER_BLOCK, i % PTRS_PER_BLOCK);
+        let mut l1 = self.ptr_at(ino.tindirect, i1)?;
         if l1 == 0 {
             l1 = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
-            self.set_ptr(ino.dindirect, i / PTRS_PER_BLOCK, l1)?;
+            self.set_ptr(ino.tindirect, i1, l1)?;
         }
-        self.set_ptr(l1, i % PTRS_PER_BLOCK, new)?;
+        let mut l2 = self.ptr_at(l1, i2)?;
+        if l2 == 0 {
+            l2 = self.alloc_block()?.ok_or_else(|| String::from("full"))?;
+            self.set_ptr(l1, i2, l2)?;
+        }
+        self.set_ptr(l2, i3, new)?;
         Ok(new)
+    }
+
+    /// Read `len` bytes from `off` of `ino` into the client's `frame` from its start: whole
+    /// blocks in consecutive runs go from blkd straight into the frame; the rest through
+    /// the cache. Returns the bytes read (short at the end of the file).
+    pub fn read_frame(&mut self, ino: &Inode, off: u64, len: usize, frame: CapSlot, frame_off: usize) -> Result<usize, String> {
+        let len = len.min(ino.size.saturating_sub(off) as usize);
+        let (_, pages) = mem::frame_info(frame).map_err(|_| String::from("not a frame"))?;
+        if ((pages * 4096) as usize) < frame_off + len {
+            return Err(String::from("frame smaller than the read"));
+        }
+        let va = mem::map_frame(frame, pages, prism_abi::Rights::RW).map_err(|_| String::from("map frame"))?;
+        // SAFETY: pages writable pages mapped at va until unmapped below; range checked above.
+        let out = unsafe { core::slice::from_raw_parts_mut((va as usize + frame_off) as *mut u8, len) };
+        let r = self.read_frame_into(ino, off, out, frame, frame_off);
+        let _ = mem::unmap_from(0, va, pages);
+        r.map(|()| len)
+    }
+
+    fn read_frame_into(&mut self, ino: &Inode, off: u64, out: &mut [u8], frame: CapSlot, frame_off: usize) -> Result<(), String> {
+        let mut done = 0usize;
+        while done < out.len() {
+            let pos = off + done as u64;
+            let (bi, bo) = (pos / BLOCK as u64, (pos % BLOCK as u64) as usize);
+            let block = self.block_at(ino, bi)?;
+            if bo == 0 && out.len() - done >= BLOCK && block != 0 {
+                // A run of whole, consecutive, allocated blocks.
+                let mut run = 1usize;
+                while run < BOUNCE_BLOCKS && done + (run + 1) * BLOCK <= out.len() {
+                    if self.block_at(ino, bi + run as u64)? != block + run as u64 {
+                        break;
+                    }
+                    run += 1;
+                }
+                let r = ipc::Message::new(blk::READ_FRAME)
+                    .word(block * SECTORS_PER_BLOCK)
+                    .word(blk::PART_DATA)
+                    .word((run as u64) * SECTORS_PER_BLOCK)
+                    .word((frame_off + done) as u64)
+                    .cap(frame)
+                    .call(self.blk)
+                    .map_err(|e| alloc::format!("blkd: {e:?}"))?;
+                if r.label() != 0 {
+                    return Err(alloc::format!("read blocks {block}+{run} failed"));
+                }
+                done += run * BLOCK;
+                continue;
+            }
+            let n = (BLOCK - bo).min(out.len() - done);
+            if block == 0 {
+                out[done..done + n].fill(0);
+            } else {
+                let b = self.read_block(block)?;
+                out[done..done + n].copy_from_slice(&b[bo..bo + n]);
+            }
+            done += n;
+        }
+        Ok(())
     }
 
     pub fn read_data(&mut self, ino: &Inode, off: u64, out: &mut [u8]) -> Result<(), String> {

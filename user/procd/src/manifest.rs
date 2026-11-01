@@ -72,6 +72,7 @@ impl Manifest {
         }
         let mut section = Section::None;
         let mut program_services: Vec<String> = Vec::new();
+        let mut program_requires: Vec<String> = Vec::new();
         for (lineno, raw) in text.lines().enumerate() {
             let line = raw.split('#').next().unwrap_or("").trim();
             if line.is_empty() {
@@ -109,6 +110,7 @@ impl Manifest {
                 Section::Program => match key {
                     "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
                     "services" => program_services = parse_array(value),
+                    "requires" => program_requires = parse_array(value),
                     "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
@@ -131,6 +133,13 @@ impl Manifest {
                         "rootfs" => {
                             if let Some(f) = parse_string(value) {
                                 c.services.push(alloc::format!("rootfs={f}"));
+                            }
+                        }
+                        "mounts" => {
+                            // `"/linux/path=/fs/path"` pairs: the shared file system seen
+                            // from inside the Linux process (default `/data=/`).
+                            for m in parse_array(value) {
+                                c.services.push(alloc::format!("mount={m}"));
                             }
                         }
                         "trace" => {
@@ -168,6 +177,11 @@ impl Manifest {
             for s in &program_services {
                 if !c.services.contains(s) {
                     c.services.push(s.clone());
+                }
+            }
+            for r in &program_requires {
+                if !c.requires.contains(r) {
+                    c.requires.push(r.clone());
                 }
             }
             if c.binary.is_empty() {
