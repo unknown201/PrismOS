@@ -1,0 +1,434 @@
+//! Stage G3: a compute channel on the card through GSP-RM, nouveau's `r535` bring-up in
+//! miniature.
+//!
+//! - A client, device and subdevice of our own (the RM's internal ones answer the chip
+//!   queries: engine table, fault method buffer size, GR context buffer sizes).
+//! - VRAM handed out from the usable FB region the firmware reported; the CPU zeroes what
+//!   must start blank through the BAR0 PRAMIN window.
+//! - A VA space per channel: `FERMI_VASPACE_A` plus our own page directory in system
+//!   memory, into which the RM copies the entries for its reserved 512 MiB at 4 GiB.
+//! - Channels: `TURING_CHANNEL_GPFIFO_A` under the device, instance block in VRAM, USERD,
+//!   GPFIFO and fault method buffer in system memory; bound to the graphics engine and
+//!   scheduled.
+//! - The GR context: buffers sized by the RM, allocated in VRAM, mapped, and promoted. A
+//!   golden channel with a `TURING_A` object makes the RM build the golden context image
+//!   once; the compute channel then gets `TURING_COMPUTE_A`.
+//! - Submission from the CPU: a pushbuffer in system memory, one GPFIFO entry, `GP_PUT` in
+//!   USERD, and the work-submit token written to the usermode doorbell. The test releases
+//!   a host semaphore, has the compute class report one, waits on one the CPU releases,
+//!   and releases a last one: the round trip through host and graphics engines.
+
+#![allow(dead_code)] // the channel state and VRAM helpers are what stage G4 launches kernels with
+
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use prism_rt::sys;
+
+use crate::Bar;
+use crate::dma::{Dma, put32, put64};
+use crate::gsp::Gsp;
+use crate::mmu::{RM_RESERVED_SIZE, RM_RESERVED_START, Vmm};
+use crate::rm::*;
+
+/// BAR0 window onto VRAM: 1 MiB at PRAMIN, base in the window register.
+const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
+const PRAMIN: u32 = 0x70_0000;
+/// Usermode region: work-submit doorbell (NV_USERMODE_NOTIFY_CHANNEL_PENDING).
+const DOORBELL: u32 = 0x81_0090;
+const USERD_GP_GET: usize = 0x88;
+const USERD_GP_PUT: usize = 0x8C;
+const GPFIFO_ENTRIES: u32 = 512;
+
+// Context buffer ids (NV2080_CTRL_GPU_PROMOTE_CTX_BUFFER_ID_*).
+const CTX_MAIN: u16 = 0;
+const CTX_PATCH: u16 = 2;
+const CTX_BUNDLE_CB: u16 = 3;
+const CTX_PAGEPOOL: u16 = 4;
+const CTX_ATTRIBUTE_CB: u16 = 5;
+const CTX_RTV_CB_GLOBAL: u16 = 6;
+const CTX_FECS_EVENT: u16 = 9;
+const CTX_PRIV_ACCESS_MAP: u16 = 10;
+const CTX_UNRESTRICTED_PRIV_ACCESS_MAP: u16 = 11;
+
+fn align_up(v: u64, a: u64) -> u64 {
+    (v + a - 1) & !(a - 1)
+}
+
+/// Fermi+ method header: incrementing, `count` data words for `mthd` on subchannel `subc`.
+fn mthd(subc: u32, mthd: u32, count: u32) -> u32 {
+    (1 << 29) | (count << 16) | (subc << 13) | (mthd >> 2)
+}
+
+/// Bump allocator over the usable frame buffer.
+pub struct Vram {
+    next: u64,
+    end: u64,
+    pub base: u64,
+}
+
+impl Vram {
+    fn alloc(&mut self, size: u64, align: u64) -> Result<u64, String> {
+        let a = align_up(self.next, align.max(4096));
+        if a + size > self.end {
+            return Err(alloc::format!("VRAM exhausted: {size:#x} bytes wanted at {a:#x}, region ends {:#x}", self.end));
+        }
+        self.next = a + size;
+        Ok(a)
+    }
+
+    pub fn used(&self) -> u64 {
+        self.next - self.base
+    }
+}
+
+/// Zero `len` bytes of VRAM at `pa` through the PRAMIN window.
+fn vram_zero(bar0: &Bar, pa: u64, len: u64) -> Result<(), String> {
+    let mut a = pa;
+    let end = pa + len;
+    while a < end {
+        let win = a & !0xF_FFFF;
+        bar0.wr32(NV_PBUS_BAR0_WINDOW, (win >> 16) as u32);
+        let stop = end.min(win + 0x10_0000);
+        while a < stop {
+            bar0.wr32(PRAMIN + (a & 0xF_FFFF) as u32, 0);
+            a += 4;
+        }
+    }
+    bar0.wr32(NV_PBUS_BAR0_WINDOW, ((pa & !0xF_FFFF) >> 16) as u32);
+    let back = bar0.rd32(PRAMIN + (pa & 0xF_FFFF) as u32);
+    if back != 0 {
+        return Err(alloc::format!("VRAM at {pa:#x} reads {back:#x} after zeroing through PRAMIN"));
+    }
+    Ok(())
+}
+
+/// Read one VRAM word through the PRAMIN window.
+pub fn vram_read(bar0: &Bar, pa: u64) -> u32 {
+    bar0.wr32(NV_PBUS_BAR0_WINDOW, ((pa & !0xF_FFFF) >> 16) as u32);
+    bar0.rd32(PRAMIN + (pa & 0xF_FFFF) as u32)
+}
+
+struct CtxBuf {
+    id: u16,
+    size: u64,
+    page: u64,
+    align: u64,
+    global: bool,
+    init: bool,
+    ro: bool,
+    /// Where the global instance lives once allocated.
+    pa: u64,
+}
+
+/// nouveau's `r535_gr_get_ctxbuf_info` over the RM's context buffer table.
+fn ctx_bufs(info: &CtxInfo) -> Vec<CtxBuf> {
+    // (engine id in the table, promote id, global, init, ro)
+    const MAP: [(usize, u16, bool, bool, bool); 8] = [
+        (0x00, CTX_MAIN, false, true, false),
+        (0x10, CTX_PATCH, false, true, false),
+        (0x11, CTX_BUNDLE_CB, true, false, false),
+        (0x0d, CTX_PAGEPOOL, true, false, false),
+        (0x13, CTX_ATTRIBUTE_CB, true, false, false),
+        (0x14, CTX_RTV_CB_GLOBAL, true, false, false),
+        (0x17, CTX_FECS_EVENT, true, true, false),
+        (0x18, CTX_PRIV_ACCESS_MAP, true, true, true),
+    ];
+    let mut out = Vec::new();
+    for (i, (size, _alignment)) in info.iter().enumerate() {
+        let Some(&(_, id, global, init, ro)) = MAP.iter().find(|m| m.0 == i) else { continue };
+        let mut size = *size as u64;
+        if size == 0 {
+            continue;
+        }
+        if id == CTX_MAIN {
+            size = align_up(size, 0x1000) + 64 * 0x1000; // per-subcontext headers
+        }
+        let page = if size >= 1 << 21 { 1 << 21 } else if size >= 1 << 16 { 1 << 16 } else { 1 << 12 };
+        let align = if id == CTX_ATTRIBUTE_CB { size.next_power_of_two() } else { page };
+        out.push(CtxBuf { id, size, page, align, global, init, ro, pa: 0 });
+        if id == CTX_PRIV_ACCESS_MAP {
+            out.push(CtxBuf { id: CTX_UNRESTRICTED_PRIV_ACCESS_MAP, size, page, align, global, init, ro, pa: 0 });
+        }
+    }
+    out
+}
+
+pub struct Channel {
+    pub chid: u32,
+    pub h: u32,
+    pub h_vaspace: u32,
+    pub vmm: Vmm,
+    pub inst_pa: u64,
+    pub userd: Dma,
+    pub gpfifo: Dma,
+    pub gpfifo_va: u64,
+    _mthdbuf: Dma,
+    pub gp_put: u32,
+}
+
+impl Channel {
+    /// VA space, instance block, USERD, GPFIFO, the channel object, bind and schedule.
+    fn new(g: &mut Gsp, vram: &mut Vram, h_vaspace: u32, chid: u32, mthdbuf_size: u32) -> Result<Channel, String> {
+        let bar0 = g.bar0;
+        let mut vmm = Vmm::new()?;
+        g.rm_alloc(H_CLIENT, H_DEVICE, h_vaspace, FERMI_VASPACE_A, &[0u8; 48])?;
+        let levels = vmm.rm_levels()?;
+        let mut c = vec![0u8; 184];
+        put64(&mut c, 8, RM_RESERVED_SIZE); // pageSize: the level to reserve
+        put64(&mut c, 16, RM_RESERVED_START);
+        put64(&mut c, 24, RM_RESERVED_START + RM_RESERVED_SIZE - 1);
+        put32(&mut c, 32, 3);
+        for (i, (pa, size, shift)) in levels.iter().enumerate() {
+            let o = 40 + i * 24;
+            put64(&mut c, o, *pa);
+            put64(&mut c, o + 8, *size);
+            put32(&mut c, o + 16, 3); // GMMU_APERTURE_SYS_COH
+            c[o + 20] = *shift;
+        }
+        g.rm_ctrl(H_CLIENT, h_vaspace, NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &c)?;
+
+        let inst_pa = vram.alloc(0x1000, 0x1000)?;
+        vram_zero(&bar0, inst_pa, 0x1000)?;
+        let userd = Dma::alloc(4096)?;
+        let mthdbuf = Dma::alloc(mthdbuf_size.max(1) as usize)?;
+        let gpfifo = Dma::alloc(4096)?;
+        let gpfifo_va = vmm.alloc_va(4096, 4096);
+        vmm.map(gpfifo_va, gpfifo.pa, 4096, false, false, false)?;
+        vmm.flush(&bar0)?;
+
+        let h = h_chan(chid);
+        let mut a = vec![0u8; 360];
+        put64(&mut a, 8, gpfifo_va);
+        put32(&mut a, 16, GPFIFO_ENTRIES);
+        // PHYSICAL, PRIVILEGED, USERD index value/page, USERD page fixed.
+        put32(&mut a, 20, (1 << 5) | ((chid % 8) << 8) | ((chid / 8) << 12) | (1 << 21));
+        put32(&mut a, 28, h_vaspace);
+        put32(&mut a, 128, NV2080_ENGINE_TYPE_GRAPHICS);
+        let desc = |a: &mut [u8], o: usize, base: u64, size: u64, space: u32, cache: u32| {
+            put64(a, o, base);
+            put64(a, o + 8, size);
+            put32(a, o + 16, space);
+            put32(a, o + 20, cache);
+        };
+        desc(&mut a, 144, inst_pa, 0x1000, 2, 1); // instance block: FBMEM
+        desc(&mut a, 168, userd.pa, 0x200, 1, 0); // USERD: SYSMEM
+        desc(&mut a, 192, inst_pa, 0x200, 2, 1); // RAMFC inside the instance block
+        desc(&mut a, 216, mthdbuf.pa, mthdbuf_size as u64, 1, 0);
+        put32(&mut a, 244, 1 | (1 << 2) | (1 << 4)); // ADMIN, no error notifiers
+        g.rm_alloc(H_CLIENT, H_DEVICE, h, TURING_CHANNEL_GPFIFO_A, &a)?;
+        g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_BIND, &NV2080_ENGINE_TYPE_GRAPHICS.to_le_bytes())?;
+        g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &[1, 0])?;
+        g.note(alloc::format!("channel {chid} ({h:#x}): VA space {h_vaspace:#x} (root PD {:#x}), instance block VRAM {inst_pa:#x}, USERD {:#x}, GPFIFO {:#x} at VA {gpfifo_va:#x}, bound to GR and scheduled", vmm.root_pa(), userd.pa, gpfifo.pa));
+        Ok(Channel { chid, h, h_vaspace, vmm, inst_pa, userd, gpfifo, gpfifo_va, _mthdbuf: mthdbuf, gp_put: 0 })
+    }
+
+    /// Allocate, map and promote the GR context buffers for this channel
+    /// (`r535_gr_promote_ctx`). `golden` allocates the global ones too.
+    fn promote(&mut self, g: &mut Gsp, ctx: &mut [CtxBuf], vram: &mut Vram, golden: bool) -> Result<(), String> {
+        let bar0 = g.bar0;
+        let mut p = vec![0u8; 560];
+        put32(&mut p, 0, NV2080_ENGINE_TYPE_GRAPHICS);
+        put32(&mut p, 12, H_CLIENT);
+        put32(&mut p, 16, self.h);
+        let mut n = 0usize;
+        let mut lines = Vec::new();
+        for b in ctx.iter_mut() {
+            let allocate = golden || !b.global;
+            let init = b.init && allocate;
+            let mut nonmapped = false;
+            let size = align_up(b.size, 4096);
+            let pa = if allocate {
+                let pa = vram.alloc(size, b.page)?;
+                if b.init {
+                    vram_zero(&bar0, pa, size)?;
+                }
+                if b.global {
+                    b.pa = pa;
+                }
+                if b.id == CTX_PRIV_ACCESS_MAP {
+                    nonmapped = true;
+                }
+                pa
+            } else {
+                if b.id == CTX_UNRESTRICTED_PRIV_ACCESS_MAP {
+                    continue;
+                }
+                b.pa
+            };
+            let e = 48 + n * 32;
+            p[e + 28..e + 30].copy_from_slice(&b.id.to_le_bytes());
+            p[e + 30] = init as u8;
+            p[e + 31] = nonmapped as u8;
+            let mut va = 0;
+            if !nonmapped {
+                va = self.vmm.alloc_va(size, b.align);
+                self.vmm.map(va, pa, size, true, b.ro, true)?;
+                put64(&mut p, e + 8, va);
+            }
+            if init {
+                put64(&mut p, e, pa);
+                put64(&mut p, e + 16, b.size);
+                put32(&mut p, e + 24, 4); // VIDMEM, not GPU-cacheable
+            }
+            lines.push(alloc::format!("{}:{:#x}@{pa:#x}{}", b.id, b.size, if nonmapped { String::new() } else { alloc::format!("/va {va:#x}") }));
+            n += 1;
+        }
+        put32(&mut p, 40, n as u32);
+        self.vmm.flush(&bar0)?;
+        g.rm_ctrl(H_CLIENT, H_SUBDEVICE, NV2080_CTRL_CMD_GPU_PROMOTE_CTX, &p)?;
+        g.note(alloc::format!("channel {}: {} GR context buffers promoted{} ({})", self.chid, n, if golden { " (golden)" } else { "" }, lines.join(", ")));
+        Ok(())
+    }
+
+    /// Queue one pushbuffer (`words` at GPU VA `va`) and ring the doorbell.
+    pub fn submit(&mut self, bar0: &Bar, va: u64, words: u32, token: u32) {
+        let i = (self.gp_put % GPFIFO_ENTRIES) as usize;
+        self.gpfifo.write_u32(i * 8, va as u32);
+        self.gpfifo.write_u32(i * 8 + 4, ((va >> 32) as u32 & 0xFF) | (words << 10));
+        self.gp_put += 1;
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        self.userd.write_u32_volatile(USERD_GP_PUT, self.gp_put % GPFIFO_ENTRIES);
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        bar0.wr32(DOORBELL, token);
+    }
+
+    pub fn gp_get(&self) -> u32 {
+        self.userd.read_u32(USERD_GP_GET)
+    }
+}
+
+/// Everything G3 leaves running for the stages after it.
+pub struct Rm {
+    pub engines: Vec<Engine>,
+    pub gr_runlist: u32,
+    pub vram: Vram,
+    ctx: Vec<CtxBuf>,
+    pub chan: Channel,
+    pub token: u32,
+    pub push: Dma,
+    pub push_va: u64,
+    pub sem: Dma,
+    pub sem_va: u64,
+    pub log: String,
+}
+
+/// Bring the RM objects and the compute channel up, then run the semaphore round trip.
+pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
+    let t0 = sys::uptime_us();
+    let log_start = g.log.len();
+    let bar0 = g.bar0;
+
+    let engines = g.engines()?;
+    let gr = engines.iter().find(|e| e.rm_type == RM_ENGINE_TYPE_GR0).ok_or("no GR0 in the FIFO device info table")?;
+    let gr_runlist = gr.runlist;
+    g.note(alloc::format!("engines: {}", engines.iter().map(|e| alloc::format!("{} (type {:#x}, runlist {}, desc {:#x})", e.name, e.rm_type, e.runlist, e.eng_desc)).collect::<Vec<_>>().join(", ")));
+    let mthdbuf_size = g.mthdbuf_size()?;
+    let info = g.ctx_info()?;
+    let mut ctx = ctx_bufs(&info);
+    g.note(alloc::format!(
+        "GR context buffers (id:size): {}; fault method buffer {mthdbuf_size:#x}",
+        ctx.iter().map(|b| alloc::format!("{}:{:#x}{}", b.id, b.size, if b.global { "g" } else { "" })).collect::<Vec<_>>().join(" ")
+    ));
+
+    // Our client, device and subdevice.
+    let mut p = vec![0u8; 108];
+    put32(&mut p, 0, H_CLIENT);
+    put32(&mut p, 4, 0xFFFF_FFFF);
+    p[8..12].copy_from_slice(b"gpud");
+    g.rm_alloc(H_CLIENT, H_CLIENT, H_CLIENT, NV01_ROOT, &p)?;
+    let mut p = vec![0u8; 56];
+    put32(&mut p, 4, H_CLIENT); // hClientShare
+    g.rm_alloc(H_CLIENT, H_CLIENT, H_DEVICE, NV01_DEVICE_0, &p)?;
+    g.rm_alloc(H_CLIENT, H_DEVICE, H_SUBDEVICE, NV20_SUBDEVICE_0, &[0u8; 4])?;
+    g.note(alloc::format!("RM client {H_CLIENT:#x}, device {H_DEVICE:#x}, subdevice {H_SUBDEVICE:#x} allocated"));
+
+    // VRAM from the largest unreserved region.
+    let region = g.info.regions.iter().filter(|r| r.2 == 0).max_by_key(|r| r.1 - r.0).copied().ok_or("no usable FB region")?;
+    let base = align_up(region.0, 1 << 21);
+    let mut vram = Vram { next: base, end: region.1 + 1, base };
+    g.note(alloc::format!("VRAM allocator over {base:#x}..{:#x}", region.1 + 1));
+
+    // Golden context: a throwaway channel with the 3D class makes the RM build it.
+    let mut golden = Channel::new(g, &mut vram, H_VASPACE, 0, mthdbuf_size)?;
+    golden.promote(g, &mut ctx, &mut vram, true)?;
+    g.rm_alloc(H_CLIENT, golden.h, H_THREED, TURING_A, &[])?;
+    g.note(String::from("golden context built (TURING_A on channel 0)"));
+    g.rm_free(H_CLIENT, H_THREED)?;
+    g.rm_free(H_CLIENT, golden.h)?;
+    g.rm_free(H_CLIENT, golden.h_vaspace)?;
+    drop(golden);
+
+    // The compute channel.
+    let mut chan = Channel::new(g, &mut vram, H_VASPACE + 1, 1, mthdbuf_size)?;
+    chan.promote(g, &mut ctx, &mut vram, false)?;
+    g.rm_alloc(H_CLIENT, chan.h, H_COMPUTE, TURING_COMPUTE_A, &[])?;
+    let r = g.rm_ctrl(H_CLIENT, chan.h, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0u8; 4])?;
+    let token = u32::from_le_bytes(r[0..4].try_into().unwrap());
+    g.note(alloc::format!("TURING_COMPUTE_A {H_COMPUTE:#x} on channel 1; work submit token {token:#x} (runlist {gr_runlist} << 16 | chid would be {:#x})", (gr_runlist << 16) | 1));
+
+    // Pushbuffer and semaphores in system memory, mapped into the channel's VA space.
+    let push = Dma::alloc(4096)?;
+    let push_va = chan.vmm.alloc_va(4096, 4096);
+    chan.vmm.map(push_va, push.pa, 4096, false, false, false)?;
+    let sem = Dma::alloc(4096)?;
+    let sem_va = chan.vmm.alloc_va(4096, 4096);
+    chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
+    chan.vmm.flush(&bar0)?;
+
+    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new() };
+    rm.semaphore_test(g)?;
+    g.note(alloc::format!("G3 up after {} ms; VRAM used {:#x}, {} page tables", (sys::uptime_us() - t0) / 1000, rm.vram.used(), rm.chan.vmm.tables()));
+    rm.log = g.log[log_start..].into();
+    Ok(rm)
+}
+
+impl Rm {
+    /// Spin until the semaphore word at `off` reads `want`, handling GSP events meanwhile.
+    fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
+        let t0 = sys::uptime_us();
+        loop {
+            if self.sem.read_u32(off) == want {
+                return Ok((sys::uptime_us() - t0) / 1000);
+            }
+            let rc = g.rc_count;
+            g.drain()?;
+            if g.rc_count != rc {
+                return Err(alloc::format!("{what}: the RM reported a channel error (RC) while waiting; GP_GET {}", self.chan.gp_get()));
+            }
+            if sys::uptime_us() - t0 > timeout_us {
+                return Err(alloc::format!("{what}: semaphore at {off:#x} reads {:#x}, wanted {want:#x}; GP_GET {} GP_PUT {}", self.sem.read_u32(off), self.chan.gp_get(), self.chan.gp_put));
+            }
+            sys::yield_now();
+        }
+    }
+
+    /// Host release, compute report, host acquire released by the CPU, host release.
+    fn semaphore_test(&mut self, g: &mut Gsp) -> Result<(), String> {
+        let bar0 = g.bar0;
+        let (s0, s1, s2) = (self.sem_va, self.sem_va + 16, self.sem_va + 32);
+        let mut pb: Vec<u32> = Vec::new();
+        // Host semaphore release: SEM_ADDR_LO/HI, PAYLOAD_LO/HI, EXECUTE (RELEASE, WFI).
+        pb.extend([mthd(0, 0x5C, 5), s0 as u32, (s0 >> 32) as u32, 1, 0, 1 | (1 << 20)]);
+        // Compute class on subchannel 1, then its report semaphore (one word).
+        pb.extend([mthd(1, 0x0000, 1), TURING_COMPUTE_A]);
+        pb.extend([mthd(1, 0x1B00, 4), (s1 >> 32) as u32 & 0xFF, s1 as u32, 0xC0DE, 1 << 28]);
+        // Host semaphore acquire: waits until the CPU writes 2.
+        pb.extend([mthd(0, 0x5C, 5), s2 as u32, (s2 >> 32) as u32, 2, 0, 0]);
+        pb.extend([mthd(0, 0x5C, 5), s0 as u32, (s0 >> 32) as u32, 3, 0, 1 | (1 << 20)]);
+        for (i, w) in pb.iter().enumerate() {
+            self.push.write_u32(i * 4, *w);
+        }
+        self.chan.submit(&bar0, self.push_va, pb.len() as u32, self.token);
+        let t_release = self.wait_sem(g, 0, 1, 3_000_000, "host semaphore release")?;
+        let t_report = self.wait_sem(g, 16, 0xC0DE, 5_000_000, "compute report semaphore")?;
+        self.sem.write_u32_volatile(32, 2);
+        let t_acquire = self.wait_sem(g, 0, 3, 3_000_000, "release after the acquire")?;
+        g.note(alloc::format!(
+            "semaphore round trip: host release after {t_release} ms, TURING_COMPUTE_A report after {t_report} ms, acquire released by the CPU and final release after {t_acquire} ms; GP_GET {}",
+            self.chan.gp_get()
+        ));
+        Ok(())
+    }
+}

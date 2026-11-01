@@ -565,9 +565,29 @@ later) do, in stages that each show something on the console:
   1.2 s and the firmware reports "NVIDIA GeForce RTX 2060 (TU106-A)", 6144 MiB, five FB
   regions, and the internal client/device/subdevice handles G3 builds on. Interrupts are
   not used yet (`gpud` polls); the GSP's memory stays mapped for the life of the service.
-- **G3 Objects.** RM clients, device, subdevice, VRAM and system memory objects, a VA space,
-  a channel group and a `TURING_CHANNEL_GPFIFO_A` channel with a `TURING_COMPUTE_A` object,
-  BAR1 mapping for CPU access; a semaphore release and wait round trip.
+- **G3 Objects (done 2026-11-01).** `gpu chan` runs `chan::bring_up` (`user/gpud/src/chan.rs`,
+  with `rm.rs` for `GSP_RM_ALLOC`/`GSP_RM_CONTROL`/`FREE` and `mmu.rs` for page tables):
+  the RM's internal subdevice answers the FIFO device info table (GR on runlist 0 with CE0/1,
+  three NVDEC, NVENC, SEC2), the fault method buffer size and the GR context buffer sizes;
+  `gpud` allocates its own client, device and subdevice; VRAM is handed out from the usable
+  FB region the firmware reported (the CPU zeroes instance blocks and context buffers that
+  must start blank through the BAR0 PRAMIN window at 0x700000, base in 0x1700); each
+  channel gets a `FERMI_VASPACE_A` whose five-level page directory lives in system memory
+  frames written by `gpud` (`NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES` hands the
+  RM the directory levels around its reserved 512 MiB at 4 GiB); `TURING_CHANNEL_GPFIFO_A`
+  is allocated under the device with the instance block in VRAM and USERD, GPFIFO and fault
+  method buffer in system memory, then bound to the graphics engine and scheduled. The GR
+  context follows nouveau's `r535_gr`: nine buffers (main, patch, bundle, pagepool, attribute,
+  RTV, FECS event, two priv access maps) allocated in VRAM, mapped, and promoted with
+  `NV2080_CTRL_CMD_GPU_PROMOTE_CTX`; a golden channel with a `TURING_A` object makes the RM
+  build the golden image once, then the compute channel gets `TURING_COMPUTE_A` and its
+  work-submit token. Submission is a pushbuffer in system memory, one GPFIFO entry, `GP_PUT`
+  in USERD and the token written to the usermode doorbell at 0x810090. The test releases a
+  host semaphore, has the compute class report one (the GR engine's first work), waits on
+  one the CPU releases and releases a last one: all four complete; G3 takes 114 ms after
+  the GSP boot. Not done here: no channel group (the RM makes the TSG), no BAR1 mapping (the
+  CPU reads VRAM through PRAMIN and keeps what it must read in system memory), `gpud` still
+  polls the message queue.
 - **G4 First kernel.** A compute kernel compiled offline with `nvcc` to an `sm_75` cubin in
   the package container, loaded into VRAM and launched through a QMD; its output read back
   over BAR1.
@@ -851,7 +871,7 @@ near-term milestones.
 | **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **Done** 2026-10-31 on the RTX 2060 (moved from the docker VM to VM 126): `gpu` reports TU106, BOOT_0 0x166000a1, GFW boot done, 6144 MiB of VRAM, BARs at 0x81000000/0x7000000000/0x7010000000, VBIOS 90.06.2E.40.1F; `gpu bios` lists PC-AT, EFI, two FWSEC and the NBSI image (319 KB) and 17 BIT tokens with the falcon data pointer; nodes without a card answer every `gpu` command with the reason |
 | **5d-1** | GSP firmware set | FWSEC from the VBIOS, booter/bootloader/GSP-RM from linux-firmware in the ramdisk, ucode descriptors and signatures, `gpu fw`. | **Done** 2026-11-01 on the RTX 2060: `gpu fw` reports the 535.113.01 set complete (FWSEC v2 from the VBIOS with its DMEMMAPPER interface, two booters, bootloader, GSP-RM 23.7 MB with the Turing signature) |
 | **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | **Done** 2026-11-01 on the RTX 2060: `gpu boot` reaches `GSP_INIT_DONE` in 1.2 s and `GET_GSP_STATIC_INFO` says "NVIDIA GeForce RTX 2060 (TU106-A)" |
-| **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, BAR1, semaphore round trip. | Planned |
+| **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, semaphore round trip. | **Done** 2026-11-01 on the RTX 2060: `gpu chan` builds the GR golden context, schedules a compute channel and completes the host/compute semaphore round trip in 114 ms (BAR1 deferred: VRAM is reached through PRAMIN) |
 | **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, output read over BAR1. | Planned |
 | **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | Planned |
 | **5c** | Hardware pass-through proper | IOMMU driver, DACs, `devmgr`, device-scoped grants replacing the development-mode exception. | Planned |

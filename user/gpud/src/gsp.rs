@@ -158,7 +158,7 @@ pub struct StaticInfo {
 
 /// A booting or booted GSP: the memory the card uses and the queue state.
 pub struct Gsp {
-    bar0: Bar,
+    pub(crate) bar0: Bar,
     pub layout: Layout,
     image: Dma,
     sig: Dma,
@@ -178,6 +178,8 @@ pub struct Gsp {
     pub booted: bool,
     pub info: StaticInfo,
     pub log: String,
+    /// RC_TRIGGERED events seen (a channel the RM had to recover).
+    pub rc_count: u32,
 }
 
 /// Build the structures and boot. Returns the GSP state (if the memory got far enough to
@@ -203,7 +205,7 @@ pub fn boot(bar0: Bar, bars: &[(u64, u64); 3], bdf: u32, fb_size: u64, fw: &fw::
 }
 
 impl Gsp {
-    fn note(&mut self, s: String) {
+    pub(crate) fn note(&mut self, s: String) {
         dprintln!("gpud: {s}");
         self.log.push_str(&s);
         self.log.push('\n');
@@ -338,6 +340,7 @@ impl Gsp {
             booted: false,
             info: StaticInfo::default(),
             log: String::new(),
+            rc_count: 0,
         };
         let l = &g.layout;
         let lines = [
@@ -454,7 +457,7 @@ impl Gsp {
     }
 
     /// Put one RPC in the command queue and ring the doorbell (`r535_gsp_cmdq_push`).
-    fn cmdq_push(&mut self, func: u32, payload: &[u8], noseq: bool) -> Result<(), String> {
+    pub(crate) fn cmdq_push(&mut self, func: u32, payload: &[u8], noseq: bool) -> Result<(), String> {
         let rpc_len = RPC_HDR + payload.len();
         let len = align_up((MSG_HDR + rpc_len) as u64, PAGE) as usize;
         if len > MSG_MAX_PAGES * 4096 {
@@ -565,7 +568,7 @@ impl Gsp {
 
     /// Receive until the RPC `want` arrives, handling the firmware's events on the way.
     /// Returns its payload.
-    fn poll(&mut self, want: u32, timeout_us: u64) -> Result<Vec<u8>, String> {
+    pub(crate) fn poll(&mut self, want: u32, timeout_us: u64) -> Result<Vec<u8>, String> {
         let t0 = sys::uptime_us();
         loop {
             let elapsed = sys::uptime_us() - t0;
@@ -582,24 +585,52 @@ impl Gsp {
                 }
                 return Ok(payload.to_vec());
             }
-            match func {
-                EV_GSP_RUN_CPU_SEQUENCER => {
-                    let p = payload.to_vec();
-                    self.run_sequencer(&p)?;
-                }
-                EV_OS_ERROR_LOG => {
-                    let t = get32(payload, 0);
-                    let s = payload.get(12..).unwrap_or(&[]);
-                    let end = s.iter().position(|&c| c == 0).unwrap_or(s.len().min(256));
-                    self.note(alloc::format!("firmware error log Xid {t}: {}", String::from_utf8_lossy(&s[..end])));
-                }
-                EV_MMU_FAULT_QUEUED => self.note(String::from("firmware: MMU fault queued")),
-                EV_RC_TRIGGERED => self.note(String::from("firmware: RC triggered")),
-                EV_POST_EVENT | EV_UCODE_LIBOS_PRINT | EV_PERF_BRIDGELESS_INFO_UPDATE | EV_GSP_SEND_USER_SHARED_DATA => {}
-                FN_CONTINUATION_RECORD => return Err(String::from("unexpected continuation record")),
-                other => self.note(alloc::format!("firmware message {} ({} bytes, result {result:#x}) ignored", fn_name(other), payload.len())),
-            }
+            self.handle_event(func, result, payload)?;
         }
+    }
+
+    /// Take whatever events the firmware has queued without waiting for anything.
+    pub(crate) fn drain(&mut self) -> Result<(), String> {
+        while let Some(rpc) = self.msgq_recv(0)? {
+            let func = get32(&rpc, 12);
+            let result = get32(&rpc, 16);
+            self.handle_event(func, result, &rpc[RPC_HDR..])?;
+        }
+        Ok(())
+    }
+
+    fn handle_event(&mut self, func: u32, result: u32, payload: &[u8]) -> Result<(), String> {
+        match func {
+            EV_GSP_RUN_CPU_SEQUENCER => {
+                let p = payload.to_vec();
+                self.run_sequencer(&p)?;
+            }
+            EV_OS_ERROR_LOG => {
+                let t = get32(payload, 0);
+                let s = payload.get(12..).unwrap_or(&[]);
+                let end = s.iter().position(|&c| c == 0).unwrap_or(s.len().min(256));
+                self.note(alloc::format!("firmware error log Xid {t}: {}", String::from_utf8_lossy(&s[..end])));
+            }
+            EV_MMU_FAULT_QUEUED => self.note(String::from("firmware: MMU fault queued")),
+            EV_RC_TRIGGERED => {
+                self.rc_count += 1;
+                if payload.len() >= 16 {
+                    self.note(alloc::format!(
+                        "firmware: RC triggered: engine type {:#x} chid {} exception type {} scope {}",
+                        get32(payload, 0),
+                        get32(payload, 4),
+                        get32(payload, 8),
+                        get32(payload, 12)
+                    ));
+                } else {
+                    self.note(String::from("firmware: RC triggered"));
+                }
+            }
+            EV_POST_EVENT | EV_UCODE_LIBOS_PRINT | EV_PERF_BRIDGELESS_INFO_UPDATE | EV_GSP_SEND_USER_SHARED_DATA => {}
+            FN_CONTINUATION_RECORD => return Err(String::from("unexpected continuation record")),
+            other => self.note(alloc::format!("firmware message {} ({} bytes, result {result:#x}) ignored", fn_name(other), payload.len())),
+        }
+        Ok(())
     }
 
     /// `GSP_RUN_CPU_SEQUENCER`: register scripts the firmware asks the CPU to run while it

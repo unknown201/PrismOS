@@ -682,6 +682,9 @@ pub mod gpu {
     /// the text is the boot report (layout, FWSEC-FRTS, booter, RPC progress, and what the
     /// firmware says the card is). One attempt per `gpud` lifetime.
     pub const BOOT: u64 = 6;
+    /// Stage G3: RM client, VA space, GR context and a `TURING_COMPUTE_A` channel, then a
+    /// semaphore round trip; boots GSP-RM first if needed. Same paging; one attempt.
+    pub const CHANNEL: u64 = 7;
     pub const MAX_BYTES: usize = 400;
 }
 

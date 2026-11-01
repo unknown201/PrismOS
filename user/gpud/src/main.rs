@@ -11,10 +11,13 @@
 
 extern crate alloc;
 
+mod chan;
 mod dma;
 mod falcon;
 mod fw;
 mod gsp;
+mod mmu;
+mod rm;
 mod rom;
 
 use alloc::string::String;
@@ -77,6 +80,9 @@ struct Gpu {
     gsp: Option<gsp::Gsp>,
     /// The boot report, empty until the first `gpu boot`.
     boot_report: String,
+    /// RM objects and the compute channel once `gpu chan` ran.
+    rm: Option<chan::Rm>,
+    chan_report: String,
 }
 
 fn chip_name(chipset: u32) -> &'static str {
@@ -191,7 +197,7 @@ fn probe() -> Result<Gpu, String> {
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
     let fw = fw::load(&rom, &bar0, chipset);
-    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new() })
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new(), rm: None, chan_report: String::new() })
 }
 
 fn main(_arg: u64) {
@@ -275,17 +281,34 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     ipc::Message::new(1).bytes(b"offset outside BAR0")
                 }
             }
-            gpu::BIOS | gpu::FIRMWARE | gpu::BOOT => {
-                if msg.label() == gpu::BOOT && g.boot_report.is_empty() {
+            gpu::BIOS | gpu::FIRMWARE | gpu::BOOT | gpu::CHANNEL => {
+                if matches!(msg.label(), gpu::BOOT | gpu::CHANNEL) && g.boot_report.is_empty() {
                     let bdf = ((g.dev.bus as u32) << 8) | ((g.dev.slot as u32) << 3) | g.dev.func as u32;
                     let (gsp, report) = gsp::boot(g.bar0, &g.bars, bdf, g.vram, &g.fw);
                     g.gsp = gsp;
                     g.boot_report = report;
                 }
+                if msg.label() == gpu::CHANNEL && g.chan_report.is_empty() {
+                    g.chan_report = match g.gsp.as_mut() {
+                        Some(gsp) if gsp.booted => match chan::bring_up(gsp) {
+                            Ok(rm) => {
+                                let log = rm.log.clone();
+                                g.rm = Some(rm);
+                                log
+                            }
+                            Err(e) => {
+                                dprintln!("gpud: G3 FAILED: {e}");
+                                alloc::format!("{}G3 FAILED: {e}\n", gsp.log)
+                            }
+                        },
+                        _ => String::from("GSP-RM is not running (see gpu boot)\n"),
+                    };
+                }
                 let s = match msg.label() {
                     gpu::BIOS => g.rom.summary(),
                     gpu::FIRMWARE => g.fw.summary(),
-                    _ => g.boot_report.clone(),
+                    gpu::BOOT => g.boot_report.clone(),
+                    _ => g.chan_report.clone(),
                 };
                 let (from, mut out) = (msg.word(0) as usize, alloc::vec::Vec::new());
                 if from < s.len() {
