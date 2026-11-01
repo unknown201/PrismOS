@@ -1,5 +1,5 @@
-//! The node's shared file system from the `llm` program: the model cache under `/models`.
-//! Bulk transfers use frames (`fs::READ_FRAME`, `fs::WRITE_FRAME`).
+//! The node's shared file system from the `llm` program: model objects are read back from
+//! their path in `/cas/objects` with frames (`fs::READ_FRAME`).
 
 use alloc::string::String;
 

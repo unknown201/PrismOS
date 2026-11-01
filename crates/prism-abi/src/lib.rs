@@ -655,10 +655,10 @@ pub mod fs {
     pub const MKDIR: u64 = 6;
     /// Request: data[0] = 1 to remove a directory, bytes = path.
     pub const UNLINK: u64 = 7;
-    /// Request: bytes = `from to`.
+    /// Request: bytes = `from\0to`.
     pub const RENAME: u64 = 8;
     /// Request: data[0] = first entry index, bytes = path. Reply: data[0] = entries in this
-    /// reply, data[1] = total entries; bytes from data[2] = `kind size name ` per entry
+    /// reply, data[1] = total entries; bytes from data[2] = `kind size name\0` per entry
     /// (kind `f` or `d`).
     pub const READDIR: u64 = 9;
     /// Reply: data[0] = total blocks, data[1] = free blocks, data[2] = block size,
@@ -763,11 +763,26 @@ pub mod pkg {
     pub const FILE: u64 = 6;
     /// Reply bytes: repository address and the installed set.
     pub const INFO: u64 = 7;
-    /// Request bytes: `ls` (objects as /cas/objects/xx/yyyy paths), `refs` (name@version ->
-    /// digest), or `verify` (re-hash every object). Reply bytes: text.
+    /// Store query: bytes = `ls`, `refs` or `verify`, data[0] = byte offset into the text.
+    /// Reply label 0: data[0] = total text bytes, bytes from data[1] = a page of it.
     pub const CAS: u64 = 8;
     /// Reply bytes: `kernel <version>` of the kernel file on the ESP, or `unknown`.
     pub const KERNEL_INFO: u64 = 9;
+    /// Start storing an object in chunks. Request bytes = `name version tags` (tags comma
+    /// separated; version `-` when there is none). Reply label 0: data[0] = transfer id.
+    pub const CAS_PUT_BEGIN: u64 = 10;
+    /// Append to a transfer: data[0] = id, data[1] = bytes, cap[0] = a Frame holding them
+    /// from its start. The object is hashed as it arrives.
+    pub const CAS_PUT_CHUNK: u64 = 11;
+    /// Finish a transfer: data[0] = id. Reply label 0: data[0] = size, data[1] = 1 when the
+    /// object was already in the store, bytes from data[2] = the BLAKE3 digest (hex).
+    pub const CAS_PUT_END: u64 = 12;
+    /// Find an object: bytes = a ref name or a digest prefix. Reply label 0: data[0] = size,
+    /// bytes from data[1] = `digest\0path\0refs` (its path in the shared file system, so a
+    /// program with the `fs` service reads it with `fs::READ_FRAME`).
+    pub const CAS_GET: u64 = 13;
+    /// Drop an unfinished transfer: data[0] = id.
+    pub const CAS_PUT_ABORT: u64 = 14;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

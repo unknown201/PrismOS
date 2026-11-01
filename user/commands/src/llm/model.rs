@@ -4,21 +4,30 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use super::fsio;
 use super::gguf::{self, Gguf, Tensor};
+use super::{cas, fsio};
 use super::gpu::{Frame, Gpu, Launch};
 use super::http::Stream;
 
 const CHUNK: usize = 32 << 20;
-/// Models fetched over HTTP are kept here, by their file name.
-pub const CACHE_DIR: &str = "/models";
+/// Tags on a model object in the node's store.
+pub const MODEL_TAGS: &str = "model,gguf";
 
 /// Where the model's bytes come from.
 enum Source {
-    /// A cached file on the node's file system: (inode, position).
+    /// An object in the node's store, read from its file: (inode, position).
     File(u64, u64),
-    /// The network, written into the cache as it arrives: (stream, cache inode, position).
-    Http(Stream, Option<u64>, u64),
+    /// The network, stored as an object as it arrives: (stream, store transfer id).
+    Http(Stream, Option<u64>),
+}
+
+impl Drop for Source {
+    fn drop(&mut self) {
+        // A load that failed half way leaves no half object behind.
+        if let Source::Http(_, Some(id)) = self {
+            cas::put_abort(*id);
+        }
+    }
 }
 
 impl Source {
@@ -30,59 +39,63 @@ impl Source {
                 *pos += n as u64;
                 Ok(n)
             }
-            Source::Http(s, _, _) => s.read_into(frame.cap, frame.bytes(), off, max),
+            Source::Http(s, _) => s.read_into(frame.cap, frame.bytes(), off, max),
         }
     }
 
-    /// A whole chunk is complete: the HTTP source writes it to the cache.
+    /// A whole chunk is complete: the HTTP source appends it to the object being stored.
     fn chunk_done(&mut self, frame: &Frame, len: usize) -> Result<(), String> {
-        if let Source::Http(_, Some(ino), pos) = self {
-            fsio::write_frame(*ino, *pos, len, frame.cap)?;
-            *pos += len as u64;
+        if let Source::Http(_, Some(id)) = self {
+            cas::put_chunk(*id, frame.cap, len)?;
         }
         Ok(())
     }
 
-    fn finish(self, name: &str, note: &mut dyn FnMut(String)) {
-        if let Source::Http(_, Some(_), _) = self {
-            match fsio::rename(&alloc::format!("{CACHE_DIR}/{name}.part"), &alloc::format!("{CACHE_DIR}/{name}")) {
-                Ok(()) => note(alloc::format!("cached as {CACHE_DIR}/{name}")),
-                Err(e) => note(alloc::format!("cache rename failed: {e}")),
+    /// The whole model arrived: the object takes its digest's name and the ref `name`.
+    fn finish(mut self, name: &str, note: &mut dyn FnMut(String)) {
+        if let Source::Http(_, id) = &mut self
+            && let Some(id) = id.take()
+        {
+            match cas::put_end(id) {
+                Ok((digest, size, dup)) => note(alloc::format!(
+                    "stored as {name}: object blake3:{}.. ({} MiB) tagged {MODEL_TAGS}{}",
+                    &digest[..16],
+                    size >> 20,
+                    if dup { ", already in the store" } else { "" }
+                )),
+                Err(e) => note(alloc::format!("not stored: {e}")),
             }
         }
     }
 }
 
-/// The cache file name of a model given by URL or by name.
+/// The store name of a model given by URL or by name: the file name.
 pub fn cache_name(source: &str) -> &str {
     source.rsplit('/').next().unwrap_or(source)
 }
 
-/// Open the model: the cache when it holds the file, else the network (cached on the way).
+/// Open the model: the store when it holds the object, else the network (stored on the way).
 fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, String> {
     let name = cache_name(source);
-    let path = alloc::format!("{CACHE_DIR}/{name}");
-    if let Some((true, size)) = fsio::stat(&path)
+    if let Some((digest, size, path)) = cas::get(name)
         && size > 0
     {
-        note(alloc::format!("{path}: {} MiB in the file system", size >> 20));
+        note(alloc::format!("{name}: {} MiB in the store (blake3:{}..)", size >> 20, &digest[..16]));
         return Ok(Source::File(fsio::open(&path, false)?, 0));
     }
     if !source.starts_with("http://") {
-        return Err(alloc::format!("{path} is not in the file system and {source} is not a URL"));
+        return Err(alloc::format!("{name} is not in the store and {source} is not a URL"));
     }
     let s = Stream::get(source)?;
-    fsio::mkdir(CACHE_DIR);
-    let part = alloc::format!("{path}.part");
-    let ino = match fsio::open(&part, true) {
-        Ok(i) => Some(i),
+    let id = match cas::put_begin(name, MODEL_TAGS) {
+        Ok(id) => Some(id),
         Err(e) => {
-            note(alloc::format!("not caching ({e})"));
+            note(alloc::format!("not storing ({e})"));
             None
         }
     };
-    note(alloc::format!("{source}: {} MiB over the network{}", s.content_length.unwrap_or(0) >> 20, if ino.is_some() { alloc::format!(", caching to {path}") } else { String::new() }));
-    Ok(Source::Http(s, ino, 0))
+    note(alloc::format!("{source}: {} MiB over the network{}", s.content_length.unwrap_or(0) >> 20, if id.is_some() { ", storing as an object" } else { "" }));
+    Ok(Source::Http(s, id))
 }
 
 #[derive(Clone, Copy, Debug)]

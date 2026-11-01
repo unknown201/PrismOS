@@ -2,6 +2,7 @@
 //! HTTP client, the GGUF model format and the llama tokenizer. The forward pass joins
 //! them as the stage goes on.
 
+pub mod cas;
 pub mod fsio;
 pub mod gguf;
 pub mod gpu;

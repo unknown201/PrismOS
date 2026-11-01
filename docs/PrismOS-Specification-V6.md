@@ -636,7 +636,9 @@ later) do, in stages that each show something on the console:
   client, streaming `http` over netd's new `TCP_RECV_FRAME`, the GGUF parser, the llama
   SentencePiece tokenizer, and `model` with the forward pass) streams the GGUF file from
   the package container's nginx (`/srv/pkg/models`) through a 32 MiB staging frame into one
-  VRAM region laid out like the file's data section, so every tensor is a VA offset; the
+  VRAM region laid out like the file's data section, so every tensor is a VA offset,
+  storing it on the way as an object tagged `model` in the node's store (Section 5.6) from
+  which later runs load it in 7 s (`llm models` lists them); the
   KV cache and activations are VRAM, the logits land in a frame the CPU reads. Kernels in
   `gpu/kernels/llama.cu`: `embed_q8`, `rmsnorm`, `matvec_q8` (one warp per row over the
   34-byte Q8_0 blocks), `rope`, `attention` (one block per head over the cache), `silu_mul`,
@@ -761,11 +763,27 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   (`net`, `fabric`, `procd`, `pkgd`, `svc`); `procd` grants exactly those endpoints in a
   fixed slot layout. The shell is a line editor and launcher that asks `procd` to run the
   line and waits for the process to exit. Finished commands are pruned from `ps`.
-- **The store is the CAS from Section 5.4.** Objects are named by BLAKE3 digest
-  (`/cas/objects/xx/yyyy...`), identical content is stored once, refs map
-  `name@version` to a digest, and an object is re-hashed when read back; a mismatch is
-  logged as a security violation and the ref is refused. `cas ls|refs|verify` show it.
-  Objects are never reclaimed yet (`cas gc` is a follow-up) and packages are unsigned.
+- **The store is the CAS from Section 5.4, and it lives on the shared file system.**
+  `pkgd`'s object store (`user/pkgd/src/store.rs`) keeps every object as a file named by
+  its BLAKE3 digest, `/cas/objects/xx/yyyy...`, written through `/cas/tmp` and renamed into
+  place so an object is whole or absent; identical content is stored once. Refs
+  (`/cas/refs`, one line per name) point names at digests and tag them: a package's kind
+  (`command`, `service`, `manifest`, `kernel`), `model` for a GGUF file the `llm` program
+  fetched, `firmware`, `cuda`, and `ramdisk` for what the boot image carried. At boot
+  `pkgd` seeds the store from the ramdisk (88 objects, 28 MiB, written once; later boots
+  find them by digest in under a second), so `cas ls` is the node's whole picture rather
+  than only what was installed later; a package installed over a ramdisk program takes
+  over its ref. Big objects stream in through frames (`CAS_PUT_BEGIN/CHUNK/END`, hashed as
+  they arrive, `CAS_PUT_ABORT` on failure) and `CAS_GET` answers a name or digest prefix
+  with the object's path, which any program holding the `fs` service reads with
+  `READ_FRAME`: the 1.1 GiB TinyLlama model loads from the store in 7 s against 74 s over
+  the network. An object is re-hashed when a package is read back at boot and on
+  `cas verify`; a mismatch is logged as a security violation and the ref is refused.
+  `cas ls|refs|verify|get <name|digest-prefix>` on the shell. The POSIX-looking tree around
+  it (`/www`, the Linux `mounts`) is a view for programs that want paths; the objects are
+  the source of truth. Objects are never reclaimed yet (a rebuilt ramdisk leaves the old
+  binaries as unreferenced objects; `cas gc` is a follow-up), packages are unsigned, and
+  the `prism-store` partition is reserved and unused.
 - **Supervision.** `init` owns every service endpoint, so a restarted service keeps its
   clients. A service package is installed by `pkgd`, which hands the binary to `init` as
   a frame; `init` starts the new instance, kills the old one, and keeps the old binary for
@@ -867,13 +885,19 @@ client (positions live in the caller), so the shell's `fs` command, `procd`-gran
 programs (`services = ["fs"]`) and every Linux process (mounted at `/data` by `linuxd`) see
 the same files.
 
-On disk: 4 KiB blocks, block 0 the superblock (`PRSMFS01`), then the block bitmap, 1024
-inodes of 128 bytes (type, mode, size, mtime, 10 direct, one indirect and one
-double-indirect pointer, so files up to 1 GiB), then data. Directories are arrays of
-64-byte entries (inode, type, 56-byte name). Writes are write-through to `blkd` (one IPC
-per sector) in the order bitmap, data, inode, directory entry, through a 4 MiB block cache;
-there is no journal, so a crash in the middle of an update can leave an unreferenced block
-or inode (an `fsck` is a follow-up). The file system is per node: `fs` on one node does not
+On disk: 4 KiB blocks, block 0 the superblock (`PRSMFS02`), then the block bitmap, 1024
+inodes of 128 bytes (type, mode, size, mtime, 9 direct, one indirect, one double-indirect
+and one triple-indirect pointer, so a 1.1 GiB model is an ordinary file), then data.
+Directories are arrays of 64-byte entries (inode, type, 56-byte name); a longer name, up
+to 120 bytes (an object's 62-digit digest), sets a bit in the type byte and continues into
+the next entry, so older directories read unchanged. Bulk reads and writes go between the
+disk and the client's frame in runs of whole blocks (`fs::READ_FRAME`/`WRITE_FRAME` over
+`blk::READ_FRAME`/`WRITE_FRAME`, up to 1 MiB per request); dirty blocks are flushed to
+`blkd` before each reply, in the order bitmap, data, inode, directory entry, through a 4 MiB
+block cache. There is no journal, so a crash in the middle of an update can leave an
+unreferenced block or inode (an `fsck` is a follow-up). The partition is the rest of an
+8 GiB sparse disk image and survives `cargo xtask deploy`, which flashes only the first
+130 MiB (partition table and ESP). The file system is per node: `fs` on one node does not
 see the other node's tree, and a program placed on the other node reads that node's
 `/data`. Cluster-wide names come with the CAS/`casd` work in Milestone 5a.
 
@@ -911,6 +935,7 @@ near-term milestones.
 | **3a** | Repository and program packages | `prism-pkg` LXC container (127 on piper, nginx, `/srv/pkg`), `cargo xtask publish` (stripped binaries, ustar packages, `index.txt` with BLAKE3), TCP client sockets in `netd`, `pkgd` with `pkg list/install/update/remove/repo/info`, `procd` loads programs and manifests from installed packages before the ramdisk. Store is RAM-only. | **Done** 2026-10-30: `pkg install hello` in 4 to 8 ms on both VMs, `run hello` ran the packaged build; a banner change published as a new version was picked up by `pkg update` without reflashing |
 | **3b** | Persistent store | `blkd` (virtio-blk) and a store partition on the boot disk; installed packages survive reboot. | **Done** 2026-10-30: `prism-virtio` crate (PCI transport, MSI-X, chained virtqueues), `blkd` serves the `prism-store` GPT partition (32 MiB, zeroed in every image), `pkgd` keeps a superblock + 64-entry directory + sector-aligned archives; packages installed on VM 124 survived a hard stop/start and ran from the store. Per-node package state in `nodes` deferred |
 | **3c** | Service and kernel updates | `init` restarts updated services in place with rollback; kernel packages written to the ESP; cluster-wide `pkg update @all` one node at a time. A/B kernel slots need a loader of our own (the rust-osdev bootloader loads one fixed file), so this version is single-slot with reflash as recovery. | **Done** 2026-10-31: `pkg install fabricd` restarted the service on a 5 s trial and promoted it; a deliberately broken fabricd package was rolled back by init; `pkg install kernel` wrote a new kernel into the ESP slot and `svc reboot` booted it (build id in the banner changed) |
+| **3d** | The store is the file system | `pkgd`'s object store moves onto `fsd` (`/cas/objects`, `/cas/refs` with tags), seeded from the ramdisk at boot; streamed puts and `cas get`; `llm` models as `model` objects; an 8 GiB disk whose data partition survives flashes; 1 MiB bulk I/O; program-level `requires` placement so `gpu`/`llm` typed anywhere run on the GPU node; Linux `mounts`. | **Done** 2026-11-01 on QEMU and both VMs: `cas ls` lists the 88 ramdisk objects after the first boot and finds them again on the next (`cas verify` re-hashes all of them); `llm run <url> ...` stores TinyLlama as `tinyllama-1.1b-chat-v1.0.Q8_0.gguf [model,gguf]` and `llm run <name> ...` loads it from the store in 7 s; the file system kept its files across three flashes |
 | **4** | **nginx under `linuxd`** | `FOREIGN_ABI` processes and supervisor endpoints, `linuxd` with the nginx syscall subset, static musl nginx serving a page on the LAN. Section 4.2. | **Done** 2026-10-31 |
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |

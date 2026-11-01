@@ -14,7 +14,7 @@ use alloc::vec::Vec;
 
 use prism_commands::llm::gpu::{Gpu, Launch};
 use prism_commands::llm::http::Stream;
-use prism_commands::llm::model::{self, Model};
+use prism_commands::llm::model::Model;
 use prism_commands::llm::tokenizer::Tokenizer;
 use prism_commands::{Console, cprint};
 use prism_rt::sys;
@@ -146,10 +146,18 @@ fn main(_arg: u64) {
         ["test", ..] => test(&con),
         ["fetch", url, ..] => fetch(&con, url),
         ["run", url, rest @ ..] if !rest.is_empty() => run(&con, url, &rest.join(" ")),
-        ["models", ..] => {
-            cprint!(&con, "cached models live in {} on this node (fs ls {}); `llm run <name> ...` uses them\r\n", model::CACHE_DIR, model::CACHE_DIR);
-            Ok(())
-        }
+        ["models", ..] => prism_commands::llm::cas::list().map(|text| {
+            let mut any = false;
+            for line in text.lines().filter(|l| l.contains("[model")) {
+                any = true;
+                cprint!(&con, "{line}\r\n");
+            }
+            if !any {
+                cprint!(&con, "no model objects in the store; `llm run <url> <prompt>` stores one\r\n");
+            } else {
+                cprint!(&con, "`llm run <name> <prompt>` uses them; `cas ls` shows every object\r\n");
+            }
+        }),
         _ => {
             con.write(USAGE);
             Ok(())

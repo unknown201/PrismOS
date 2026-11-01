@@ -20,7 +20,14 @@ pub const KIND_DIR: u32 = 2;
 const DIRECT: usize = 9; // 32 + 9 * 8 = 104; indirect at 104, double at 112, triple at 120
 const PTRS_PER_BLOCK: u64 = (BLOCK / 8) as u64;
 const DIRENT: usize = 64;
-const NAME_MAX: usize = 56;
+/// An entry holds 56 bytes of name; a longer name (an object's 62-digit digest) sets the
+/// LONG bit in the kind byte and continues into the next 64-byte entry. Directories written
+/// before long names existed read exactly as before.
+const NAME_SHORT: usize = 56;
+pub const NAME_MAX: usize = NAME_SHORT + DIRENT;
+const LONG: u8 = 0x80;
+/// (name, inode, kind, entry index, entries used)
+type DirEntry = (String, u64, u32, usize, usize);
 const MAGIC: &[u8; 8] = b"PRSMFS02";
 /// Blocks kept in memory (write-through, so eviction never loses data).
 const CACHE_BLOCKS: usize = 1024;
@@ -600,6 +607,8 @@ impl Disk {
         Ok(())
     }
 
+    /// Shrink a file to `size`, freeing its data blocks and the index blocks it no longer
+    /// needs at every level (a 1.1 GiB model reaches the triple-indirect tree).
     pub fn truncate(&mut self, _n: u64, ino: &mut Inode, size: u64) -> Result<(), String> {
         if size >= ino.size {
             ino.size = size;
@@ -607,39 +616,59 @@ impl Disk {
         }
         let keep = size.div_ceil(BLOCK as u64);
         let have = ino.size.div_ceil(BLOCK as u64);
+        let (d, p1, p2) = (DIRECT as u64, PTRS_PER_BLOCK, PTRS_PER_BLOCK * PTRS_PER_BLOCK);
         for index in keep..have {
             let block = self.block_at(ino, index)?;
-            if block != 0 {
-                self.set_bit(block, false)?;
-                if index < DIRECT as u64 {
-                    ino.direct[index as usize] = 0;
-                } else if index - (DIRECT as u64) < PTRS_PER_BLOCK {
-                    self.set_ptr(ino.indirect, index - DIRECT as u64, 0)?;
-                } else {
-                    let i = index - DIRECT as u64 - PTRS_PER_BLOCK;
-                    let l1 = self.ptr_at(ino.dindirect, i / PTRS_PER_BLOCK)?;
-                    if l1 != 0 {
-                        self.set_ptr(l1, i % PTRS_PER_BLOCK, 0)?;
-                    }
+            if block == 0 {
+                continue;
+            }
+            self.set_bit(block, false)?;
+            if index < d {
+                ino.direct[index as usize] = 0;
+            } else if index - d < p1 {
+                self.set_ptr(ino.indirect, index - d, 0)?;
+            } else if index - d - p1 < p2 {
+                let i = index - d - p1;
+                let l1 = self.ptr_at(ino.dindirect, i / p1)?;
+                if l1 != 0 {
+                    self.set_ptr(l1, i % p1, 0)?;
+                }
+            } else {
+                let i = index - d - p1 - p2;
+                let l1 = self.ptr_at(ino.tindirect, i / p2)?;
+                let l2 = if l1 != 0 { self.ptr_at(l1, (i / p1) % p1)? } else { 0 };
+                if l2 != 0 {
+                    self.set_ptr(l2, i % p1, 0)?;
                 }
             }
         }
-        if keep <= DIRECT as u64 && ino.indirect != 0 {
+        if keep <= d && ino.indirect != 0 {
             self.set_bit(ino.indirect, false)?;
             ino.indirect = 0;
         }
-        if keep <= DIRECT as u64 + PTRS_PER_BLOCK && ino.dindirect != 0 {
-            for j in 0..PTRS_PER_BLOCK {
-                let l1 = self.ptr_at(ino.dindirect, j)?;
-                if l1 != 0 {
-                    self.set_bit(l1, false)?;
-                }
-            }
-            self.set_bit(ino.dindirect, false)?;
+        if keep <= d + p1 && ino.dindirect != 0 {
+            self.free_tree(ino.dindirect, 1)?;
             ino.dindirect = 0;
+        }
+        if keep <= d + p1 + p2 && ino.tindirect != 0 {
+            self.free_tree(ino.tindirect, 2)?;
+            ino.tindirect = 0;
         }
         ino.size = size;
         Ok(())
+    }
+
+    /// Free an index block and, `depth` levels down, the index blocks it points at.
+    fn free_tree(&mut self, block: u64, depth: u32) -> Result<(), String> {
+        if depth > 0 {
+            for j in 0..PTRS_PER_BLOCK {
+                let child = self.ptr_at(block, j)?;
+                if child != 0 {
+                    self.free_tree(child, depth - 1)?;
+                }
+            }
+        }
+        self.set_bit(block, false)
     }
 
     // --- directories ---------------------------------------------------------------------------
@@ -650,21 +679,37 @@ impl Disk {
         Ok(out)
     }
 
-    /// (name, inode, kind) of every live entry.
-    pub fn dir_list(&mut self, ino: &Inode) -> Result<Vec<(String, u64, u32)>, String> {
+    /// (name, inode, kind, entry index, entries used) of every live entry.
+    fn dir_scan(&mut self, ino: &Inode) -> Result<Vec<DirEntry>, String> {
         let raw = self.dir_entries(ino)?;
+        let chunks = raw.as_chunks::<DIRENT>().0;
         let mut v = Vec::new();
-        for e in raw.as_chunks::<DIRENT>().0 {
+        let mut i = 0;
+        while i < chunks.len() {
+            let e = &chunks[i];
+            let at = i;
+            i += 1;
             let child = u32::from_le_bytes(e[0..4].try_into().unwrap()) as u64;
             if child == 0 {
                 continue;
             }
-            let kind = e[4] as u32;
+            let kind = (e[4] & !LONG) as u32;
             let len = (e[5] as usize).min(NAME_MAX);
-            let name = String::from(core::str::from_utf8(&e[8..8 + len]).unwrap_or("?"));
-            v.push((name, child, kind));
+            let mut name = Vec::from(&e[8..8 + len.min(NAME_SHORT)]);
+            let mut used = 1;
+            if e[4] & LONG != 0 && i < chunks.len() {
+                name.extend_from_slice(&chunks[i][..len.saturating_sub(NAME_SHORT)]);
+                i += 1;
+                used = 2;
+            }
+            v.push((String::from_utf8(name).unwrap_or_else(|_| String::from("?")), child, kind, at, used));
         }
         Ok(v)
+    }
+
+    /// (name, inode, kind) of every live entry.
+    pub fn dir_list(&mut self, ino: &Inode) -> Result<Vec<(String, u64, u32)>, String> {
+        Ok(self.dir_scan(ino)?.into_iter().map(|(n, c, k, _, _)| (n, c, k)).collect())
     }
 
     pub fn dir_count(&mut self, ino: &Inode) -> Result<usize, String> {
@@ -679,33 +724,34 @@ impl Disk {
         if name.len() > NAME_MAX {
             return Err(String::from("name too long"));
         }
+        let slots = if name.len() > NAME_SHORT { 2 } else { 1 };
         let raw = self.dir_entries(dir)?;
-        let slot = raw.as_chunks::<DIRENT>().0.iter().position(|e| u32::from_le_bytes(e[0..4].try_into().unwrap()) == 0);
-        let at = match slot {
-            Some(i) => i * DIRENT,
-            None => raw.len(),
-        };
-        let mut e = [0u8; DIRENT];
+        let chunks = raw.as_chunks::<DIRENT>().0;
+        // The first run of `slots` free entries, else the end. A long name's continuation
+        // entry starts with name bytes, so it never looks free.
+        let free = |i: usize| chunks.get(i).is_some_and(|e| e[0..4] == [0; 4]);
+        let at = (0..chunks.len()).find(|&i| (0..slots).all(|k| free(i + k))).map(|i| i * DIRENT).unwrap_or(raw.len());
+        let mut e = alloc::vec![0u8; DIRENT * slots];
         e[0..4].copy_from_slice(&(child as u32).to_le_bytes());
-        e[4] = kind as u8;
+        e[4] = kind as u8 | if slots == 2 { LONG } else { 0 };
         e[5] = name.len() as u8;
-        e[8..8 + name.len()].copy_from_slice(name.as_bytes());
+        let head = name.len().min(NAME_SHORT);
+        e[8..8 + head].copy_from_slice(&name.as_bytes()[..head]);
+        e[DIRENT..DIRENT + name.len() - head].copy_from_slice(&name.as_bytes()[head..]);
         self.write_data(dir_no, dir, at as u64, &e)?;
         dir.mtime = dir.mtime.max(1);
         self.write_inode(dir_no, dir)
     }
 
     pub fn dir_remove(&mut self, dir_no: u64, dir: &mut Inode, name: &str) -> Result<(), String> {
-        let raw = self.dir_entries(dir)?;
-        for (i, e) in raw.as_chunks::<DIRENT>().0.iter().enumerate() {
-            let child = u32::from_le_bytes(e[0..4].try_into().unwrap());
-            let len = (e[5] as usize).min(NAME_MAX);
-            if child != 0 && &e[8..8 + len] == name.as_bytes() {
-                let zero = [0u8; DIRENT];
-                self.write_data(dir_no, dir, (i * DIRENT) as u64, &zero)?;
-                return self.write_inode(dir_no, dir);
+        let found = self.dir_scan(dir)?.into_iter().find(|(n, ..)| n == name);
+        match found {
+            Some((_, _, _, at, used)) => {
+                let zero = [0u8; 2 * DIRENT];
+                self.write_data(dir_no, dir, (at * DIRENT) as u64, &zero[..used * DIRENT])?;
+                self.write_inode(dir_no, dir)
             }
+            None => Err(String::from("not found")),
         }
-        Err(String::from("not found"))
     }
 }

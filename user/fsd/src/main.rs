@@ -112,7 +112,7 @@ impl Fs {
     fn parent_of(&mut self, path: &str) -> R<(u64, String)> {
         let parts = Self::split(path);
         let Some((last, dirs)) = parts.split_last() else { return Err((EINVAL, "root")) };
-        if last.len() > 55 || *last == ".." {
+        if last.len() > disk::NAME_MAX || *last == ".." {
             return Err((EINVAL, "bad name"));
         }
         let parent_path = dirs.join("/");

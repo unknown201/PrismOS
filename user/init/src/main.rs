@@ -129,6 +129,8 @@ fn main(_arg: u64) {
         Grant(blk_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        // The object store lives on the shared file system.
+        Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "gpud", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
