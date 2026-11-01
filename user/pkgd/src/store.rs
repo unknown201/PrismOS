@@ -309,6 +309,23 @@ impl Store {
                 }
             }
         }
+        // Refs written before aliases had places: a package archive becomes `pkg/<name>`
+        // at `/pkg/<name>.tar`, and anything else without a path is linked under /objects.
+        let old: Vec<(usize, String, String, String)> = st
+            .refs
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.path.is_empty() && !r.name.contains('/') && !r.has_tag("ramdisk") && !r.has_tag("model"))
+            .map(|(i, r)| (i, r.name.clone(), r.tags.clone(), r.digest.clone()))
+            .collect();
+        for (i, name, tags, digest) in old {
+            let is_pkg = tags.split(',').any(|t| matches!(t, "program" | "manifest" | "command" | "service" | "kernel" | "linux" | "ui"));
+            let (alias, path) = if is_pkg { (package_ref(&name), alloc::format!("/pkg/{name}.tar")) } else { (name.clone(), alloc::format!("/objects/{name}")) };
+            if Store::link_path(&path, &digest).is_ok() {
+                st.refs[i].name = alias;
+                st.refs[i].path = path;
+            }
+        }
         // Refs written before paths existed: models get their place under /models.
         let old_models: Vec<(String, String)> = st.refs.iter().filter(|r| r.path.is_empty() && r.installed && r.has_tag("model")).map(|r| (r.name.clone(), r.digest.clone())).collect();
         for (name, digest) in old_models {
@@ -319,6 +336,7 @@ impl Store {
                 r.path = path;
             }
         }
+        let _ = st.save_refs();
         // Leftovers of puts a reboot interrupted.
         if let Ok(entries) = readdir(TMP) {
             for (_, _, name) in entries {
