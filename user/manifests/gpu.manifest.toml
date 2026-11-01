@@ -1,4 +1,4 @@
 [program]
 name = "gpu"
 kind = "command"
-services = ["gpu"]
+services = ["gpu", "fs"]

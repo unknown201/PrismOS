@@ -65,6 +65,11 @@ impl Dma {
     pub fn pages(&self) -> usize {
         self.len / 4096
     }
+
+    /// The frame capability, for handing the memory to another process over IPC.
+    pub fn cap(&self) -> CapSlot {
+        self.cap
+    }
 }
 
 impl Drop for Dma {

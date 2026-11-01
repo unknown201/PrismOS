@@ -338,6 +338,8 @@ pub struct Rm {
     pub compute_ready: bool,
     pub root: Option<(Dma, u64)>,
     pub qmd: Option<(Dma, u64)>,
+    /// Kernels loaded so far (code in VRAM).
+    pub kernels: Vec<crate::compute::Kernel>,
 }
 
 /// Bring the RM objects and the compute channel up, then run the semaphore round trip.
@@ -403,7 +405,7 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
     chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
     chan.vmm.flush(&bar0)?;
 
-    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None };
+    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, kernels: Vec::new() };
     rm.semaphore_test(g)?;
     g.note(alloc::format!("G3 up after {} ms; VRAM used {:#x}, {} page tables", (sys::uptime_us() - t0) / 1000, rm.vram.used(), rm.chan.vmm.tables()));
     rm.log = g.log[log_start..].into();

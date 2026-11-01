@@ -605,6 +605,24 @@ later) do, in stages that each show something on the console:
   `vadd` (1024 floats) complete in about 10 µs each with every result checked by the CPU.
   Output buffers are in system memory, so BAR1 is still not needed; kernels that want local
   memory (a stack) are refused until the SLM area is set up.
+- **G4b Images from the card (done 2026-11-01).** Two visible milestones on the G4 launcher
+  (Josh's suggestion): `gpu render rt` ray-traces a scene (`gpu/kernels/render.cu`: four
+  spheres over a checkerboard, point light with shadows, mirror bounces, 2x2 supersampling)
+  and `gpu render tri` rasterises random triangles with a 64-bit depth buffer in VRAM
+  (`atomicMin` of depth and colour per pixel) at 1 000 to 1 000 000 triangles as a
+  benchmark. `gpud` answers `gpu::RENDER` with the pixel frame itself (BGRX, rows
+  bottom-up: a 32-bit BMP pixel array) as a Frame capability; the `gpu` command maps it,
+  writes a BMP header and hands the frame to `fsd` with the new `fs::WRITE_FRAME`, so the
+  image lands in `/www/<name>.bmp` and nginx serves it at `/data/<name>.bmp`
+  (`docs/images/gpu-raytrace.png`, `docs/images/gpu-triangles.png`). On the RTX 2060 a
+  1024x768 frame ray-traces in 0.44 ms (1.8 Gpixel/s) and a million triangles rasterise in
+  79 ms (12.6 Mtri/s, one thread per triangle over its bounding box). The image path
+  exposed the file system's cost: a 3 MB file took 45 s through 488-byte writes, so `blkd`
+  gained `blk::WRITE_FRAME` (up to 128 sectors per virtio request from a Frame), `fsd`
+  gathers whole-block runs into 64 KiB bulk writes and writes metadata and partial blocks
+  back once per request (`Disk::flush`, called inside each operation before its reply is
+  built, because the flush's own IPC shares the thread's buffer with the reply); the same
+  file now takes 45 ms.
 - **G5 Inference.** A Rust GGUF loader, tokenizer and sampler in `gpud`'s client (`infer`),
   CUDA C kernels for dequantised matrix-vector products, RMSNorm, RoPE, attention and SiLU,
   compiled offline; a 1B model answers a prompt from the PrismOS console with tokens per
@@ -887,6 +905,7 @@ near-term milestones.
 | **5d-2** | GSP boot | Falcon loads, FWSEC-FRTS, WPR2, booter on SEC2, GSP-RM up with command and message queues; the card names itself from inside PrismOS. | **Done** 2026-11-01 on the RTX 2060: `gpu boot` reaches `GSP_INIT_DONE` in 1.2 s and `GET_GSP_STATIC_INFO` says "NVIDIA GeForce RTX 2060 (TU106-A)" |
 | **5d-3** | RM objects and a channel | Client/device/subdevice, VRAM and sysmem objects, VA space, GPFIFO channel with `TURING_COMPUTE_A`, semaphore round trip. | **Done** 2026-11-01 on the RTX 2060: `gpu chan` builds the GR golden context, schedules a compute channel and completes the host/compute semaphore round trip in 114 ms (BAR1 deferred: VRAM is reached through PRAMIN) |
 | **5d-4** | First compute kernel | `nvcc`-built `sm_75` cubin launched through a QMD, results checked by the CPU. | **Done** 2026-11-01 on the RTX 2060: `gpu run` launches `fill` and `vadd` from `cuda/hello.cubin`, every value correct, about 10 µs per launch |
+| **5d-4b** | Images from the card | A GPU ray tracer and a triangle rasteriser benchmark whose images nginx serves; bulk file writes. | **Done** 2026-11-01: `gpu render rt|tri` writes BMPs to `/www` served at `/data/<name>.bmp`; 1024x768 ray trace 0.44 ms, 1 M triangles 79 ms; file writes 1000x faster through `WRITE_FRAME` |
 | **5d-5** | Inference on the card | GGUF loader, tokenizer, CUDA C kernels for a llama-family model; a prompt answered from the console with tokens per second. | Planned |
 | **5c** | Hardware pass-through proper | IOMMU driver, DACs, `devmgr`, device-scoped grants replacing the development-mode exception. | Planned |
 | **6** | Advanced hardening | Revocation trees, deduplication, CET/CFI, Kani proofs. | Planned |

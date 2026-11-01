@@ -8,14 +8,15 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt::Write;
 
-use prism_abi::{gpu, slots};
+use prism_abi::{Rights, fs, gpu, slots};
 use prism_commands::{Console, Out, cprint};
-use prism_rt::ipc;
+use prism_rt::{cap, ipc, mem};
 
 prism_rt::entry!(main);
 
 const GPUD: prism_abi::CapSlot = slots::ARG7;
-const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot | chan | run\r\n";
+const FSD: prism_abi::CapSlot = slots::ARG6;
+const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot | chan | run | render rt|tri [<w> <h> [<param>]] [<name>]\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
     let mut b = [0u8; 256];
@@ -89,10 +90,107 @@ fn bios(con: &Console, label: u64) {
     }
 }
 
+/// Ask gpud for an image and write it as a 32-bit BMP to /www/<name>.bmp on the shared
+/// file system (nginx serves it at /data/<name>.bmp).
+fn render(con: &Console, scene: &str, rest: &[&str]) {
+    let (scene_id, default_param) = match scene {
+        "rt" => (gpu::SCENE_RAYTRACE, 0u64),
+        "tri" => (gpu::SCENE_TRIANGLES, 100_000u64),
+        _ => {
+            con.write(USAGE);
+            return;
+        }
+    };
+    let num = |i: usize, d: u64| rest.get(i).and_then(|s| s.parse::<u64>().ok()).unwrap_or(d);
+    let (w, h) = (num(0, 1024), num(1, 768));
+    let param = num(2, default_param);
+    let name = rest.iter().find(|s| s.parse::<u64>().is_err()).copied().unwrap_or(scene);
+    let t0 = prism_rt::sys::uptime_us();
+    let r = match ipc::Message::new(gpu::RENDER).word(scene_id).word(w).word(h).word(param).call(GPUD) {
+        Ok(r) => r,
+        Err(e) => {
+            cprint!(con, "gpud: {e:?}\r\n");
+            return;
+        }
+    };
+    if r.label() != 0 {
+        cprint!(con, "gpu render: {}\r\n", errtext(&r));
+        return;
+    }
+    let (bytes, w, h) = (r.word(0) as usize, r.word(1) as u32, r.word(2) as u32);
+    let mut rep = [0u8; gpu::MAX_BYTES];
+    let n = r.bytes_at(3, &mut rep);
+    let Some(&frame) = r.caps().first() else {
+        cprint!(con, "gpu render: no image frame in the reply\r\n");
+        return;
+    };
+    con.write(&core::str::from_utf8(&rep[..n]).unwrap_or("?").replace('\n', "\r\n"));
+    let render_us = prism_rt::sys::uptime_us() - t0;
+    let pages = (bytes as u64).div_ceil(4096);
+    let va = match mem::map_frame(frame, pages, Rights::READ) {
+        Ok(va) => va,
+        Err(e) => {
+            cprint!(con, "gpu render: map image: {e:?}\r\n");
+            return;
+        }
+    };
+    // SAFETY: pages read-only pages mapped at va for the life of this process.
+    let pixels = unsafe { core::slice::from_raw_parts(va as *const u8, bytes) };
+    let path = alloc::format!("/www/{name}.bmp");
+    let mut header = [0u8; 54];
+    let total = 54 + bytes as u32;
+    header[0] = b'B';
+    header[1] = b'M';
+    header[2..6].copy_from_slice(&total.to_le_bytes());
+    header[10..14].copy_from_slice(&54u32.to_le_bytes());
+    header[14..18].copy_from_slice(&40u32.to_le_bytes());
+    header[18..22].copy_from_slice(&w.to_le_bytes());
+    header[22..26].copy_from_slice(&h.to_le_bytes());
+    header[26..28].copy_from_slice(&1u16.to_le_bytes());
+    header[28..30].copy_from_slice(&32u16.to_le_bytes());
+    header[34..38].copy_from_slice(&(bytes as u32).to_le_bytes());
+    header[38..42].copy_from_slice(&2835u32.to_le_bytes());
+    header[42..46].copy_from_slice(&2835u32.to_le_bytes());
+    let t1 = prism_rt::sys::uptime_us();
+    let ok = (|| -> Result<(), String> {
+        let _ = ipc::Message::new(fs::MKDIR).bytes(b"/www").call(FSD);
+        let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("open {path}: {}", errtext(&r)));
+        }
+        let ino = r.word(0);
+        let r = ipc::Message::new(fs::WRITE).word(ino).word(0).bytes(&header).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("write {path}: {}", errtext(&r)));
+        }
+        // The pixels go as the frame itself: fsd maps it and writes it in whole blocks.
+        let r = ipc::Message::new(fs::WRITE_FRAME).word(ino).word(54).word(bytes as u64).cap(frame).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("write {path} pixels: {}", errtext(&r)));
+        }
+        let _ = pixels;
+        Ok(())
+    })();
+    let _ = mem::unmap_from(0, va, pages);
+    let _ = cap::delete(frame);
+    match ok {
+        Ok(()) => cprint!(con, "{w}x{h} image: render {} ms, wrote {} bytes to {path} in {} ms (nginx: /data/{name}.bmp)\r\n", render_us / 1000, total, (prism_rt::sys::uptime_us() - t1) / 1000),
+        Err(e) => cprint!(con, "gpu render: {e}\r\n"),
+    }
+}
+
 fn main(_arg: u64) {
     let con = Console::new();
     let args = prism_commands::args();
     let mut it = args.split_whitespace();
+    let all: alloc::vec::Vec<&str> = args.split_whitespace().collect();
+    if all.first() == Some(&"render") {
+        match all.get(1) {
+            Some(scene) => render(&con, scene, &all[2..]),
+            None => con.write(USAGE),
+        }
+        return;
+    }
     match (it.next(), it.next(), it.next()) {
         (None, _, _) | (Some("info"), _, _) => info(&con),
         (Some("rd"), Some(o), _) => match parse_hex(o) {

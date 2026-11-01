@@ -15,6 +15,7 @@ use prism_rt::ipc;
 prism_rt::entry!(main);
 
 const FSD: prism_abi::CapSlot = slots::ARG6;
+// (bulk writes use fs::WRITE_FRAME with a Frame cap; see `gpu render`)
 const USAGE: &str = "usage: fs ls [path] | cat <path> | write <path> <text> | append <path> <text> | mkdir <path> | rm [-r] <path> | mv <from> <to> | info\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {

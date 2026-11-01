@@ -611,6 +611,11 @@ pub mod blk {
     pub const READ: u64 = 2;
     /// Request: data[0] = lba, data[1] = partition, 512 bytes from data[2]. Reply 0 ok.
     pub const WRITE: u64 = 3;
+    /// Bulk write: data[0] = lba, data[1] = partition, data[2] = sectors (at most
+    /// MAX_FRAME_SECTORS), cap[0] = a Frame holding them from offset 0. Reply 0 ok. blkd
+    /// drops its copy of the cap.
+    pub const WRITE_FRAME: u64 = 4;
+    pub const MAX_FRAME_SECTORS: usize = 128;
     pub const SECTOR: usize = 512;
     pub const PART_STORE: u64 = 0;
     /// The EFI system partition, for kernel updates (`pkgd` only).
@@ -652,6 +657,9 @@ pub mod fs {
     pub const INFO: u64 = 10;
     /// Request: data[0] = inode. Reply as STAT.
     pub const FSTAT: u64 = 11;
+    /// Bulk write: request data[0] = inode, data[1] = offset (u64::MAX = append), data[2] =
+    /// bytes, cap[0] = a Frame holding them. Reply as WRITE. fsd drops its copy of the cap.
+    pub const WRITE_FRAME: u64 = 12;
     pub const KIND_FILE: u64 = 1;
     pub const KIND_DIR: u64 = 2;
     pub const OPEN_CREATE: u64 = 1;
@@ -689,6 +697,14 @@ pub mod gpu {
     /// and bringing the channel up first if needed) and check the results. Same paging; a
     /// request at offset 0 runs again, later offsets page the last report.
     pub const RUN: u64 = 8;
+    /// Render an image on the card. Request: data[0] = scene (SCENE_*), data[1] = width,
+    /// data[2] = height, data[3] = scene parameter (frame number, or the largest triangle
+    /// count). Reply label 0: a Frame cap holding the pixels (BGRX, rows bottom-up: a 32-bit
+    /// BMP pixel array), data[0] = bytes, data[1] = width, data[2] = height, bytes from
+    /// data[3] = the report (timings). Label 1: bytes = error.
+    pub const RENDER: u64 = 9;
+    pub const SCENE_RAYTRACE: u64 = 0;
+    pub const SCENE_TRIANGLES: u64 = 1;
     pub const MAX_BYTES: usize = 400;
 }
 

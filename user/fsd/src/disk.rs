@@ -4,7 +4,10 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, blk};
-use prism_rt::ipc;
+use prism_rt::{ipc, mem};
+
+/// Whole blocks per bulk write to blkd (64 KiB).
+const BOUNCE_BLOCKS: usize = blk::MAX_FRAME_SECTORS / SECTORS_PER_BLOCK as usize;
 
 pub const BLOCK: usize = 4096;
 const SECTORS_PER_BLOCK: u64 = (BLOCK / blk::SECTOR) as u64;
@@ -79,6 +82,11 @@ pub struct Disk {
     cache: Vec<(u64, Vec<u8>)>,
     cache_next: usize,
     free_cache: Option<u64>,
+    /// Bounce frame for bulk writes: (cap, mapped address).
+    bounce: Option<(CapSlot, u64)>,
+    /// Blocks written since the last `flush` (metadata and partial data blocks): they
+    /// reach the disk once per request instead of once per update.
+    dirty: Vec<(u64, Vec<u8>)>,
 }
 
 impl Disk {
@@ -101,12 +109,79 @@ impl Disk {
             cache: Vec::new(),
             cache_next: 0,
             free_cache: None,
+            bounce: mem::alloc_mapped((BOUNCE_BLOCKS * BLOCK) as u64 / 4096).ok(),
+            dirty: Vec::new(),
         })
+    }
+
+    /// Write every dirty block, consecutive runs in one request each.
+    pub fn flush(&mut self) -> Result<(), String> {
+        if self.dirty.is_empty() {
+            return Ok(());
+        }
+        let mut dirty = core::mem::take(&mut self.dirty);
+        dirty.sort_by_key(|(n, _)| *n);
+        let mut i = 0;
+        while i < dirty.len() {
+            let start = dirty[i].0;
+            let mut run = Vec::with_capacity(BLOCK * 4);
+            let mut j = i;
+            while j < dirty.len() && dirty[j].0 == start + (j - i) as u64 && j - i < BOUNCE_BLOCKS {
+                run.extend_from_slice(&dirty[j].1);
+                j += 1;
+            }
+            if let Err(e) = self.write_blocks(start, &run) {
+                // Keep what did not reach the disk for the next flush.
+                self.dirty.extend(dirty.drain(i..));
+                return Err(e);
+            }
+            i = j;
+        }
+        Ok(())
+    }
+
+    /// Write `count` consecutive whole blocks from `n` in one request to blkd.
+    fn write_blocks(&mut self, n: u64, data: &[u8]) -> Result<(), String> {
+        let count = data.len() / BLOCK;
+        // Anything queued for these blocks (the zero fill of a fresh allocation) is
+        // superseded by this write.
+        self.dirty.retain(|(k, _)| *k < n || *k >= n + count as u64);
+        let Some((cap, va)) = self.bounce else {
+            for i in 0..count {
+                self.write_block_now(n + i as u64, &data[i * BLOCK..(i + 1) * BLOCK])?;
+            }
+            return Ok(());
+        };
+        // SAFETY: the bounce frame is BOUNCE_BLOCKS blocks, mapped read-write at va.
+        let bounce = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BOUNCE_BLOCKS * BLOCK) };
+        bounce[..data.len()].copy_from_slice(data);
+        let r = ipc::Message::new(blk::WRITE_FRAME)
+            .word(n * SECTORS_PER_BLOCK)
+            .word(blk::PART_DATA)
+            .word((count as u64) * SECTORS_PER_BLOCK)
+            .cap(cap)
+            .call(self.blk)
+            .map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("write blocks {n}+{count} failed"));
+        }
+        for i in 0..count {
+            let d = &data[i * BLOCK..(i + 1) * BLOCK];
+            if let Some((_, c)) = self.cache.iter_mut().find(|(k, _)| *k == n + i as u64) {
+                c.copy_from_slice(d);
+            } else {
+                self.insert_cache(n + i as u64, d.to_vec());
+            }
+        }
+        Ok(())
     }
 
     // --- raw blocks ------------------------------------------------------------------------
 
     fn read_block(&mut self, n: u64) -> Result<Vec<u8>, String> {
+        if let Some((_, d)) = self.dirty.iter().find(|(k, _)| *k == n) {
+            return Ok(d.clone());
+        }
         if let Some((_, d)) = self.cache.iter().find(|(k, _)| *k == n) {
             return Ok(d.clone());
         }
@@ -125,7 +200,20 @@ impl Disk {
         Ok(data)
     }
 
+    /// Record a block to write at the next `flush`.
     fn write_block(&mut self, n: u64, data: &[u8]) -> Result<(), String> {
+        if let Some((_, d)) = self.dirty.iter_mut().find(|(k, _)| *k == n) {
+            d.copy_from_slice(data);
+        } else {
+            self.dirty.push((n, data.to_vec()));
+        }
+        if let Some((_, d)) = self.cache.iter_mut().find(|(k, _)| *k == n) {
+            d.copy_from_slice(data);
+        }
+        Ok(())
+    }
+
+    fn write_block_now(&mut self, n: u64, data: &[u8]) -> Result<(), String> {
         for s in 0..SECTORS_PER_BLOCK as usize {
             let r = ipc::Message::new(blk::WRITE)
                 .word(n * SECTORS_PER_BLOCK + s as u64)
@@ -385,9 +473,25 @@ impl Disk {
             let (bi, bo) = (pos / BLOCK as u64, (pos % BLOCK as u64) as usize);
             let k = (BLOCK - bo).min(data.len() - done);
             let block = self.ensure_block(ino, bi)?;
-            let mut b = self.read_block(block)?;
-            b[bo..bo + k].copy_from_slice(&data[done..done + k]);
-            self.write_block(block, &b)?;
+            if k == BLOCK {
+                // Whole blocks: gather the run that lands in consecutive disk blocks and
+                // write it in one request.
+                let mut run = 1usize;
+                while run < BOUNCE_BLOCKS && done + (run + 1) * BLOCK <= data.len() {
+                    let next = self.ensure_block(ino, bi + run as u64)?;
+                    if next != block + run as u64 {
+                        break;
+                    }
+                    run += 1;
+                }
+                self.write_blocks(block, &data[done..done + run * BLOCK])?;
+                done += run * BLOCK;
+                continue;
+            } else {
+                let mut b = self.read_block(block)?;
+                b[bo..bo + k].copy_from_slice(&data[done..done + k]);
+                self.write_block(block, &b)?;
+            }
             done += k;
         }
         if off + data.len() as u64 > ino.size {

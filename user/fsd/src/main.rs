@@ -18,8 +18,8 @@ mod disk;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, fs, slots};
-use prism_rt::{dprintln, ipc, sys};
+use prism_abi::{CapSlot, Rights, fs, slots};
+use prism_rt::{cap, dprintln, ipc, mem, sys};
 
 use disk::{Disk, Inode, KIND_DIR, KIND_FILE};
 
@@ -281,6 +281,18 @@ impl Fs {
     }
 }
 
+/// Write the operation's dirty blocks to the disk before its reply is built: the flush
+/// talks to blkd through the same IPC buffer a reply would occupy.
+fn flushed<T>(f: &mut Fs, r: R<T>) -> R<T> {
+    match f.d.flush() {
+        Ok(()) => r,
+        Err(e) => {
+            dprintln!("fsd: flush: {e}");
+            Err((EIO, "flush"))
+        }
+    }
+}
+
 fn err(e: (u64, &str)) -> ipc::Message<'static> {
     ipc::Message::new(e.0).bytes(e.1.as_bytes())
 }
@@ -306,7 +318,8 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 let flags = msg.word(0);
                 let n = msg.bytes_at(1, &mut scratch);
                 let path = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
-                match f.open(flags, &path) {
+                let r = f.open(flags, &path);
+                match flushed(f, r) {
                     Ok((ino, size)) => ipc::Message::new(0).word(ino).word(size),
                     Err(e) => err(e),
                 }
@@ -323,19 +336,52 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 let (ino, off) = (msg.word(0), msg.word(1));
                 let n = msg.bytes_at(2, &mut scratch);
                 let data = scratch[..n].to_vec();
-                match f.write(ino, off, &data) {
+                let r = f.write(ino, off, &data);
+                match flushed(f, r) {
                     Ok((k, size)) => ipc::Message::new(0).word(k as u64).word(size),
                     Err(e) => err(e),
                 }
             }
-            fs::TRUNCATE => match f.truncate(msg.word(0), msg.word(1)) {
-                Ok(()) => ipc::Message::new(0),
-                Err(e) => err(e),
-            },
+            fs::WRITE_FRAME => {
+                let (ino, off, len) = (msg.word(0), msg.word(1), msg.word(2) as usize);
+                match msg.caps().first().copied() {
+                    Some(frame) => {
+                        let r = match mem::frame_info(frame) {
+                            Ok((_, pages)) if (pages * 4096) as usize >= len => match mem::map_frame(frame, pages, Rights::READ) {
+                                Ok(va) => {
+                                    // SAFETY: pages read-only pages mapped at va until unmapped below.
+                                    let data = unsafe { core::slice::from_raw_parts(va as *const u8, len) };
+                                    let r = f.write(ino, off, data);
+                                    let r = flushed(f, r);
+                                    let _ = mem::unmap_from(0, va, pages);
+                                    r
+                                }
+                                Err(_) => Err((EIO, "map frame")),
+                            },
+                            Ok(_) => Err((EINVAL, "frame smaller than the length")),
+                            Err(_) => Err((EINVAL, "not a frame")),
+                        };
+                        let _ = cap::delete(frame);
+                        match r {
+                            Ok((k, size)) => ipc::Message::new(0).word(k as u64).word(size),
+                            Err(e) => err(e),
+                        }
+                    }
+                    None => err((EINVAL, "no frame")),
+                }
+            }
+            fs::TRUNCATE => {
+                let r = f.truncate(msg.word(0), msg.word(1));
+                match flushed(f, r) {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => err(e),
+                }
+            }
             fs::MKDIR => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let path = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
-                match f.mkdir(&path) {
+                let r = f.mkdir(&path);
+                match flushed(f, r) {
                     Ok(()) => ipc::Message::new(0),
                     Err(e) => err(e),
                 }
@@ -344,7 +390,8 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 let rmdir = msg.word(0) != 0;
                 let n = msg.bytes_at(1, &mut scratch);
                 let path = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
-                match f.unlink(&path, rmdir) {
+                let r = f.unlink(&path, rmdir);
+                match flushed(f, r) {
                     Ok(()) => ipc::Message::new(0),
                     Err(e) => err(e),
                 }
@@ -353,7 +400,8 @@ fn serve(f: &mut Fs, ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let both = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
                 let (from, to) = both.split_once('\0').unwrap_or((&both, ""));
-                match f.rename(from, to) {
+                let r = f.rename(from, to);
+                match flushed(f, r) {
                     Ok(()) => ipc::Message::new(0),
                     Err(e) => err(e),
                 }

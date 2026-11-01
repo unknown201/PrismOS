@@ -19,6 +19,7 @@ mod falcon;
 mod fw;
 mod gsp;
 mod mmu;
+mod render;
 mod rm;
 mod rom;
 
@@ -86,6 +87,8 @@ struct Gpu {
     rm: Option<chan::Rm>,
     chan_report: String,
     run_report: String,
+    /// The last rendered image (its frame is shared with the client that asked).
+    image: Option<render::Image>,
 }
 
 fn chip_name(chipset: u32) -> &'static str {
@@ -200,7 +203,7 @@ fn probe() -> Result<Gpu, String> {
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
     let fw = fw::load(&rom, &bar0, chipset);
-    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new(), rm: None, chan_report: String::new(), run_report: String::new() })
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new(), rm: None, chan_report: String::new(), run_report: String::new(), image: None })
 }
 
 fn main(_arg: u64) {
@@ -236,6 +239,32 @@ fn serve_none(ep: CapSlot, why: &str) -> ! {
     let _ = ipc::recv(ep).expect("recv");
     loop {
         let _ = ipc::Message::new(1).bytes(why.as_bytes()).reply_recv(ep).expect("reply_recv");
+    }
+}
+
+/// Boot GSP-RM and bring the compute channel up if that has not happened yet.
+fn ensure_channel(g: &mut Gpu) {
+    if g.boot_report.is_empty() {
+        let bdf = ((g.dev.bus as u32) << 8) | ((g.dev.slot as u32) << 3) | g.dev.func as u32;
+        let (gsp, report) = gsp::boot(g.bar0, &g.bars, bdf, g.vram, &g.fw);
+        g.gsp = gsp;
+        g.boot_report = report;
+    }
+    if g.chan_report.is_empty() {
+        g.chan_report = match g.gsp.as_mut() {
+            Some(gsp) if gsp.booted => match chan::bring_up(gsp) {
+                Ok(rm) => {
+                    let log = rm.log.clone();
+                    g.rm = Some(rm);
+                    log
+                }
+                Err(e) => {
+                    dprintln!("gpud: G3 FAILED: {e}");
+                    alloc::format!("{}G3 FAILED: {e}\n", gsp.log)
+                }
+            },
+            _ => String::from("GSP-RM is not running (see gpu boot)\n"),
+        };
     }
 }
 
@@ -282,6 +311,36 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     ipc::Message::new(0).word(g.bar0.rd32(off as u32) as u64)
                 } else {
                     ipc::Message::new(1).bytes(b"offset outside BAR0")
+                }
+            }
+            gpu::RENDER => {
+                ensure_channel(&mut g);
+                let (scene, w, h, param) = (msg.word(0), msg.word(1).clamp(16, 4096) as u32, msg.word(2).clamp(16, 4096) as u32, msg.word(3) as u32);
+                let result = match (g.gsp.as_mut(), g.rm.as_mut()) {
+                    (Some(gsp), Some(rm)) => match scene {
+                        gpu::SCENE_RAYTRACE => render::raytrace(gsp, rm, w, h, param),
+                        gpu::SCENE_TRIANGLES => render::triangles(gsp, rm, w, h, param),
+                        _ => Err(String::from("unknown scene")),
+                    },
+                    _ => Err(String::from("no compute channel (see gpu chan)")),
+                };
+                match result {
+                    Ok(image) => {
+                        g.image = Some(image);
+                        let image = g.image.as_ref().unwrap();
+                        // The reply carries the summary line; the whole log is on the console.
+                        let report = image.report.lines().last().unwrap_or("").as_bytes();
+                        ipc::Message::new(0)
+                            .word(image.pixels.len as u64)
+                            .word(image.width as u64)
+                            .word(image.height as u64)
+                            .bytes(&report[..report.len().min(gpu::MAX_BYTES)])
+                            .cap(image.pixels.cap())
+                    }
+                    Err(e) => {
+                        dprintln!("gpud: render: {e}");
+                        ipc::Message::new(1).bytes(e.as_bytes())
+                    }
                 }
             }
             gpu::BIOS | gpu::FIRMWARE | gpu::BOOT | gpu::CHANNEL | gpu::RUN => {

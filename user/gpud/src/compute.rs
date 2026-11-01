@@ -149,6 +149,9 @@ impl Rm {
     /// parameter, in declaration order). Returns the launch-to-completion time in µs.
     pub fn launch(&mut self, g: &mut Gsp, k: &Kernel, grid: [u32; 3], block: [u32; 3], params: &[&[u8]]) -> Result<u64, String> {
         self.compute_init(g)?;
+        if grid.contains(&0) || block.contains(&0) || block.iter().product::<u32>() > 1024 {
+            return Err(alloc::format!("kernel {}: grid {grid:?} block {block:?} out of range", k.name));
+        }
         if k.slm != 0 || k.crs != 0 {
             return Err(alloc::format!("kernel {} needs local memory (slm {} crs {}), not set up yet", k.name, k.slm, k.crs));
         }

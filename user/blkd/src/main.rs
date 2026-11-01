@@ -10,8 +10,8 @@ extern crate alloc;
 
 use alloc::string::String;
 
-use prism_abi::{CapSlot, blk, slots};
-use prism_rt::{dprintln, ipc};
+use prism_abi::{CapSlot, Rights, blk, slots};
+use prism_rt::{cap, dprintln, ipc, mem};
 use prism_virtio::{BLK_IDS, Buf, DmaBuf, Transport, Virtqueue};
 
 prism_rt::entry!(main);
@@ -22,7 +22,8 @@ const REQ_OUT: u32 = 1;
 const SECTOR: usize = 512;
 const STORE_NAME: &str = "prism-store";
 /// Sectors per request through the queue (the IPC path moves one at a time).
-const MAX_SECTORS: usize = 8;
+/// Sectors per virtio request: the request buffer holds a 512-byte header plus this many.
+const MAX_SECTORS: usize = blk::MAX_FRAME_SECTORS;
 
 struct Disk {
     t: Transport,
@@ -155,7 +156,7 @@ fn main(_arg: u64) {
         serve_none(slots::ARG0);
     };
     t.driver_ok();
-    let req = DmaBuf::new(2).expect("request buffer");
+    let req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer");
     let mut disk = Disk {
         t,
         q,
@@ -223,6 +224,47 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         Ok(()) => ipc::Message::new(0).bytes(&sector),
                         Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                     }
+                }
+            }
+            blk::WRITE_FRAME => {
+                let (lba, sectors) = (msg.word(0), msg.word(2) as usize);
+                let (start, len) = disk.partition(msg.word(1));
+                let frame = msg.caps().first().copied();
+                let r = match frame {
+                    Some(frame) => {
+                        if len == 0 || sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba + sectors as u64 > len {
+                            Err(String::from("out of range"))
+                        } else {
+                            match mem::frame_info(frame) {
+                                Ok((_, pages)) if (pages * 4096) as usize >= sectors * SECTOR => match mem::map_frame(frame, pages, Rights::READ) {
+                                    Ok(va) => {
+                                        // SAFETY: pages read-only pages mapped at va until unmapped below.
+                                        let data = unsafe { core::slice::from_raw_parts(va as *const u8, sectors * SECTOR) };
+                                        let mut r = Ok(());
+                                        for (i, chunk) in data.chunks(MAX_SECTORS * SECTOR).enumerate() {
+                                            r = disk.write(start + lba + (i * MAX_SECTORS) as u64, chunk);
+                                            if r.is_err() {
+                                                break;
+                                            }
+                                        }
+                                        let _ = mem::unmap_from(0, va, pages);
+                                        r
+                                    }
+                                    Err(_) => Err(String::from("map frame")),
+                                },
+                                Ok(_) => Err(String::from("frame too small")),
+                                Err(_) => Err(String::from("not a frame")),
+                            }
+                        }
+                    }
+                    None => Err(String::from("no frame")),
+                };
+                if let Some(frame) = frame {
+                    let _ = cap::delete(frame);
+                }
+                match r {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             blk::WRITE => {
