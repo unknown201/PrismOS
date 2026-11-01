@@ -420,15 +420,28 @@ fn hex(bytes: &[u8]) -> String {
 fn install(name: &str) -> Result<String, String> {
     let entries = refresh_index()?;
     let e = entries.iter().find(|e| e.name == name).ok_or_else(|| alloc::format!("{name}: not in the repository"))?.clone();
+    let (data, digest) = fetch(&e)?;
+    apply(&e, data, &digest)
+}
+
+/// Download and verify a package: (archive, digest).
+fn fetch(e: &IndexEntry) -> Result<(Vec<u8>, String), String> {
     let (ip, port) = STATE.lock().repo.ok_or("no repository")?;
     let data = http_get(ip, port, &ipv4_str(ip), &alloc::format!("/{}", e.file))?;
     if data.len() as u64 != e.size {
-        return Err(alloc::format!("{name}: size {} does not match the index ({})", data.len(), e.size));
+        return Err(alloc::format!("{}: size {} does not match the index ({})", e.name, data.len(), e.size));
     }
     let digest = hex(blake3::hash(&data).as_bytes());
     if digest != e.digest {
-        return Err(alloc::format!("{name}: BLAKE3 mismatch (got {}.., index {}..)", &digest[..12], &e.digest[..12]));
+        return Err(alloc::format!("{}: BLAKE3 mismatch (got {}.., index {}..)", e.name, &digest[..12], &e.digest[..12]));
     }
+    Ok((data, digest))
+}
+
+/// Put a verified package to work: into the store and the installed list, a kernel onto
+/// the ESP, a service restarted in place by init.
+fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> {
+    let name = e.name.as_str();
     let files = unpack(&data);
     if files.is_empty() {
         return Err(alloc::format!("{name}: archive has no files"));
@@ -440,15 +453,15 @@ fn install(name: &str) -> Result<String, String> {
         dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
         let mut st = STATE.lock();
         if let Some(store) = st.store.as_mut() {
-            let _ = store.put(&e.name, &e.version, &e.kind, &digest, &data);
+            let _ = store.put(&e.name, &e.version, &e.kind, digest, &data);
         }
         st.installed.retain(|i| i.name != name);
-        st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: digest.clone(), files: Vec::new() });
+        st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: String::from(digest), files: Vec::new() });
         return Ok(alloc::format!("{} {} {} (written to the ESP; `svc reboot` to boot it)", e.name, e.version, digest));
     }
     let mut st = STATE.lock();
     let persisted = match st.store.as_mut() {
-        Some(store) => match store.put(&e.name, &e.version, &e.kind, &digest, &data) {
+        Some(store) => match store.put(&e.name, &e.version, &e.kind, digest, &data) {
             Ok(true) => "object already in the store, ref updated",
             Ok(false) => "stored",
             Err(err) => {
@@ -463,7 +476,7 @@ fn install(name: &str) -> Result<String, String> {
         name: e.name.clone(),
         version: e.version.clone(),
         kind: e.kind.clone(),
-        digest: digest.clone(),
+        digest: String::from(digest),
         files,
     });
     dprintln!("pkgd: installed {} {} ({} bytes, {}.., {persisted})", e.name, e.version, data.len(), &digest[..12]);
@@ -534,33 +547,58 @@ extern "C" fn self_restart_thread(_: u64) -> ! {
 /// which count as installed at the ramdisk's build (`build.txt`). After `cargo xtask
 /// publish`, `pkg update @all` is how the nodes move on without a flash.
 fn update_all() -> Result<String, String> {
-    let mut entries = refresh_index()?;
-    // pkgd last: its own update restarts it.
-    entries.sort_by_key(|e| e.name == "pkgd");
+    let entries = refresh_index()?;
     let (installed, build): (Vec<(String, String)>, String) = {
         let st = STATE.lock();
         (st.installed.iter().map(|i| (i.name.clone(), i.digest.clone())).collect(), st.ramdisk_build.clone())
     };
-    let mut out = String::new();
-    let (mut updated, mut current) = (0, 0);
-    for e in &entries {
-        let stale = match installed.iter().find(|(n, _)| *n == e.name) {
+    let total = entries.len();
+    let stale: Vec<IndexEntry> = entries
+        .into_iter()
+        .filter(|e| match installed.iter().find(|(n, _)| *n == e.name) {
             Some((_, digest)) => *digest != e.digest,
             None => !build.is_empty() && !e.version.ends_with(&alloc::format!("-{build}")),
-        };
-        if stale {
-            match install(&e.name) {
-                Ok(r) => {
-                    updated += 1;
-                    out.push_str(&alloc::format!("updated {r}\n"));
-                }
-                Err(err) => out.push_str(&alloc::format!("failed {}: {err}\n", e.name)),
-            }
-        } else {
-            current += 1;
+        })
+        .collect();
+    let current = total - stale.len();
+    // Fetch everything first, while the network is untouched: restarting netd (a service
+    // package like any other) drops the lease for a moment.
+    let mut fetched = Vec::new();
+    let mut failed = Vec::new();
+    for e in stale {
+        match fetch(&e) {
+            Ok((data, digest)) => fetched.push((e, data, digest)),
+            Err(err) => failed.push(alloc::format!("{}: {err}", e.name)),
         }
     }
-    out.push_str(&alloc::format!("{updated} updated, {current} already at the repository version (ramdisk build {})\n", if build.is_empty() { "unknown" } else { &build }));
+    // Then apply: programs and manifests, then services, pkgd itself last.
+    fetched.sort_by_key(|(e, _, _)| (e.kind == "service", e.name == "pkgd"));
+    let mut updated = Vec::new();
+    let mut kernel = false;
+    for (e, data, digest) in fetched {
+        match apply(&e, data, &digest) {
+            Ok(_) => {
+                kernel |= e.kind == "kernel";
+                updated.push(e.name.clone());
+            }
+            Err(err) => failed.push(alloc::format!("{}: {err}", e.name)),
+        }
+    }
+    let mut out = alloc::format!(
+        "{} updated, {} failed, {current} already at the repository version (ramdisk build {})\n",
+        updated.len(),
+        failed.len(),
+        if build.is_empty() { "unknown" } else { &build }
+    );
+    if !updated.is_empty() {
+        out.push_str(&alloc::format!("updated: {}\n", updated.join(" ")));
+    }
+    for f in failed {
+        out.push_str(&alloc::format!("failed {f}\n"));
+    }
+    if kernel {
+        out.push_str("kernel written to the ESP; `svc reboot` boots it\n");
+    }
     Ok(out)
 }
 

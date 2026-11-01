@@ -47,7 +47,12 @@ pub fn unbind(vector: u8) {
     let mut b = BINDINGS.lock();
     let idx = (vector - VECTOR_USER_BASE) as usize;
     if let Some(Binding { gsi: Some(gsi), .. }) = b[idx].take() {
-        apic::mask_gsi(gsi);
+        // A restarted driver (init replaces a service in place) binds the line before the
+        // old instance is destroyed: the line now belongs to the newer binding.
+        let still_bound = b.iter().flatten().any(|x| x.gsi == Some(gsi));
+        if !still_bound {
+            apic::mask_gsi(gsi);
+        }
     }
 }
 
