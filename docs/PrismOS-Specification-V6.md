@@ -185,9 +185,25 @@ remote memory tier is Phase 7.
 | Component | Node | Role |
 | :--- | :--- | :--- |
 | `netd` | each | virtio-net driver (modern PCI, MSI-X), smoltcp Ethernet/IPv4/UDP, DHCP client. Exposes a UDP socket service over IPC with shared-frame rings for payloads. |
-| `fabricd` | each | Membership (UDP broadcast HELLO on port 7700 every 500 ms; node id derived from the MAC; three missed HELLOs = gone), a request/reply transport with ids and retries, remote endpoint proxies, and the cluster name service. |
+| `fabricd` | each | Membership (UDP broadcast HELLO on port 7700 every 500 ms; node id derived from the MAC; three missed HELLOs = gone), a request/reply transport with ids and retries, remote endpoint proxies, and the cluster name service. With the cluster secret every datagram is sealed (see *Fabric encryption* below). |
 | `procd` | each | Process table for this node: spawn from the ramdisk (moves out of `init`), exit tracking through kernel exit notifications, `kill` via `ProcDestroy`. Answers global queries by fanning out through `fabricd`. |
 | `shell` | per terminal | Cluster-aware commands: `nodes`, `ps`, `run`, `kill`, plus the Milestone 1 set. |
+
+#### Fabric encryption
+
+When the hosts supply the cluster secret (the key file passed through QEMU fw_cfg
+`opt/prism/pool-key`, the same one that encrypts the store, Section 5.7), init gives it to
+fabricd first (`fabric::SET_KEY`, again after a fabricd restart) and every fabric datagram
+travels as `PRSE | sender:u64 | boot:u64 | counter:u64 | ChaCha20-Poly1305(datagram) |
+tag[16]` (`user/fabricd/src/seal.rs`), the 28-byte header authenticated as associated
+data. The fabric key is derived from the secret; each sender boot has its own subkey (a
+random boot nonce), so the counter never repeats under one key, even across reboots.
+Receivers keep a 64-packet replay window per peer and refuse boots a peer has moved on
+from. A keyed node drops datagrams in the clear and an unkeyed node drops sealed ones, so
+only nodes holding the secret form one cluster, and fabricd sends nothing until it knows
+which it is (5 s without word from init: in the clear). It is a pre-shared key: no
+forward secrecy, and the key file reads recorded traffic. Captured on the piper host after
+the 2026-11-01 deploy: 30 of 30 fabric datagrams `PRSE`, no node names readable.
 
 #### Remote endpoints
 
