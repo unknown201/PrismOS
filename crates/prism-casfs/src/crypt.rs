@@ -1,6 +1,9 @@
-//! Encryption at rest (proposal Section 10.4). A pool formatted with a secret has a random
-//! 32-byte **pool key**, kept in the superblock sealed under a key stretched from the
-//! operator's secret. From the pool key:
+//! Encryption at rest (proposal Section 10.4). The **pool key** is derived from the
+//! **cluster secret** (a random key file the hosts give every node), so every pool of the
+//! cluster encrypts identical content identically: chunks can move between nodes as the
+//! ciphertext already on disk, and dedup works across nodes. The superblock keeps the key
+//! sealed under a stretch of the secret, which tells a wrong secret from a right one at
+//! mount. From the pool key:
 //!
 //! - each chunk is encrypted with ChaCha20-Poly1305 under `BLAKE3-keyed(pool key, chunk id)`
 //!   (a key per content, so the nonce can be fixed and identical content still dedups);
@@ -11,9 +14,10 @@
 //! - intent-log blocks are stream-encrypted under a key per generation.
 //!
 //! Names, tags and small attributes stay readable in the metadata partition: it is the
-//! index, and together with the secret it is the key to everything else. The stretch is
-//! 2^16 rounds of keyed BLAKE3: a long random secret (a host-supplied key) is the intended
-//! use; a short passphrase is only as strong as its guessability.
+//! index, and together with the secret it is the key to everything else. The secret is meant
+//! to be a long random key (`openssl rand -hex 32`): the content key is derived from it
+//! directly, so a short passphrase is only as strong as its guessability. Rotating the
+//! secret means re-encrypting every chunk.
 
 use chacha20::cipher::{KeyIvInit, StreamCipher};
 use chacha20poly1305::aead::{AeadInPlace, KeyInit};
@@ -46,8 +50,9 @@ fn stretch(secret: &[u8], salt: &[u8; 16], rounds: u32) -> [u8; 32] {
 }
 
 impl PoolKey {
-    pub fn from_random(r: &[u8; 32]) -> PoolKey {
-        PoolKey(blake3::derive_key("PrismOS CasFS pool key v1", r))
+    /// The content key every pool formatted with this cluster secret shares.
+    pub fn from_cluster_secret(secret: &[u8]) -> PoolKey {
+        PoolKey(blake3::derive_key("PrismOS CasFS cluster content key v1", secret))
     }
 
     fn derive(&self, what: &[u8], id: &[u8]) -> [u8; 32] {
@@ -133,7 +138,8 @@ mod tests {
 
     #[test]
     fn seal_unseal_and_content() {
-        let k = PoolKey::from_random(&[7; 32]);
+        let k = PoolKey::from_cluster_secret(b"correct horse");
+        assert_eq!(k.0, PoolKey::from_cluster_secret(b"correct horse").0, "the same secret, the same key on every node");
         let sealed = k.seal(b"correct horse", &[3; 28]);
         assert!(matches!(PoolKey::unseal(b"wrong", &sealed), Err(Error::Locked)));
         let k2 = PoolKey::unseal(b"correct horse", &sealed).unwrap();

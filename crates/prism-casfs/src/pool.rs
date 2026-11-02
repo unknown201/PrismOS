@@ -51,9 +51,9 @@ pub struct FormatOptions {
     /// Segment size in blocks (default 8192 = 32 MiB).
     pub seg_blocks: u64,
     pub time: u64,
-    /// Encrypt the pool: the operator's secret and 60 random bytes (the pool key, the salt
-    /// and nonce of its seal).
-    pub encrypt: Option<(Vec<u8>, [u8; 60])>,
+    /// Encrypt the pool: the cluster secret (the content key is derived from it, the same
+    /// on every node) and 28 random bytes (the salt and nonce of the superblock's seal).
+    pub encrypt: Option<(Vec<u8>, [u8; 28])>,
 }
 
 impl Default for FormatOptions {
@@ -390,8 +390,8 @@ impl Pool {
         ctr[CTR_SET] = 1; // set 0 is the empty tag set
         let (flags, sealed, key) = match &o.encrypt {
             Some((secret, random)) => {
-                let key = PoolKey::from_random(random[..32].try_into().unwrap());
-                let sealed = key.seal(secret, random[32..].try_into().unwrap());
+                let key = PoolKey::from_cluster_secret(secret);
+                let sealed = key.seal(secret, random);
                 (FLAG_ENCRYPTED, sealed, Some(key))
             }
             None => (0, [0; 96], None),

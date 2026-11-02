@@ -940,11 +940,12 @@ create <name> [query]` pins the content of matching nodes without copying (`rest
 `show`, `drop`); a segment cleaner compacts half-empty chunk segments when the store is
 idle (`store clean` on demand).
 
-**Encryption at rest.** When the host passes a secret through QEMU's fw_cfg
-(`-fw_cfg name=opt/prism/pool-key,file=...`), init hands it to casd at boot and blank
-partitions are formatted encrypted: chunks, inline objects and the intent log are
-ChaCha20-Poly1305/ChaCha20 under keys derived from a pool key that is sealed in the
-superblock under the secret; chunk headers carry keyed ids. The disk alone reveals no
+**Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
+(`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
+init hands it to casd at boot and blank partitions are formatted encrypted: chunks,
+inline objects and the intent log are ChaCha20-Poly1305/ChaCha20 under keys derived from
+a content key derived from the secret, the same on every node, so encrypted chunks can
+move between nodes as they are; chunk headers carry keyed ids. The disk alone reveals no
 content. Without the secret the store stays locked (services run from the boot image)
 until `store unlock <secret>`.
 

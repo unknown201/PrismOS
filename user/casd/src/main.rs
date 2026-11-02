@@ -136,8 +136,8 @@ impl From<String> for Open {
     }
 }
 
-/// 60 bytes from rdrand (when the CPU has it) and timing jitter, through BLAKE3.
-fn random60() -> [u8; 60] {
+/// 28 bytes from rdrand (when the CPU has it) and timing jitter, through BLAKE3.
+fn random28() -> [u8; 28] {
     let mut h = blake3::Hasher::new();
     let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
     for _ in 0..64 {
@@ -148,7 +148,7 @@ fn random60() -> [u8; 60] {
         }
         sys::yield_now();
     }
-    let mut out = [0u8; 60];
+    let mut out = [0u8; 28];
     h.finalize_xof().fill(&mut out);
     out
 }
@@ -161,7 +161,7 @@ unsafe fn rdrand_inner() -> u64 {
 }
 
 fn rdrand() -> u64 {
-    // SAFETY: only called after the CPUID check in random60.
+    // SAFETY: only called after the CPUID check in random28.
     unsafe { rdrand_inner() }
 }
 
@@ -190,7 +190,7 @@ fn open_pool(secret: Option<&[u8]>) -> Result<Pool, Open> {
             if meta_used || &b[..8] == b"PRSMDAT1" {
                 return Err(Open::Fatal(alloc::format!("cannot mount the pool: {e}")));
             }
-            let encrypt = secret.map(|s| (s.to_vec(), random60()));
+            let encrypt = secret.map(|s| (s.to_vec(), random28()));
             let opts = FormatOptions { pool_id: pool_id(), time: now_ms(), encrypt, ..FormatOptions::default() };
             let p = Pool::format(Box::new(m), Box::new(d), opts).map_err(|e| alloc::format!("format: {e}"))?;
             dprintln!(

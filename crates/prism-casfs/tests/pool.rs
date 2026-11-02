@@ -23,7 +23,7 @@ fn opts() -> FormatOptions {
 const SECRET: &[u8] = b"a long host-supplied pool secret";
 
 fn opts_encrypted() -> FormatOptions {
-    FormatOptions { encrypt: Some((SECRET.to_vec(), [42; 60])), ..opts() }
+    FormatOptions { encrypt: Some((SECRET.to_vec(), [42; 28])), ..opts() }
 }
 
 fn contains(hay: &[u8], needle: &[u8]) -> bool {
@@ -630,4 +630,23 @@ fn encrypted_pool_hides_content_and_needs_the_secret() {
     let mut p = Pool::mount_with(Box::new(m.clone()), Box::new(d2), 1, Some(SECRET)).unwrap();
     assert!(p.verify(a).is_err(), "a tampered chunk must not verify");
     assert!(p.read_all(a).is_err(), "nor be returned");
+}
+
+#[test]
+fn pools_of_one_cluster_share_ciphertext() {
+    // Two nodes formatted with the same cluster secret (different seal randomness) store the
+    // same content as the same bytes, so a chunk can move between them as it is.
+    let data = noise(400_000, 31);
+    let mut images = Vec::new();
+    for salt in [1u8, 2] {
+        let (m, d) = devs();
+        let o = FormatOptions { encrypt: Some((SECRET.to_vec(), [salt; 28])), ..opts() };
+        let mut p = Pool::format(Box::new(m.clone()), Box::new(d.clone()), o).unwrap();
+        p.put_bytes(1, &[], Some("/f"), &data).unwrap();
+        p.commit(Trigger::Explicit).unwrap();
+        images.push(d.bytes());
+    }
+    // The first segment starts at block 1: the first chunk written is the file's first.
+    assert_eq!(images[0][4096..4096 + 65536], images[1][4096..4096 + 65536]);
+    assert!(!contains(&images[0], &data[..64]));
 }
