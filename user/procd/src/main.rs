@@ -106,6 +106,8 @@ struct Proc {
     quiet: bool,
     /// Its workload's network interface in netd (id, endpoint), brought down when it ends.
     vif: Option<(u64, CapSlot)>,
+    /// The services it was started with (granted again where it moves).
+    services: Vec<String>,
     /// The interface's address last written to the workload's row.
     address: String,
 }
@@ -113,6 +115,9 @@ struct Proc {
 /// An inbound migration being assembled.
 struct Transfer {
     id: u64,
+    services: Vec<String>,
+    /// Its interface's address on the source (ip, prefix, gateway), zeros without one.
+    address: (u64, u64, u64),
     label: String,
     reason: String,
     console_ref: String,
@@ -138,6 +143,10 @@ struct Table {
     exit_ntf: CapSlot,
     transfers: Vec<Transfer>,
     next_transfer: u64,
+    /// Transfers being imported, and the outcome of recent ones (pid, or the error): a
+    /// source whose MIGRATE_END went unanswered asks again rather than guess.
+    importing: Vec<u64>,
+    finished: Vec<(u64, Result<u64, String>)>,
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table {
@@ -147,6 +156,8 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     exit_ntf: 0,
     transfers: Vec::new(),
     next_transfer: 1,
+    importing: Vec::new(),
+    finished: Vec::new(),
 });
 
 static RAMDISK: Mutex<(u64, usize)> = Mutex::new((0, 0));
@@ -351,6 +362,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         quiet,
         vif,
         address: String::new(),
+        services: services.to_vec(),
     });
     if !quiet {
         dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
@@ -599,10 +611,17 @@ fn parse_network_mode(mode: &str) -> Result<(u64, u64, u64, u64), String> {
 
 /// Bring up a workload's interface on this node's netd: `name;mac;mode`.
 fn vif_up(spec: &str) -> Result<(u64, CapSlot), String> {
+    vif_up_at(spec, (0, 0, 0))
+}
+
+/// `vif_up` with the address it had on the node it comes from (ip, prefix, gateway), for a
+/// DHCP interface: it answers there at once while the lease is renewed.
+fn vif_up_at(spec: &str, at: (u64, u64, u64)) -> Result<(u64, CapSlot), String> {
     let mut f = spec.splitn(3, ';');
     let (name, mac, mode) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("dhcp"));
     let mac = u64::from_str_radix(mac, 16).map_err(|_| alloc::format!("{name}: bad MAC {mac}"))?;
     let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
+    let (ip, prefix, gw) = if kind == net::VIF_DHCP { at } else { (ip, prefix, gw) };
     let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind).word(ip).word(prefix).word(gw).bytes(name.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
     match (r.label(), r.caps().first()) {
         (0, Some(&c)) => Ok((r.word(0), c)),
@@ -775,6 +794,7 @@ fn main(_arg: u64) {
     }
     thread::spawn(reaper_thread, exit_ntf as u64).expect("reaper");
     let mover_ntf = ipc::notification_create().expect("mover notification");
+    *MOVER_NTF.lock() = mover_ntf;
     thread::spawn(mover_thread, mover_ntf as u64).expect("mover");
     thread::spawn(workload::reconcile_thread, 0).expect("workloads");
 
@@ -835,6 +855,15 @@ fn serve(ep: CapSlot) -> ! {
                     None => Err(alloc::format!("{name}: not a workload (`ps` lists them)")),
                 };
                 match r {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::MOVE => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let mut f = scratch[..n].split(|&b| b == 0);
+                let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
+                match move_request(&target, &dest) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -939,11 +968,20 @@ fn serve(ep: CapSlot) -> ! {
             }
             procd::MIGRATE_BEGIN => {
                 let total = msg.word(0) as usize;
-                let n = msg.bytes_at(1, &mut scratch);
+                let address = (msg.word(1), msg.word(2), msg.word(3));
+                let n = msg.bytes_at(4, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (label, reason, console_ref, prio, mov, history) =
-                    (field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string(), field(&mut f).to_string());
-                match begin_transfer(total, label, reason, console_ref, prio.parse().unwrap_or(8), mov != "0", history) {
+                let (label, reason, console_ref, prio, mov, services, history) = (
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                    field(&mut f).to_string(),
+                );
+                let services: Vec<String> = services.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+                match begin_transfer(total, label, reason, console_ref, prio.parse().unwrap_or(8), mov != "0", history, services, address) {
                     Ok(id) => ipc::Message::new(0).word(id),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -963,11 +1001,36 @@ fn serve(ep: CapSlot) -> ! {
                     _ => ipc::Message::new(1),
                 }
             }
-            procd::MIGRATE_END => {
+            procd::MIGRATE_END | procd::MIGRATE_DONE => {
                 let id = msg.word(0);
-                match end_transfer(id) {
-                    Ok(pid) => ipc::Message::new(0).word(pid),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                let known = {
+                    let t = TABLE.lock();
+                    match t.finished.iter().find(|(i, _)| *i == id) {
+                        Some((_, r)) => Some(r.clone()),
+                        None if t.importing.contains(&id) => None,
+                        None if msg.label() == procd::MIGRATE_DONE && t.transfers.iter().any(|x| x.id == id) => None,
+                        None if msg.label() == procd::MIGRATE_DONE => Some(Err(String::from("unknown transfer"))),
+                        None => Some(Ok(u64::MAX)),
+                    }
+                };
+                let outcome = match known {
+                    Some(Ok(u64::MAX)) => {
+                        TABLE.lock().importing.push(id);
+                        let r = end_transfer(id);
+                        let mut t = TABLE.lock();
+                        t.importing.retain(|i| *i != id);
+                        t.finished.push((id, r.clone()));
+                        if t.finished.len() > 16 {
+                            let _ = t.finished.remove(0);
+                        }
+                        Some(r)
+                    }
+                    other => other,
+                };
+                match outcome {
+                    Some(Ok(pid)) => ipc::Message::new(0).word(pid),
+                    Some(Err(e)) => ipc::Message::new(1).bytes(e.as_bytes()),
+                    None => ipc::Message::new(2),
                 }
             }
             other => {
@@ -981,7 +1044,8 @@ fn serve(ep: CapSlot) -> ! {
 
 // --- migration: receiving side ------------------------------------------------------------------
 
-fn begin_transfer(total: usize, label: String, reason: String, console_ref: String, priority: u64, movable: bool, history: String) -> Result<u64, String> {
+#[allow(clippy::too_many_arguments)]
+fn begin_transfer(total: usize, label: String, reason: String, console_ref: String, priority: u64, movable: bool, history: String, services: Vec<String>, address: (u64, u64, u64)) -> Result<u64, String> {
     if total == 0 || total > 48 << 20 {
         return Err(alloc::format!("blob size {total} out of range"));
     }
@@ -992,6 +1056,8 @@ fn begin_transfer(total: usize, label: String, reason: String, console_ref: Stri
     t.next_transfer += 1;
     t.transfers.push(Transfer {
         id,
+        services,
+        address,
         label,
         reason,
         console_ref,
@@ -1018,18 +1084,48 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         }
         let node = TABLE.lock().node.clone();
         let (con, owned) = console_cap(&tr.console_ref, &node).ok_or_else(|| alloc::format!("console {} not found", tr.console_ref))?;
-        let process = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
-        let _ = thread::process_set_name(process, tr.label.split('/').next_back().unwrap_or("moved"));
-        // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
-        let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total) };
-        let reserved: u64 = (1 << slots::SELF_PROCESS) | (1 << slots::MEMORY_POOL) | (1 << slots::ARG0);
-        let threads = thread::process_import(process, blob, reserved).map_err(|e| alloc::format!("import: {e:?}"))?;
-        cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
-        cap::copy(process, slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL).map_err(|e| alloc::format!("pool cap: {e:?}"))?;
-        cap::copy(process, con, slots::ARG0, Rights::SEND | Rights::GRANT).map_err(|e| alloc::format!("console cap: {e:?}"))?;
+        // Its network: the same interface (MAC and address) brought up here.
+        let vif = match tr.services.iter().find_map(|s| s.strip_prefix("vif=")) {
+            Some(spec) => Some(vif_up_at(spec, tr.address)?),
+            None => None,
+        };
+        let net = match vif {
+            Some((_, c)) => c,
+            None if tr.services.iter().any(|s| s == "net") => outbound_cap(),
+            None => 0,
+        };
+        let t_vif = sys::uptime_us();
+        let imported = (|| {
+            let process = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+            let _ = thread::process_set_name(process, tr.label.split('/').next_back().unwrap_or("moved"));
+            // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
+            let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total) };
+            // Its services are this node's: every slot they occupy is filled here, not
+            // recreated from the blob (the boot image too: it is not copied across).
+            let grants = service_grants(&tr.services, con, net);
+            let mut reserved: u64 = 1 << slots::SELF_PROCESS;
+            for g in &grants {
+                reserved |= 1 << g.1;
+            }
+            let threads = thread::process_import(process, blob, reserved).map_err(|e| alloc::format!("import: {e:?}"))?;
+            cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
+            for g in &grants {
+                cap::copy(process, g.0, g.1, g.2).map_err(|e| alloc::format!("slot {}: {e:?}", g.1))?;
+            }
+            Ok::<_, String>((process, threads))
+        })();
         if owned {
             let _ = cap::delete(con);
         }
+        let (process, threads) = match imported {
+            Ok(v) => v,
+            Err(e) => {
+                if let Some(v) = vif {
+                    vif_down(v);
+                }
+                return Err(e);
+            }
+        };
         // ProgramInfo page with this node's name.
         let fb = *FB.lock();
         loader::write_program_info(process, fb, "", &node).map_err(|e| alloc::format!("info page: {e:?}"))?;
@@ -1053,10 +1149,11 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             history,
             votes: 0,
             quiet: false,
-            vif: None,
+            vif,
             address: String::new(),
+            services: tr.services.clone(),
         });
-        dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads)", tr.label, tr.total);
+        dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads; import {} ms)", tr.label, tr.total, (sys::uptime_us() - t_vif) / 1000);
         Ok(pid)
     })();
     let _ = mem::unmap_from(0, tr.blob_va, (tr.total as u64).div_ceil(4096));
@@ -1066,16 +1163,38 @@ fn end_transfer(id: u64) -> Result<u64, String> {
 
 // --- migration: sending side and the mover ------------------------------------------------------
 
+/// How long a source waits to learn whether the destination imported a process.
+const IMPORT_WAIT_MS: u64 = 30_000;
+/// A notification for the source's pauses while it waits (made on first use).
+static MIGRATE_NTF: Mutex<CapSlot> = Mutex::new(0);
+
 /// Move local process `pid` to `node`. On failure the process is resumed where it is.
 fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
-    let (cap, label, reason, console_ref, priority, movable, history, my_node) = {
+    let (cap, label, reason, console_ref, priority, movable, history, my_node, services, vif) = {
         let t = TABLE.lock();
         let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
-        (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone())
+        (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone(), p.services.clone(), p.vif)
     };
-    let _ = &history;
+    // The meta travels in one proxied request: keep the newest history.
+    let cut = (history.len().saturating_sub(300)..history.len()).find(|&i| history.is_char_boundary(i)).unwrap_or(0);
+    let history = String::from(&history[cut..]);
+    // Its interface's address, so the destination answers there at once.
+    let address = match vif.and_then(|(_, c)| ipc::Message::new(net::INFO).call(c).ok()) {
+        Some(r) if r.label() == 0 && r.word(1) != 0 => (r.word(1), r.word(2), r.word(3)),
+        _ => (0, 0, 0),
+    };
+    {
+        let mut n = MIGRATE_NTF.lock();
+        if *n == 0 {
+            *n = ipc::notification_create().map_err(|e| alloc::format!("notification: {e:?}"))?;
+        }
+    }
     let t0 = sys::uptime_us();
     thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
+    // While it is in flight nothing here answers for its MAC (the LAN learns the new port).
+    if let Some((id, _)) = vif {
+        let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(1).call(NET);
+    }
     let attempt = (|| {
         let size = thread::process_export_size(cap).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
         let pages = (size as u64).div_ceil(4096);
@@ -1092,8 +1211,15 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
         }
         let ep = *r.caps().first().ok_or("lookup returned no cap")?;
         let result = (|| {
-            let meta = alloc::format!("{label}\0{reason}\0{console_ref}\0{priority}\0{}\0{history}\0", movable as u8);
-            let r = ipc::Message::new(procd::MIGRATE_BEGIN).word(n as u64).bytes(meta.as_bytes()).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
+            let meta = alloc::format!("{label}\0{reason}\0{console_ref}\0{priority}\0{}\0{}\0{history}\0", movable as u8, services.join(","));
+            let r = ipc::Message::new(procd::MIGRATE_BEGIN)
+                .word(n as u64)
+                .word(address.0)
+                .word(address.1)
+                .word(address.2)
+                .bytes(meta.as_bytes())
+                .call(ep)
+                .map_err(|e| alloc::format!("{e:?}"))?;
             if r.label() != 0 {
                 return Err(remote_error(&r, "begin refused"));
             }
@@ -1104,15 +1230,28 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
                 let end = (off + chunk).min(n);
                 let r = ipc::Message::new(procd::MIGRATE_CHUNK).word(id).word(off as u64).bytes(&blob[off..end]).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
                 if r.label() != 0 {
-                    return Err(remote_error(&r, "chunk refused"));
+                    return Err(remote_error(&r, &alloc::format!("chunk at {off} of {n} refused after {} ms", (sys::uptime_us() - t0) / 1000)));
                 }
                 off = end;
             }
-            let r = ipc::Message::new(procd::MIGRATE_END).word(id).call(ep).map_err(|e| alloc::format!("{e:?}"))?;
-            if r.label() != 0 {
-                return Err(remote_error(&r, "import failed"));
+            // The import is the point of no return: once the destination may have started it,
+            // this side resumes its copy only on a definite "failed".
+            let mut label = procd::MIGRATE_END;
+            let deadline = sys::uptime_ms() + IMPORT_WAIT_MS;
+            loop {
+                let r = ipc::Message::new(label).word(id).call(ep);
+                match r {
+                    Ok(r) if r.label() == 0 => return Ok((r.word(0), n)),
+                    Ok(r) if r.label() == 1 => return Err(remote_error(&r, "import failed")),
+                    // Still importing, or the reply was lost: ask again.
+                    _ if sys::uptime_ms() < deadline => {
+                        label = procd::MIGRATE_DONE;
+                        let _ = ipc::timer_set(*MIGRATE_NTF.lock(), 300, 1);
+                        let _ = ipc::wait(*MIGRATE_NTF.lock());
+                    }
+                    _ => return Err(String::from("no answer from the destination about the import")),
+                }
             }
-            Ok((r.word(0), n))
         })();
         let _ = cap::delete(ep);
         let _ = mem::unmap_from(0, buf_va, pages);
@@ -1121,6 +1260,16 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
     })();
     match attempt {
         Ok((new_pid, bytes)) => {
+            // A workload's row names the new instance before this one stops counting, so
+            // the leader never sees it missing and starts another.
+            workload::moved(&label, &my_node, pid, node, new_pid, (sys::uptime_us() - t0) / 1000);
+            {
+                // Marked moved before it is destroyed: the reaper must not report an exit.
+                let mut t = TABLE.lock();
+                if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
+                    p.state = procd::STATE_MOVED;
+                }
+            }
             let _ = thread::process_destroy(cap);
             let mut t = TABLE.lock();
             if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
@@ -1134,6 +1283,9 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             Ok(new_pid)
         }
         Err(e) => {
+            if let Some((id, _)) = vif {
+                let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(0).call(NET);
+            }
             let _ = thread::process_resume(cap);
             let mut t = TABLE.lock();
             if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
@@ -1144,6 +1296,56 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             Err(e)
         }
     }
+}
+
+/// Moves asked for from another node (pid, destination), done by the mover thread.
+static PENDING_MOVES: Mutex<Vec<(u64, String)>> = Mutex::new(Vec::new());
+static MOVER_NTF: Mutex<CapSlot> = Mutex::new(0);
+const MOVER_BIT_ASKED: u64 = 2;
+
+/// `move <workload|node:pid> [node]`: the node holding the process moves it.
+fn move_request(target: &str, dest: &str) -> Result<String, String> {
+    let my_node = TABLE.lock().node.clone();
+    let (node, pid) = match target.rsplit_once(':').and_then(|(n, p)| Some((String::from(n), p.parse::<u64>().ok()?))) {
+        Some(np) => np,
+        None => {
+            let r = workload::rows().into_iter().find(|r| r.name == target).ok_or_else(|| alloc::format!("{target}: not a workload or node:pid"))?;
+            r.instance.ok_or_else(|| alloc::format!("{target} is not running"))?
+        }
+    };
+    if node != my_node {
+        // Its node moves it.
+        let ep = workload::procd_at(&node).ok_or_else(|| alloc::format!("no procd on {node}"))?;
+        let r = ipc::Message::new(procd::MOVE).bytes(alloc::format!("{node}:{pid}\0{dest}\0").as_bytes()).call(ep);
+        let _ = cap::delete(ep);
+        let r = r.map_err(|e| alloc::format!("{e:?}"))?;
+        let mut b = [0u8; 300];
+        let n = r.bytes_at(0, &mut b);
+        let text = String::from(core::str::from_utf8(&b[..n]).unwrap_or("?"));
+        return if r.label() == 0 { Ok(text) } else { Err(text) };
+    }
+    let dest = if dest.is_empty() {
+        let nodes = cluster_nodes();
+        nodes.iter().filter(|n| !n.is_self).max_by_key(|n| node_score(n, 0)).map(|n| n.name.clone()).ok_or("no other node")?
+    } else {
+        String::from(dest)
+    };
+    if dest == my_node {
+        return Err(alloc::format!("{target} is already on {dest}"));
+    }
+    if !TABLE.lock().procs.iter().any(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
+        return Err(alloc::format!("{target}: no running process {my_node}:{pid}"));
+    }
+    if target.contains(':') {
+        // Asked by another node (or by pid): move in the background, so the asker's procd
+        // is free to answer the destination.
+        PENDING_MOVES.lock().push((pid, dest.clone()));
+        let _ = ipc::signal(*MOVER_NTF.lock(), MOVER_BIT_ASKED);
+        return Ok(alloc::format!("moving {my_node}:{pid} to {dest}"));
+    }
+    let t0 = sys::uptime_us();
+    let new_pid = migrate(pid, &dest, 0)?;
+    Ok(alloc::format!("moved {target} to {dest}:{new_pid} ({} ms)", (sys::uptime_us() - t0) / 1000))
 }
 
 fn remote_error(r: &ipc::Reply, what: &str) -> String {
@@ -1162,6 +1364,10 @@ extern "C" fn mover_thread(ntf: u64) -> ! {
     loop {
         let _ = ipc::timer_set(ntf, MOVE_WINDOW_MS, 1);
         let _ = ipc::wait(ntf);
+        let asked: Vec<(u64, String)> = PENDING_MOVES.lock().drain(..).collect();
+        for (pid, node) in asked {
+            let _ = migrate(pid, &node, 0);
+        }
         let nodes = cluster_nodes();
         if nodes.len() < 2 {
             continue;

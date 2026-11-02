@@ -628,6 +628,7 @@ extern "C" fn proxy_thread(arg: u64) -> ! {
                 let mut result = Err(fabric::ERR_TIMEOUT);
                 'tries: for _ in 0..REQUEST_TRIES {
                     udp_send(ip, &w.0);
+                    let deadline = sys::uptime_ms() + REQUEST_TIMEOUT_MS;
                     let _ = ipc::timer_set(proxy.ntf, REQUEST_TIMEOUT_MS, PBIT_TIMEOUT);
                     loop {
                         let bits = ipc::wait(proxy.ntf).unwrap_or(0);
@@ -638,8 +639,14 @@ extern "C" fn proxy_thread(arg: u64) -> ! {
                             result = Ok(r);
                             break 'tries;
                         }
+                        // Only this try's timer counts: an earlier request's timer can fire
+                        // during a later one (a migration streams thousands of requests).
                         if bits & PBIT_TIMEOUT != 0 {
-                            break; // retry
+                            let now = sys::uptime_ms();
+                            if now >= deadline {
+                                break; // retry
+                            }
+                            let _ = ipc::timer_set(proxy.ntf, deadline - now, PBIT_TIMEOUT);
                         }
                     }
                 }

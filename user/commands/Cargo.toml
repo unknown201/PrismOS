@@ -107,6 +107,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "move"
+path = "src/bin/move.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "where"
 path = "src/bin/where.rs"
 test = false

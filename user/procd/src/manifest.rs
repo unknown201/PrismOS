@@ -212,12 +212,12 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| matches!(s.as_str(), "linux" | "gpu" | "store" | "net" | "endpoint")) {
-                // Foreign-ABI processes are not migratable yet (their supervisor is local),
-                // and neither is anything holding the node's GPU or its store (each node has
-                // its own; a move would interrupt calls and land on another node's store), its
-                // sockets (node-local until workloads have their own addresses) or its own
-                // endpoint (clients hold it).
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| matches!(s.as_str(), "linux" | "gpu")) {
+                // A GPU context stays with its GPU, and a Linux program's state lives in its
+                // node's linuxd. Everything else moves (W3): its services are granted again
+                // on the destination (the store is one for the machine, its network
+                // interface follows it, its own endpoint comes back empty), and its
+                // connections are reset.
                 c.movable = false;
             }
         }

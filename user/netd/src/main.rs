@@ -227,6 +227,9 @@ struct Vif {
     id: u64,
     name: String,
     users: u32,
+    /// Its workload is on its way to another node (`VIF_PAUSE`): it neither receives nor
+    /// answers, so the LAN learns the MAC on the destination only.
+    paused: bool,
     net: Net,
     rx: VecDeque<Vec<u8>>,
 }
@@ -354,7 +357,7 @@ impl phy::Device for NicDevice<'_> {
                 let dst = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
                 let group = dst[0] & 1 != 0;
                 let mut theirs = false;
-                for v in self.vifs.iter_mut() {
+                for v in self.vifs.iter_mut().filter(|v| !v.paused) {
                     if group || v.net.mac == dst {
                         if v.rx.len() >= VIF_RX_QUEUE {
                             v.rx.pop_front();
@@ -452,7 +455,7 @@ fn deliver_looped(looped: &mut Vec<Vec<u8>>, node_mac: [u8; 6], node_rx: &mut Ve
         if (group && src != node_mac) || dst == node_mac {
             node_rx.push_back(f.clone());
         }
-        for v in vifs.iter_mut() {
+        for v in vifs.iter_mut().filter(|v| !v.paused) {
             if ((group && src != v.net.mac) || dst == v.net.mac) && v.rx.len() < VIF_RX_QUEUE {
                 v.rx.push_back(f.clone());
             }
@@ -483,7 +486,7 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
     let (Some(nic), Some(node)) = (nic.as_mut(), node.as_mut()) else { return None };
     let ts = now();
     let mut local: Vec<[u8; 6]> = vec![node.mac];
-    local.extend(vifs.iter().map(|v| v.net.mac));
+    local.extend(vifs.iter().filter(|v| !v.paused).map(|v| v.net.mac));
     let mut looped: Vec<Vec<u8>> = Vec::new();
 
     // Every interface, then whatever they sent each other, until quiet.
@@ -492,13 +495,13 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
             let mut dev = NicDevice { nic, node_rx, vifs, looped: &mut looped, local: &local };
             node.iface.poll(ts, &mut dev, &mut node.sockets);
         }
-        for v in vifs.iter_mut() {
+        for v in vifs.iter_mut().filter(|v| !v.paused) {
             let mut dev = QueueDevice { rx: &mut v.rx, nic, looped: &mut looped, local: &local };
             v.net.iface.poll(ts, &mut dev, &mut v.net.sockets);
         }
         if round == 0 {
             node.lease("node");
-            for v in vifs.iter_mut() {
+            for v in vifs.iter_mut().filter(|v| !v.paused) {
                 v.net.lease(&v.name);
             }
         }
@@ -506,7 +509,7 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
             break;
         }
     }
-    for net in core::iter::once(&mut *node).chain(vifs.iter_mut().map(|v| &mut v.net)) {
+    for net in core::iter::once(&mut *node).chain(vifs.iter_mut().filter(|v| !v.paused).map(|v| &mut v.net)) {
         if net.announce > 0
             && let Some(ip) = net.ip
             && nic.tx_available()
@@ -556,7 +559,7 @@ fn poll_once(st: &mut Stack) -> Option<u64> {
         }
     };
     min(node.iface.poll_delay(ts, &node.sockets).map(|d| d.total_millis().max(1)));
-    for v in vifs.iter_mut() {
+    for v in vifs.iter_mut().filter(|v| !v.paused) {
         let mut dev = QueueDevice { rx: &mut v.rx, nic, looped: &mut looped, local: &local };
         v.net.iface.poll(ts, &mut dev, &mut v.net.sockets);
         min(v.net.iface.poll_delay(ts, &v.net.sockets).map(|d| d.total_millis().max(1)));
@@ -692,11 +695,19 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
         return Err("the node's own MAC");
     }
     if let Some(v) = st.vifs.iter_mut().find(|v| v.net.mac == mac) {
+        if v.paused {
+            return Err("the interface is moving away from this node");
+        }
         v.users += 1;
         return Ok(v.id);
     }
     let nic = st.nic.as_mut().ok_or("no link")?;
     let mut net = Net::new(nic, mac, mode == net::VIF_DHCP);
+    if mode == net::VIF_DHCP && ip != 0 && (1..=32).contains(&prefix) {
+        // The address it had on its previous node: answer at once, DHCP confirms it.
+        let gateway = (gw != 0).then(|| Ipv4Address::from_bits(gw));
+        net.set_address(Ipv4Cidr::new(Ipv4Address::from_bits(ip), prefix), gateway);
+    }
     if mode == net::VIF_STATIC {
         if ip == 0 || prefix == 0 || prefix > 32 {
             return Err("bad static address");
@@ -706,7 +717,7 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
     }
     let id = st.next_vif;
     st.next_vif += 1;
-    st.vifs.push(Vif { id, name: String::from(name), users: 1, net, rx: VecDeque::new() });
+    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused: false, net, rx: VecDeque::new() });
     dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     Ok(id)
 }
@@ -807,7 +818,7 @@ fn serve(ep: CapSlot) -> ! {
                 let queued = {
                     let mut st = STACK.lock();
                     let Stack { node, vifs, tcp, .. } = &mut *st;
-                    match tcp.get(h).and_then(|c| c.as_ref()).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
+                    match tcp.get(h).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
                         Some((net, handle)) => net.sockets.get_mut::<tcp::Socket>(handle).send_slice(&scratch[..n]).unwrap_or(0),
                         None => usize::MAX,
                     }
@@ -819,7 +830,7 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, tcp, .. } = &mut *st;
-                match tcp.get(h).and_then(|c| c.as_ref()).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
+                match tcp.get(h).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
                     Some((net, handle)) => {
                         let s = net.sockets.get_mut::<tcp::Socket>(handle);
                         let n = if s.can_recv() { s.recv_slice(&mut scratch[..net::MAX_BYTES]).unwrap_or(0) } else { 0 };
@@ -842,7 +853,7 @@ fn serve(ep: CapSlot) -> ! {
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
                         let mut st = STACK.lock();
                         let Stack { node, vifs, tcp, .. } = &mut *st;
-                        let r = match tcp.get(h).and_then(|c| c.as_ref()).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
+                        let r = match tcp.get(h).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
                             Some((net, handle)) => {
                                 let s = net.sockets.get_mut::<tcp::Socket>(handle);
                                 let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
@@ -882,7 +893,7 @@ fn serve(ep: CapSlot) -> ! {
                             let mut st = STACK.lock();
                             let Stack { node, vifs, tcp, .. } = &mut *st;
                             tcp.get(h)
-                                .and_then(|c| c.as_ref())
+                                .and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net)
                                 .and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle)))
                                 .map(|(net, handle)| net.sockets.get_mut::<tcp::Socket>(handle).send_slice(data).unwrap_or(0))
                         };
@@ -909,6 +920,7 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STACK.lock();
                 let Stack { node, vifs, tcp, .. } = &mut *st;
                 if let Some(Some(c)) = tcp.get(h)
+                    && (substrate || c.net == my_net)
                     && let Some(net) = net_of(node, vifs, c.net)
                 {
                     let c = tcp[h].take().unwrap();
@@ -951,7 +963,7 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, tcp, .. } = &mut *st;
-                if let Some((net, handle)) = tcp.get(h).and_then(|c| c.as_ref()).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
+                if let Some((net, handle)) = tcp.get(h).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).and_then(|c| net_of(node, vifs, c.net).map(|n| (n, c.handle))) {
                     net.sockets.get_mut::<tcp::Socket>(handle).close();
                 }
                 drop(st);
@@ -998,7 +1010,7 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, tcp, .. } = &mut *st;
-                    let l = tcp.get(lidx).and_then(|c| c.as_ref()).ok_or(1u64)?;
+                    let l = tcp.get(lidx).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).ok_or(1u64)?;
                     let (port, net_id) = (l.listening_port.ok_or(1u64)?, l.net);
                     let sockets = &mut net_of(node, vifs, net_id).ok_or(1u64)?.sockets;
                     let ready = tcp
@@ -1031,7 +1043,7 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, tcp, .. } = &mut *st;
-                let net_id = tcp.get(h).and_then(|c| c.as_ref()).map(|c| c.net);
+                let net_id = tcp.get(h).and_then(|c| c.as_ref()).filter(|c| substrate || c.net == my_net).map(|c| c.net);
                 match net_id.and_then(|id| net_of(node, vifs, id)) {
                     Some(net) => {
                         let c = tcp[h].as_ref().unwrap();
@@ -1055,7 +1067,7 @@ fn serve(ep: CapSlot) -> ! {
                 match msg.caps().first() {
                     Some(&cap) => {
                         let mut st = STACK.lock();
-                        match st.tcp.get_mut(h).and_then(|c| c.as_mut()) {
+                        match st.tcp.get_mut(h).and_then(|c| c.as_mut()).filter(|c| substrate || c.net == my_net) {
                             Some(c) => {
                                 if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
                                     let _ = cap::delete(old);
@@ -1099,6 +1111,24 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
+            }
+            net::VIF_PAUSE if substrate => {
+                let (id, pause) = (msg.word(0), msg.word(1) != 0);
+                let mut st = STACK.lock();
+                let found = match st.vifs.iter_mut().find(|v| v.id == id) {
+                    Some(v) => {
+                        v.paused = pause;
+                        v.rx.clear();
+                        if !pause {
+                            v.net.announce = ANNOUNCEMENTS;
+                        }
+                        true
+                    }
+                    None => false,
+                };
+                drop(st);
+                kick();
+                ipc::Message::new(if found { 0 } else { 1 })
             }
             net::VIF_DOWN if substrate => {
                 vif_down(&mut STACK.lock(), msg.word(0));

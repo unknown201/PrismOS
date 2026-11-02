@@ -518,6 +518,62 @@ fn ps_plain(con: &Console) {
     let _ = write!(o, "(`ps -n` shows which node each runs on)\r\n");
 }
 
+/// `move <workload|node:pid> [node]`: move a running process to another node, live.
+pub fn move_process(con: &Console, args: &str) {
+    let words: Vec<&str> = args.split_whitespace().collect();
+    let (target, dest) = match words.as_slice() {
+        [t] => (*t, ""),
+        [t, d] => (*t, d.trim_start_matches('@')),
+        _ => {
+            cprint!(con, "usage: move <workload|node:pid> [node]   (`ps -n` lists them)\r\n");
+            return;
+        }
+    };
+    let before = workload_instance(target);
+    match ipc::Message::new(procd::MOVE).bytes(alloc::format!("{target}\0{dest}\0").as_bytes()).call(PROCD) {
+        Ok(r) => {
+            let mut b = [0u8; 300];
+            let n = r.bytes_at(0, &mut b);
+            let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+            cprint!(con, "{text}\r\n");
+            // Moved by its node in the background: report where it lands.
+            if r.label() == 0 && text.starts_with("moving") && before.is_some() {
+                for _ in 0..40 {
+                    pause_ms(500);
+                    let now = workload_instance(target);
+                    if now.is_some() && now != before {
+                        cprint!(con, "{target} now runs as {}\r\n", now.unwrap_or_default());
+                        return;
+                    }
+                }
+                cprint!(con, "{target} is still at {} (`ps -n`, `where`)\r\n", before.unwrap_or_default());
+            }
+        }
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
+    }
+}
+
+/// Wait `ms` milliseconds.
+fn pause_ms(ms: u64) {
+    if let Ok(n) = ipc::notification_create() {
+        let _ = ipc::timer_set(n, ms, 1);
+        let _ = ipc::wait(n);
+        let _ = cap::delete(n);
+    }
+}
+
+/// A workload's instance (`node:pid`) from procd's table.
+fn workload_instance(name: &str) -> Option<String> {
+    let r = ipc::Message::new(procd::WORKLOADS).call(PROCD).ok()?;
+    let mut b = [0u8; 900];
+    let n = r.bytes_at(0, &mut b);
+    let text = String::from_utf8_lossy(&b[..n]).into_owned();
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.first() == Some(&name) && f.get(2).is_some_and(|a| !a.is_empty())).then(|| String::from(f[2]))
+    })
+}
+
 /// `stop <workload>`: the machine stops it and keeps it stopped.
 pub fn stop(con: &Console, name: &str) {
     let name = name.trim();

@@ -1,0 +1,4 @@
+[program]
+name = "move"
+kind = "command"
+services = ["procd"]

@@ -89,7 +89,7 @@ fn main(_arg: u64) {
 
     let ep = slots::ARG0;
     let mut scratch = [0u8; console::MAX_BYTES];
-    let mut msg = ipc::recv(ep).expect("recv");
+    let mut msg = recv(ep);
     loop {
         let reply = match msg.label() {
             console::WRITE => {
@@ -146,7 +146,20 @@ fn main(_arg: u64) {
             }
             _ => ipc::Message::new(1),
         };
-        msg = reply.reply_recv(ep).expect("reply_recv");
+        msg = match reply.reply_recv(ep) {
+            Ok(m) => m,
+            // Interrupted: we moved to another node (W3) and our endpoint is a new one.
+            Err(_) => recv(ep),
+        };
+    }
+}
+
+/// The next request; a receive interrupted by a move is simply tried again.
+fn recv(ep: CapSlot) -> ipc::Reply {
+    loop {
+        if let Ok(m) = ipc::recv(ep) {
+            return m;
+        }
     }
 }
 
@@ -283,9 +296,9 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
 
 extern "C" fn net_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
-    let listener = listen(ntf, PORT);
+    let mut listener = listen(ntf, PORT);
     let tls_cfg = tls_config();
-    let tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
+    let mut tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
     if tls_listener.is_none() {
         dprintln!("webd: no certificate (cargo xtask cert); HTTPS is off");
     }
@@ -305,6 +318,19 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         };
         busy = false;
         let now = sys::uptime_ms();
+
+        // After a move to another node (W3) our listeners and connections are gone with the
+        // old node's netd: listen again on the interface that came with us.
+        if bits & BIT_TIMER != 0 && !matches!(ipc::Message::new(net::TCP_INFO).word(listener).call(NETD), Ok(r) if r.label() == 0) {
+            dprintln!("webd: listeners gone (moved?); listening again");
+            for c in conns.iter_mut() {
+                *c = None;
+            }
+            listener = listen(ntf, PORT);
+            if tls_listener.is_some() {
+                tls_listener = Some(listen(ntf, TLS_PORT));
+            }
+        }
 
         // New connections.
         accept_all(listener, None, &mut conns, ntf, now);

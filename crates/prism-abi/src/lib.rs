@@ -541,7 +541,8 @@ pub mod net {
     /// Request (badge 0). Reply label 0: cap = an outbound-only endpoint.
     pub const OUTBOUND_CAP: u64 = 30;
     /// Request (badge 0): data[0] = MAC (low 48 bits), data[1] = mode (VIF_DHCP or
-    /// VIF_STATIC), data[2] = ipv4, data[3] = prefix length, data[4] = gateway, bytes from
+    /// VIF_STATIC), data[2] = ipv4, data[3] = prefix length, data[4] = gateway (for DHCP,
+    /// when non-zero: the address to answer at until the lease arrives), bytes from
     /// data[5] = name. A MAC already up is shared (counted). Reply label 0: data[0] = vif id,
     /// cap = the endpoint for it (SEND | GRANT); label 1 = error.
     pub const VIF_UP: u64 = 31;
@@ -552,6 +553,9 @@ pub mod net {
     pub const VIF_DOWN: u64 = 32;
     /// Reply bytes: one line per interface `name mac ipv4/prefix users`.
     pub const VIFS: u64 = 33;
+    /// Request (badge 0): data[0] = vif id, data[1] = 1 pause / 0 resume. A paused interface
+    /// neither receives nor answers (its workload is moving to another node).
+    pub const VIF_PAUSE: u64 = 34;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with
@@ -1025,8 +1029,13 @@ pub mod procd {
     pub const MIGRATE_BEGIN: u64 = 8;
     /// Node to node. data[0] = transfer id, data[1] = offset, bytes from data[2].
     pub const MIGRATE_CHUNK: u64 = 9;
-    /// Node to node. data[0] = transfer id. Reply label 0: data[0] = new pid; else bytes = error.
+    /// Node to node. data[0] = transfer id. Reply label 0: data[0] = new pid; label 1 bytes =
+    /// error (the import failed: the source keeps the process); label 2 = still importing.
+    /// Asking again for a finished transfer gives the same answer.
     pub const MIGRATE_END: u64 = 10;
+    /// Node to node, after MIGRATE_END went unanswered: data[0] = transfer id. Reply as
+    /// MIGRATE_END (label 2 also while the transfer is still arriving).
+    pub const MIGRATE_DONE: u64 = 15;
     /// Request: data[0] = pid (local). Reply label 0: data[0] = STATE_*, bytes from data[1] =
     /// its label (`program` or `program/component`); label 1 = unknown.
     pub const STATE: u64 = 11;
@@ -1036,6 +1045,12 @@ pub mod procd {
     /// Reply bytes: one line per workload
     /// `name\tstate\tnode:pid\trestarts\tprogram\taddress` (address empty without a network).
     pub const WORKLOADS: u64 = 13;
+    /// Request: bytes = `target\0node\0` where target is a workload name or `node:pid`;
+    /// node empty = the best other node. The process moves live (memory, threads; its
+    /// connections are reset). Reply label 0 bytes = report; label 1 = error. A process on
+    /// another node is moved by that node in the background (the reply says it started):
+    /// waiting for it here would block this procd while the destination calls it.
+    pub const MOVE: u64 = 14;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

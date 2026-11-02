@@ -21,6 +21,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n\
   ps [-n]         workloads and processes (-n: with their nodes)\r\n\
   stop <workload> stop a workload the machine keeps running\r\n\
+  move <workload|node:pid> [node]  move it live to another node\r\n\
   kill <node:pid> end a process anywhere\r\n\
   where <node:pid>  why a process is where it is, and its moves\r\n\
   top             node load and processes by CPU time\r\n\

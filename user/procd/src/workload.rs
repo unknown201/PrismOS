@@ -166,7 +166,7 @@ fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) ->
     r.label() == 0 && r.word(0) == procd::STATE_RUNNING && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
 }
 
-fn procd_at(node: &str) -> Option<CapSlot> {
+pub fn procd_at(node: &str) -> Option<CapSlot> {
     let r = ipc::Message::new(fabric::LOOKUP).bytes(alloc::format!("procd@{node}").as_bytes()).call(crate::FABRIC).ok()?;
     if r.label() != 0 {
         return None;
@@ -237,6 +237,23 @@ fn set_last_try(name: &str, now: u64) {
     match l.iter_mut().find(|(n, _)| n == name) {
         Some(e) => e.1 = now,
         None => l.push((String::from(name), now)),
+    }
+}
+
+/// A workload's instance moved (live): its row names the new one.
+pub fn moved(label: &str, from: &str, pid: u64, to: &str, new_pid: u64, pause_ms: u64) {
+    let name = label.split('/').next().unwrap_or(label);
+    let s = store();
+    let now = sys::uptime_ms();
+    for id in s.find(&alloc::format!("workload:{name}")).unwrap_or_default() {
+        if attr(&s, id, "instance") == alloc::format!("{from} {pid}") {
+            let _ = s.set_attr(id, "instance", alloc::format!("{to} {new_pid}").as_bytes());
+            note(&s, id, &alloc::format!("{} s: moved from {from} to {to} ({pause_ms} ms pause)", now / 1000));
+        }
+    }
+    // A lease renewal on the new node may take a moment; the address it had is kept.
+    if let Some(p) = crate::TABLE.lock().procs.iter_mut().find(|p| p.pid == pid) {
+        p.address.clear();
     }
 }
 
