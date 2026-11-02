@@ -687,8 +687,8 @@ impl App {
                         Pane::Store => {
                             let id = r[0].as_str();
                             let name = r.get(2).map(String::as_str).unwrap_or("");
-                            let file = name.rsplit('/').next().filter(|n| !n.is_empty() && !n.starts_with('#')).map(String::from).unwrap_or_else(|| format!("node-{id}.bin"));
-                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(&format!("#{id}"))), esc(&file));
+                            let file = name.rsplit('/').next().filter(|n| !n.is_empty() && !n.starts_with('#')).map(String::from).unwrap_or_else(|| format!("node-{}.bin", id.trim_start_matches('#').replace('@', "-")));
+                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(id)), esc(&file));
                         }
                         _ => {}
                     }

@@ -387,9 +387,21 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         blob.push_str(e);
         blob.push('\0');
     }
-    // Shared file system mounts (`mounts = [...]` in the manifest), after the environment.
-    for m in services.iter().filter(|s| s.starts_with("mount=")) {
-        blob.push_str(m);
+    // Store mounts (`mounts = [...]` in the manifest), after the environment. With
+    // `backup = true` every file the program writes carries the `backup` tag.
+    let backup = services.iter().any(|s| s == "backup");
+    let mounts: Vec<&String> = services.iter().filter(|s| s.starts_with("mount=")).collect();
+    let default_mount = String::from("mount=/data=/");
+    let mounts = if mounts.is_empty() && backup { alloc::vec![&default_mount] } else { mounts };
+    for m in mounts {
+        let m = if !backup || m.contains("=?") {
+            m.clone()
+        } else if m.contains(" tags=") {
+            alloc::format!("{m}+backup")
+        } else {
+            alloc::format!("{m} tags=backup")
+        };
+        blob.push_str(&m);
         blob.push('\0');
     }
     let mut m = ipc::Message::new(prism_abi::linux::EXEC)

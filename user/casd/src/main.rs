@@ -34,6 +34,8 @@ use blkdev::BlkDev;
 prism_rt::entry!(main);
 
 const BLK: CapSlot = slots::ARG1;
+/// The fabric (backups to other nodes' stores).
+const FABRIC: CapSlot = slots::ARG2;
 
 const ENOENT: u64 = 2;
 const EIO: u64 = 5;
@@ -84,7 +86,107 @@ fn main(_arg: u64) {
     };
     pool.policy.dirty_bytes = 8 << 20;
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
+    thread::spawn(backup_thread, ep as u64).expect("backup thread");
     serve(&mut pool, ep, msg);
+}
+
+/// Seconds between backup passes.
+const BACKUP_EVERY_MS: u64 = 10_000;
+/// Bytes copied per read from this store during a backup.
+const BACKUP_PIECE: usize = 64 << 10;
+
+/// Opt-in backups (One-machine proposal Section 3.4): every node here tagged `backup` gets a
+/// copy in another node's store, made again whenever its content changes. The copy carries
+/// `backup-copy`, `backup-of:<node>.<id>`, `backup-alias:<path>` and the original's own tags
+/// (minus `backup`, `installed` and identity tags), filed under `/backups/<node><path>`;
+/// when this node is gone, a lookup of the path anywhere in the cluster finds the copy. This
+/// thread is an ordinary client of this store and of the others, so the serving thread never
+/// waits on another node.
+extern "C" fn backup_thread(ep: u64) -> ! {
+    let cluster = prism_store::Cluster::new(ep as CapSlot, FABRIC);
+    let ntf = ipc::notification_create().expect("backup notification");
+    loop {
+        let _ = ipc::timer_set(ntf, BACKUP_EVERY_MS, 1);
+        let _ = ipc::wait(ntf);
+        if let Err(e) = backup_pass(&cluster) {
+            dprintln!("casd: backup: {e}");
+        }
+    }
+}
+
+fn backup_pass(c: &prism_store::Cluster) -> Result<(), String> {
+    let peers = c.peers();
+    if peers.is_empty() {
+        return Ok(());
+    }
+    let (my_tag, my_name) = c.me();
+    let local = c.local;
+    for id in local.find("backup -backup-copy").map_err(|e| e.msg)? {
+        let st = local.stat(id).map_err(|e| e.msg)?;
+        let digest = hex(&local.digest(id).map_err(|e| e.msg)?);
+        let done = local.get_attr(id, "backup.digest").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
+        let at = local.get_attr(id, "backup.node").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
+        let alive = at.as_ref().and_then(|n| peers.iter().find(|p| &p.1 == n));
+        if done.as_deref() == Some(digest.as_str()) && alive.is_some() {
+            continue;
+        }
+        let (_, peer_name, peer_cap) = alive.unwrap_or(&peers[0]).clone();
+        let peer = prism_store::Store(peer_cap);
+        let mark = alloc::format!("backup-of:{my_tag:04x}.{id}");
+        let alias = st.aliases.first().cloned();
+        let copy = match peer.find(&mark).map_err(|e| e.msg)?.first() {
+            Some(&n) => n,
+            None => {
+                let mut tags: Vec<String> = alloc::vec![String::from("backup-copy"), mark.clone()];
+                if let Some(a) = &alias
+                    && a.len() + 13 <= 128
+                {
+                    tags.push(alloc::format!("backup-alias:{a}"));
+                }
+                for t in &st.tags {
+                    if t != "backup" && t != "installed" && !s::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p)) && !t.starts_with("backup-") {
+                        tags.push(t.clone());
+                    }
+                }
+                let refs: Vec<&str> = tags.iter().map(|t| t.as_str()).collect();
+                let path = alias.as_ref().map(|a| alloc::format!("/backups/{my_name}{a}"));
+                peer.create(&refs, path.as_deref(), true).map_err(|e| e.msg)?
+            }
+        };
+        // Stream the content across in word-sized pieces (frames do not cross nodes).
+        let (h, _) = peer.open(copy, s::OPEN_WRITE | s::OPEN_TRUNC).map_err(|e| e.msg)?;
+        let mut buf = alloc::vec![0u8; BACKUP_PIECE];
+        let mut off = 0u64;
+        let r = loop {
+            let n = match local.read(prism_store::NODE | id, off, &mut buf) {
+                Ok(n) => n,
+                Err(e) => break Err(e.msg),
+            };
+            if n == 0 {
+                break Ok(());
+            }
+            let mut sent = 0;
+            let mut fail = None;
+            for piece in buf[..n].chunks(s::MAX_BYTES) {
+                if let Err(e) = peer.write_small(h, off + sent as u64, piece) {
+                    fail = Some(e.msg);
+                    break;
+                }
+                sent += piece.len();
+            }
+            if let Some(e) = fail {
+                break Err(e);
+            }
+            off += n as u64;
+        };
+        let closed = peer.close(h).map_err(|e| e.msg);
+        r?;
+        closed?;
+        local.set_attr(id, "backup.digest", digest.as_bytes()).map_err(|e| e.msg)?;
+        local.set_attr(id, "backup.node", peer_name.as_bytes()).map_err(|e| e.msg)?;
+        dprintln!("casd: backed up {} ({} bytes) to {peer_name}", alias.as_deref().unwrap_or("an unfiled node"), off);
+    }
+    Ok(())
 }
 
 fn secret_of(msg: &ipc::Reply) -> Vec<u8> {
@@ -122,6 +224,7 @@ fn locked(ep: CapSlot, mut msg: ipc::Reply, reply: Option<ipc::Message<'static>>
 fn serve_after_unlock(mut pool: Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
     pool.policy.dirty_bytes = 8 << 20;
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
+    thread::spawn(backup_thread, ep as u64).expect("backup thread");
     serve(&mut pool, ep, msg);
 }
 
@@ -359,9 +462,9 @@ fn pair(s: &str) -> (&str, &str) {
     s.split_once('\0').unwrap_or((s, ""))
 }
 
-/// Bytes that fit after `words` header words.
+/// Bytes that fit after `words` header words (a reply must also pass a fabric proxy).
 fn room(words: usize) -> usize {
-    (prism_abi::IPC_DATA_WORDS - 1 - words) * 8
+    s::room(words)
 }
 
 struct Server<'a> {

@@ -754,7 +754,7 @@ fn write_filled(c: &mut Conn) {
     }
     let ok = match c.upload.as_mut() {
         Some((Upload::File(id, off) | Upload::Object(id, off), _)) => {
-            let r = prism_store::Store(STORE).write_frame(prism_store::NODE | *id, *off, n, cap);
+            let r = prism_store::Cluster::new(STORE, FABRIC).write_frame(prism_store::NODE | *id, *off, n, cap);
             *off += n as u64;
             r.is_ok()
         }
@@ -769,7 +769,7 @@ fn write_filled(c: &mut Conn) {
 fn finish_upload(c: &mut Conn) {
     match c.upload.take() {
         Some((Upload::File(id, written), _)) => {
-            let _ = prism_store::Store(STORE).fsync(prism_store::NODE | id);
+            let _ = prism_store::Cluster::new(STORE, FABRIC).fsync(prism_store::NODE | id);
             c.respond("200 OK", &alloc::format!("{written} bytes written\n"));
         }
         Some((Upload::Object(id, written), _)) => {
@@ -797,7 +797,7 @@ fn pump_download(c: &mut Conn) {
     };
     let Some(d) = c.download.as_mut() else { return };
     let want = ((d.size - d.off) as usize).min(FRAME_BYTES);
-    let n = prism_store::Store(STORE).read_frame(prism_store::NODE | d.ino, d.off, want, cap, 0).unwrap_or(0);
+    let n = prism_store::Cluster::new(STORE, FABRIC).read_frame(prism_store::NODE | d.ino, d.off, want, cap, 0).unwrap_or(0);
     if n == 0 {
         // Short file or a read error: the browser sees a truncated download.
         c.download = None;

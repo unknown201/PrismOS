@@ -9,3 +9,4 @@ description = "Client for the PrismOS store (casd): nodes, tags, attributes, ali
 prism-abi.workspace = true
 prism-rt.workspace = true
 blake3 = { version = "1", default-features = false }
+spin.workspace = true

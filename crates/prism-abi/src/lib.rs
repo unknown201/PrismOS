@@ -799,10 +799,16 @@ pub mod store {
     pub const STAT_DIGEST: u64 = 1;
     /// The tags or aliases did not fit in the reply.
     pub const STAT_TRUNCATED: u64 = 2;
-    /// Largest payload per READ/WRITE (three header words).
-    pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
+    /// Largest payload per READ/WRITE (three header words). Every request and reply of the
+    /// store fits a fabric proxy (`fabric::MAX_PROXY_WORDS`), so another node's store answers
+    /// the same protocol.
+    pub const MAX_BYTES: usize = (super::fabric::MAX_PROXY_WORDS - 3) * 8;
     /// Most ids per FIND reply.
-    pub const FIND_MAX: usize = super::IPC_DATA_WORDS - 4;
+    pub const FIND_MAX: usize = super::fabric::MAX_PROXY_WORDS - 4;
+    /// Bytes a reply may carry after `words` header words.
+    pub const fn room(words: usize) -> usize {
+        (super::fabric::MAX_PROXY_WORDS - 1 - words) * 8
+    }
 
     /// Tag prefixes that name what a node is; together with `installed` each is held by one
     /// node (casd enforces it, `casfs::pool::UNIQUE_KINDS`).

@@ -146,6 +146,7 @@ dependencies = [
  "prism-abi",
  "prism-casfs",
  "prism-rt",
+ "prism-store",
 ]
 
 [[package]]
@@ -1058,6 +1059,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-rt",
+ "spin 0.10.1",
 ]
 
 [[package]]

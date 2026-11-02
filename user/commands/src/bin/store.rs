@@ -13,7 +13,7 @@ use core::fmt::Write;
 
 use prism_abi::slots;
 use prism_commands::{Console, Out};
-use prism_store::{Entry, NODE, Store, hex};
+use prism_store::{Cluster, Entry, NODE, hex};
 
 prism_rt::entry!(main);
 
@@ -26,8 +26,9 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 \x20      | unlock <secret>   (an encrypted pool whose secret the host did not supply)\r\n\
 targets: /alias/path, #<node id>, @<digest prefix>; queries: tags, key:*, -tag\r\n";
 
-fn s() -> Store {
-    Store(slots::ARG6)
+/// The machine's store: this node's casd first, every other node's through the fabric.
+fn s() -> Cluster {
+    Cluster::new(slots::ARG6, slots::ARG2)
 }
 
 fn size(n: u64) -> String {
@@ -63,8 +64,9 @@ fn node(t: &str) -> Result<u64, String> {
 /// One line per node: id, size, name (alias or #id), tags.
 fn node_line(o: &mut Out, id: u64) {
     let Ok(st) = s().stat(id) else { return };
-    let name = st.aliases.first().cloned().unwrap_or_else(|| alloc::format!("#{id}"));
-    let _ = write!(o, "#{:<6} {:>9}  {:<40} {}\r\n", id, size(st.size), name, st.tags.join(" "));
+    let label = s().label(id);
+    let name = st.aliases.first().cloned().unwrap_or_else(|| label.clone());
+    let _ = write!(o, "{:<7} {:>9}  {:<40} {}\r\n", label, size(st.size), name, st.tags.join(" "));
 }
 
 fn ls(o: &mut Out, path: &str) -> Result<(), String> {
@@ -78,7 +80,7 @@ fn ls(o: &mut Out, path: &str) -> Result<(), String> {
             let _ = write!(o, "{:>9}  {}/\r\n", "", e.name);
         } else {
             let tags = st.stat(e.id).map(|x| x.tags.join(" ")).unwrap_or_default();
-            let _ = write!(o, "{:>9}  {:<32} #{:<6} {tags}\r\n", size(e.size), e.name, e.id);
+            let _ = write!(o, "{:>9}  {:<32} {:<7} {tags}\r\n", size(e.size), e.name, st.label(e.id));
         }
     }
     Ok(())
@@ -94,7 +96,7 @@ fn stat(o: &mut Out, t: &str) -> Result<(), String> {
     }
     let id = node(t)?;
     let x = st.stat(id).map_err(|e| e.msg)?;
-    let _ = write!(o, "node     #{id}\r\nsize     {} ({} bytes)\r\n", size(x.size), x.size);
+    let _ = write!(o, "node     {}\r\nsize     {} ({} bytes)\r\n", st.label(id), size(x.size), x.size);
     let _ = write!(o, "content  {}\r\n", x.digest.map(|d| alloc::format!("blake3:{}", hex(&d))).unwrap_or_else(|| String::from("(digest computed on demand: `store verify`)")));
     let _ = write!(o, "tags     {}\r\n", if x.tags.is_empty() { String::from("(none)") } else { x.tags.join(" ") });
     let _ = write!(o, "aliases  {}\r\n", if x.aliases.is_empty() { String::from("(none: unfiled)") } else { x.aliases.join("  ") });
@@ -125,7 +127,7 @@ fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> 
         return Ok(());
     }
     let id = st.write_path(path, &[], text.as_bytes()).map_err(|e| e.msg)?;
-    let _ = write!(o, "wrote {} bytes to {path} (#{id})\r\n", text.len());
+    let _ = write!(o, "wrote {} bytes to {path} ({})\r\n", text.len(), st.label(id));
     Ok(())
 }
 
@@ -135,7 +137,7 @@ fn verify(o: &mut Out, q: &str) -> Result<(), String> {
     for id in st.find(q).map_err(|e| e.msg)? {
         match st.verify(id) {
             Ok(()) => ok += 1,
-            Err(e) => bad.push(alloc::format!("#{id}: {}", e.msg)),
+            Err(e) => bad.push(alloc::format!("{}: {}", st.label(id), e.msg)),
         }
     }
     let _ = write!(o, "{ok} node(s) verified{}\r\n", if bad.is_empty() { String::new() } else { alloc::format!(", {} FAILED", bad.len()) });
@@ -202,7 +204,8 @@ fn main(_arg: u64) {
         }
         ["alias", t, p] => node(t).and_then(|id| st.alias_set(id, p, false).map_err(|e| e.msg)).map(|_| ()),
         ["unalias", p] => st.alias_del(p).map_err(|e| e.msg).map(|id| {
-            let _ = write!(o, "{p} removed; node #{id} stays (`store rm #{id}` deletes it)\r\n");
+            let l = st.label(id);
+            let _ = write!(o, "{p} removed; node {l} stays (`store rm {l}` deletes it)\r\n");
         }),
         ["mv", f, t] => st.alias_move(f, t, false).map_err(|e| e.msg).map(|_| ()),
         ["history", t] => node(t).and_then(|id| st.history(id).map_err(|e| e.msg)).map(|h| {
@@ -223,13 +226,13 @@ fn main(_arg: u64) {
         ["verify"] => verify(&mut o, ""),
         ["verify", ..] => verify(&mut o, a.strip_prefix("verify").unwrap_or("").trim()),
         ["info"] => info(&mut o),
-        ["unlock", secret] => st.unlock(secret.as_bytes()).map_err(|e| e.msg).map(|_| {
+        ["unlock", secret] => st.local.unlock(secret.as_bytes()).map_err(|e| e.msg).map(|_| {
             let _ = write!(o, "store unlocked; services that started without it pick it up when restarted\r\n");
         }),
-        ["clean"] => st.clean(64).map_err(|e| e.msg).map(|(n, b)| {
+        ["clean"] => st.local.clean(64).map_err(|e| e.msg).map(|(n, b)| {
             let _ = write!(o, "{n} segment(s) emptied, {} moved\r\n", size(b));
         }),
-        ["snapshot", "list"] => st.snapshot(prism_abi::store::SNAP_LIST, "", "").map_err(|e| e.msg).map(|t| {
+        ["snapshot", "list"] => st.local.snapshot(prism_abi::store::SNAP_LIST, "", "").map_err(|e| e.msg).map(|t| {
             if t.is_empty() {
                 let _ = write!(o, "no snapshots\r\n");
             }
@@ -242,12 +245,12 @@ fn main(_arg: u64) {
         }),
         ["snapshot", "create", name, ..] => {
             let q = a.splitn(4, char::is_whitespace).nth(3).unwrap_or("").trim();
-            st.snapshot(prism_abi::store::SNAP_CREATE, name, q).map_err(|e| e.msg).map(|t| {
+            st.local.snapshot(prism_abi::store::SNAP_CREATE, name, q).map_err(|e| e.msg).map(|t| {
                 let f: Vec<&str> = t.split(' ').collect();
                 let _ = write!(o, "snapshot {name}: {} node(s), {} of content (shared, nothing copied)\r\n", f.first().unwrap_or(&"0"), size(f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0)));
             })
         }
-        ["snapshot", "show", name] => st.snapshot(prism_abi::store::SNAP_SHOW, name, "").map_err(|e| e.msg).map(|t| {
+        ["snapshot", "show", name] => st.local.snapshot(prism_abi::store::SNAP_SHOW, name, "").map_err(|e| e.msg).map(|t| {
             for l in t.lines() {
                 let f: Vec<&str> = l.split(' ').collect();
                 if f.len() >= 2 {
@@ -258,10 +261,10 @@ fn main(_arg: u64) {
                 }
             }
         }),
-        ["snapshot", "drop", name] => st.snapshot(prism_abi::store::SNAP_DROP, name, "").map_err(|e| e.msg).map(|_| {
+        ["snapshot", "drop", name] => st.local.snapshot(prism_abi::store::SNAP_DROP, name, "").map_err(|e| e.msg).map(|_| {
             let _ = write!(o, "snapshot {name} dropped\r\n");
         }),
-        ["snapshot", "restore", name] => st.snapshot(prism_abi::store::SNAP_RESTORE, name, "").map_err(|e| e.msg).map(|t| {
+        ["snapshot", "restore", name] => st.local.snapshot(prism_abi::store::SNAP_RESTORE, name, "").map_err(|e| e.msg).map(|t| {
             let f: Vec<&str> = t.split(' ').collect();
             let _ = write!(o, "snapshot {name}: {} node(s) restored, {} unchanged, {} deleted since\r\n", f.first().unwrap_or(&"0"), f.get(1).unwrap_or(&"0"), f.get(2).unwrap_or(&"0"));
         }),

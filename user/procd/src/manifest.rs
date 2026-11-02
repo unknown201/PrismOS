@@ -147,6 +147,12 @@ impl Manifest {
                                 c.services.push(String::from("trace"));
                             }
                         }
+                        "backup" => {
+                            // What the component writes is backed up to another node.
+                            if value == "true" {
+                                c.services.push(String::from("backup"));
+                            }
+                        }
                         "latency_class" => {
                             c.priority = match parse_string(value).as_deref() {
                                 Some("realtime") => 12,

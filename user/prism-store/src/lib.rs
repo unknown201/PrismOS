@@ -10,6 +10,10 @@
 
 extern crate alloc;
 
+pub mod cluster;
+
+pub use cluster::Cluster;
+
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
@@ -243,6 +247,12 @@ impl Store {
             size = r.word(1);
         }
         Ok(size)
+    }
+
+    /// One WRITE message (at most `MAX_BYTES`); returns the new size. Works through a
+    /// fabric proxy (no frame).
+    pub fn write_small(&self, h: u64, off: u64, data: &[u8]) -> R<u64> {
+        Ok(self.call(ipc::Message::new(s::WRITE).word(h).word(off).bytes(data))?.word(1))
     }
 
     fn write_bulk(&self, h: u64, off: u64, data: &[u8]) -> R<u64> {

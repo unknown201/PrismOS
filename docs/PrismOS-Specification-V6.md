@@ -956,6 +956,14 @@ create <name> [query]` pins the content of matching nodes without copying (`rest
 `show`, `drop`); a segment cleaner compacts half-empty chunk segments when the store is
 idle (`store clean` on demand).
 
+**One store for the machine.** Each node's casd is published in the fabric as `store`;
+`prism_store::Cluster` (used by the `store` command, webd and linuxd) looks paths up on
+this node first, then on the others, lists folders and answers tag queries as the union of
+all nodes, and names every id with its node (`#93@prism-0001`). New data lands on the node
+of the writer. A node tagged `backup` is copied to another node's store by its casd and
+found by its path when its own node is gone; `backup = true` in a manifest tags what a Linux
+program writes. One-machine proposal Section 7.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,

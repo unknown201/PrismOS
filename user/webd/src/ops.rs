@@ -7,13 +7,14 @@ use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, Rights, fabric, pkg, procd, slots};
 use prism_rt::{cap, ipc};
-use prism_store::{Entry, Store, hex};
+use prism_store::{Cluster, Entry, hex};
 
 use crate::http::OP_TEXT;
 use crate::{BIT_EXIT, FABRIC, PKGD, PROCD, SHARED, STORE, SVC, Session};
 
-fn st() -> Store {
-    Store(STORE)
+/// The machine's store: this node's casd first, the others through the fabric.
+fn st() -> Cluster {
+    Cluster::new(STORE, FABRIC)
 }
 
 fn se(e: prism_store::Error) -> String {
@@ -103,7 +104,7 @@ fn procd_for(node: &str) -> Option<(CapSlot, bool)> {
 /// installed `ui:<file>` node, which a `ui` package may have replaced.
 pub fn package_file(name: &str) -> Option<Vec<u8>> {
     let (prefix, rest, _) = prism_store::identity(name);
-    st().installed_bytes(&alloc::format!("{prefix}{rest}")).ok().flatten()
+    st().local.installed_bytes(&alloc::format!("{prefix}{rest}")).ok().flatten()
 }
 
 fn reply(id: &str, kind: &str, payload: &str) -> Frames {
@@ -286,12 +287,13 @@ fn node_rows() -> String {
 
 /// The row of one node: id, size, name (its alias, or `#id`), tags (comma separated),
 /// version, digest.
-fn node_row(s: &Store, id: u64) -> Option<String> {
+fn node_row(s: &Cluster, id: u64) -> Option<String> {
     let stat = s.stat(id).ok()?;
-    let name = stat.aliases.first().cloned().unwrap_or_else(|| alloc::format!("#{id}"));
+    let label = s.label(id);
+    let name = stat.aliases.first().cloned().unwrap_or_else(|| label.clone());
     let tags: Vec<&str> = stat.tags.iter().map(|t| t.as_str()).filter(|t| !t.starts_with("version:")).collect();
     Some(alloc::format!(
-        "{id}\t{}\t{name}\t{}\t{}\t{}\n",
+        "{label}\t{}\t{name}\t{}\t{}\t{}\n",
         stat.size,
         tags.join(","),
         stat.tag_value("version").unwrap_or(""),

@@ -151,6 +151,8 @@ fn main(_arg: u64) {
         // casd's timer thread calls its own endpoint, so it needs SEND too.
         Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // Backups go to other nodes' stores through the fabric.
+        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // casd's first message is the secret; it answers once its pool is mounted.
     if let Err(e) = prism_store::Store(fs_ep).unlock(&key) {
@@ -159,6 +161,13 @@ fn main(_arg: u64) {
     match prism_store::Store(fs_ep).info() {
         Ok(_) => {
             SUP.lock().as_mut().unwrap().store = Some(fs_ep);
+            // One store for the machine: other nodes reach this one as `store@<node>`.
+            if let Ok(send_side) = cap::copy(0, fs_ep, 0, Rights::SEND) {
+                match ipc::Message::new(fabric::REGISTER).bytes(b"store").cap(send_side).call(fabric_ep) {
+                    Ok(r) if r.label() == 0 => {}
+                    other => dprintln!("init: registering the store failed: {:?}", other.map(|r| r.label())),
+                }
+            }
             // The services started before the store: run what it has installed for them.
             for name in ["console", "netd", "fabricd"] {
                 let rd = archive.find(name).map(|e| e.data);
@@ -195,6 +204,8 @@ fn main(_arg: u64) {
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // Linux programs see the whole machine's store (other nodes through the fabric).
+        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "procd", &[
         pool.clone(),

@@ -15,12 +15,13 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, slots, store as abi};
-use prism_store::{Entry, NODE, Store};
+use prism_store::{Cluster, Entry, NODE};
 use spin::Mutex;
 
 use crate::linux::{EEXIST, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
 
 const STORE: CapSlot = slots::ARG2;
+const FABRIC: CapSlot = slots::ARG3;
 
 /// The default mount point inside Linux processes.
 pub const MOUNT: &str = "/data";
@@ -98,8 +99,9 @@ fn addr(ino: u64) -> u64 {
     }
 }
 
-fn s() -> Store {
-    Store(STORE)
+/// The machine's store: this node's casd first, the others through the fabric.
+fn s() -> Cluster {
+    Cluster::new(STORE, FABRIC)
 }
 
 fn errno(e: prism_store::Error) -> i64 {
