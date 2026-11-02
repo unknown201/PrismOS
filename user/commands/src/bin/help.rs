@@ -25,7 +25,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   top             node load and processes by CPU time\r\n\
   explain <prog> [@node]  dry-run placement\r\n\
   feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
-  pkg list|install <n>|update [@all]|remove <n>|repo <ip>|info|kernel  packages\r\n\
+  pkg list|install <n>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
   svc list|reboot  supervised services; reboot this node\r\n\
   web [token <secret>|token off]  the web interface's address and access token\r\n\
   store ls|find|stat|cat|put|tag|attr|alias|mv|rm|history|verify|info  the node's store: nodes, tags, aliases\r\n\

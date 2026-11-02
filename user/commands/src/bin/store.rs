@@ -21,7 +21,9 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 \x20      | put <path> <text> | append <path> <text> | rm <target> | mkdir <path> | rmdir <path>\r\n\
 \x20      | tag <target> <tag>... | untag <target> <tag>... | attr <target> [key [value]]\r\n\
 \x20      | alias <target> <path> | unalias <path> | mv <from> <to>\r\n\
-\x20      | history <target> | restore <target> <seq> | verify [query] | info\r\n\
+\x20      | history <target> | restore <target> <seq> | verify [query] | info | clean\r\n\
+\x20      | snapshot list | snapshot create <name> [query] | snapshot show|drop|restore <name>\r\n\
+\x20      | unlock <secret>   (an encrypted pool whose secret the host did not supply)\r\n\
 targets: /alias/path, #<node id>, @<digest prefix>; queries: tags, key:*, -tag\r\n";
 
 fn s() -> Store {
@@ -150,6 +152,7 @@ fn info(o: &mut Out) -> Result<(), String> {
     let _ = write!(o, "chunks   {} of {} segments of {} in use ({} of {})\r\n", i[3], i[4], size(i[5]), size(i[3] * i[5]), size(i[4] * i[5]));
     let _ = write!(o, "metadata {} of {} pages ({} of {})\r\n", i[1], i[2], size(i[1] * 4096), size(i[2] * 4096));
     let _ = write!(o, "commits  explicit {} sync {} quiet {} pressure {} age {}; intent-log writes {} (since casd started)\r\n", i[6], i[7], i[8], i[9], i[10], i[11]);
+    let _ = write!(o, "cleaner  {} segment(s) emptied, {} moved; chunks are {}\r\n", i[12], size(i[13]), if i[14] == 1 { "encrypted at rest" } else { "not encrypted" });
     Ok(())
 }
 
@@ -220,6 +223,48 @@ fn main(_arg: u64) {
         ["verify"] => verify(&mut o, ""),
         ["verify", ..] => verify(&mut o, a.strip_prefix("verify").unwrap_or("").trim()),
         ["info"] => info(&mut o),
+        ["unlock", secret] => st.unlock(secret.as_bytes()).map_err(|e| e.msg).map(|_| {
+            let _ = write!(o, "store unlocked; services that started without it pick it up when restarted\r\n");
+        }),
+        ["clean"] => st.clean(64).map_err(|e| e.msg).map(|(n, b)| {
+            let _ = write!(o, "{n} segment(s) emptied, {} moved\r\n", size(b));
+        }),
+        ["snapshot", "list"] => st.snapshot(prism_abi::store::SNAP_LIST, "", "").map_err(|e| e.msg).map(|t| {
+            if t.is_empty() {
+                let _ = write!(o, "no snapshots\r\n");
+            }
+            for l in t.lines() {
+                let f: Vec<&str> = l.split(' ').collect();
+                if f.len() >= 4 {
+                    let _ = write!(o, "{:<20} {}  {} node(s)  {}\r\n", f[0], when(f[1].parse().unwrap_or(0)), f[2], size(f[3].parse().unwrap_or(0)));
+                }
+            }
+        }),
+        ["snapshot", "create", name, ..] => {
+            let q = a.splitn(4, char::is_whitespace).nth(3).unwrap_or("").trim();
+            st.snapshot(prism_abi::store::SNAP_CREATE, name, q).map_err(|e| e.msg).map(|t| {
+                let f: Vec<&str> = t.split(' ').collect();
+                let _ = write!(o, "snapshot {name}: {} node(s), {} of content (shared, nothing copied)\r\n", f.first().unwrap_or(&"0"), size(f.get(1).and_then(|x| x.parse().ok()).unwrap_or(0)));
+            })
+        }
+        ["snapshot", "show", name] => st.snapshot(prism_abi::store::SNAP_SHOW, name, "").map_err(|e| e.msg).map(|t| {
+            for l in t.lines() {
+                let f: Vec<&str> = l.split(' ').collect();
+                if f.len() >= 2 {
+                    let now = st.stat(f[0].parse().unwrap_or(0)).ok();
+                    let name = now.as_ref().and_then(|s| s.aliases.first().cloned()).unwrap_or_else(|| alloc::format!("#{} (deleted)", f[0]));
+                    let changed = now.as_ref().is_some_and(|s| s.digest.map(|d| hex(&d)).as_deref() != f.get(2).copied());
+                    let _ = write!(o, "#{:<6} {:>9}  {name}{}\r\n", f[0], size(f[1].parse().unwrap_or(0)), if changed { "  (changed since)" } else { "" });
+                }
+            }
+        }),
+        ["snapshot", "drop", name] => st.snapshot(prism_abi::store::SNAP_DROP, name, "").map_err(|e| e.msg).map(|_| {
+            let _ = write!(o, "snapshot {name} dropped\r\n");
+        }),
+        ["snapshot", "restore", name] => st.snapshot(prism_abi::store::SNAP_RESTORE, name, "").map_err(|e| e.msg).map(|t| {
+            let f: Vec<&str> = t.split(' ').collect();
+            let _ = write!(o, "snapshot {name}: {} node(s) restored, {} unchanged, {} deleted since\r\n", f.first().unwrap_or(&"0"), f.get(1).unwrap_or(&"0"), f.get(2).unwrap_or(&"0"));
+        }),
         _ => {
             con.write(USAGE);
             Ok(())

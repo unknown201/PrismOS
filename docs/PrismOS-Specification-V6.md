@@ -931,6 +931,23 @@ interface's Files pane is the alias tree and its Tags pane a query over every no
 `cargo xtask deploy --format` wipes both partitions (`vm/flash.sh --format`); otherwise a
 flash keeps the store.
 
+**Updates, rollback, maintenance.** init starts every service (except blkd and casd) from
+its installed node, so a package update survives a reboot; a boot image the store has not
+seen before wins over packages, so a flash always runs what was flashed. A service that
+dies within its trial window is rolled back in memory and in the store; `pkg rollback
+<name>` returns to the previous version (or the boot image's copy). `store snapshot
+create <name> [query]` pins the content of matching nodes without copying (`restore`,
+`show`, `drop`); a segment cleaner compacts half-empty chunk segments when the store is
+idle (`store clean` on demand).
+
+**Encryption at rest.** When the host passes a secret through QEMU's fw_cfg
+(`-fw_cfg name=opt/prism/pool-key,file=...`), init hands it to casd at boot and blank
+partitions are formatted encrypted: chunks, inline objects and the intent log are
+ChaCha20-Poly1305/ChaCha20 under keys derived from a pool key that is sealed in the
+superblock under the secret; chunk headers carry keyed ids. The disk alone reveals no
+content. Without the secret the store stays locked (services run from the boot image)
+until `store unlock <secret>`.
+
 **History.** Stage 4d (2026-10-31) introduced a per-node file system, `fsd`, with an inode
 format (`PRSMFS02`) on `prism-data`, and stage 3d moved `pkgd`'s object store onto it as
 files under `/cas`. CasFS replaced both on 2026-11-01 (stages C1-C3 of the proposal): `fsd`,
@@ -1072,6 +1089,7 @@ near-term milestones.
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
+| **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
 | **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |

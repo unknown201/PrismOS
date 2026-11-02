@@ -15,7 +15,8 @@ use alloc::vec::Vec;
 use crate::btree::{MAX_VAL, Tree};
 use crate::cdc;
 use crate::codec::{Dec, Enc, get_u32, get_u64};
-use crate::data::{Data, chunk_blocks};
+use crate::crypt::{PoolKey, TAG};
+use crate::data::{CHUNK_ENCRYPTED, Data, chunk_blocks};
 use crate::dev::BlockDev;
 use crate::ilog::{IntentLog, Op};
 use crate::keys::{self, k, k1, k1s, k2, k2s, ks, num};
@@ -43,18 +44,21 @@ pub const UNIQUE_KINDS: [&str; 7] = ["program:", "manifest:", "firmware:", "cuda
 pub const INSTALLED: &str = "installed";
 const NODE_ZOMBIE: u32 = 1;
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct FormatOptions {
     pub pool_id: [u8; 16],
     pub profile: ChunkProfile,
     /// Segment size in blocks (default 8192 = 32 MiB).
     pub seg_blocks: u64,
     pub time: u64,
+    /// Encrypt the pool: the operator's secret and 60 random bytes (the pool key, the salt
+    /// and nonce of its seal).
+    pub encrypt: Option<(Vec<u8>, [u8; 60])>,
 }
 
 impl Default for FormatOptions {
     fn default() -> FormatOptions {
-        FormatOptions { pool_id: [0; 16], profile: ChunkProfile::DEFAULT, seg_blocks: 8192, time: 0 }
+        FormatOptions { pool_id: [0; 16], profile: ChunkProfile::DEFAULT, seg_blocks: 8192, time: 0, encrypt: None }
     }
 }
 
@@ -63,6 +67,9 @@ pub struct Handle(pub u64);
 
 /// Where a [`Pool::find`] page ended: (tag set, node).
 pub type FindCursor = (u32, u64);
+
+/// One node of a snapshot: (node id, size, content digest).
+pub type SnapEntry = (u64, u64, Option<[u8; 32]>);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct OpenFlags {
@@ -113,6 +120,10 @@ pub struct Info {
     pub segment_bytes: u64,
     pub commits: [u64; TRIGGERS],
     pub ilog_writes: u64,
+    /// Segments the cleaner emptied, and the bytes it moved, since mount.
+    pub cleaned_segments: u64,
+    pub cleaned_bytes: u64,
+    pub encrypted: bool,
     pub dirty_bytes: u64,
     pub dirty_pages: usize,
 }
@@ -307,8 +318,11 @@ pub struct Pool {
     last_commit: u64,
     commits: [u64; TRIGGERS],
     ilog_writes: u64,
+    cleaned: (u64, u64),
     chunk_cache: Option<(u64, Rc<Vec<u8>>)>,
     tag_names: BTreeMap<u32, String>,
+    /// The pool key of an encrypted pool.
+    key: Option<PoolKey>,
 }
 
 fn split_path(path: &str) -> Result<Vec<&str>> {
@@ -374,8 +388,16 @@ impl Pool {
         let mut ctr = [1u64; COUNTERS];
         ctr[CTR_FOLDER] = ROOT_FOLDER + 1;
         ctr[CTR_SET] = 1; // set 0 is the empty tag set
+        let (flags, sealed, key) = match &o.encrypt {
+            Some((secret, random)) => {
+                let key = PoolKey::from_random(random[..32].try_into().unwrap());
+                let sealed = key.seal(secret, random[32..].try_into().unwrap());
+                (FLAG_ENCRYPTED, sealed, Some(key))
+            }
+            None => (0, [0; 96], None),
+        };
         let sb = Superblock {
-            flags: 0,
+            flags,
             pool_id: o.pool_id,
             generation: 0,
             root: 0,
@@ -387,9 +409,10 @@ impl Pool {
             open_off: 0,
             profile: o.profile,
             time: o.time,
-            sealed_key: [0; 96],
+            sealed_key: sealed,
         };
         let mut p = Pool::assemble(meta, data, sb, [0, 0]);
+        p.key = key;
         p.now = o.time;
         p.put_folder(ROOT_FOLDER, &FolderRec { parent: 0, explicit: true, children: 0, name: Vec::new() })?;
         p.commit(Trigger::Explicit)?;
@@ -422,12 +445,35 @@ impl Pool {
             last_commit: 0,
             commits: [0; TRIGGERS],
             ilog_writes: 0,
+            cleaned: (0, 0),
             chunk_cache: None,
             tag_names: BTreeMap::new(),
+            key: None,
         }
     }
 
-    pub fn mount(mut meta: Box<dyn BlockDev>, mut data: Box<dyn BlockDev>, now: u64) -> Result<Pool> {
+    /// Mounts a pool that is not encrypted (an encrypted one answers `Error::Locked`).
+    pub fn mount(meta: Box<dyn BlockDev>, data: Box<dyn BlockDev>, now: u64) -> Result<Pool> {
+        Pool::mount_with(meta, data, now, None)
+    }
+
+    /// Whether the pool on these devices is encrypted (reads the superblocks only).
+    pub fn is_encrypted_on(meta: &mut dyn BlockDev) -> Result<bool> {
+        let mut b = zero_block();
+        let mut best: Option<Superblock> = None;
+        for slot in 0..2 {
+            meta.read(slot, &mut b)?;
+            if let Some(sb) = Superblock::decode(&b)
+                && best.as_ref().is_none_or(|x| sb.generation > x.generation)
+            {
+                best = Some(sb);
+            }
+        }
+        Ok(best.is_some_and(|sb| sb.flags & FLAG_ENCRYPTED != 0))
+    }
+
+    /// Mounts a pool; an encrypted one needs the operator's `secret`.
+    pub fn mount_with(mut meta: Box<dyn BlockDev>, mut data: Box<dyn BlockDev>, now: u64, secret: Option<&[u8]>) -> Result<Pool> {
         let mut b = zero_block();
         let mut best: Option<Superblock> = None;
         for slot in 0..2 {
@@ -443,11 +489,13 @@ impl Pool {
         if hdr.pool_id != sb.pool_id || hdr.seg_blocks != sb.seg_blocks || hdr.seg_count != sb.seg_count {
             return Err(Error::Corrupt("data partition belongs to another pool"));
         }
+        let key = if sb.flags & FLAG_ENCRYPTED != 0 { Some(PoolKey::unseal(secret.ok_or(Error::Locked)?, &sb.sealed_key)?) } else { None };
         let slot = (sb.generation % 2) as usize;
         let mut region_gen = [0u64; 2];
         region_gen[slot] = sb.generation;
         let l = sb.layout;
         let mut p = Pool::assemble(meta, data, sb, region_gen);
+        p.key = key;
         p.now = now;
         let mut bm = vec![0u8; l.bitmap_blocks as usize * BLOCK];
         p.tree.dev.read(l.bitmap[slot], &mut bm)?;
@@ -459,7 +507,7 @@ impl Pool {
             p.free_segs.remove(&num(&key, 1));
         }
         p.free_segs.remove(&p.sb.open_seg);
-        let ops = IntentLog::read(p.tree.dev.as_mut(), l.ilog_first, l.ilog_blocks, p.sb.generation)?;
+        let ops = IntentLog::read(p.tree.dev.as_mut(), l.ilog_first, l.ilog_blocks, p.sb.generation, p.key.as_ref())?;
         if !ops.is_empty() {
             p.replaying = true;
             for op in ops {
@@ -561,7 +609,7 @@ impl Pool {
             return Ok(());
         }
         if self.ilog.fits() && self.ilog.pending() <= 4 << 20 {
-            self.ilog.persist(self.tree.dev.as_mut())?;
+            self.ilog.persist(self.tree.dev.as_mut(), self.key.as_ref())?;
             self.ilog_writes += 1;
             Ok(())
         } else {
@@ -617,6 +665,9 @@ impl Pool {
             segment_bytes: self.sb.seg_blocks * BLOCK as u64,
             commits: self.commits,
             ilog_writes: self.ilog_writes,
+            cleaned_segments: self.cleaned.0,
+            cleaned_bytes: self.cleaned.1,
+            encrypted: self.sb.flags & FLAG_ENCRYPTED != 0,
             dirty_bytes: self.dirty_bytes,
             dirty_pages: self.tree.dirty_pages(),
         }
@@ -719,6 +770,55 @@ impl Pool {
         Ok(at)
     }
 
+    /// The segment cleaner: for up to `max` sealed segments less than half live (fewest live
+    /// blocks first), copies their live chunks into the open segment and points the chunk
+    /// records there. An emptied segment is freed by the next commit, so until then the
+    /// committed generation still reads the old copies. Returns (segments emptied, bytes
+    /// moved); the caller commits.
+    pub fn clean(&mut self, max: usize) -> Result<(u64, u64)> {
+        let half = self.sb.seg_blocks / 2;
+        let mut candidates: Vec<(u64, u64)> = Vec::new();
+        for (key, v) in self.tree.prefix(&k(keys::SEGMENT))? {
+            let (live, sealed) = (get_u64(&v, 0), v[8] != 0);
+            let seg = num(&key, 1);
+            if sealed && live < half && seg != self.sb.open_seg {
+                candidates.push((live, seg));
+            }
+        }
+        candidates.sort();
+        candidates.truncate(max);
+        if candidates.is_empty() {
+            return Ok((0, 0));
+        }
+        let segs: Vec<u64> = candidates.iter().map(|&(_, s)| s).collect();
+        let mut moving: Vec<(u64, ChunkRec)> = Vec::new();
+        for (key, v) in self.tree.prefix(&k(keys::CHUNK))? {
+            let r = ChunkRec::decode(&v)?;
+            if segs.contains(&((r.block - 1) / self.sb.seg_blocks)) {
+                moving.push((num(&key, 1), r));
+            }
+        }
+        let mut bytes = 0;
+        for (c, mut r) in moving {
+            let blocks = chunk_blocks(self.stored_len(r.len as usize));
+            let old_seg = (r.block - 1) / self.sb.seg_blocks;
+            let at = self.reserve(blocks)?;
+            self.data.copy_blocks(r.block, at, blocks)?;
+            r.block = at;
+            self.tree.put(&k1(keys::CHUNK, c), &r.encode())?;
+            self.segment_live(self.sb.open_seg, blocks as i64)?;
+            self.segment_live(old_seg, -(blocks as i64))?;
+            bytes += r.len as u64;
+        }
+        self.chunk_cache = None;
+        self.cleaned.0 += segs.len() as u64;
+        self.cleaned.1 += bytes;
+        let now = self.now;
+        self.last_change.get_or_insert(now);
+        self.oldest_change.get_or_insert(now);
+        Ok((segs.len() as u64, bytes))
+    }
+
     /// Stores a chunk (or takes another reference to an identical one); returns its number.
     fn put_chunk(&mut self, raw: &[u8]) -> Result<u64> {
         let digest = *blake3::hash(raw).as_bytes();
@@ -729,9 +829,17 @@ impl Pool {
             self.tree.put(&k1(keys::CHUNK, c), &r.encode())?;
             return Ok(c);
         }
-        let blocks = chunk_blocks(raw.len());
+        let (stored, hid, flags) = match &self.key {
+            Some(k) => {
+                let mut b = raw.to_vec();
+                k.seal_content(b"chunk", &digest, &mut b);
+                (b, k.header_id(&digest), CHUNK_ENCRYPTED)
+            }
+            None => (raw.to_vec(), digest, 0),
+        };
+        let blocks = chunk_blocks(stored.len());
         let at = self.reserve(blocks)?;
-        self.data.write_chunk(at, &digest, raw)?;
+        self.data.write_chunk(at, &hid, &stored, raw.len(), flags)?;
         let c = self.next(CTR_CHUNK);
         self.tree.put(&k1(keys::CHUNK, c), &ChunkRec { digest, block: at, len: raw.len() as u32, refs: 1 }.encode())?;
         self.tree.put(&ks(keys::CHUNKDIGEST, &digest), &c.to_le_bytes())?;
@@ -751,7 +859,7 @@ impl Pool {
             self.chunk_cache = None;
         }
         let seg = (r.block - 1) / self.sb.seg_blocks;
-        self.segment_live(seg, -(chunk_blocks(r.len as usize) as i64))
+        self.segment_live(seg, -(chunk_blocks(self.stored_len(r.len as usize)) as i64))
     }
 
     fn read_chunk(&mut self, c: u64) -> Result<Rc<Vec<u8>>> {
@@ -760,9 +868,31 @@ impl Pool {
                 return Ok(b.clone());
             }
         let r = self.get_chunk(c)?;
-        let b = Rc::new(self.data.read_chunk(r.block, r.len as usize, &r.digest, false)?);
+        let b = Rc::new(self.chunk_content(&r)?);
         self.chunk_cache = Some((c, b.clone()));
         Ok(b)
+    }
+
+    /// Bytes a chunk of `raw` bytes occupies (the tag when encrypted).
+    fn stored_len(&self, raw: usize) -> usize {
+        raw + if self.key.is_some() { TAG } else { 0 }
+    }
+
+    /// A chunk's content, decrypted when the pool is encrypted.
+    fn chunk_content(&mut self, r: &ChunkRec) -> Result<Vec<u8>> {
+        let len = self.stored_len(r.len as usize);
+        match self.key.clone() {
+            Some(k) => {
+                let mut b = self.data.read_chunk(r.block, len, &k.header_id(&r.digest))?;
+                k.open_content(b"chunk", &r.digest, &mut b)?;
+                Ok(b)
+            }
+            None => self.data.read_chunk(r.block, len, &r.digest),
+        }
+    }
+
+    pub fn is_encrypted(&self) -> bool {
+        self.key.is_some()
     }
 
     /// The chunk list of an object: (chunk, raw length) in order.
@@ -820,7 +950,11 @@ impl Pool {
             return Ok(o);
         }
         let o = self.next(CTR_OBJECT);
-        for (i, part) in bytes.chunks(INLINE_PART).enumerate() {
+        let mut stored = bytes.to_vec();
+        if let Some(k) = &self.key {
+            k.seal_content(b"inline", &d, &mut stored);
+        }
+        for (i, part) in stored.chunks(INLINE_PART).enumerate() {
             self.tree.put(&k2(keys::INLINE, o, i as u64), part)?;
         }
         let rec = ObjRec { digest: Some(d), size: bytes.len() as u64, refs: 1, created: self.now, inline: true };
@@ -897,6 +1031,9 @@ impl Pool {
             let mut all = Vec::new();
             for (_, v) in self.tree.prefix(&k1(keys::INLINE, o))? {
                 all.extend_from_slice(&v);
+            }
+            if let Some(k) = &self.key {
+                k.open_content(b"inline", &r.digest.ok_or(Error::Corrupt("inline object without digest"))?, &mut all)?;
             }
             out.extend_from_slice(&all[off as usize..end as usize]);
             return Ok(());
@@ -1213,7 +1350,18 @@ impl Pool {
     }
 
     pub fn stat(&mut self, id: u64) -> Result<Stat> {
-        let n = self.live_node(id)?;
+        self.live_node(id)?;
+        self.stat_any(id)
+    }
+
+    /// Stat of the node behind an open handle, also after it was deleted.
+    pub fn stat_handle(&mut self, h: Handle) -> Result<Stat> {
+        let id = self.node_of(h)?;
+        self.stat_any(id)
+    }
+
+    fn stat_any(&mut self, id: u64) -> Result<Stat> {
+        let n = self.get_node(id)?;
         let (size, digest) = match self.dirty.get(&id) {
             Some(d) => (d.size, None),
             None if n.object == 0 => (0, Some(*blake3::hash(&[]).as_bytes())),
@@ -1281,7 +1429,11 @@ impl Pool {
         } else {
             for (c, _) in self.chunk_list(n.object)? {
                 let r = self.get_chunk(c)?;
-                h.update(&self.data.read_chunk(r.block, r.len as usize, &r.digest, true)?);
+                let b = self.chunk_content(&r)?;
+                if blake3::hash(&b).as_bytes() != &r.digest {
+                    return Err(Error::Corrupt("chunk content (digest mismatch)"));
+                }
+                h.update(&b);
             }
         }
         match o.digest {
@@ -2179,6 +2331,117 @@ impl Pool {
         self.retire(id, old, owner)?;
         self.changed(Op::Restore { node: id, seq });
         self.durable(Trigger::Explicit)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Snapshots: a named set of (node, content) pairs. Each holds a reference to the
+    // node's object, so a snapshot costs nothing until the nodes change, and the content it
+    // names stays until the snapshot is dropped.
+
+    fn snapshot_id(&mut self, name: &str) -> Result<Option<u64>> {
+        Ok(self.tree.get(&ks(keys::SNAPNAME, name.as_bytes()))?.map(|v| get_u64(&v, 0)))
+    }
+
+    /// Snapshots every node matching `query` (all when empty); returns (nodes, bytes).
+    pub fn snapshot(&mut self, name: &str, query: &str) -> Result<(u64, u64)> {
+        if name.is_empty() || name.len() > MAX_NAME || name.contains(char::is_whitespace) {
+            return Err(Error::Invalid("snapshot name"));
+        }
+        if self.snapshot_id(name)?.is_some() {
+            return Err(Error::Exists);
+        }
+        let mut ids = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, next) = self.find(query, cursor, 1024)?;
+            ids.extend(page);
+            match next {
+                Some(c) => cursor = Some(c),
+                None => break,
+            }
+        }
+        let sid = self.next(CTR_SNAPSHOT);
+        let (mut nodes, mut bytes) = (0u64, 0u64);
+        for id in ids {
+            self.materialize(id)?;
+            let n = self.get_node(id)?;
+            if n.object == 0 {
+                continue;
+            }
+            self.ref_object(n.object)?;
+            let size = self.get_obj(n.object)?.size;
+            self.tree.put(&k2(keys::SNAPNODE, sid, id), &Enc::new().u64(n.object).u64(size).done())?;
+            nodes += 1;
+            bytes += size;
+        }
+        self.tree.put(&ks(keys::SNAPNAME, name.as_bytes()), &sid.to_le_bytes())?;
+        self.tree.put(&k1(keys::SNAPSHOT, sid), &Enc::new().u64(self.now).u64(nodes).u64(bytes).raw(name.as_bytes()).done())?;
+        self.commit(Trigger::Explicit)?;
+        Ok((nodes, bytes))
+    }
+
+    /// (name, created, nodes, bytes) of every snapshot.
+    pub fn snapshots(&mut self) -> Result<Vec<(String, u64, u64, u64)>> {
+        let mut out = Vec::new();
+        for (_, v) in self.tree.prefix(&k(keys::SNAPSHOT))? {
+            out.push((String::from_utf8_lossy(&v[24..]).into_owned(), get_u64(&v, 0), get_u64(&v, 8), get_u64(&v, 16)));
+        }
+        Ok(out)
+    }
+
+    /// The (node, size, digest) entries of a snapshot.
+    pub fn snapshot_nodes(&mut self, name: &str) -> Result<Vec<SnapEntry>> {
+        let sid = self.snapshot_id(name)?.ok_or(Error::NotFound)?;
+        let mut out = Vec::new();
+        for (key, v) in self.tree.prefix(&k1(keys::SNAPNODE, sid))? {
+            let digest = self.get_obj(get_u64(&v, 0))?.digest;
+            out.push((num(&key, 9), get_u64(&v, 8), digest));
+        }
+        Ok(out)
+    }
+
+    pub fn drop_snapshot(&mut self, name: &str) -> Result<()> {
+        let sid = self.snapshot_id(name)?.ok_or(Error::NotFound)?;
+        for (key, v) in self.tree.prefix(&k1(keys::SNAPNODE, sid))? {
+            self.tree.del(&key)?;
+            self.unref_object(get_u64(&v, 0))?;
+        }
+        self.tree.del(&k1(keys::SNAPSHOT, sid))?;
+        self.tree.del(&ks(keys::SNAPNAME, name.as_bytes()))?;
+        self.commit(Trigger::Explicit)
+    }
+
+    /// Puts every node of a snapshot that still exists back to its content then (the
+    /// current content goes to history when the node keeps history). Returns (restored,
+    /// unchanged, gone).
+    pub fn restore_snapshot(&mut self, name: &str) -> Result<(u64, u64, u64)> {
+        let sid = self.snapshot_id(name)?.ok_or(Error::NotFound)?;
+        let (mut restored, mut same, mut gone) = (0, 0, 0);
+        for (key, v) in self.tree.prefix(&k1(keys::SNAPNODE, sid))? {
+            let id = num(&key, 9);
+            let obj = get_u64(&v, 0);
+            if self.live_node(id).is_err() {
+                gone += 1;
+                continue;
+            }
+            self.materialize(id)?;
+            let mut n = self.get_node(id)?;
+            if n.object == obj {
+                same += 1;
+                continue;
+            }
+            self.ref_object(obj)?;
+            let old = n.object;
+            n.object = obj;
+            n.modified = self.now;
+            n.changed = self.now;
+            self.put_node(id, &n)?;
+            let owner = n.owner;
+            self.retire(id, old, owner)?;
+            restored += 1;
+        }
+        self.commit(Trigger::Explicit)?;
+        Ok((restored, same, gone))
     }
 
     // -----------------------------------------------------------------------------------

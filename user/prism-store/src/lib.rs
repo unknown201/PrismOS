@@ -54,6 +54,8 @@ pub struct Resolved {
     /// Bytes of a node; entries of a folder.
     pub size: u64,
     pub modified: u64,
+    /// The node's `posix.mode` attribute, 0 when unset.
+    pub mode: u32,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -161,7 +163,7 @@ impl Store {
         let r = self.call(ipc::Message::new(s::RESOLVE).bytes(target.as_bytes()))?;
         let id = r.word(1);
         let entry = if r.word(0) == s::KIND_FOLDER { Entry::Folder(id & !FOLDER) } else { Entry::Node(id) };
-        Ok(Resolved { entry, size: r.word(2), modified: r.word(3) })
+        Ok(Resolved { entry, size: r.word(2), modified: r.word(3), mode: r.word(4) as u32 })
     }
 
     /// The node an alias (or `#id` / `@digest`) names.
@@ -422,13 +424,31 @@ impl Store {
         self.call(ipc::Message::new(s::VERIFY).word(id)).map(|_| ())
     }
 
-    pub fn info(&self) -> R<[u64; 12]> {
+    pub fn info(&self) -> R<[u64; 15]> {
         let r = self.call(ipc::Message::new(s::INFO))?;
-        let mut w = [0u64; 12];
+        let mut w = [0u64; 15];
         for (i, x) in w.iter_mut().enumerate() {
             *x = r.word(i);
         }
         Ok(w)
+    }
+
+    /// Runs the cleaner on up to `max` segments: (segments emptied, bytes moved).
+    pub fn clean(&self, max: u64) -> R<(u64, u64)> {
+        let r = self.call(ipc::Message::new(s::CLEAN).word(max))?;
+        Ok((r.word(0), r.word(1)))
+    }
+
+    /// A snapshot operation (`s::SNAP_*`) on `name`; the reply text.
+    pub fn snapshot(&self, op: u64, name: &str, query: &str) -> R<String> {
+        let body = alloc::format!("{name}\0{query}");
+        let r = self.call(ipc::Message::new(s::SNAPSHOT).word(op).bytes(body.as_bytes()))?;
+        Ok(String::from_utf8_lossy(&bytes(&r, 0)).into_owned())
+    }
+
+    /// Gives casd the secret of an encrypted pool (empty: there is none).
+    pub fn unlock(&self, secret: &[u8]) -> R<()> {
+        self.call(ipc::Message::new(s::UNLOCK).bytes(secret)).map(|_| ())
     }
 
     // --- conveniences ---------------------------------------------------------------------
@@ -484,6 +504,52 @@ impl Store {
             Some(id) => self.read_all(id).map(Some),
             None => Ok(None),
         }
+    }
+
+    /// What to run for an identity (`program:netd`), given the boot image's copy: the
+    /// store's installed node, unless the boot image carries content the store has never
+    /// seen as a `ramdisk` node (a new flash wins until a package is installed after it).
+    /// Returns (bytes, "store" | "ramdisk"); None when neither has it.
+    pub fn prefer(&self, ident: &str, ramdisk: Option<&[u8]>) -> Option<(Vec<u8>, &'static str)> {
+        let from_ramdisk = || ramdisk.map(|r| (r.to_vec(), "ramdisk"));
+        let Ok(Some(holder)) = self.installed(ident) else { return from_ramdisk() };
+        let Ok(st) = self.stat(holder) else { return from_ramdisk() };
+        if let Some(r) = ramdisk {
+            let d = *blake3::hash(r).as_bytes();
+            if st.digest == Some(d) {
+                return from_ramdisk();
+            }
+            let seen = self.find(&alloc::format!("{ident} ramdisk")).unwrap_or_default().into_iter().any(|id| self.stat(id).is_ok_and(|s| s.digest == Some(d)));
+            if !seen {
+                return from_ramdisk();
+            }
+        }
+        match self.read_all(holder) {
+            Ok(b) => Some((b, "store")),
+            Err(_) => from_ramdisk(),
+        }
+    }
+
+    /// Moves `installed` for an identity back to the newest other version (a failed trial,
+    /// `pkg rollback`). Returns the node now installed.
+    pub fn rollback(&self, ident: &str) -> R<Option<u64>> {
+        let current = self.installed(ident)?;
+        let mut best: Option<(u64, u64)> = None;
+        for id in self.find(&alloc::format!("{ident} -installed"))? {
+            let st = self.stat(id)?;
+            if Some(id) != current && best.is_none_or(|(c, _)| st.created > c) {
+                best = Some((st.created, id));
+            }
+        }
+        let Some((_, prev)) = best else { return Ok(None) };
+        self.tag(prev, "installed")?;
+        if let Some(cur) = current
+            && let Ok(st) = self.stat(cur)
+            && let Some(alias) = st.aliases.first()
+        {
+            let _ = self.alias_set(prev, alias, true);
+        }
+        Ok(Some(prev))
     }
 
     /// The content at an alias, if there is a node there.

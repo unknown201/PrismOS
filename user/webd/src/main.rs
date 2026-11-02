@@ -768,7 +768,10 @@ fn write_filled(c: &mut Conn) {
 
 fn finish_upload(c: &mut Conn) {
     match c.upload.take() {
-        Some((Upload::File(_, written), _)) => c.respond("200 OK", &alloc::format!("{written} bytes written\n")),
+        Some((Upload::File(id, written), _)) => {
+            let _ = prism_store::Store(STORE).fsync(prism_store::NODE | id);
+            c.respond("200 OK", &alloc::format!("{written} bytes written\n"));
+        }
         Some((Upload::Object(id, written), _)) => {
             let digest = ops::digest_of(id);
             c.respond("200 OK", &alloc::format!("node #{id}: blake3:{digest} ({written} bytes)\n"));

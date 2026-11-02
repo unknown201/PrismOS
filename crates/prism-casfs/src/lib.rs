@@ -14,6 +14,7 @@ extern crate alloc;
 pub mod btree;
 pub mod cdc;
 pub mod codec;
+pub mod crypt;
 pub mod data;
 pub mod dev;
 pub mod ilog;
@@ -47,6 +48,8 @@ pub enum Error {
     NoSpace,
     /// The handle is not open, or not open for this.
     BadHandle,
+    /// The pool is encrypted and the secret is missing or wrong.
+    Locked,
 }
 
 pub type Result<T> = core::result::Result<T, Error>;
@@ -65,6 +68,7 @@ impl core::fmt::Display for Error {
             Error::Limit(w) => write!(f, "limit: {w}"),
             Error::NoSpace => f.write_str("no space"),
             Error::BadHandle => f.write_str("bad handle"),
+            Error::Locked => f.write_str("locked: the pool is encrypted and the secret is missing or wrong"),
         }
     }
 }

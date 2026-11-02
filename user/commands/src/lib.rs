@@ -211,10 +211,11 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         "install" => (pkg::INSTALL, arg.trim()),
         "update" => (pkg::UPDATE, ""),
         "remove" => (pkg::REMOVE, arg.trim()),
+        "rollback" => (pkg::ROLLBACK, arg.trim()),
         "repo" => (pkg::SET_REPO, arg.trim()),
         "info" => (pkg::INFO, ""),
         _ => {
-            cprint!(con, "usage: pkg list | install <name> | update | remove <name> | repo <ip[:port]> | info\r\n");
+            cprint!(con, "usage: pkg list | install <name> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
             return;
         }
     };

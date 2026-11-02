@@ -16,7 +16,18 @@ fn opts() -> FormatOptions {
         profile: ChunkProfile::from_avg(16 << 10).unwrap(),
         seg_blocks: 256, // 1 MiB segments
         time: 1000,
+        encrypt: None,
     }
+}
+
+const SECRET: &[u8] = b"a long host-supplied pool secret";
+
+fn opts_encrypted() -> FormatOptions {
+    FormatOptions { encrypt: Some((SECRET.to_vec(), [42; 60])), ..opts() }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
 }
 
 fn devs() -> (MemDev, MemDev) {
@@ -362,12 +373,15 @@ fn snapshot(p: &mut Pool) -> Model {
 /// Returns (power was cut mid-run, the mount replayed an intent log).
 fn crash_once(seed: u64) -> (bool, bool) {
     let (m, d) = devs();
-    format(&m, &d);
+    let encrypted = seed.is_multiple_of(3);
+    let secret = encrypted.then_some(SECRET);
+    Pool::format(Box::new(m.clone()), Box::new(d.clone()), if encrypted { opts_encrypted() } else { opts() }).unwrap();
     let budget = Budget::unlimited();
-    let mut p = Pool::mount(
+    let mut p = Pool::mount_with(
         Box::new(CrashDev { inner: m.clone(), budget: budget.clone() }),
         Box::new(CrashDev { inner: d.clone(), budget: budget.clone() }),
         1,
+        secret,
     )
     .unwrap();
     p.policy.dirty_bytes = 256 << 10; // make pressure commits happen too
@@ -429,7 +443,11 @@ fn crash_once(seed: u64) -> (bool, bool) {
                 p.fsync(handles[&name]).unwrap();
                 durable = true;
             }
-            85..=99 => {
+            85..=89 => {
+                // The cleaner moves chunks; the content must not change.
+                p.clean(4).unwrap();
+            }
+            90..=99 => {
                 p.commit(Trigger::Explicit).unwrap();
                 durable = true;
             }
@@ -448,7 +466,7 @@ fn crash_once(seed: u64) -> (bool, bool) {
     let crashed = budget.exhausted();
     let generation = p.generation();
     drop(p);
-    let mut p = Pool::mount(Box::new(m.clone()), Box::new(d.clone()), 2).unwrap_or_else(|e| panic!("seed {seed}: mount failed: {e}"));
+    let mut p = Pool::mount_with(Box::new(m.clone()), Box::new(d.clone()), 2, secret).unwrap_or_else(|e| panic!("seed {seed}: mount failed: {e}"));
     let replayed = p.generation() > generation;
     let got = snapshot(&mut p);
     let ok = states[durable_at..].contains(&got);
@@ -493,4 +511,123 @@ fn bench_large_object() {
     let rt = t.elapsed();
     let mb = data.len() as f64 / 1048576.0;
     println!("write {:.0} MiB/s, read {:.0} MiB/s, {:?}", mb / wt.as_secs_f64(), mb / rt.as_secs_f64(), p.info());
+}
+
+#[test]
+fn cleaner_compacts_segments_and_keeps_data() {
+    let (m, d) = devs();
+    let mut p = format(&m, &d);
+    // Eight 1.5 MiB files spread over many 1 MiB segments, then most of them deleted.
+    let mut keep = Vec::new();
+    for i in 0..8u64 {
+        let id = p.put_bytes(1, &[], Some(&format!("/f{i}")), &noise(3 << 19, 100 + i)).unwrap();
+        if i % 4 == 0 {
+            keep.push((id, noise(3 << 19, 100 + i)));
+        }
+    }
+    p.commit(Trigger::Explicit).unwrap();
+    for i in 0..8u64 {
+        if i % 4 != 0 {
+            let id = node_at(&mut p, &format!("/f{i}"));
+            p.delete(id).unwrap();
+        }
+    }
+    p.commit(Trigger::Explicit).unwrap();
+    let before = p.info().segments_used;
+    let (segs, bytes) = p.clean(64).unwrap();
+    p.commit(Trigger::Explicit).unwrap();
+    p.commit(Trigger::Explicit).unwrap();
+    let after = p.info().segments_used;
+    assert!(segs > 0 && bytes > 0, "nothing cleaned: {segs} {bytes}");
+    assert!(after < before, "segments {before} -> {after}");
+    for (id, data) in &keep {
+        assert_eq!(&p.read_all(*id).unwrap(), data);
+        p.verify(*id).unwrap();
+    }
+    drop(p);
+    let mut p = mount(&m, &d);
+    for (id, data) in &keep {
+        assert_eq!(&p.read_all(*id).unwrap(), data);
+    }
+}
+
+#[test]
+fn snapshots_pin_content_and_restore_it() {
+    let (m, d) = devs();
+    let mut p = format(&m, &d);
+    let a = p.put_bytes(1, &["conf"], Some("/etc/a"), b"alpha v1").unwrap();
+    let b = p.put_bytes(1, &["conf"], Some("/etc/b"), &noise(100_000, 4)).unwrap();
+    let other = p.put_bytes(1, &[], Some("/x"), b"not in the snapshot").unwrap();
+    assert_eq!(p.snapshot("before", "conf").unwrap().0, 2);
+    assert!(matches!(p.snapshot("before", ""), Err(Error::Exists)));
+    p.write_at(a, 0, b"ALPHA v2").unwrap();
+    p.write_at(other, 0, b"changed").unwrap();
+    p.delete(b).unwrap();
+    p.commit(Trigger::Explicit).unwrap();
+    assert_eq!(p.snapshot_nodes("before").unwrap().len(), 2);
+    let (restored, same, gone) = p.restore_snapshot("before").unwrap();
+    assert_eq!((restored, same, gone), (1, 0, 1));
+    assert_eq!(p.read_all(a).unwrap(), b"alpha v1");
+    assert_eq!(&p.read_all(other).unwrap()[..7], b"changed");
+    drop(p);
+    let mut p = mount(&m, &d);
+    assert_eq!(p.snapshots().unwrap().len(), 1);
+    p.drop_snapshot("before").unwrap();
+    assert!(p.snapshots().unwrap().is_empty());
+    assert_eq!(p.read_all(a).unwrap(), b"alpha v1");
+}
+
+#[test]
+fn encrypted_pool_hides_content_and_needs_the_secret() {
+    let (m, d) = devs();
+    let mut p = Pool::format(Box::new(m.clone()), Box::new(d.clone()), opts_encrypted()).unwrap();
+    assert!(p.is_encrypted());
+    let marker = b"SECRET-MARKER-0123456789-SECRET-MARKER";
+    let mut big = noise(3 << 20, 77);
+    for i in 0..64 {
+        big[i * 40_000..i * 40_000 + marker.len()].copy_from_slice(marker);
+    }
+    let small = [&marker[..], b" small inline file"].concat();
+    let a = p.put_bytes(1, &["model"], Some("/models/big.bin"), &big).unwrap();
+    let b = p.put_bytes(1, &[], Some("/etc/small"), &small).unwrap();
+    let id = p.create(1, &["log"], Some("/var/log/l")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, append: true, ..OpenFlags::default() }).unwrap();
+    p.write(h, 0, marker).unwrap();
+    p.fsync(h).unwrap(); // through the intent log
+    p.commit(Trigger::Explicit).unwrap();
+    // A second copy shares every chunk.
+    let used = p.info().segments_used;
+    p.put_bytes(1, &[], Some("/copy.bin"), &big).unwrap();
+    p.commit(Trigger::Explicit).unwrap();
+    assert_eq!(p.info().segments_used, used);
+    drop(p);
+    // Nothing readable on either device: no marker, no chunk content hash in a header.
+    for dev in [&m, &d] {
+        let bytes = dev.bytes();
+        assert!(!contains(&bytes, marker), "plaintext on a device");
+        assert!(!contains(&bytes, &blake3::hash(&big[..16 << 10]).as_bytes()[..16]));
+    }
+    assert!(matches!(Pool::mount(Box::new(m.clone()), Box::new(d.clone()), 1), Err(Error::Locked)));
+    assert!(matches!(Pool::mount_with(Box::new(m.clone()), Box::new(d.clone()), 1, Some(b"wrong")), Err(Error::Locked)));
+    let mut p = Pool::mount_with(Box::new(m.clone()), Box::new(d.clone()), 1, Some(SECRET)).unwrap();
+    assert_eq!(p.read_all(a).unwrap(), big);
+    assert_eq!(p.read_all(b).unwrap(), small);
+    assert_eq!(p.read_all(id).unwrap(), marker);
+    p.verify(a).unwrap();
+    // Deleting the copy and cleaning keeps the original readable.
+    let c = node_at(&mut p, "/copy.bin");
+    p.delete(c).unwrap();
+    p.clean(64).unwrap();
+    p.commit(Trigger::Explicit).unwrap();
+    assert_eq!(p.read_all(a).unwrap(), big);
+    // Tampering with a chunk is detected, not returned.
+    drop(p);
+    // Flip one byte in the payload of the first chunk of the first segment (big's first).
+    let mut raw = d.bytes();
+    raw[4096 + 100] ^= 0xff;
+    let mut d2 = MemDev::new(DATA);
+    d2.write(0, &raw).unwrap();
+    let mut p = Pool::mount_with(Box::new(m.clone()), Box::new(d2), 1, Some(SECRET)).unwrap();
+    assert!(p.verify(a).is_err(), "a tampered chunk must not verify");
+    assert!(p.read_all(a).is_err(), "nor be returned");
 }

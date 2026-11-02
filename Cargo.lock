@@ -687,6 +687,7 @@ dependencies = [
  "prism-abi",
  "prism-elf",
  "prism-rt",
+ "prism-store",
  "prism-tar",
  "spin 0.10.1",
 ]
@@ -996,6 +997,8 @@ name = "prism-casfs"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "chacha20",
+ "chacha20poly1305",
 ]
 
 [[package]]
@@ -1050,6 +1053,7 @@ dependencies = [
 name = "prism-store"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "prism-abi",
  "prism-rt",
 ]

@@ -8,6 +8,10 @@
 //! pressure, age) or at an explicit point (close, fsync, a replace, tag changes). A small
 //! thread wakes the server with `store::TICK` when the next commit check is due, so every
 //! pool operation runs on the serving thread and nothing is locked.
+//!
+//! Encryption at rest: the first message is init's `UNLOCK` with the host-supplied secret
+//! (or none). Blank partitions are formatted encrypted when it carries one; an encrypted
+//! pool without the right secret stays locked, answering only `UNLOCK` (`store unlock`).
 
 #![no_std]
 #![no_main]
@@ -34,6 +38,7 @@ const BLK: CapSlot = slots::ARG1;
 const ENOENT: u64 = 2;
 const EIO: u64 = 5;
 const EBADF: u64 = 9;
+const EACCES: u64 = 13;
 const EEXIST: u64 = 17;
 const ENOTDIR: u64 = 20;
 const EISDIR: u64 = 21;
@@ -52,28 +57,125 @@ fn now_ms() -> u64 {
 
 fn main(_arg: u64) {
     let ep = slots::ARG0;
-    let mut pool = match open_pool() {
-        Ok(p) => p,
-        Err(e) => {
+    let mut msg = ipc::recv(ep).expect("recv");
+    // init's first message carries the host's pool secret (empty: none).
+    let mut unlock = None;
+    if msg.label() == s::UNLOCK {
+        let b = secret_of(&msg);
+        unlock = Some(b);
+    }
+    let secret = unlock.clone().filter(|b| !b.is_empty());
+    let mut pool = match open_pool(secret.as_deref()) {
+        Ok(p) => {
+            if unlock.is_some() {
+                msg = ipc::Message::new(0).reply_recv(ep).expect("reply_recv");
+            }
+            p
+        }
+        Err(Open::Locked) => {
+            dprintln!("casd: the pool is encrypted and {}; locked until `store unlock <secret>`", if secret.is_some() { "the host's secret is wrong" } else { "no secret was supplied" });
+            let reply = if unlock.is_some() { Some(ipc::Message::new(EACCES).bytes(b"store locked")) } else { None };
+            locked(ep, msg, reply)
+        }
+        Err(Open::Fatal(e)) => {
             dprintln!("casd: {e}; serving nothing");
             serve_none(ep);
         }
     };
     pool.policy.dirty_bytes = 8 << 20;
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
-    serve(&mut pool, ep);
+    serve(&mut pool, ep, msg);
 }
 
-fn open_pool() -> Result<Pool, String> {
+fn secret_of(msg: &ipc::Reply) -> Vec<u8> {
+    let mut b = alloc::vec![0u8; prism_abi::IPC_DATA_BYTES];
+    let n = msg.bytes_at(0, &mut b);
+    b.truncate(n);
+    b
+}
+
+/// Serves only `UNLOCK` until a secret opens the pool. `reply` answers `msg` first when it
+/// was already handled.
+fn locked(ep: CapSlot, mut msg: ipc::Reply, reply: Option<ipc::Message<'static>>) -> ! {
+    if let Some(r) = reply {
+        msg = r.reply_recv(ep).expect("reply_recv");
+    }
+    loop {
+        let r = if msg.label() == s::UNLOCK {
+            let secret = secret_of(&msg);
+            match open_pool(Some(&secret)) {
+                Ok(p) => {
+                    dprintln!("casd: unlocked");
+                    let next = ipc::Message::new(0).reply_recv(ep).expect("reply_recv");
+                    serve_after_unlock(p, ep, next);
+                }
+                Err(Open::Locked) => ipc::Message::new(EACCES).bytes(b"wrong secret"),
+                Err(Open::Fatal(e)) => ipc::Message::new(EIO).bytes(e.as_bytes()),
+            }
+        } else {
+            ipc::Message::new(EACCES).bytes(b"store locked: the pool is encrypted (`store unlock <secret>`)")
+        };
+        msg = r.reply_recv(ep).expect("reply_recv");
+    }
+}
+
+fn serve_after_unlock(mut pool: Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
+    pool.policy.dirty_bytes = 8 << 20;
+    thread::spawn(tick_thread, ep as u64).expect("tick thread");
+    serve(&mut pool, ep, msg);
+}
+
+enum Open {
+    Locked,
+    Fatal(String),
+}
+
+impl From<String> for Open {
+    fn from(s: String) -> Open {
+        Open::Fatal(s)
+    }
+}
+
+/// 60 bytes from rdrand (when the CPU has it) and timing jitter, through BLAKE3.
+fn random60() -> [u8; 60] {
+    let mut h = blake3::Hasher::new();
+    let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    for _ in 0..64 {
+        // SAFETY: rdtsc has no preconditions.
+        h.update(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+        if has_rdrand {
+            h.update(&rdrand().to_le_bytes());
+        }
+        sys::yield_now();
+    }
+    let mut out = [0u8; 60];
+    h.finalize_xof().fill(&mut out);
+    out
+}
+
+#[target_feature(enable = "rdrand")]
+unsafe fn rdrand_inner() -> u64 {
+    let mut v = 0u64;
+    core::arch::x86_64::_rdrand64_step(&mut v);
+    v
+}
+
+fn rdrand() -> u64 {
+    // SAFETY: only called after the CPUID check in random60.
+    unsafe { rdrand_inner() }
+}
+
+fn open_pool(secret: Option<&[u8]>) -> Result<Pool, Open> {
     let r = ipc::Message::new(blk::INFO).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
     let (meta_sectors, data_sectors) = (r.word(0), r.word(3));
     if r.label() != 0 || meta_sectors == 0 || data_sectors == 0 {
-        return Err(String::from("no prism-meta/prism-data partitions"));
+        return Err(Open::Fatal(String::from("no prism-meta/prism-data partitions")));
     }
     let dev = |part, sectors| BlkDev::open(BLK, part, sectors).map_err(String::from);
-    let mounted = Pool::mount(Box::new(dev(blk::PART_META, meta_sectors)?), Box::new(dev(blk::PART_DATA, data_sectors)?), now_ms());
+    let mounted = Pool::mount_with(Box::new(dev(blk::PART_META, meta_sectors)?), Box::new(dev(blk::PART_DATA, data_sectors)?), now_ms(), secret);
     let pool = match mounted {
         Ok(p) => p,
+        Err(Error::Locked) => return Err(Open::Locked),
         Err(e) => {
             // Format only partitions that hold nothing we recognise.
             let mut m = dev(blk::PART_META, meta_sectors)?;
@@ -83,21 +185,28 @@ fn open_pool() -> Result<Pool, String> {
             let meta_used = &b[..8] == b"PRSMMET1" || &b[BLOCK..BLOCK + 8] == b"PRSMMET1";
             d.read(0, &mut b[..BLOCK]).map_err(|e| alloc::format!("read prism-data: {e}"))?;
             if &b[..8] == b"PRSMFS02" || &b[..8] == b"PRSMFS01" {
-                return Err(String::from("prism-data still holds the old fsd file system; flash with --format to replace it"));
+                return Err(Open::Fatal(String::from("prism-data still holds the old fsd file system; flash with --format to replace it")));
             }
             if meta_used || &b[..8] == b"PRSMDAT1" {
-                return Err(alloc::format!("cannot mount the pool: {e}"));
+                return Err(Open::Fatal(alloc::format!("cannot mount the pool: {e}")));
             }
-            let opts = FormatOptions { pool_id: pool_id(), time: now_ms(), ..FormatOptions::default() };
+            let encrypt = secret.map(|s| (s.to_vec(), random60()));
+            let opts = FormatOptions { pool_id: pool_id(), time: now_ms(), encrypt, ..FormatOptions::default() };
             let p = Pool::format(Box::new(m), Box::new(d), opts).map_err(|e| alloc::format!("format: {e}"))?;
-            dprintln!("casd: formatted a new pool ({} MiB metadata, {} MiB data)", meta_sectors / 2048, data_sectors / 2048);
+            dprintln!(
+                "casd: formatted a new {}pool ({} MiB metadata, {} MiB data)",
+                if p.is_encrypted() { "encrypted " } else { "" },
+                meta_sectors / 2048,
+                data_sectors / 2048
+            );
             p
         }
     };
     let i = pool.info();
     let (data, meta) = pool.usage();
     dprintln!(
-        "casd: pool generation {}, {} of {} MiB in chunks, {} KiB metadata",
+        "casd: {}pool generation {}, {} of {} MiB in chunks, {} KiB metadata",
+        if pool.is_encrypted() { "encrypted " } else { "" },
         i.generation,
         data >> 20,
         (i.segments_total * i.segment_bytes) >> 20,
@@ -160,7 +269,8 @@ fn parse(msg: &ipc::Reply) -> Req {
             s::ALIAS_SET => 2,
             _ => 1,
         }),
-        s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED => Some(0),
+        s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED | s::UNLOCK => Some(0),
+        s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
         _ => None,
     };
@@ -203,6 +313,7 @@ fn errno(e: Error) -> (u64, String) {
         Error::NotEmpty => ENOTEMPTY,
         Error::NoSpace => ENOSPC,
         Error::BadHandle => EBADF,
+        Error::Locked => EACCES,
         Error::Invalid(_) | Error::Limit(_) => EINVAL,
         Error::Io | Error::Corrupt(_) => EIO,
     };
@@ -289,8 +400,10 @@ impl Server<'_> {
             return self.pool.write_at(h & !s::NODE, off, data).map_err(errno);
         }
         let h = Handle(h);
-        self.pool.write(h, off, data).map_err(errno)?;
         let n = self.pool.node_of(h).map_err(errno)?;
+        // u64::MAX appends, as for node addressing.
+        let off = if off == u64::MAX { self.pool.size(n).map_err(errno)? } else { off };
+        self.pool.write(h, off, data).map_err(errno)?;
         self.pool.size(n).map_err(errno)
     }
 
@@ -304,7 +417,8 @@ impl Server<'_> {
                 }
                 Entry::Node(n) => {
                     let st = self.pool.stat(n).map_err(errno)?;
-                    Ok(words(&[s::KIND_NODE, n, st.size, st.modified]))
+                    let mode = self.pool.get_attr(n, "posix.mode").ok().flatten().and_then(|v| u64::from_str_radix(core::str::from_utf8(&v).ok()?.trim(), 8).ok()).unwrap_or(0);
+                    Ok(words(&[s::KIND_NODE, n, st.size, st.modified, mode]))
                 }
             },
             s::STAT if w[0] & s::FOLDER != 0 => {
@@ -312,7 +426,7 @@ impl Server<'_> {
                 Ok(with_bytes(&[s::KIND_FOLDER, n, 0, 0, 0, 0, 0, 0], alloc::vec![0; 32]))
             }
             s::STAT => {
-                let st = self.pool.stat(w[0]).map_err(errno)?;
+                let st = if w[0] & s::HANDLE != 0 { self.pool.stat_handle(Handle(w[0] & !s::HANDLE)) } else { self.pool.stat(w[0]) }.map_err(errno)?;
                 let mut b = st.digest.unwrap_or([0; 32]).to_vec();
                 let tail = alloc::format!("{}\0{}", st.tags.join("\n"), st.aliases.join("\n"));
                 let mut flags = if st.digest.is_some() { s::STAT_DIGEST } else { 0 };
@@ -364,6 +478,7 @@ impl Server<'_> {
             }
             s::TRUNCATE if w[0] & s::NODE != 0 => self.pool.truncate_at(w[0] & !s::NODE, w[1]).map(|_| Out::default()).map_err(errno),
             s::TRUNCATE => self.pool.truncate(Handle(w[0]), w[1]).map(|_| Out::default()).map_err(errno),
+            s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {
                 let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
@@ -479,6 +594,9 @@ impl Server<'_> {
                 let mut out = alloc::vec![i.generation, i.pages_used, i.pages_total, i.segments_used, i.segments_total, i.segment_bytes];
                 out.extend(i.commits);
                 out.push(i.ilog_writes);
+                out.push(i.cleaned_segments);
+                out.push(i.cleaned_bytes);
+                out.push(i.encrypted as u64);
                 Ok(words(&out))
             }
             s::INSTALLED => match self.pool.installed(q.text.trim()).map_err(errno)? {
@@ -489,7 +607,64 @@ impl Server<'_> {
                 if let Err(e) = self.pool.tick() {
                     dprintln!("casd: commit failed: {e}");
                 }
+                // Idle: nothing waiting to commit, so compact one segment if one is worth it.
+                if self.pool.next_deadline().is_none() {
+                    match self.pool.clean(1) {
+                        Ok((0, _)) => {}
+                        Ok((n, bytes)) => {
+                            if let Err(e) = self.pool.commit(prism_casfs::Trigger::Explicit) {
+                                dprintln!("casd: commit after cleaning failed: {e}");
+                            } else {
+                                dprintln!("casd: cleaner emptied {n} segment(s), moved {} KiB", bytes >> 10);
+                            }
+                        }
+                        Err(e) => dprintln!("casd: cleaner: {e}"),
+                    }
+                }
                 Ok(words(&[self.pool.next_deadline().unwrap_or(u64::MAX)]))
+            }
+            s::UNLOCK => Ok(with_bytes(&[], b"already unlocked".to_vec())),
+            s::CLEAN => {
+                let (n, bytes) = self.pool.clean((w[0] as usize).clamp(1, 1024)).map_err(errno)?;
+                self.pool.commit(prism_casfs::Trigger::Explicit).map_err(errno)?;
+                Ok(words(&[n, bytes]))
+            }
+            s::SNAPSHOT => {
+                let (name, query) = pair(&q.text);
+                let text = match w[0] {
+                    s::SNAP_CREATE => {
+                        let (n, b) = self.pool.snapshot(name, query).map_err(errno)?;
+                        alloc::format!("{n} {b}")
+                    }
+                    s::SNAP_LIST => {
+                        let mut t = String::new();
+                        for (n, c, k, b) in self.pool.snapshots().map_err(errno)? {
+                            t.push_str(&alloc::format!("{n} {c} {k} {b}\n"));
+                        }
+                        t
+                    }
+                    s::SNAP_SHOW => {
+                        let mut t = String::new();
+                        for (id, size, d) in self.pool.snapshot_nodes(name).map_err(errno)? {
+                            let line = alloc::format!("{id} {size} {}\n", d.map(|d| hex(&d)).unwrap_or_default());
+                            if t.len() + line.len() > room(0) {
+                                break;
+                            }
+                            t.push_str(&line);
+                        }
+                        t
+                    }
+                    s::SNAP_DROP => {
+                        self.pool.drop_snapshot(name).map_err(errno)?;
+                        String::new()
+                    }
+                    s::SNAP_RESTORE => {
+                        let (r, same, gone) = self.pool.restore_snapshot(name).map_err(errno)?;
+                        alloc::format!("{r} {same} {gone}")
+                    }
+                    _ => return fail(EINVAL, "unknown snapshot operation"),
+                };
+                Ok(with_bytes(&[], text.into_bytes()))
             }
             l => {
                 dprintln!("casd: unknown request {l}");
@@ -538,8 +713,7 @@ impl Server<'_> {
     }
 }
 
-fn serve(pool: &mut Pool, ep: CapSlot) -> ! {
-    let mut msg = ipc::recv(ep).expect("recv");
+fn serve(pool: &mut Pool, ep: CapSlot, mut msg: ipc::Reply) -> ! {
     loop {
         let req = parse(&msg);
         pool.set_time(now_ms());

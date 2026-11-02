@@ -1,9 +1,12 @@
 //! `init`: the root process and service supervisor (spec Sections 3.3 and 5.6).
 //!
-//! Boot: load the core services from the ramdisk, hand out capabilities, wire them
-//! together, publish the console. Afterwards: serve the `svc` protocol (restart a service
-//! in place with a new binary, roll back when it dies inside the trial window, restart a
-//! crashed service, reboot the node) and watch service exits.
+//! Boot: load the core services, hand out capabilities, wire them together, publish the
+//! console. The store (`casd`) comes up early; from then on a service runs the binary the
+//! store has installed for it (`program:<name> installed`, so a package update survives a
+//! reboot), unless a new flash brought a boot image the store has not seen. Afterwards:
+//! serve the `svc` protocol (restart a service in place with a new binary, roll back when it
+//! dies inside the trial window, also in the store, restart a crashed service, reboot the
+//! node) and watch service exits.
 
 #![no_std]
 #![no_main]
@@ -43,6 +46,10 @@ struct Supervisor {
     services: Vec<Service>,
     framebuffer: FramebufferInfo,
     exit_ntf: CapSlot,
+    /// casd's endpoint once it answered.
+    store: Option<CapSlot>,
+    /// casd's endpoint and the host's pool secret, sent to every new casd instance.
+    casd: Option<(CapSlot, Vec<u8>)>,
 }
 
 static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
@@ -70,7 +77,11 @@ fn main(_arg: u64) {
         services: Vec::new(),
         framebuffer: info.framebuffer,
         exit_ntf,
+        store: None,
+        casd: None,
     });
+    // Exits are watched from the start: a service that dies during boot is restarted.
+    thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
 
     // Endpoints are owned here, so a restarted service picks up the same clients.
     let console_ep = ipc::endpoint_create().expect("console endpoint");
@@ -121,12 +132,37 @@ fn main(_arg: u64) {
     // casd, the ESP (kernel updates) for pkgd.
     let blk_store = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_META, blk::PART_DATA])).expect("store blk cap");
     let blk_esp = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_ESP])).expect("esp blk cap");
+    // The pool secret, if the host supplies one (QEMU `-fw_cfg name=opt/prism/pool-key`).
+    let key = fw_cfg_file("opt/prism/pool-key").map(|k| k.trim_ascii_end().to_vec()).unwrap_or_default();
+    if !key.is_empty() {
+        dprintln!("init: pool secret from the host ({} bytes)", key.len());
+    }
+    SUP.lock().as_mut().unwrap().casd = Some((fs_ep, key.clone()));
     start_service(&archive, "casd", &[
         pool.clone(),
         // casd's timer thread calls its own endpoint, so it needs SEND too.
         Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
+    // casd's first message is the secret; it answers once its pool is mounted.
+    if let Err(e) = prism_store::Store(fs_ep).unlock(&key) {
+        dprintln!("init: the store stays locked ({e})");
+    }
+    match prism_store::Store(fs_ep).info() {
+        Ok(_) => {
+            SUP.lock().as_mut().unwrap().store = Some(fs_ep);
+            // The services started before the store: run what it has installed for them.
+            for name in ["console", "netd", "fabricd"] {
+                let rd = archive.find(name).map(|e| e.data);
+                if let Some((bytes, "store")) = prism_store::Store(fs_ep).prefer(&alloc::format!("program:{name}"), rd)
+                    && let Err(e) = restart_service(name, bytes, "the store's installed version", false)
+                {
+                    dprintln!("init: {name}: {e}");
+                }
+            }
+        }
+        Err(e) => dprintln!("init: no store ({e}); services run from the ramdisk"),
+    }
     start_service(&archive, "pkgd", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -188,19 +224,24 @@ fn main(_arg: u64) {
         Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
 
-    thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
     serve(svc_ep);
 }
 
-/// Load a core service from the ramdisk and record it for supervision.
+/// Load a core service (the store's installed version once the store is up, else the
+/// ramdisk's) and record it for supervision.
 fn start_service(archive: &prism_tar::Archive, name: &str, grants: &[Grant]) {
-    let entry = archive.find(name).unwrap_or_else(|| panic!("init: {name} not in ramdisk"));
-    let bytes = entry.data.to_vec();
+    let rd = archive.find(name).map(|e| e.data);
+    let store = SUP.lock().as_ref().unwrap().store;
+    let (bytes, from) = match store {
+        Some(ep) => prism_store::Store(ep).prefer(&alloc::format!("program:{name}"), rd),
+        None => rd.map(|d| (d.to_vec(), "ramdisk")),
+    }
+    .unwrap_or_else(|| panic!("init: {name} neither in the store nor in the ramdisk"));
     let fb = SUP.lock().as_ref().unwrap().framebuffer;
     let process = spawn(&bytes, name, &fb, grants).unwrap_or_else(|e| panic!("init: {name}: {e}"));
     let exit_ntf = SUP.lock().as_ref().unwrap().exit_ntf;
     let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
-    dprintln!("init: {name} started (process cap {process})");
+    dprintln!("init: {name} started from the {from} (process cap {process})");
     let mut g = SUP.lock();
     g.as_mut().unwrap().services.push(Service {
         name: String::from(name),
@@ -244,6 +285,16 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
         svc.state = "running";
     }
     dprintln!("init: {name} restarted ({reason}), generation {generation}{}", if trial { ", on trial" } else { "" });
+    // A new casd waits for the pool secret before it serves.
+    if name == "casd"
+        && let Some((ep, key)) = s.casd.clone()
+    {
+        drop(g);
+        if let Err(e) = prism_store::Store(ep).unlock(&key) {
+            dprintln!("init: casd stays locked ({e})");
+        }
+        return Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }));
+    }
     Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }))
 }
 
@@ -276,9 +327,21 @@ extern "C" fn watch_thread(ntf: u64) -> ! {
                 }
             }
         }
+        let store = SUP.lock().as_ref().unwrap().store;
         for (name, bytes, why) in actions {
             if let Err(e) = restart_service(&name, bytes, why, false) {
                 dprintln!("init: {name}: {why} failed: {e}");
+                continue;
+            }
+            // The store's `installed` goes back too, so the next boot runs the old version.
+            if why.starts_with("rolled back")
+                && let Some(ep) = store
+            {
+                match prism_store::Store(ep).rollback(&alloc::format!("program:{name}")) {
+                    Ok(Some(n)) => dprintln!("init: {name}: node #{n} installed again in the store"),
+                    Ok(None) => {}
+                    Err(e) => dprintln!("init: {name}: store rollback: {e}"),
+                }
             }
         }
     }
@@ -331,6 +394,38 @@ fn serve(ep: CapSlot) -> ! {
         };
         msg = reply.reply_recv(ep).expect("reply_recv");
     }
+}
+
+/// A file the host passed through QEMU's fw_cfg (`-fw_cfg name=<name>,file=...`), read with
+/// the I/O ports init holds (selector 0x510, data 0x511). Only under a hypervisor: on bare
+/// metal those ports belong to something else.
+fn fw_cfg_file(name: &str) -> Option<Vec<u8>> {
+    if core::arch::x86_64::__cpuid(1).ecx & (1 << 31) == 0 {
+        return None;
+    }
+    use prism_abi::Syscall;
+    use prism_rt::sys::{syscall3, syscall4};
+    let select = |key: u16| {
+        let _ = syscall4(Syscall::IoPortOut, slots::IO_PORTS as u64, 0x510, 2, key as u64);
+    };
+    let read = |n: usize| -> Vec<u8> { (0..n).map(|_| syscall3(Syscall::IoPortIn, slots::IO_PORTS as u64, 0x511, 1) as u8).collect() };
+    select(0);
+    if read(4) != b"QEMU" {
+        return None;
+    }
+    select(0x19);
+    let count = u32::from_be_bytes(read(4).try_into().ok()?);
+    for _ in 0..count.min(512) {
+        let e = read(64);
+        let size = u32::from_be_bytes(e[0..4].try_into().ok()?) as usize;
+        let key = u16::from_be_bytes(e[4..6].try_into().ok()?);
+        let end = e[8..].iter().position(|&b| b == 0).map_or(64, |i| 8 + i);
+        if &e[8..end] == name.as_bytes() {
+            select(key);
+            return Some(read(size.min(4096)));
+        }
+    }
+    None
 }
 
 /// Load an ELF into a new process with the given grants, start its first thread.

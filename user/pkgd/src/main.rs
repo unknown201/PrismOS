@@ -495,31 +495,75 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
     // A service package replaces the running instance through the supervisor.
     if e.kind == "service" {
         let binary = unpack(&data).into_iter().find(|(f, _)| *f == e.name).map(|(_, d)| d).ok_or("service package has no binary")?;
-        let pages = (binary.len() as u64).div_ceil(4096).max(1);
-        let (frame, va) = mem::alloc_mapped(pages).map_err(|err| alloc::format!("{err:?}"))?;
-        // SAFETY: pages writable pages mapped at va.
-        unsafe { core::ptr::copy_nonoverlapping(binary.as_ptr(), va as *mut u8, binary.len()) };
-        let _ = mem::unmap_from(0, va, pages);
-        if e.name == "pkgd" {
-            // Our own update: the client must get its reply before init replaces us, so a
-            // helper thread asks for the restart a moment later.
-            *SELF_RESTART.lock() = Some((frame, binary.len()));
-            thread::spawn(self_restart_thread, 0).map_err(|err| alloc::format!("restart thread: {err:?}"))?;
-            return Ok(alloc::format!("{} {} {} (pkgd restarts itself in a moment)", e.name, e.version, digest));
-        }
-        let r = ipc::Message::new(prism_abi::svc::RESTART).word(binary.len() as u64).bytes(e.name.as_bytes()).cap(frame).call(SVC);
-        let _ = cap::delete(frame);
-        let mut b = [0u8; 200];
-        return match r {
-            Ok(r) => {
-                let n = r.bytes_at(0, &mut b);
-                let t = core::str::from_utf8(&b[..n]).unwrap_or("");
-                if r.label() == 0 { Ok(alloc::format!("{} {} {} ({t})", e.name, e.version, digest)) } else { Err(alloc::format!("installed but restart failed: {t}")) }
-            }
-            Err(err) => Ok(alloc::format!("{} {} {} (restart requested: {err:?})", e.name, e.version, digest)),
-        };
+        return restart_service(&e.name, &binary).map(|t| alloc::format!("{} {} {} ({t})", e.name, e.version, digest));
     }
     Ok(alloc::format!("{} {} {}", e.name, e.version, digest))
+}
+
+/// Asks init to replace a running service with `binary` (on trial).
+fn restart_service(name: &str, binary: &[u8]) -> Result<String, String> {
+    let pages = (binary.len() as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|err| alloc::format!("{err:?}"))?;
+    // SAFETY: pages writable pages mapped at va.
+    unsafe { core::ptr::copy_nonoverlapping(binary.as_ptr(), va as *mut u8, binary.len()) };
+    let _ = mem::unmap_from(0, va, pages);
+    if name == "pkgd" {
+        // Our own update: the client must get its reply before init replaces us, so a
+        // helper thread asks for the restart a moment later.
+        *SELF_RESTART.lock() = Some((frame, binary.len()));
+        thread::spawn(self_restart_thread, 0).map_err(|err| alloc::format!("restart thread: {err:?}"))?;
+        return Ok(String::from("pkgd restarts itself in a moment"));
+    }
+    let r = ipc::Message::new(prism_abi::svc::RESTART).word(binary.len() as u64).bytes(name.as_bytes()).cap(frame).call(SVC);
+    let _ = cap::delete(frame);
+    let mut b = [0u8; 200];
+    match r {
+        Ok(r) => {
+            let n = r.bytes_at(0, &mut b);
+            let t = String::from(core::str::from_utf8(&b[..n]).unwrap_or(""));
+            if r.label() == 0 { Ok(t) } else { Err(alloc::format!("installed but restart failed: {t}")) }
+        }
+        Err(err) => Ok(alloc::format!("restart requested: {err:?}")),
+    }
+}
+
+/// A file of the boot image.
+fn ramdisk_file(name: &str) -> Option<Vec<u8>> {
+    let (_, frames) = mem::frame_info(slots::RAMDISK).ok()?;
+    let va = mem::map_frame(slots::RAMDISK, frames, Rights::READ).ok()?;
+    // SAFETY: frames pages mapped read-only.
+    let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) };
+    let data = prism_tar::Archive::new(rd).find(name).map(|e| e.data.to_vec());
+    let _ = mem::unmap_from(0, va, frames);
+    data
+}
+
+/// `pkg rollback <name>`: the previous version from the store, or the boot image's copy.
+fn rollback(name: &str) -> Result<String, String> {
+    let was_service = STATE.lock().installed.iter().any(|i| i.name == name && i.kind == "service");
+    let prev = store::rollback_package(name)?;
+    let mut st = STATE.lock();
+    st.installed.retain(|i| i.name != name);
+    let Some((version, kind, archive)) = prev else {
+        drop(st);
+        let mut out = alloc::format!("{name}: no previous version kept; removed, the boot image's copy is installed");
+        if was_service && let Some(b) = ramdisk_file(name) {
+            out.push_str(&alloc::format!(" ({})", restart_service(name, &b)?));
+        }
+        return Ok(out);
+    };
+    let files = unpack(&archive);
+    let digest = hex(blake3::hash(&archive).as_bytes());
+    let binary = files.iter().find(|(f, _)| f == name).map(|(_, d)| d.clone());
+    st.installed.push(Installed { name: String::from(name), version: version.clone(), kind: kind.clone(), digest, files });
+    drop(st);
+    let mut out = alloc::format!("{name}: version {version} installed again");
+    if kind == "service"
+        && let Some(b) = binary
+    {
+        out.push_str(&alloc::format!(" ({})", restart_service(name, &b)?));
+    }
+    Ok(out)
 }
 
 fn list_text() -> Result<String, String> {
@@ -697,6 +741,14 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
                 match install(&name) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            pkg::ROLLBACK => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                match rollback(&name) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }

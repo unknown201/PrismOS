@@ -674,7 +674,8 @@ pub mod blk {
 pub mod store {
     /// Request bytes: an alias path, `#<node id>` or `@<object digest prefix>`. Reply:
     /// data[0] = KIND_*, data[1] = id (a folder's carries FOLDER), data[2] = size (a folder:
-    /// its entries), data[3] = modified (ms).
+    /// its entries), data[3] = modified (ms), data[4] = the `posix.mode` attribute (octal
+    /// text in the store) as a number, 0 when unset.
     pub const RESOLVE: u64 = 1;
     /// Request: data[0] = id (a folder id with FOLDER). Reply: data[0] = KIND_*, [1] size,
     /// [2] owner, [3] created, [4] modified, [5] changed (ms), [6] chunk average, [7] flags
@@ -702,7 +703,8 @@ pub mod store {
     pub const WRITE_FRAME: u64 = 8;
     /// Request: data[0] = handle (or NODE | id), data[1] = size.
     pub const TRUNCATE: u64 = 9;
-    /// Request: data[0] = handle. Everything written so far is durable when it replies.
+    /// Request: data[0] = handle (or NODE | id). Everything written so far is durable when
+    /// it replies.
     pub const FSYNC: u64 = 10;
     /// Request: data[0] = handle. Reply: data[0] = size, data[1] = 1 when the digest is
     /// known; bytes from data[2] = the 32-byte digest. Closing a written handle is a
@@ -754,11 +756,29 @@ pub mod store {
     pub const VERIFY: u64 = 29;
     /// Reply: data[0] generation, [1] metadata pages used, [2] pages total, [3] chunk
     /// segments used, [4] segments total, [5] segment bytes, [6..11] commits by trigger
-    /// (explicit, sync, quiet, pressure, age), [11] intent-log writes.
+    /// (explicit, sync, quiet, pressure, age), [11] intent-log writes, [12] segments the
+    /// cleaner emptied, [13] bytes it moved, [14] 1 when the pool is encrypted.
     pub const INFO: u64 = 30;
     /// Request bytes = a unique tag (`program:gpu`). Reply: data[0] = the node holding it
     /// with `installed` (ENOENT when none).
     pub const INSTALLED: u64 = 31;
+    /// Run the segment cleaner now: data[0] = segments at most. Reply: data[0] = segments
+    /// emptied, data[1] = bytes moved. (casd also cleans one segment per idle tick.)
+    pub const CLEAN: u64 = 32;
+    /// Snapshots: data[0] = SNAP_*, bytes = `name\0query`. Reply bytes = text: CREATE
+    /// `nodes bytes`; LIST `name created nodes bytes\n` lines; SHOW `node size digest\n`
+    /// lines; RESTORE `restored unchanged gone`.
+    pub const SNAPSHOT: u64 = 33;
+    pub const SNAP_CREATE: u64 = 1;
+    pub const SNAP_LIST: u64 = 2;
+    pub const SNAP_SHOW: u64 = 3;
+    pub const SNAP_DROP: u64 = 4;
+    pub const SNAP_RESTORE: u64 = 5;
+    /// The secret of an encrypted pool: bytes = the secret (empty = none). init sends it as
+    /// casd's first message (from the host's fw_cfg `opt/prism/pool-key`); `store unlock`
+    /// sends it by hand. A blank pool is formatted encrypted when the first message carries
+    /// a secret. Reply 0 = serving; 13 = still locked (wrong secret).
+    pub const UNLOCK: u64 = 34;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).
     pub const TICK: u64 = 0x7f00;
@@ -769,6 +789,8 @@ pub mod store {
     pub const FOLDER: u64 = 1 << 62;
     /// In a handle word: address the node directly, without a handle (`linuxd`'s fds).
     pub const NODE: u64 = 1 << 63;
+    /// In STAT's id word: the node behind this open handle (also after it was deleted).
+    pub const HANDLE: u64 = 1 << 61;
     pub const CREATE_REPLACE: u64 = 1;
     pub const OPEN_WRITE: u64 = 1;
     pub const OPEN_TRUNC: u64 = 2;
@@ -887,6 +909,10 @@ pub mod pkg {
     pub const INFO: u64 = 7;
     /// Reply bytes: `kernel <version>` of the kernel file on the ESP, or `unknown`.
     pub const KERNEL_INFO: u64 = 9;
+    /// Request bytes: package name. Reinstalls the previous version kept in the store (or
+    /// the boot image's copy when there is none) and restarts it if it is a service.
+    /// Reply label 0 bytes = what happened; 1 = error.
+    pub const ROLLBACK: u64 = 10;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

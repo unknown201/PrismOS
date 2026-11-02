@@ -35,6 +35,8 @@ pub const CTR_SET: usize = 4;
 pub const CTR_FOLDER: usize = 5;
 pub const CTR_ATTR: usize = 6;
 pub const CTR_HISTORY: usize = 7;
+/// Snapshot ids share the history counter (both only need to be unique).
+pub const CTR_SNAPSHOT: usize = CTR_HISTORY;
 pub const COUNTERS: usize = 8;
 
 /// The chunker's sizes for one profile (bytes).

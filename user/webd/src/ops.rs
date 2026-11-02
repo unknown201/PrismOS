@@ -471,9 +471,11 @@ pub fn begin_object(name: &str, tags: &str) -> Result<u64, String> {
     st().create(&tags, Some(&alloc::format!("{dir}/{name}")), true).map_err(se)
 }
 
-/// The digest of a finished upload, hex.
+/// A finished upload: durable now (the end of a streamed write), and its digest (hex).
 pub fn digest_of(id: u64) -> String {
-    st().digest(id).map(|d| hex(&d)).unwrap_or_default()
+    let s = st();
+    let _ = s.fsync(prism_store::NODE | id);
+    s.digest(id).map(|d| hex(&d)).unwrap_or_default()
 }
 
 /// Drops the node of an upload that did not complete.

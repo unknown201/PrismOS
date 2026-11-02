@@ -4,14 +4,19 @@
 //! POSIX view: files a Linux program creates become nodes tagged `linux linux:<program>`
 //! (plus the mount's `tags=`), `unlink` removes an alias and deletes the node only when
 //! linuxd made it and no alias is left, so a Linux program never deletes anything else.
-//! Files are addressed by node id (the inode number) without handles; the position lives in
-//! the Linux fd.
+//! Files are addressed by node id (the inode number); the position lives in the Linux fd.
+//! An open fd holds a [`Pin`]: while any fd (in any process) has a node open, linuxd holds
+//! one store handle for it and reads and writes go through it, so a file unlinked while
+//! open stays readable until its last fd closes, as in POSIX. `chmod` keeps the mode in the
+//! node's `posix.mode` attribute.
 
+use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, slots};
+use prism_abi::{CapSlot, slots, store as abi};
 use prism_store::{Entry, NODE, Store};
+use spin::Mutex;
 
 use crate::linux::{EEXIST, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
 
@@ -33,6 +38,64 @@ pub struct Stat {
     pub size: u64,
     pub ino: u64,
     pub mtime: u64,
+    /// Permission bits from `chmod` (`posix.mode`), 0 = the default.
+    pub mode: u32,
+}
+
+/// Per node: (store handle, fds holding it).
+static PINS: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+
+/// One fd's hold on a node (see the module text). Cloning (dup, fork) and dropping (close,
+/// exit) keep the count.
+#[derive(Debug)]
+pub struct Pin(u64);
+
+impl Pin {
+    pub fn new(ino: u64) -> Pin {
+        let mut pins = PINS.lock();
+        match pins.get_mut(&ino) {
+            Some(p) => p.1 += 1,
+            None => {
+                let h = s().open(ino, abi::OPEN_WRITE).map(|(h, _)| h).unwrap_or(0);
+                pins.insert(ino, (h, 1));
+            }
+        }
+        Pin(ino)
+    }
+}
+
+impl Clone for Pin {
+    fn clone(&self) -> Pin {
+        if let Some(p) = PINS.lock().get_mut(&self.0) {
+            p.1 += 1;
+        }
+        Pin(self.0)
+    }
+}
+
+impl Drop for Pin {
+    fn drop(&mut self) {
+        let mut pins = PINS.lock();
+        if let Some(p) = pins.get_mut(&self.0) {
+            p.1 -= 1;
+            if p.1 == 0 {
+                let h = p.0;
+                pins.remove(&self.0);
+                drop(pins);
+                if h != 0 {
+                    let _ = s().close(h);
+                }
+            }
+        }
+    }
+}
+
+/// The word to address a node with: its pinned handle when an fd holds one.
+fn addr(ino: u64) -> u64 {
+    match PINS.lock().get(&ino) {
+        Some(&(h, _)) if h != 0 => h,
+        _ => NODE | ino,
+    }
 }
 
 fn s() -> Store {
@@ -88,26 +151,36 @@ fn blake3_lite(b: &[u8]) -> u64 {
 pub fn stat(path: &str) -> Result<Stat, i64> {
     if let Some((q, name)) = query(path) {
         return Ok(match name {
-            None => Stat { is_dir: true, size: 0, ino: dir_ino(path), mtime: 0 },
+            None => Stat { is_dir: true, size: 0, ino: dir_ino(path), mtime: 0, mode: 0 },
             Some(n) => {
                 let (id, size, m) = query_file(q, n)?;
-                Stat { is_dir: false, size, ino: id, mtime: m / 1000 }
+                Stat { is_dir: false, size, ino: id, mtime: m / 1000, mode: 0 }
             }
         });
     }
     let r = s().resolve(path).map_err(errno)?;
     Ok(match r.entry {
-        Entry::Folder(f) => Stat { is_dir: true, size: 0, ino: DIR_INO | f, mtime: 0 },
-        Entry::Node(n) => Stat { is_dir: false, size: r.size, ino: n, mtime: r.modified / 1000 },
+        Entry::Folder(f) => Stat { is_dir: true, size: 0, ino: DIR_INO | f, mtime: 0, mode: 0 },
+        Entry::Node(n) => Stat { is_dir: false, size: r.size, ino: n, mtime: r.modified / 1000, mode: r.mode },
     })
 }
 
 pub fn fstat(ino: u64) -> Result<Stat, i64> {
     if ino & DIR_INO != 0 {
-        return Ok(Stat { is_dir: true, size: 0, ino, mtime: 0 });
+        return Ok(Stat { is_dir: true, size: 0, ino, mtime: 0, mode: 0 });
     }
-    let st = s().stat(ino).map_err(errno)?;
-    Ok(Stat { is_dir: false, size: st.size, ino, mtime: st.modified / 1000 })
+    let st = s();
+    let a = addr(ino);
+    // Through the handle when pinned: an unlinked open file still answers.
+    let x = if a & NODE == 0 { st.stat(abi::HANDLE | a) } else { st.stat(ino) }.map_err(errno)?;
+    let mode = if a & NODE != 0 { st.get_attr(ino, "posix.mode").ok().flatten() } else { None };
+    let mode = mode.and_then(|v| u32::from_str_radix(core::str::from_utf8(&v).ok()?.trim(), 8).ok()).unwrap_or(0);
+    Ok(Stat { is_dir: false, size: x.size, ino, mtime: x.modified / 1000, mode })
+}
+
+/// `chmod`: the permission bits as the `posix.mode` attribute (octal).
+pub fn chmod(ino: u64, mode: u32) -> Result<(), i64> {
+    s().set_attr(ino, "posix.mode", alloc::format!("{:o}", mode & 0o7777).as_bytes()).map_err(errno)
 }
 
 fn parent(path: &str) -> &str {
@@ -157,17 +230,17 @@ pub fn open(path: &str, flags: u64, tags: &[String]) -> Result<(u64, u64), i64> 
 }
 
 pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
-    s().read(NODE | ino, off, out).map_err(errno)
+    s().read(addr(ino), off, out).map_err(errno)
 }
 
 /// `off` = u64::MAX appends. Returns bytes written.
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
-    s().write(NODE | ino, off, data).map_err(errno)?;
+    s().write(addr(ino), off, data).map_err(errno)?;
     Ok(data.len())
 }
 
 pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
-    s().truncate(NODE | ino, size).map_err(errno)
+    s().truncate(addr(ino), size).map_err(errno)
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {

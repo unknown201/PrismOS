@@ -12,7 +12,9 @@
 //!   `<identity> installed`.
 //! - `installed` is unique per identity (casd moves it), so installing a version or
 //!   falling back to the boot image's copy is one tag change. The previous version stays as
-//!   a node until `gc`, as the rollback target.
+//!   a node until `gc`, as the rollback target, and so does the newest boot-image copy.
+//! - A flash wins: a boot-image file the store has not seen before takes `installed` over,
+//!   even from a package; one it has seen leaves an installed package alone.
 //! - Installed archives are re-hashed (`VERIFY`) when read back at boot; a mismatch is a
 //!   security violation and the package is refused.
 
@@ -154,10 +156,14 @@ pub fn seed_ramdisk(archive: &prism_tar::Archive, build: &str) -> Result<(usize,
         let kind = kinds.iter().find(|(k, _)| k == en.name).map(|(_, k)| k.as_str()).unwrap_or("program");
         let (ident, what, alias) = file_tags(en.name, kind);
         let digest = blake3::hash(en.data);
-        if let Some(cur) = s.installed(&ident).map_err(e)?
-            && let Ok(st) = s.stat(cur)
-            && (!st.has("ramdisk") || st.digest.is_some_and(|d| &d == digest.as_bytes()))
-        {
+        let holder = s.installed(&ident).map_err(e)?;
+        let known = s.find(&alloc::format!("{ident} ramdisk")).map_err(e)?.into_iter().find(|&id| s.stat(id).is_ok_and(|st| st.digest.is_some_and(|d| &d == digest.as_bytes())));
+        if let Some(k) = known {
+            // Seen before: an installed package (or this very node) stays installed.
+            if holder.is_none() {
+                s.tag(k, "installed").map_err(e)?;
+                let _ = s.alias_set(k, &alias, true);
+            }
             continue;
         }
         let mut tags = alloc::vec![ident.as_str(), what, "ramdisk"];
@@ -193,6 +199,37 @@ pub fn remove_package(name: &str) -> Result<bool, String> {
     Ok(true)
 }
 
+/// Reinstalls the previous version of a package: its archive and the files that came with
+/// it get `installed` (and their aliases) back. Returns (version, kind, archive) of what is
+/// installed now, or None when no previous version is kept (then the package is removed and
+/// the boot image's copies are installed).
+pub fn rollback_package(name: &str) -> Result<Option<(String, String, Vec<u8>)>, String> {
+    let s = store();
+    let tag = alloc::format!("package:{name}");
+    let current = s.installed(&tag).map_err(e)?;
+    let Some(prev) = s.rollback(&tag).map_err(e)? else {
+        if current.is_none() {
+            return Err(alloc::format!("{name}: not installed"));
+        }
+        remove_package(name)?;
+        return Ok(None);
+    };
+    let st = s.stat(prev).map_err(e)?;
+    let version = st.tag_value("version").unwrap_or("-").to_string();
+    let kind = st.tags.iter().find(|t| KINDS.contains(&t.as_str())).cloned().unwrap_or_else(|| String::from("program"));
+    for id in s.find(&alloc::format!("origin:{name} version:{version}")).map_err(e)? {
+        let fst = s.stat(id).map_err(e)?;
+        let Some(ident) = fst.tags.iter().find(|t| prism_abi::store::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p))) else { continue };
+        let alias = s.installed(ident).ok().flatten().and_then(|h| s.stat(h).ok()).and_then(|h| h.aliases.first().cloned());
+        s.tag(id, "installed").map_err(e)?;
+        if let Some(a) = alias {
+            let _ = s.alias_set(id, &a, true);
+        }
+    }
+    let archive = s.read_all(prev).map_err(e)?;
+    Ok(Some((version, kind, archive)))
+}
+
 /// Drops nodes nothing uses any more: boot-image copies from earlier builds, and package
 /// versions older than the previous one (which stays as the rollback target). Returns
 /// (nodes, bytes).
@@ -206,16 +243,17 @@ pub fn gc() -> Result<(usize, u64), String> {
         bytes += st.size;
         Ok(())
     };
-    for id in s.find("ramdisk -installed").map_err(e)? {
-        drop(id)?;
-    }
-    // Per identity (or package), keep the newest uninstalled version.
+    // Per identity (or package), keep the newest uninstalled package version (the rollback
+    // target) and the newest uninstalled boot-image copy (the fallback).
     let mut seen: Vec<String> = Vec::new();
     let mut old: Vec<(u64, u64, String)> = Vec::new();
-    for q in ["archive -installed", "origin:* -installed"] {
+    for q in ["archive -installed", "origin:* -installed", "ramdisk -installed"] {
         for id in s.find(q).map_err(e)? {
             let st = s.stat(id).map_err(e)?;
-            let key = st.tags.iter().find(|t| t.starts_with("package:") || prism_abi::store::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p))).cloned().unwrap_or_default();
+            let mut key = st.tags.iter().find(|t| prism_abi::store::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p))).cloned().unwrap_or_default();
+            if st.has("ramdisk") {
+                key.push_str("|ramdisk");
+            }
             old.push((st.created, id, key));
         }
     }

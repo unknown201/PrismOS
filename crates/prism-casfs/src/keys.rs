@@ -27,6 +27,9 @@ pub const UNIQUE: u8 = 21; // tag id -> the node holding it together with `insta
 pub const SEGMENT: u8 = 22; // segment -> (live blocks, sealed)
 pub const ZOMBIE: u8 = 23; // node id -> () deleted while open; released at mount
 pub const QUOTA: u8 = 24; // principal -> (bytes, nodes)
+pub const SNAPNAME: u8 = 25; // snapshot name -> snapshot id
+pub const SNAPSHOT: u8 = 26; // snapshot id -> (created, nodes, bytes, name)
+pub const SNAPNODE: u8 = 27; // (snapshot id, node) -> (object, size)
 
 pub fn k(table: u8) -> Vec<u8> {
     alloc::vec![table]

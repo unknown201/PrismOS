@@ -14,6 +14,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::codec::{Dec, Enc, crc32c, get_u32, get_u64, put_u32, put_u64};
+use crate::crypt::PoolKey;
 use crate::dev::BlockDev;
 use crate::{BLOCK, Error, Result};
 
@@ -158,7 +159,9 @@ impl IntentLog {
     }
 
     /// Writes what is not yet on the device (rewriting the last partial block).
-    pub fn persist(&mut self, dev: &mut dyn BlockDev) -> Result<()> {
+    /// With a pool key the payload of every block is encrypted (the crc covers what is
+    /// written).
+    pub fn persist(&mut self, dev: &mut dyn BlockDev, key: Option<&PoolKey>) -> Result<()> {
         if self.durable == self.stream.len() {
             return Ok(());
         }
@@ -176,6 +179,9 @@ impl IntentLog {
             put_u32(b, 12, i as u32);
             put_u32(b, 16, part.len() as u32);
             b[HDR..HDR + part.len()].copy_from_slice(part);
+            if let Some(k) = key {
+                k.log_stream(self.base, i as u32, &mut b[HDR..HDR + part.len()]);
+            }
             let crc = crc32c(&b[HDR..HDR + part.len()]) ^ crc32c(&b[..20]);
             put_u32(b, 20, crc);
         }
@@ -195,7 +201,7 @@ impl IntentLog {
 
     /// The operations logged against `base`, up to the first torn or foreign block or
     /// record.
-    pub fn read(dev: &mut dyn BlockDev, first: u64, blocks: u64, base: u64) -> Result<Vec<Op>> {
+    pub fn read(dev: &mut dyn BlockDev, first: u64, blocks: u64, base: u64, key: Option<&PoolKey>) -> Result<Vec<Op>> {
         let mut stream = Vec::new();
         let mut b = vec![0u8; BLOCK];
         for i in 0..blocks {
@@ -206,6 +212,9 @@ impl IntentLog {
             }
             if get_u32(&b, 20) != crc32c(&b[HDR..HDR + used]) ^ crc32c(&b[..20]) {
                 break;
+            }
+            if let Some(k) = key {
+                k.log_stream(base, i as u32, &mut b[HDR..HDR + used]);
             }
             stream.extend_from_slice(&b[HDR..HDR + used]);
             if used < PAYLOAD {
@@ -245,16 +254,16 @@ mod tests {
             Op::AliasSet { node: 5, path: "/x/y".to_string(), replace: true },
         ];
         log.record(&ops[0]);
-        log.persist(&mut dev).unwrap();
+        log.persist(&mut dev, None).unwrap();
         log.record(&ops[1]);
         log.record(&ops[2]);
-        log.persist(&mut dev).unwrap();
-        assert_eq!(IntentLog::read(&mut dev, 2, 16, 7).unwrap(), ops);
-        assert!(IntentLog::read(&mut dev, 2, 16, 8).unwrap().is_empty(), "another generation's log");
+        log.persist(&mut dev, None).unwrap();
+        assert_eq!(IntentLog::read(&mut dev, 2, 16, 7, None).unwrap(), ops);
+        assert!(IntentLog::read(&mut dev, 2, 16, 8, None).unwrap().is_empty(), "another generation's log");
         // A new, shorter log for the next generation hides the old blocks.
         log.reset(8);
         log.record(&ops[0]);
-        log.persist(&mut dev).unwrap();
-        assert_eq!(IntentLog::read(&mut dev, 2, 16, 8).unwrap(), ops[..1]);
+        log.persist(&mut dev, None).unwrap();
+        assert_eq!(IntentLog::read(&mut dev, 2, 16, 8, None).unwrap(), ops[..1]);
     }
 }

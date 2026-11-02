@@ -114,8 +114,8 @@ pub enum FdKind {
     Epoll(usize),
     /// eventfd(2): a counter (index into `Task::eventfds`).
     EventFd(usize),
-    /// A file on the shared file system (`fsd` inode).
-    Remote(u64),
+    /// A file in the store: its node id, and the fd's pin on it (see `remote::Pin`).
+    Remote(u64, crate::remote::Pin),
     /// A directory on the shared file system (its path there).
     RemoteDir(alloc::string::String),
     /// One end (0 or 1) of an AF_UNIX socket pair (index into `local::PAIRS`).

@@ -246,7 +246,7 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
             }
         }
         FdKind::Console => EPOLLOUT,
-        FdKind::Node(_) | FdKind::Dir(_) | FdKind::Remote(_) | FdKind::RemoteDir(_) => EPOLLIN | EPOLLOUT,
+        FdKind::Node(_) | FdKind::Dir(_) | FdKind::Remote(..) | FdKind::RemoteDir(_) => EPOLLIN | EPOLLOUT,
         FdKind::EventFd(e) => EPOLLOUT | if t.eventfds.get(*e).copied().unwrap_or(0) > 0 { EPOLLIN } else { 0 },
         FdKind::Local(p, e) => crate::local::ready(*p, *e),
         FdKind::Pipe(p, e) => crate::pipe::ready(*p, *e),

@@ -70,6 +70,7 @@ impl Source {
         if let Source::Http(_, slot) = &mut self
             && let Some((id, size)) = slot.take()
         {
+            let _ = store().fsync(NODE | id);
             match store().digest(id) {
                 Ok(d) => note(alloc::format!("stored as {name}: node #{id}, blake3:{}.. ({} MiB) tagged {MODEL_TAGS} model:{name}", &hex(&d)[..16], size >> 20)),
                 Err(e) => note(alloc::format!("stored as node #{id}, digest unavailable: {e}")),
