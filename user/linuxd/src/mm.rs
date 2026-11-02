@@ -317,6 +317,22 @@ impl Mm {
         self.mmap_cursor = MMAP_TOP;
     }
 
+    /// Its mappings as (start, end, prot), for a move to another node.
+    pub fn regions(&self) -> Vec<(u64, u64, u32)> {
+        self.vmas.iter().map(|v| (v.start, v.end, v.prot)).collect()
+    }
+
+    /// (brk start, brk, mmap cursor).
+    pub fn layout(&self) -> (u64, u64, u64) {
+        (self.brk_start, self.brk, self.mmap_cursor)
+    }
+
+    pub fn set_layout(&mut self, (brk_start, brk, mmap_cursor): (u64, u64, u64)) {
+        self.brk_start = brk_start;
+        self.brk = brk;
+        self.mmap_cursor = mmap_cursor;
+    }
+
     pub fn mapped_pages(&self) -> u64 {
         self.vmas.iter().map(|v| (v.end - v.start) / PAGE_SIZE).sum()
     }

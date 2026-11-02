@@ -212,11 +212,11 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| matches!(s.as_str(), "linux" | "gpu")) {
-                // A GPU context stays with its GPU, and a Linux program's state lives in its
-                // node's linuxd. Everything else moves (W3): its services are granted again
-                // on the destination (the store is one for the machine, its network
-                // interface follows it, its own endpoint comes back empty), and its
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu") {
+                // A GPU context stays with its GPU. Everything else moves (W3): its services
+                // are granted again on the destination (the store is one for the machine,
+                // its network interface follows it, its own endpoint comes back empty), a
+                // Linux program's state goes from one linuxd to the other, and its
                 // connections are reset.
                 c.movable = false;
             }

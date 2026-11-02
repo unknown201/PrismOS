@@ -810,3 +810,57 @@ pub fn check_wait(t: &mut Task, ti: usize, w: &Wait, now: u64) -> (Option<i64>, 
         Action::Regs | Action::Kill => (Some(0), None),
     }
 }
+
+// --- moving to another node (One-machine W3; `migrate.rs`) ----------------------------------------
+
+/// A handle that no netd knows: a connection that did not survive a move (it reads as reset).
+pub const DEAD_HANDLE: u64 = u64::MAX;
+
+/// A socket as (kind, handle, bound port, refs): kind 0 unbound, 1 bound, 2 listening,
+/// 3 connected.
+pub fn sock_parts(s: &Socket) -> (u8, u64, u16, u32) {
+    match s.state {
+        SockState::Unbound => (0, 0, s.bound_port, s.refs),
+        SockState::Bound(p) => (1, p as u64, s.bound_port, s.refs),
+        SockState::Listening(h) => (2, h, s.bound_port, s.refs),
+        SockState::Connected(h) => (3, h, s.bound_port, s.refs),
+    }
+}
+
+pub fn sock_from(kind: u8, handle: u64, port: u16, refs: u32) -> Socket {
+    let state = match kind {
+        1 => SockState::Bound(handle as u16),
+        2 => SockState::Listening(handle),
+        3 => SockState::Connected(handle),
+        _ => SockState::Unbound,
+    };
+    Socket { state, refs, bound_port: port }
+}
+
+/// Listen on `port` again, on the task's network here (its listener came with it).
+pub fn relisten(t: &Task, port: u16) -> Option<u64> {
+    let ep = netd_of(t);
+    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(8).call(ep).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    let h = r.word(0);
+    subscribe(h);
+    Some(h)
+}
+
+/// `users` tasks share netd handle `h` (one is the default).
+pub fn share_handle(h: u64, users: u32) {
+    if users > 1 {
+        HANDLE_REFS.lock().insert(h, users);
+    }
+}
+
+pub fn epoll_parts(e: &Epoll) -> Vec<(u64, u32, u64)> {
+    e.items.iter().map(|i| (i.fd, i.events, i.data)).collect()
+}
+
+/// An epoll set rebuilt elsewhere: every item reports afresh (`last` = 0).
+pub fn epoll_from(items: Vec<(u64, u32, u64)>) -> Epoll {
+    Epoll { items: items.into_iter().map(|(fd, events, data)| EpItem { fd, events, data, last: 0 }).collect() }
+}

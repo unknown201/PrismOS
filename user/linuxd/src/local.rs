@@ -243,3 +243,45 @@ pub fn fds_to_cmsg(t: &mut Task, fds: Vec<EndRef>, control: u64, controllen: u64
     let _ = t.mm.write_bytes(control, &buf);
     need
 }
+
+// --- moving to another node (One-machine W3; `migrate.rs`) ----------------------------------------
+
+/// A pair's state: per end (refs, open, queued messages as (bytes, passed ends)).
+pub type EndState = (u32, bool, Vec<(Vec<u8>, Vec<EndRef>)>);
+pub type PairState = [EndState; 2];
+
+pub fn snapshot(p: usize) -> Option<PairState> {
+    let pairs = PAIRS.lock();
+    let pair = pairs.get(p)?.as_ref()?;
+    let end = |e: &End| (e.refs, e.open, e.queue.iter().map(|m| (m.data.clone(), m.fds.clone())).collect());
+    Some([end(&pair.ends[0]), end(&pair.ends[1])])
+}
+
+/// Recreate pairs (old index, state); returns old -> new indices. Ends passed in queued
+/// messages are renumbered too.
+pub fn restore_all(states: Vec<(usize, PairState)>) -> Vec<(usize, usize)> {
+    let mut pairs = PAIRS.lock();
+    let mut map: Vec<(usize, usize)> = Vec::new();
+    for (old, _) in &states {
+        let i = match pairs.iter().position(|p| p.is_none()) {
+            Some(i) => i,
+            None => {
+                pairs.push(None);
+                pairs.len() - 1
+            }
+        };
+        pairs[i] = Some(Pair { ends: [new_end(), new_end()] });
+        map.push((*old, i));
+    }
+    let renumber = |e: EndRef| (map.iter().find(|(o, _)| *o == e.0).map(|(_, n)| *n).unwrap_or(usize::MAX), e.1);
+    for ((_, st), (_, new)) in states.into_iter().zip(map.iter()) {
+        let pair = pairs[*new].as_mut().unwrap();
+        for (k, (refs, open, msgs)) in st.into_iter().enumerate() {
+            let e = &mut pair.ends[k];
+            e.refs = refs;
+            e.open = open;
+            e.queue = msgs.into_iter().map(|(data, fds)| Msg { data, fds: fds.into_iter().map(renumber).filter(|f| f.0 != usize::MAX).collect() }).collect();
+        }
+    }
+    map
+}

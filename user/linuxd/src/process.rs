@@ -93,7 +93,7 @@ pub fn new_thread(process: CapSlot, rip: u64, rsp: u64, priority: u64) -> Result
 }
 
 /// Load a not-yet-started foreign thread's registers (`ForeignResume` with REPLY_REGISTERS).
-fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
+pub fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
     let mut m = ipc::Message::new(REPLY_REGISTERS);
     for w in regs.0 {
         m = m.word(w);
@@ -220,6 +220,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         epolls: parent.epolls.clone(),
         eventfds: parent.eventfds.clone(),
         trace: parent.trace,
+        exporting: false,
         syscalls: 0,
         priority: parent.priority,
         children: Vec::new(),

@@ -14,6 +14,7 @@ extern crate alloc;
 mod linux;
 mod loader;
 mod local;
+mod migrate;
 mod mm;
 mod net;
 mod pipe;
@@ -183,6 +184,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         epolls: Vec::new(),
         eventfds: Vec::new(),
         trace,
+        exporting: false,
         syscalls: 0,
         priority,
         children: Vec::new(),
@@ -412,7 +414,58 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
 fn serve(ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        // Capabilities handed out with the reply: ours go once it carried a copy.
+        let mut handed: Vec<CapSlot> = Vec::new();
         let reply = match msg.label() {
+            proto::EXPORT => {
+                let r = migrate::export(&mut lock_state(), msg.word(0));
+                match r {
+                    Ok(blob) => match mem::alloc_mapped((blob.len() as u64).div_ceil(4096).max(1)) {
+                        Ok((frame, va)) => {
+                            // SAFETY: the frame was just mapped with room for the blob.
+                            unsafe { core::ptr::copy_nonoverlapping(blob.as_ptr(), va as *mut u8, blob.len()) };
+                            let _ = mem::unmap_from(0, va, (blob.len() as u64).div_ceil(4096).max(1));
+                            handed.push(frame);
+                            ipc::Message::new(0).word(blob.len() as u64).cap(frame)
+                        }
+                        Err(e) => {
+                            migrate::export_end(&mut lock_state(), msg.word(0), false);
+                            ipc::Message::new(1).bytes(alloc::format!("blob frame: {e:?}").as_bytes())
+                        }
+                    },
+                    Err(e) if e.starts_with("busy") => ipc::Message::new(2),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            proto::EXPORT_END => {
+                let found = migrate::export_end(&mut lock_state(), msg.word(0), msg.word(1) != 0);
+                ipc::Message::new(if found { 0 } else { 1 })
+            }
+            proto::IMPORT => {
+                let (len, flags) = (msg.word(0) as usize, msg.word(1));
+                let caps = msg.caps().to_vec();
+                let net = if flags & proto::EXEC_NET != 0 { caps.get(2).copied().unwrap_or(0) } else { 0 };
+                let r = match (caps.first(), caps.get(1)) {
+                    (Some(&frame), Some(&console)) => match take_frame(frame, len) {
+                        Some(blob) => migrate::import(&mut lock_state(), &blob, console, net),
+                        None => Err(String::from("cannot map the blob")),
+                    },
+                    _ => Err(String::from("IMPORT needs the blob and a console")),
+                };
+                for c in caps.iter().skip(1) {
+                    let _ = cap::delete(*c);
+                }
+                match r {
+                    Ok((pid, process)) => {
+                        handed.push(process);
+                        ipc::Message::new(0).word(pid as u64).cap(process)
+                    }
+                    Err(e) => {
+                        dprintln!("linuxd: import failed: {e}");
+                        ipc::Message::new(1).bytes(e.as_bytes())
+                    }
+                }
+            }
             SYSCALL => handle_syscall(&msg),
             INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
@@ -444,6 +497,9 @@ fn serve(ep: CapSlot) -> ! {
             Ok(m) => m,
             Err(_) => ipc::recv(ep).expect("recv"),
         };
+        for c in handed {
+            let _ = cap::delete(c);
+        }
     }
 }
 
@@ -606,6 +662,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 continue;
             }
             any_task = true;
+            // On its way to another node: nothing here wakes it.
+            if st.tasks[slot].as_ref().unwrap().exporting {
+                continue;
+            }
             if let Some(sig) = check_timers(st.tasks[slot].as_mut().unwrap(), now, &mut next) {
                 terminate(&mut st, slot, sig);
                 continue;

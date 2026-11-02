@@ -174,6 +174,8 @@ pub struct Task {
     pub epolls: Vec<Option<crate::net::Epoll>>,
     pub eventfds: Vec<u64>,
     pub trace: bool,
+    /// Being moved to another node (`migrate::export`): its parked threads stay parked.
+    pub exporting: bool,
     pub syscalls: u64,
     /// Scheduling priority of its threads (from the manifest).
     pub priority: u64,

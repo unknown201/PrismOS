@@ -145,3 +145,29 @@ pub fn readable(p: usize) -> usize {
         _ => 0,
     }
 }
+
+// --- moving to another node (One-machine W3; `migrate.rs`) ----------------------------------------
+
+/// A pipe's buffered bytes and end references.
+pub type PipeState = (Vec<u8>, [u32; 2]);
+
+pub fn snapshot(p: usize) -> Option<PipeState> {
+    let pipes = PIPES.lock();
+    let pipe = pipes.get(p)?.as_ref()?;
+    Some((pipe.buf.iter().copied().collect(), pipe.refs))
+}
+
+pub fn restore(buf: Vec<u8>, refs: [u32; 2]) -> usize {
+    let mut pipes = PIPES.lock();
+    let pipe = Pipe { buf: buf.into_iter().collect(), refs };
+    match pipes.iter().position(|p| p.is_none()) {
+        Some(i) => {
+            pipes[i] = Some(pipe);
+            i
+        }
+        None => {
+            pipes.push(Some(pipe));
+            pipes.len() - 1
+        }
+    }
+}

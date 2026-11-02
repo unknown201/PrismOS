@@ -151,8 +151,11 @@ pub fn leadership() -> (String, bool) {
 /// something else.
 fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) -> bool {
     let is_program = |label: &str| label == program || label.strip_prefix(program).is_some_and(|r| r.starts_with('/'));
+    // A moved instance lives on elsewhere: its row names the new one a moment later (the
+    // leader may read the row just before that and ask just after).
+    let counts = |state: u64| state == procd::STATE_RUNNING || state == procd::STATE_MOVED;
     if node == my_node {
-        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid && p.state == procd::STATE_RUNNING && is_program(&p.label));
+        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid && counts(p.state) && is_program(&p.label));
     }
     if !live.iter().any(|n| n == node) {
         return false;
@@ -163,7 +166,7 @@ fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) ->
     let Ok(r) = r else { return false };
     let mut b = [0u8; 120];
     let n = r.bytes_at(1, &mut b);
-    r.label() == 0 && r.word(0) == procd::STATE_RUNNING && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
+    r.label() == 0 && counts(r.word(0)) && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
 }
 
 pub fn procd_at(node: &str) -> Option<CapSlot> {

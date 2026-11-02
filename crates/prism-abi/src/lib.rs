@@ -624,6 +624,18 @@ pub mod linux {
     pub const EXEC_NET: u64 = 2;
     /// Reply: bytes = one line per Linux process.
     pub const LIST: u64 = 0x101;
+    /// Moving a Linux program to another node (One-machine W3). Request: data[0] = kernel
+    /// pid of its root process. Linux writes the program and its descendants into a blob and
+    /// holds them parked. Reply label 0: data[0] = blob bytes, cap = a Frame holding it;
+    /// label 1 bytes = error; label 2 = busy (a thread is running: ask again).
+    pub const EXPORT: u64 = 0x102;
+    /// Request: data[0] = the kernel pid given to EXPORT, data[1] = 1 commit (end the held
+    /// originals: they live on elsewhere) or 0 abort (they run on here).
+    pub const EXPORT_END: u64 = 0x103;
+    /// Request: data[0] = blob bytes, data[1] = flags (EXEC_NET); caps = [blob Frame,
+    /// console, network endpoint (with EXEC_NET)]. Reply label 0: data[0] = the root's Linux
+    /// pid, cap = its process; label 1 bytes = error.
+    pub const IMPORT: u64 = 0x104;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).

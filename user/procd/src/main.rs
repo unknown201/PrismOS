@@ -1095,7 +1095,24 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             None => 0,
         };
         let t_vif = sys::uptime_us();
+        let is_linux = tr.services.iter().any(|s| s == "linux");
         let imported = (|| {
+            if is_linux {
+                // linuxd builds the program (and its descendants) and starts it.
+                let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
+                let frame = cap::copy(0, tr.blob_cap, 0, Rights::ALL).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
+                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word(tr.total as u64).word(flags).cap(frame).cap(con);
+                if net != 0 {
+                    m = m.cap(net);
+                }
+                let r = m.call(LINUXD);
+                let _ = cap::delete(frame);
+                let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;
+                return match (r.label(), r.caps().first()) {
+                    (0, Some(&p)) => Ok::<_, String>((p, 0u64)),
+                    _ => Err(remote_error(&r, "linuxd import")),
+                };
+            }
             let process = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
             let _ = thread::process_set_name(process, tr.label.split('/').next_back().unwrap_or("moved"));
             // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
@@ -1126,16 +1143,19 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 return Err(e);
             }
         };
-        // ProgramInfo page with this node's name.
-        let fb = *FB.lock();
-        loader::write_program_info(process, fb, "", &node).map_err(|e| alloc::format!("info page: {e:?}"))?;
-        thread::process_resume(process).map_err(|e| alloc::format!("resume: {e:?}"))?;
+        if !is_linux {
+            // ProgramInfo page with this node's name.
+            let fb = *FB.lock();
+            loader::write_program_info(process, fb, "", &node).map_err(|e| alloc::format!("info page: {e:?}"))?;
+            thread::process_resume(process).map_err(|e| alloc::format!("resume: {e:?}"))?;
+        }
         let mut t = TABLE.lock();
         let pid = t.next_pid;
         t.next_pid += 1;
         let _ = thread::process_set_exit_notification(process, t.exit_ntf, 1);
         let mut history: Vec<String> = tr.history.split('\n').filter(|h| !h.is_empty()).map(String::from).collect();
-        history.push(alloc::format!("arrived on {node} at {} s with {threads} thread(s)", sys::uptime_ms() / 1000));
+        let what = if is_linux { String::from("its Linux processes") } else { alloc::format!("{threads} thread(s)") };
+        history.push(alloc::format!("arrived on {node} at {} s with {what}", sys::uptime_ms() / 1000));
         t.procs.push(Proc {
             pid,
             cap: process,
@@ -1153,7 +1173,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             address: String::new(),
             services: tr.services.clone(),
         });
-        dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads; import {} ms)", tr.label, tr.total, (sys::uptime_us() - t_vif) / 1000);
+        dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {what}; import {} ms)", tr.label, tr.total, (sys::uptime_us() - t_vif) / 1000);
         Ok(pid)
     })();
     let _ = mem::unmap_from(0, tr.blob_va, (tr.total as u64).div_ceil(4096));
@@ -1189,20 +1209,53 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             *n = ipc::notification_create().map_err(|e| alloc::format!("notification: {e:?}"))?;
         }
     }
+    // A Linux program's state is in linuxd, which writes it out (and holds it parked);
+    // anything else is frozen and exported by the kernel.
+    let linux_kpid = if services.iter().any(|s| s == "linux") { Some(thread::process_kernel_pid(cap).map_err(|e| alloc::format!("kernel pid: {e:?}"))?) } else { None };
     let t0 = sys::uptime_us();
-    thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
+    if linux_kpid.is_none() {
+        thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
+    }
     // While it is in flight nothing here answers for its MAC (the LAN learns the new port).
     if let Some((id, _)) = vif {
         let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(1).call(NET);
     }
+    let mut exported = false;
     let attempt = (|| {
-        let size = thread::process_export_size(cap).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
-        let pages = (size as u64).div_ceil(4096);
-        let (buf_cap, buf_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("export buffer: {e:?}"))?;
-        // SAFETY: `pages` writable pages mapped at buf_va.
-        let buf = unsafe { core::slice::from_raw_parts_mut(buf_va as *mut u8, (pages * 4096) as usize) };
-        let n = thread::process_export(cap, buf).map_err(|e| alloc::format!("export: {e:?}"))? as usize;
-        let blob = &buf[..n];
+        let (buf_cap, buf_va, pages, n) = match linux_kpid {
+            None => {
+                let size = thread::process_export_size(cap).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
+                let pages = (size as u64).div_ceil(4096);
+                let (buf_cap, buf_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("export buffer: {e:?}"))?;
+                // SAFETY: `pages` writable pages mapped at buf_va.
+                let buf = unsafe { core::slice::from_raw_parts_mut(buf_va as *mut u8, (pages * 4096) as usize) };
+                let n = thread::process_export(cap, buf).map_err(|e| alloc::format!("export: {e:?}"))? as usize;
+                (buf_cap, buf_va, pages, n)
+            }
+            Some(kpid) => {
+                // Its threads must all be parked in syscalls; an idle server is.
+                let mut tries = 0;
+                let (frame, n) = loop {
+                    let r = ipc::Message::new(prism_abi::linux::EXPORT).word(kpid).call(LINUXD).map_err(|e| alloc::format!("linuxd: {e:?}"))?;
+                    match (r.label(), r.caps().first()) {
+                        (0, Some(&f)) => break (f, r.word(0) as usize),
+                        (2, _) if tries < 40 => {
+                            tries += 1;
+                            let _ = ipc::timer_set(*MIGRATE_NTF.lock(), 50, 1);
+                            let _ = ipc::wait(*MIGRATE_NTF.lock());
+                        }
+                        (2, _) => return Err(String::from("linuxd: the program stays busy")),
+                        _ => return Err(remote_error(&r, "linuxd export")),
+                    }
+                };
+                exported = true;
+                let pages = (n as u64).div_ceil(4096).max(1);
+                let va = mem::map_frame(frame, pages, Rights::READ).map_err(|e| alloc::format!("map export: {e:?}"))?;
+                (frame, va, pages, n)
+            }
+        };
+        // SAFETY: `pages` pages mapped at buf_va hold the blob's n bytes.
+        let blob = unsafe { core::slice::from_raw_parts(buf_va as *const u8, n) };
 
         let target = alloc::format!("procd@{node}");
         let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
@@ -1270,7 +1323,15 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
                     p.state = procd::STATE_MOVED;
                 }
             }
-            let _ = thread::process_destroy(cap);
+            match linux_kpid {
+                // linuxd ends the held originals (all of the program's processes).
+                Some(kpid) => {
+                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(1).call(LINUXD);
+                }
+                None => {
+                    let _ = thread::process_destroy(cap);
+                }
+            }
             let mut t = TABLE.lock();
             if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
                 p.state = procd::STATE_MOVED;
@@ -1286,7 +1347,15 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             if let Some((id, _)) = vif {
                 let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(0).call(NET);
             }
-            let _ = thread::process_resume(cap);
+            match linux_kpid {
+                Some(kpid) if exported => {
+                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(0).call(LINUXD);
+                }
+                Some(_) => {}
+                None => {
+                    let _ = thread::process_resume(cap);
+                }
+            }
             let mut t = TABLE.lock();
             if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
                 p.history.push(alloc::format!("move to {node} failed: {e}"));
