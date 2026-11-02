@@ -106,11 +106,12 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
         ],
         &fat_path,
     );
-    create_gpt(&fat_path, out_img);
+    let meta_start = create_gpt(&fat_path, out_img);
     let _ = fs::remove_file(&fat_path);
-    // The head a deploy flashes: everything up to the end of the ESP.
+    // The head a deploy flashes: everything before prism-meta (MBR, GPT, ESP). Not one byte
+    // more: the store's superblocks are the first blocks of prism-meta.
     let head = out_img.with_file_name("prismos-head.img");
-    let head_len = 2 * 1024 * 1024 + ESP_MIB * 1024 * 1024;
+    let head_len = meta_start;
     let mut src = File::open(out_img).expect("open image");
     let mut dst = File::create(&head).expect("create head image");
     io::copy(&mut io::Read::take(&mut src, head_len), &mut dst).expect("copy head");
@@ -152,7 +153,8 @@ fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
     }
 }
 
-fn create_gpt(fat_image: &Path, out: &Path) {
+/// Writes the partition table and the ESP; returns the byte offset of prism-meta.
+fn create_gpt(fat_image: &Path, out: &Path) -> u64 {
     let mut disk = fs::OpenOptions::new()
         .create(true)
         .truncate(true)
@@ -189,12 +191,16 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .add_partition("boot", partition_size, gpt::partition_types::EFI, 0, None)
         .expect("add ESP");
     let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
-    g.add_partition("prism-meta", store_size, gpt::partition_types::LINUX_FS, 0, None)
+    let meta = g
+        .add_partition("prism-meta", store_size, gpt::partition_types::LINUX_FS, 0, None)
         .expect("add metadata partition");
+    let meta_start = g.partitions().get(&meta).unwrap().bytes_start(block).unwrap();
     g.add_partition("prism-data", data_size, gpt::partition_types::LINUX_FS, 0, None)
         .expect("add data partition");
     g.write().expect("write GPT");
 
     disk.seek(io::SeekFrom::Start(start)).unwrap();
     io::copy(&mut File::open(fat_image).unwrap(), &mut disk).expect("copy ESP");
+    assert!(start + partition_size <= meta_start, "the ESP overlaps prism-meta");
+    meta_start
 }
