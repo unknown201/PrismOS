@@ -339,7 +339,9 @@ pub const PRIORITY_DEFAULT: u64 = 8;
 
 /// IPC buffer layout. One page per thread, starting with the thread block.
 pub const IPC_DATA_WORDS: usize = 120;
-pub const IPC_CAP_SLOTS: usize = 4;
+/// Capabilities per message (6: linuxd's EXEC carries process, console, ELF, rootfs and
+/// network).
+pub const IPC_CAP_SLOTS: usize = 6;
 /// Bytes that fit in `data` when a message carries raw bytes.
 pub const IPC_DATA_BYTES: usize = IPC_DATA_WORDS * 8;
 
@@ -528,6 +530,28 @@ pub mod net {
     /// cap[0] = a Frame holding them. Reply label 0: data[0] = bytes queued (0 = the window
     /// is full, try again after a notification). netd drops its copy of the cap.
     pub const TCP_SEND_FRAME: u64 = 20;
+
+    // Virtual interfaces (One-machine proposal W2). The badge on a caller's endpoint says
+    // which network it is on: 0 = the node (substrate: full access), BADGE_OUTBOUND = the
+    // node's address for connecting out only (TCP_LISTEN refused with label 3), and
+    // BADGE_VIF + id = a workload's own interface (its own MAC and address). TCP calls on a
+    // handle act on the network the handle was made on.
+    pub const BADGE_OUTBOUND: u64 = 1;
+    pub const BADGE_VIF: u64 = 16;
+    /// Request (badge 0). Reply label 0: cap = an outbound-only endpoint.
+    pub const OUTBOUND_CAP: u64 = 30;
+    /// Request (badge 0): data[0] = MAC (low 48 bits), data[1] = mode (VIF_DHCP or
+    /// VIF_STATIC), data[2] = ipv4, data[3] = prefix length, data[4] = gateway, bytes from
+    /// data[5] = name. A MAC already up is shared (counted). Reply label 0: data[0] = vif id,
+    /// cap = the endpoint for it (SEND | GRANT); label 1 = error.
+    pub const VIF_UP: u64 = 31;
+    pub const VIF_DHCP: u64 = 0;
+    pub const VIF_STATIC: u64 = 1;
+    /// Request (badge 0): data[0] = vif id. The last user gone, its sockets are closed and
+    /// the interface removed.
+    pub const VIF_DOWN: u64 = 32;
+    /// Reply bytes: one line per interface `name mac ipv4/prefix users`.
+    pub const VIFS: u64 = 33;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with
@@ -585,11 +609,15 @@ pub mod foreign {
 /// `linuxd` protocol (spec Section 4.2). Labels sit above the kernel's `foreign` labels.
 pub mod linux {
     /// Start a Linux program in a prepared `FOREIGN_ABI` process whose supervisor is
-    /// `linuxd`. caps = [process, console, ELF frame, rootfs tar frame (optional)];
-    /// data[0] = ELF bytes, data[1] = rootfs bytes, data[2] = priority, data[3] = trace;
+    /// `linuxd`. caps = [process, console, ELF frame, rootfs tar frame (when data[1] > 0),
+    /// network endpoint (when data[3] has EXEC_NET)]; data[0] = ELF bytes, data[1] = rootfs
+    /// bytes, data[2] = priority, data[3] = flags (EXEC_TRACE, EXEC_NET). Without a network
+    /// endpoint the program may only connect out;
     /// bytes from data[4] = `argc\0arg0\0arg1\0...env0\0env1\0`. Reply label 0: data[0] =
     /// Linux pid; label 1: bytes = error text.
     pub const EXEC: u64 = 0x100;
+    pub const EXEC_TRACE: u64 = 1;
+    pub const EXEC_NET: u64 = 2;
     /// Reply: bytes = one line per Linux process.
     pub const LIST: u64 = 0x101;
 }
@@ -1004,7 +1032,8 @@ pub mod procd {
     /// Request: bytes = workload name. The machine stops it (and does not restart it until
     /// `run` again). Reply label 0 bytes = what happened; label 1 = error.
     pub const STOP: u64 = 12;
-    /// Reply bytes: one line per workload `name\tstate\tnode:pid\trestarts\tprogram`.
+    /// Reply bytes: one line per workload
+    /// `name\tstate\tnode:pid\trestarts\tprogram\taddress` (address empty without a network).
     pub const WORKLOADS: u64 = 13;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;

@@ -37,6 +37,40 @@ const EPOLLET: u32 = 1 << 31;
 const EPOLLONESHOT: u32 = 1 << 30;
 
 static MY_IP: AtomicU32 = AtomicU32::new(0);
+/// The node's address for connecting out only: the network of programs without one of
+/// their own (One-machine proposal W2: inbound is off unless the manifest asks for it).
+static OUTBOUND: AtomicU32 = AtomicU32::new(0);
+
+/// The `netd` endpoint a task makes connections and listeners with.
+fn netd_of(t: &Task) -> CapSlot {
+    if t.net != 0 {
+        return t.net;
+    }
+    let c = OUTBOUND.load(Ordering::Relaxed);
+    if c != 0 {
+        return c;
+    }
+    match ipc::Message::new(net::OUTBOUND_CAP).call(NETD) {
+        Ok(r) if r.label() == 0 && !r.caps().is_empty() => {
+            let c = r.caps()[0];
+            OUTBOUND.store(c, Ordering::Relaxed);
+            c
+        }
+        // Fails closed: a program that cannot get the outbound endpoint gets no network.
+        _ => 0,
+    }
+}
+
+/// The task's own address (its interface's, or the node's).
+fn task_ip(t: &Task) -> u32 {
+    if t.net == 0 {
+        return my_ip();
+    }
+    match ipc::Message::new(net::INFO).call(t.net) {
+        Ok(r) if r.label() == 0 => r.word(1) as u32,
+        _ => 0,
+    }
+}
 /// `netd` handles referenced by more than one task (after `fork`): handle -> tasks. A handle
 /// that is absent belongs to one task.
 static HANDLE_REFS: spin::Mutex<BTreeMap<u64, u32>> = spin::Mutex::new(BTreeMap::new());
@@ -373,10 +407,16 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
         SockState::Listening(_) => return Ok(0),
         _ => return Err(EINVAL),
     };
-    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).call(NETD).map_err(|_| EIO)?;
-    if r.label() != 0 {
-        return Err(EADDRINUSE);
+    // Asked before the request is built: both use this thread's IPC buffer.
+    let ep = netd_of(t);
+    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).call(ep).map_err(|_| EIO)?;
+    match r.label() {
+        0 => {}
+        // No network of its own: nothing may connect to it (`network = ...` in its manifest).
+        3 => return Err(EACCES),
+        _ => return Err(EADDRINUSE),
     }
+    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     let h = r.word(0);
     s.state = SockState::Listening(h);
     subscribe(h);
@@ -428,10 +468,13 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
     if !matches!(s.state, SockState::Unbound | SockState::Bound(_)) {
         return Err(EISCONN);
     }
-    let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(NETD).map_err(|_| EIO)?;
+    // Asked before the request is built: both use this thread's IPC buffer.
+    let ep = netd_of(t);
+    let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|_| EIO)?;
     if r.label() != 0 {
         return Err(ENETUNREACH);
     }
+    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     let h = r.word(0);
     s.state = SockState::Connected(h);
     subscribe(h);
@@ -579,8 +622,9 @@ fn sockname(t: &mut Task, fd: u64, addr: u64, lenp: u64, peer: bool) -> Result<i
             if peer { (i[3] as u32, i[4] as u16) } else { (i[1] as u32, i[2] as u16) }
         }
         (None, true) => return Err(ENOTCONN),
-        (None, false) => (my_ip(), s.bound_port),
+        (None, false) => (0, s.bound_port),
     };
+    let ip = if ip == 0 && !peer { task_ip(t) } else { ip };
     write_sockaddr(t, addr, lenp, ip, port)?;
     Ok(0)
 }

@@ -88,7 +88,13 @@ fn main(_arg: u64) {
 /// Copy a frame's contents out and drop the capability.
 fn take_frame(frame: CapSlot, len: usize) -> Option<Vec<u8>> {
     let pages = (len as u64).div_ceil(4096).max(1);
-    let va = mem::map_frame(frame, pages, Rights::READ).ok()?;
+    let va = match mem::map_frame(frame, pages, Rights::READ) {
+        Ok(va) => va,
+        Err(e) => {
+            dprintln!("linuxd: mapping a {len}-byte frame failed: {e:?}");
+            return None;
+        }
+    };
     // SAFETY: pages read-only pages mapped at va holding len bytes.
     let data = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
     let _ = mem::unmap_from(0, va, pages);
@@ -102,8 +108,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         return Err(String::from("EXEC needs process, console and ELF capabilities"));
     }
     let (process, console, elf_cap) = (caps[0], caps[1], caps[2]);
-    let rootfs_cap = caps.get(3).copied();
-    let (elf_len, rootfs_len, priority, trace) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2), msg.word(3) != 0);
+    let (elf_len, rootfs_len, priority, flags) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2), msg.word(3));
+    let trace = flags & prism_abi::linux::EXEC_TRACE != 0;
+    let rootfs_cap = if rootfs_len > 0 { caps.get(3).copied() } else { None };
+    let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_cap.is_some() as usize).copied() } else { None };
     let mut scratch = [0u8; 1024];
     let n = msg.bytes_at(4, &mut scratch);
     let mut fields = scratch[..n].split(|&b| b == 0).map(|f| String::from(core::str::from_utf8(f).unwrap_or("")));
@@ -116,7 +124,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         .collect();
     let name = argv.first().cloned().unwrap_or_else(|| String::from("linux"));
 
-    let elf = take_frame(elf_cap, elf_len).ok_or("cannot map the ELF frame")?;
+    let elf = take_frame(elf_cap, elf_len).ok_or_else(|| {
+        let kinds: Vec<String> = caps.iter().map(|&c| alloc::format!("{:?}", cap::identify(c).map(|(k, _)| k))).collect();
+        alloc::format!("cannot map the ELF frame ({} bytes; caps {})", elf_len, kinds.join(", "))
+    })?;
     let rootfs = rootfs_cap.and_then(|c| take_frame(c, rootfs_len));
 
     let mut st = lock_state();
@@ -154,6 +165,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         name: name.clone(),
         process,
         console,
+        net: net_cap.unwrap_or(0),
         mm: m,
         vfs,
         fds,

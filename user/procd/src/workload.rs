@@ -13,11 +13,17 @@
 //! exited, killed, or its node gone), with a growing pause between restarts, and stops
 //! what should not run. A new leader takes over from the store when the old one's node goes
 //! away.
+//!
+//! A workload whose manifest has `network = ...` (W2) gets its own network interface: a MAC
+//! made once and kept in its row (`mac`), so DHCP gives it the same address wherever it
+//! runs, and the interface announces itself from the node it lands on. The node running it
+//! writes the address to the row (`address`). `network = "shared:<other>"` uses the other
+//! workload's interface and runs on its node.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, fabric, procd};
+use prism_abi::{CapSlot, fabric, net, procd};
 use prism_rt::{cap, dprintln, ipc, sys};
 use prism_store::Cluster;
 
@@ -43,6 +49,7 @@ pub struct Row {
     pub instance: Option<(String, u64)>,
     pub started: u64,
     pub restarts: u64,
+    pub address: String,
 }
 
 fn attr(s: &Cluster, id: u64, key: &str) -> String {
@@ -65,6 +72,7 @@ fn read_row(s: &Cluster, id: u64) -> Option<Row> {
         instance,
         started: attr(s, id, "started").parse().unwrap_or(0),
         restarts: attr(s, id, "restarts").parse().unwrap_or(0),
+        address: attr(s, id, "address"),
     })
 }
 
@@ -91,6 +99,7 @@ fn rows_and_duplicates() -> (Vec<Row>, Vec<Row>) {
                         x.instance = r.instance;
                         x.started = r.started;
                         x.restarts = r.restarts;
+                        x.address = r.address;
                     }
                     Some(_) => {}
                 }
@@ -163,6 +172,43 @@ fn kill(node: &str, pid: u64, my_node: &str) {
     }
 }
 
+/// A new locally administered unicast MAC for a workload's interface.
+fn new_mac(name: &str) -> String {
+    let (_, my_id) = crate::cluster_nodes().into_iter().find(|n| n.is_self).map(|n| (n.name, n.id)).unwrap_or_default();
+    let mut h = 0xcbf2_9ce4_8422_2325u64 ^ my_id;
+    for b in name.bytes().chain(sys::uptime_us().to_le_bytes()) {
+        h = (h ^ b as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    let b = h.to_be_bytes();
+    alloc::format!("02{:02x}{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3], b[4])
+}
+
+/// A workload's network: the interface (`name;mac;mode` for procd) and the node it must run
+/// on (empty: anywhere). `Err` = not yet (the workload it shares a network with is not up).
+fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, String), String> {
+    let Ok(m) = crate::load_manifest(&r.program, &r.args) else { return Ok((None, String::new())) };
+    let network = m.network.trim();
+    if network.is_empty() {
+        return Ok((None, String::new()));
+    }
+    if let Some(other) = network.strip_prefix("shared:") {
+        let o = all.iter().find(|x| x.name == other).ok_or_else(|| alloc::format!("shares the network of {other}, which is not a workload"))?;
+        let (node, _) = o.instance.clone().ok_or_else(|| alloc::format!("waits for {other}"))?;
+        let mac = attr(s, o.id, "mac");
+        if mac.is_empty() {
+            return Err(alloc::format!("waits for {other}"));
+        }
+        // Same MAC on the same node: netd shares the interface.
+        return Ok((Some(alloc::format!("{other};{mac};dhcp")), node));
+    }
+    let mut mac = attr(s, r.id, "mac");
+    if mac.is_empty() {
+        mac = new_mac(&r.name);
+        let _ = s.set_attr(r.id, "mac", mac.as_bytes());
+    }
+    Ok((Some(alloc::format!("{};{mac};{network}", r.name)), String::new()))
+}
+
 /// Seconds to wait before starting a workload again after `restarts` restarts.
 fn backoff_ms(restarts: u64) -> u64 {
     (1000u64 << restarts.min(6)).min(60_000)
@@ -187,6 +233,7 @@ pub fn reconcile() {
         }
         let _ = s.delete(d.id);
     }
+    let all = rows.clone();
     for r in rows {
         let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &me, &live));
         match (r.running, up) {
@@ -194,7 +241,14 @@ pub fn reconcile() {
                 if r.instance.is_some() && now < r.started + backoff_ms(r.restarts) {
                     continue;
                 }
-                match crate::run_workload(&r.program, &r.args) {
+                let (vif, hint) = match network_for(&s, &r, &all) {
+                    Ok(v) => v,
+                    Err(why) => {
+                        dprintln!("procd: workload {}: {why}", r.name);
+                        continue;
+                    }
+                };
+                match crate::run_workload(&r.program, &r.args, vif.as_deref(), &hint) {
                     Ok((pid, node)) => {
                         let restarts = if r.instance.is_some() { r.restarts + 1 } else { r.restarts };
                         let _ = s.set_attr(r.id, "instance", alloc::format!("{node} {pid}").as_bytes());
@@ -257,6 +311,7 @@ pub extern "C" fn reconcile_thread(_: u64) -> ! {
         let _ = ipc::timer_set(ntf, RECONCILE_MS, 1);
         let _ = ipc::wait(ntf);
         let now = sys::uptime_ms();
+        report_addresses();
         if now < STARTUP_GRACE_MS {
             continue;
         }
@@ -268,8 +323,42 @@ pub extern "C" fn reconcile_thread(_: u64) -> ! {
     }
 }
 
-/// `workloads` rows for `ps`: `name\tstate\tinstance\trestarts\tprogram` lines, where state
-/// is `running`, `starting`, `stopped`.
+/// Every node: write the addresses of its workloads' interfaces to their rows when they
+/// change (a DHCP lease arrives a few seconds after the start).
+fn report_addresses() {
+    let mine: Vec<(u64, String, CapSlot, String)> = crate::TABLE
+        .lock()
+        .procs
+        .iter()
+        .filter(|p| p.state == procd::STATE_RUNNING)
+        .filter_map(|p| p.vif.map(|(_, c)| (p.pid, p.label.split('/').next().unwrap_or("").to_string(), c, p.address.clone())))
+        .collect();
+    for (pid, name, ep, old) in mine {
+        let Ok(r) = ipc::Message::new(net::INFO).call(ep) else { continue };
+        let ip = r.word(1);
+        if r.label() != 0 || ip == 0 {
+            continue;
+        }
+        let addr = alloc::format!("{}.{}.{}.{}/{}", (ip >> 24) & 255, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, r.word(2));
+        if addr == old {
+            continue;
+        }
+        let s = store();
+        let ids = s.find(&alloc::format!("workload:{name}")).unwrap_or_default();
+        for id in &ids {
+            let _ = s.set_attr(*id, "address", addr.as_bytes());
+        }
+        if !ids.is_empty() {
+            if let Some(p) = crate::TABLE.lock().procs.iter_mut().find(|p| p.pid == pid) {
+                p.address = addr.clone();
+            }
+            dprintln!("procd: workload {name} at {addr}");
+        }
+    }
+}
+
+/// `workloads` rows for `ps`: `name\tstate\tinstance\trestarts\tprogram\taddress` lines,
+/// where state is `running`, `starting`, `stopped`.
 pub fn listing() -> String {
     let live: Vec<String> = crate::cluster_nodes().into_iter().map(|n| n.name).collect();
     let me = crate::TABLE.lock().node.clone();
@@ -282,7 +371,7 @@ pub fn listing() -> String {
             (false, _) => "stopped",
         };
         let inst = r.instance.map(|(n, p)| alloc::format!("{n}:{p}")).unwrap_or_default();
-        out.push_str(&alloc::format!("{}\t{state}\t{inst}\t{}\t{}\n", r.name, r.restarts, r.program));
+        out.push_str(&alloc::format!("{}\t{state}\t{inst}\t{}\t{}\t{}\n", r.name, r.restarts, r.program, r.address));
     }
     out
 }

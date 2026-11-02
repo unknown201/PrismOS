@@ -118,7 +118,8 @@ fn main(_arg: u64) {
     ]);
     start_service(&archive, "netd", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
-        Grant(net_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        // DERIVE: netd mints badged copies (outbound-only, one per workload interface).
+        Grant(net_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
     start_service(&archive, "fabricd", &[
         pool.clone(),

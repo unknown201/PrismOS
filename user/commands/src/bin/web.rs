@@ -35,12 +35,17 @@ fn main(_arg: u64) {
     let words: alloc::vec::Vec<&str> = args.split_whitespace().collect();
     match words.as_slice() {
         [] => {
-            let addr = match ipc::Message::new(net::INFO).call(NETD) {
-                Ok(r) if r.label() == 0 => {
-                    let v = r.word(1);
-                    alloc::format!("{}.{}.{}.{}", (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255)
-                }
-                _ => String::from("<node>"),
+            // The web interface is a workload with an address of its own (W2); without one it
+            // is at the address of the node it runs on.
+            let addr = match prism_commands::workload_ip("webd") {
+                Some(ip) => ip,
+                None => match ipc::Message::new(net::INFO).call(NETD) {
+                    Ok(r) if r.label() == 0 => {
+                        let v = r.word(1);
+                        alloc::format!("{}.{}.{}.{}", (v >> 24) & 255, (v >> 16) & 255, (v >> 8) & 255, v & 255)
+                    }
+                    _ => String::from("<node>"),
+                },
             };
             let locked = prism_store::Store(STORE).resolve(TOKEN_FILE).is_ok();
             cprint!(&con, "web interface: https://{addr}/ (TLS, with the node's certificate) or http://{addr}:8080/\r\n");

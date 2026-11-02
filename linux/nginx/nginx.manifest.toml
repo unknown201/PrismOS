@@ -1,12 +1,13 @@
 # nginx (linux/build.sh builds it as a static musl binary) under the Linux ABI personality
-# (spec Section 4.2). `run nginx` serves /www from the rootfs archive on TCP port 80 of the
-# node it lands on; `run nginx @host` picks the node.
+# (spec Section 4.2). `run nginx` serves /www from the rootfs archive on TCP port 80 of its
+# own address (`network`; `ps` shows it), whichever node it lands on.
 [program]
 name = "nginx"
 abi = "linux"
 # One nginx for the machine: `run nginx` asks for it, the machine places it and keeps it
 # running; `stop nginx` ends it.
 singleton = true
+network = "dhcp"
 
 [[component]]
 name = "nginx"

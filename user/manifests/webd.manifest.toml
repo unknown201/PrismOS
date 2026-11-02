@@ -5,6 +5,8 @@ name = "webd"
 kind = "service"
 singleton = true
 autostart = true
+# Its own address (W2): a MAC of its own, DHCP; the same address wherever it runs.
+network = "dhcp"
 
 [[component]]
 name = "webd"

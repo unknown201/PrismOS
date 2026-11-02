@@ -39,6 +39,9 @@ pub struct Manifest {
     pub singleton: bool,
     /// The machine starts it without being asked (`autostart = true`, with `singleton`).
     pub autostart: bool,
+    /// Its own network (One-machine W2): `dhcp`, `static <ip>/<prefix> [via <gateway>]` or
+    /// `shared:<workload>`; empty = none (it may only connect out, through the node).
+    pub network: String,
 }
 
 impl Manifest {
@@ -49,6 +52,7 @@ impl Manifest {
             kind: String::from("program"),
             singleton: false,
             autostart: false,
+            network: String::new(),
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -70,6 +74,7 @@ impl Manifest {
             components: Vec::new(),
             singleton: false,
             autostart: false,
+            network: String::new(),
         };
         #[derive(PartialEq)]
         enum Section {
@@ -122,6 +127,7 @@ impl Manifest {
                     "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
                     "singleton" => m.singleton = value == "true",
                     "autostart" => m.autostart = value == "true",
+                    "network" => m.network = parse_string(value).unwrap_or_default(),
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },

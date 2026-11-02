@@ -92,6 +92,36 @@ pub fn net_info(con: &Console) {
         }
         Err(e) => cprint!(con, "netd: {e:?}\r\n"),
     }
+    // Workloads' own interfaces on this node.
+    if let Ok(r) = ipc::Message::new(net::VIFS).call(slots::ARG1)
+        && r.label() == 0
+    {
+        let mut b = [0u8; 600];
+        let n = r.bytes_at(0, &mut b);
+        for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
+            let f: Vec<&str> = line.split(' ').collect();
+            if f.len() >= 3 {
+                cprint!(con, "workload {:<12} mac {}  ipv4 {}\r\n", f[0], f[1], f[2]);
+            }
+        }
+    }
+}
+
+/// The workloads' address column: `ip/prefix` from the row, empty without a network.
+fn workload_address(f: &[&str]) -> String {
+    f.get(5).map(|a| String::from(*a)).unwrap_or_default()
+}
+
+/// A workload's address (without the prefix), from procd's table.
+pub fn workload_ip(name: &str) -> Option<String> {
+    let r = ipc::Message::new(procd::WORKLOADS).call(PROCD).ok()?;
+    let mut b = [0u8; 900];
+    let n = r.bytes_at(0, &mut b);
+    let text = String::from_utf8_lossy(&b[..n]).into_owned();
+    text.lines().find_map(|l| {
+        let f: Vec<&str> = l.split('\t').collect();
+        (f.first() == Some(&name) && f.get(5).is_some_and(|a| !a.is_empty())).then(|| String::from(f[5].split('/').next().unwrap_or("")))
+    })
 }
 
 pub fn hostname(con: &Console, rest: &str) {
@@ -400,17 +430,19 @@ pub fn ps(con: &Console, args: &str) {
         let text = String::from_utf8_lossy(&b[..n]).into_owned();
         if !text.is_empty() {
             if with_nodes {
-                let _ = write!(o, "{:<14} {:<9} {:<22} {:>8}\r\n", "WORKLOAD", "STATE", "NODE:PID", "RESTARTS");
+                let _ = write!(o, "{:<14} {:<9} {:<19} {:<22} {:>8}\r\n", "WORKLOAD", "STATE", "ADDRESS", "NODE:PID", "RESTARTS");
             } else {
-                let _ = write!(o, "{:<14} {:<9} {:>8}\r\n", "WORKLOAD", "STATE", "RESTARTS");
+                let _ = write!(o, "{:<14} {:<9} {:<19} {:>8}\r\n", "WORKLOAD", "STATE", "ADDRESS", "RESTARTS");
             }
             for line in text.lines() {
                 let f: Vec<&str> = line.split('\t').collect();
                 if f.len() >= 4 {
+                    let addr = workload_address(&f);
+                    let addr = if addr.is_empty() { "-" } else { addr.as_str() };
                     if with_nodes {
-                        let _ = write!(o, "{:<14} {:<9} {:<22} {:>8}\r\n", f[0], f[1], f[2], f[3]);
+                        let _ = write!(o, "{:<14} {:<9} {:<19} {:<22} {:>8}\r\n", f[0], f[1], addr, f[2], f[3]);
                     } else {
-                        let _ = write!(o, "{:<14} {:<9} {:>8}\r\n", f[0], f[1], f[3]);
+                        let _ = write!(o, "{:<14} {:<9} {:<19} {:>8}\r\n", f[0], f[1], addr, f[3]);
                     }
                 }
             }

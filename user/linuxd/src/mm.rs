@@ -14,8 +14,13 @@ use prism_rt::{cap, mem};
 use crate::linux::*;
 
 pub const SLOT_SIZE: u64 = 0x0400_0000_0000;
-pub const MIRROR_BASE: u64 = 0x1000_0000_0000;
-pub const MAX_TASKS: usize = 24;
+/// Each task's memory is mirrored into linuxd at `MIRROR_BASE + slot * SLOT_SIZE`: above
+/// linuxd's own mappings (`mem::reserve_va` from 16 TiB, the heap at 32 TiB) and below the
+/// program-info and IPC pages near 128 TiB. (The mirrors used to start at 16 TiB, where
+/// frames linuxd maps for itself could land on slot 0's pages.)
+pub const MIRROR_BASE: u64 = 0x2100_0000_0000;
+pub const MAX_TASKS: usize = 23;
+const _: () = assert!(MIRROR_BASE + MAX_TASKS as u64 * SLOT_SIZE <= prism_abi::INIT_STACK_TOP - (1 << 30));
 /// Foreign addresses must stay below this.
 pub const USER_LIMIT: u64 = SLOT_SIZE;
 pub const STACK_TOP: u64 = 0x03FF_F000_0000;

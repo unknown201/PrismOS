@@ -20,7 +20,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use manifest::{Manifest, Placement};
-use prism_abi::{CapSlot, Rights, fabric, procd, slots};
+use prism_abi::{CapSlot, Rights, fabric, net, procd, slots};
 use prism_abi::{PROGRAM_INFO_MAGIC, ProgramInfo};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
@@ -45,7 +45,8 @@ const GPUD: CapSlot = slots::FIRST_FREE;
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
-fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
+/// `net`: the component's network endpoint (`network_for`), 0 for none.
+fn service_grants(services: &[String], console: CapSlot, net: CapSlot) -> Vec<loader::Grant> {
     let mut g = alloc::vec![loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL)];
     // A service workload (`endpoint`) gets an endpoint of its own at ARG0 instead of a
     // console: it serves it (and mints badged copies); `ramdisk` maps the boot image.
@@ -61,7 +62,7 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
     }
     for s in services {
         let (src, dst) = match s.as_str() {
-            "net" => (NET, slots::ARG1),
+            "net" if net != 0 => (net, slots::ARG1),
             "fabric" => (FABRIC, slots::ARG2),
             "procd" => (slots::ARG0, slots::ARG3),
             "pkgd" => (PKGD, slots::ARG4),
@@ -103,6 +104,10 @@ struct Proc {
     votes: u32,
     /// Shell commands: no start/exit lines in the kernel log.
     quiet: bool,
+    /// Its workload's network interface in netd (id, endpoint), brought down when it ends.
+    vif: Option<(u64, CapSlot)>,
+    /// The interface's address last written to the workload's row.
+    address: String,
 }
 
 /// An inbound migration being assembled.
@@ -281,8 +286,27 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     let fb = *FB.lock();
     let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
     let is_linux = services.iter().any(|s| s == "linux");
+    // Its network: its workload's own interface (`vif=` from the leader), else the node's
+    // address for connecting out only.
+    let vif = match services.iter().find_map(|s| s.strip_prefix("vif=")) {
+        Some(spec) => match vif_up(spec) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if owned {
+                    let _ = cap::delete(con);
+                }
+                return Err(e);
+            }
+        },
+        None => None,
+    };
+    let net = match vif {
+        Some((_, c)) => c,
+        None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(),
+        None => 0,
+    };
     let res = if is_linux {
-        spawn_linux(binary, &elf_bytes, args, con, priority, services)
+        spawn_linux(binary, &elf_bytes, args, con, priority, services, net)
     } else {
         loader::spawn(
         &elf_bytes,
@@ -291,7 +315,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             args,
             node: &node,
             framebuffer: fb,
-            grants: &service_grants(services, con),
+            grants: &service_grants(services, con, net),
             priority,
         },
     )
@@ -299,7 +323,15 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     if owned {
         let _ = cap::delete(con);
     }
-    let cap = res?;
+    let cap = match res {
+        Ok(c) => c,
+        Err(e) => {
+            if let Some(v) = vif {
+                vif_down(v);
+            }
+            return Err(e);
+        }
+    };
     let mut t = TABLE.lock();
     let pid = t.next_pid;
     t.next_pid += 1;
@@ -317,6 +349,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
         votes: 0,
         quiet,
+        vif,
+        address: String::new(),
     });
     if !quiet {
         dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
@@ -377,7 +411,7 @@ fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
 /// Start a Linux program (spec Section 4.2): create the FOREIGN_ABI process, make `linuxd`
 /// its supervisor and hand it the ELF, the root file system and the console. We keep the
 /// process capability, so exit tracking, `ps` and `kill` work as for native programs.
-fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String]) -> Result<CapSlot, String> {
+fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot) -> Result<CapSlot, String> {
     let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, binary);
     thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
@@ -421,13 +455,16 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         .word(elf.len() as u64)
         .word(rootfs.as_ref().map(|d| d.len()).unwrap_or(0) as u64)
         .word(priority.min(11))
-        .word(trace as u64)
+        .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
         .bytes(blob.as_bytes())
         .cap(process)
         .cap(con)
         .cap(elf_frame);
     if let Some(f) = rootfs_frame {
         m = m.cap(f);
+    }
+    if net != 0 {
+        m = m.cap(net);
     }
     let r = m.call(LINUXD);
     let _ = cap::delete(elf_frame);
@@ -506,8 +543,87 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
 
 /// The leader starts a workload: placed on the best node (no launching node), each
 /// component writing to the console of the node it lands on. Returns (first pid, node).
-fn run_workload(program: &str, args: &str) -> Result<(u64, String), String> {
-    run(program, args, "", "*", None, true)
+/// `vif`: its network interface (`name;mac;mode`), `hint`: a node it must run on (empty:
+/// any).
+fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Result<(u64, String), String> {
+    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif)
+}
+
+// --- networks (One-machine W2) ----------------------------------------------------------------
+
+/// The node's address for connecting out only (what programs without a network of their own
+/// get as `net`), fetched from netd once.
+static OUTBOUND: Mutex<CapSlot> = Mutex::new(0);
+
+fn outbound_cap() -> CapSlot {
+    let mut o = OUTBOUND.lock();
+    if *o == 0
+        && let Ok(r) = ipc::Message::new(net::OUTBOUND_CAP).call(NET)
+        && r.label() == 0
+        && let Some(&c) = r.caps().first()
+    {
+        *o = c;
+    }
+    *o
+}
+
+fn parse_ipv4(s: &str) -> Option<u64> {
+    let mut v = 0u64;
+    let mut n = 0;
+    for part in s.split('.') {
+        v = (v << 8) | part.parse::<u8>().ok()? as u64;
+        n += 1;
+    }
+    (n == 4).then_some(v)
+}
+
+/// `dhcp` or `static <ip>/<prefix> [via <gateway>]` as netd's (mode, ip, prefix, gateway).
+fn parse_network_mode(mode: &str) -> Result<(u64, u64, u64, u64), String> {
+    let words: Vec<&str> = mode.split_whitespace().collect();
+    match words.as_slice() {
+        ["dhcp"] | [] => Ok((net::VIF_DHCP, 0, 0, 0)),
+        ["static", cidr, rest @ ..] => {
+            let (ip, prefix) = cidr.split_once('/').unwrap_or((cidr, "24"));
+            let ip = parse_ipv4(ip).ok_or_else(|| alloc::format!("network: bad address {cidr}"))?;
+            let prefix: u64 = prefix.parse().map_err(|_| alloc::format!("network: bad prefix in {cidr}"))?;
+            let gw = match rest {
+                ["via", g] => parse_ipv4(g).ok_or_else(|| alloc::format!("network: bad gateway {g}"))?,
+                [] => 0,
+                _ => return Err(alloc::format!("network: expected `static <ip>/<prefix> via <gateway>`, not `{mode}`")),
+            };
+            Ok((net::VIF_STATIC, ip, prefix, gw))
+        }
+        _ => Err(alloc::format!("network: `{mode}` is not dhcp, static or shared:<workload>")),
+    }
+}
+
+/// Bring up a workload's interface on this node's netd: `name;mac;mode`.
+fn vif_up(spec: &str) -> Result<(u64, CapSlot), String> {
+    let mut f = spec.splitn(3, ';');
+    let (name, mac, mode) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("dhcp"));
+    let mac = u64::from_str_radix(mac, 16).map_err(|_| alloc::format!("{name}: bad MAC {mac}"))?;
+    let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
+    let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind).word(ip).word(prefix).word(gw).bytes(name.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
+    match (r.label(), r.caps().first()) {
+        (0, Some(&c)) => Ok((r.word(0), c)),
+        _ => {
+            let mut b = [0u8; 120];
+            let n = r.bytes_at(0, &mut b);
+            Err(alloc::format!("{name}: interface: {}", core::str::from_utf8(&b[..n]).unwrap_or("refused")))
+        }
+    }
+}
+
+fn vif_down((id, c): (u64, CapSlot)) {
+    let _ = ipc::Message::new(net::VIF_DOWN).word(id).call(NET);
+    let _ = cap::delete(c);
+}
+
+/// A process ended or left: its interface goes (netd keeps it while others share it).
+fn release_vif(p: &mut Proc) {
+    if let Some(v) = p.vif.take() {
+        vif_down(v);
+    }
 }
 
 /// Every program with a manifest (the boot image's and installed ones).
@@ -536,6 +652,7 @@ fn kill_local(pid: u64) -> bool {
             p.state = procd::STATE_KILLED;
             dprintln!("procd: {node}:{pid} {} killed", p.label);
             notify_watchers(p);
+            release_vif(p);
             true
         }
         None => false,
@@ -554,7 +671,9 @@ fn reconcile_soon() {
 
 /// `run`: load the manifest, place every component, start them. Returns (first pid, node).
 /// `own_console`: each component writes to its own node's console (workloads).
-fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool) -> Result<(u64, String), String> {
+/// `vif`: a workload's network interface (`name;mac;mode`), given to every component that
+/// uses the network (`net`, or a Linux program).
+fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool, vif: Option<&str>) -> Result<(u64, String), String> {
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
@@ -575,12 +694,18 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let quiet = manifest.kind == "command";
+        let mut services = c.services.clone();
+        if let Some(v) = vif
+            && services.iter().any(|s| s == "net" || s == "linux")
+        {
+            services.push(alloc::format!("vif={v}"));
+        }
         let pid = if node == my_node {
             // Each local component gets its own copy of a handed-over console.
             let con = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND).ok());
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services, quiet, con)?
+            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services, quiet, con)?
         } else {
-            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &c.services)?
+            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services)?
         };
         match placed.iter_mut().find(|(n, _)| *n == node) {
             Some((_, k)) => *k += 1,
@@ -610,6 +735,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                     dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
                 }
                 notify_watchers(p);
+                release_vif(p);
             }
         }
     }
@@ -680,7 +806,7 @@ fn serve(ep: CapSlot) -> ! {
                         (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
                     })
                 } else {
-                    run(&program, &args, &console_ref, &hint, console, false)
+                    run(&program, &args, &console_ref, &hint, console, false, None)
                 };
                 if let Some(c) = console {
                     let _ = cap::delete(c);
@@ -927,6 +1053,8 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             history,
             votes: 0,
             quiet: false,
+            vif: None,
+            address: String::new(),
         });
         dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {threads} threads)", tr.label, tr.total);
         Ok(pid)
@@ -997,6 +1125,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             let mut t = TABLE.lock();
             if let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) {
                 p.state = procd::STATE_MOVED;
+                release_vif(p);
                 p.reason = alloc::format!("moved to {node}:{new_pid} (gain {gain})");
                 p.history.push(alloc::format!("moved to {node}:{new_pid}: gain {gain}, {bytes} bytes, {} ms pause", (sys::uptime_us() - t0) / 1000));
                 notify_watchers(p);

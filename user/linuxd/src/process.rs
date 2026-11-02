@@ -175,10 +175,14 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     thread::process_set_supervisor(process, slots::ARG0).map_err(|_| EAGAIN)?;
     let kpid = thread::process_kernel_pid(process).map_err(|_| EAGAIN)?;
     let console = cap::copy(0, parent.console, 0, Rights::SEND).map_err(|_| EAGAIN)?;
+    let net = if parent.net != 0 { cap::copy(0, parent.net, 0, Rights::SEND | Rights::GRANT).unwrap_or(0) } else { 0 };
     let mm = match parent.mm.fork(slot, process) {
         Ok(m) => m,
         Err(e) => {
             let _ = cap::delete(console);
+            if net != 0 {
+                let _ = cap::delete(net);
+            }
             return Err(e);
         }
     };
@@ -198,6 +202,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         name: parent.name.clone(),
         process,
         console,
+        net,
         mm,
         vfs: parent.vfs.clone(),
         fds: parent.fork_fds(),

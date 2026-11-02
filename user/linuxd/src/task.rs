@@ -150,6 +150,9 @@ pub struct Task {
     pub name: String,
     pub process: CapSlot,
     pub console: CapSlot,
+    /// The program's network (`netd` endpoint): its workload's own interface, or 0 for the
+    /// node's address, outbound only (`net::netd_of`). Children inherit it.
+    pub net: CapSlot,
     pub mm: Mm,
     pub vfs: Vfs,
     pub fds: Vec<Option<Fd>>,
@@ -221,6 +224,9 @@ impl Task {
         self.threads.clear();
         let _ = cap::delete(self.process);
         let _ = cap::delete(self.console);
+        if self.net != 0 {
+            let _ = cap::delete(self.net);
+        }
         for s in self.sockets.iter_mut().flatten() {
             s.close();
         }
