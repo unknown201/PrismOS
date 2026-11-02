@@ -1,0 +1,15 @@
+# The web interface: one instance for the whole machine (a workload). The machine starts it
+# (`autostart`), places it where it fits and starts it again elsewhere when its node goes away.
+[program]
+name = "webd"
+kind = "service"
+singleton = true
+autostart = true
+
+[[component]]
+name = "webd"
+binary = "webd"
+# Its own endpoint (it mints badged copies as consoles for programs started from a browser),
+# the boot image (the interface's files when the store has none), and the services it shows.
+services = ["endpoint", "ramdisk", "net", "fabric", "procd", "pkgd", "svc", "store"]
+latency_class = "realtime"

@@ -98,6 +98,13 @@ fn launch(con: &Console, line: &str, exit_ntf: CapSlot) {
         }
         return;
     }
+    if r.word(1) == procd::RUN_WORKLOAD {
+        // A workload: the machine runs it somewhere; nothing to wait for here.
+        let mut b = [0u8; 300];
+        let n = r.bytes_at(2, &mut b);
+        con.write(&alloc::format!("{}\r\n", core::str::from_utf8(&b[..n]).unwrap_or("")));
+        return;
+    }
     let pid = r.word(0);
     // Wait for the process to exit; procd signals at once if it already has.
     let for_procd = match cap::copy(0, exit_ntf, 0, prism_abi::Rights::SEND) {

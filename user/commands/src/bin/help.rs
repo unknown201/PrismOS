@@ -19,7 +19,8 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   services        cluster service names\r\n\
   say <node> <text>  print on another node's console\r\n\
   run <prog> [args] [@node]  start a program (manifest-placed; @node pins it)\r\n\
-  ps              every process on every node\r\n\
+  ps [-n]         workloads and processes (-n: with their nodes)\r\n\
+  stop <workload> stop a workload the machine keeps running\r\n\
   kill <node:pid> end a process anywhere\r\n\
   where <node:pid>  why a process is where it is, and its moves\r\n\
   top             node load and processes by CPU time\r\n\

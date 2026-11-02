@@ -1,0 +1,288 @@
+//! Workloads (One-machine proposal, step W1): programs the machine keeps running, one
+//! instance each, wherever it decides. A program is a workload when its manifest says
+//! `singleton = true`; `autostart = true` makes the machine start it without being asked
+//! (the web interface).
+//!
+//! The desired state lives in the store, one node per workload at `/etc/workloads/<name>`
+//! tagged `workload workload:<name> backup` (so a copy survives the node that holds it):
+//! its content is `program=`, `args=` and `state=running|stopped` lines; attributes record
+//! the current instance (`instance` = `node pid`), when it started, how often it was
+//! restarted and its history. `run` and `stop` only change the desired state; the
+//! **leader** (the procd of the live node with the lowest fabric id) makes reality match:
+//! every two seconds it starts what should run and has no live instance (never started,
+//! exited, killed, or its node gone), with a growing pause between restarts, and stops
+//! what should not run. A new leader takes over from the store when the old one's node goes
+//! away.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use prism_abi::{CapSlot, fabric, procd};
+use prism_rt::{cap, dprintln, ipc, sys};
+use prism_store::Cluster;
+
+const RECONCILE_MS: u64 = 2000;
+const AUTOSTART_EVERY_MS: u64 = 30_000;
+/// History is kept short enough to travel with the row's backup (one store request).
+const HISTORY_BYTES: usize = 600;
+/// The leader waits this long after boot before acting, so the fabric has found the other
+/// nodes (a node that thinks it is alone would lead and start a second instance).
+const STARTUP_GRACE_MS: u64 = 15_000;
+
+fn store() -> Cluster {
+    Cluster::new(crate::STORE, crate::FABRIC)
+}
+
+#[derive(Clone, Debug)]
+pub struct Row {
+    pub id: u64,
+    pub name: String,
+    pub program: String,
+    pub args: String,
+    pub running: bool,
+    pub instance: Option<(String, u64)>,
+    pub started: u64,
+    pub restarts: u64,
+}
+
+fn attr(s: &Cluster, id: u64, key: &str) -> String {
+    s.get_attr(id, key).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default()
+}
+
+fn read_row(s: &Cluster, id: u64) -> Option<Row> {
+    let st = s.stat(id).ok()?;
+    let name = st.tag_value("workload")?.to_string();
+    let text = String::from_utf8_lossy(&s.read_all(id).ok()?).into_owned();
+    let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("").to_string();
+    let inst = attr(s, id, "instance");
+    let instance = inst.split_once(' ').and_then(|(n, p)| Some((n.to_string(), p.parse().ok()?)));
+    Some(Row {
+        id,
+        name,
+        program: get("program"),
+        args: get("args"),
+        running: get("state") != "stopped",
+        instance,
+        started: attr(s, id, "started").parse().unwrap_or(0),
+        restarts: attr(s, id, "restarts").parse().unwrap_or(0),
+    })
+}
+
+/// Every workload, once each: the originals, then backup copies of those whose node is gone.
+pub fn rows() -> Vec<Row> {
+    rows_and_duplicates().0
+}
+
+/// The workloads, and originals that name a workload a second time (nodes that each
+/// thought they were alone wrote one each); this node's row wins.
+fn rows_and_duplicates() -> (Vec<Row>, Vec<Row>) {
+    let s = store();
+    let mut out: Vec<Row> = Vec::new();
+    let mut dups: Vec<Row> = Vec::new();
+    for (q, original) in [("workload -backup-copy", true), ("workload backup-copy", false)] {
+        for id in s.find(q).unwrap_or_default() {
+            if let Some(r) = read_row(&s, id) {
+                match out.iter_mut().find(|x| x.name == r.name) {
+                    None => out.push(r),
+                    Some(_) if original => dups.push(r),
+                    // A node that comes back holds a stale row; the copy a leader kept
+                    // updating while it was gone knows the current instance.
+                    Some(x) if r.started > x.started => {
+                        x.instance = r.instance;
+                        x.started = r.started;
+                        x.restarts = r.restarts;
+                    }
+                    Some(_) => {}
+                }
+            }
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    (out, dups)
+}
+
+/// Records the desired state of a workload (made when new).
+pub fn set_desired(name: &str, program: &str, args: &str, running: bool) -> Result<(), String> {
+    let s = store();
+    let text = alloc::format!("program={program}\nargs={args}\nstate={}\n", if running { "running" } else { "stopped" });
+    let tag = alloc::format!("workload:{name}");
+    s.write_path(&alloc::format!("/etc/workloads/{name}"), &["workload", &tag, "backup"], text.as_bytes()).map(|_| ()).map_err(|e| e.msg)
+}
+
+fn note(s: &Cluster, id: u64, line: &str) {
+    let mut h = attr(s, id, "history");
+    h.push_str(line);
+    h.push('\n');
+    while h.len() > HISTORY_BYTES {
+        match h.find('\n') {
+            Some(i) => h.drain(..=i),
+            None => break,
+        };
+    }
+    let _ = s.set_attr(id, "history", h.as_bytes());
+}
+
+/// This node's name and whether it leads (lowest fabric id among the live nodes).
+pub fn leadership() -> (String, bool) {
+    let nodes = crate::cluster_nodes();
+    let me = nodes.iter().find(|n| n.is_self).map(|n| (n.name.clone(), n.id));
+    let Some((name, my_id)) = me else { return (String::new(), false) };
+    (name, nodes.iter().all(|n| n.id >= my_id))
+}
+
+/// Whether `pid` runs on `node` now.
+fn alive(node: &str, pid: u64, my_node: &str, live: &[String]) -> bool {
+    if node == my_node {
+        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid && p.state == procd::STATE_RUNNING);
+    }
+    if !live.iter().any(|n| n == node) {
+        return false;
+    }
+    let Some(ep) = procd_at(node) else { return false };
+    let r = ipc::Message::new(procd::STATE).word(pid).call(ep);
+    let _ = cap::delete(ep);
+    matches!(r, Ok(ref r) if r.label() == 0 && r.word(0) == procd::STATE_RUNNING)
+}
+
+fn procd_at(node: &str) -> Option<CapSlot> {
+    let r = ipc::Message::new(fabric::LOOKUP).bytes(alloc::format!("procd@{node}").as_bytes()).call(crate::FABRIC).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    r.caps().first().copied()
+}
+
+fn kill(node: &str, pid: u64, my_node: &str) {
+    if node == my_node {
+        crate::kill_local(pid);
+        return;
+    }
+    if let Some(ep) = procd_at(node) {
+        let _ = ipc::Message::new(procd::KILL).word(pid).call(ep);
+        let _ = cap::delete(ep);
+    }
+}
+
+/// Seconds to wait before starting a workload again after `restarts` restarts.
+fn backoff_ms(restarts: u64) -> u64 {
+    (1000u64 << restarts.min(6)).min(60_000)
+}
+
+/// One pass of the leader: start what should run, stop what should not.
+pub fn reconcile() {
+    let (me, leads) = leadership();
+    if !leads {
+        return;
+    }
+    let live: Vec<String> = crate::cluster_nodes().into_iter().map(|n| n.name).collect();
+    let s = store();
+    let now = sys::uptime_ms();
+    let (rows, dups) = rows_and_duplicates();
+    for d in dups {
+        if let Some((n, p)) = &d.instance
+            && alive(n, *p, &me, &live)
+        {
+            kill(n, *p, &me);
+            dprintln!("procd: workload {}: stopped a second instance on {n}", d.name);
+        }
+        let _ = s.delete(d.id);
+    }
+    for r in rows {
+        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &me, &live));
+        match (r.running, up) {
+            (true, false) => {
+                if r.instance.is_some() && now < r.started + backoff_ms(r.restarts) {
+                    continue;
+                }
+                match crate::run_workload(&r.program, &r.args) {
+                    Ok((pid, node)) => {
+                        let restarts = if r.instance.is_some() { r.restarts + 1 } else { r.restarts };
+                        let _ = s.set_attr(r.id, "instance", alloc::format!("{node} {pid}").as_bytes());
+                        let _ = s.set_attr(r.id, "started", now.to_string().as_bytes());
+                        let _ = s.set_attr(r.id, "restarts", restarts.to_string().as_bytes());
+                        let why = match &r.instance {
+                            Some((n, _)) if !live.iter().any(|l| l == n) => alloc::format!("its node {n} is gone"),
+                            Some(_) => String::from("its instance ended"),
+                            None => String::from("asked to run"),
+                        };
+                        note(&s, r.id, &alloc::format!("{} s: started on {node} (pid {pid}): {why}", now / 1000));
+                        dprintln!("procd: workload {} started on {node} ({why})", r.name);
+                    }
+                    Err(e) => {
+                        let _ = s.set_attr(r.id, "started", now.to_string().as_bytes());
+                        note(&s, r.id, &alloc::format!("{} s: could not start: {e}", now / 1000));
+                        dprintln!("procd: workload {}: {e}", r.name);
+                    }
+                }
+            }
+            (false, true) => {
+                if let Some((n, p)) = &r.instance {
+                    kill(n, *p, &me);
+                    let _ = s.del_attr(r.id, "instance");
+                    note(&s, r.id, &alloc::format!("{} s: stopped on {n}", now / 1000));
+                    dprintln!("procd: workload {} stopped", r.name);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Makes sure every `autostart` program has a workload row (one a person stopped stays
+/// stopped).
+fn autostart() {
+    let have: Vec<String> = rows().into_iter().map(|r| r.name).collect();
+    for program in crate::manifest_programs() {
+        if have.contains(&program) {
+            continue;
+        }
+        if let Ok(m) = crate::load_manifest(&program, "")
+            && m.singleton
+            && m.autostart
+        {
+            match set_desired(&program, &program, "", true) {
+                Ok(()) => dprintln!("procd: workload {program} added (autostart)"),
+                Err(e) => dprintln!("procd: workload {program}: {e}"),
+            }
+        }
+    }
+}
+
+pub extern "C" fn reconcile_thread(_: u64) -> ! {
+    let ntf = ipc::notification_create().expect("workload notification");
+    // `run` and `stop` of a workload wake us at once (bit 2); otherwise the timer (bit 1).
+    *crate::RECONCILE_NTF.lock() = ntf;
+    let mut last_autostart: Option<u64> = None;
+    loop {
+        let _ = ipc::timer_set(ntf, RECONCILE_MS, 1);
+        let _ = ipc::wait(ntf);
+        let now = sys::uptime_ms();
+        if now < STARTUP_GRACE_MS {
+            continue;
+        }
+        if leadership().1 && last_autostart.is_none_or(|t| now >= t + AUTOSTART_EVERY_MS) {
+            last_autostart = Some(now);
+            autostart();
+        }
+        reconcile();
+    }
+}
+
+/// `workloads` rows for `ps`: `name\tstate\tinstance\trestarts\tprogram` lines, where state
+/// is `running`, `starting`, `stopped`.
+pub fn listing() -> String {
+    let live: Vec<String> = crate::cluster_nodes().into_iter().map(|n| n.name).collect();
+    let me = crate::TABLE.lock().node.clone();
+    let mut out = String::new();
+    for r in rows() {
+        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &me, &live));
+        let state = match (r.running, up) {
+            (true, true) => "running",
+            (true, false) => "starting",
+            (false, _) => "stopped",
+        };
+        let inst = r.instance.map(|(n, p)| alloc::format!("{n}:{p}")).unwrap_or_default();
+        out.push_str(&alloc::format!("{}\t{state}\t{inst}\t{}\t{}\n", r.name, r.restarts, r.program));
+    }
+    out
+}

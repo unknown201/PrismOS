@@ -123,7 +123,16 @@ fn backup_pass(c: &prism_store::Cluster) -> Result<(), String> {
     let local = c.local;
     for id in local.find("backup -backup-copy").map_err(|e| e.msg)? {
         let st = local.stat(id).map_err(|e| e.msg)?;
-        let digest = hex(&local.digest(id).map_err(|e| e.msg)?);
+        // What the copy must match: the content and the attributes (workload rows keep their
+        // state in attributes), less the backup's own bookkeeping.
+        let attrs: Vec<(String, Vec<u8>)> = local.attrs(id).map_err(|e| e.msg)?.into_iter().filter(|(k, _)| !k.starts_with("backup.")).collect();
+        let mut fp = 0xcbf2_9ce4_8422_2325u64;
+        for (k, v) in &attrs {
+            for &b in k.as_bytes().iter().chain([0u8].iter()).chain(v.iter()).chain([0u8].iter()) {
+                fp = (fp ^ b as u64).wrapping_mul(0x100_0000_01b3);
+            }
+        }
+        let digest = alloc::format!("{}.{fp:016x}", hex(&local.digest(id).map_err(|e| e.msg)?));
         let done = local.get_attr(id, "backup.digest").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
         let at = local.get_attr(id, "backup.node").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
         let alive = at.as_ref().and_then(|n| peers.iter().find(|p| &p.1 == n));
@@ -182,6 +191,11 @@ fn backup_pass(c: &prism_store::Cluster) -> Result<(), String> {
         let closed = peer.close(h).map_err(|e| e.msg);
         r?;
         closed?;
+        for (k, v) in &attrs {
+            if k.len() + v.len() + 2 <= s::MAX_BYTES {
+                peer.set_attr(copy, k, v).map_err(|e| e.msg)?;
+            }
+        }
         local.set_attr(id, "backup.digest", digest.as_bytes()).map_err(|e| e.msg)?;
         local.set_attr(id, "backup.node", peer_name.as_bytes()).map_err(|e| e.msg)?;
         dprintln!("casd: backed up {} ({} bytes) to {peer_name}", alias.as_deref().unwrap_or("an unfiled node"), off);

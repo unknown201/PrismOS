@@ -117,7 +117,10 @@ pub fn handle(conn: usize, text: &str) -> Frames {
     let op = parts.next().unwrap_or("");
     let rest = parts.next().unwrap_or("");
     let r: Result<(&str, String), String> = match op {
-        "run" => run(conn, id.parse().unwrap_or(0), rest).map(|s| ("started", s)),
+        "run" => run(conn, id.parse().unwrap_or(0), rest).map(|s| match s.strip_prefix("workload\t") {
+            Some(t) => ("ok", t.to_string()),
+            None => ("started", s),
+        }),
         "stdin" => stdin(rest).map(|_| ("ok", String::new())),
         "ps" => ps().map(|s| ("rows", s)),
         "nodes" => Ok(("rows", node_rows())),
@@ -163,9 +166,14 @@ fn run(conn: usize, id: u64, line: &str) -> Result<String, String> {
         return Err(if t.contains("not installed") { alloc::format!("{program}: unknown command") } else { t });
     }
     let pid = r.word(0);
-    let mut b = [0u8; 64];
-    let n = r.bytes_at(1, &mut b);
-    let node = String::from_utf8_lossy(&b[..n]).into_owned();
+    let mut b = [0u8; 300];
+    let n = r.bytes_at(2, &mut b);
+    let text = String::from_utf8_lossy(&b[..n]).into_owned();
+    if r.word(1) == procd::RUN_WORKLOAD {
+        // The machine starts it; nothing to stream here.
+        return Ok(alloc::format!("workload\t{text}"));
+    }
+    let node = text;
     // Exit notification from the procd that owns the process.
     let (pep, owned) = procd_for(&node).unwrap_or((PROCD, false));
     let ntf = SHARED.lock().net_ntf;

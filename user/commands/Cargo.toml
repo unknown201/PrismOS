@@ -101,6 +101,12 @@ test = false
 bench = false
 
 [[bin]]
+name = "stop"
+path = "src/bin/stop.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "where"
 path = "src/bin/where.rs"
 test = false

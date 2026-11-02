@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod loader;
 mod manifest;
+mod workload;
 
 use alloc::string::{String, ToString};
 #[allow(unused_imports)]
@@ -45,10 +46,19 @@ const GPUD: CapSlot = slots::FIRST_FREE;
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
 fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
-    let mut g = alloc::vec![
-        loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL),
-        loader::Grant(console, slots::ARG0, Rights::SEND | Rights::GRANT),
-    ];
+    let mut g = alloc::vec![loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL)];
+    // A service workload (`endpoint`) gets an endpoint of its own at ARG0 instead of a
+    // console: it serves it (and mints badged copies); `ramdisk` maps the boot image.
+    if services.iter().any(|s| s == "endpoint")
+        && let Ok(ep) = ipc::endpoint_create()
+    {
+        g.push(loader::Grant(ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE));
+    } else {
+        g.push(loader::Grant(console, slots::ARG0, Rights::SEND | Rights::GRANT));
+    }
+    if services.iter().any(|s| s == "ramdisk") {
+        g.push(loader::Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP));
+    }
     for s in services {
         let (src, dst) = match s.as_str() {
             "net" => (NET, slots::ARG1),
@@ -154,6 +164,8 @@ fn archive() -> prism_tar::Archive<'static> {
 
 #[derive(Clone, Debug)]
 struct Node {
+    /// The fabric id (the node's MAC); the lowest live one leads.
+    id: u64,
     name: String,
     free_mib: u64,
     features: Vec<String>,
@@ -173,6 +185,7 @@ fn cluster_nodes() -> Vec<Node> {
         let name = fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
         let feats = fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
         out.push(Node {
+            id: r.word(base),
             name: String::from(name),
             free_mib: r.word(base + 5),
             features: feats.split(',').filter(|f| !f.is_empty()).map(String::from).collect(),
@@ -491,12 +504,67 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The leader starts a workload: placed on the best node (no launching node), each
+/// component writing to the console of the node it lands on. Returns (first pid, node).
+fn run_workload(program: &str, args: &str) -> Result<(u64, String), String> {
+    run(program, args, "", "*", None, true)
+}
+
+/// Every program with a manifest (the boot image's and installed ones).
+fn manifest_programs() -> Vec<String> {
+    let mut out: Vec<String> = archive().entries().filter_map(|e| e.name.strip_suffix(".manifest.toml").map(String::from)).collect();
+    if let Ok(ids) = prism_store::Store(STORE).find("manifest installed") {
+        for id in ids {
+            if let Ok(st) = prism_store::Store(STORE).stat(id)
+                && let Some(n) = st.tag_value("manifest")
+                && !out.iter().any(|o| o == n)
+            {
+                out.push(String::from(n));
+            }
+        }
+    }
+    out
+}
+
+/// Kills a process of this node.
+fn kill_local(pid: u64) -> bool {
+    let mut t = TABLE.lock();
+    let node = t.node.clone();
+    match t.procs.iter_mut().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
+        Some(p) => {
+            let _ = thread::process_destroy(p.cap);
+            p.state = procd::STATE_KILLED;
+            dprintln!("procd: {node}:{pid} {} killed", p.label);
+            notify_watchers(p);
+            true
+        }
+        None => false,
+    }
+}
+
+/// Wakes the workload thread for a pass now (after `run` or `stop` of a workload).
+static RECONCILE_NTF: Mutex<CapSlot> = Mutex::new(0);
+
+fn reconcile_soon() {
+    let ntf = *RECONCILE_NTF.lock();
+    if ntf != 0 {
+        let _ = ipc::signal(ntf, 2);
+    }
+}
+
 /// `run`: load the manifest, place every component, start them. Returns (first pid, node).
-fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>) -> Result<(u64, String), String> {
+/// `own_console`: each component writes to its own node's console (workloads).
+fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool) -> Result<(u64, String), String> {
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
-    let console_ref = if console_ref.is_empty() { alloc::format!("console@{my_node}") } else { String::from(console_ref) };
+    let console_ref = if own_console {
+        String::new()
+    } else if console_ref.is_empty() {
+        alloc::format!("console@{my_node}")
+    } else {
+        String::from(console_ref)
+    };
     let mut placed: Vec<(String, u32)> = Vec::new();
     let mut first: Option<(u64, String)> = None;
     // Constrained components first so they claim their nodes before the free ones spread.
@@ -582,6 +650,7 @@ fn main(_arg: u64) {
     thread::spawn(reaper_thread, exit_ntf as u64).expect("reaper");
     let mover_ntf = ipc::notification_create().expect("mover notification");
     thread::spawn(mover_thread, mover_ntf as u64).expect("mover");
+    thread::spawn(workload::reconcile_thread, 0).expect("workloads");
 
     // Publish ourselves so other nodes can start components here.
     let send_side = cap::copy(0, slots::ARG0, 0, Rights::SEND).expect("procd send cap");
@@ -602,14 +671,51 @@ fn serve(ep: CapSlot) -> ! {
                 let (program, args, console_ref, hint) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let (program, args, console_ref, hint) = (program.to_string(), args.to_string(), console_ref.to_string(), hint.to_string());
                 let console = msg.caps().first().copied();
-                let r = run(&program, &args, &console_ref, &hint, console);
+                // A workload is not started here: its desired state changes and the leader
+                // starts the one instance where it fits.
+                let singleton = hint.is_empty() && load_manifest(&program, &args).is_ok_and(|m| m.singleton);
+                let r = if singleton {
+                    workload::set_desired(&program, &program, &args, true).map(|_| {
+                        reconcile_soon();
+                        (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
+                    })
+                } else {
+                    run(&program, &args, &console_ref, &hint, console, false)
+                };
                 if let Some(c) = console {
                     let _ = cap::delete(c);
                 }
                 match r {
-                    Ok((pid, node)) => ipc::Message::new(0).word(pid).bytes(node.as_bytes()),
+                    Ok((pid, text)) => ipc::Message::new(0).word(pid).word(if singleton { procd::RUN_WORKLOAD } else { 0 }).bytes(text.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
+            }
+            procd::STATE => {
+                let pid = msg.word(0);
+                let state = TABLE.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.state);
+                match state {
+                    Some(s) => ipc::Message::new(0).word(s),
+                    None => ipc::Message::new(1),
+                }
+            }
+            procd::STOP => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                let r = match workload::rows().into_iter().find(|r| r.name == name) {
+                    Some(r) => workload::set_desired(&r.name, &r.program, &r.args, false).map(|_| {
+                        reconcile_soon();
+                        alloc::format!("{name}: stopping (it stays stopped until `run {name}`)")
+                    }),
+                    None => Err(alloc::format!("{name}: not a workload (`ps` lists them)")),
+                };
+                match r {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::WORKLOADS => {
+                let text = workload::listing();
+                ipc::Message::new(0).bytes(text.as_bytes())
             }
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
@@ -659,19 +765,7 @@ fn serve(ep: CapSlot) -> ! {
                 m.bytes(&names)
             }
             procd::KILL => {
-                let pid = msg.word(0);
-                let mut t = TABLE.lock();
-                let node = t.node.clone();
-                match t.procs.iter_mut().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
-                    Some(p) => {
-                        let _ = thread::process_destroy(p.cap);
-                        p.state = procd::STATE_KILLED;
-                        dprintln!("procd: {node}:{pid} {} killed", p.label);
-                        notify_watchers(p);
-                        ipc::Message::new(0)
-                    }
-                    None => ipc::Message::new(1),
-                }
+                if kill_local(msg.word(0)) { ipc::Message::new(0) } else { ipc::Message::new(1) }
             }
             procd::EXPLAIN => {
                 let n = msg.bytes_at(0, &mut scratch);

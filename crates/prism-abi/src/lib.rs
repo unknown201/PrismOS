@@ -971,8 +971,11 @@ pub mod fabric {
 pub mod procd {
     /// Request: bytes = `program\0args\0console_ref\0node_hint\0` where `node_hint` is a
     /// node name, `*` for any, or empty for the launching node. Reply label 0: data[0] = pid,
-    /// bytes = `node` the first component landed on; label 1: bytes = error text.
+    /// data[1] = RUN_WORKLOAD when the program is a workload (then the machine starts it, the
+    /// pid is 0 and the bytes say so), bytes from data[2] = the node the first component
+    /// landed on; label 1: bytes = error text.
     pub const RUN: u64 = 1;
+    pub const RUN_WORKLOAD: u64 = 1;
     /// Internal, node to node: start one component here. bytes =
     /// `binary\0args\0console_ref\0program\0component\0reason\0`. Reply label 0: data[0] = pid.
     pub const SPAWN: u64 = 2;
@@ -996,6 +999,13 @@ pub mod procd {
     pub const MIGRATE_CHUNK: u64 = 9;
     /// Node to node. data[0] = transfer id. Reply label 0: data[0] = new pid; else bytes = error.
     pub const MIGRATE_END: u64 = 10;
+    /// Request: data[0] = pid (local). Reply label 0: data[0] = STATE_*; label 1 = unknown.
+    pub const STATE: u64 = 11;
+    /// Request: bytes = workload name. The machine stops it (and does not restart it until
+    /// `run` again). Reply label 0 bytes = what happened; label 1 = error.
+    pub const STOP: u64 = 12;
+    /// Reply bytes: one line per workload `name\tstate\tnode:pid\trestarts\tprogram`.
+    pub const WORKLOADS: u64 = 13;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

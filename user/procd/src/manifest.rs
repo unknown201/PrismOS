@@ -35,6 +35,10 @@ pub struct Manifest {
     /// `program` (default), `command` (quiet: no start/exit log lines), `service`, ...
     pub kind: String,
     pub components: Vec<Component>,
+    /// One instance for the whole machine, kept running by the leader (`singleton = true`).
+    pub singleton: bool,
+    /// The machine starts it without being asked (`autostart = true`, with `singleton`).
+    pub autostart: bool,
 }
 
 impl Manifest {
@@ -43,6 +47,8 @@ impl Manifest {
         Manifest {
             name: String::from(program),
             kind: String::from("program"),
+            singleton: false,
+            autostart: false,
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -62,6 +68,8 @@ impl Manifest {
             name: String::from(program),
             kind: String::from("program"),
             components: Vec::new(),
+            singleton: false,
+            autostart: false,
         };
         #[derive(PartialEq)]
         enum Section {
@@ -112,6 +120,8 @@ impl Manifest {
                     "services" => program_services = parse_array(value),
                     "requires" => program_requires = parse_array(value),
                     "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
+                    "singleton" => m.singleton = value == "true",
+                    "autostart" => m.autostart = value == "true",
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },
@@ -196,10 +206,12 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux" || s == "gpu" || s == "store") {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| matches!(s.as_str(), "linux" | "gpu" | "store" | "net" | "endpoint")) {
                 // Foreign-ABI processes are not migratable yet (their supervisor is local),
                 // and neither is anything holding the node's GPU or its store (each node has
-                // its own; a move would interrupt calls and land on another node's store).
+                // its own; a move would interrupt calls and land on another node's store), its
+                // sockets (node-local until workloads have their own addresses) or its own
+                // endpoint (clients hold it).
                 c.movable = false;
             }
         }

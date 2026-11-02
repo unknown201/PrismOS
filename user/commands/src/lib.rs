@@ -368,9 +368,16 @@ pub fn run_program(con: &Console, rest: &str) {
     let blob = alloc::format!("{program}\0{args}\0\0{hint}\0");
     match ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).call(PROCD) {
         Ok(r) if r.label() == 0 => {
-            let mut b = [0u8; 64];
-            let n = r.bytes_at(1, &mut b);
-            cprint!(con, "started {}:{} ({program})\r\n", core::str::from_utf8(&b[..n]).unwrap_or("?"), r.word(0));
+            let mut b = [0u8; 300];
+            let n = r.bytes_at(2, &mut b);
+            let text = core::str::from_utf8(&b[..n]).unwrap_or("?");
+            if r.word(1) == procd::RUN_WORKLOAD {
+                cprint!(con, "{text}\r\n");
+            } else if hint.is_empty() {
+                cprint!(con, "started {program} (pid {})\r\n", r.word(0));
+            } else {
+                cprint!(con, "started {program} on {text} (pid {})\r\n", r.word(0));
+            }
         }
         Ok(r) => {
             let mut b = [0u8; 300];
@@ -381,9 +388,41 @@ pub fn run_program(con: &Console, rest: &str) {
     }
 }
 
-pub fn ps(con: &Console) {
-    let nodes = node_names();
+/// `ps [-n]`: the machine's workloads, then its processes; `-n` shows the nodes.
+pub fn ps(con: &Console, args: &str) {
+    let with_nodes = args.split_whitespace().any(|a| a == "-n");
     let mut o = Out(con, String::new());
+    if let Ok(r) = ipc::Message::new(procd::WORKLOADS).call(PROCD)
+        && r.label() == 0
+    {
+        let mut b = [0u8; 900];
+        let n = r.bytes_at(0, &mut b);
+        let text = String::from_utf8_lossy(&b[..n]).into_owned();
+        if !text.is_empty() {
+            if with_nodes {
+                let _ = write!(o, "{:<14} {:<9} {:<22} {:>8}\r\n", "WORKLOAD", "STATE", "NODE:PID", "RESTARTS");
+            } else {
+                let _ = write!(o, "{:<14} {:<9} {:>8}\r\n", "WORKLOAD", "STATE", "RESTARTS");
+            }
+            for line in text.lines() {
+                let f: Vec<&str> = line.split('\t').collect();
+                if f.len() >= 4 {
+                    if with_nodes {
+                        let _ = write!(o, "{:<14} {:<9} {:<22} {:>8}\r\n", f[0], f[1], f[2], f[3]);
+                    } else {
+                        let _ = write!(o, "{:<14} {:<9} {:>8}\r\n", f[0], f[1], f[3]);
+                    }
+                }
+            }
+            let _ = write!(o, "\r\n");
+        }
+    }
+    if !with_nodes {
+        drop(o);
+        ps_plain(con);
+        return;
+    }
+    let nodes = node_names();
     let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} REASON\r\n", "NODE:PID", "STATE", "THR", "PROGRAM");
     for (i, node) in nodes.iter().enumerate() {
         let Some((ep, owned)) = procd_for(node, i == 0) else {
@@ -415,6 +454,52 @@ pub fn ps(con: &Console) {
         if owned {
             let _ = cap::delete(ep);
         }
+    }
+}
+
+/// The machine's running processes without the nodes they are on.
+fn ps_plain(con: &Console) {
+    let mut o = Out(con, String::new());
+    let _ = write!(o, "{:<22} {:>3} {:>9}\r\n", "PROGRAM", "THR", "CPU MS");
+    for (i, node) in node_names().iter().enumerate() {
+        let Some((ep, owned)) = procd_for(node, i == 0) else { continue };
+        if let Ok(r) = ipc::Message::new(procd::LIST).call(ep)
+            && r.label() == 0
+        {
+            let n = r.word(0) as usize;
+            let mut names = [0u8; 480];
+            let len = r.bytes_at(1 + n * 4, &mut names);
+            let mut it = names[..len].split(|&b| b == 0);
+            for k in 0..n {
+                let base = 1 + k * 4;
+                let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
+                let _reason = it.next();
+                if r.word(base + 1) == procd::STATE_RUNNING {
+                    let _ = write!(o, "{:<22} {:>3} {:>9}\r\n", label, r.word(base + 2), r.word(base + 3));
+                }
+            }
+        }
+        if owned {
+            let _ = cap::delete(ep);
+        }
+    }
+    let _ = write!(o, "(`ps -n` shows which node each runs on)\r\n");
+}
+
+/// `stop <workload>`: the machine stops it and keeps it stopped.
+pub fn stop(con: &Console, name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        cprint!(con, "usage: stop <workload>   (`ps` lists them)\r\n");
+        return;
+    }
+    match ipc::Message::new(procd::STOP).bytes(name.as_bytes()).call(PROCD) {
+        Ok(r) => {
+            let mut b = [0u8; 300];
+            let n = r.bytes_at(0, &mut b);
+            cprint!(con, "{}\r\n", core::str::from_utf8(&b[..n]).unwrap_or("?"));
+        }
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
     }
 }
 

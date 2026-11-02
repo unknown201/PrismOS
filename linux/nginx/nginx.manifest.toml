@@ -4,6 +4,9 @@
 [program]
 name = "nginx"
 abi = "linux"
+# One nginx for the machine: `run nginx` asks for it, the machine places it and keeps it
+# running; `stop nginx` ends it.
+singleton = true
 
 [[component]]
 name = "nginx"

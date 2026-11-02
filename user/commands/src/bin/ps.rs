@@ -13,5 +13,5 @@ fn main(_arg: u64) {
     let con = Console::new();
     #[allow(unused_variables)]
     let a = prism_commands::args();
-    prism_commands::ps(&con);
+    prism_commands::ps(&con, a);
 }

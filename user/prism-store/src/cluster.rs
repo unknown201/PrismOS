@@ -412,6 +412,11 @@ impl Cluster {
         s.get_attr(l, k)
     }
 
+    pub fn del_attr(&self, id: u64, k: &str) -> R<()> {
+        let (s, l, _) = self.at(id)?;
+        s.del_attr(l, k)
+    }
+
     pub fn attrs(&self, id: u64) -> R<Vec<(String, Vec<u8>)>> {
         let (s, l, _) = self.at(id)?;
         s.attrs(l)
