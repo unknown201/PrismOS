@@ -1,7 +1,9 @@
 //! `blkd`: virtio-blk driver (spec ADR-008). Stage 3b.
 //!
-//! Finds the `prism-store` partition in the boot disk's GPT and serves it one 512-byte
-//! sector per IPC call (`prism_abi::blk`). Clients never see the rest of the disk.
+//! Finds the PrismOS partitions in the boot disk's GPT (`boot`, `prism-meta`, `prism-data`)
+//! and serves them (`prism_abi::blk`). Clients never see the rest of the disk, and a
+//! capability badged with partitions (`blk::badge`) reaches only those: `casd` gets the
+//! metadata and data partitions, `pkgd` the ESP.
 
 #![no_std]
 #![no_main]
@@ -20,7 +22,11 @@ const BIT_IRQ: u64 = 1 << 0;
 const REQ_IN: u32 = 0;
 const REQ_OUT: u32 = 1;
 const SECTOR: usize = 512;
-const STORE_NAME: &str = "prism-store";
+const META_NAME: &str = "prism-meta";
+/// The name the metadata partition had before CasFS (disks flashed earlier).
+const META_OLD_NAME: &str = "prism-store";
+const REQ_FLUSH: u32 = 4;
+const F_FLUSH: u64 = 1 << 9;
 /// Sectors per request through the queue (the IPC path moves one at a time).
 /// Sectors per virtio request: the request buffer holds a 512-byte header plus this many.
 const MAX_SECTORS: usize = blk::MAX_FRAME_SECTORS;
@@ -32,8 +38,10 @@ struct Disk {
     req: DmaBuf,
     ntf: CapSlot,
     capacity: u64,
-    store_start: u64,
-    store_sectors: u64,
+    /// The device offers VIRTIO_BLK_F_FLUSH.
+    flush: bool,
+    meta_start: u64,
+    meta_sectors: u64,
     esp_start: u64,
     esp_sectors: u64,
     data_start: u64,
@@ -82,6 +90,33 @@ impl Disk {
         }
     }
 
+    /// Waits until the device has everything written so far on stable storage.
+    fn flush(&mut self) -> Result<(), String> {
+        if !self.flush {
+            return Ok(());
+        }
+        let area = self.req.as_slice();
+        area[0..4].copy_from_slice(&REQ_FLUSH.to_le_bytes());
+        area[4..16].fill(0);
+        area[16] = 0xFF;
+        let chain = [
+            Buf { pa: self.req.pa, len: 16, device_writes: false },
+            Buf { pa: self.req.pa + 16, len: 1, device_writes: true },
+        ];
+        let head = self.q.submit(&chain).ok_or("queue full")?;
+        self.q.kick();
+        loop {
+            let _ = ipc::wait(self.ntf);
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, self.t.irq_cap as u64);
+            while let Some((h, _)) = self.q.pop_used() {
+                if h == head {
+                    let status = self.req.as_slice()[16];
+                    return if status == 0 { Ok(()) } else { Err(alloc::format!("flush status {status}")) };
+                }
+            }
+        }
+    }
+
     fn read(&mut self, lba: u64, data: &mut [u8]) -> Result<(), String> {
         self.io(false, lba, data)
     }
@@ -97,7 +132,8 @@ impl Disk {
         match which {
             blk::PART_ESP => (self.esp_start, self.esp_sectors),
             blk::PART_DATA => (self.data_start, self.data_sectors),
-            _ => (self.store_start, self.store_sectors),
+            blk::PART_META => (self.meta_start, self.meta_sectors),
+            _ => (0, 0),
         }
     }
 
@@ -146,10 +182,13 @@ fn main(_arg: u64) {
         dprintln!("blkd: no virtio-blk device; serving nothing");
         serve_none(slots::ARG0);
     };
-    if let Err(e) = t.negotiate(0) {
-        dprintln!("blkd: {e}");
-        serve_none(slots::ARG0);
-    }
+    let features = match t.negotiate(F_FLUSH) {
+        Ok(f) => f,
+        Err(e) => {
+            dprintln!("blkd: {e}");
+            serve_none(slots::ARG0);
+        }
+    };
     let capacity = t.device_cfg.r64(0);
     let Some(q) = Virtqueue::new(&t, 0, 64) else {
         dprintln!("blkd: queue 0 unavailable");
@@ -163,8 +202,9 @@ fn main(_arg: u64) {
         req,
         ntf,
         capacity,
-        store_start: 0,
-        store_sectors: 0,
+        flush: features & F_FLUSH != 0,
+        meta_start: 0,
+        meta_sectors: 0,
         esp_start: 0,
         esp_sectors: 0,
         data_start: 0,
@@ -178,21 +218,22 @@ fn main(_arg: u64) {
         disk.esp_start = start;
         disk.esp_sectors = sectors;
     }
-    match disk.find_partition(STORE_NAME) {
+    match disk.find_partition(META_NAME).or_else(|_| disk.find_partition(META_OLD_NAME)) {
         Ok((start, sectors)) => {
-            disk.store_start = start;
-            disk.store_sectors = sectors;
+            disk.meta_start = start;
+            disk.meta_sectors = sectors;
             dprintln!(
-                "blkd: virtio-blk at pci {}:{}.{}, {} MiB; prism-store at lba {} ({} MiB)",
+                "blkd: virtio-blk at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
                 disk.t.dev.bus,
                 disk.t.dev.slot,
                 disk.t.dev.func,
                 capacity / 2048,
-                start,
-                sectors / 2048
+                if disk.flush { ", flush" } else { "" },
+                sectors / 2048,
+                disk.data_sectors / 2048
             );
         }
-        Err(e) => dprintln!("blkd: disk {} MiB but {e}; store unavailable", capacity / 2048),
+        Err(e) => dprintln!("blkd: disk {} MiB but {e}; no store", capacity / 2048),
     }
     serve(&mut disk, slots::ARG0);
 }
@@ -213,7 +254,17 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
-            blk::INFO => ipc::Message::new(0).word(disk.store_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors),
+            blk::INFO => ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors),
+            blk::FLUSH => match disk.flush() {
+                Ok(()) => ipc::Message::new(0),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            blk::READ | blk::WRITE | blk::WRITE_FRAME | blk::READ_FRAME if !blk::allows(msg.badge(), msg.word(1)) => {
+                if let Some(&frame) = msg.caps().first() {
+                    let _ = cap::delete(frame);
+                }
+                ipc::Message::new(1).bytes(b"partition not granted")
+            }
             blk::READ => {
                 let lba = msg.word(0);
                 let (start, len) = disk.partition(msg.word(1));

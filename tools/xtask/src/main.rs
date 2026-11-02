@@ -3,7 +3,8 @@
 //!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
 //!   cargo xtask run   [--release] [--display] [--kvm]   build, then boot in QEMU
 //!   cargo xtask test  [--release]      build, boot in QEMU, drive the shell over TCP serial
-//!   cargo xtask deploy [--release] [--node piper|host|all]   build, flash the VM(s), restart
+//!   cargo xtask deploy [--release] [--node piper|host|all] [--format]   build, flash the VM(s),
+//!                     restart (--format: wipe the store partitions, a new CasFS pool)
 //!   cargo xtask clippy                 clippy for every target
 //!   cargo xtask publish [--release]    build packages, write the index, push to the repository container
 //!   cargo xtask linux                  build linux/* in the package container into out/linux
@@ -22,7 +23,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "fsd", "gpud", "webd", "fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm", "web"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "gpud", "webd", "fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm", "web"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["fs", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "cas", "svc", "llm", "web"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -30,7 +31,7 @@ const PACKAGED_PROGRAMS: &[&str] = &["hello", "fs", "gpu", "help", "echo", "upti
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).
-const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "fsd", "gpud", "webd"];
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "casd", "gpud", "webd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -48,6 +49,8 @@ struct Opts {
     release: bool,
     display: bool,
     kvm: bool,
+    /// `deploy --format`: wipe the store partitions so casd formats a new pool.
+    format: bool,
     node: Option<String>,
     /// `--break <service>`: publish that service built to fail at start (rollback test).
     break_service: Option<String>,
@@ -61,6 +64,7 @@ fn main() {
         release: false,
         display: false,
         kvm: false,
+        format: false,
         node: None,
         break_service: None,
         extra: Vec::new(),
@@ -71,6 +75,7 @@ fn main() {
             "--release" => opts.release = true,
             "--display" => opts.display = true,
             "--kvm" => opts.kvm = true,
+            "--format" => opts.format = true,
             "--node" => opts.node = args.next(),
             "--break" => opts.break_service = args.next(),
             other => opts.extra.push(other.to_string()),
@@ -100,7 +105,7 @@ fn main() {
                 std::process::exit(2);
             }
             for n in targets {
-                deploy(&root, &out, n);
+                deploy(&root, &out, n, opts.format);
             }
         }
         "test" => {
@@ -148,7 +153,7 @@ fn main() {
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--node piper|host|all]");
+            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--node piper|host|all] [--format]");
             std::process::exit(2);
         }
     }
@@ -620,8 +625,9 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
 
 /// Ship the head of `out/prismos.img` (MBR, GPT, ESP: `prismos-head.img`) to a node and write
 /// it over the start of its VM's boot disk; the store and data partitions beyond it are
-/// kept. The VM must already exist (see vm/create-vm.sh).
-fn deploy(root: &Path, out: &Path, node: &Node) {
+/// kept unless `format` (then both are wiped and casd formats a new pool at boot). The VM
+/// must already exist (see vm/create-vm.sh).
+fn deploy(root: &Path, out: &Path, node: &Node, format: bool) {
     let img = out.join("prismos-head.img");
     println!("xtask: uploading {} to {}", img.display(), node.name);
     let mut scp = Command::new("scp");
@@ -631,7 +637,7 @@ fn deploy(root: &Path, out: &Path, node: &Node) {
     status_ok(scp.status().expect("run scp"), "scp image");
 
     let script = fs::read_to_string(root.join("vm").join("flash.sh")).expect("vm/flash.sh");
-    let mut c = ssh(node, &["bash", "-s", node.vmid]);
+    let mut c = ssh(node, &["bash", "-s", node.vmid, if format { "--format" } else { "" }]);
     c.stdin(Stdio::piped());
     let mut child = c.spawn().expect("ssh");
     {

@@ -4,8 +4,8 @@
 //!   efi/boot/bootx64.efi   the rust-osdev `bootloader` UEFI stage
 //!   kernel-x86_64          PrismCore ELF
 //!   ramdisk                ustar archive of user programs
-//! then `prism-store` (STORE_MIB) that `pkgd` formats on first use and `prism-data` (the rest
-//! of a DISK_GIB disk) that `fsd` formats on first use. The ESP has a fixed size, so the
+//! then `prism-meta` (META_MIB) and `prism-data` (the rest of a DISK_GIB disk): the CasFS
+//! pool's metadata and chunk partitions, which `casd` formats on first use. The ESP has a fixed size, so the
 //! two later partitions start at fixed sectors: the image file is DISK_GIB (sparse), and a
 //! deploy flashes only its head (`prismos-head.img`: protective MBR, GPT, ESP), leaving the
 //! store and the data partition on the VM's disk as they were. A fresh flash therefore keeps
@@ -25,8 +25,8 @@ pub const BOOTLOADER_VERSION: &str = "0.11.17";
 pub const DISK_GIB: u64 = 8;
 /// The ESP's fixed size (kernel slot, bootloader, ramdisk with firmware and cubins).
 pub const ESP_MIB: u64 = 128;
-/// Size of the package store partition.
-pub const STORE_MIB: u64 = 256;
+/// Size of the CasFS metadata partition.
+pub const META_MIB: u64 = 256;
 /// The kernel file on the ESP is padded to this size so a kernel package can be written
 /// into its clusters in place (stage 3c, single boot slot).
 pub const KERNEL_SLOT: u64 = 4 * 1024 * 1024;
@@ -161,7 +161,7 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .open(out)
         .unwrap();
     let partition_size = fs::metadata(fat_image).unwrap().len();
-    let store_size = STORE_MIB * 1024 * 1024;
+    let store_size = META_MIB * 1024 * 1024;
     let disk_size = DISK_GIB * 1024 * 1024 * 1024;
     // Sparse: only the head and the GPT backup take space on the build machine.
     #[cfg(windows)]
@@ -189,8 +189,8 @@ fn create_gpt(fat_image: &Path, out: &Path) {
         .add_partition("boot", partition_size, gpt::partition_types::EFI, 0, None)
         .expect("add ESP");
     let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
-    g.add_partition("prism-store", store_size, gpt::partition_types::LINUX_FS, 0, None)
-        .expect("add store partition");
+    g.add_partition("prism-meta", store_size, gpt::partition_types::LINUX_FS, 0, None)
+        .expect("add metadata partition");
     g.add_partition("prism-data", data_size, gpt::partition_types::LINUX_FS, 0, None)
         .expect("add data partition");
     g.write().expect("write GPT");

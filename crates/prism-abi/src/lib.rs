@@ -608,13 +608,15 @@ pub mod svc {
     pub const ROLLBACK_MS: u64 = 5000;
 }
 
-/// Block service protocol (`blkd`): the `prism-store` partition, one 512-byte sector per
-/// call. LBAs are relative to the partition.
+/// Block service protocol (`blkd`): the PrismOS partitions of the boot disk. LBAs are
+/// relative to the partition. A capability minted with a [`badge`] reaches only the
+/// partitions named in it (`casd` holds meta + data, `pkgd` the ESP); an unbadged one (init)
+/// reaches all.
 pub mod blk {
-    /// Reply: data[0] = store sectors (0 = no store), data[1] = disk capacity in sectors,
-    /// data[2] = ESP sectors (0 = none).
+    /// Reply: data[0] = metadata partition sectors (0 = none), data[1] = disk capacity in
+    /// sectors, data[2] = ESP sectors, data[3] = data partition sectors.
     pub const INFO: u64 = 1;
-    /// Request: data[0] = lba, data[1] = partition (PART_STORE or PART_ESP).
+    /// Request: data[0] = lba, data[1] = partition (PART_*).
     /// Reply label 0: 512 bytes from data[0].
     pub const READ: u64 = 2;
     /// Request: data[0] = lba, data[1] = partition, 512 bytes from data[2]. Reply 0 ok.
@@ -627,19 +629,42 @@ pub mod blk {
     /// MAX_FRAME_SECTORS), data[3] = byte offset into the frame, cap[0] = a Frame to fill.
     /// Reply 0 ok. blkd drops its copy of the cap.
     pub const READ_FRAME: u64 = 5;
+    /// Everything written before is on stable storage when the reply comes (virtio-blk
+    /// FLUSH when the device offers it). Reply 0 ok.
+    pub const FLUSH: u64 = 6;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
-    pub const PART_STORE: u64 = 0;
+    /// The CasFS metadata partition (`prism-meta`, `casd`).
+    pub const PART_META: u64 = 0;
     /// The EFI system partition, for kernel updates (`pkgd` only).
     pub const PART_ESP: u64 = 1;
-    /// The shared file system partition (`fsd`).
+    /// The CasFS chunk partition (`prism-data`, `casd`).
     pub const PART_DATA: u64 = 2;
+    /// Badge bit marking a partition-restricted capability; bit `p` allows partition `p`.
+    pub const BADGE_PARTS: u64 = 1 << 63;
+
+    /// The badge for a capability that reaches exactly `parts`.
+    pub const fn badge(parts: &[u64]) -> u64 {
+        let mut b = BADGE_PARTS;
+        let mut i = 0;
+        while i < parts.len() {
+            b |= 1 << parts[i];
+            i += 1;
+        }
+        b
+    }
+
+    /// Whether a request with `badge` may touch partition `part`.
+    pub const fn allows(badge: u64, part: u64) -> bool {
+        badge & BADGE_PARTS == 0 || (part < 8 && badge & (1 << part) != 0)
+    }
 }
 
-/// Shared file system protocol (`fsd`, spec Section 4.2 / 5.7): one writable, persistent
-/// tree per node on the `prism-data` partition, used by Prism programs (`fs` command) and
-/// mounted at `/data` in every Linux process. Error replies carry the errno as the label
+/// Shared file system protocol (served by `casd` over the CasFS pool, spec Section 5.7 and
+/// the CasFS proposal): the alias tree of the node's store as a path-based file system,
+/// used by Prism programs (`fs` command) and mounted in Linux processes. Inode numbers are
+/// node ids for files and [`FOLDER_INO`] | folder id for directories. Error replies carry the errno as the label
 /// (2 ENOENT, 5 EIO, 17 EEXIST, 20 ENOTDIR, 21 EISDIR, 22 EINVAL, 28 ENOSPC, 39 ENOTEMPTY)
 /// and the message as bytes. Paths are absolute within the file system.
 pub mod fs {
@@ -685,6 +710,11 @@ pub mod fs {
     pub const OPEN_CREATE: u64 = 1;
     pub const OPEN_TRUNC: u64 = 2;
     pub const OPEN_EXCL: u64 = 4;
+    /// Inode numbers of directories carry this bit.
+    pub const FOLDER_INO: u64 = 1 << 62;
+    /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
+    /// until the next check (u64::MAX = nothing dirty).
+    pub const TICK: u64 = 0x7f00;
     /// Largest payload per READ/WRITE (three header words).
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
 }

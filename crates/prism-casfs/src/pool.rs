@@ -2193,6 +2193,44 @@ impl Pool {
         Ok(id)
     }
 
+    /// Handle-free read for the path protocol (`fs`): up to `len` bytes at `off`.
+    pub fn read_at(&mut self, id: u64, off: u64, len: usize) -> Result<Vec<u8>> {
+        self.live_node(id)?;
+        self.read_node(id, off, len)
+    }
+
+    /// Handle-free write for the path protocol; `off` u64::MAX appends. Returns the size.
+    pub fn write_at(&mut self, id: u64, off: u64, data: &[u8]) -> Result<u64> {
+        self.live_node(id)?;
+        let at = if off == u64::MAX { self.size(id)? } else { off };
+        self.write_node(id, at, data)?;
+        if self.has_tag(id, "sync")? {
+            self.durable(Trigger::Sync)?;
+        } else if self.dirty_bytes >= self.policy.dirty_bytes {
+            self.commit(Trigger::Pressure)?;
+        }
+        self.size(id)
+    }
+
+    pub fn truncate_at(&mut self, id: u64, size: u64) -> Result<()> {
+        self.live_node(id)?;
+        self.truncate_node(id, size)
+    }
+
+    /// Entries in folder `id` (an error if there is no such folder).
+    pub fn folder_children(&mut self, id: u64) -> Result<u64> {
+        match self.tree.get(&k1(keys::FOLDER, id))? {
+            Some(v) => Ok(FolderRec::decode(&v)?.children),
+            None => Err(Error::NotFound),
+        }
+    }
+
+    /// Bytes stored in chunks and metadata pages, for usage reports.
+    pub fn usage(&self) -> (u64, u64) {
+        let seg_bytes = self.sb.seg_blocks * BLOCK as u64;
+        ((self.sb.seg_count - self.free_segs.len() as u64) * seg_bytes, self.tree.alloc.used() * BLOCK as u64)
+    }
+
     pub fn read_all(&mut self, id: u64) -> Result<Vec<u8>> {
         self.live_node(id)?;
         let size = self.size(id)?;

@@ -1,0 +1,18 @@
+[package]
+name = "casd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS store service: the CasFS pool on prism-meta + prism-data, served over IPC"
+
+[[bin]]
+name = "casd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-casfs = { path = "../../crates/prism-casfs" }
+blake3 = { version = "1", default-features = false }

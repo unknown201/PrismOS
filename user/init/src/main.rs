@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use prism_abi::svc::ROLLBACK_MS;
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, fabric, slots, svc,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, blk, fabric, slots, svc,
 };
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
@@ -117,17 +117,22 @@ fn main(_arg: u64) {
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);
-    start_service(&archive, "fsd", &[
+    // Block capabilities reach only the partitions their holder owns: the store's two for
+    // casd, the ESP (kernel updates) for pkgd.
+    let blk_store = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_META, blk::PART_DATA])).expect("store blk cap");
+    let blk_esp = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_ESP])).expect("esp blk cap");
+    start_service(&archive, "casd", &[
         pool.clone(),
-        Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        Grant(blk_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // casd's timer thread calls its own endpoint, so it needs SEND too.
+        Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+        Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "pkgd", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(blk_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
         // The object store lives on the shared file system.

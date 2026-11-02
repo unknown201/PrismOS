@@ -30,7 +30,7 @@ fn ls(o: &mut Out, path: &str) {
         let r = match ipc::Message::new(fs::READDIR).word(start).bytes(path.as_bytes()).call(FSD) {
             Ok(r) => r,
             Err(e) => {
-                let _ = write!(o, "fsd: {e:?}\r\n");
+                let _ = write!(o, "casd: {e:?}\r\n");
                 return;
             }
         };
@@ -61,7 +61,7 @@ fn cat(con: &Console, path: &str) {
     let r = match ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD) {
         Ok(r) => r,
         Err(e) => {
-            cprint!(con, "fsd: {e:?}\r\n");
+            cprint!(con, "casd: {e:?}\r\n");
             return;
         }
     };
@@ -92,7 +92,7 @@ fn put(con: &Console, path: &str, text: &str, append: bool) {
     let r = match ipc::Message::new(fs::OPEN).word(flags).bytes(path.as_bytes()).call(FSD) {
         Ok(r) => r,
         Err(e) => {
-            cprint!(con, "fsd: {e:?}\r\n");
+            cprint!(con, "casd: {e:?}\r\n");
             return;
         }
     };
@@ -115,7 +115,7 @@ fn put(con: &Console, path: &str, text: &str, append: bool) {
                 return;
             }
             Err(e) => {
-                cprint!(con, "fsd: {e:?}\r\n");
+                cprint!(con, "casd: {e:?}\r\n");
                 return;
             }
         }
@@ -127,7 +127,7 @@ fn simple(con: &Console, what: &str, m: ipc::Message<'static>) {
     match m.call(FSD) {
         Ok(r) if r.label() == 0 => cprint!(con, "ok\r\n"),
         Ok(r) => cprint!(con, "{what}: {}\r\n", errtext(&r)),
-        Err(e) => cprint!(con, "fsd: {e:?}\r\n"),
+        Err(e) => cprint!(con, "casd: {e:?}\r\n"),
     }
 }
 
@@ -161,16 +161,15 @@ fn main(_arg: u64) {
                 let (total, free, bs) = (r.word(0), r.word(1), r.word(2));
                 cprint!(
                     &con,
-                    "shared file system (fsd, /data in Linux programs): {} KiB total, {} KiB free, {} of {} inodes used, {} byte blocks\r\n",
-                    total * bs / 1024,
-                    free * bs / 1024,
-                    r.word(3),
-                    r.word(4),
-                    bs
+                    "store (casd, CasFS): chunk segments {} of {} MiB in use, metadata {} of {} KiB\r\n",
+                    ((total - free) * bs) >> 20,
+                    (total * bs) >> 20,
+                    r.word(3) * bs / 1024,
+                    r.word(4) * bs / 1024
                 );
             }
             Ok(r) => cprint!(&con, "fs info: {}\r\n", errtext(&r)),
-            Err(e) => cprint!(&con, "fsd: {e:?}\r\n"),
+            Err(e) => cprint!(&con, "casd: {e:?}\r\n"),
         },
         _ => cprint!(&con, "{USAGE}"),
     }
