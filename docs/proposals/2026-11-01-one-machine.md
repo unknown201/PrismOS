@@ -1,7 +1,7 @@
 # One machine: workloads, not nodes
 
 Status: accepted, revision 2, 2026-11-01. **Remote store access and opt-in backup are
-implemented** (Section 7); W1-W5 otherwise not started. Written against the
+implemented** (Section 7); **W1 is implemented** (Section 8); W2-W5 not started. Written against the
 V6 specification (Sections 3.5-3.7), the CasFS proposal and the code as of commit c57fba8.
 
 Revision 2 (Josh's decisions, Section 6): only the minimal kernel and hardware-management
@@ -193,6 +193,47 @@ the cluster level.*
   lookup by path does); the backup target is the first other node (no placement, one copy);
   prism-native programs opt in by tagging, not yet by manifest; a migrated program still only
   gets its console back (W3 re-grants its services).
+
+## 8. W1: workloads (built)
+
+- **What a workload is.** A program whose manifest says `singleton = true`: one instance
+  for the whole machine. `autostart = true` makes the machine start it unasked (webd).
+  `run <program>` of a workload and `stop <workload>` change only its desired state;
+  `run <program> @node` still starts an ordinary process there.
+- **The table is in the store, not gossiped.** Each workload is a store node
+  `/etc/workloads/<name>` tagged `workload workload:<name> backup`: content `program=`,
+  `args=`, `state=running|stopped`; attributes `instance` (`node pid`), `started`,
+  `restarts`, `history` (the last ~600 bytes of "started on X: its node is gone / its
+  instance ended / asked to run", "stopped on X"). The `backup` tag puts a copy on another
+  node; casd now copies attributes with the content and copies again when they change. The
+  revision-2 plan said "gossiped"; the store already federates and survives a node, so
+  gossip was not needed.
+- **The leader** is the procd of the live node with the lowest fabric id. Every 2 s (at
+  once after `run`/`stop`) it reads the rows (originals, then backup copies of rows whose
+  node is gone), starts what should run and has no live instance (never started, exited,
+  killed, node gone) with a pause of 1, 2, 4 ... 60 s between restarts, and stops what
+  should not run. It waits 15 s after boot so the fabric has found the other nodes. When a
+  node comes back with a stale row, the copy's newer instance wins; a second row for the
+  same name (two nodes that each thought they were alone) is removed and its instance
+  stopped.
+- **webd** is a workload (`user/manifests/webd.manifest.toml`): procd grants it an
+  endpoint of its own (`endpoint` service) and the boot image (`ramdisk`); init no longer
+  starts it. **nginx** is a singleton. Components of a workload write to the console of
+  the node they land on.
+- **Commands.** `ps` lists workloads (state, restarts) and processes without nodes; `ps -n`
+  adds the nodes. `stop <workload>`. RUN replies carry `procd::RUN_WORKLOAD`; the shell,
+  `run` and webd's terminal print the message instead of waiting for an exit.
+- **Verified** on two QEMU nodes: webd started once; killed, it restarted (restarts 1);
+  with its node stopped it started on the other node ("its node prism-0001 is gone",
+  restarts carried over); when the node came back it took the lead and kept the one
+  instance; `run nginx` / `stop nginx`. On VMs 124 and 126: one webd for both consoles,
+  `run nginx` and `stop nginx` from 126.
+- **Gaps:** shells stay one per terminal (attaching a console to a workload is later);
+  webd is reachable only at its node's address until W2 gives workloads their own;
+  `pkg update` cannot restart webd through init's supervisor any more (the leader restarts
+  it once it is killed); a network partition makes two leaders and two instances until it
+  heals (consensus is for more than three nodes); a reused pid on a rebooted node could
+  pass for a live instance when no newer copy exists.
 
 ## 6. Decisions
 

@@ -964,6 +964,14 @@ of the writer. A node tagged `backup` is copied to another node's store by its c
 found by its path when its own node is gone; `backup = true` in a manifest tags what a Linux
 program writes. One-machine proposal Section 7.
 
+**Workloads.** A manifest with `singleton = true` makes a program a workload, one instance
+for the machine (`autostart = true`: started unasked, as webd is). Its desired state is a
+store node `/etc/workloads/<name>` (backed up to another node, attributes included);
+`run` and `stop` change it, and the leader (the procd of the live node with the lowest
+fabric id) starts and stops instances to match, restarting with backoff when one ends or
+its node goes away, and records the instance, restarts and history. `ps` shows workloads and
+processes without nodes (`ps -n` with them). One-machine proposal Section 8.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,
