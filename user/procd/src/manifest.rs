@@ -190,9 +190,10 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux" || s == "gpu") {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "linux" || s == "gpu" || s == "store") {
                 // Foreign-ABI processes are not migratable yet (their supervisor is local),
-                // and neither is anything holding the node's GPU.
+                // and neither is anything holding the node's GPU or its store (each node has
+                // its own; a move would interrupt calls and land on another node's store).
                 c.movable = false;
             }
         }
