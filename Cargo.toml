@@ -7,6 +7,7 @@ members = [
     "crates/prism-elf",
     "crates/prism-fbtext",
     "crates/prism-virtio",
+    "crates/prism-casfs",
     "user/prism-rt",
     "user/init",
     "user/gpud",

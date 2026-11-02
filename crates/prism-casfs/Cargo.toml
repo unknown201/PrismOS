@@ -1,0 +1,12 @@
+[package]
+name = "prism-casfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "CasFS: the content-addressed object store behind casd (metadata partition + chunk partition)"
+
+[dependencies]
+blake3 = { version = "1", default-features = false }
+
+[dev-dependencies]
+blake3 = "1"

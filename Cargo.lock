@@ -987,6 +987,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-casfs"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+]
+
+[[package]]
 name = "prism-commands"
 version = "0.1.0"
 dependencies = [

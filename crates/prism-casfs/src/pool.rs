@@ -1,0 +1,2201 @@
+//! The pool: nodes, tags, attributes, aliases and content over the tree and the chunks.
+//!
+//! Changes are visible as soon as a call returns. They become durable at a commit (a new
+//! generation: dirty content is chunked, dirty tree pages are written, then the superblock)
+//! or, for an explicit durability point, through the intent log. See proposal Sections 5-7
+//! and 13-14.
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::btree::{MAX_VAL, Tree};
+use crate::cdc;
+use crate::codec::{Dec, Enc, get_u32, get_u64};
+use crate::data::{Data, chunk_blocks};
+use crate::dev::BlockDev;
+use crate::ilog::{IntentLog, Op};
+use crate::keys::{self, k, k1, k1s, k2, k2s, ks, num};
+use crate::layout::*;
+use crate::pages::PageAlloc;
+use crate::policy::{Activity, CommitPolicy, TRIGGERS, Trigger};
+use crate::query::{Query, valid_tag};
+use crate::{BLOCK, Error, Result};
+
+/// Objects up to this size are stored in the metadata, not as chunks.
+pub const INLINE_MAX: usize = 3072;
+const INLINE_PART: usize = 1024;
+pub const MAX_TAGS: usize = 256;
+pub const MAX_ALIASES: usize = 64;
+pub const MAX_NAME: usize = 255;
+pub const MAX_ATTR_KEY: usize = 64;
+pub const MAX_ATTR_VALUE: usize = 64 << 10;
+const INLINE_ATTRS: usize = 256;
+const HISTORY_DEFAULT: u64 = 32;
+const HISTORY_BYTES: u64 = 1 << 30;
+const LIST_RUN: usize = 80;
+pub const ROOT_FOLDER: u64 = 1;
+/// Tags whose holder together with `installed` is unique (proposal Section 5.2).
+pub const UNIQUE_KINDS: [&str; 6] = ["program:", "service:", "manifest:", "firmware:", "cuda:", "ui:"];
+pub const INSTALLED: &str = "installed";
+const NODE_ZOMBIE: u32 = 1;
+
+#[derive(Clone, Debug)]
+pub struct FormatOptions {
+    pub pool_id: [u8; 16],
+    pub profile: ChunkProfile,
+    /// Segment size in blocks (default 8192 = 32 MiB).
+    pub seg_blocks: u64,
+    pub time: u64,
+}
+
+impl Default for FormatOptions {
+    fn default() -> FormatOptions {
+        FormatOptions { pool_id: [0; 16], profile: ChunkProfile::DEFAULT, seg_blocks: 8192, time: 0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub struct Handle(pub u64);
+
+/// Where a [`Pool::find`] page ended: (tag set, node).
+pub type FindCursor = (u32, u64);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OpenFlags {
+    pub write: bool,
+    pub truncate: bool,
+    pub append: bool,
+    /// Every write is durable before it returns.
+    pub sync: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Entry {
+    Folder(u64),
+    Node(u64),
+}
+
+#[derive(Clone, Debug)]
+pub struct Stat {
+    pub id: u64,
+    /// The content's BLAKE3, when known (see [`Pool::digest`]).
+    pub digest: Option<[u8; 32]>,
+    pub size: u64,
+    pub owner: u32,
+    pub created: u64,
+    pub modified: u64,
+    pub changed: u64,
+    pub tags: Vec<String>,
+    pub aliases: Vec<String>,
+    pub chunk_avg: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Version {
+    pub seq: u64,
+    pub size: u64,
+    pub time: u64,
+    pub writer: u32,
+    pub digest: Option<[u8; 32]>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Info {
+    pub generation: u64,
+    pub pages_used: u64,
+    pub pages_total: u64,
+    pub segments_used: u64,
+    pub segments_total: u64,
+    pub segment_bytes: u64,
+    pub commits: [u64; TRIGGERS],
+    pub ilog_writes: u64,
+    pub dirty_bytes: u64,
+    pub dirty_pages: usize,
+}
+
+// ---------------------------------------------------------------------------------------
+// Records
+
+#[derive(Clone, Debug, Default)]
+struct NodeRec {
+    object: u64,
+    owner: u32,
+    set: u32,
+    created: u64,
+    modified: u64,
+    changed: u64,
+    flags: u32,
+    chunk_avg: u32,
+    /// Inline attributes: (key id, value) pairs.
+    attrs: Vec<(u32, Vec<u8>)>,
+}
+
+impl NodeRec {
+    fn encode(&self) -> Vec<u8> {
+        let mut e = Enc::new()
+            .u64(self.object)
+            .u32(self.owner)
+            .u32(self.set)
+            .u64(self.created)
+            .u64(self.modified)
+            .u64(self.changed)
+            .u32(self.flags)
+            .u32(self.chunk_avg)
+            .u16(self.attrs.len() as u16);
+        for (key, v) in &self.attrs {
+            e = e.u32(*key).u16(v.len() as u16).raw(v);
+        }
+        e.done()
+    }
+
+    fn decode(b: &[u8]) -> Result<NodeRec> {
+        let mut d = Dec::new(b);
+        let mut n = NodeRec {
+            object: d.u64()?,
+            owner: d.u32()?,
+            set: d.u32()?,
+            created: d.u64()?,
+            modified: d.u64()?,
+            changed: d.u64()?,
+            flags: d.u32()?,
+            chunk_avg: d.u32()?,
+            attrs: Vec::new(),
+        };
+        for _ in 0..d.u16()? {
+            let key = d.u32()?;
+            let len = d.u16()? as usize;
+            n.attrs.push((key, d.take(len)?.to_vec()));
+        }
+        Ok(n)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ObjRec {
+    digest: Option<[u8; 32]>,
+    size: u64,
+    refs: u64,
+    created: u64,
+    inline: bool,
+}
+
+impl ObjRec {
+    fn encode(&self) -> Vec<u8> {
+        Enc::new()
+            .u8(self.digest.is_some() as u8)
+            .raw(&self.digest.unwrap_or([0; 32]))
+            .u64(self.size)
+            .u64(self.refs)
+            .u64(self.created)
+            .u8(self.inline as u8)
+            .done()
+    }
+
+    fn decode(b: &[u8]) -> Result<ObjRec> {
+        let mut d = Dec::new(b);
+        let known = d.u8()? != 0;
+        let digest: [u8; 32] = d.take(32)?.try_into().unwrap();
+        Ok(ObjRec {
+            digest: known.then_some(digest),
+            size: d.u64()?,
+            refs: d.u64()?,
+            created: d.u64()?,
+            inline: d.u8()? != 0,
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ChunkRec {
+    digest: [u8; 32],
+    block: u64,
+    len: u32,
+    refs: u64,
+}
+
+impl ChunkRec {
+    fn encode(&self) -> Vec<u8> {
+        Enc::new().raw(&self.digest).u64(self.block).u32(self.len).u64(self.refs).done()
+    }
+
+    fn decode(b: &[u8]) -> Result<ChunkRec> {
+        let mut d = Dec::new(b);
+        Ok(ChunkRec { digest: d.take(32)?.try_into().unwrap(), block: d.u64()?, len: d.u32()?, refs: d.u64()? })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct FolderRec {
+    parent: u64,
+    explicit: bool,
+    children: u64,
+    name: Vec<u8>,
+}
+
+impl FolderRec {
+    fn encode(&self) -> Vec<u8> {
+        Enc::new().u64(self.parent).u8(self.explicit as u8).u64(self.children).raw(&self.name).done()
+    }
+
+    fn decode(b: &[u8]) -> Result<FolderRec> {
+        let mut d = Dec::new(b);
+        Ok(FolderRec { parent: d.u64()?, explicit: d.u8()? != 0, children: d.u64()?, name: d.rest().to_vec() })
+    }
+}
+
+fn entry_encode(e: &Entry) -> Vec<u8> {
+    match e {
+        Entry::Folder(id) => Enc::new().u8(1).u64(*id).done(),
+        Entry::Node(id) => Enc::new().u8(2).u64(*id).done(),
+    }
+}
+
+fn entry_decode(b: &[u8]) -> Result<Entry> {
+    let mut d = Dec::new(b);
+    match d.u8()? {
+        1 => Ok(Entry::Folder(d.u64()?)),
+        2 => Ok(Entry::Node(d.u64()?)),
+        _ => Err(Error::Corrupt("alias entry")),
+    }
+}
+
+/// Uncommitted content of a node: writes over its committed object.
+struct Dirty {
+    base: u64,
+    base_size: u64,
+    /// Bytes of the base still in the file (lowered by truncation).
+    base_len: u64,
+    size: u64,
+    /// Non-overlapping written ranges by start offset.
+    extents: BTreeMap<u64, Vec<u8>>,
+    /// Lowest offset changed (written or truncated).
+    lo: u64,
+    /// Running hash while the content has been written strictly sequentially from zero.
+    hasher: Option<blake3::Hasher>,
+    hashed: u64,
+    writer: u32,
+}
+
+struct Open {
+    node: u64,
+    flags: OpenFlags,
+    wrote: bool,
+}
+
+pub struct Pool {
+    tree: Tree,
+    data: Data,
+    sb: Superblock,
+    ilog: IntentLog,
+    pub policy: CommitPolicy,
+    region_gen: [u64; 2],
+    handles: BTreeMap<u64, Open>,
+    next_handle: u64,
+    open_count: BTreeMap<u64, u32>,
+    dirty: BTreeMap<u64, Dirty>,
+    dirty_bytes: u64,
+    free_segs: BTreeSet<u64>,
+    pending_segs: Vec<u64>,
+    replaying: bool,
+    now: u64,
+    last_change: Option<u64>,
+    oldest_change: Option<u64>,
+    last_commit: u64,
+    commits: [u64; TRIGGERS],
+    ilog_writes: u64,
+    chunk_cache: Option<(u64, Rc<Vec<u8>>)>,
+    tag_names: BTreeMap<u32, String>,
+}
+
+fn split_path(path: &str) -> Result<Vec<&str>> {
+    let rest = path.strip_prefix('/').ok_or(Error::Invalid("path (must start with /)"))?;
+    if rest.is_empty() {
+        return Ok(Vec::new());
+    }
+    let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+    for p in &parts {
+        if p.is_empty() || *p == "." || *p == ".." || p.len() > MAX_NAME || p.contains('\0') {
+            return Err(Error::Invalid("path component"));
+        }
+    }
+    Ok(parts)
+}
+
+fn history_depth(tags: &[String]) -> Option<(u64, bool)> {
+    for t in tags {
+        if t == "history" {
+            return Some((HISTORY_DEFAULT, true));
+        }
+        if let Some(n) = t.strip_prefix("history:")
+            && let Ok(n) = n.parse::<u64>() {
+                return Some((n.clamp(1, 1024), false));
+            }
+    }
+    None
+}
+
+fn parse_size(s: &str) -> Option<u32> {
+    let (n, mul) = match s.as_bytes().last()? {
+        b'k' | b'K' => (&s[..s.len() - 1], 1u32 << 10),
+        b'm' | b'M' => (&s[..s.len() - 1], 1 << 20),
+        _ => (s, 1),
+    };
+    n.parse::<u32>().ok()?.checked_mul(mul)
+}
+
+impl Pool {
+    // -----------------------------------------------------------------------------------
+    // Format and mount
+
+    pub fn format(mut meta: Box<dyn BlockDev>, mut data: Box<dyn BlockDev>, o: FormatOptions) -> Result<Pool> {
+        let layout = MetaLayout::for_blocks(meta.blocks())?;
+        if chunk_blocks(o.profile.max as usize) > o.seg_blocks {
+            return Err(Error::Invalid("segment smaller than the largest chunk"));
+        }
+        let seg_count = Data::segments_for(data.blocks(), o.seg_blocks);
+        if seg_count < 2 {
+            return Err(Error::Invalid("data device too small for two segments"));
+        }
+        let z = zero_block();
+        meta.write(0, &z)?;
+        meta.write(1, &z)?;
+        meta.write(layout.ilog_first, &z)?;
+        for r in layout.bitmap {
+            meta.write(r, &vec![0u8; layout.bitmap_blocks as usize * BLOCK])?;
+        }
+        let hdr = DataHeader { pool_id: o.pool_id, seg_blocks: o.seg_blocks, seg_count, profile: o.profile, created: o.time };
+        data.write(0, &hdr.encode())?;
+        data.flush()?;
+        meta.flush()?;
+        let mut ctr = [1u64; COUNTERS];
+        ctr[CTR_FOLDER] = ROOT_FOLDER + 1;
+        ctr[CTR_SET] = 1; // set 0 is the empty tag set
+        let sb = Superblock {
+            flags: 0,
+            pool_id: o.pool_id,
+            generation: 0,
+            root: 0,
+            layout,
+            ctr,
+            seg_blocks: o.seg_blocks,
+            seg_count,
+            open_seg: u64::MAX,
+            open_off: 0,
+            profile: o.profile,
+            time: o.time,
+            sealed_key: [0; 96],
+        };
+        let mut p = Pool::assemble(meta, data, sb, [0, 0]);
+        p.now = o.time;
+        p.put_folder(ROOT_FOLDER, &FolderRec { parent: 0, explicit: true, children: 0, name: Vec::new() })?;
+        p.commit(Trigger::Explicit)?;
+        Ok(p)
+    }
+
+    fn assemble(meta: Box<dyn BlockDev>, data: Box<dyn BlockDev>, sb: Superblock, region_gen: [u64; 2]) -> Pool {
+        let l = sb.layout;
+        let alloc = PageAlloc::new(l.pages_first, l.pages_count, sb.generation + 1);
+        let tree = Tree::new(meta, alloc, sb.root, 2048);
+        let free_segs = (0..sb.seg_count).collect();
+        Pool {
+            tree,
+            data: Data { dev: data, seg_blocks: sb.seg_blocks, seg_count: sb.seg_count },
+            ilog: IntentLog::new(l.ilog_first, l.ilog_blocks, sb.generation),
+            sb,
+            policy: CommitPolicy::default(),
+            region_gen,
+            handles: BTreeMap::new(),
+            next_handle: 1,
+            open_count: BTreeMap::new(),
+            dirty: BTreeMap::new(),
+            dirty_bytes: 0,
+            free_segs,
+            pending_segs: Vec::new(),
+            replaying: false,
+            now: 0,
+            last_change: None,
+            oldest_change: None,
+            last_commit: 0,
+            commits: [0; TRIGGERS],
+            ilog_writes: 0,
+            chunk_cache: None,
+            tag_names: BTreeMap::new(),
+        }
+    }
+
+    pub fn mount(mut meta: Box<dyn BlockDev>, mut data: Box<dyn BlockDev>, now: u64) -> Result<Pool> {
+        let mut b = zero_block();
+        let mut best: Option<Superblock> = None;
+        for slot in 0..2 {
+            meta.read(slot, &mut b)?;
+            if let Some(sb) = Superblock::decode(&b)
+                && sb.generation % 2 == slot && best.as_ref().is_none_or(|x| sb.generation > x.generation) {
+                    best = Some(sb);
+                }
+        }
+        let sb = best.ok_or(Error::Corrupt("no valid superblock (not a CasFS metadata partition)"))?;
+        data.read(0, &mut b)?;
+        let hdr = DataHeader::decode(&b)?;
+        if hdr.pool_id != sb.pool_id || hdr.seg_blocks != sb.seg_blocks || hdr.seg_count != sb.seg_count {
+            return Err(Error::Corrupt("data partition belongs to another pool"));
+        }
+        let slot = (sb.generation % 2) as usize;
+        let mut region_gen = [0u64; 2];
+        region_gen[slot] = sb.generation;
+        let l = sb.layout;
+        let mut p = Pool::assemble(meta, data, sb, region_gen);
+        p.now = now;
+        let mut bm = vec![0u8; l.bitmap_blocks as usize * BLOCK];
+        p.tree.dev.read(l.bitmap[slot], &mut bm)?;
+        for i in 0..p.tree.alloc.blocks() {
+            p.tree.alloc.load_block(i, &bm[i * BLOCK..(i + 1) * BLOCK]);
+        }
+        p.tree.alloc.touch_all(p.sb.generation);
+        for (key, _) in p.tree.prefix(&k(keys::SEGMENT))? {
+            p.free_segs.remove(&num(&key, 1));
+        }
+        p.free_segs.remove(&p.sb.open_seg);
+        let ops = IntentLog::read(p.tree.dev.as_mut(), l.ilog_first, l.ilog_blocks, p.sb.generation)?;
+        if !ops.is_empty() {
+            p.replaying = true;
+            for op in ops {
+                p.apply(op)?;
+            }
+            p.replaying = false;
+            p.commit(Trigger::Explicit)?;
+        }
+        let zombies: Vec<u64> = p.tree.prefix(&k(keys::ZOMBIE))?.iter().map(|(key, _)| num(key, 1)).collect();
+        if !zombies.is_empty() {
+            for z in zombies {
+                p.finish_delete(z)?;
+            }
+            p.commit(Trigger::Explicit)?;
+        }
+        Ok(p)
+    }
+
+    fn apply(&mut self, op: Op) -> Result<()> {
+        match op {
+            Op::Create { id, owner, tags, chunk_avg } => {
+                let t: Vec<&str> = tags.iter().map(|s| s.as_str()).collect();
+                self.create_with(id, owner, &t, chunk_avg).map(|_| ())
+            }
+            Op::Write { node, off, data } => self.write_node(node, off, &data),
+            Op::Truncate { node, size } => self.truncate_node(node, size),
+            Op::Tag { node, tag } => self.tag(node, &tag),
+            Op::Untag { node, tag } => self.untag(node, &tag),
+            Op::SetAttr { node, key, value } => self.set_attr(node, &key, &value),
+            Op::DelAttr { node, key } => self.del_attr(node, &key),
+            Op::AliasSet { node, path, replace } => self.alias_set(node, &path, replace),
+            Op::AliasDel { path } => self.alias_del(&path),
+            Op::AliasMove { from, to, replace } => self.alias_move(&from, &to, replace),
+            Op::Mkdir { path } => self.mkdir(&path),
+            Op::Rmdir { path } => self.rmdir(&path),
+            Op::Delete { node } => self.delete(node),
+            Op::Restore { node, seq } => self.restore(node, seq),
+            Op::Time { now } => {
+                self.now = now;
+                Ok(())
+            }
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Time, change tracking, durability
+
+    /// Sets the pool's clock (milliseconds; casd passes uptime-based wall time).
+    pub fn set_time(&mut self, now: u64) {
+        if now != self.now && !self.replaying && self.last_change.is_some() {
+            self.ilog.record(&Op::Time { now });
+        }
+        self.now = now;
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.sb.generation
+    }
+
+    fn changed(&mut self, op: Op) {
+        if self.replaying {
+            return;
+        }
+        if self.last_change.is_none() {
+            self.ilog.record(&Op::Time { now: self.now });
+        }
+        self.ilog.record(&op);
+        self.last_change = Some(self.now);
+        self.oldest_change.get_or_insert(self.now);
+    }
+
+    fn activity(&self) -> Activity {
+        Activity {
+            now: self.now,
+            last_change: self.last_change,
+            oldest_change: self.oldest_change,
+            dirty_bytes: self.dirty_bytes,
+            dirty_pages: self.tree.dirty_pages(),
+            last_commit: self.last_commit,
+        }
+    }
+
+    /// Commits if the heuristic says so; returns the trigger that fired.
+    pub fn tick(&mut self) -> Result<Option<Trigger>> {
+        match self.policy.decide(&self.activity()) {
+            Some(t) => self.commit(t).map(|_| Some(t)),
+            None => Ok(None),
+        }
+    }
+
+    /// Milliseconds until [`Pool::tick`] may need to run (`None` when nothing is dirty).
+    pub fn next_deadline(&self) -> Option<u64> {
+        self.policy.next_deadline(&self.activity())
+    }
+
+    /// Makes everything so far durable: through the intent log when it fits, else a commit.
+    pub fn durable(&mut self, why: Trigger) -> Result<()> {
+        if self.replaying || self.last_change.is_none() {
+            return Ok(());
+        }
+        if self.ilog.fits() && self.ilog.pending() <= 4 << 20 {
+            self.ilog.persist(self.tree.dev.as_mut())?;
+            self.ilog_writes += 1;
+            Ok(())
+        } else {
+            self.commit(why)
+        }
+    }
+
+    /// Writes a new generation: dirty content becomes chunks and objects, dirty pages are
+    /// written, then the bitmap and the superblock.
+    pub fn commit(&mut self, why: Trigger) -> Result<()> {
+        let nodes: Vec<u64> = self.dirty.keys().copied().collect();
+        for n in nodes {
+            self.materialize(n)?;
+        }
+        let root = self.tree.write_dirty()?;
+        let freed = self.tree.alloc.apply_pending();
+        let generation = self.sb.generation + 1;
+        let slot = (generation % 2) as usize;
+        let l = self.sb.layout;
+        for i in self.tree.alloc.changed_since(self.region_gen[slot]) {
+            let b = self.tree.alloc.block_bytes(i, &freed);
+            self.tree.dev.write(l.bitmap[slot] + i as u64, &b)?;
+        }
+        self.data.dev.flush()?;
+        self.tree.dev.flush()?;
+        let mut sb = self.sb.clone();
+        sb.generation = generation;
+        sb.root = root;
+        sb.time = self.now;
+        self.tree.dev.write(slot as u64, &sb.encode())?;
+        self.tree.dev.flush()?;
+        self.sb = sb;
+        self.region_gen[slot] = generation;
+        self.tree.alloc.release(&freed);
+        self.tree.alloc.generation = generation + 1;
+        self.free_segs.extend(self.pending_segs.drain(..));
+        self.ilog.reset(generation);
+        self.last_change = None;
+        self.oldest_change = None;
+        self.last_commit = self.now;
+        self.dirty_bytes = 0;
+        self.commits[why.index()] += 1;
+        Ok(())
+    }
+
+    pub fn info(&self) -> Info {
+        Info {
+            generation: self.sb.generation,
+            pages_used: self.tree.alloc.used(),
+            pages_total: self.tree.alloc.count,
+            segments_used: self.sb.seg_count - self.free_segs.len() as u64,
+            segments_total: self.sb.seg_count,
+            segment_bytes: self.sb.seg_blocks * BLOCK as u64,
+            commits: self.commits,
+            ilog_writes: self.ilog_writes,
+            dirty_bytes: self.dirty_bytes,
+            dirty_pages: self.tree.dirty_pages(),
+        }
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Tree record helpers
+
+    fn get_node(&mut self, id: u64) -> Result<NodeRec> {
+        match self.tree.get(&k1(keys::NODE, id))? {
+            Some(v) => NodeRec::decode(&v),
+            None => Err(Error::NotFound),
+        }
+    }
+
+    /// A node visible to callers (not deleted).
+    fn live_node(&mut self, id: u64) -> Result<NodeRec> {
+        let n = self.get_node(id)?;
+        if n.flags & NODE_ZOMBIE != 0 {
+            return Err(Error::NotFound);
+        }
+        Ok(n)
+    }
+
+    fn put_node(&mut self, id: u64, n: &NodeRec) -> Result<()> {
+        self.tree.put(&k1(keys::NODE, id), &n.encode())
+    }
+
+    fn get_obj(&mut self, o: u64) -> Result<ObjRec> {
+        ObjRec::decode(&self.tree.get(&k1(keys::OBJECT, o))?.ok_or(Error::Corrupt("missing object"))?)
+    }
+
+    fn get_chunk(&mut self, c: u64) -> Result<ChunkRec> {
+        ChunkRec::decode(&self.tree.get(&k1(keys::CHUNK, c))?.ok_or(Error::Corrupt("missing chunk"))?)
+    }
+
+    fn get_folder(&mut self, f: u64) -> Result<FolderRec> {
+        FolderRec::decode(&self.tree.get(&k1(keys::FOLDER, f))?.ok_or(Error::Corrupt("missing folder"))?)
+    }
+
+    fn put_folder(&mut self, f: u64, r: &FolderRec) -> Result<()> {
+        self.tree.put(&k1(keys::FOLDER, f), &r.encode())
+    }
+
+    fn next(&mut self, c: usize) -> u64 {
+        let v = self.sb.ctr[c];
+        self.sb.ctr[c] += 1;
+        v
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Chunks and objects
+
+    fn segment_live(&mut self, seg: u64, delta: i64) -> Result<()> {
+        let key = k1(keys::SEGMENT, seg);
+        let (live, sealed) = match self.tree.get(&key)? {
+            Some(v) => (get_u64(&v, 0), v[8] != 0),
+            None => (0, false),
+        };
+        let live = (live as i64 + delta) as u64;
+        if live == 0 && sealed {
+            self.tree.del(&key)?;
+            self.pending_segs.push(seg);
+        } else {
+            self.tree.put(&key, &Enc::new().u64(live).u8(sealed as u8).done())?;
+        }
+        Ok(())
+    }
+
+    fn seal_open_segment(&mut self) -> Result<()> {
+        let seg = self.sb.open_seg;
+        if seg == u64::MAX {
+            return Ok(());
+        }
+        let key = k1(keys::SEGMENT, seg);
+        let live = self.tree.get(&key)?.map_or(0, |v| get_u64(&v, 0));
+        if live == 0 {
+            self.tree.del(&key)?;
+            self.pending_segs.push(seg);
+        } else {
+            self.tree.put(&key, &Enc::new().u64(live).u8(1).done())?;
+        }
+        self.sb.open_seg = u64::MAX;
+        Ok(())
+    }
+
+    /// Room for `blocks` in the open segment, opening a new one if needed. Returns the
+    /// device block to write at.
+    fn reserve(&mut self, blocks: u64) -> Result<u64> {
+        if self.sb.open_seg == u64::MAX || self.sb.open_off + blocks > self.sb.seg_blocks {
+            self.seal_open_segment()?;
+            let seg = *self.free_segs.iter().next().ok_or(Error::NoSpace)?;
+            self.free_segs.remove(&seg);
+            self.sb.open_seg = seg;
+            self.sb.open_off = 0;
+            self.tree.put(&k1(keys::SEGMENT, seg), &Enc::new().u64(0).u8(0).done())?;
+        }
+        let at = self.data.block(self.sb.open_seg, self.sb.open_off);
+        self.sb.open_off += blocks;
+        Ok(at)
+    }
+
+    /// Stores a chunk (or takes another reference to an identical one); returns its number.
+    fn put_chunk(&mut self, raw: &[u8]) -> Result<u64> {
+        let digest = *blake3::hash(raw).as_bytes();
+        if let Some(v) = self.tree.get(&ks(keys::CHUNKDIGEST, &digest))? {
+            let c = get_u64(&v, 0);
+            let mut r = self.get_chunk(c)?;
+            r.refs += 1;
+            self.tree.put(&k1(keys::CHUNK, c), &r.encode())?;
+            return Ok(c);
+        }
+        let blocks = chunk_blocks(raw.len());
+        let at = self.reserve(blocks)?;
+        self.data.write_chunk(at, &digest, raw)?;
+        let c = self.next(CTR_CHUNK);
+        self.tree.put(&k1(keys::CHUNK, c), &ChunkRec { digest, block: at, len: raw.len() as u32, refs: 1 }.encode())?;
+        self.tree.put(&ks(keys::CHUNKDIGEST, &digest), &c.to_le_bytes())?;
+        self.segment_live(self.sb.open_seg, blocks as i64)?;
+        Ok(c)
+    }
+
+    fn unref_chunk(&mut self, c: u64) -> Result<()> {
+        let mut r = self.get_chunk(c)?;
+        r.refs -= 1;
+        if r.refs > 0 {
+            return self.tree.put(&k1(keys::CHUNK, c), &r.encode());
+        }
+        self.tree.del(&k1(keys::CHUNK, c))?;
+        self.tree.del(&ks(keys::CHUNKDIGEST, &r.digest))?;
+        if self.chunk_cache.as_ref().is_some_and(|(n, _)| *n == c) {
+            self.chunk_cache = None;
+        }
+        let seg = (r.block - 1) / self.sb.seg_blocks;
+        self.segment_live(seg, -(chunk_blocks(r.len as usize) as i64))
+    }
+
+    fn read_chunk(&mut self, c: u64) -> Result<Rc<Vec<u8>>> {
+        if let Some((n, b)) = &self.chunk_cache
+            && *n == c {
+                return Ok(b.clone());
+            }
+        let r = self.get_chunk(c)?;
+        let b = Rc::new(self.data.read_chunk(r.block, r.len as usize, &r.digest, false)?);
+        self.chunk_cache = Some((c, b.clone()));
+        Ok(b)
+    }
+
+    /// The chunk list of an object: (chunk, raw length) in order.
+    fn chunk_list(&mut self, o: u64) -> Result<Vec<(u64, u32)>> {
+        let mut out = Vec::new();
+        for (_, v) in self.tree.prefix(&k1(keys::CHUNKLIST, o))? {
+            for e in v.chunks(12) {
+                out.push((get_u64(e, 0), get_u32(e, 8)));
+            }
+        }
+        Ok(out)
+    }
+
+    /// A new object from a chunk list whose chunks already carry a reference for it.
+    /// With a known digest an identical existing object is used instead.
+    fn object_from_chunks(&mut self, list: &[(u64, u32)], size: u64, digest: Option<[u8; 32]>) -> Result<u64> {
+        if let Some(d) = digest
+            && let Some(existing) = self.object_by_digest(&d)? {
+                for &(c, _) in list {
+                    self.unref_chunk(c)?;
+                }
+                return Ok(existing);
+            }
+        let o = self.next(CTR_OBJECT);
+        let mut off = 0u64;
+        for run in list.chunks(LIST_RUN) {
+            let mut v = Vec::with_capacity(run.len() * 12);
+            for &(c, len) in run {
+                v.extend_from_slice(&c.to_le_bytes());
+                v.extend_from_slice(&len.to_le_bytes());
+            }
+            self.tree.put(&k2(keys::CHUNKLIST, o, off), &v)?;
+            off += run.iter().map(|&(_, l)| l as u64).sum::<u64>();
+        }
+        debug_assert_eq!(off, size);
+        self.tree.put(&k1(keys::OBJECT, o), &ObjRec { digest, size, refs: 1, created: self.now, inline: false }.encode())?;
+        if let Some(d) = digest {
+            self.tree.put(&ks(keys::DIGEST, &d), &o.to_le_bytes())?;
+        }
+        Ok(o)
+    }
+
+    fn object_by_digest(&mut self, d: &[u8; 32]) -> Result<Option<u64>> {
+        let Some(v) = self.tree.get(&ks(keys::DIGEST, d))? else { return Ok(None) };
+        let o = get_u64(&v, 0);
+        let mut r = self.get_obj(o)?;
+        r.refs += 1;
+        self.tree.put(&k1(keys::OBJECT, o), &r.encode())?;
+        Ok(Some(o))
+    }
+
+    fn object_inline(&mut self, bytes: &[u8]) -> Result<u64> {
+        let d = *blake3::hash(bytes).as_bytes();
+        if let Some(o) = self.object_by_digest(&d)? {
+            return Ok(o);
+        }
+        let o = self.next(CTR_OBJECT);
+        for (i, part) in bytes.chunks(INLINE_PART).enumerate() {
+            self.tree.put(&k2(keys::INLINE, o, i as u64), part)?;
+        }
+        let rec = ObjRec { digest: Some(d), size: bytes.len() as u64, refs: 1, created: self.now, inline: true };
+        self.tree.put(&k1(keys::OBJECT, o), &rec.encode())?;
+        self.tree.put(&ks(keys::DIGEST, &d), &o.to_le_bytes())?;
+        Ok(o)
+    }
+
+    /// Stores bytes as an object (inline or chunked with the pool profile).
+    fn object_from_bytes(&mut self, bytes: &[u8], profile: &ChunkProfile) -> Result<u64> {
+        if bytes.len() <= INLINE_MAX {
+            return self.object_inline(bytes);
+        }
+        let d = *blake3::hash(bytes).as_bytes();
+        if let Some(o) = self.object_by_digest(&d)? {
+            return Ok(o);
+        }
+        let mut list = Vec::new();
+        let mut at = 0;
+        while at < bytes.len() {
+            let n = cdc::cut(profile, &bytes[at..], true).unwrap();
+            list.push((self.put_chunk(&bytes[at..at + n])?, n as u32));
+            at += n;
+        }
+        self.object_from_chunks(&list, bytes.len() as u64, Some(d))
+    }
+
+    fn ref_object(&mut self, o: u64) -> Result<()> {
+        let mut r = self.get_obj(o)?;
+        r.refs += 1;
+        self.tree.put(&k1(keys::OBJECT, o), &r.encode())
+    }
+
+    fn unref_object(&mut self, o: u64) -> Result<()> {
+        if o == 0 {
+            return Ok(());
+        }
+        let mut r = self.get_obj(o)?;
+        r.refs -= 1;
+        if r.refs > 0 {
+            return self.tree.put(&k1(keys::OBJECT, o), &r.encode());
+        }
+        if r.inline {
+            for (key, _) in self.tree.prefix(&k1(keys::INLINE, o))? {
+                self.tree.del(&key)?;
+            }
+        } else {
+            for (c, _) in self.chunk_list(o)? {
+                self.unref_chunk(c)?;
+            }
+            for (key, _) in self.tree.prefix(&k1(keys::CHUNKLIST, o))? {
+                self.tree.del(&key)?;
+            }
+        }
+        if let Some(d) = r.digest
+            && self.tree.get(&ks(keys::DIGEST, &d))?.is_some_and(|v| get_u64(&v, 0) == o) {
+                self.tree.del(&ks(keys::DIGEST, &d))?;
+            }
+        self.tree.del(&k1(keys::OBJECT, o)).map(|_| ())
+    }
+
+    /// Reads `len` bytes of object `o` at `off` into `out` (zeros past the end are not
+    /// produced: the result is clipped to the object).
+    fn read_object(&mut self, o: u64, off: u64, len: usize, out: &mut Vec<u8>) -> Result<()> {
+        if o == 0 || len == 0 {
+            return Ok(());
+        }
+        let r = self.get_obj(o)?;
+        if off >= r.size {
+            return Ok(());
+        }
+        let end = r.size.min(off + len as u64);
+        if r.inline {
+            let mut all = Vec::new();
+            for (_, v) in self.tree.prefix(&k1(keys::INLINE, o))? {
+                all.extend_from_slice(&v);
+            }
+            out.extend_from_slice(&all[off as usize..end as usize]);
+            return Ok(());
+        }
+        let (rk, rv) = self.tree.seek_le(&k2(keys::CHUNKLIST, o, off))?.ok_or(Error::Corrupt("chunk list"))?;
+        if rk.len() != 17 || rk[0] != keys::CHUNKLIST || num(&rk, 1) != o {
+            return Err(Error::Corrupt("chunk list"));
+        }
+        let mut at = num(&rk, 9);
+        let mut run = rv;
+        let mut i = 0;
+        while at < end {
+            if i * 12 >= run.len() {
+                run = self.tree.get(&k2(keys::CHUNKLIST, o, at))?.ok_or(Error::Corrupt("chunk list run"))?;
+                i = 0;
+            }
+            let c = get_u64(&run, i * 12);
+            let clen = get_u32(&run, i * 12 + 8) as u64;
+            if at + clen > off {
+                let b = self.read_chunk(c)?;
+                let from = off.max(at) - at;
+                let to = (end - at).min(clen);
+                out.extend_from_slice(&b[from as usize..to as usize]);
+            }
+            at += clen;
+            i += 1;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Content: dirty state and materialization
+
+    fn dirty_for(&mut self, node: u64) -> Result<&mut Dirty> {
+        if !self.dirty.contains_key(&node) {
+            let n = self.live_node(node)?;
+            let size = if n.object == 0 { 0 } else { self.get_obj(n.object)?.size };
+            self.dirty.insert(node, Dirty {
+                base: n.object,
+                base_size: size,
+                base_len: size,
+                size,
+                extents: BTreeMap::new(),
+                lo: u64::MAX,
+                hasher: (size == 0).then(blake3::Hasher::new),
+                hashed: 0,
+                writer: n.owner,
+            });
+        }
+        Ok(self.dirty.get_mut(&node).unwrap())
+    }
+
+    fn write_node(&mut self, node: u64, off: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let d = self.dirty_for(node)?;
+        let end = off + data.len() as u64;
+        // Merge with every extent this one overlaps or touches.
+        let mut start = off;
+        let mut bytes = data.to_vec();
+        let overl: Vec<u64> = d
+            .extents
+            .range(..=end)
+            .filter(|(s, v)| **s + v.len() as u64 >= off)
+            .map(|(s, _)| *s)
+            .collect();
+        for s in overl {
+            let mut v = d.extents.remove(&s).unwrap();
+            let vend = s + v.len() as u64;
+            let tail = if vend > end { v[(end - s) as usize..].to_vec() } else { Vec::new() };
+            if s < start {
+                // Grow the earlier extent in place: sequential writes append, not copy.
+                v.truncate((start - s) as usize);
+                v.extend_from_slice(&bytes);
+                bytes = v;
+                start = s;
+            }
+            bytes.extend_from_slice(&tail);
+        }
+        d.extents.insert(start, bytes);
+        d.size = d.size.max(end);
+        d.lo = d.lo.min(off);
+        match d.hasher.as_mut() {
+            Some(h) if off == d.hashed => {
+                h.update(data);
+                d.hashed = end;
+            }
+            _ => d.hasher = None,
+        }
+        self.dirty_bytes += data.len() as u64;
+        self.changed(Op::Write { node, off, data: data.to_vec() });
+        Ok(())
+    }
+
+    fn truncate_node(&mut self, node: u64, size: u64) -> Result<()> {
+        let d = self.dirty_for(node)?;
+        if size < d.size {
+            let keep: Vec<u64> = d.extents.keys().copied().collect();
+            for s in keep {
+                if s >= size {
+                    d.extents.remove(&s);
+                } else {
+                    let v = d.extents.get_mut(&s).unwrap();
+                    if s + v.len() as u64 > size {
+                        v.truncate((size - s) as usize);
+                    }
+                }
+            }
+            d.base_len = d.base_len.min(size);
+        }
+        d.lo = d.lo.min(size.min(d.size));
+        d.size = size;
+        if size == 0 {
+            d.hasher = Some(blake3::Hasher::new());
+            d.hashed = 0;
+        } else if d.hashed > size {
+            d.hasher = None;
+        }
+        self.changed(Op::Truncate { node, size });
+        Ok(())
+    }
+
+    /// Content of a node at `off`, whether committed or not.
+    fn read_node(&mut self, node: u64, off: u64, len: usize) -> Result<Vec<u8>> {
+        let Some(d) = self.dirty.get(&node) else {
+            let n = self.get_node(node)?;
+            let mut out = Vec::new();
+            self.read_object(n.object, off, len, &mut out)?;
+            return Ok(out);
+        };
+        if off >= d.size {
+            return Ok(Vec::new());
+        }
+        let end = d.size.min(off + len as u64);
+        let (base, base_len) = (d.base, d.base_len);
+        let mut out = Vec::with_capacity((end - off) as usize);
+        if off < base_len {
+            self.read_object(base, off, (base_len.min(end) - off) as usize, &mut out)?;
+        }
+        out.resize((end - off) as usize, 0);
+        let d = &self.dirty[&node];
+        for (&s, v) in d.extents.range(..end) {
+            let vend = s + v.len() as u64;
+            if vend <= off {
+                continue;
+            }
+            let from = s.max(off);
+            let to = vend.min(end);
+            out[(from - off) as usize..(to - off) as usize].copy_from_slice(&v[(from - s) as usize..(to - s) as usize]);
+        }
+        Ok(out)
+    }
+
+    fn profile_of(&self, n: &NodeRec) -> ChunkProfile {
+        if n.chunk_avg == 0 { self.sb.profile } else { ChunkProfile::from_avg(n.chunk_avg).unwrap_or(self.sb.profile) }
+    }
+
+    /// Turns a node's dirty content into its new current object.
+    fn materialize(&mut self, node: u64) -> Result<()> {
+        let Some(d) = self.dirty.get(&node) else { return Ok(()) };
+        let (base, base_size, base_len, size, lo, writer) = (d.base, d.base_size, d.base_len, d.size, d.lo, d.writer);
+        let digest = match &d.hasher {
+            Some(h) if d.hashed == size => Some(*h.finalize().as_bytes()),
+            _ => None,
+        };
+        let hi = d.extents.iter().next_back().map_or(0, |(s, v)| s + v.len() as u64);
+        let unchanged = lo == u64::MAX && size == base_size;
+        let mut n = self.get_node(node)?;
+        if unchanged {
+            self.dirty.remove(&node);
+            return Ok(());
+        }
+        let profile = self.profile_of(&n);
+        let new = if size as usize <= INLINE_MAX {
+            let bytes = self.read_node(node, 0, size as usize)?;
+            self.object_inline(&bytes)?
+        } else {
+            let base_inline = base == 0 || self.get_obj(base)?.inline;
+            let old = if base_inline { Vec::new() } else { self.chunk_list(base)? };
+            // Keep base chunks that end at or before the first change, except the last one
+            // (its end was forced by the end of the file, not by content).
+            let limit = lo.min(base_len);
+            let mut keep = 0;
+            let mut start = 0u64;
+            while keep + 1 < old.len() && start + old[keep].1 as u64 <= limit {
+                start += old[keep].1 as u64;
+                keep += 1;
+            }
+            let mut ends = BTreeMap::new();
+            let mut e = 0u64;
+            for (i, &(_, l)) in old.iter().enumerate() {
+                e += l as u64;
+                ends.insert(e, i + 1);
+            }
+            let can_resync = base_len == base_size && size == base_size;
+            let mut list: Vec<(u64, u32)> = old[..keep].to_vec();
+            for &(c, _) in &list {
+                self.ref_chunk(c)?;
+            }
+            let mut at = start;
+            let mut buf: Vec<u8> = Vec::new();
+            let mut buf_at = at;
+            while at < size {
+                if buf.len() < profile.max as usize && buf_at + (buf.len() as u64) < size {
+                    let want = (profile.max as usize * 2).min((size - buf_at) as usize) - buf.len();
+                    let more = self.read_node(node, buf_at + buf.len() as u64, want)?;
+                    buf.extend_from_slice(&more);
+                }
+                let eof = buf_at + buf.len() as u64 >= size;
+                let len = cdc::cut(&profile, &buf, eof).ok_or(Error::Corrupt("chunker"))?;
+                let c = self.put_chunk(&buf[..len])?;
+                list.push((c, len as u32));
+                buf.drain(..len);
+                at += len as u64;
+                buf_at = at;
+                if can_resync && at >= hi
+                    && let Some(&i) = ends.get(&at) {
+                        for &(c, l) in &old[i..] {
+                            self.ref_chunk(c)?;
+                            list.push((c, l));
+                        }
+                        break;
+                    }
+            }
+            self.object_from_chunks(&list, size, digest)?
+        };
+        self.dirty.remove(&node);
+        if new == n.object {
+            // Same content as before: drop the extra reference.
+            self.unref_object(new)?;
+            return Ok(());
+        }
+        let old = n.object;
+        n.object = new;
+        n.modified = self.now;
+        n.changed = self.now;
+        self.put_node(node, &n)?;
+        self.retire(node, old, writer)
+    }
+
+    fn ref_chunk(&mut self, c: u64) -> Result<()> {
+        let mut r = self.get_chunk(c)?;
+        r.refs += 1;
+        self.tree.put(&k1(keys::CHUNK, c), &r.encode())
+    }
+
+    /// The previous content of a node: kept as history if the node is tagged for it, else
+    /// released.
+    fn retire(&mut self, node: u64, old: u64, writer: u32) -> Result<()> {
+        if old == 0 {
+            return Ok(());
+        }
+        let tags = self.node_tags(node)?;
+        let Some((depth, budget)) = history_depth(&tags) else { return self.unref_object(old) };
+        let size = self.get_obj(old)?.size;
+        let seq = self.next(CTR_HISTORY);
+        let rec = Enc::new().u64(old).u64(size).u64(self.now).u32(writer).done();
+        self.tree.put(&k2(keys::HISTORY, node, seq), &rec)?;
+        let mut versions = self.tree.prefix(&k1(keys::HISTORY, node))?;
+        let mut total: u64 = versions.iter().map(|(_, v)| get_u64(v, 8)).sum();
+        while versions.len() as u64 > depth || (budget && total > HISTORY_BYTES && versions.len() > 1) {
+            let (key, v) = versions.remove(0);
+            total -= get_u64(&v, 8);
+            self.tree.del(&key)?;
+            self.unref_object(get_u64(&v, 0))?;
+        }
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Nodes
+
+    /// A new node with tags and an optional alias. A `chunk:<size>` tag picks the node's
+    /// chunk profile.
+    pub fn create(&mut self, owner: u32, tags: &[&str], alias: Option<&str>) -> Result<u64> {
+        let mut avg = 0;
+        for t in tags {
+            if let Some(s) = t.strip_prefix("chunk:") {
+                let a = parse_size(s).ok_or(Error::Invalid("chunk tag"))?;
+                let p = ChunkProfile::from_avg(a)?;
+                if chunk_blocks(p.max as usize) > self.sb.seg_blocks {
+                    return Err(Error::Invalid("chunk size larger than the pool's segments allow"));
+                }
+                avg = a;
+            }
+        }
+        let id = self.sb.ctr[CTR_NODE];
+        self.create_with(id, owner, tags, avg)?;
+        if let Some(a) = alias
+            && let Err(e) = self.alias_set(id, a, false) {
+                self.delete(id)?;
+                return Err(e);
+            }
+        Ok(id)
+    }
+
+    fn create_with(&mut self, id: u64, owner: u32, tags: &[&str], chunk_avg: u32) -> Result<u64> {
+        if tags.len() > MAX_TAGS {
+            return Err(Error::Limit("tags per node"));
+        }
+        for t in tags {
+            if !valid_tag(t) {
+                return Err(Error::Invalid("tag"));
+            }
+        }
+        self.sb.ctr[CTR_NODE] = self.sb.ctr[CTR_NODE].max(id + 1);
+        let n = NodeRec { owner, created: self.now, modified: self.now, changed: self.now, chunk_avg, ..NodeRec::default() };
+        self.put_node(id, &n)?;
+        self.tree.put(&k2(keys::MEMBERS, 0, id), &[])?;
+        self.changed(Op::Create { id, owner, tags: tags.iter().map(|t| t.to_string()).collect(), chunk_avg });
+        self.set_tags(id, tags.iter().map(|t| t.to_string()).collect())?;
+        Ok(id)
+    }
+
+    pub fn stat(&mut self, id: u64) -> Result<Stat> {
+        let n = self.live_node(id)?;
+        let (size, digest) = match self.dirty.get(&id) {
+            Some(d) => (d.size, None),
+            None if n.object == 0 => (0, Some(*blake3::hash(&[]).as_bytes())),
+            None => {
+                let o = self.get_obj(n.object)?;
+                (o.size, o.digest)
+            }
+        };
+        Ok(Stat {
+            id,
+            digest,
+            size,
+            owner: n.owner,
+            created: n.created,
+            modified: n.modified,
+            changed: n.changed,
+            tags: self.node_tags(id)?,
+            aliases: self.aliases_of(id)?,
+            chunk_avg: if n.chunk_avg == 0 { self.sb.profile.avg } else { n.chunk_avg },
+        })
+    }
+
+    /// The BLAKE3 of a node's current content, computing and recording it if unknown.
+    pub fn digest(&mut self, id: u64) -> Result<[u8; 32]> {
+        self.materialize(id)?;
+        let n = self.live_node(id)?;
+        if n.object == 0 {
+            return Ok(*blake3::hash(&[]).as_bytes());
+        }
+        let mut o = self.get_obj(n.object)?;
+        if let Some(d) = o.digest {
+            return Ok(d);
+        }
+        let mut h = blake3::Hasher::new();
+        let mut off = 0;
+        while off < o.size {
+            let mut b = Vec::new();
+            self.read_object(n.object, off, 4 << 20, &mut b)?;
+            h.update(&b);
+            off += b.len() as u64;
+        }
+        let d = *h.finalize().as_bytes();
+        o.digest = Some(d);
+        self.tree.put(&k1(keys::OBJECT, n.object), &o.encode())?;
+        if self.tree.get(&ks(keys::DIGEST, &d))?.is_none() {
+            self.tree.put(&ks(keys::DIGEST, &d), &n.object.to_le_bytes())?;
+        }
+        Ok(d)
+    }
+
+    /// Re-reads every chunk of a node's content, checking each chunk and the whole object
+    /// against their digests.
+    pub fn verify(&mut self, id: u64) -> Result<()> {
+        self.materialize(id)?;
+        let n = self.live_node(id)?;
+        if n.object == 0 {
+            return Ok(());
+        }
+        let o = self.get_obj(n.object)?;
+        let mut h = blake3::Hasher::new();
+        if o.inline {
+            let mut b = Vec::new();
+            self.read_object(n.object, 0, o.size as usize, &mut b)?;
+            h.update(&b);
+        } else {
+            for (c, _) in self.chunk_list(n.object)? {
+                let r = self.get_chunk(c)?;
+                h.update(&self.data.read_chunk(r.block, r.len as usize, &r.digest, true)?);
+            }
+        }
+        match o.digest {
+            Some(d) if &d != h.finalize().as_bytes() => Err(Error::Corrupt("object content (digest mismatch)")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Removes a node: its aliases, tags, attributes, history and content. A node still
+    /// open stays readable through its handles until they close.
+    pub fn delete(&mut self, id: u64) -> Result<()> {
+        self.live_node(id)?;
+        for a in self.aliases_of(id)? {
+            self.alias_del_inner(&a)?;
+        }
+        self.set_tags(id, Vec::new())?;
+        self.changed(Op::Delete { node: id });
+        if self.open_count.get(&id).copied().unwrap_or(0) > 0 {
+            let mut n = self.get_node(id)?;
+            n.flags |= NODE_ZOMBIE;
+            self.put_node(id, &n)?;
+            self.tree.put(&k1(keys::ZOMBIE, id), &[])?;
+            return self.durable(Trigger::Explicit);
+        }
+        self.finish_delete(id)?;
+        self.durable(Trigger::Explicit)
+    }
+
+    fn finish_delete(&mut self, id: u64) -> Result<()> {
+        self.dirty.remove(&id);
+        let n = self.get_node(id)?;
+        for (key, v) in self.tree.prefix(&k1(keys::HISTORY, id))? {
+            self.tree.del(&key)?;
+            self.unref_object(get_u64(&v, 0))?;
+        }
+        for (key, v) in self.tree.prefix(&k1(keys::ATTR, id))? {
+            self.release_attr_value(&v)?;
+            self.tree.del(&key)?;
+        }
+        for (_, v) in &n.attrs {
+            self.release_attr_value(v)?;
+        }
+        self.unref_object(n.object)?;
+        self.tree.del(&k2(keys::MEMBERS, n.set as u64, id))?;
+        self.tree.del(&k1(keys::NODE, id))?;
+        self.tree.del(&k1(keys::ZOMBIE, id))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Handles
+
+    pub fn open(&mut self, id: u64, flags: OpenFlags) -> Result<Handle> {
+        self.live_node(id)?;
+        if flags.truncate && flags.write {
+            self.truncate_node(id, 0)?;
+        }
+        let h = self.next_handle;
+        self.next_handle += 1;
+        self.handles.insert(h, Open { node: id, flags, wrote: false });
+        *self.open_count.entry(id).or_insert(0) += 1;
+        Ok(Handle(h))
+    }
+
+    fn handle(&self, h: Handle) -> Result<&Open> {
+        self.handles.get(&h.0).ok_or(Error::BadHandle)
+    }
+
+    pub fn node_of(&self, h: Handle) -> Result<u64> {
+        Ok(self.handle(h)?.node)
+    }
+
+    pub fn size(&mut self, id: u64) -> Result<u64> {
+        if let Some(d) = self.dirty.get(&id) {
+            return Ok(d.size);
+        }
+        let n = self.get_node(id)?;
+        Ok(if n.object == 0 { 0 } else { self.get_obj(n.object)?.size })
+    }
+
+    pub fn read(&mut self, h: Handle, off: u64, len: usize) -> Result<Vec<u8>> {
+        let node = self.handle(h)?.node;
+        self.read_node(node, off, len)
+    }
+
+    /// Writes at `off` (at the end for an append handle); returns the offset written at.
+    pub fn write(&mut self, h: Handle, off: u64, data: &[u8]) -> Result<u64> {
+        let o = self.handle(h)?;
+        if !o.flags.write {
+            return Err(Error::BadHandle);
+        }
+        let (node, flags) = (o.node, o.flags);
+        let at = if flags.append { self.size(node)? } else { off };
+        self.write_node(node, at, data)?;
+        self.handles.get_mut(&h.0).unwrap().wrote = true;
+        if flags.sync || self.has_tag(node, "sync")? {
+            self.durable(Trigger::Sync)?;
+        } else if self.dirty_bytes >= self.policy.dirty_bytes {
+            self.commit(Trigger::Pressure)?;
+        }
+        Ok(at)
+    }
+
+    pub fn truncate(&mut self, h: Handle, size: u64) -> Result<()> {
+        let o = self.handle(h)?;
+        if !o.flags.write {
+            return Err(Error::BadHandle);
+        }
+        let node = o.node;
+        self.truncate_node(node, size)?;
+        self.handles.get_mut(&h.0).unwrap().wrote = true;
+        Ok(())
+    }
+
+    pub fn fsync(&mut self, h: Handle) -> Result<()> {
+        self.handle(h)?;
+        self.durable(Trigger::Explicit)
+    }
+
+    /// Closes a handle. Closing a written handle is a durability point and returns the
+    /// node's size and, when known without reading the content back (it was written
+    /// sequentially, or is committed and hashed), its digest.
+    pub fn close(&mut self, h: Handle) -> Result<Option<(u64, Option<[u8; 32]>)>> {
+        let o = self.handles.remove(&h.0).ok_or(Error::BadHandle)?;
+        let c = self.open_count.get_mut(&o.node).unwrap();
+        *c -= 1;
+        let last = *c == 0;
+        if last {
+            self.open_count.remove(&o.node);
+        }
+        if self.get_node(o.node)?.flags & NODE_ZOMBIE != 0 {
+            if last {
+                self.finish_delete(o.node)?;
+            }
+            return Ok(None);
+        }
+        if !o.wrote {
+            return Ok(None);
+        }
+        let digest = self.known_digest(o.node)?;
+        let size = self.size(o.node)?;
+        self.durable(Trigger::Explicit)?;
+        Ok(Some((size, digest)))
+    }
+
+    fn known_digest(&mut self, id: u64) -> Result<Option<[u8; 32]>> {
+        if let Some(d) = self.dirty.get(&id) {
+            return Ok(match &d.hasher {
+                Some(h) if d.hashed == d.size => Some(*h.finalize().as_bytes()),
+                _ => None,
+            });
+        }
+        let n = self.get_node(id)?;
+        if n.object == 0 {
+            return Ok(Some(*blake3::hash(&[]).as_bytes()));
+        }
+        Ok(self.get_obj(n.object)?.digest)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Tags
+
+    fn tag_id(&mut self, t: &str, create: bool) -> Result<Option<u32>> {
+        if let Some(v) = self.tree.get(&ks(keys::TAGNAME, t.as_bytes()))? {
+            return Ok(Some(get_u32(&v, 0)));
+        }
+        if !create {
+            return Ok(None);
+        }
+        let id = self.next(CTR_TAG) as u32;
+        self.tree.put(&ks(keys::TAGNAME, t.as_bytes()), &id.to_le_bytes())?;
+        self.tree.put(&k1(keys::TAGID, id as u64), &Enc::new().u64(0).raw(t.as_bytes()).done())?;
+        Ok(Some(id))
+    }
+
+    fn tag_name(&mut self, id: u32) -> Result<String> {
+        if let Some(n) = self.tag_names.get(&id) {
+            return Ok(n.clone());
+        }
+        let v = self.tree.get(&k1(keys::TAGID, id as u64))?.ok_or(Error::Corrupt("tag id"))?;
+        let name = String::from_utf8(v[8..].to_vec()).map_err(|_| Error::Corrupt("tag name"))?;
+        self.tag_names.insert(id, name.clone());
+        Ok(name)
+    }
+
+    fn tag_count(&mut self, id: u32) -> Result<u64> {
+        Ok(self.tree.get(&k1(keys::TAGID, id as u64))?.map_or(0, |v| get_u64(&v, 0)))
+    }
+
+    fn tag_count_add(&mut self, id: u32, delta: i64) -> Result<()> {
+        let key = k1(keys::TAGID, id as u64);
+        let v = self.tree.get(&key)?.ok_or(Error::Corrupt("tag id"))?;
+        let count = (get_u64(&v, 0) as i64 + delta) as u64;
+        if count == 0 {
+            self.tree.del(&key)?;
+            self.tree.del(&ks(keys::TAGNAME, &v[8..]))?;
+            self.tag_names.remove(&id);
+        } else {
+            self.tree.put(&key, &Enc::new().u64(count).raw(&v[8..]).done())?;
+        }
+        Ok(())
+    }
+
+    fn set_ids(&mut self, set: u32) -> Result<Vec<u32>> {
+        if set == 0 {
+            return Ok(Vec::new());
+        }
+        let v = self.tree.get(&k1(keys::TAGSET, set as u64))?.ok_or(Error::Corrupt("tag set"))?;
+        Ok(v[8..].chunks(4).map(|c| get_u32(c, 0)).collect())
+    }
+
+    fn set_hash(ids: &[u32]) -> [u8; 8] {
+        let mut h = blake3::Hasher::new();
+        for i in ids {
+            h.update(&i.to_le_bytes());
+        }
+        h.finalize().as_bytes()[..8].try_into().unwrap()
+    }
+
+    fn set_key(hash: &[u8; 8], set: u32) -> Vec<u8> {
+        let mut key = ks(keys::SETKEY, hash);
+        key.extend_from_slice(&(set as u64).to_be_bytes());
+        key
+    }
+
+    /// The set id for exactly these (sorted) tag ids, created if new; adds one member.
+    fn set_join(&mut self, ids: &[u32]) -> Result<u32> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let hash = Self::set_hash(ids);
+        for (key, _) in self.tree.prefix(&ks(keys::SETKEY, &hash))? {
+            let set = num(&key, 9) as u32;
+            if self.set_ids(set)? == ids {
+                let skey = k1(keys::TAGSET, set as u64);
+                let mut v = self.tree.get(&skey)?.unwrap();
+                let m = get_u64(&v, 0) + 1;
+                v[..8].copy_from_slice(&m.to_le_bytes());
+                self.tree.put(&skey, &v)?;
+                return Ok(set);
+            }
+        }
+        let set = self.next(CTR_SET) as u32;
+        let mut v = Enc::new().u64(1);
+        for i in ids {
+            v = v.u32(*i);
+        }
+        self.tree.put(&k1(keys::TAGSET, set as u64), &v.done())?;
+        self.tree.put(&Self::set_key(&hash, set), &[])?;
+        for i in ids {
+            self.tree.put(&k2(keys::TAG, *i as u64, set as u64), &[])?;
+        }
+        Ok(set)
+    }
+
+    fn set_leave(&mut self, set: u32) -> Result<()> {
+        if set == 0 {
+            return Ok(());
+        }
+        let skey = k1(keys::TAGSET, set as u64);
+        let mut v = self.tree.get(&skey)?.ok_or(Error::Corrupt("tag set"))?;
+        let m = get_u64(&v, 0) - 1;
+        if m > 0 {
+            v[..8].copy_from_slice(&m.to_le_bytes());
+            return self.tree.put(&skey, &v);
+        }
+        let ids: Vec<u32> = v[8..].chunks(4).map(|c| get_u32(c, 0)).collect();
+        let hash = Self::set_hash(&ids);
+        self.tree.del(&Self::set_key(&hash, set))?;
+        for i in &ids {
+            self.tree.del(&k2(keys::TAG, *i as u64, set as u64))?;
+        }
+        self.tree.del(&skey)?;
+        Ok(())
+    }
+
+    pub fn node_tags(&mut self, id: u64) -> Result<Vec<String>> {
+        let n = self.get_node(id)?;
+        let mut out = Vec::new();
+        for i in self.set_ids(n.set)? {
+            out.push(self.tag_name(i)?);
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn has_tag(&mut self, id: u64, t: &str) -> Result<bool> {
+        let Some(tid) = self.tag_id(t, false)? else { return Ok(false) };
+        let n = self.get_node(id)?;
+        Ok(self.set_ids(n.set)?.binary_search(&tid).is_ok())
+    }
+
+    fn unique_keys(tags: &[String]) -> Vec<String> {
+        if !tags.iter().any(|t| t == INSTALLED) {
+            return Vec::new();
+        }
+        tags.iter().filter(|t| UNIQUE_KINDS.iter().any(|k| t.starts_with(k))).cloned().collect()
+    }
+
+    /// Replaces a node's tags (the core of tag/untag): moves it between tag sets, keeps tag
+    /// counts and the `installed` uniqueness rule.
+    fn set_tags(&mut self, id: u64, mut tags: Vec<String>) -> Result<()> {
+        tags.sort();
+        tags.dedup();
+        if tags.len() > MAX_TAGS {
+            return Err(Error::Limit("tags per node"));
+        }
+        for t in &tags {
+            if !valid_tag(t) {
+                return Err(Error::Invalid("tag"));
+            }
+        }
+        let old_tags = self.node_tags(id)?;
+        if old_tags == tags {
+            return Ok(());
+        }
+        // Uniqueness first, while every old tag still has its id.
+        let (before, after) = (Self::unique_keys(&old_tags), Self::unique_keys(&tags));
+        for key in before.iter().filter(|k| !after.contains(k)) {
+            if let Some(t) = self.tag_id(key, false)? {
+                let ukey = k1(keys::UNIQUE, t as u64);
+                if self.tree.get(&ukey)?.is_some_and(|v| get_u64(&v, 0) == id) {
+                    self.tree.del(&ukey)?;
+                }
+            }
+        }
+        let mut ids = Vec::new();
+        for t in &tags {
+            ids.push(self.tag_id(t, true)?.unwrap());
+        }
+        ids.sort();
+        let mut n = self.get_node(id)?;
+        let old_ids = self.set_ids(n.set)?;
+        for i in &ids {
+            if old_ids.binary_search(i).is_err() {
+                self.tag_count_add(*i, 1)?;
+            }
+        }
+        for i in &old_ids {
+            if ids.binary_search(i).is_err() {
+                self.tag_count_add(*i, -1)?;
+            }
+        }
+        self.tree.del(&k2(keys::MEMBERS, n.set as u64, id))?;
+        self.set_leave(n.set)?;
+        n.set = self.set_join(&ids)?;
+        n.changed = self.now;
+        self.tree.put(&k2(keys::MEMBERS, n.set as u64, id), &[])?;
+        self.put_node(id, &n)?;
+        for key in after.iter().filter(|k| !before.contains(k)) {
+            let t = self.tag_id(key, false)?.unwrap();
+            let ukey = k1(keys::UNIQUE, t as u64);
+            if let Some(v) = self.tree.get(&ukey)? {
+                let holder = get_u64(&v, 0);
+                if holder != id && self.get_node(holder).is_ok() {
+                    let mut ht = self.node_tags(holder)?;
+                    ht.retain(|x| x != INSTALLED);
+                    self.set_tags(holder, ht)?;
+                }
+            }
+            self.tree.put(&ukey, &id.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// The node holding `installed` together with a unique tag (`program:gpu`).
+    pub fn installed(&mut self, unique_tag: &str) -> Result<Option<u64>> {
+        let Some(t) = self.tag_id(unique_tag, false)? else { return Ok(None) };
+        Ok(self.tree.get(&k1(keys::UNIQUE, t as u64))?.map(|v| get_u64(&v, 0)))
+    }
+
+    /// Adds a tag. Tagging a node `installed` (or adding a program:/service:/... tag to an
+    /// installed node) takes `installed` away from the node that held that name before.
+    pub fn tag(&mut self, id: u64, t: &str) -> Result<()> {
+        self.live_node(id)?;
+        let mut tags = self.node_tags(id)?;
+        if tags.iter().any(|x| x == t) {
+            return Ok(());
+        }
+        tags.push(t.to_string());
+        self.set_tags(id, tags)?;
+        self.changed(Op::Tag { node: id, tag: t.to_string() });
+        self.durable(Trigger::Explicit)
+    }
+
+    pub fn untag(&mut self, id: u64, t: &str) -> Result<()> {
+        self.live_node(id)?;
+        let mut tags = self.node_tags(id)?;
+        let n = tags.len();
+        tags.retain(|x| x != t);
+        if tags.len() == n {
+            return Ok(());
+        }
+        self.set_tags(id, tags)?;
+        self.changed(Op::Untag { node: id, tag: t.to_string() });
+        self.durable(Trigger::Explicit)
+    }
+
+    /// Nodes matching a tag query, in (tag set, node) order, after `cursor` (exclusive).
+    /// Returns the nodes and the cursor for the next page.
+    pub fn find(&mut self, q: &str, cursor: Option<FindCursor>, max: usize) -> Result<(Vec<u64>, Option<FindCursor>)> {
+        let q = Query::parse(q)?;
+        // Candidate sets: from the rarest required tag, else from a prefix, else all.
+        let mut sets: BTreeSet<u32> = BTreeSet::new();
+        if !q.all.is_empty() {
+            let mut best: Option<(u64, u32)> = None;
+            for t in &q.all {
+                let Some(id) = self.tag_id(t, false)? else { return Ok((Vec::new(), None)) };
+                let c = self.tag_count(id)?;
+                if best.is_none_or(|(bc, _)| c < bc) {
+                    best = Some((c, id));
+                }
+            }
+            for (key, _) in self.tree.prefix(&k1(keys::TAG, best.unwrap().1 as u64))? {
+                sets.insert(num(&key, 9) as u32);
+            }
+        } else if let Some(p) = q.prefixes.first() {
+            for (_, v) in self.tree.prefix(&ks(keys::TAGNAME, p.as_bytes()))? {
+                for (key, _) in self.tree.prefix(&k1(keys::TAG, get_u32(&v, 0) as u64))? {
+                    sets.insert(num(&key, 9) as u32);
+                }
+            }
+        } else {
+            sets.insert(0);
+            for (key, _) in self.tree.prefix(&k(keys::TAGSET))? {
+                sets.insert(num(&key, 1) as u32);
+            }
+        }
+        let mut out = Vec::new();
+        let mut last = None;
+        let (cset, cnode) = cursor.unwrap_or((0, 0));
+        for set in sets {
+            if cursor.is_some() && set < cset {
+                continue;
+            }
+            let mut names = Vec::new();
+            for i in self.set_ids(set)? {
+                names.push(self.tag_name(i)?);
+            }
+            let refs: Vec<&str> = names.iter().map(|s| s.as_str()).collect();
+            if !q.matches(&refs) {
+                continue;
+            }
+            let from = if cursor.is_some() && set == cset { cnode + 1 } else { 0 };
+            let prefix = k1(keys::MEMBERS, set as u64);
+            let mut full = false;
+            self.tree.scan(&k2(keys::MEMBERS, set as u64, from), &mut |key, _| {
+                if !key.starts_with(&prefix) {
+                    return false;
+                }
+                if out.len() == max {
+                    full = true;
+                    return false;
+                }
+                let node = num(key, 9);
+                out.push(node);
+                last = Some((set, node));
+                true
+            })?;
+            if full {
+                return Ok((self.only_live(out), last));
+            }
+        }
+        Ok((self.only_live(out), None))
+    }
+
+    /// Drops nodes deleted while still open (they stay in the empty tag set until closed).
+    fn only_live(&mut self, ids: Vec<u64>) -> Vec<u64> {
+        ids.into_iter().filter(|&id| self.live_node(id).is_ok()).collect()
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Attributes
+
+    fn attr_key(&mut self, key: &str, create: bool) -> Result<Option<u32>> {
+        if key.is_empty() || key.len() > MAX_ATTR_KEY {
+            return Err(Error::Invalid("attribute name"));
+        }
+        if let Some(v) = self.tree.get(&ks(keys::ATTRKEY, key.as_bytes()))? {
+            return Ok(Some(get_u32(&v, 0)));
+        }
+        if !create {
+            return Ok(None);
+        }
+        let id = self.next(CTR_ATTR) as u32;
+        self.tree.put(&ks(keys::ATTRKEY, key.as_bytes()), &id.to_le_bytes())?;
+        self.tree.put(&k1(keys::ATTRKEYID, id as u64), key.as_bytes())?;
+        Ok(Some(id))
+    }
+
+    /// Stored form of a value: 0 + bytes, or 1 + object number for large values.
+    fn store_attr_value(&mut self, value: &[u8]) -> Result<Vec<u8>> {
+        if value.len() < MAX_VAL {
+            let mut v = vec![0u8];
+            v.extend_from_slice(value);
+            return Ok(v);
+        }
+        let p = self.sb.profile;
+        let o = self.object_from_bytes(value, &p)?;
+        Ok(Enc::new().u8(1).u64(o).done())
+    }
+
+    fn release_attr_value(&mut self, stored: &[u8]) -> Result<()> {
+        if stored.first() == Some(&1) {
+            self.unref_object(get_u64(stored, 1))?;
+        }
+        Ok(())
+    }
+
+    fn load_attr_value(&mut self, stored: &[u8]) -> Result<Vec<u8>> {
+        match stored.first() {
+            Some(0) => Ok(stored[1..].to_vec()),
+            Some(1) => {
+                let o = get_u64(stored, 1);
+                let size = self.get_obj(o)?.size as usize;
+                let mut out = Vec::new();
+                self.read_object(o, 0, size, &mut out)?;
+                Ok(out)
+            }
+            _ => Err(Error::Corrupt("attribute value")),
+        }
+    }
+
+    pub fn set_attr(&mut self, id: u64, key: &str, value: &[u8]) -> Result<()> {
+        if value.len() > MAX_ATTR_VALUE {
+            return Err(Error::Limit("attribute value"));
+        }
+        let mut n = self.live_node(id)?;
+        let kid = self.attr_key(key, true)?.unwrap();
+        let stored = self.store_attr_value(value)?;
+        // Remove the old value wherever it is.
+        if let Some(i) = n.attrs.iter().position(|(k, _)| *k == kid) {
+            let (_, old) = n.attrs.remove(i);
+            self.release_attr_value(&old)?;
+        } else if let Some(old) = self.tree.get(&k2(keys::ATTR, id, kid as u64))? {
+            self.release_attr_value(&old)?;
+            self.tree.del(&k2(keys::ATTR, id, kid as u64))?;
+        }
+        let inline_bytes: usize = n.attrs.iter().map(|(_, v)| 6 + v.len()).sum();
+        if inline_bytes + 6 + stored.len() <= INLINE_ATTRS {
+            n.attrs.push((kid, stored));
+            n.attrs.sort_by_key(|(k, _)| *k);
+        } else {
+            self.tree.put(&k2(keys::ATTR, id, kid as u64), &stored)?;
+        }
+        n.changed = self.now;
+        self.put_node(id, &n)?;
+        self.changed(Op::SetAttr { node: id, key: key.to_string(), value: value.to_vec() });
+        self.durable(Trigger::Explicit)
+    }
+
+    pub fn get_attr(&mut self, id: u64, key: &str) -> Result<Option<Vec<u8>>> {
+        let n = self.live_node(id)?;
+        let Some(kid) = self.attr_key(key, false)? else { return Ok(None) };
+        if let Some((_, v)) = n.attrs.iter().find(|(k, _)| *k == kid) {
+            return self.load_attr_value(&v.clone()).map(Some);
+        }
+        match self.tree.get(&k2(keys::ATTR, id, kid as u64))? {
+            Some(v) => self.load_attr_value(&v).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn attrs(&mut self, id: u64) -> Result<Vec<(String, Vec<u8>)>> {
+        let n = self.live_node(id)?;
+        let mut stored: Vec<(u32, Vec<u8>)> = n.attrs.clone();
+        for (key, v) in self.tree.prefix(&k1(keys::ATTR, id))? {
+            stored.push((num(&key, 9) as u32, v));
+        }
+        let mut out = Vec::new();
+        for (kid, v) in stored {
+            let name = self.tree.get(&k1(keys::ATTRKEYID, kid as u64))?.ok_or(Error::Corrupt("attribute key"))?;
+            out.push((String::from_utf8_lossy(&name).into_owned(), self.load_attr_value(&v)?));
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    pub fn del_attr(&mut self, id: u64, key: &str) -> Result<()> {
+        let mut n = self.live_node(id)?;
+        let Some(kid) = self.attr_key(key, false)? else { return Ok(()) };
+        if let Some(i) = n.attrs.iter().position(|(k, _)| *k == kid) {
+            let (_, old) = n.attrs.remove(i);
+            self.release_attr_value(&old)?;
+            self.put_node(id, &n)?;
+        } else if let Some(old) = self.tree.get(&k2(keys::ATTR, id, kid as u64))? {
+            self.release_attr_value(&old)?;
+            self.tree.del(&k2(keys::ATTR, id, kid as u64))?;
+        } else {
+            return Ok(());
+        }
+        self.changed(Op::DelAttr { node: id, key: key.to_string() });
+        self.durable(Trigger::Explicit)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Aliases and folders
+
+    fn lookup(&mut self, folder: u64, name: &str) -> Result<Option<Entry>> {
+        match self.tree.get(&k1s(keys::ALIAS, folder, name.as_bytes()))? {
+            Some(v) => entry_decode(&v).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    pub fn resolve(&mut self, path: &str) -> Result<Entry> {
+        let mut cur = Entry::Folder(ROOT_FOLDER);
+        for part in split_path(path)? {
+            let Entry::Folder(f) = cur else { return Err(Error::NotFolder) };
+            cur = self.lookup(f, part)?.ok_or(Error::NotFound)?;
+        }
+        Ok(cur)
+    }
+
+    /// The folder for `parts`, creating implicit folders on the way when `create`.
+    fn folder_for(&mut self, parts: &[&str], create: bool) -> Result<u64> {
+        let mut f = ROOT_FOLDER;
+        for part in parts {
+            f = match self.lookup(f, part)? {
+                Some(Entry::Folder(c)) => c,
+                Some(Entry::Node(_)) => return Err(Error::NotFolder),
+                None if create => {
+                    let c = self.next(CTR_FOLDER);
+                    self.put_folder(c, &FolderRec { parent: f, explicit: false, children: 0, name: part.as_bytes().to_vec() })?;
+                    self.link_entry(f, part, &Entry::Folder(c))?;
+                    c
+                }
+                None => return Err(Error::NotFound),
+            };
+        }
+        Ok(f)
+    }
+
+    fn link_entry(&mut self, folder: u64, name: &str, e: &Entry) -> Result<()> {
+        self.tree.put(&k1s(keys::ALIAS, folder, name.as_bytes()), &entry_encode(e))?;
+        let mut r = self.get_folder(folder)?;
+        r.children += 1;
+        self.put_folder(folder, &r)
+    }
+
+    /// Removes an entry from a folder, then removes implicit folders left empty.
+    fn unlink_entry(&mut self, folder: u64, name: &str) -> Result<()> {
+        self.tree.del(&k1s(keys::ALIAS, folder, name.as_bytes()))?;
+        let mut f = folder;
+        loop {
+            let mut r = self.get_folder(f)?;
+            r.children -= 1;
+            if r.children > 0 || r.explicit || f == ROOT_FOLDER {
+                return self.put_folder(f, &r);
+            }
+            self.tree.del(&k1(keys::FOLDER, f))?;
+            self.tree.del(&k1s(keys::ALIAS, r.parent, &r.name))?;
+            f = r.parent;
+        }
+    }
+
+    fn folder_path(&mut self, mut f: u64) -> Result<String> {
+        let mut parts = Vec::new();
+        while f != ROOT_FOLDER {
+            let r = self.get_folder(f)?;
+            parts.push(String::from_utf8_lossy(&r.name).into_owned());
+            f = r.parent;
+        }
+        let mut s = String::new();
+        for p in parts.iter().rev() {
+            s.push('/');
+            s.push_str(p);
+        }
+        Ok(s)
+    }
+
+    pub fn aliases_of(&mut self, id: u64) -> Result<Vec<String>> {
+        let mut out = Vec::new();
+        for (key, _) in self.tree.prefix(&k1(keys::NODEALIAS, id))? {
+            let folder = num(&key, 9);
+            let mut p = self.folder_path(folder)?;
+            p.push('/');
+            p.push_str(&String::from_utf8_lossy(&key[17..]));
+            out.push(p);
+        }
+        out.sort();
+        Ok(out)
+    }
+
+    /// Gives a node the alias `path`. With `replace`, an alias of another node at that path
+    /// is taken over (that node keeps existing).
+    pub fn alias_set(&mut self, id: u64, path: &str, replace: bool) -> Result<()> {
+        self.live_node(id)?;
+        let parts = split_path(path)?;
+        let (name, dirs) = parts.split_last().ok_or(Error::IsFolder)?;
+        if self.tree.prefix(&k1(keys::NODEALIAS, id))?.len() >= MAX_ALIASES {
+            return Err(Error::Limit("aliases per node"));
+        }
+        let folder = self.folder_for(dirs, true)?;
+        let mut replaced = false;
+        match self.lookup(folder, name)? {
+            Some(Entry::Node(other)) if other == id => return Ok(()),
+            Some(Entry::Node(other)) if replace => {
+                self.tree.del(&k2s(keys::NODEALIAS, other, folder, name.as_bytes()))?;
+                self.tree.put(&k1s(keys::ALIAS, folder, name.as_bytes()), &entry_encode(&Entry::Node(id)))?;
+                replaced = true;
+            }
+            Some(Entry::Node(_)) => return Err(Error::Exists),
+            Some(Entry::Folder(_)) => return Err(Error::IsFolder),
+            None => self.link_entry(folder, name, &Entry::Node(id))?,
+        }
+        self.tree.put(&k2s(keys::NODEALIAS, id, folder, name.as_bytes()), &[])?;
+        self.changed(Op::AliasSet { node: id, path: path.to_string(), replace });
+        if replaced { self.durable(Trigger::Explicit) } else { Ok(()) }
+    }
+
+    fn alias_del_inner(&mut self, path: &str) -> Result<u64> {
+        let parts = split_path(path)?;
+        let (name, dirs) = parts.split_last().ok_or(Error::IsFolder)?;
+        let folder = self.folder_for(dirs, false)?;
+        match self.lookup(folder, name)? {
+            Some(Entry::Node(id)) => {
+                self.tree.del(&k2s(keys::NODEALIAS, id, folder, name.as_bytes()))?;
+                self.unlink_entry(folder, name)?;
+                Ok(id)
+            }
+            Some(Entry::Folder(_)) => Err(Error::IsFolder),
+            None => Err(Error::NotFound),
+        }
+    }
+
+    /// Removes an alias; the node stays.
+    pub fn alias_del(&mut self, path: &str) -> Result<()> {
+        self.alias_del_inner(path)?;
+        self.changed(Op::AliasDel { path: path.to_string() });
+        Ok(())
+    }
+
+    /// Moves an alias or a whole folder. With `replace`, a node alias at `to` is taken over
+    /// (a move onto a folder is refused unless it is an empty folder and `replace`).
+    pub fn alias_move(&mut self, from: &str, to: &str, replace: bool) -> Result<()> {
+        let fp = split_path(from)?;
+        let tp = split_path(to)?;
+        let (fname, fdirs) = fp.split_last().ok_or(Error::Invalid("cannot move the root"))?;
+        let (tname, tdirs) = tp.split_last().ok_or(Error::Invalid("cannot move onto the root"))?;
+        let ffolder = self.folder_for(fdirs, false)?;
+        let entry = self.lookup(ffolder, fname)?.ok_or(Error::NotFound)?;
+        if fp == tp {
+            return Ok(());
+        }
+        if let Entry::Folder(moving) = entry {
+            let mut f = ROOT_FOLDER;
+            for d in tdirs {
+                match self.lookup(f, d)? {
+                    Some(Entry::Folder(c)) if c == moving => return Err(Error::Invalid("move into itself")),
+                    Some(Entry::Folder(c)) => f = c,
+                    _ => break,
+                }
+            }
+        }
+        let tfolder = self.folder_for(tdirs, true)?;
+        let mut replaced = false;
+        match (self.lookup(tfolder, tname)?, &entry) {
+            (None, _) => {}
+            (Some(Entry::Node(other)), Entry::Node(_)) if replace => {
+                self.tree.del(&k2s(keys::NODEALIAS, other, tfolder, tname.as_bytes()))?;
+                self.unlink_entry(tfolder, tname)?;
+                replaced = true;
+            }
+            (Some(Entry::Folder(f)), Entry::Folder(_)) if replace && self.get_folder(f)?.children == 0 => {
+                self.tree.del(&k1(keys::FOLDER, f))?;
+                self.unlink_entry(tfolder, tname)?;
+            }
+            (Some(Entry::Folder(_)), Entry::Node(_)) => return Err(Error::IsFolder),
+            (Some(_), _) => return Err(Error::Exists),
+        }
+        // The target folder may have been removed by unlink_entry if it became empty and
+        // implicit; recreate the chain.
+        let tfolder = self.folder_for(tdirs, true)?;
+        self.link_entry(tfolder, tname, &entry)?;
+        match entry {
+            Entry::Node(id) => {
+                self.tree.del(&k2s(keys::NODEALIAS, id, ffolder, fname.as_bytes()))?;
+                self.tree.put(&k2s(keys::NODEALIAS, id, tfolder, tname.as_bytes()), &[])?;
+            }
+            Entry::Folder(f) => {
+                let mut r = self.get_folder(f)?;
+                r.parent = tfolder;
+                r.name = tname.as_bytes().to_vec();
+                self.put_folder(f, &r)?;
+            }
+        }
+        // Unlink the source last (its folder chain may vanish if implicit and now empty).
+        let ffolder = self.folder_for(fdirs, false)?;
+        self.unlink_entry(ffolder, fname)?;
+        self.changed(Op::AliasMove { from: from.to_string(), to: to.to_string(), replace });
+        if replaced { self.durable(Trigger::Explicit) } else { Ok(()) }
+    }
+
+    /// An explicit folder (kept when empty).
+    pub fn mkdir(&mut self, path: &str) -> Result<()> {
+        let parts = split_path(path)?;
+        let (name, dirs) = parts.split_last().ok_or(Error::Exists)?;
+        let parent = self.folder_for(dirs, true)?;
+        match self.lookup(parent, name)? {
+            Some(Entry::Folder(f)) => {
+                let mut r = self.get_folder(f)?;
+                if r.explicit {
+                    return Err(Error::Exists);
+                }
+                r.explicit = true;
+                self.put_folder(f, &r)?;
+            }
+            Some(Entry::Node(_)) => return Err(Error::Exists),
+            None => {
+                let f = self.next(CTR_FOLDER);
+                self.put_folder(f, &FolderRec { parent, explicit: true, children: 0, name: name.as_bytes().to_vec() })?;
+                self.link_entry(parent, name, &Entry::Folder(f))?;
+            }
+        }
+        self.changed(Op::Mkdir { path: path.to_string() });
+        Ok(())
+    }
+
+    pub fn rmdir(&mut self, path: &str) -> Result<()> {
+        let parts = split_path(path)?;
+        let (name, dirs) = parts.split_last().ok_or(Error::Invalid("cannot remove the root"))?;
+        let parent = self.folder_for(dirs, false)?;
+        let Some(Entry::Folder(f)) = self.lookup(parent, name)? else {
+            return Err(Error::NotFolder);
+        };
+        if self.get_folder(f)?.children > 0 {
+            return Err(Error::NotEmpty);
+        }
+        self.tree.del(&k1(keys::FOLDER, f))?;
+        self.unlink_entry(parent, name)?;
+        self.changed(Op::Rmdir { path: path.to_string() });
+        Ok(())
+    }
+
+    /// The entries of a folder after `after` (exclusive), in name order.
+    pub fn list(&mut self, path: &str, after: Option<&str>, max: usize) -> Result<Vec<(String, Entry)>> {
+        let Entry::Folder(f) = self.resolve(path)? else { return Err(Error::NotFolder) };
+        let prefix = k1(keys::ALIAS, f);
+        let mut start = prefix.clone();
+        if let Some(a) = after {
+            start.extend_from_slice(a.as_bytes());
+            start.push(0);
+        }
+        let mut raw = Vec::new();
+        self.tree.scan(&start, &mut |key, v| {
+            if !key.starts_with(&prefix) || raw.len() == max {
+                return false;
+            }
+            raw.push((String::from_utf8_lossy(&key[9..]).into_owned(), v.to_vec()));
+            true
+        })?;
+        raw.into_iter().map(|(n, v)| Ok((n, entry_decode(&v)?))).collect()
+    }
+
+    /// Whether a folder is explicit (made by `mkdir`) and how many entries it has.
+    pub fn folder_info(&mut self, path: &str) -> Result<(bool, u64)> {
+        let Entry::Folder(f) = self.resolve(path)? else { return Err(Error::NotFolder) };
+        let r = self.get_folder(f)?;
+        Ok((r.explicit, r.children))
+    }
+
+    // -----------------------------------------------------------------------------------
+    // History
+
+    pub fn history(&mut self, id: u64) -> Result<Vec<Version>> {
+        self.live_node(id)?;
+        let mut out = Vec::new();
+        for (key, v) in self.tree.prefix(&k1(keys::HISTORY, id))? {
+            let o = get_u64(&v, 0);
+            out.push(Version {
+                seq: num(&key, 9),
+                size: get_u64(&v, 8),
+                time: get_u64(&v, 16),
+                writer: get_u32(&v, 24),
+                digest: self.get_obj(o)?.digest,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Makes a previous version current; the current content becomes a version itself.
+    pub fn restore(&mut self, id: u64, seq: u64) -> Result<()> {
+        self.materialize(id)?;
+        let mut n = self.live_node(id)?;
+        let v = self.tree.get(&k2(keys::HISTORY, id, seq))?.ok_or(Error::NotFound)?;
+        let o = get_u64(&v, 0);
+        self.ref_object(o)?;
+        let old = n.object;
+        n.object = o;
+        n.modified = self.now;
+        n.changed = self.now;
+        self.put_node(id, &n)?;
+        let owner = n.owner;
+        self.retire(id, old, owner)?;
+        self.changed(Op::Restore { node: id, seq });
+        self.durable(Trigger::Explicit)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Convenience
+
+    /// Creates (or replaces the content of) a node from bytes in one call.
+    pub fn put_bytes(&mut self, owner: u32, tags: &[&str], alias: Option<&str>, bytes: &[u8]) -> Result<u64> {
+        let id = self.create(owner, tags, alias)?;
+        let h = self.open(id, OpenFlags { write: true, ..OpenFlags::default() })?;
+        self.write(h, 0, bytes)?;
+        self.close(h)?;
+        Ok(id)
+    }
+
+    pub fn read_all(&mut self, id: u64) -> Result<Vec<u8>> {
+        self.live_node(id)?;
+        let size = self.size(id)?;
+        self.read_node(id, 0, size as usize)
+    }
+}
