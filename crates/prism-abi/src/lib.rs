@@ -1027,7 +1027,8 @@ pub mod procd {
     pub const MIGRATE_CHUNK: u64 = 9;
     /// Node to node. data[0] = transfer id. Reply label 0: data[0] = new pid; else bytes = error.
     pub const MIGRATE_END: u64 = 10;
-    /// Request: data[0] = pid (local). Reply label 0: data[0] = STATE_*; label 1 = unknown.
+    /// Request: data[0] = pid (local). Reply label 0: data[0] = STATE_*, bytes from data[1] =
+    /// its label (`program` or `program/component`); label 1 = unknown.
     pub const STATE: u64 = 11;
     /// Request: bytes = workload name. The machine stops it (and does not restart it until
     /// `run` again). Reply label 0 bytes = what happened; label 1 = error.

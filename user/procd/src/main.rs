@@ -818,9 +818,9 @@ fn serve(ep: CapSlot) -> ! {
             }
             procd::STATE => {
                 let pid = msg.word(0);
-                let state = TABLE.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.state);
+                let state = TABLE.lock().procs.iter().find(|p| p.pid == pid).map(|p| (p.state, p.label.clone()));
                 match state {
-                    Some(s) => ipc::Message::new(0).word(s),
+                    Some((s, label)) => ipc::Message::new(0).word(s).bytes(label.as_bytes()),
                     None => ipc::Message::new(1),
                 }
             }

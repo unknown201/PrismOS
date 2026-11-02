@@ -26,6 +26,7 @@ use alloc::vec::Vec;
 use prism_abi::{CapSlot, fabric, net, procd};
 use prism_rt::{cap, dprintln, ipc, sys};
 use prism_store::Cluster;
+use spin::Mutex;
 
 const RECONCILE_MS: u64 = 2000;
 const AUTOSTART_EVERY_MS: u64 = 30_000;
@@ -50,6 +51,8 @@ pub struct Row {
     pub started: u64,
     pub restarts: u64,
     pub address: String,
+    /// Its interface's MAC (12 hex digits), made the first time it starts with a network.
+    pub mac: String,
 }
 
 fn attr(s: &Cluster, id: u64, key: &str) -> String {
@@ -73,6 +76,7 @@ fn read_row(s: &Cluster, id: u64) -> Option<Row> {
         started: attr(s, id, "started").parse().unwrap_or(0),
         restarts: attr(s, id, "restarts").parse().unwrap_or(0),
         address: attr(s, id, "address"),
+        mac: attr(s, id, "mac"),
     })
 }
 
@@ -100,6 +104,9 @@ fn rows_and_duplicates() -> (Vec<Row>, Vec<Row>) {
                         x.started = r.started;
                         x.restarts = r.restarts;
                         x.address = r.address;
+                        if !r.mac.is_empty() {
+                            x.mac = r.mac;
+                        }
                     }
                     Some(_) => {}
                 }
@@ -139,10 +146,13 @@ pub fn leadership() -> (String, bool) {
     (name, nodes.iter().all(|n| n.id >= my_id))
 }
 
-/// Whether `pid` runs on `node` now.
-fn alive(node: &str, pid: u64, my_node: &str, live: &[String]) -> bool {
+/// Whether `pid` on `node` is a running instance of `program`. The program is checked too:
+/// a node that rebooted numbers its processes from 1 again, so an old row's pid may now be
+/// something else.
+fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) -> bool {
+    let is_program = |label: &str| label == program || label.strip_prefix(program).is_some_and(|r| r.starts_with('/'));
     if node == my_node {
-        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid && p.state == procd::STATE_RUNNING);
+        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid && p.state == procd::STATE_RUNNING && is_program(&p.label));
     }
     if !live.iter().any(|n| n == node) {
         return false;
@@ -150,7 +160,10 @@ fn alive(node: &str, pid: u64, my_node: &str, live: &[String]) -> bool {
     let Some(ep) = procd_at(node) else { return false };
     let r = ipc::Message::new(procd::STATE).word(pid).call(ep);
     let _ = cap::delete(ep);
-    matches!(r, Ok(ref r) if r.label() == 0 && r.word(0) == procd::STATE_RUNNING)
+    let Ok(r) = r else { return false };
+    let mut b = [0u8; 120];
+    let n = r.bytes_at(1, &mut b);
+    r.label() == 0 && r.word(0) == procd::STATE_RUNNING && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
 }
 
 fn procd_at(node: &str) -> Option<CapSlot> {
@@ -194,19 +207,37 @@ fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, Str
     if let Some(other) = network.strip_prefix("shared:") {
         let o = all.iter().find(|x| x.name == other).ok_or_else(|| alloc::format!("shares the network of {other}, which is not a workload"))?;
         let (node, _) = o.instance.clone().ok_or_else(|| alloc::format!("waits for {other}"))?;
-        let mac = attr(s, o.id, "mac");
+        let mac = o.mac.clone();
         if mac.is_empty() {
             return Err(alloc::format!("waits for {other}"));
         }
         // Same MAC on the same node: netd shares the interface.
         return Ok((Some(alloc::format!("{other};{mac};dhcp")), node));
     }
-    let mut mac = attr(s, r.id, "mac");
-    if mac.is_empty() {
-        mac = new_mac(&r.name);
+    // The MAC (and so the DHCP lease and address) is the workload's for good: made once,
+    // and the one a backup copy carried while the original's node was gone wins.
+    let mac = if r.mac.is_empty() { new_mac(&r.name) } else { r.mac.clone() };
+    if attr(s, r.id, "mac") != mac {
         let _ = s.set_attr(r.id, "mac", mac.as_bytes());
     }
     Ok((Some(alloc::format!("{};{mac};{network}", r.name)), String::new()))
+}
+
+/// When this leader last tried to start each workload (its own uptime). The pause between
+/// restarts is measured here, not against the row's `started`: that is another node's
+/// clock, or this node's from before it rebooted.
+static LAST_TRY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+fn last_try(name: &str) -> Option<u64> {
+    LAST_TRY.lock().iter().find(|(n, _)| n == name).map(|(_, t)| *t)
+}
+
+fn set_last_try(name: &str, now: u64) {
+    let mut l = LAST_TRY.lock();
+    match l.iter_mut().find(|(n, _)| n == name) {
+        Some(e) => e.1 = now,
+        None => l.push((String::from(name), now)),
+    }
 }
 
 /// Seconds to wait before starting a workload again after `restarts` restarts.
@@ -226,7 +257,7 @@ pub fn reconcile() {
     let (rows, dups) = rows_and_duplicates();
     for d in dups {
         if let Some((n, p)) = &d.instance
-            && alive(n, *p, &me, &live)
+            && alive(n, *p, &d.program, &me, &live)
         {
             kill(n, *p, &me);
             dprintln!("procd: workload {}: stopped a second instance on {n}", d.name);
@@ -235,10 +266,10 @@ pub fn reconcile() {
     }
     let all = rows.clone();
     for r in rows {
-        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &me, &live));
+        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &r.program, &me, &live));
         match (r.running, up) {
             (true, false) => {
-                if r.instance.is_some() && now < r.started + backoff_ms(r.restarts) {
+                if last_try(&r.name).is_some_and(|t| now < t + backoff_ms(r.restarts)) {
                     continue;
                 }
                 let (vif, hint) = match network_for(&s, &r, &all) {
@@ -248,6 +279,7 @@ pub fn reconcile() {
                         continue;
                     }
                 };
+                set_last_try(&r.name, now);
                 match crate::run_workload(&r.program, &r.args, vif.as_deref(), &hint) {
                     Ok((pid, node)) => {
                         let restarts = if r.instance.is_some() { r.restarts + 1 } else { r.restarts };
@@ -364,7 +396,7 @@ pub fn listing() -> String {
     let me = crate::TABLE.lock().node.clone();
     let mut out = String::new();
     for r in rows() {
-        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &me, &live));
+        let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &r.program, &me, &live));
         let state = match (r.running, up) {
             (true, true) => "running",
             (true, false) => "starting",
