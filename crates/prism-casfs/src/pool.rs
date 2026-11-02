@@ -39,7 +39,7 @@ const HISTORY_BYTES: u64 = 1 << 30;
 const LIST_RUN: usize = 80;
 pub const ROOT_FOLDER: u64 = 1;
 /// Tags whose holder together with `installed` is unique (proposal Section 5.2).
-pub const UNIQUE_KINDS: [&str; 6] = ["program:", "service:", "manifest:", "firmware:", "cuda:", "ui:"];
+pub const UNIQUE_KINDS: [&str; 7] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:"];
 pub const INSTALLED: &str = "installed";
 const NODE_ZOMBIE: u32 = 1;
 
@@ -2223,6 +2223,31 @@ impl Pool {
             Some(v) => Ok(FolderRec::decode(&v)?.children),
             None => Err(Error::NotFound),
         }
+    }
+
+    /// A live node whose current content's digest starts with `prefix` (hex). A scan of
+    /// every node: for lookups people type, not for services.
+    pub fn node_by_digest_prefix(&mut self, prefix: &str) -> Result<Option<u64>> {
+        let prefix = prefix.to_ascii_lowercase();
+        if prefix.len() < 4 || !prefix.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(Error::Invalid("digest prefix (at least 4 hex digits)"));
+        }
+        for (key, v) in self.tree.prefix(&k(keys::NODE))? {
+            let n = NodeRec::decode(&v)?;
+            if n.object == 0 || n.flags & NODE_ZOMBIE != 0 {
+                continue;
+            }
+            if let Some(d) = self.get_obj(n.object)?.digest {
+                let mut hex = String::with_capacity(64);
+                for b in d {
+                    hex.push_str(&alloc::format!("{b:02x}"));
+                }
+                if hex.starts_with(&prefix) {
+                    return Ok(Some(num(&key, 1)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Bytes stored in chunks and metadata pages, for usage reports.

@@ -143,6 +143,8 @@ fn main(_arg: u64) {
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
         Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // Firmware and CUDA kernels come from the store (a package may replace them).
+        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "linuxd", &[
         pool.clone(),

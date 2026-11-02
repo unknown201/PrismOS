@@ -136,8 +136,8 @@ impl Manifest {
                             }
                         }
                         "mounts" => {
-                            // `"/linux/path=/fs/path"` pairs: the shared file system seen
-                            // from inside the Linux process (default `/data=/`).
+                            // `"/linux/path=/store/path [tags=a+b]"` or `"/linux/path=?query"`:
+                            // the store seen from inside the Linux process (default `/data=/`).
                             for m in parse_array(value) {
                                 c.services.push(alloc::format!("mount={m}"));
                             }

@@ -1,5 +1,5 @@
 [program]
 name = "llm"
 kind = "command"
-services = ["gpu", "net", "fs", "pkgd"]
+services = ["gpu", "net", "store"]
 requires = ["gpu"]

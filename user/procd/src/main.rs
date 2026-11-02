@@ -37,7 +37,8 @@ const LOCAL_CONSOLE: CapSlot = slots::ARG2;
 const PKGD: CapSlot = slots::ARG3;
 const NET: CapSlot = slots::ARG4;
 const LINUXD: CapSlot = slots::ARG6;
-const FSD: CapSlot = slots::ARG7;
+/// The store (`casd`).
+const STORE: CapSlot = slots::ARG7;
 /// `gpud`'s endpoint (init grants it at the first free slot; the ARG slots are taken).
 const GPUD: CapSlot = slots::FIRST_FREE;
 
@@ -55,7 +56,7 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
             "procd" => (slots::ARG0, slots::ARG3),
             "pkgd" => (PKGD, slots::ARG4),
             "svc" => (slots::ARG5, slots::ARG5),
-            "fs" => (FSD, slots::ARG6),
+            "store" => (STORE, slots::ARG6),
             "gpu" => (GPUD, slots::ARG7),
             _ => continue,
         };
@@ -64,24 +65,13 @@ fn service_grants(services: &[String], console: CapSlot) -> Vec<loader::Grant> {
     g
 }
 
-/// A file by name: an installed package's copy wins over the ramdisk's.
+/// A file by its name in a package or the boot image (`gpu`, `gpu.manifest.toml`,
+/// `nginx-rootfs.tar`): the store's installed node with that identity
+/// (`program:gpu installed`), else the ramdisk's copy (before the store is seeded).
 fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
-    if let Ok(r) = ipc::Message::new(prism_abi::pkg::FILE).bytes(name.as_bytes()).call(PKGD)
-        && r.label() == 0
-        && let Some(&frame) = r.caps().first()
-    {
-        let len = r.word(0) as usize;
-        let pages = (len as u64).div_ceil(4096).max(1);
-        let out = mem::map_frame(frame, pages, Rights::READ).ok().map(|va| {
-            // SAFETY: pages read-only pages mapped at va, holding len bytes.
-            let data = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
-            let _ = mem::unmap_from(0, va, pages);
-            data
-        });
-        let _ = cap::delete(frame);
-        if let Some(data) = out {
-            return Some((data, "package"));
-        }
+    let (prefix, rest, _) = prism_store::identity(name);
+    if let Ok(Some(data)) = prism_store::Store(STORE).installed_bytes(&alloc::format!("{prefix}{rest}")) {
+        return Some((data, "store"));
     }
     archive().find(name).map(|e| (e.data.to_vec(), "ramdisk"))
 }

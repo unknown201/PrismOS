@@ -379,11 +379,28 @@ fn ramdisk() -> Option<&'static [u8]> {
     Some(unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) })
 }
 
-/// A file from the ramdisk by its path in the archive (e.g. `cuda/hello.cubin`).
+/// Files read from the store, kept for the life of the service (parsed images borrow them).
+static LOADED: spin::Mutex<Vec<(String, &'static [u8])>> = spin::Mutex::new(Vec::new());
+
+/// A firmware or kernel file by its path in the boot image (`fw/gsp-535.113.01.bin`,
+/// `cuda/hello.cubin`): the store's installed copy (`firmware:<f>` / `cuda:<f>`, which a
+/// package may have replaced), else the ramdisk's.
 pub fn ramdisk_file(path: &str) -> Result<&'static [u8], String> {
+    if let Some((_, b)) = LOADED.lock().iter().find(|(p, _)| p == path) {
+        return Ok(b);
+    }
+    let (prefix, rest, _) = prism_store::identity(path);
+    if let Ok(Some(data)) = prism_store::Store(STORE).installed_bytes(&alloc::format!("{prefix}{rest}")) {
+        let b: &'static [u8] = data.leak();
+        LOADED.lock().push((String::from(path), b));
+        return Ok(b);
+    }
     let rd = ramdisk().ok_or("no ramdisk mapped")?;
-    prism_tar::Archive::new(rd).find(path).map(|e| e.data).ok_or_else(|| alloc::format!("{path} not in the ramdisk"))
+    prism_tar::Archive::new(rd).find(path).map(|e| e.data).ok_or_else(|| alloc::format!("{path} not in the store or the ramdisk"))
 }
+
+/// The store (`casd`).
+const STORE: prism_abi::CapSlot = slots::ARG2;
 
 pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
     let mut set = Set { fwsec: fwsec(rom), ..Default::default() };
@@ -404,11 +421,11 @@ pub fn load(rom: &Rom, bar0: &crate::Bar, chipset: u32) -> Set {
         set.gsp = Err(e);
         return set;
     };
-    let archive = prism_tar::Archive::new(rd);
+    let _ = rd;
     let file = |name: &str| -> Result<&'static [u8], String> {
-        archive.find(&alloc::format!("fw/{name}-{VERSION}.bin")).map(|e| e.data).ok_or_else(|| alloc::format!("fw/{name}-{VERSION}.bin not in the ramdisk (run `cargo xtask firmware`)"))
+        ramdisk_file(&alloc::format!("fw/{name}-{VERSION}.bin")).map_err(|e| alloc::format!("{e} (run `cargo xtask firmware`)"))
     };
-    set.acr_bl = archive.find("fw/acr_bl.bin").map(|e| e.data).ok_or_else(|| String::from("fw/acr_bl.bin not in the ramdisk (run `cargo xtask firmware`)")).and_then(acr_bl);
+    set.acr_bl = ramdisk_file("fw/acr_bl.bin").map_err(|e| alloc::format!("{e} (run `cargo xtask firmware`)")).and_then(acr_bl);
     set.booter_load = file("booter_load").and_then(|b| hs_image("booter_load", b));
     set.booter_unload = file("booter_unload").and_then(|b| hs_image("booter_unload", b));
     set.bootloader = file("bootloader").and_then(bootloader);

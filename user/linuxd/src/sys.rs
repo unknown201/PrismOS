@@ -954,15 +954,18 @@ fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
     }
     let mut oflags = 0;
     if flags & O_CREAT != 0 {
-        oflags |= prism_abi::fs::OPEN_CREATE;
+        oflags |= remote::OPEN_CREATE;
     }
     if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
-        oflags |= prism_abi::fs::OPEN_TRUNC;
+        oflags |= remote::OPEN_TRUNC;
     }
     if flags & O_EXCL != 0 {
-        oflags |= prism_abi::fs::OPEN_EXCL;
+        oflags |= remote::OPEN_EXCL;
     }
-    let (ino, _) = remote::open(rel, oflags)?;
+    // Files Linux programs make are tagged as theirs (CasFS proposal Section 9).
+    let mut tags = alloc::vec![String::from("linux"), alloc::format!("linux:{}", t.name)];
+    tags.extend(t.vfs.tags_for(rel));
+    let (ino, _) = remote::open(rel, oflags, &tags)?;
     let fd = t.alloc_fd(FdKind::Remote(ino), flags)?;
     Ok(fd as i64)
 }
@@ -1277,7 +1280,7 @@ fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
     } else {
         let path = t.mm.cstr(what)?;
         if let Some(rel) = t.vfs.mount_rel(t.cwd, &path) {
-            let (ino, _) = remote::open(&rel, 0)?;
+            let (ino, _) = remote::open(&rel, 0, &[])?;
             remote::truncate(ino, len)?;
             return Ok(0);
         }

@@ -1,0 +1,10 @@
+[package]
+name = "prism-store"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Client for the PrismOS store (casd): nodes, tags, attributes, aliases"
+
+[dependencies]
+prism-abi.workspace = true
+prism-rt.workspace = true

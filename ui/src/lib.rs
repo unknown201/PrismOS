@@ -90,7 +90,7 @@ impl Pane {
             Pane::Processes => "ps",
             Pane::Nodes => "nodes",
             Pane::Packages => "pkgs",
-            Pane::Store => "cas",
+            Pane::Store => "tags",
             Pane::Files => "files",
             Pane::Services => "services",
         }
@@ -104,7 +104,7 @@ impl Pane {
             Pane::Processes => "Processes",
             Pane::Nodes => "Nodes",
             Pane::Packages => "Packages",
-            Pane::Store => "Store",
+            Pane::Store => "Tags",
             Pane::Files => "Files",
             Pane::Services => "Services",
         }
@@ -116,7 +116,7 @@ impl Pane {
             Pane::Processes => "ps",
             Pane::Nodes => "nodes",
             Pane::Packages => "pkgs",
-            Pane::Store => "cas",
+            Pane::Store => "find",
             Pane::Files => "ls",
             Pane::Services => "services",
         }
@@ -127,8 +127,8 @@ impl Pane {
             Pane::Processes => &["Node", "PID", "State", "Threads", "CPU ms", "Program", "Placement"],
             Pane::Nodes => &["Node", "Address", "RTT us", "Uptime ms", "Free MiB", "CPUs", "CPU %", "Run queue", "Features"],
             Pane::Packages => &["Package", "Version", "Kind", "Size", "Installed", "Update"],
-            Pane::Store => &["Name", "Size", "Tags", "Version", "Path", "Object"],
-            Pane::Files => &["", "Size", "Name"],
+            Pane::Store => &["Node", "Size", "Name", "Tags", "Version", "Digest"],
+            Pane::Files => &["", "Size", "Name", "Tags"],
             Pane::Services => &["Service", "State", "Generation"],
         }
     }
@@ -138,7 +138,7 @@ impl Pane {
             Pane::Processes => matches!(col, 1 | 3 | 4),
             Pane::Nodes => matches!(col, 2..=7),
             Pane::Packages => col == 3,
-            Pane::Store => col == 1,
+            Pane::Store => col <= 1,
             Pane::Files => col == 1,
             Pane::Services => col == 2,
             Pane::Terminal => false,
@@ -177,6 +177,8 @@ struct App {
     running: Option<(u64, String)>,
     tables: HashMap<Pane, Table>,
     path: String,
+    /// The Tags pane's query (empty = every node).
+    query: String,
     viewer: Option<(String, String)>,
     status: String,
     connected: bool,
@@ -201,6 +203,7 @@ impl App {
             running: None,
             tables,
             path: String::from("/"),
+            query: String::new(),
             viewer: None,
             status: String::from("connecting"),
             connected: false,
@@ -221,7 +224,11 @@ impl App {
         if !self.connected || pane == Pane::Terminal {
             return;
         }
-        let args = if pane == Pane::Files { self.path.clone() } else { String::new() };
+        let args = match pane {
+            Pane::Files => self.path.clone(),
+            Pane::Store => self.query.clone(),
+            _ => String::new(),
+        };
         self.request(pane.op(), &args, Pending::Table(pane));
     }
 
@@ -445,6 +452,11 @@ impl App {
                 self.render_view();
             }
             "login" => login(value.trim()),
+            "query" => {
+                self.query = value.trim().to_string();
+                self.refresh(Pane::Store);
+                self.render_view();
+            }
             "mkdir" => {
                 let p = join(&self.path, value.trim());
                 self.request("mkdir", &p, Pending::Action("mkdir", vec![Pane::Files]));
@@ -558,6 +570,7 @@ impl App {
                 let t = &self.tables[&p];
                 let _ = write!(h, "<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", p.title(), esc(&t.filter));
                 if p == Pane::Store {
+                    let _ = write!(h, "<input data-in=\"query\" placeholder=\"tags: model -tmp, program:* installed ⏎\" value=\"{}\">", esc(&self.query));
                     h.push_str("<button data-ev=\"upload:store:file\">Upload object…</button><button data-ev=\"upload:store:model,gguf\">Upload model…</button>");
                 }
                 let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div><div id=\"table\"></div>", p.key());
@@ -627,18 +640,19 @@ impl App {
             match pane {
                 Pane::Files => {
                     let (kind, size, name) = (r.first().map(String::as_str).unwrap_or(""), r.get(1).map(String::as_str).unwrap_or(""), r.get(2).map(String::as_str).unwrap_or(""));
+                    let tags = r.get(4).map(String::as_str).unwrap_or("");
                     let full = join(&self.path, name);
                     if kind == "d" {
-                        let _ = write!(h, "<td>📁</td><td class=\"num\"></td><td><a data-ev=\"cd:{}\">{}/</a></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(&full), esc(name), esc(&full));
+                        let _ = write!(h, "<td>📁</td><td class=\"num\"></td><td><a data-ev=\"cd:{}\">{}/</a></td><td></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(&full), esc(name), esc(&full));
                         let _ = size;
                     } else {
-                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a><button data-ev=\"rm:{}\">Remove</button></td>", esc(size), esc(&full), esc(name), esc(&url_encode(&full)), esc(name), esc(&full));
+                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"muted\">{}</td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a><button data-ev=\"rm:{}\">Delete</button></td>", esc(size), esc(&full), esc(name), esc(tags), esc(&url_encode(&full)), esc(name), esc(&full));
                     }
                 }
                 _ => {
                     for (i, c) in r.iter().enumerate() {
                         let class = if pane.numeric(i) { " class=\"num\"" } else { "" };
-                        let shown = if pane == Pane::Store && i == 5 && c.len() > 16 { format!("{}…", &c[..16]) } else if pane == Pane::Store && i == 0 && c.is_empty() { String::from("(no alias)") } else { c.clone() };
+                        let shown = if pane == Pane::Store && i == 5 && c.len() > 16 { format!("{}…", &c[..16]) } else { c.clone() };
                         let title = if pane == Pane::Store && i == 5 { format!(" title=\"{}\"", esc(c)) } else { String::new() };
                         let _ = write!(h, "<td{class}{title}>{}</td>", esc(&shown));
                     }
@@ -671,12 +685,10 @@ impl App {
                             let _ = write!(h, "<button data-ev=\"run:nodes:{}\">nodes here</button>", esc(&r[0]));
                         }
                         Pane::Store => {
-                            let alias = r[0].as_str();
-                            let digest = r.get(5).map(String::as_str).unwrap_or("");
-                            let path = r.get(4).map(String::as_str).unwrap_or("");
-                            let file = path.rsplit('/').next().filter(|n| !n.is_empty()).or_else(|| alias.rsplit('/').next().filter(|n| !n.is_empty())).unwrap_or(digest);
-                            let id = if alias.is_empty() { digest } else { alias };
-                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(id)), esc(file));
+                            let id = r[0].as_str();
+                            let name = r.get(2).map(String::as_str).unwrap_or("");
+                            let file = name.rsplit('/').next().filter(|n| !n.is_empty() && !n.starts_with('#')).map(String::from).unwrap_or_else(|| format!("node-{id}.bin"));
+                            let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(&format!("#{id}"))), esc(&file));
                         }
                         _ => {}
                     }

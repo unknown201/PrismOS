@@ -661,62 +661,151 @@ pub mod blk {
     }
 }
 
-/// Shared file system protocol (served by `casd` over the CasFS pool, spec Section 5.7 and
-/// the CasFS proposal): the alias tree of the node's store as a path-based file system,
-/// used by Prism programs (`fs` command) and mounted in Linux processes. Inode numbers are
-/// node ids for files and [`FOLDER_INO`] | folder id for directories. Error replies carry the errno as the label
-/// (2 ENOENT, 5 EIO, 17 EEXIST, 20 ENOTDIR, 21 EISDIR, 22 EINVAL, 28 ENOSPC, 39 ENOTEMPTY)
-/// and the message as bytes. Paths are absolute within the file system.
-pub mod fs {
-    /// Request: bytes = path. Reply: data[0] = kind (KIND_*), data[1] = size, data[2] = inode,
-    /// data[3] = mtime (seconds).
-    pub const STAT: u64 = 1;
-    /// Request: data[0] = flags (OPEN_*), bytes = path. Reply: data[0] = inode, data[1] = size.
-    pub const OPEN: u64 = 2;
-    /// Request: data[0] = inode, data[1] = offset, data[2] = max bytes. Reply: bytes from data[0].
-    pub const READ: u64 = 3;
-    /// Request: data[0] = inode, data[1] = offset (u64::MAX = append), bytes from data[2].
-    /// Reply: data[0] = bytes written, data[1] = new size.
-    pub const WRITE: u64 = 4;
-    /// Request: data[0] = inode, data[1] = new size.
-    pub const TRUNCATE: u64 = 5;
-    /// Request: bytes = path.
-    pub const MKDIR: u64 = 6;
-    /// Request: data[0] = 1 to remove a directory, bytes = path.
-    pub const UNLINK: u64 = 7;
-    /// Request: bytes = `from\0to`.
-    pub const RENAME: u64 = 8;
-    /// Request: data[0] = first entry index, bytes = path. Reply: data[0] = entries in this
-    /// reply, data[1] = total entries; bytes from data[2] = `kind size name\0` per entry
-    /// (kind `f` or `d`).
-    pub const READDIR: u64 = 9;
-    /// Reply: data[0] = total blocks, data[1] = free blocks, data[2] = block size,
-    /// data[3] = inodes in use, data[4] = inodes total.
-    pub const INFO: u64 = 10;
-    /// Request: data[0] = inode. Reply as STAT.
-    pub const FSTAT: u64 = 11;
-    /// Bulk write: request data[0] = inode, data[1] = offset (u64::MAX = append), data[2] =
-    /// bytes, cap[0] = a Frame holding them. Reply as WRITE. fsd drops its copy of the cap.
-    pub const WRITE_FRAME: u64 = 12;
-    /// Bulk read: request data[0] = inode, data[1] = offset, data[2] = bytes, data[3] = byte
-    /// offset into the frame, cap[0] = a Frame to fill. Reply label 0: data[0] = bytes read
-    /// (short at the end of the file). Whole blocks go from the disk straight into the frame.
-    pub const READ_FRAME: u64 = 13;
-    /// Hard link: bytes = `existing\0new` (files only). The file then has two names and is
-    /// freed when the last one goes.
-    pub const LINK: u64 = 14;
-    pub const KIND_FILE: u64 = 1;
-    pub const KIND_DIR: u64 = 2;
-    pub const OPEN_CREATE: u64 = 1;
-    pub const OPEN_TRUNC: u64 = 2;
-    pub const OPEN_EXCL: u64 = 4;
-    /// Inode numbers of directories carry this bit.
-    pub const FOLDER_INO: u64 = 1 << 62;
+/// The store protocol (`casd`, CasFS proposal Sections 5-9): the node's one storage
+/// interface. Everything stored is a **node**: a stable id, its current content (a
+/// BLAKE3-addressed object), an owner, **tags** that say what it is and how it is treated, and
+/// small **attributes**. A node may have **aliases**, human-readable paths that organise the
+/// store as a tree for people and for `linuxd`; nothing else in the system relies on them.
+/// Services find what they need by tag ([`INSTALLED`], [`FIND`]): `program:gpu installed`.
+///
+/// Errors: the reply label is an errno (2 ENOENT, 5 EIO, 17 EEXIST, 20 ENOTDIR, 21 EISDIR,
+/// 22 EINVAL, 28 ENOSPC, 39 ENOTEMPTY) and the bytes are the message. Lists of strings in
+/// requests and replies are separated by `\n`; pairs by `\0`.
+pub mod store {
+    /// Request bytes: an alias path, `#<node id>` or `@<object digest prefix>`. Reply:
+    /// data[0] = KIND_*, data[1] = id (a folder's carries FOLDER), data[2] = size (a folder:
+    /// its entries), data[3] = modified (ms).
+    pub const RESOLVE: u64 = 1;
+    /// Request: data[0] = id (a folder id with FOLDER). Reply: data[0] = KIND_*, [1] size,
+    /// [2] owner, [3] created, [4] modified, [5] changed (ms), [6] chunk average, [7] flags
+    /// (STAT_DIGEST, STAT_TRUNCATED); bytes from data[8] = 32-byte digest (zeros when
+    /// unknown), then tags `\n`-separated, `\0`, aliases `\n`-separated.
+    pub const STAT: u64 = 2;
+    /// Request: data[0] = flags (CREATE_REPLACE), bytes = tags `\0` alias (alias may be
+    /// empty). Reply: data[0] = node id.
+    pub const CREATE: u64 = 3;
+    /// Request: data[0] = node id, data[1] = OPEN_* flags. Reply: data[0] = handle,
+    /// data[1] = size. Handles pin a node: a node deleted while open stays readable.
+    pub const OPEN: u64 = 4;
+    /// Request: data[0] = handle (or NODE | node id), data[1] = offset, data[2] = max bytes.
+    /// Reply bytes from data[0].
+    pub const READ: u64 = 5;
+    /// Request: data[0] = handle (or NODE | id), data[1] = offset (u64::MAX appends), bytes
+    /// from data[2]. Reply: data[0] = bytes written, data[1] = new size.
+    pub const WRITE: u64 = 6;
+    /// Request: data[0] = handle (or NODE | id), data[1] = offset, data[2] = bytes,
+    /// data[3] = byte offset into the frame, cap[0] = a Frame to fill. Reply: data[0] =
+    /// bytes read (short at the end). casd drops its copy of the cap.
+    pub const READ_FRAME: u64 = 7;
+    /// Request: data[0] = handle (or NODE | id), data[1] = offset (u64::MAX appends),
+    /// data[2] = bytes, cap[0] = a Frame holding them. Reply as WRITE.
+    pub const WRITE_FRAME: u64 = 8;
+    /// Request: data[0] = handle (or NODE | id), data[1] = size.
+    pub const TRUNCATE: u64 = 9;
+    /// Request: data[0] = handle. Everything written so far is durable when it replies.
+    pub const FSYNC: u64 = 10;
+    /// Request: data[0] = handle. Reply: data[0] = size, data[1] = 1 when the digest is
+    /// known; bytes from data[2] = the 32-byte digest. Closing a written handle is a
+    /// durability point.
+    pub const CLOSE: u64 = 11;
+    /// Request: data[0] = node id, bytes = tag. `installed` together with a unique tag
+    /// (`program:`, `manifest:`, ...) moves from the node that held it.
+    pub const TAG: u64 = 12;
+    pub const UNTAG: u64 = 13;
+    /// Request: data[0] = node id, bytes = `key\0value`.
+    pub const SETATTR: u64 = 14;
+    /// Request: data[0] = node id, bytes = key. Reply bytes = value (ENOENT when unset).
+    pub const GETATTR: u64 = 15;
+    /// Request: data[0] = node id, bytes = key.
+    pub const DELATTR: u64 = 16;
+    /// Request: data[0] = node id. Reply bytes = `key\0value\0` pairs.
+    pub const ATTRS: u64 = 17;
+    /// Request: data[0] = 1 when data[1..3] continue a query, data[1] = cursor set,
+    /// data[2] = cursor node, data[3] = max ids; bytes = query (`tag key:* -tag`, empty = all).
+    /// Reply: data[0] = count, data[1] = 1 when there are more, data[2..4] = the next
+    /// cursor, node ids from data[4].
+    pub const FIND: u64 = 18;
+    /// Request bytes = folder path `\0` the name to list after (empty = from the start).
+    /// Reply: data[0] = entries, data[1] = 1 when there are more; bytes from data[2] =
+    /// `kind id size name\0` per entry (kind `d` or `f`).
+    pub const LIST: u64 = 19;
+    /// Request: data[0] = node id, data[1] = 1 to take the alias over from another node,
+    /// bytes = path (missing folders are made). Reply: data[0] = the node that lost it, 0.
+    pub const ALIAS_SET: u64 = 20;
+    /// Request bytes = path. Reply: data[0] = the node it named (the node stays).
+    pub const ALIAS_DEL: u64 = 21;
+    /// Request: data[0] = 1 to replace, bytes = `from\0to` (an alias or a whole folder).
+    /// Reply: data[0] = the node whose alias was replaced, 0.
+    pub const ALIAS_MOVE: u64 = 22;
+    /// Request bytes = path: an explicit folder (kept when empty).
+    pub const MKDIR: u64 = 23;
+    /// Request bytes = path of an empty folder.
+    pub const RMDIR: u64 = 24;
+    /// Request: data[0] = node id. Removes the node with its aliases, tags and history.
+    pub const DELETE: u64 = 25;
+    /// Request: data[0] = node id. Reply bytes = `seq size time writer digest-hex\n` lines.
+    pub const HISTORY: u64 = 26;
+    /// Request: data[0] = node id, data[1] = version seq.
+    pub const RESTORE: u64 = 27;
+    /// Request: data[0] = node id. Reply bytes = the 32-byte content digest (computed when
+    /// not yet known).
+    pub const DIGEST: u64 = 28;
+    /// Request: data[0] = node id. Re-reads and re-hashes the content; EIO on a mismatch.
+    pub const VERIFY: u64 = 29;
+    /// Reply: data[0] generation, [1] metadata pages used, [2] pages total, [3] chunk
+    /// segments used, [4] segments total, [5] segment bytes, [6..11] commits by trigger
+    /// (explicit, sync, quiet, pressure, age), [11] intent-log writes.
+    pub const INFO: u64 = 30;
+    /// Request bytes = a unique tag (`program:gpu`). Reply: data[0] = the node holding it
+    /// with `installed` (ENOENT when none).
+    pub const INSTALLED: u64 = 31;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).
     pub const TICK: u64 = 0x7f00;
+
+    pub const KIND_NODE: u64 = 1;
+    pub const KIND_FOLDER: u64 = 2;
+    /// Folder ids carry this bit wherever node ids and folder ids meet (RESOLVE, LIST).
+    pub const FOLDER: u64 = 1 << 62;
+    /// In a handle word: address the node directly, without a handle (`linuxd`'s fds).
+    pub const NODE: u64 = 1 << 63;
+    pub const CREATE_REPLACE: u64 = 1;
+    pub const OPEN_WRITE: u64 = 1;
+    pub const OPEN_TRUNC: u64 = 2;
+    pub const OPEN_APPEND: u64 = 4;
+    pub const OPEN_SYNC: u64 = 8;
+    pub const STAT_DIGEST: u64 = 1;
+    /// The tags or aliases did not fit in the reply.
+    pub const STAT_TRUNCATED: u64 = 2;
     /// Largest payload per READ/WRITE (three header words).
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
+    /// Most ids per FIND reply.
+    pub const FIND_MAX: usize = super::IPC_DATA_WORDS - 4;
+
+    /// Tag prefixes that name what a node is; together with `installed` each is held by one
+    /// node (casd enforces it, `casfs::pool::UNIQUE_KINDS`).
+    pub const IDENTITY_PREFIXES: &[&str] = &["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:"];
+
+    /// What a file of the boot image or of a package is, by its name in the archive:
+    /// (identity tag prefix, the name after it, the folder its alias goes in). The identity
+    /// tag is how everything finds the file (`program:gpu`, `manifest:gpu`,
+    /// `firmware:gsp-535.113.01.bin`, `cuda:llama.cubin`, `rootfs:nginx-rootfs.tar`,
+    /// `ui:app.wasm`); the alias is only where people see it.
+    pub fn identity(fname: &str) -> (&'static str, &str, &'static str) {
+        if let Some(f) = fname.strip_prefix("fw/") {
+            ("firmware:", f, "/lib/firmware")
+        } else if let Some(f) = fname.strip_prefix("cuda/") {
+            ("cuda:", f, "/lib/cuda")
+        } else if let Some(f) = fname.strip_prefix("ui/") {
+            ("ui:", f, "/lib/ui")
+        } else if let Some(stem) = fname.strip_suffix(".manifest.toml") {
+            ("manifest:", stem, "/etc/manifests")
+        } else if fname.ends_with("-rootfs.tar") {
+            ("rootfs:", fname, "/lib/linux")
+        } else {
+            ("program:", fname, "/bin")
+        }
+    }
 }
 
 /// GPU service protocol (`gpud`, Milestone 5): the node's NVIDIA card.
@@ -794,39 +883,10 @@ pub mod pkg {
     pub const REMOVE: u64 = 4;
     /// Request bytes: `ip:port` of the repository.
     pub const SET_REPO: u64 = 5;
-    /// Request bytes: file name (a program binary or `<name>.manifest.toml`). Reply
-    /// label 0: one Frame cap holding the file, data[0] = length, bytes = package version.
-    /// Label 1: not installed.
-    pub const FILE: u64 = 6;
     /// Reply bytes: repository address and the installed set.
     pub const INFO: u64 = 7;
-    /// Store query: bytes = `ls` (one line per ref then per unaliased object, each
-    /// `digest\tsize\talias\tversion\ttags\tpath`), `refs` (aliased only), `verify` or
-    /// `gc`; data[0] = byte offset into the text. Reply label 0: data[0] = total text
-    /// bytes, bytes from data[1] = a page of it.
-    pub const CAS: u64 = 8;
     /// Reply bytes: `kernel <version>` of the kernel file on the ESP, or `unknown`.
     pub const KERNEL_INFO: u64 = 9;
-    /// Start storing an object in chunks. Request bytes = `alias version tags [path]` (tags
-    /// comma separated; version `-` when there is none; `path` = where to link the object in
-    /// the tree, absolute). Reply label 0: data[0] = transfer id.
-    pub const CAS_PUT_BEGIN: u64 = 10;
-    /// Append to a transfer: data[0] = id, data[1] = bytes, cap[0] = a Frame holding them
-    /// from its start. The object is hashed as it arrives.
-    pub const CAS_PUT_CHUNK: u64 = 11;
-    /// Finish a transfer: data[0] = id. Reply label 0: data[0] = size, data[1] = 1 when the
-    /// object was already in the store, bytes from data[2] = the BLAKE3 digest (hex).
-    pub const CAS_PUT_END: u64 = 12;
-    /// Find an object: bytes = an alias, a tree path or a digest prefix. Reply label 0:
-    /// data[0] = size, bytes from data[1] = `digest\0object-path\0refs\0tree-path` (the
-    /// object path is where it is stored, readable with `fs::READ_FRAME`; the tree path is
-    /// its human name in the file system, or empty).
-    pub const CAS_GET: u64 = 13;
-    /// Drop an unfinished transfer: data[0] = id.
-    pub const CAS_PUT_ABORT: u64 = 14;
-    /// Link an object at a path: bytes = `what\0path` (`what` as for CAS_GET). Reply label
-    /// 0: bytes = digest.
-    pub const CAS_LINK: u64 = 15;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

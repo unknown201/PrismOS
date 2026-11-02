@@ -440,11 +440,16 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   side-effect free until it succeeds, and resumes the thread with `ForeignResume`.
   `EPOLLET` is emulated by reporting an fd only when its readiness bits changed.
 - **Files.** The package's rootfs archive is unpacked into a private RAM tree per process
-  (`/etc/nginx/nginx.conf`, `/www`). The node's **shared file system** (Section 5.7,
-  `fsd`) is mounted at `/data`: `linuxd` routes every path under it (`open`, `stat`,
-  `getdents64`, `mkdir`, `unlink`, `rename`, `truncate`, reads, writes, `sendfile`) to
-  `fsd` over IPC, so a file written with `fs write` on the shell is served by nginx and
-  nginx's access log is readable with `fs cat`, before and after a reboot.
+  (`/etc/nginx/nginx.conf`, `/www`). The node's **store** (Section 5.7, `casd`) is mounted
+  at `/data` by default and wherever the manifest's `mounts` say: a Linux path prefix onto
+  an alias prefix (`"/www=/www"`, `"/data=/ tags=nginx"`) or onto a tag query
+  (`"/www/models=?model"`, read-only, one file per matching node). `linuxd` owns the POSIX
+  view (`user/linuxd/src/remote.rs`): `open`, `stat`, `getdents64`, `mkdir`, `unlink`,
+  `rename`, `truncate`, reads, writes and `sendfile` become store requests by node id;
+  files a Linux program creates are nodes tagged `linux linux:<program>` plus the mount's
+  `tags=`, and `unlink` deletes a node only when linuxd made it and no alias is left. A file
+  written with `store put` on the shell is served by nginx and nginx's access log is
+  readable with `store cat`, before and after a reboot.
 - **Processes and threads** (stage 4e, `user/linuxd/src/process.rs`). A Linux thread is
   another kernel thread of the same `FOREIGN_ABI` process: `clone(CLONE_THREAD)` creates it
   suspended (`ThreadCreate` now also returns the thread's index, the low half of its badge),
@@ -763,7 +768,7 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   (`net`, `fabric`, `procd`, `pkgd`, `svc`); `procd` grants exactly those endpoints in a
   fixed slot layout. The shell is a line editor and launcher that asks `procd` to run the
   line and waits for the process to exit. Finished commands are pruned from `ps`.
-- **The store is the CAS from Section 5.4, and it lives on the shared file system.**
+- **The store is the CAS from Section 5.4, and it lives on the shared file system.** (Stage 3d, superseded on 2026-11-01 by CasFS: Section 5.7.)
   `pkgd`'s object store (`user/pkgd/src/store.rs`) keeps every object as a file named by
   its BLAKE3 digest, `/cas/objects/xx/yyyy...`, written through `/cas/tmp` and renamed into
   place so an object is whole or absent; identical content is stored once. Refs
@@ -887,36 +892,49 @@ tolerated for services whose protocol version matches.
 a writable file system for the store on the boot disk, and `casd`-style digests. The
 ramdisk stays as the fallback image a node boots when the store is unusable.
 
-### 5.7 The shared file system (`fsd`)
+### 5.7 The store (`casd`, CasFS)
 
-Every node has one writable, persistent tree on the `prism-data` GPT partition (32 MiB in
-the image, formatted by `fsd` on first boot), served by `fsd` over the `fs` protocol
-(`prism-abi::fs`): `STAT`, `OPEN` (create/truncate/excl), `READ`/`WRITE` by inode and
-offset, `TRUNCATE`, `MKDIR`, `UNLINK`, `RENAME`, `READDIR`, `INFO`. `fsd` is stateless per
-client (positions live in the caller), so the shell's `fs` command, `procd`-granted
-programs (`services = ["fs"]`) and every Linux process (mounted at `/data` by `linuxd`) see
-the same files.
+Every node keeps everything durable in one store, a CasFS pool (design and measurements:
+`docs/proposals/2026-11-01-casfs.md`) on two GPT partitions that `casd` alone can reach
+(its `blkd` capability is badged for exactly those two): **`prism-meta`** (256 MiB) holds
+two superblocks, the page bitmaps, an intent log and a copy-on-write B+tree of every table;
+**`prism-data`** (the rest of the 8 GiB disk) holds nothing but content-addressed chunks
+(BLAKE3, FastCDC, 512 KiB average by default, `chunk:<avg>` per node) appended into 32 MiB
+segments and deduplicated. A commit writes the changed tree pages, the bitmap, then the
+other superblock, so a crash leaves the previous generation intact; commits follow the
+heuristic of the proposal's Section 6 (close, fsync, a replace and tag changes durable at
+once through the intent log; otherwise 250 ms quiet, 8 MiB dirty, 5 s age).
 
-On disk: 4 KiB blocks, block 0 the superblock (`PRSMFS02`), then the block bitmap, 1024
-inodes of 128 bytes (type, mode, size, mtime, 9 direct, one indirect, one double-indirect
-and one triple-indirect pointer, so a 1.1 GiB model is an ordinary file), then data.
-Directories are arrays of 64-byte entries (inode, type, 56-byte name); a longer name, up
-to 120 bytes (an object's 62-digit digest), sets a bit in the type byte and continues into
-the next entry, so older directories read unchanged. Bulk reads and writes go between the
-disk and the client's frame in runs of whole blocks (`fs::READ_FRAME`/`WRITE_FRAME` over
-`blk::READ_FRAME`/`WRITE_FRAME`, up to 1 MiB per request); dirty blocks are flushed to
-`blkd` before each reply, in the order bitmap, data, inode, directory entry, through a 4 MiB
-block cache. There is no journal, so a crash in the middle of an update can leave an
-unreferenced block or inode (an `fsck` is a follow-up). The partition is the rest of an
-8 GiB sparse disk image and survives `cargo xtask deploy`, which flashes only the first
-130 MiB (partition table and ESP). The file system is per node: `fs` on one node does not
-see the other node's tree, and a program placed on the other node reads that node's
-`/data`. Cluster-wide names come with the CAS/`casd` work in Milestone 5a.
+The unit is the **node**: a stable id, its content, an owner, **tags** and small
+**attributes**. **Aliases** are paths that organise nodes for people and for `linuxd`;
+nothing else depends on them. The system finds what it needs by tag: every file of the boot
+image and of every package is a node with an identity tag (`program:gpu`, `manifest:gpu`,
+`firmware:<f>`, `cuda:<f>`, `rootfs:<f>`, `ui:<f>`, `package:<name>` for an archive; from
+`prism_abi::store::identity`), what it is (`program`, `command`, `service`, `manifest`,
+...), `version:<v>`, its origin (`ramdisk` or `origin:<package>`) and `installed`, which
+casd keeps unique per identity, so installing or falling back is one tag move. `procd`
+spawns `program:<name> installed` and reads `manifest:<name> installed`, `gpud` loads
+`firmware:` and `cuda:` nodes, `webd` serves `ui:` nodes (the ramdisk is the fallback before
+the store is up), `llm` keeps models as `model gguf model:<name>`. History is a tag
+(`history`, `history:<n>`): a node tagged so keeps its previous contents.
 
-**Done 2026-10-31.** On QEMU and on both VMs: `fs mkdir /www`, `fs write /www/hello.html
-...` on the shell, `run nginx`, `GET /data/hello.html` served it and `GET /data/` listed
-the directory (autoindex); `fs cat /access.log` showed nginx's log lines; after a stop and
-start of the VM the files and the log were still there.
+**The interface** is `prism-abi::store`, the only storage protocol, served by `casd` and
+used through `user/prism-store`: `RESOLVE` (a path, `#<id>` or `@<digest prefix>`), `STAT`,
+`CREATE`, `OPEN`/`READ`/`WRITE`/`READ_FRAME`/`WRITE_FRAME`/`TRUNCATE`/`FSYNC`/`CLOSE` (by
+handle, or by `NODE | id`), `TAG`/`UNTAG`, `SETATTR`/`GETATTR`/`DELATTR`/`ATTRS`, `FIND` (tag
+queries `tag key:* -tag`, paged), `INSTALLED`, `LIST`, `ALIAS_SET`/`ALIAS_DEL`/`ALIAS_MOVE`,
+`MKDIR`/`RMDIR`, `DELETE`, `HISTORY`/`RESTORE`, `DIGEST`, `VERIFY`, `INFO`. Programs get it
+with `services = ["store"]`. The shell's `store` command (`ls`, `find`, `stat`, `cat`,
+`put`, `append`, `tag`, `untag`, `attr`, `alias`, `unalias`, `mv`, `rm`, `history`,
+`restore`, `verify`, `info`) replaces the earlier `fs` and `cas` commands; the web
+interface's Files pane is the alias tree and its Tags pane a query over every node.
+`cargo xtask deploy --format` wipes both partitions (`vm/flash.sh --format`); otherwise a
+flash keeps the store.
+
+**History.** Stage 4d (2026-10-31) introduced a per-node file system, `fsd`, with an inode
+format (`PRSMFS02`) on `prism-data`, and stage 3d moved `pkgd`'s object store onto it as
+files under `/cas`. CasFS replaced both on 2026-11-01 (stages C1-C3 of the proposal): `fsd`,
+`pkgd`'s `store.rs` files, `pkg::FILE`, `pkg::CAS_*` and the `fs`/`cas` commands are gone.
 
 ### 5.8 The web interface (`webd` and the `ui` package)
 
@@ -1053,7 +1071,8 @@ near-term milestones.
 | **4a** | Foreign-ABI processes | Kernel syscall and fault redirection to a supervisor endpoint (`REPLY_RETURN/REGISTERS/KILL/PARK`, `ForeignResume`), per-thread fs base; `linuxd` ELF loader, stack/auxv, memory mirror, RAM file system, core syscalls; `procd` runs `abi = "linux"` manifests through `linuxd`; `cargo xtask linux` builds static musl binaries in the package container. | **Done** 2026-10-31: `run hello-linux a b` (static musl C) printed its arguments through the console on QEMU and on VM 124 and exited with its status |
 | **4b** | Sockets | `netd` TCP server sockets (`TCP_LISTEN/ACCEPT/INFO/SHUTDOWN`, graceful close); `linuxd` BSD sockets, `epoll`, `poll`, `eventfd`; parked syscalls resumed from the event thread on readiness. | **Done** 2026-10-31: `run echo-linux` (epoll echo server) echoed two host connections byte for byte and exited on `quit` |
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
-| **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot |
+| **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
+| **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |

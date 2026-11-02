@@ -1,4 +1,0 @@
-[program]
-name = "cas"
-kind = "command"
-services = ["pkgd"]

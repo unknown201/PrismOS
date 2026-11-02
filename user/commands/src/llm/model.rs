@@ -5,37 +5,50 @@ use alloc::string::String;
 use alloc::vec::Vec;
 
 use super::gguf::{self, Gguf, Tensor};
-use super::{cas, fsio};
+use prism_abi::slots;
+use prism_store::{NODE, Store, hex};
 use super::gpu::{Frame, Gpu, Launch};
 use super::http::Stream;
 
 const CHUNK: usize = 32 << 20;
-/// Tags on a model object in the node's store.
-pub const MODEL_TAGS: &str = "model,gguf";
+/// Tags on a model in the node's store (plus `model:<name>`).
+pub const MODEL_TAGS: &str = "model gguf";
+
+/// The store (`casd`).
+pub fn store() -> Store {
+    Store(slots::ARG6)
+}
 
 /// Where the model's bytes come from.
 enum Source {
-    /// An object in the node's store, read from its file: (inode, position).
+    /// A node of the store: (node id, position).
     File(u64, u64),
-    /// The network, stored as an object as it arrives: (stream, store transfer id).
-    Http(Stream, Option<u64>),
+    /// The network, stored as a node as it arrives: (stream, (node id, bytes stored)).
+    Http(Stream, Option<(u64, u64)>),
 }
 
 impl Drop for Source {
     fn drop(&mut self) {
-        // A load that failed half way leaves no half object behind.
-        if let Source::Http(_, Some(id)) = self {
-            cas::put_abort(*id);
+        // A load that failed half way leaves no half model behind.
+        if let Source::Http(_, Some((id, _))) = self {
+            let _ = store().delete(*id);
         }
     }
+}
+
+/// The node of a model by name (`model:<name>`), if the store has it.
+pub fn find_model(name: &str) -> Option<u64> {
+    let s = store();
+    let tag = alloc::format!("model:{name}");
+    s.find(&tag).ok()?.into_iter().find(|&id| s.stat(id).is_ok_and(|st| st.size > 0))
 }
 
 impl Source {
     /// Fill the staging frame from `off` with up to `max` bytes; 0 at the end.
     fn read_into(&mut self, frame: &Frame, off: usize, max: usize) -> Result<usize, String> {
         match self {
-            Source::File(ino, pos) => {
-                let n = fsio::read_frame(*ino, *pos, max, frame.cap, off)?;
+            Source::File(id, pos) => {
+                let n = store().read_frame(NODE | *id, *pos, max, frame.cap, off).map_err(|e| e.msg)?;
                 *pos += n as u64;
                 Ok(n)
             }
@@ -45,25 +58,21 @@ impl Source {
 
     /// A whole chunk is complete: the HTTP source appends it to the object being stored.
     fn chunk_done(&mut self, frame: &Frame, len: usize) -> Result<(), String> {
-        if let Source::Http(_, Some(id)) = self {
-            cas::put_chunk(*id, frame.cap, len)?;
+        if let Source::Http(_, Some((id, done))) = self {
+            store().write_frame(NODE | *id, *done, len, frame.cap).map_err(|e| e.msg)?;
+            *done += len as u64;
         }
         Ok(())
     }
 
-    /// The whole model arrived: the object takes its digest's name and the ref `name`.
+    /// The whole model arrived: it stays in the store as node `id`.
     fn finish(mut self, name: &str, note: &mut dyn FnMut(String)) {
-        if let Source::Http(_, id) = &mut self
-            && let Some(id) = id.take()
+        if let Source::Http(_, slot) = &mut self
+            && let Some((id, size)) = slot.take()
         {
-            match cas::put_end(id) {
-                Ok((digest, size, dup)) => note(alloc::format!(
-                    "stored as {name}: object blake3:{}.. ({} MiB) tagged {MODEL_TAGS}{}",
-                    &digest[..16],
-                    size >> 20,
-                    if dup { ", already in the store" } else { "" }
-                )),
-                Err(e) => note(alloc::format!("not stored: {e}")),
+            match store().digest(id) {
+                Ok(d) => note(alloc::format!("stored as {name}: node #{id}, blake3:{}.. ({} MiB) tagged {MODEL_TAGS} model:{name}", &hex(&d)[..16], size >> 20)),
+                Err(e) => note(alloc::format!("stored as node #{id}, digest unavailable: {e}")),
             }
         }
     }
@@ -77,18 +86,19 @@ pub fn cache_name(source: &str) -> &str {
 /// Open the model: the store when it holds the object, else the network (stored on the way).
 fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, String> {
     let name = cache_name(source);
-    if let Some((digest, size, path)) = cas::get(name)
-        && size > 0
-    {
-        note(alloc::format!("{name}: {} MiB in the store (blake3:{}..)", size >> 20, &digest[..16]));
-        return Ok(Source::File(fsio::open(&path, false)?, 0));
+    if let Some(id) = find_model(name) {
+        let st = store().stat(id).map_err(|e| e.msg)?;
+        let digest = st.digest.map(|d| hex(&d)).unwrap_or_default();
+        note(alloc::format!("{name}: {} MiB in the store (node #{id}, blake3:{}..)", st.size >> 20, &digest[..16.min(digest.len())]));
+        return Ok(Source::File(id, 0));
     }
     if !source.starts_with("http://") {
         return Err(alloc::format!("{name} is not in the store and {source} is not a URL"));
     }
     let s = Stream::get(source)?;
-    let id = match cas::put_begin(name, MODEL_TAGS) {
-        Ok(id) => Some(id),
+    let tag = alloc::format!("model:{name}");
+    let id = match store().create(&["model", "gguf", &tag], Some(&alloc::format!("/models/{name}")), true) {
+        Ok(id) => Some((id, 0)),
         Err(e) => {
             note(alloc::format!("not storing ({e})"));
             None

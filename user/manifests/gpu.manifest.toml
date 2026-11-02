@@ -1,5 +1,5 @@
 [program]
 name = "gpu"
 kind = "command"
-services = ["gpu", "fs"]
+services = ["gpu", "store"]
 requires = ["gpu"]

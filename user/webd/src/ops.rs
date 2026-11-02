@@ -5,11 +5,20 @@
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, fabric, fs, pkg, procd, slots};
-use prism_rt::{cap, ipc, mem};
+use prism_abi::{CapSlot, Rights, fabric, pkg, procd, slots};
+use prism_rt::{cap, ipc};
+use prism_store::{Entry, Store, hex};
 
 use crate::http::OP_TEXT;
-use crate::{BIT_EXIT, FABRIC, FSD, PKGD, PROCD, SHARED, SVC, Session};
+use crate::{BIT_EXIT, FABRIC, PKGD, PROCD, SHARED, STORE, SVC, Session};
+
+fn st() -> Store {
+    Store(STORE)
+}
+
+fn se(e: prism_store::Error) -> String {
+    e.msg
+}
 
 type Frames = Vec<(u8, Vec<u8>)>;
 
@@ -90,23 +99,11 @@ fn procd_for(node: &str) -> Option<(CapSlot, bool)> {
     r.caps().first().map(|&c| (c, true))
 }
 
-/// A file of an installed package, from pkgd.
+/// A file of the web interface by its boot-image name (`ui/app.wasm`): the store's
+/// installed `ui:<file>` node, which a `ui` package may have replaced.
 pub fn package_file(name: &str) -> Option<Vec<u8>> {
-    let r = ipc::Message::new(pkg::FILE).bytes(name.as_bytes()).call(PKGD).ok()?;
-    if r.label() != 0 {
-        return None;
-    }
-    let &frame = r.caps().first()?;
-    let len = r.word(0) as usize;
-    let pages = (len as u64).div_ceil(4096).max(1);
-    let out = mem::map_frame(frame, pages, Rights::READ).ok().map(|va| {
-        // SAFETY: pages read-only pages mapped at va holding len bytes.
-        let d = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
-        let _ = mem::unmap_from(0, va, pages);
-        d
-    });
-    let _ = cap::delete(frame);
-    out
+    let (prefix, rest, _) = prism_store::identity(name);
+    st().installed_bytes(&alloc::format!("{prefix}{rest}")).ok().flatten()
 }
 
 fn reply(id: &str, kind: &str, payload: &str) -> Frames {
@@ -125,15 +122,17 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "nodes" => Ok(("rows", node_rows())),
         "pkgs" => text_call(ipc::Message::new(pkg::LIST), PKGD).map(|t| ("rows", tsv(&t))),
         "services" => text_call(ipc::Message::new(prism_abi::svc::LIST), SVC).map(|t| ("rows", tsv(&t))),
-        "cas" => cas_rows().map(|s| ("rows", s)),
+        "find" => find_rows(rest).map(|s| ("rows", s)),
+        "tag" => tag_op(rest, true).map(|_| ("ok", String::new())),
+        "untag" => tag_op(rest, false).map(|_| ("ok", String::new())),
         "ls" => ls(rest).map(|s| ("rows", s)),
         "cat" => cat(rest).map(|s| ("ok", s)),
         "fsinfo" => fsinfo().map(|s| ("ok", s)),
         "kill" => kill(rest).map(|_| ("ok", String::new())),
         "pkg" => pkg_op(rest).map(|t| ("ok", t)),
-        "mkdir" => text_call(ipc::Message::new(fs::MKDIR).bytes(rest.as_bytes()), FSD).map(|_| ("ok", String::new())),
-        "rm" => text_call(ipc::Message::new(fs::UNLINK).word(0).bytes(rest.as_bytes()), FSD).map(|_| ("ok", String::new())),
-        "rmdir" => text_call(ipc::Message::new(fs::UNLINK).word(1).bytes(rest.as_bytes()), FSD).map(|_| ("ok", String::new())),
+        "mkdir" => st().mkdir(rest).map(|_| ("ok", String::new())).map_err(se),
+        "rm" => remove(rest).map(|_| ("ok", String::new())),
+        "rmdir" => st().rmdir(rest).map(|_| ("ok", String::new())).map_err(se),
         "write" => write(rest).map(|_| ("ok", String::new())),
         "whoami" => Ok(("ok", self_node())),
         _ => Err(alloc::format!("unknown op {op}")),
@@ -285,86 +284,73 @@ fn node_rows() -> String {
     out
 }
 
-/// Objects of the store: digest, size, refs.
-fn cas_rows() -> Result<String, String> {
-    let mut text = String::new();
-    loop {
-        let r = ipc::Message::new(pkg::CAS).word(text.len() as u64).bytes(b"ls").call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
-        if r.label() != 0 {
-            return Err(errtext(&r));
-        }
-        let total = r.word(0) as usize;
-        let mut b = [0u8; 936];
-        let n = r.bytes_at(1, &mut b);
-        text.push_str(&String::from_utf8_lossy(&b[..n]));
-        if n == 0 || text.len() >= total {
-            break;
-        }
-    }
-    // alias, size, tags, version, path, digest
+/// The row of one node: id, size, name (its alias, or `#id`), tags (comma separated),
+/// version, digest.
+fn node_row(s: &Store, id: u64) -> Option<String> {
+    let stat = s.stat(id).ok()?;
+    let name = stat.aliases.first().cloned().unwrap_or_else(|| alloc::format!("#{id}"));
+    let tags: Vec<&str> = stat.tags.iter().map(|t| t.as_str()).filter(|t| !t.starts_with("version:")).collect();
+    Some(alloc::format!(
+        "{id}\t{}\t{name}\t{}\t{}\t{}\n",
+        stat.size,
+        tags.join(","),
+        stat.tag_value("version").unwrap_or(""),
+        stat.digest.map(|d| hex(&d)).unwrap_or_default()
+    ))
+}
+
+/// Nodes matching a tag query (empty = all), as rows (see `node_row`).
+fn find_rows(query: &str) -> Result<String, String> {
+    let s = st();
     let mut out = String::new();
-    for line in text.lines() {
-        let f: Vec<&str> = line.split('\t').collect();
-        if f.len() >= 6 {
-            out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{}\t{}\n", f[2], f[1], f[4], f[3], f[5], f[0]));
+    for id in s.find(query.trim()).map_err(se)? {
+        if let Some(r) = node_row(&s, id) {
+            out.push_str(&r);
         }
     }
     Ok(out)
 }
 
-/// Directory entries: kind (d/f), size, name.
+/// "id\ttag"
+fn tag_op(rest: &str, add: bool) -> Result<(), String> {
+    let (id, tag) = rest.split_once('\t').ok_or("expected id and tag")?;
+    let id: u64 = id.trim().trim_start_matches('#').parse().map_err(|_| "bad node id")?;
+    if add { st().tag(id, tag.trim()) } else { st().untag(id, tag.trim()) }.map_err(se)
+}
+
+/// Deletes the node at a path (its content, tags and every alias).
+fn remove(path: &str) -> Result<(), String> {
+    let s = st();
+    let id = s.node(path).map_err(se)?;
+    s.delete(id).map_err(se)
+}
+
+/// Folder entries: kind (d/f), size, name, node id, tags.
 fn ls(path: &str) -> Result<String, String> {
     let path = if path.is_empty() { "/" } else { path };
+    let s = st();
     let mut out = String::new();
-    let mut start = 0u64;
-    loop {
-        let r = ipc::Message::new(fs::READDIR).word(start).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-        if r.label() != 0 {
-            return Err(errtext(&r));
-        }
-        let (n, total) = (r.word(0), r.word(1));
-        let mut b = [0u8; 936];
-        let k = r.bytes_at(2, &mut b);
-        for e in b[..k].split(|&c| c == 0).filter(|e| !e.is_empty()) {
-            let t = String::from_utf8_lossy(e).into_owned();
-            let mut it = t.splitn(3, ' ');
-            let (kind, size, name) = (it.next().unwrap_or("f"), it.next().unwrap_or("0"), it.next().unwrap_or(""));
-            out.push_str(&alloc::format!("{kind}\t{size}\t{name}\n"));
-        }
-        start += n;
-        if n == 0 || start >= total {
-            break;
-        }
+    for e in s.list(path).map_err(se)? {
+        let tags = if e.folder { String::new() } else { s.stat(e.id).map(|st| st.tags.join(",")).unwrap_or_default() };
+        out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{tags}\n", if e.folder { 'd' } else { 'f' }, e.size, e.name, if e.folder { 0 } else { e.id }));
     }
     Ok(out)
 }
 
-/// The first 256 KiB of a file as text.
-fn cat(path: &str) -> Result<String, String> {
-    let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
-    }
-    let (ino, size) = (r.word(0), (r.word(1) as usize).min(256 << 10));
-    let mut data = Vec::with_capacity(size);
-    let mut buf = [0u8; fs::MAX_BYTES];
-    while data.len() < size {
-        let r = ipc::Message::new(fs::READ).word(ino).word(data.len() as u64).word(fs::MAX_BYTES as u64).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-        if r.label() != 0 {
-            return Err(errtext(&r));
-        }
-        let n = r.bytes_at(0, &mut buf);
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n]);
-    }
+/// The first 256 KiB of a node (by path, `#id` or `@digest`) as text.
+fn cat(target: &str) -> Result<String, String> {
+    let s = st();
+    let id = s.node(target).map_err(se)?;
+    let mut data = alloc::vec![0u8; (s.resolve(target).map_err(se)?.size as usize).min(256 << 10)];
+    let n = s.read(prism_store::NODE | id, 0, &mut data).map_err(se)?;
+    data.truncate(n);
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
 
+/// Pool totals: generation, metadata pages used/total, segments used/total, segment bytes.
 fn fsinfo() -> Result<String, String> {
-    let r = ipc::Message::new(fs::INFO).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-    Ok(alloc::format!("{}\t{}\t{}\t{}\t{}", r.word(0), r.word(1), r.word(2), r.word(3), r.word(4)))
+    let i = st().info().map_err(se)?;
+    Ok(alloc::format!("{}\t{}\t{}\t{}\t{}\t{}", i[0], i[1], i[2], i[3], i[4], i[5]))
 }
 
 /// "node\tpid"
@@ -392,20 +378,10 @@ fn pkg_op(rest: &str) -> Result<String, String> {
     text_call(ipc::Message::new(label).bytes(name.trim().as_bytes()), PKGD)
 }
 
-/// "path\ttext": replace a file's contents.
+/// "path\ttext": replace a file's contents (a new node when there is none).
 fn write(rest: &str) -> Result<(), String> {
     let (path, text) = rest.split_once('\t').ok_or("expected path and text")?;
-    let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
-    }
-    let ino = r.word(0);
-    let mut off = 0u64;
-    for chunk in text.as_bytes().chunks(fs::MAX_BYTES) {
-        text_call(ipc::Message::new(fs::WRITE).word(ino).word(off).bytes(chunk), FSD)?;
-        off += chunk.len() as u64;
-    }
-    Ok(())
+    st().write_path(path, &[], text.as_bytes()).map(|_| ()).map_err(se)
 }
 
 // --- access ----------------------------------------------------------------------------------------
@@ -418,22 +394,7 @@ pub fn read_file_small(path: &str) -> Option<Vec<u8>> {
 }
 
 fn read_small(path: &str) -> Option<Vec<u8>> {
-    let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).ok()?;
-    if r.label() != 0 {
-        return None;
-    }
-    let (ino, size) = (r.word(0), (r.word(1) as usize).min(16384));
-    let mut data = Vec::with_capacity(size);
-    let mut buf = [0u8; fs::MAX_BYTES];
-    while data.len() < size {
-        let r = ipc::Message::new(fs::READ).word(ino).word(data.len() as u64).word(fs::MAX_BYTES as u64).call(FSD).ok()?;
-        let n = r.bytes_at(0, &mut buf);
-        if n == 0 {
-            break;
-        }
-        data.extend_from_slice(&buf[..n]);
-    }
-    Some(data)
+    st().read_path(path).ok().flatten()
 }
 
 /// The BLAKE3 hex of the token the operator set, if any (`web token <secret>`).
@@ -461,68 +422,61 @@ pub fn authorized(cookie: Option<&str>) -> bool {
 
 // --- transfers ---------------------------------------------------------------------------------------
 
-/// Open a file for download: (inode, size, name).
-pub fn open_file(path: &str) -> Result<(u64, u64, String), String> {
-    if path.is_empty() {
+/// Open a node for download (by path, `#id` or `@digest`): (node id, size, file name).
+pub fn open_file(target: &str) -> Result<(u64, u64, String), String> {
+    if target.is_empty() {
         return Err(String::from("no path"));
     }
-    let r = ipc::Message::new(fs::OPEN).word(0).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
-    }
-    let name = path.rsplit('/').next().unwrap_or(path).to_string();
-    Ok((r.word(0), r.word(1), name))
+    let s = st();
+    let r = s.resolve(target).map_err(se)?;
+    let Entry::Node(id) = r.entry else { return Err(String::from("is a folder")) };
+    let name = match target.rsplit('/').next() {
+        Some(n) if target.starts_with('/') && !n.is_empty() => n.to_string(),
+        _ => s.stat(id).ok().and_then(|st| st.aliases.first().and_then(|a| a.rsplit('/').next()).map(String::from)).unwrap_or_else(|| alloc::format!("node-{id}.bin")),
+    };
+    Ok((id, r.size, name))
 }
 
-/// Open a store object (by ref name or digest prefix) for download: (inode, size, name).
+/// A node by id or digest prefix, for download.
 pub fn open_object(id: &str) -> Result<(u64, u64, String), String> {
-    let r = ipc::Message::new(pkg::CAS_GET).bytes(id.as_bytes()).call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
-    }
-    let mut b = [0u8; 400];
-    let n = r.bytes_at(1, &mut b);
-    let mut parts = b[..n].split(|&c| c == 0);
-    let digest = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
-    let path = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
-    let refs = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
-    let tree = String::from_utf8_lossy(parts.next().unwrap_or(b"")).into_owned();
-    // Named after its place in the tree, else its first alias, else its digest.
-    let name = tree
-        .rsplit('/')
-        .next()
-        .filter(|n| !n.is_empty())
-        .map(String::from)
-        .or_else(|| refs.split_whitespace().next().map(|r| r.split('@').next().unwrap_or(r).rsplit('/').next().unwrap_or(r).to_string()).filter(|n| !n.is_empty()))
-        .unwrap_or_else(|| alloc::format!("{}.bin", &digest[..16.min(digest.len())]));
-    let (ino, size, _) = open_file(&path)?;
-    Ok((ino, size, name))
+    let t = if id.starts_with('#') || id.starts_with('@') || id.starts_with('/') { String::from(id) } else { alloc::format!("@{id}") };
+    open_file(&t)
 }
 
-/// Create (or truncate) a file for upload; the inode.
+/// The node an upload to `path` writes: the one there (emptied), or a new one.
 pub fn create_file(path: &str) -> Result<u64, String> {
     if path.is_empty() || !path.starts_with('/') {
         return Err(String::from("expected an absolute path"));
     }
-    let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
+    let s = st();
+    match s.resolve(path) {
+        Ok(r) => match r.entry {
+            Entry::Node(id) => s.truncate(prism_store::NODE | id, 0).map(|_| id).map_err(se),
+            Entry::Folder(_) => Err(String::from("is a folder")),
+        },
+        Err(e) if e.not_found() => s.create(&[], Some(path), false).map_err(se),
+        Err(e) => Err(se(e)),
     }
-    Ok(r.word(0))
 }
 
-/// Start a streamed object in the store; the transfer id.
+/// A new tagged node for an upload into the store; filed under /models for models, else
+/// /objects (the alias is only for people).
 pub fn begin_object(name: &str, tags: &str) -> Result<u64, String> {
     if name.is_empty() {
         return Err(String::from("expected a name"));
     }
-    let tags = if tags.is_empty() { "file" } else { tags };
-    // Uploads land in the tree too: models under /models, anything else under /objects.
-    let dir = if tags.split(',').any(|t| t == "model") { "/models" } else { "/objects" };
-    let s = alloc::format!("{name} - {tags} {dir}/{name}");
-    let r = ipc::Message::new(pkg::CAS_PUT_BEGIN).bytes(s.as_bytes()).call(PKGD).map_err(|e| alloc::format!("{e:?}"))?;
-    if r.label() != 0 {
-        return Err(errtext(&r));
-    }
-    Ok(r.word(0))
+    let tags: Vec<&str> = tags.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
+    let tags = if tags.is_empty() { alloc::vec!["file"] } else { tags };
+    let dir = if tags.contains(&"model") { "/models" } else { "/objects" };
+    st().create(&tags, Some(&alloc::format!("{dir}/{name}")), true).map_err(se)
+}
+
+/// The digest of a finished upload, hex.
+pub fn digest_of(id: u64) -> String {
+    st().digest(id).map(|d| hex(&d)).unwrap_or_default()
+}
+
+/// Drops the node of an upload that did not complete.
+pub fn discard(id: u64) {
+    let _ = st().delete(id);
 }

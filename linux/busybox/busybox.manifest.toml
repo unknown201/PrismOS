@@ -10,5 +10,7 @@ name = "busybox"
 binary = "busybox"
 args = "sh /test/pipeline.sh"
 rootfs = "busybox-rootfs.tar"
+# The store at /data, and every model (a tag query) at /models.
+mounts = ["/data=/", "/models=?model"]
 latency_class = "interactive"
 trace = false

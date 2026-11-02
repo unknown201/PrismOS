@@ -1,4 +1,0 @@
-[program]
-name = "fs"
-kind = "command"
-services = ["fs"]

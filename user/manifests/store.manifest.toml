@@ -1,0 +1,4 @@
+[program]
+name = "store"
+kind = "command"
+services = ["store"]

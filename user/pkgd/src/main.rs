@@ -2,8 +2,9 @@
 //!
 //! Fetches `index.txt` and package archives from the repository over HTTP (TCP through
 //! `netd`), verifies each archive's BLAKE3 digest against the index before unpacking,
-//! keeps the installed set in memory, and hands files (program binaries, manifests) to
-//! `procd` as frames. The store is RAM-only until `blkd` lands in stage 3c.
+//! and records every package and every file in it as nodes of the node's store (`casd`,
+//! `store.rs`), where `procd`, `gpud` and `webd` find what is installed by tag. The boot
+//! image's files are seeded into the store the same way at boot.
 //!
 //! Index format (one package per line): `name version kind file size blake3hex`.
 
@@ -219,7 +220,8 @@ struct State {
     index: Vec<IndexEntry>,
     installed: Vec<Installed>,
     ntf: CapSlot,
-    store: Option<store::Store>,
+    /// The store answered at boot (installs persist).
+    stored: bool,
     /// The build id of the ramdisk (`build.txt`): its programs count as installed at
     /// version `0.1.0-<build>`.
     ramdisk_build: String,
@@ -231,10 +233,10 @@ static STATE: Mutex<State> = Mutex::new(State {
     installed: Vec::new(),
     ramdisk_build: String::new(),
     ntf: 0,
-    store: None,
+    stored: false,
 });
 
-/// The object store, on the shared file system (`store.rs`).
+/// Packages as nodes of the store (`store.rs`).
 mod store;
 
 /// Unpack an archive into (file name, bytes) pairs, skipping package.toml.
@@ -451,37 +453,35 @@ fn apply(e: &IndexEntry, data: Vec<u8>, digest: &str) -> Result<String, String> 
         let kernel = files.iter().find(|(f, _)| f == "kernel-x86_64").map(|(_, d)| d.clone()).ok_or("kernel package has no kernel-x86_64")?;
         let (slot, clusters) = esp::write_kernel(&kernel)?;
         dprintln!("pkgd: kernel {} written to the ESP ({} bytes, {clusters} sectors, slot {slot} bytes); reboot to run it", e.version, kernel.len());
-        let mut st = STATE.lock();
-        if let Some(store) = st.store.as_mut() {
-            let _ = store.put(&store::package_ref(&e.name), &e.version, &e.kind, digest, &data, &alloc::format!("/pkg/{}.tar", e.name));
+        if let Err(err) = store::put_package(&e.name, &e.version, &e.kind, digest, &data) {
+            dprintln!("pkgd: kernel package not stored: {err}");
         }
+        let mut st = STATE.lock();
         st.installed.retain(|i| i.name != name);
         st.installed.push(Installed { name: e.name.clone(), version: e.version.clone(), kind: e.kind.clone(), digest: String::from(digest), files: Vec::new() });
         return Ok(alloc::format!("{} {} {} (written to the ESP; `svc reboot` to boot it)", e.name, e.version, digest));
     }
-    let mut st = STATE.lock();
-    let persisted = match st.store.as_mut() {
-        Some(store) => match store.put(&store::package_ref(name), &e.version, &e.kind, digest, &data, &alloc::format!("/pkg/{name}.tar")) {
+    // The archive and each of its files are nodes, the files at their place in the tree
+    // and found by their identity tag (`program:gpu installed`).
+    let persisted = if !STATE.lock().stored {
+        "RAM only (no store)"
+    } else {
+        match store::put_package(name, &e.version, &e.kind, digest, &data) {
             Ok(dup) => {
-                // The package's files are objects too, at their place in the tree
-                // (`/bin/gpu`, `/etc/manifests/gpu.manifest.toml`), so the store shows
-                // what the node runs, not just archives.
                 for (fname, bytes) in &files {
-                    let alias = store::file_alias(fname);
-                    let d = hex(blake3::hash(bytes).as_bytes());
-                    if let Err(err) = store.put(&alias, &e.version, &alloc::format!("{},package:{name}", e.kind), &d, bytes, &alloc::format!("/{alias}")) {
-                        dprintln!("pkgd: {alias}: not stored: {err}");
+                    if let Err(err) = store::put_file(name, &e.version, &e.kind, fname, bytes) {
+                        dprintln!("pkgd: {fname}: not stored: {err}");
                     }
                 }
-                if dup { "object already in the store, ref updated" } else { "stored" }
+                if dup { "already installed in the store" } else { "stored" }
             }
             Err(err) => {
                 dprintln!("pkgd: {}: not persisted: {err}", e.name);
                 "RAM only"
             }
-        },
-        None => "RAM only (no store)",
+        }
     };
+    let mut st = STATE.lock();
     st.installed.retain(|i| i.name != name);
     st.installed.push(Installed {
         name: e.name.clone(),
@@ -646,43 +646,38 @@ fn main(_arg: u64) {
         let _ = ipc::Message::new(prism_abi::fabric::REGISTER).bytes(b"pkgd").cap(send_side).call(FABRIC);
     }
     // Persistent store: load what survived the last boot.
-    match store::Store::open() {
-        Ok((mut st, records)) => {
+    match store::restore() {
+        Ok(records) => {
             let mut s = STATE.lock();
+            s.stored = true;
             for r in records {
                 let files = unpack(&r.archive);
                 dprintln!("pkgd: restored {} {} ({} files) from the store", r.name, r.version, files.len());
-                s.installed.push(Installed {
-                    name: r.name,
-                    version: r.version,
-                    kind: r.kind,
-                    digest: r.digest,
-                    files,
-                });
+                s.installed.push(Installed { name: r.name, version: r.version, kind: r.kind, digest: r.digest, files });
             }
-            // The boot image's own files are objects too (tagged `ramdisk`): the store is
-            // the node's whole picture, not just what was installed later.
+            let build = s.ramdisk_build.clone();
+            drop(s);
+            // The boot image's own files are nodes too (tagged `ramdisk`): the store is the
+            // node's whole picture, not just what was installed later.
             if let Ok((_, frames)) = mem::frame_info(slots::RAMDISK)
                 && let Ok(va) = mem::map_frame(slots::RAMDISK, frames, Rights::READ)
             {
                 // SAFETY: frames pages mapped read-only.
                 let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) };
-                let build = s.ramdisk_build.clone();
-                match st.seed_ramdisk(&prism_tar::Archive::new(rd), &build) {
+                match store::seed_ramdisk(&prism_tar::Archive::new(rd), &build) {
                     Ok((0, _)) => {}
                     Ok((n, bytes)) => dprintln!("pkgd: {n} ramdisk file(s) ({} KiB) added to the store", bytes >> 10),
                     Err(e) => dprintln!("pkgd: ramdisk not added to the store: {e}"),
                 }
                 let _ = mem::unmap_from(0, va, frames);
             }
-            // Objects nothing refers to any more (previous ramdisk builds) go.
-            match st.gc() {
+            // Copies nothing uses any more (previous ramdisk builds, old versions) go.
+            match store::gc() {
                 Ok((0, _)) => {}
-                Ok((n, bytes)) => dprintln!("pkgd: {n} unreferenced object(s) ({} KiB) dropped", bytes >> 10),
+                Ok((n, bytes)) => dprintln!("pkgd: {n} superseded node(s) ({} KiB) dropped", bytes >> 10),
                 Err(e) => dprintln!("pkgd: gc: {e}"),
             }
-            dprintln!("pkgd: store: {}, {} package(s) installed", st.summary(), s.installed.len());
-            s.store = Some(st);
+            dprintln!("pkgd: store: {}, {} package(s) installed", store::summary(), STATE.lock().installed.len());
         }
         Err(e) => dprintln!("pkgd: no persistent store ({e}); installs are RAM only"),
     }
@@ -713,13 +708,14 @@ fn serve(ep: CapSlot) -> ! {
             pkg::REMOVE => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                let removed = store::remove_package(name).unwrap_or_else(|e| {
+                    dprintln!("pkgd: remove {name}: {e}");
+                    false
+                });
                 let mut st = STATE.lock();
                 let before = st.installed.len();
                 st.installed.retain(|i| i.name != name);
-                if let Some(store) = st.store.as_mut() {
-                    let _ = store.remove_package(name);
-                }
-                if st.installed.len() < before { ipc::Message::new(0) } else { ipc::Message::new(1).bytes(b"not installed") }
+                if st.installed.len() < before || removed { ipc::Message::new(0) } else { ipc::Message::new(1).bytes(b"not installed") }
             }
             pkg::SET_REPO => {
                 let n = msg.bytes_at(0, &mut scratch);
@@ -729,132 +725,6 @@ fn serve(ep: CapSlot) -> ! {
                         ipc::Message::new(0)
                     }
                     None => ipc::Message::new(1).bytes(b"expected ip[:port]"),
-                }
-            }
-            pkg::FILE => {
-                let n = msg.bytes_at(0, &mut scratch);
-                let fname = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
-                let found = {
-                    let st = STATE.lock();
-                    st.installed
-                        .iter()
-                        .find_map(|i| i.files.iter().find(|(f, _)| f == fname).map(|(_, d)| (d.clone(), i.version.clone())))
-                };
-                match found {
-                    Some((data, version)) => {
-                        let pages = (data.len() as u64).div_ceil(4096).max(1);
-                        match mem::alloc_mapped(pages) {
-                            Ok((frame, va)) => {
-                                // SAFETY: pages writable pages mapped at va.
-                                unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), va as *mut u8, data.len()) };
-                                let _ = mem::unmap_from(0, va, pages);
-                                // The cap is transferred by copy; drop ours after the reply.
-                                ipc::Message::new(0).word(data.len() as u64).bytes(version.as_bytes()).cap(frame)
-                            }
-                            Err(e) => ipc::Message::new(1).bytes(alloc::format!("{e:?}").as_bytes()),
-                        }
-                    }
-                    None => ipc::Message::new(1),
-                }
-            }
-            pkg::CAS => {
-                let off = msg.word(0) as usize;
-                let n = msg.bytes_at(1, &mut scratch);
-                let sub = core::str::from_utf8(&scratch[..n]).unwrap_or("ls").trim();
-                let st = STATE.lock();
-                let text: Result<String, String> = match st.store.as_ref() {
-                    None => Err(String::from("no store")),
-                    Some(store) => match sub {
-                        "ls" => store.listing(false),
-                        "refs" => store.listing(true),
-                        "gc" => store.gc().map(|(n, bytes)| alloc::format!("{n} object(s) dropped, {} KiB freed\n", bytes >> 10)),
-                        "verify" => store.verify().map(|(ok, bad)| {
-                            let mut t = alloc::format!("{ok} object(s) verified\n");
-                            for b in bad {
-                                t.push_str(&alloc::format!("CORRUPT {b}\n"));
-                            }
-                            t
-                        }),
-                        _ => Err(alloc::format!("unknown query {sub}")),
-                    },
-                };
-                drop(st);
-                match text {
-                    Ok(t) => {
-                        let b = t.as_bytes();
-                        let (s, e) = (off.min(b.len()), (off + 896).min(b.len()));
-                        ipc::Message::new(0).word(b.len() as u64).bytes(&b[s..e])
-                    }
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
-                }
-            }
-            pkg::CAS_PUT_BEGIN => {
-                let n = msg.bytes_at(0, &mut scratch);
-                let text = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
-                let mut it = text.split_whitespace();
-                let (name, version, tags, path) = (it.next().unwrap_or(""), it.next().unwrap_or("-"), it.next().unwrap_or("other"), it.next().unwrap_or(""));
-                let r = match STATE.lock().store.as_mut() {
-                    Some(store) if !name.is_empty() => store.put_begin(name, version, tags, path),
-                    Some(_) => Err(String::from("no name")),
-                    None => Err(String::from("no store")),
-                };
-                match r {
-                    Ok(id) => ipc::Message::new(0).word(id),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
-                }
-            }
-            pkg::CAS_PUT_CHUNK => {
-                let (id, len) = (msg.word(0), msg.word(1) as usize);
-                let r = match (msg.caps().first().copied(), STATE.lock().store.as_mut()) {
-                    (Some(frame), Some(store)) => {
-                        let r = store.put_chunk(id, frame, len);
-                        let _ = cap::delete(frame);
-                        r
-                    }
-                    (None, _) => Err(String::from("no frame")),
-                    (_, None) => Err(String::from("no store")),
-                };
-                match r {
-                    Ok(()) => ipc::Message::new(0),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
-                }
-            }
-            pkg::CAS_PUT_END => {
-                let r = match STATE.lock().store.as_mut() {
-                    Some(store) => store.put_end(msg.word(0)),
-                    None => Err(String::from("no store")),
-                };
-                match r {
-                    Ok((digest, size, deduped)) => ipc::Message::new(0).word(size).word(deduped as u64).bytes(digest.as_bytes()),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
-                }
-            }
-            pkg::CAS_PUT_ABORT => {
-                if let Some(store) = STATE.lock().store.as_mut() {
-                    store.put_abort(msg.word(0));
-                }
-                ipc::Message::new(0)
-            }
-            pkg::CAS_GET => {
-                let n = msg.bytes_at(0, &mut scratch);
-                let what = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
-                let found = STATE.lock().store.as_ref().and_then(|store| store.get(&what));
-                match found {
-                    Some((digest, size, path, refs, tree)) => ipc::Message::new(0).word(size).bytes(alloc::format!("{digest}\0{path}\0{refs}\0{tree}").as_bytes()),
-                    None => ipc::Message::new(1).bytes(alloc::format!("{what}: no such object").as_bytes()),
-                }
-            }
-            pkg::CAS_LINK => {
-                let n = msg.bytes_at(0, &mut scratch);
-                let text = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or(""));
-                let (what, path) = text.split_once('\0').unwrap_or((&text, ""));
-                let r = match STATE.lock().store.as_mut() {
-                    Some(store) => store.link(what, path),
-                    None => Err(String::from("no store")),
-                };
-                match r {
-                    Ok(digest) => ipc::Message::new(0).bytes(digest.as_bytes()),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             pkg::KERNEL_INFO => {
@@ -867,12 +737,12 @@ fn serve(ep: CapSlot) -> ! {
                     Some((ip, port)) => alloc::format!("repository {}:{port}\n", ipv4_str(ip)),
                     None => String::from("repository: none\n"),
                 };
-                out.push_str(&match &st.store {
-                    Some(s) => alloc::format!("store: content-addressed on the shared file system (/cas), {}\n", s.summary()),
-                    None => String::from("store: none (installs are RAM only)\n"),
-                });
-                for i in &st.installed {
-                    out.push_str(&alloc::format!("{} {} {} {}.. ({} files)\n", i.name, i.version, i.kind, &i.digest[..12], i.files.len()));
+                let stored = st.stored;
+                let installed: Vec<String> = st.installed.iter().map(|i| alloc::format!("{} {} {} {}.. ({} files)\n", i.name, i.version, i.kind, &i.digest[..12], i.files.len())).collect();
+                drop(st);
+                out.push_str(&if stored { alloc::format!("store: casd (CasFS), {}\n", store::summary()) } else { String::from("store: none (installs are RAM only)\n") });
+                for line in installed {
+                    out.push_str(&line);
                 }
                 ipc::Message::new(0).bytes(out.as_bytes())
             }

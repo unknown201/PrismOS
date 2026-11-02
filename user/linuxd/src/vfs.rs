@@ -35,8 +35,10 @@ pub struct Node {
 #[derive(Clone)]
 pub struct Vfs {
     pub nodes: Vec<Node>,
-    /// Shared file system mounts: (Linux path, path on the shared file system).
+    /// Store mounts: (Linux path, alias prefix in the store or `/?query`).
     pub mounts: Vec<(String, String)>,
+    /// Tags given to files Linux programs create under a store target (`tags=` option).
+    pub mount_tags: Vec<(String, Vec<String>)>,
 }
 
 pub const ROOT: usize = 0;
@@ -75,14 +77,30 @@ impl Vfs {
         Vfs::with_mounts(&[])
     }
 
-    /// A root with the shared file system at the given mounts (`/data` -> `/` when none).
+    /// A root with the store at the given mounts (`/data` -> `/` when none). A mount's
+    /// target is an alias prefix or `?query` (terms joined by `+`: manifests split lists on
+    /// commas), optionally followed by ` tags=a+b`: tags for the files Linux programs create
+    /// there.
     pub fn with_mounts(mounts: &[(String, String)]) -> Vfs {
+        let mut tags = Vec::new();
         let mounts: Vec<(String, String)> = if mounts.is_empty() {
             alloc::vec![(String::from(crate::remote::MOUNT), String::from("/"))]
         } else {
-            mounts.iter().map(|(l, f)| (alloc::format!("/{}", l.trim_matches('/')), alloc::format!("/{}", f.trim_matches('/')))).collect()
+            mounts
+                .iter()
+                .map(|(l, f)| {
+                    let mut words = f.split_whitespace();
+                    let target = alloc::format!("/{}", words.next().unwrap_or("").trim_matches('/'));
+                    for w in words {
+                        if let Some(t) = w.strip_prefix("tags=") {
+                            tags.push((target.clone(), t.split('+').filter(|t| !t.is_empty()).map(String::from).collect()));
+                        }
+                    }
+                    (alloc::format!("/{}", l.trim_matches('/')), target)
+                })
+                .collect()
         };
-        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts };
+        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts, mount_tags: tags };
         for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
             let _ = v.mkdir_p(d);
         }
@@ -289,6 +307,19 @@ impl Vfs {
         let (n, f) = best?;
         let rest = parts[n..].join("/");
         Some(if f == "/" { alloc::format!("/{rest}") } else if rest.is_empty() { String::from(f) } else { alloc::format!("{f}/{rest}") })
+    }
+
+    /// The tags for a file created at store path `rel`: those of the longest mount target
+    /// containing it.
+    pub fn tags_for(&self, rel: &str) -> Vec<String> {
+        let mut best: Option<&(String, Vec<String>)> = None;
+        for m in &self.mount_tags {
+            let t = m.0.trim_end_matches('/');
+            if (rel == t || rel.starts_with(&alloc::format!("{t}/")) || t.is_empty()) && best.is_none_or(|b| m.0.len() > b.0.len()) {
+                best = Some(m);
+            }
+        }
+        best.map(|b| b.1.clone()).unwrap_or_default()
     }
 
     /// Absolute path of a directory node (for getcwd).

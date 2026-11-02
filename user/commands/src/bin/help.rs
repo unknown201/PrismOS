@@ -27,9 +27,8 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
   pkg list|install <n>|update [@all]|remove <n>|repo <ip>|info|kernel  packages\r\n\
   svc list|reboot  supervised services; reboot this node\r\n\
-  cas ls|refs|verify|get  the object store behind everything durable\r\n\
   web [token <secret>|token off]  the web interface's address and access token\r\n\
-  fs ls|cat|write|append|mkdir|rm|mv|info  the shared file system (/data in Linux programs)\r\n\
+  store ls|find|stat|cat|put|tag|attr|alias|mv|rm|history|verify|info  the node's store: nodes, tags, aliases\r\n\
   gpu [info]|rd <off>|wr <off> <val>|bios|fw|boot|chan|run  the node's GPU (gpud); boot GSP-RM, chan = compute channel, run = kernels\r\n\
   gpu render rt|tri [<w> <h> [<param>]] [<name>]  ray trace or rasterise on the GPU into /www/<name>.bmp (nginx: /data/<name>.bmp)\r\n\
   llm test|fetch <url>   a language model on the GPU (gpud client protocol; model streamed into VRAM)\r\n\

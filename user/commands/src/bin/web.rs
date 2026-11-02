@@ -10,14 +10,14 @@ extern crate alloc;
 
 use alloc::string::String;
 
-use prism_abi::{CapSlot, fs, net, slots};
+use prism_abi::{CapSlot, net, slots};
 use prism_commands::{Console, cprint};
 use prism_rt::ipc;
 
 prism_rt::entry!(main);
 
 const NETD: CapSlot = slots::ARG1;
-const FSD: CapSlot = slots::ARG6;
+const STORE: CapSlot = slots::ARG6;
 const TOKEN_FILE: &str = "/etc/web.token";
 
 fn hex(b: &[u8]) -> String {
@@ -28,11 +28,6 @@ fn hex(b: &[u8]) -> String {
     s
 }
 
-fn errtext(r: &ipc::Reply) -> String {
-    let mut b = [0u8; 128];
-    let n = r.bytes_at(0, &mut b);
-    String::from_utf8_lossy(&b[..n]).into_owned()
-}
 
 fn main(_arg: u64) {
     let con = Console::new();
@@ -47,7 +42,7 @@ fn main(_arg: u64) {
                 }
                 _ => String::from("<node>"),
             };
-            let locked = ipc::Message::new(fs::STAT).bytes(TOKEN_FILE.as_bytes()).call(FSD).map(|r| r.label() == 0).unwrap_or(false);
+            let locked = prism_store::Store(STORE).resolve(TOKEN_FILE).is_ok();
             cprint!(&con, "web interface: https://{addr}/ (TLS, with the node's certificate) or http://{addr}:8080/\r\n");
             if locked {
                 cprint!(&con, "access: token required (set with `web token <secret>`, `web token off` opens it)\r\n");
@@ -55,26 +50,19 @@ fn main(_arg: u64) {
                 cprint!(&con, "access: open to the LAN; `web token <secret>` requires a login\r\n");
             }
         }
-        ["token", "off"] => match ipc::Message::new(fs::UNLINK).word(0).bytes(TOKEN_FILE.as_bytes()).call(FSD) {
-            Ok(r) if r.label() == 0 => cprint!(&con, "token removed: the interface is open to the LAN\r\n"),
-            Ok(r) => cprint!(&con, "web: {}\r\n", errtext(&r)),
-            Err(e) => cprint!(&con, "fsd: {e:?}\r\n"),
-        },
+        ["token", "off"] => {
+            let s = prism_store::Store(STORE);
+            match s.node(TOKEN_FILE).and_then(|id| s.delete(id)) {
+                Ok(()) => cprint!(&con, "token removed: the interface is open to the LAN\r\n"),
+                Err(e) => cprint!(&con, "web: {}\r\n", e.msg),
+            }
+        }
         ["token", secret] => {
-            let _ = ipc::Message::new(fs::MKDIR).bytes(b"/etc").call(FSD);
             let digest = hex(blake3::hash(secret.as_bytes()).as_bytes());
-            let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(TOKEN_FILE.as_bytes()).call(FSD);
-            match r {
-                Ok(r) if r.label() == 0 => {
-                    let ino = r.word(0);
-                    match ipc::Message::new(fs::WRITE).word(ino).word(0).bytes(digest.as_bytes()).call(FSD) {
-                        Ok(w) if w.label() == 0 => cprint!(&con, "token set: browsers must log in (the hash is in {TOKEN_FILE})\r\n"),
-                        Ok(w) => cprint!(&con, "web: {}\r\n", errtext(&w)),
-                        Err(e) => cprint!(&con, "fsd: {e:?}\r\n"),
-                    }
-                }
-                Ok(r) => cprint!(&con, "web: {}\r\n", errtext(&r)),
-                Err(e) => cprint!(&con, "fsd: {e:?}\r\n"),
+            // A node tagged `secret web-token sync`: durable the moment it is written.
+            match prism_store::Store(STORE).write_path(TOKEN_FILE, &["secret", "web-token", "sync"], digest.as_bytes()) {
+                Ok(_) => cprint!(&con, "token set: browsers must log in (the hash is in {TOKEN_FILE})\r\n"),
+                Err(e) => cprint!(&con, "web: {}\r\n", e.msg),
             }
         }
         _ => cprint!(&con, "usage: web | web token <secret> | web token off\r\n"),

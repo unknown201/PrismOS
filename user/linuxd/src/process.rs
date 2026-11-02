@@ -408,7 +408,7 @@ fn read_file(t: &Task, path: &str) -> Result<Arc<Vec<u8>>, i64> {
         return Ok(t.exe.clone());
     }
     if let Some(rel) = t.vfs.mount_rel(t.cwd, path) {
-        let (ino, size) = remote::open(&rel, 0)?;
+        let (ino, size) = remote::open(&rel, 0, &[])?;
         let mut data = alloc::vec![0u8; size as usize];
         let n = remote::read(ino, 0, &mut data)?;
         data.truncate(n);

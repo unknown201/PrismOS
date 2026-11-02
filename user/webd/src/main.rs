@@ -23,7 +23,7 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, console, fs, net, pkg, slots};
+use prism_abi::{CapSlot, Rights, console, net, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
 
@@ -34,7 +34,8 @@ pub const FABRIC: CapSlot = slots::ARG2;
 pub const PROCD: CapSlot = slots::ARG3;
 pub const PKGD: CapSlot = slots::ARG4;
 pub const SVC: CapSlot = slots::ARG5;
-pub const FSD: CapSlot = slots::ARG6;
+/// The store (`casd`).
+pub const STORE: CapSlot = slots::ARG6;
 const PORT: u64 = 8080;
 const TLS_PORT: u64 = 443;
 
@@ -160,10 +161,10 @@ struct Download {
 
 /// A request body on its way into a file or the store.
 enum Upload {
-    /// (inode, bytes written so far)
+    /// (node id, bytes written so far): a file at a path.
     File(u64, u64),
-    /// A store transfer id (`CAS_PUT_BEGIN`).
-    Object(u64),
+    /// (node id, bytes written so far): a tagged node; dropped if the upload fails.
+    Object(u64, u64),
 }
 
 struct Conn {
@@ -644,7 +645,7 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
             let started = if path == "/file" {
                 ops::create_file(&http::query(query, "path")).map(|ino| Upload::File(ino, 0))
             } else {
-                ops::begin_object(&http::query(query, "name"), &http::query(query, "tags")).map(Upload::Object)
+                ops::begin_object(&http::query(query, "name"), &http::query(query, "tags")).map(|id| Upload::Object(id, 0))
             };
             match started {
                 Ok(u) => {
@@ -752,12 +753,11 @@ fn write_filled(c: &mut Conn) {
         return;
     }
     let ok = match c.upload.as_mut() {
-        Some((Upload::File(ino, off), _)) => {
-            let r = ipc::Message::new(fs::WRITE_FRAME).word(*ino).word(*off).word(n as u64).cap(cap).call(FSD);
+        Some((Upload::File(id, off) | Upload::Object(id, off), _)) => {
+            let r = prism_store::Store(STORE).write_frame(prism_store::NODE | *id, *off, n, cap);
             *off += n as u64;
-            r.map(|r| r.label() == 0).unwrap_or(false)
+            r.is_ok()
         }
-        Some((Upload::Object(id), _)) => ipc::Message::new(pkg::CAS_PUT_CHUNK).word(*id).word(n as u64).cap(cap).call(PKGD).map(|r| r.label() == 0).unwrap_or(false),
         None => true,
     };
     if !ok {
@@ -769,15 +769,10 @@ fn write_filled(c: &mut Conn) {
 fn finish_upload(c: &mut Conn) {
     match c.upload.take() {
         Some((Upload::File(_, written), _)) => c.respond("200 OK", &alloc::format!("{written} bytes written\n")),
-        Some((Upload::Object(id), _)) => match ipc::Message::new(pkg::CAS_PUT_END).word(id).call(PKGD) {
-            Ok(r) if r.label() == 0 => {
-                let mut b = [0u8; 80];
-                let n = r.bytes_at(2, &mut b);
-                let dup = if r.word(1) != 0 { ", already in the store" } else { "" };
-                c.respond("200 OK", &alloc::format!("object blake3:{} ({} bytes){dup}\n", String::from_utf8_lossy(&b[..n]), r.word(0)));
-            }
-            _ => c.respond("500 Internal Server Error", "store refused the object\n"),
-        },
+        Some((Upload::Object(id, written), _)) => {
+            let digest = ops::digest_of(id);
+            c.respond("200 OK", &alloc::format!("node #{id}: blake3:{digest} ({written} bytes)\n"));
+        }
         None => {}
     }
 }
@@ -785,8 +780,8 @@ fn finish_upload(c: &mut Conn) {
 /// Drop a transfer that will not complete (a half-written file stays; a store transfer is
 /// aborted and leaves nothing).
 fn abandon(c: &mut Conn) {
-    if let Some((Upload::Object(id), _)) = c.upload.take() {
-        let _ = ipc::Message::new(pkg::CAS_PUT_ABORT).word(id).call(PKGD);
+    if let Some((Upload::Object(id, _), _)) = c.upload.take() {
+        ops::discard(id);
     }
     c.download = None;
 }
@@ -799,18 +794,14 @@ fn pump_download(c: &mut Conn) {
     };
     let Some(d) = c.download.as_mut() else { return };
     let want = ((d.size - d.off) as usize).min(FRAME_BYTES);
-    let r = ipc::Message::new(fs::READ_FRAME).word(d.ino).word(d.off).word(want as u64).word(0).cap(cap).call(FSD);
-    let n = match r {
-        Ok(r) if r.label() == 0 => r.word(0) as usize,
-        _ => 0,
-    };
+    let n = prism_store::Store(STORE).read_frame(prism_store::NODE | d.ino, d.off, want, cap, 0).unwrap_or(0);
     if n == 0 {
         // Short file or a read error: the browser sees a truncated download.
         c.download = None;
         c.close_after_flush = true;
         return;
     }
-    // SAFETY: FRAME_PAGES pages mapped at va, n bytes just written by fsd.
+    // SAFETY: FRAME_PAGES pages mapped at va, n bytes just written by casd.
     c.tx.extend_from_slice(unsafe { core::slice::from_raw_parts(va as *const u8, n) });
     d.off += n as u64;
     if d.off >= d.size {

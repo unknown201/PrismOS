@@ -146,18 +146,23 @@ fn main(_arg: u64) {
         ["test", ..] => test(&con),
         ["fetch", url, ..] => fetch(&con, url),
         ["run", url, rest @ ..] if !rest.is_empty() => run(&con, url, &rest.join(" ")),
-        ["models", ..] => prism_commands::llm::cas::list().map(|text| {
-            let mut any = false;
-            for f in text.lines().map(|l| l.split('\t').collect::<Vec<_>>()).filter(|f| f.len() >= 6 && f[4].split(',').any(|t| t == "model")) {
-                any = true;
-                cprint!(&con, "{:<44} {:>6} MiB  {}\r\n", f[2], f[1].parse::<u64>().unwrap_or(0) >> 20, f[5]);
-            }
-            if !any {
-                cprint!(&con, "no model objects in the store; `llm run <url> <prompt>` stores one\r\n");
-            } else {
-                cprint!(&con, "`llm run <name> <prompt>` uses them; `cas ls` shows every object\r\n");
-            }
-        }),
+        ["models", ..] => {
+            let s = prism_commands::llm::model::store();
+            s.find("model").map_err(|e| e.msg).map(|ids| {
+                let mut any = false;
+                for id in ids {
+                    let Ok(st) = s.stat(id) else { continue };
+                    any = true;
+                    let name = st.tag_value("model").unwrap_or("?");
+                    cprint!(&con, "{:<44} {:>6} MiB  #{id}  {}\r\n", name, st.size >> 20, st.aliases.first().map(String::as_str).unwrap_or(""));
+                }
+                if !any {
+                    cprint!(&con, "no models in the store; `llm run <url> <prompt>` stores one\r\n");
+                } else {
+                    cprint!(&con, "`llm run <name> <prompt>` uses them; `store find model` lists them with every tag\r\n");
+                }
+            })
+        }
         _ => {
             con.write(USAGE);
             Ok(())

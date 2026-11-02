@@ -1,14 +1,13 @@
-//! `casd`: the node's store (CasFS proposal, stage C2). It owns the `prism-meta` and
-//! `prism-data` partitions through a `blkd` capability badged for exactly those two, mounts
-//! the CasFS pool on them (formatting blank partitions), and serves the alias tree as the
-//! path-based `fs` protocol that every client spoke to `fsd`. Directories are folders of the
-//! alias tree; a file is a node with an alias. Unlinking a file's last alias deletes the
-//! node when it carries no tags (a plain file); tagged nodes outlive their aliases.
+//! `casd`: the node's store (CasFS proposal). It owns the `prism-meta` and `prism-data`
+//! partitions through a `blkd` capability badged for exactly those two, mounts the CasFS
+//! pool on them (formatting blank partitions) and serves it as the `store` protocol, the
+//! node's one storage interface: nodes with tags and attributes, found by tag queries;
+//! aliases as a tree for people and `linuxd`.
 //!
 //! Writes are visible at once and become durable by the pool's commit heuristic (quiet,
-//! pressure, age) or at an explicit point (a rename over an existing name, tag changes).
-//! A small thread wakes the server with `fs::TICK` when the next commit check is due, so
-//! every pool operation runs on the serving thread and nothing is locked.
+//! pressure, age) or at an explicit point (close, fsync, a replace, tag changes). A small
+//! thread wakes the server with `store::TICK` when the next commit check is due, so every
+//! pool operation runs on the serving thread and nothing is locked.
 
 #![no_std]
 #![no_main]
@@ -21,9 +20,9 @@ use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, blk, fs, slots};
-use prism_casfs::pool::{Entry, FormatOptions};
-use prism_casfs::{BLOCK, BlockDev, Error, Pool};
+use prism_abi::{CapSlot, Rights, blk, slots, store as s};
+use prism_casfs::pool::{Entry, FormatOptions, OpenFlags};
+use prism_casfs::{BLOCK, BlockDev, Error, Handle, Pool};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 
 use blkdev::BlkDev;
@@ -34,6 +33,7 @@ const BLK: CapSlot = slots::ARG1;
 
 const ENOENT: u64 = 2;
 const EIO: u64 = 5;
+const EBADF: u64 = 9;
 const EEXIST: u64 = 17;
 const ENOTDIR: u64 = 20;
 const EISDIR: u64 = 21;
@@ -41,7 +41,7 @@ const EINVAL: u64 = 22;
 const ENOSPC: u64 = 28;
 const ENOTEMPTY: u64 = 39;
 
-/// Owner recorded for nodes made through the path protocol (`system`).
+/// Owner recorded for new nodes (`system`, until accounts exist).
 const OWNER: u32 = 1;
 /// Bytes moved per pool call when filling a client frame.
 const PIECE: usize = 1 << 20;
@@ -129,7 +129,7 @@ extern "C" fn tick_thread(ep: u64) -> ! {
     loop {
         let _ = ipc::timer_set(ntf, wait, 1);
         let _ = ipc::wait(ntf);
-        wait = match ipc::Message::new(fs::TICK).call(ep) {
+        wait = match ipc::Message::new(s::TICK).call(ep) {
             Ok(r) if r.word(0) != u64::MAX => r.word(0).clamp(20, 1000),
             _ => 1000,
         };
@@ -138,67 +138,42 @@ extern "C" fn tick_thread(ep: u64) -> ! {
 
 /// A request, copied out of the IPC buffer before any pool work (the pool talks to blkd
 /// through the same buffer).
-enum Req {
-    Stat(String),
-    Fstat(u64),
-    Open(u64, String),
-    Read(u64, u64, usize),
-    Write(u64, u64, Vec<u8>),
-    ReadFrame(u64, u64, usize, usize, Option<CapSlot>),
-    WriteFrame(u64, u64, usize, Option<CapSlot>),
-    Truncate(u64, u64),
-    Mkdir(String),
-    Unlink(bool, String),
-    Rename(String, String),
-    Link(String, String),
-    Readdir(usize, String),
-    Info,
-    Tick,
-    Unknown(u64),
-}
-
-fn text(msg: &ipc::Reply, at: usize) -> String {
-    let mut b = [0u8; fs::MAX_BYTES];
-    let n = msg.bytes_at(at, &mut b);
-    String::from_utf8_lossy(&b[..n]).into_owned()
-}
-
-fn pair(s: &str) -> (String, String) {
-    let (a, b) = s.split_once('\0').unwrap_or((s, ""));
-    (a.to_string(), b.to_string())
+struct Req {
+    label: u64,
+    w: [u64; 8],
+    text: String,
+    data: Vec<u8>,
+    frame: Option<CapSlot>,
 }
 
 fn parse(msg: &ipc::Reply) -> Req {
-    let w = |i: usize| msg.word(i);
-    match msg.label() {
-        fs::STAT => Req::Stat(text(msg, 0)),
-        fs::FSTAT => Req::Fstat(w(0)),
-        fs::OPEN => Req::Open(w(0), text(msg, 1)),
-        fs::READ => Req::Read(w(0), w(1), w(2) as usize),
-        fs::WRITE => {
-            let mut b = [0u8; fs::MAX_BYTES];
-            let n = msg.bytes_at(2, &mut b);
-            Req::Write(w(0), w(1), b[..n].to_vec())
-        }
-        // Words past the message's length are stale: the frame offset is optional.
-        fs::READ_FRAME => Req::ReadFrame(w(0), w(1), w(2) as usize, if msg.len() > 3 { w(3) as usize } else { 0 }, msg.caps().first().copied()),
-        fs::WRITE_FRAME => Req::WriteFrame(w(0), w(1), w(2) as usize, msg.caps().first().copied()),
-        fs::TRUNCATE => Req::Truncate(w(0), w(1)),
-        fs::MKDIR => Req::Mkdir(text(msg, 0)),
-        fs::UNLINK => Req::Unlink(w(0) != 0, text(msg, 1)),
-        fs::RENAME => {
-            let (a, b) = pair(&text(msg, 0));
-            Req::Rename(a, b)
-        }
-        fs::LINK => {
-            let (a, b) = pair(&text(msg, 0));
-            Req::Link(a, b)
-        }
-        fs::READDIR => Req::Readdir(w(0) as usize, text(msg, 1)),
-        fs::INFO => Req::Info,
-        fs::TICK => Req::Tick,
-        other => Req::Unknown(other),
+    let label = msg.label();
+    let mut w = [0u64; 8];
+    // Words past the message's length are stale: only the ones sent count.
+    for (i, x) in w.iter_mut().enumerate().take(msg.len().min(8)) {
+        *x = msg.word(i);
     }
+    // Where the byte payload starts, by request.
+    let at = match label {
+        s::WRITE => Some(2),
+        s::CREATE | s::TAG | s::UNTAG | s::SETATTR | s::GETATTR | s::DELATTR | s::ALIAS_SET | s::ALIAS_MOVE => Some(match label {
+            s::ALIAS_SET => 2,
+            _ => 1,
+        }),
+        s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED => Some(0),
+        s::FIND => Some(4),
+        _ => None,
+    };
+    let mut data = Vec::new();
+    if let Some(at) = at
+        && msg.len() > at
+    {
+        data = alloc::vec![0u8; prism_abi::IPC_DATA_BYTES];
+        let n = msg.bytes_at(at, &mut data);
+        data.truncate(n);
+    }
+    let text = String::from_utf8_lossy(&data).into_owned();
+    Req { label, w, text, data, frame: msg.caps().first().copied() }
 }
 
 /// A reply: words, then bytes when the request returns bytes (always sent, even empty:
@@ -213,6 +188,10 @@ fn words(w: &[u64]) -> Out {
     Out { words: w.to_vec(), bytes: None }
 }
 
+fn with_bytes(w: &[u64], b: Vec<u8>) -> Out {
+    Out { words: w.to_vec(), bytes: Some(b) }
+}
+
 type R<T> = Result<T, (u64, String)>;
 
 fn errno(e: Error) -> (u64, String) {
@@ -223,7 +202,8 @@ fn errno(e: Error) -> (u64, String) {
         Error::IsFolder => EISDIR,
         Error::NotEmpty => ENOTEMPTY,
         Error::NoSpace => ENOSPC,
-        Error::Invalid(_) | Error::Limit(_) | Error::BadHandle => EINVAL,
+        Error::BadHandle => EBADF,
+        Error::Invalid(_) | Error::Limit(_) => EINVAL,
         Error::Io | Error::Corrupt(_) => EIO,
     };
     (n, e.to_string())
@@ -231,6 +211,14 @@ fn errno(e: Error) -> (u64, String) {
 
 fn fail<T>(n: u64, why: &str) -> R<T> {
     Err((n, why.to_string()))
+}
+
+fn hex(b: &[u8]) -> String {
+    let mut out = String::with_capacity(b.len() * 2);
+    for x in b {
+        out.push_str(&alloc::format!("{x:02x}"));
+    }
+    out
 }
 
 /// An absolute path with `.`, empty components and `..` resolved.
@@ -256,11 +244,13 @@ fn norm(path: &str) -> String {
     s
 }
 
-fn parent(path: &str) -> &str {
-    match path.rfind('/') {
-        Some(0) | None => "/",
-        Some(i) => &path[..i],
-    }
+fn pair(s: &str) -> (&str, &str) {
+    s.split_once('\0').unwrap_or((s, ""))
+}
+
+/// Bytes that fit after `words` header words.
+fn room(words: usize) -> usize {
+    (prism_abi::IPC_DATA_WORDS - 1 - words) * 8
 }
 
 struct Server<'a> {
@@ -268,190 +258,247 @@ struct Server<'a> {
 }
 
 impl Server<'_> {
-    fn resolve(&mut self, path: &str) -> R<Entry> {
-        self.pool.resolve(path).map_err(errno)
-    }
-
-    fn need_folder(&mut self, path: &str) -> R<()> {
-        match self.resolve(path)? {
-            Entry::Folder(_) => Ok(()),
-            Entry::Node(_) => fail(ENOTDIR, "not a directory"),
+    /// A path, `#id` or `@digest prefix`.
+    fn resolve(&mut self, target: &str) -> R<Entry> {
+        let t = target.trim();
+        if let Some(id) = t.strip_prefix('#') {
+            let id: u64 = id.parse().map_err(|_| (EINVAL, String::from("bad node id")))?;
+            self.pool.stat(id).map_err(errno)?;
+            return Ok(Entry::Node(id));
         }
-    }
-
-    fn node(&mut self, ino: u64) -> R<u64> {
-        if ino & fs::FOLDER_INO != 0 { fail(EISDIR, "is a directory") } else { Ok(ino) }
-    }
-
-    fn stat(&mut self, e: Entry) -> R<Out> {
-        match e {
-            Entry::Folder(f) => {
-                self.pool.folder_children(f).map_err(errno)?;
-                Ok(words(&[fs::KIND_DIR, 0, fs::FOLDER_INO | f, 0]))
-            }
-            Entry::Node(n) => {
-                let s = self.pool.stat(n).map_err(errno)?;
-                Ok(words(&[fs::KIND_FILE, s.size, n, s.modified / 1000]))
-            }
+        if let Some(prefix) = t.strip_prefix('@') {
+            return match self.pool.node_by_digest_prefix(prefix).map_err(errno)? {
+                Some(n) => Ok(Entry::Node(n)),
+                None => fail(ENOENT, "no node holds that content"),
+            };
         }
+        self.pool.resolve(&norm(t)).map_err(errno)
     }
 
-    /// Deletes a plain (untagged) node that has lost its last alias.
-    fn drop_orphan(&mut self, n: u64) -> R<()> {
-        let s = self.pool.stat(n).map_err(errno)?;
-        if s.aliases.is_empty() && s.tags.is_empty() {
-            self.pool.delete(n).map_err(errno)?;
+    fn open_flags(f: u64) -> OpenFlags {
+        OpenFlags { write: f & s::OPEN_WRITE != 0, truncate: f & s::OPEN_TRUNC != 0, append: f & s::OPEN_APPEND != 0, sync: f & s::OPEN_SYNC != 0 }
+    }
+
+    fn read(&mut self, h: u64, off: u64, len: usize) -> R<Vec<u8>> {
+        if h & s::NODE != 0 { self.pool.read_at(h & !s::NODE, off, len) } else { self.pool.read(Handle(h), off, len) }.map_err(errno)
+    }
+
+    /// Returns the new size.
+    fn write(&mut self, h: u64, off: u64, data: &[u8]) -> R<u64> {
+        if h & s::NODE != 0 {
+            return self.pool.write_at(h & !s::NODE, off, data).map_err(errno);
         }
-        Ok(())
+        let h = Handle(h);
+        self.pool.write(h, off, data).map_err(errno)?;
+        let n = self.pool.node_of(h).map_err(errno)?;
+        self.pool.size(n).map_err(errno)
     }
 
-    fn handle(&mut self, req: Req) -> R<Out> {
-        match req {
-            Req::Stat(p) => {
-                let e = self.resolve(&norm(&p))?;
-                self.stat(e)
-            }
-            Req::Fstat(i) if i & fs::FOLDER_INO != 0 => self.stat(Entry::Folder(i & !fs::FOLDER_INO)),
-            Req::Fstat(i) => self.stat(Entry::Node(i)),
-            Req::Open(flags, p) => {
-                let p = norm(&p);
-                match self.pool.resolve(&p) {
-                    Ok(Entry::Folder(_)) => fail(EISDIR, "is a directory"),
-                    Ok(Entry::Node(_)) if flags & fs::OPEN_EXCL != 0 => fail(EEXIST, "exists"),
-                    Ok(Entry::Node(n)) => {
-                        if flags & fs::OPEN_TRUNC != 0 {
-                            self.pool.truncate_at(n, 0).map_err(errno)?;
-                        }
-                        let size = self.pool.size(n).map_err(errno)?;
-                        Ok(words(&[n, size]))
-                    }
-                    Err(Error::NotFound) if flags & fs::OPEN_CREATE != 0 => {
-                        if p == "/" {
-                            return fail(EISDIR, "is a directory");
-                        }
-                        self.need_folder(parent(&p))?;
-                        let n = self.pool.create(OWNER, &[], Some(&p)).map_err(errno)?;
-                        Ok(words(&[n, 0]))
-                    }
-                    Err(e) => Err(errno(e)),
+    fn handle(&mut self, q: Req) -> R<Out> {
+        let w = q.w;
+        match q.label {
+            s::RESOLVE => match self.resolve(&q.text)? {
+                Entry::Folder(f) => {
+                    let n = self.pool.folder_children(f).map_err(errno)?;
+                    Ok(words(&[s::KIND_FOLDER, s::FOLDER | f, n, 0]))
                 }
+                Entry::Node(n) => {
+                    let st = self.pool.stat(n).map_err(errno)?;
+                    Ok(words(&[s::KIND_NODE, n, st.size, st.modified]))
+                }
+            },
+            s::STAT if w[0] & s::FOLDER != 0 => {
+                let n = self.pool.folder_children(w[0] & !s::FOLDER).map_err(errno)?;
+                Ok(with_bytes(&[s::KIND_FOLDER, n, 0, 0, 0, 0, 0, 0], alloc::vec![0; 32]))
             }
-            Req::Read(i, off, max) => {
-                let n = self.node(i)?;
-                let bytes = self.pool.read_at(n, off, max.min(fs::MAX_BYTES)).map_err(errno)?;
-                Ok(Out { words: Vec::new(), bytes: Some(bytes) })
+            s::STAT => {
+                let st = self.pool.stat(w[0]).map_err(errno)?;
+                let mut b = st.digest.unwrap_or([0; 32]).to_vec();
+                let tail = alloc::format!("{}\0{}", st.tags.join("\n"), st.aliases.join("\n"));
+                let mut flags = if st.digest.is_some() { s::STAT_DIGEST } else { 0 };
+                let fit = room(8) - 32;
+                if tail.len() > fit {
+                    flags |= s::STAT_TRUNCATED;
+                    b.extend_from_slice(&tail.as_bytes()[..fit]);
+                } else {
+                    b.extend_from_slice(tail.as_bytes());
+                }
+                Ok(with_bytes(&[s::KIND_NODE, st.size, st.owner as u64, st.created, st.modified, st.changed, st.chunk_avg as u64, flags], b))
             }
-            Req::Write(i, off, data) => {
-                let n = self.node(i)?;
-                let size = self.pool.write_at(n, off, &data).map_err(errno)?;
-                Ok(words(&[data.len() as u64, size]))
+            s::CREATE => {
+                let (tags, alias) = pair(&q.text);
+                let tags: Vec<&str> = tags.split('\n').filter(|t| !t.is_empty()).collect();
+                let id = self.pool.create(OWNER, &tags, None).map_err(errno)?;
+                if !alias.is_empty()
+                    && let Err(e) = self.pool.alias_set(id, &norm(alias), w[0] & s::CREATE_REPLACE != 0)
+                {
+                    let _ = self.pool.delete(id);
+                    return Err(errno(e));
+                }
+                Ok(words(&[id]))
             }
-            Req::ReadFrame(i, off, len, frame_off, frame) => {
-                let frame = frame.ok_or((EINVAL, String::from("no frame")))?;
-                let r = self.read_frame(i, off, len, frame, frame_off);
+            s::OPEN => {
+                let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
+                let size = self.pool.size(w[0]).map_err(errno)?;
+                Ok(words(&[h.0, size]))
+            }
+            s::READ => {
+                let b = self.read(w[0], w[1], (w[2] as usize).min(s::MAX_BYTES))?;
+                Ok(with_bytes(&[], b))
+            }
+            s::WRITE => {
+                let size = self.write(w[0], w[1], &q.data)?;
+                Ok(words(&[q.data.len() as u64, size]))
+            }
+            s::READ_FRAME => {
+                let frame = q.frame.ok_or((EINVAL, String::from("no frame")))?;
+                let r = self.read_frame(w[0], w[1], w[2] as usize, frame, w[3] as usize);
                 let _ = cap::delete(frame);
                 r.map(|k| words(&[k as u64]))
             }
-            Req::WriteFrame(i, off, len, frame) => {
-                let frame = frame.ok_or((EINVAL, String::from("no frame")))?;
-                let r = self.write_frame(i, off, len, frame);
+            s::WRITE_FRAME => {
+                let frame = q.frame.ok_or((EINVAL, String::from("no frame")))?;
+                let r = self.write_frame(w[0], w[1], w[2] as usize, frame);
                 let _ = cap::delete(frame);
-                r.map(|(k, size)| words(&[k, size]))
+                r.map(|size| words(&[w[2], size]))
             }
-            Req::Truncate(i, size) => {
-                let n = self.node(i)?;
-                self.pool.truncate_at(n, size).map_err(errno)?;
-                Ok(Out::default())
-            }
-            Req::Mkdir(p) => {
-                let p = norm(&p);
-                self.need_folder(parent(&p))?;
-                self.pool.mkdir(&p).map_err(errno)?;
-                Ok(Out::default())
-            }
-            Req::Unlink(true, p) => {
-                self.pool.rmdir(&norm(&p)).map_err(errno)?;
-                Ok(Out::default())
-            }
-            Req::Unlink(false, p) => {
-                let p = norm(&p);
-                let Entry::Node(n) = self.resolve(&p)? else { return fail(EISDIR, "is a directory") };
-                self.pool.alias_del(&p).map_err(errno)?;
-                self.drop_orphan(n)?;
-                Ok(Out::default())
-            }
-            Req::Rename(from, to) => {
-                let (from, to) = (norm(&from), norm(&to));
-                let src = self.resolve(&from)?;
-                let replaced = match self.pool.resolve(&to) {
-                    Ok(Entry::Folder(_)) => return fail(EISDIR, "target is a directory"),
-                    Ok(Entry::Node(o)) if Entry::Node(o) == src => return Ok(Out::default()),
-                    Ok(Entry::Node(o)) => Some(o),
-                    Err(Error::NotFound) => None,
-                    Err(e) => return Err(errno(e)),
+            s::TRUNCATE if w[0] & s::NODE != 0 => self.pool.truncate_at(w[0] & !s::NODE, w[1]).map(|_| Out::default()).map_err(errno),
+            s::TRUNCATE => self.pool.truncate(Handle(w[0]), w[1]).map(|_| Out::default()).map_err(errno),
+            s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
+            s::CLOSE => {
+                let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
+                let (size, digest) = match self.pool.close(Handle(w[0])).map_err(errno)? {
+                    Some(r) => r,
+                    None => match self.pool.stat(node) {
+                        Ok(st) => (st.size, st.digest),
+                        Err(_) => (0, None),
+                    },
                 };
-                self.need_folder(parent(&to))?;
-                self.pool.alias_move(&from, &to, true).map_err(errno)?;
-                if let Some(o) = replaced {
-                    self.drop_orphan(o)?;
+                Ok(with_bytes(&[size, digest.is_some() as u64], digest.unwrap_or([0; 32]).to_vec()))
+            }
+            s::TAG => self.pool.tag(w[0], q.text.trim()).map(|_| Out::default()).map_err(errno),
+            s::UNTAG => self.pool.untag(w[0], q.text.trim()).map(|_| Out::default()).map_err(errno),
+            s::SETATTR => {
+                let i = q.data.iter().position(|&b| b == 0).unwrap_or(q.data.len());
+                let key = String::from_utf8_lossy(&q.data[..i]).into_owned();
+                let value = q.data.get(i + 1..).unwrap_or(&[]);
+                self.pool.set_attr(w[0], &key, value).map(|_| Out::default()).map_err(errno)
+            }
+            s::GETATTR => match self.pool.get_attr(w[0], &q.text).map_err(errno)? {
+                Some(v) => Ok(with_bytes(&[], v)),
+                None => fail(ENOENT, "no such attribute"),
+            },
+            s::DELATTR => self.pool.del_attr(w[0], &q.text).map(|_| Out::default()).map_err(errno),
+            s::ATTRS => {
+                let mut b = Vec::new();
+                for (k, v) in self.pool.attrs(w[0]).map_err(errno)? {
+                    if b.len() + k.len() + v.len() + 2 > room(0) {
+                        break;
+                    }
+                    b.extend_from_slice(k.as_bytes());
+                    b.push(0);
+                    b.extend_from_slice(&v);
+                    b.push(0);
                 }
-                Ok(Out::default())
+                Ok(with_bytes(&[], b))
             }
-            Req::Link(existing, new) => {
-                let new = norm(&new);
-                let Entry::Node(n) = self.resolve(&norm(&existing))? else { return fail(EISDIR, "not a file") };
-                self.need_folder(parent(&new))?;
-                self.pool.alias_set(n, &new, false).map_err(errno)?;
-                Ok(Out::default())
+            s::FIND => {
+                let cursor = (w[0] == 1).then_some((w[1] as u32, w[2]));
+                let max = (w[3] as usize).clamp(1, s::FIND_MAX);
+                let (ids, next) = self.pool.find(&q.text, cursor, max).map_err(errno)?;
+                let mut out = alloc::vec![ids.len() as u64, next.is_some() as u64, next.map_or(0, |c| c.0 as u64), next.map_or(0, |c| c.1)];
+                out.extend(ids);
+                Ok(words(&out))
             }
-            Req::Readdir(start, p) => self.readdir(&norm(&p), start),
-            Req::Info => {
+            s::LIST => {
+                let (path, after) = pair(&q.text);
+                let path = norm(path);
+                let entries = self.pool.list(&path, (!after.is_empty()).then_some(after), 64).map_err(errno)?;
+                let total = entries.len();
+                let mut b = Vec::new();
+                let mut n = 0u64;
+                for (name, e) in entries {
+                    let line = match e {
+                        Entry::Folder(f) => alloc::format!("d {} 0 {name}\0", s::FOLDER | f),
+                        Entry::Node(id) => alloc::format!("f {id} {} {name}\0", self.pool.size(id).unwrap_or(0)),
+                    };
+                    if b.len() + line.len() > room(2) {
+                        break;
+                    }
+                    b.extend_from_slice(line.as_bytes());
+                    n += 1;
+                }
+                let more = n < total as u64 || total == 64;
+                Ok(with_bytes(&[n, more as u64], b))
+            }
+            s::ALIAS_SET => {
+                let path = norm(&q.text);
+                let before = match self.pool.resolve(&path) {
+                    Ok(Entry::Node(o)) if o != w[0] => o,
+                    _ => 0,
+                };
+                self.pool.alias_set(w[0], &path, w[1] == 1).map_err(errno)?;
+                Ok(words(&[before]))
+            }
+            s::ALIAS_DEL => {
+                let path = norm(&q.text);
+                let Entry::Node(n) = self.pool.resolve(&path).map_err(errno)? else { return fail(EISDIR, "is a folder") };
+                self.pool.alias_del(&path).map_err(errno)?;
+                Ok(words(&[n]))
+            }
+            s::ALIAS_MOVE => {
+                let (from, to) = pair(&q.text);
+                let (from, to) = (norm(from), norm(to));
+                let src = self.pool.resolve(&from).map_err(errno)?;
+                let replaced = match self.pool.resolve(&to) {
+                    Ok(Entry::Node(o)) if Entry::Node(o) != src => o,
+                    _ => 0,
+                };
+                self.pool.alias_move(&from, &to, w[0] == 1).map_err(errno)?;
+                Ok(words(&[replaced]))
+            }
+            s::MKDIR => self.pool.mkdir(&norm(&q.text)).map(|_| Out::default()).map_err(errno),
+            s::RMDIR => self.pool.rmdir(&norm(&q.text)).map(|_| Out::default()).map_err(errno),
+            s::DELETE => self.pool.delete(w[0]).map(|_| Out::default()).map_err(errno),
+            s::HISTORY => {
+                let mut b = String::new();
+                for v in self.pool.history(w[0]).map_err(errno)? {
+                    let line = alloc::format!("{} {} {} {} {}\n", v.seq, v.size, v.time, v.writer, v.digest.map(|d| hex(&d)).unwrap_or_default());
+                    if b.len() + line.len() > room(0) {
+                        break;
+                    }
+                    b.push_str(&line);
+                }
+                Ok(with_bytes(&[], b.into_bytes()))
+            }
+            s::RESTORE => self.pool.restore(w[0], w[1]).map(|_| Out::default()).map_err(errno),
+            s::DIGEST => self.pool.digest(w[0]).map(|d| with_bytes(&[], d.to_vec())).map_err(errno),
+            s::VERIFY => self.pool.verify(w[0]).map(|_| Out::default()).map_err(errno),
+            s::INFO => {
                 let i = self.pool.info();
-                let seg_blocks = i.segment_bytes / BLOCK as u64;
-                Ok(words(&[
-                    i.segments_total * seg_blocks,
-                    (i.segments_total - i.segments_used) * seg_blocks,
-                    BLOCK as u64,
-                    i.pages_used,
-                    i.pages_total,
-                ]))
+                let mut out = alloc::vec![i.generation, i.pages_used, i.pages_total, i.segments_used, i.segments_total, i.segment_bytes];
+                out.extend(i.commits);
+                out.push(i.ilog_writes);
+                Ok(words(&out))
             }
-            Req::Tick => {
+            s::INSTALLED => match self.pool.installed(q.text.trim()).map_err(errno)? {
+                Some(n) if self.pool.stat(n).is_ok() => Ok(words(&[n])),
+                _ => fail(ENOENT, "nothing installed with that tag"),
+            },
+            s::TICK => {
                 if let Err(e) = self.pool.tick() {
                     dprintln!("casd: commit failed: {e}");
                 }
                 Ok(words(&[self.pool.next_deadline().unwrap_or(u64::MAX)]))
             }
-            Req::Unknown(l) => {
+            l => {
                 dprintln!("casd: unknown request {l}");
                 fail(EINVAL, "unknown request")
             }
         }
     }
 
-    fn readdir(&mut self, path: &str, start: usize) -> R<Out> {
-        let Entry::Folder(f) = self.resolve(path)? else { return fail(ENOTDIR, "not a directory") };
-        let total = self.pool.folder_children(f).map_err(errno)?;
-        let entries = self.pool.list(path, None, start + 64).map_err(errno)?;
-        let mut text = String::new();
-        let mut count = 0u64;
-        for (name, e) in entries.into_iter().skip(start) {
-            let (kind, size) = match e {
-                Entry::Folder(_) => ('d', 0),
-                Entry::Node(n) => ('f', self.pool.size(n).unwrap_or(0)),
-            };
-            let line = alloc::format!("{kind} {size} {name}\0");
-            if text.len() + line.len() > fs::MAX_BYTES - 16 {
-                break;
-            }
-            text.push_str(&line);
-            count += 1;
-        }
-        Ok(Out { words: alloc::vec![count, total], bytes: Some(text.into_bytes()) })
-    }
-
-    fn read_frame(&mut self, i: u64, off: u64, len: usize, frame: CapSlot, frame_off: usize) -> R<usize> {
-        let n = self.node(i)?;
+    fn read_frame(&mut self, h: u64, off: u64, len: usize, frame: CapSlot, frame_off: usize) -> R<usize> {
         let (_, pages) = mem::frame_info(frame).map_err(|_| (EINVAL, String::from("not a frame")))?;
         if frame_off + len > (pages * 4096) as usize {
             return fail(EINVAL, "frame smaller than the length");
@@ -464,21 +511,20 @@ impl Server<'_> {
             if done == len {
                 break Ok(done);
             }
-            match self.pool.read_at(n, off + done as u64, (len - done).min(PIECE)) {
+            match self.read(h, off + done as u64, (len - done).min(PIECE)) {
                 Ok(b) if b.is_empty() => break Ok(done),
                 Ok(b) => {
                     out[done..done + b.len()].copy_from_slice(&b);
                     done += b.len();
                 }
-                Err(e) => break Err(errno(e)),
+                Err(e) => break Err(e),
             }
         };
         let _ = mem::unmap_from(0, va, pages);
         r
     }
 
-    fn write_frame(&mut self, i: u64, off: u64, len: usize, frame: CapSlot) -> R<(u64, u64)> {
-        let n = self.node(i)?;
+    fn write_frame(&mut self, h: u64, off: u64, len: usize, frame: CapSlot) -> R<u64> {
         let (_, pages) = mem::frame_info(frame).map_err(|_| (EINVAL, String::from("not a frame")))?;
         if len > (pages * 4096) as usize {
             return fail(EINVAL, "frame smaller than the length");
@@ -486,9 +532,9 @@ impl Server<'_> {
         let va = mem::map_frame(frame, pages, Rights::READ).map_err(|_| (EIO, String::from("map frame")))?;
         // SAFETY: pages read-only pages mapped at va until unmapped below; range checked.
         let data = unsafe { core::slice::from_raw_parts(va as *const u8, len) };
-        let r = self.pool.write_at(n, off, data).map_err(errno);
+        let r = self.write(h, off, data);
         let _ = mem::unmap_from(0, va, pages);
-        r.map(|size| (len as u64, size))
+        r
     }
 }
 

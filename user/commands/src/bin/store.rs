@@ -1,0 +1,231 @@
+//! `store`: the node's store (`casd`, CasFS), its one storage interface. Everything stored is
+//! a node with tags and attributes; aliases are paths that organise it for people (and for
+//! Linux programs, through `linuxd`). A target is an alias path, `#<node id>` or
+//! `@<digest prefix>`.
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::string::String;
+use alloc::vec::Vec;
+use core::fmt::Write;
+
+use prism_abi::slots;
+use prism_commands::{Console, Out};
+use prism_store::{Entry, NODE, Store, hex};
+
+prism_rt::entry!(main);
+
+const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat <target>\r\n\
+\x20      | put <path> <text> | append <path> <text> | rm <target> | mkdir <path> | rmdir <path>\r\n\
+\x20      | tag <target> <tag>... | untag <target> <tag>... | attr <target> [key [value]]\r\n\
+\x20      | alias <target> <path> | unalias <path> | mv <from> <to>\r\n\
+\x20      | history <target> | restore <target> <seq> | verify [query] | info\r\n\
+targets: /alias/path, #<node id>, @<digest prefix>; queries: tags, key:*, -tag\r\n";
+
+fn s() -> Store {
+    Store(slots::ARG6)
+}
+
+fn size(n: u64) -> String {
+    match n {
+        n if n >= 1 << 30 => alloc::format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => alloc::format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => alloc::format!("{} KiB", n >> 10),
+        n => alloc::format!("{n} B"),
+    }
+}
+
+/// The time in pool milliseconds as `YYYY-MM-DD hh:mm` (UTC).
+fn when(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = (secs / 86400, secs % 86400);
+    // Civil from days (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + (m <= 2) as i64;
+    alloc::format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem / 60) % 60)
+}
+
+fn node(t: &str) -> Result<u64, String> {
+    s().node(t).map_err(|e| alloc::format!("{t}: {}", e.msg))
+}
+
+/// One line per node: id, size, name (alias or #id), tags.
+fn node_line(o: &mut Out, id: u64) {
+    let Ok(st) = s().stat(id) else { return };
+    let name = st.aliases.first().cloned().unwrap_or_else(|| alloc::format!("#{id}"));
+    let _ = write!(o, "#{:<6} {:>9}  {:<40} {}\r\n", id, size(st.size), name, st.tags.join(" "));
+}
+
+fn ls(o: &mut Out, path: &str) -> Result<(), String> {
+    let st = s();
+    let entries = st.list(path).map_err(|e| alloc::format!("{path}: {}", e.msg))?;
+    if entries.is_empty() {
+        let _ = write!(o, "(empty)\r\n");
+    }
+    for e in entries {
+        if e.folder {
+            let _ = write!(o, "{:>9}  {}/\r\n", "", e.name);
+        } else {
+            let tags = st.stat(e.id).map(|x| x.tags.join(" ")).unwrap_or_default();
+            let _ = write!(o, "{:>9}  {:<32} #{:<6} {tags}\r\n", size(e.size), e.name, e.id);
+        }
+    }
+    Ok(())
+}
+
+fn stat(o: &mut Out, t: &str) -> Result<(), String> {
+    let st = s();
+    if let Ok(r) = st.resolve(t)
+        && let Entry::Folder(f) = r.entry
+    {
+        let _ = write!(o, "folder {t} (#{f}), {} entries\r\n", r.size);
+        return Ok(());
+    }
+    let id = node(t)?;
+    let x = st.stat(id).map_err(|e| e.msg)?;
+    let _ = write!(o, "node     #{id}\r\nsize     {} ({} bytes)\r\n", size(x.size), x.size);
+    let _ = write!(o, "content  {}\r\n", x.digest.map(|d| alloc::format!("blake3:{}", hex(&d))).unwrap_or_else(|| String::from("(digest computed on demand: `store verify`)")));
+    let _ = write!(o, "tags     {}\r\n", if x.tags.is_empty() { String::from("(none)") } else { x.tags.join(" ") });
+    let _ = write!(o, "aliases  {}\r\n", if x.aliases.is_empty() { String::from("(none: unfiled)") } else { x.aliases.join("  ") });
+    let _ = write!(o, "owner    {}   created {}   modified {}\r\n", x.owner, when(x.created), when(x.modified));
+    let _ = write!(o, "chunks   {} average\r\n", size(x.chunk_avg as u64));
+    for (k, v) in st.attrs(id).map_err(|e| e.msg)? {
+        let _ = write!(o, "attr     {k} = {}\r\n", String::from_utf8_lossy(&v));
+    }
+    if x.truncated {
+        let _ = write!(o, "(more tags or aliases than fit in one reply)\r\n");
+    }
+    Ok(())
+}
+
+fn cat(o: &mut Out, t: &str) -> Result<(), String> {
+    let data = s().read_all(node(t)?).map_err(|e| e.msg)?;
+    for line in String::from_utf8_lossy(&data[..data.len().min(256 << 10)]).lines() {
+        let _ = write!(o, "{line}\r\n");
+    }
+    Ok(())
+}
+
+fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> {
+    let st = s();
+    if append && let Ok(id) = st.node(path) {
+        st.write(NODE | id, u64::MAX, text.as_bytes()).map_err(|e| e.msg)?;
+        let _ = write!(o, "appended {} bytes to {path}\r\n", text.len());
+        return Ok(());
+    }
+    let id = st.write_path(path, &[], text.as_bytes()).map_err(|e| e.msg)?;
+    let _ = write!(o, "wrote {} bytes to {path} (#{id})\r\n", text.len());
+    Ok(())
+}
+
+fn verify(o: &mut Out, q: &str) -> Result<(), String> {
+    let st = s();
+    let (mut ok, mut bad) = (0, Vec::new());
+    for id in st.find(q).map_err(|e| e.msg)? {
+        match st.verify(id) {
+            Ok(()) => ok += 1,
+            Err(e) => bad.push(alloc::format!("#{id}: {}", e.msg)),
+        }
+    }
+    let _ = write!(o, "{ok} node(s) verified{}\r\n", if bad.is_empty() { String::new() } else { alloc::format!(", {} FAILED", bad.len()) });
+    for b in bad {
+        let _ = write!(o, "  {b}\r\n");
+    }
+    Ok(())
+}
+
+fn info(o: &mut Out) -> Result<(), String> {
+    let i = s().info().map_err(|e| e.msg)?;
+    let nodes = s().find("").map(|v| v.len()).unwrap_or(0);
+    let _ = write!(o, "store (casd, CasFS): {nodes} node(s), generation {}\r\n", i[0]);
+    let _ = write!(o, "chunks   {} of {} segments of {} in use ({} of {})\r\n", i[3], i[4], size(i[5]), size(i[3] * i[5]), size(i[4] * i[5]));
+    let _ = write!(o, "metadata {} of {} pages ({} of {})\r\n", i[1], i[2], size(i[1] * 4096), size(i[2] * 4096));
+    let _ = write!(o, "commits  explicit {} sync {} quiet {} pressure {} age {}; intent-log writes {} (since casd started)\r\n", i[6], i[7], i[8], i[9], i[10], i[11]);
+    Ok(())
+}
+
+fn main(_arg: u64) {
+    let con = Console::new();
+    let args = prism_commands::args();
+    let a = args.trim();
+    let words: Vec<&str> = a.split_whitespace().collect();
+    // Text after the first two words, as typed.
+    let text = a.splitn(3, char::is_whitespace).nth(2).unwrap_or("").trim_start();
+    let st = s();
+    let mut o = Out(&con, String::new());
+    let r: Result<(), String> = match words.as_slice() {
+        ["ls"] => ls(&mut o, "/"),
+        ["ls", p] => ls(&mut o, p),
+        ["find", ..] => {
+            let q = a.strip_prefix("find").unwrap_or("").trim();
+            st.find(q).map_err(|e| e.msg).map(|ids| {
+                for id in &ids {
+                    node_line(&mut o, *id);
+                }
+                let _ = write!(o, "{} node(s)\r\n", ids.len());
+            })
+        }
+        ["stat", t] => stat(&mut o, t),
+        ["cat", t] => cat(&mut o, t),
+        ["put", p, ..] => put(&mut o, p, text, false),
+        ["append", p, ..] => put(&mut o, p, text, true),
+        ["rm", t] => node(t).and_then(|id| st.delete(id).map_err(|e| e.msg)).map(|_| {
+            let _ = write!(o, "deleted {t}\r\n");
+        }),
+        ["mkdir", p] => st.mkdir(p).map_err(|e| e.msg),
+        ["rmdir", p] => st.rmdir(p).map_err(|e| e.msg),
+        ["tag", t, tags @ ..] if !tags.is_empty() => node(t).and_then(|id| tags.iter().try_for_each(|g| st.tag(id, g).map_err(|e| alloc::format!("{g}: {}", e.msg)))),
+        ["untag", t, tags @ ..] if !tags.is_empty() => node(t).and_then(|id| tags.iter().try_for_each(|g| st.untag(id, g).map_err(|e| alloc::format!("{g}: {}", e.msg)))),
+        ["attr", t] => node(t).and_then(|id| st.attrs(id).map_err(|e| e.msg)).map(|attrs| {
+            for (k, v) in attrs {
+                let _ = write!(o, "{k} = {}\r\n", String::from_utf8_lossy(&v));
+            }
+        }),
+        ["attr", t, k] => node(t).and_then(|id| st.get_attr(id, k).map_err(|e| e.msg)).map(|v| {
+            let _ = write!(o, "{}\r\n", v.map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_else(|| String::from("(unset)")));
+        }),
+        ["attr", t, k, ..] => {
+            let value = a.splitn(4, char::is_whitespace).nth(3).unwrap_or("").trim_start();
+            node(t).and_then(|id| st.set_attr(id, k, value.as_bytes()).map_err(|e| e.msg))
+        }
+        ["alias", t, p] => node(t).and_then(|id| st.alias_set(id, p, false).map_err(|e| e.msg)).map(|_| ()),
+        ["unalias", p] => st.alias_del(p).map_err(|e| e.msg).map(|id| {
+            let _ = write!(o, "{p} removed; node #{id} stays (`store rm #{id}` deletes it)\r\n");
+        }),
+        ["mv", f, t] => st.alias_move(f, t, false).map_err(|e| e.msg).map(|_| ()),
+        ["history", t] => node(t).and_then(|id| st.history(id).map_err(|e| e.msg)).map(|h| {
+            if h.is_empty() {
+                let _ = write!(o, "no versions kept (tag the node `history` or `history:<n>` to keep them)\r\n");
+            }
+            for line in h.lines() {
+                let f: Vec<&str> = line.split(' ').collect();
+                if f.len() >= 5 {
+                    let _ = write!(o, "version {:<6} {:>9}  {}  by {}  {}\r\n", f[0], size(f[1].parse().unwrap_or(0)), when(f[2].parse().unwrap_or(0)), f[3], &f[4][..16.min(f[4].len())]);
+                }
+            }
+        }),
+        ["restore", t, seq] => match seq.parse() {
+            Ok(n) => node(t).and_then(|id| st.restore(id, n).map_err(|e| e.msg)),
+            Err(_) => Err(String::from("expected a version number from `store history`")),
+        },
+        ["verify"] => verify(&mut o, ""),
+        ["verify", ..] => verify(&mut o, a.strip_prefix("verify").unwrap_or("").trim()),
+        ["info"] => info(&mut o),
+        _ => {
+            con.write(USAGE);
+            Ok(())
+        }
+    };
+    if let Err(e) = r {
+        let _ = write!(o, "store: {e}\r\n");
+    }
+}

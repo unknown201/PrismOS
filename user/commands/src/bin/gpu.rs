@@ -8,14 +8,14 @@ extern crate alloc;
 use alloc::string::String;
 use core::fmt::Write;
 
-use prism_abi::{Rights, fs, gpu, slots};
+use prism_abi::{Rights, gpu, slots};
 use prism_commands::{Console, Out, cprint};
 use prism_rt::{cap, ipc, mem};
 
 prism_rt::entry!(main);
 
 const GPUD: prism_abi::CapSlot = slots::ARG7;
-const FSD: prism_abi::CapSlot = slots::ARG6;
+const STORE: prism_abi::CapSlot = slots::ARG6;
 const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot | chan | run | render rt|tri [<w> <h> [<param>]] [<name>]\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
@@ -153,21 +153,20 @@ fn render(con: &Console, scene: &str, rest: &[&str]) {
     header[42..46].copy_from_slice(&2835u32.to_le_bytes());
     let t1 = prism_rt::sys::uptime_us();
     let ok = (|| -> Result<(), String> {
-        let _ = ipc::Message::new(fs::MKDIR).bytes(b"/www").call(FSD);
-        let r = ipc::Message::new(fs::OPEN).word(fs::OPEN_CREATE | fs::OPEN_TRUNC).bytes(path.as_bytes()).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
-        if r.label() != 0 {
-            return Err(alloc::format!("open {path}: {}", errtext(&r)));
-        }
-        let ino = r.word(0);
-        let r = ipc::Message::new(fs::WRITE).word(ino).word(0).bytes(&header).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
-        if r.label() != 0 {
-            return Err(alloc::format!("write {path}: {}", errtext(&r)));
-        }
-        // The pixels go as the frame itself: fsd maps it and writes it in whole blocks.
-        let r = ipc::Message::new(fs::WRITE_FRAME).word(ino).word(54).word(bytes as u64).cap(frame).call(FSD).map_err(|e| alloc::format!("fsd: {e:?}"))?;
-        if r.label() != 0 {
-            return Err(alloc::format!("write {path} pixels: {}", errtext(&r)));
-        }
+        // The image is a node tagged `image bmp render`, filed under /www for nginx.
+        let s = prism_store::Store(STORE);
+        let id = match s.node(&path) {
+            Ok(id) => id,
+            Err(_) => s.create(&["image", "bmp", "render"], Some(&path), true).map_err(|e| alloc::format!("{path}: {}", e.msg))?,
+        };
+        let (h, _) = s.open(id, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC).map_err(|e| e.msg)?;
+        let r = (|| {
+            s.write(h, 0, &header)?;
+            // The pixels go as the frame itself: casd maps it and chunks it.
+            s.write_frame(h, 54, bytes, frame)
+        })();
+        let c = s.close(h);
+        r.and(c.map(|_| (0, 0))).map_err(|e| alloc::format!("write {path}: {}", e.msg))?;
         let _ = pixels;
         Ok(())
     })();

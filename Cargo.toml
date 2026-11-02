@@ -9,6 +9,7 @@ members = [
     "crates/prism-virtio",
     "crates/prism-casfs",
     "user/prism-rt",
+    "user/prism-store",
     "user/init",
     "user/gpud",
     "user/console",
@@ -43,6 +44,7 @@ prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
 prism-virtio = { path = "crates/prism-virtio" }
 prism-rt = { path = "user/prism-rt" }
+prism-store = { path = "user/prism-store" }
 bootloader_api = "0.11.17"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "lazy"] }
