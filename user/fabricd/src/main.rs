@@ -8,6 +8,10 @@
 //!   REQUEST 4  id:u64 req:u64 svc:lstr label:u64 len:u16 data:[u64; len]      proxy -> owner
 //!   REPLY   5  id:u64 req:u64 status:u8 label:u64 len:u16 data:[u64; len]     owner -> proxy
 //! `lstr` is a length byte followed by bytes. A peer is gone after 1500 ms without a HELLO.
+//! With the cluster secret (`fabric::SET_KEY` from init) every datagram travels sealed
+//! (`seal.rs`: `PRSE` + ChaCha20-Poly1305); a keyed node drops datagrams in the clear and
+//! an unkeyed one drops sealed ones, so the two kinds never form one cluster. Nothing is
+//! sent until init has said which it is (or 5 s have passed: then in the clear).
 //!
 //! Threads: the fabric loop (timers + datagrams), one proxy thread per remote
 //! (node, service) created on first lookup, a small pool of workers that execute inbound
@@ -31,7 +35,13 @@ use spin::Mutex;
 
 prism_rt::entry!(main);
 
+mod seal;
+
 const NET: CapSlot = slots::ARG1;
+/// How long to wait for init's SET_KEY before talking in the clear.
+const KEY_WAIT_MS: u64 = 5000;
+/// Report datagrams dropped by the sealing at most this often.
+const DROP_REPORT_MS: u64 = 30_000;
 const BIT_TIMER: u64 = 1 << 0;
 const BIT_DATAGRAM: u64 = 1 << 1;
 const HELLO_MS: u64 = 250;
@@ -143,6 +153,66 @@ static STATE: Mutex<State> = Mutex::new(State {
     runq: 0,
 });
 static WORK_NTF: Mutex<CapSlot> = Mutex::new(0);
+/// None until decided; Some(None) = in the clear; Some(Some) = sealed with the cluster key.
+/// Its own lock: senders often hold STATE.
+static CRYPTO: Mutex<Option<Option<seal::Sealer>>> = Mutex::new(None);
+/// (uptime at start, dropped count last reported, when).
+static CRYPTO_INFO: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
+
+/// 8 random bytes from rdrand (when the CPU has it) and timing jitter, through BLAKE3.
+fn random_u64() -> u64 {
+    let mut h = blake3::Hasher::new();
+    let has_rdrand = core::arch::x86_64::__cpuid(1).ecx & (1 << 30) != 0;
+    for _ in 0..32 {
+        // SAFETY: rdtsc has no preconditions.
+        h.update(&unsafe { core::arch::x86_64::_rdtsc() }.to_le_bytes());
+        if has_rdrand {
+            // SAFETY: the CPUID check above says the CPU has RDRAND.
+            h.update(&unsafe { rdrand() }.to_le_bytes());
+        }
+        sys::yield_now();
+    }
+    u64::from_le_bytes(h.finalize().as_bytes()[..8].try_into().unwrap())
+}
+
+#[target_feature(enable = "rdrand")]
+unsafe fn rdrand() -> u64 {
+    let mut v = 0u64;
+    core::arch::x86_64::_rdrand64_step(&mut v);
+    v
+}
+
+/// Decides the fabric's mode once: sealed with `secret`, or in the clear (empty).
+fn set_key(secret: &[u8]) -> bool {
+    // STATE before CRYPTO, never inside it: senders hold STATE and then take CRYPTO.
+    let id = STATE.lock().id;
+    let boot = if secret.is_empty() { 0 } else { random_u64() };
+    let mut c = CRYPTO.lock();
+    if matches!(*c, Some(Some(_))) {
+        return false;
+    }
+    if secret.is_empty() {
+        if c.is_none() {
+            dprintln!("fabric: no cluster key; traffic in the clear");
+            *c = Some(None);
+        }
+        return true;
+    }
+    *c = Some(Some(seal::Sealer::new(secret, id, boot)));
+    dprintln!("fabric: traffic encrypted (cluster key)");
+    true
+}
+
+/// A received datagram as the fabric protocol sees it: opened when sealed, None when it
+/// does not match this node's mode (or is forged, stale, a replay).
+fn unseal(data: &[u8]) -> Option<Vec<u8>> {
+    let mut c = CRYPTO.lock();
+    match c.as_mut()? {
+        Some(s) => s.open(data),
+        None if data.starts_with(seal::MAGIC) => None,
+        None => Some(data.to_vec()),
+    }
+}
 
 // --- wire helpers ----------------------------------------------------------------------------
 
@@ -214,10 +284,15 @@ impl Reader<'_> {
 }
 
 fn udp_send(ip: u32, payload: &[u8]) {
+    let sealed = match CRYPTO.lock().as_mut() {
+        None => return, // not decided yet: say nothing in the clear
+        Some(None) => None,
+        Some(Some(s)) => Some(s.seal(payload)),
+    };
     let _ = ipc::Message::new(net::UDP_SEND)
         .word(ip as u64)
         .word(FABRIC_PORT as u64)
-        .bytes(payload)
+        .bytes(sealed.as_deref().unwrap_or(payload))
         .call(NET);
 }
 
@@ -392,6 +467,21 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
 
 fn on_tick(st: &mut State) {
     let now = sys::uptime_ms();
+    {
+        let mut c = CRYPTO.lock();
+        let mut info = CRYPTO_INFO.lock();
+        match c.as_ref() {
+            None if now >= info.0 + KEY_WAIT_MS => {
+                dprintln!("fabric: no word from init about a cluster key; traffic in the clear");
+                *c = Some(None);
+            }
+            Some(Some(s)) if s.dropped > info.1 && now >= info.2 + DROP_REPORT_MS => {
+                dprintln!("fabric: {} datagram(s) dropped so far (not sealed with this cluster's key, or replays)", s.dropped);
+                *info = (info.0, s.dropped, now);
+            }
+            _ => {}
+        }
+    }
     if st.ip == 0 {
         st.ip = refresh_ip();
         if st.ip == 0 {
@@ -441,8 +531,9 @@ extern "C" fn fabric_thread(ntf: u64) -> ! {
                     break;
                 }
                 let src_ip = r.word(0) as u32;
+                let Some(inner) = unseal(&buf[..n]) else { continue };
                 let mut st = STATE.lock();
-                handle_datagram(&mut st, src_ip, &buf[..n]);
+                handle_datagram(&mut st, src_ip, &inner);
             }
         }
         if bits & BIT_TIMER != 0 {
@@ -626,6 +717,7 @@ fn main(_arg: u64) {
         st.ip = ip;
     }
 
+    CRYPTO_INFO.lock().0 = sys::uptime_ms();
     let ntf = ipc::notification_create().expect("fabric notification");
     let for_netd = cap::copy(0, ntf, 0, Rights::SEND).expect("copy");
     let r = ipc::Message::new(net::SUBSCRIBE).word(BIT_DATAGRAM).cap(for_netd).call(NET);
@@ -770,6 +862,11 @@ fn serve(ep: CapSlot) -> ! {
                     Some(c) => ipc::Message::new(0).cap(c),
                     None => ipc::Message::new(1),
                 }
+            }
+            fabric::SET_KEY => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let secret = scratch[..n].to_vec();
+                if set_key(&secret) { ipc::Message::new(0) } else { ipc::Message::new(1).bytes(b"the cluster key is already set") }
             }
             fabric::FEATURE_ADD | fabric::FEATURE_DEL => {
                 let n = msg.bytes_at(0, &mut scratch).min(MAX_NAME);

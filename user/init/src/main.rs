@@ -50,6 +50,9 @@ struct Supervisor {
     store: Option<CapSlot>,
     /// casd's endpoint and the host's pool secret, sent to every new casd instance.
     casd: Option<(CapSlot, Vec<u8>)>,
+    /// fabricd's endpoint and the same secret: every new fabricd instance gets it first, so
+    /// its datagrams are sealed with the cluster key.
+    fabric: Option<(CapSlot, Vec<u8>)>,
 }
 
 static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
@@ -79,6 +82,7 @@ fn main(_arg: u64) {
         exit_ntf,
         store: None,
         casd: None,
+        fabric: None,
     });
     // Exits are watched from the start: a service that dies during boot is restarted.
     thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
@@ -102,6 +106,12 @@ fn main(_arg: u64) {
         Grant(slots::IO_PORTS, slots::IO_PORTS, Rights::ALL),
     ];
 
+    // The cluster secret, if the host supplies one (QEMU `-fw_cfg name=opt/prism/pool-key`):
+    // it encrypts the store and the fabric between nodes.
+    let key = fw_cfg_file("opt/prism/pool-key").map(|k| k.trim_ascii_end().to_vec()).unwrap_or_default();
+    if !key.is_empty() {
+        dprintln!("init: cluster secret from the host ({} bytes)", key.len());
+    }
     start_service(&archive, "console", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::FRAMEBUFFER, slots::FRAMEBUFFER, Rights::RW | Rights::MAP),
@@ -116,6 +126,9 @@ fn main(_arg: u64) {
         Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
+    // fabricd says nothing on the network until it knows whether to seal.
+    SUP.lock().as_mut().unwrap().fabric = Some((fabric_ep, key.clone()));
+    send_fabric_key(fabric_ep, &key);
     // Publish the console in the cluster namespace: init owns the endpoint, so init names it.
     {
         let send_side = cap::copy(0, console_ep, 0, Rights::SEND).expect("console send cap");
@@ -132,11 +145,6 @@ fn main(_arg: u64) {
     // casd, the ESP (kernel updates) for pkgd.
     let blk_store = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_META, blk::PART_DATA])).expect("store blk cap");
     let blk_esp = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_ESP])).expect("esp blk cap");
-    // The pool secret, if the host supplies one (QEMU `-fw_cfg name=opt/prism/pool-key`).
-    let key = fw_cfg_file("opt/prism/pool-key").map(|k| k.trim_ascii_end().to_vec()).unwrap_or_default();
-    if !key.is_empty() {
-        dprintln!("init: pool secret from the host ({} bytes)", key.len());
-    }
     SUP.lock().as_mut().unwrap().casd = Some((fs_ep, key.clone()));
     start_service(&archive, "casd", &[
         pool.clone(),
@@ -285,15 +293,20 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
         svc.state = "running";
     }
     dprintln!("init: {name} restarted ({reason}), generation {generation}{}", if trial { ", on trial" } else { "" });
-    // A new casd waits for the pool secret before it serves.
+    // A new casd waits for the pool secret before it serves; a new fabricd stays silent
+    // until it has the cluster key.
+    let (casd, fabric) = (s.casd.clone(), s.fabric.clone());
+    drop(g);
     if name == "casd"
-        && let Some((ep, key)) = s.casd.clone()
+        && let Some((ep, key)) = casd
+        && let Err(e) = prism_store::Store(ep).unlock(&key)
     {
-        drop(g);
-        if let Err(e) = prism_store::Store(ep).unlock(&key) {
-            dprintln!("init: casd stays locked ({e})");
-        }
-        return Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }));
+        dprintln!("init: casd stays locked ({e})");
+    }
+    if name == "fabricd"
+        && let Some((ep, key)) = fabric
+    {
+        send_fabric_key(ep, &key);
     }
     Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }))
 }
@@ -393,6 +406,14 @@ fn serve(ep: CapSlot) -> ! {
             }
         };
         msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}
+
+/// Gives fabricd the cluster secret (empty: none, traffic in the clear).
+fn send_fabric_key(ep: CapSlot, key: &[u8]) {
+    match ipc::Message::new(fabric::SET_KEY).bytes(key).call(ep) {
+        Ok(r) if r.label() == 0 => {}
+        other => dprintln!("init: fabricd refused the cluster key: {:?}", other.map(|r| r.label())),
     }
 }
 

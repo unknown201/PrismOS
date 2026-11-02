@@ -940,6 +940,10 @@ pub mod fabric {
     pub const FEATURE_ADD: u64 = 8;
     /// Request: bytes = feature tag to stop advertising.
     pub const FEATURE_DEL: u64 = 9;
+    /// The cluster secret: bytes = the secret (empty = none). init sends it right after
+    /// starting fabricd; with a secret every datagram is sealed (fabricd `seal.rs`). Accepted
+    /// while no secret is set (so it cannot be replaced or removed); reply 0 ok, 1 refused.
+    pub const SET_KEY: u64 = 10;
     /// Words per node entry in a NODES reply: id, ipv4, rtt_us, uptime_ms, ago_ms,
     /// free_mib, cpus, cpu_pct, runq. The byte payload holds `name\0features\0` per node.
     pub const NODE_WORDS: usize = 9;
