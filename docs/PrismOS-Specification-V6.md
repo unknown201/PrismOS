@@ -972,6 +972,13 @@ fabric id) starts and stops instances to match, restarting with backoff when one
 its node goes away, and records the instance, restarts and history. `ps` shows workloads and
 processes without nodes (`ps -n` with them). One-machine proposal Section 8.
 
+**Workload networks.** `network = "dhcp" | "static <ip>/<prefix> via <gw>" |
+"shared:<workload>"` gives a workload an interface of its own in netd: its own MAC (made
+once, kept in its row, so the lease follows it), smoltcp stack and address, announced with
+gratuitous ARPs on the node it runs on. The badge of a program's netd endpoint selects its
+network; programs without a `network` may only connect out, through their node's address.
+One-machine proposal Section 9.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,

@@ -1,7 +1,7 @@
 # One machine: workloads, not nodes
 
 Status: accepted, revision 2, 2026-11-01. **Remote store access and opt-in backup are
-implemented** (Section 7); **W1 is implemented** (Section 8); W2-W5 not started. Written against the
+implemented** (Section 7); **W1 and W2 are implemented** (Sections 8, 9); W3-W5 not started. Written against the
 V6 specification (Sections 3.5-3.7), the CasFS proposal and the code as of commit c57fba8.
 
 Revision 2 (Josh's decisions, Section 6): only the minimal kernel and hardware-management
@@ -229,11 +229,60 @@ the cluster level.*
   instance; `run nginx` / `stop nginx`. On VMs 124 and 126: one webd for both consoles,
   `run nginx` and `stop nginx` from 126.
 - **Gaps:** shells stay one per terminal (attaching a console to a workload is later);
-  webd is reachable only at its node's address until W2 gives workloads their own;
   `pkg update` cannot restart webd through init's supervisor any more (the leader restarts
   it once it is killed); a network partition makes two leaders and two instances until it
-  heals (consensus is for more than three nodes); a reused pid on a rebooted node could
-  pass for a live instance when no newer copy exists.
+  heals (consensus is for more than three nodes). (Fixed in W2: the restart pause used the
+  row's `started`, another node's clock or one from before a reboot, so workloads waited
+  until uptime caught up; a rebooted node's reused pid passed for a live instance. Both
+  are now checked against the leader's own clock and the process's program.)
+
+## 9. W2: workloads with addresses of their own (built)
+
+- **Manifest.** `network = "dhcp"`, `"static <ip>/<prefix> via <gateway>"` or
+  `"shared:<workload>"` in `[program]`. webd and nginx use `dhcp`. Without a `network`
+  line a program has no address of its own: it connects out through its node's address
+  and cannot accept connections (Decision 2).
+- **Virtual interfaces in netd** (`user/netd/src/main.rs`). Next to the node's interface,
+  netd runs one smoltcp interface per workload with a network: its own MAC, DHCP lease
+  (link-local fallback) or static address. Received frames go to the interface their
+  destination MAC names, broadcasts to all; frames between interfaces of the same node are
+  looped back inside netd (the switch does not send a frame back out of the port it came
+  in on); a new address is announced with three gratuitous ARPs. The virtio NIC already
+  receives every frame (QEMU's default promiscuous mode); the Proxmox bridge learns the
+  workload MACs from their traffic.
+- **Who is on which network** comes from the badge of the caller's netd endpoint:
+  0 for the substrate (init's grants: full access, the fabric's UDP port),
+  `BADGE_OUTBOUND` for programs without a network (TCP_LISTEN refused, so `nc -l` gets
+  EACCES), `BADGE_VIF + id` for a workload's interface. TCP calls on a handle act on the
+  network the handle was made on. netd mints the badged endpoints (`OUTBOUND_CAP`,
+  `VIF_UP`); init grants it DERIVE for that.
+- **procd.** The leader gives each networked workload a MAC once (`mac` in its row, carried
+  with backup copies), so DHCP gives it the same lease and address wherever it runs. The
+  spec travels to the chosen node as a `vif=<name>;<mac>;<mode>` service; that node's
+  procd brings the interface up (`VIF_UP`), grants it as `net` (Linux programs get it
+  through `linux::EXEC`, flag `EXEC_NET`; linuxd keeps it per task, children inherit it),
+  takes it down when the process ends, and writes the address to the row. `shared:<other>`
+  reuses the other workload's MAC (netd counts the users) and runs on its node.
+- **Commands.** `ps` has an ADDRESS column, `web` prints webd's own address, `net` lists the
+  node's workload interfaces.
+- **Found on the way:** IPC messages now carry up to six capabilities (EXEC with a rootfs and
+  a network needs five; the kernel dropped the fifth without a word); linuxd's per-task
+  memory mirrors moved to 33 TiB (at 16 TiB they overlapped linuxd's own frame mappings, so
+  an exec could fail with AlreadyMapped once nginx ran, and slot 4 overlapped its heap).
+- **Verified.** Two QEMU nodes (link-local): webd and nginx at their own addresses, reached
+  from both nodes; with their node stopped both started on the other at the same
+  addresses; `nc -l` without a network refused. VMs 124 and 126 on the LAN (DHCP): nginx at
+  10.20.25.57 and webd at 10.20.25.119 answered `curl` from both Proxmox hosts (http, and
+  https for webd); the addresses stayed across a reboot of both VMs; with VM 126 stopped,
+  webd answered at 10.20.25.119 from VM 124 seven seconds later; VM 126 rejoined without
+  a second instance.
+- **Gaps:** a networked workload's components that use the network must land on one node
+  (the interface is per node; webd and nginx have one component); the TLS certificate is
+  still the node's; connections are reset on a move (Decision 4); a DHCP server that keys
+  leases on something other than the MAC may hand out a new address; busybox `wget` over
+  linuxd reads a 29-byte page one byte short (curl gets it whole: a linuxd client-side
+  issue, not the interface); a node's data does not follow its workloads (nginx's `/www`
+  files on a stopped node are gone until they are tagged `backup` or W5's cluster store).
 
 ## 6. Decisions
 
