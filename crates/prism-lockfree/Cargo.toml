@@ -1,0 +1,6 @@
+[package]
+name = "prism-lockfree"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Lock-free building blocks for the PrismOS kernel: per-CPU inboxes, owned cells, an atomic frame bitmap"

@@ -8,6 +8,7 @@ members = [
     "crates/prism-fbtext",
     "crates/prism-virtio",
     "crates/prism-casfs",
+    "crates/prism-lockfree",
     "user/prism-rt",
     "user/prism-store",
     "user/init",
@@ -43,6 +44,7 @@ prism-tar = { path = "crates/prism-tar" }
 prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
 prism-virtio = { path = "crates/prism-virtio" }
+prism-lockfree = { path = "crates/prism-lockfree" }
 prism-rt = { path = "user/prism-rt" }
 prism-store = { path = "user/prism-store" }
 bootloader_api = "0.11.17"
