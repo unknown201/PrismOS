@@ -16,6 +16,8 @@ const IOAPIC_DEFAULT_PHYS: u64 = 0xFEC0_0000;
 // Local APIC register offsets.
 const LAPIC_ID: u32 = 0x020;
 const LAPIC_EOI: u32 = 0x0B0;
+const LAPIC_ICR_LOW: u32 = 0x300;
+const LAPIC_ICR_HIGH: u32 = 0x310;
 const LAPIC_SVR: u32 = 0x0F0;
 const LAPIC_LVT_TIMER: u32 = 0x320;
 const LAPIC_TIMER_INIT: u32 = 0x380;
@@ -31,6 +33,8 @@ static LAPIC_BASE: Once<VirtAddr> = Once::new();
 static IOAPIC_BASE: Once<VirtAddr> = Once::new();
 static BSP_LAPIC_ID: Once<u32> = Once::new();
 static TICKS: AtomicU64 = AtomicU64::new(0);
+/// Timer count per scheduler tick, from the bootstrap CPU's calibration (the APs reuse it).
+static PER_TICK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
 
 fn lapic_read(reg: u32) -> u32 {
     let base = *LAPIC_BASE.get().expect("lapic not initialised");
@@ -135,6 +139,7 @@ pub fn init(info: &BootInfo) {
     let (ticks_per_10ms, tsc_per_10ms) = calibrate_with_pit();
     super::tsc::calibrate(tsc_per_10ms, 10_000);
     let per_tick = (ticks_per_10ms * 100 / TICK_HZ as u32).max(1);
+    PER_TICK.store(per_tick, Ordering::Relaxed);
     lapic_write(LAPIC_LVT_TIMER, TIMER_PERIODIC | VECTOR_TIMER as u32);
     lapic_write(LAPIC_TIMER_INIT, per_tick);
 
@@ -180,6 +185,49 @@ fn calibrate_with_pit() -> (u32, u64) {
     }
 }
 
+/// An AP's local APIC: enabled, with the same periodic tick as the bootstrap CPU.
+pub fn init_ap() {
+    lapic_write(LAPIC_SVR, 0x100 | VECTOR_SPURIOUS as u32);
+    lapic_write(LAPIC_TIMER_DIV, 0b0011);
+    lapic_write(LAPIC_LVT_TIMER, TIMER_PERIODIC | VECTOR_TIMER as u32);
+    lapic_write(LAPIC_TIMER_INIT, PER_TICK.load(Ordering::Relaxed));
+}
+
+fn send_icr(apic_id: u32, low: u32) {
+    lapic_write(LAPIC_ICR_HIGH, apic_id << 24);
+    lapic_write(LAPIC_ICR_LOW, low);
+    // Wait for delivery (bit 12, "send pending").
+    while lapic_read(LAPIC_ICR_LOW) & (1 << 12) != 0 {
+        core::hint::spin_loop();
+    }
+}
+
+/// A fixed interrupt `vector` to the CPU with local APIC `apic_id`.
+pub fn send_ipi(apic_id: u32, vector: u8) {
+    send_icr(apic_id, vector as u32 | (1 << 14));
+}
+
+/// INIT, then STARTUP at page `page`; a second STARTUP only if the AP has not reached the
+/// kernel (`arrived()`) 10 ms later. Then wait up to a second for `started()`.
+pub fn start_ap(apic_id: u32, page: u8, arrived: impl Fn() -> bool, started: impl Fn() -> bool) {
+    send_icr(apic_id, 0x4500); // INIT, assert
+    super::tsc::spin_us(10_000);
+    for _ in 0..2 {
+        send_icr(apic_id, 0x4600 | page as u32); // STARTUP
+        let until = super::tsc::uptime_us() + 10_000;
+        while super::tsc::uptime_us() < until && !arrived() {
+            core::hint::spin_loop();
+        }
+        if arrived() {
+            break;
+        }
+    }
+    let until = super::tsc::uptime_us() + 1_000_000;
+    while !started() && super::tsc::uptime_us() < until {
+        core::hint::spin_loop();
+    }
+}
+
 pub fn bsp_id() -> u32 {
     *BSP_LAPIC_ID.get().expect("apic not initialised")
 }
@@ -190,7 +238,9 @@ pub fn end_of_interrupt() {
 
 
 pub fn on_timer_tick() {
-    TICKS.fetch_add(1, Ordering::Relaxed);
+    if crate::cpu::current() == 0 {
+        TICKS.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Timer interrupts delivered so far (diagnostic; uptime comes from the TSC).

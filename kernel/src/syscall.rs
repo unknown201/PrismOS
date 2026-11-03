@@ -41,7 +41,15 @@ pub fn handle(frame: &mut TrapFrame) -> *mut TrapFrame {
         return sched::finish(frame);
     }
     let result = match Syscall::from_u64(frame.rax) {
-        Some(n) => dispatch(&cur, n, frame),
+        Some(n) => match owner_cpu(&cur, n, frame) {
+            Some(cpu) if cpu != crate::cpu::current() => {
+                // State this call touches belongs to another CPU: go there and issue the
+                // call again (rax still holds its number).
+                rerun_on(frame, cpu);
+                Ok(Outcome::Blocked)
+            }
+            _ => dispatch(&cur, n, frame),
+        },
         None => Err(Error::InvalidSyscall),
     };
     match result {
@@ -50,6 +58,42 @@ pub fn handle(frame: &mut TrapFrame) -> *mut TrapFrame {
         Err(e) => frame.rax = e as i64 as u64,
     }
     sched::finish(frame)
+}
+
+/// Move the current thread to `cpu`, where it re-executes the `syscall` instruction that
+/// brought it here.
+pub fn rerun_on(frame: &mut TrapFrame, cpu: u32) {
+    frame.rip -= 2; // `syscall` is 0F 05
+    sched::move_current(cpu);
+}
+
+/// The CPU that must run syscall `n` (SMP proposal, Section 6): the owner of the endpoint
+/// or notification it waits on, of the caller it replies to, of the thread it controls.
+/// None when any CPU can. Lookups that fail here fail again in `dispatch`, which reports
+/// the error.
+fn owner_cpu(cur: &Arc<Thread>, n: Syscall, f: &TrapFrame) -> Option<u32> {
+    let proc_ = cur.process.as_ref()?;
+    let a = f.rdi;
+    let caps = || proc_.caps.lock();
+    let replying = || cur.reply_to.borrow().as_ref().map(|c| c.owner());
+    match n {
+        Syscall::Send | Syscall::Call => caps().endpoint(a as u32, Rights::SEND).ok().map(|(ep, _)| ep.senders.owner()),
+        Syscall::Recv => caps().endpoint(a as u32, Rights::RECV).ok().map(|(ep, _)| ep.senders.owner()),
+        // The reply first, where the caller is; the receive half then moves on if needed
+        // (re-issued, the reply part finds nothing left to reply to).
+        Syscall::ReplyRecv => replying()
+            .or_else(|| caps().endpoint(a as u32, Rights::RECV).ok().map(|(ep, _)| ep.senders.owner())),
+        Syscall::Reply => replying(),
+        Syscall::NtfWait => caps().notification(a as u32, Rights::RECV).ok().map(|(n, _)| n.waiters.owner()),
+        Syscall::ThreadStart | Syscall::ThreadSetPriority | Syscall::ForeignResume => {
+            caps().thread(a as u32, Rights::CONTROL).ok().map(|(t, _)| t.owner())
+        }
+        Syscall::ProcFreeze | Syscall::ProcResume | Syscall::ProcExport | Syscall::ProcDestroy => {
+            let target = target_process(cur, a).ok()?;
+            crate::migrate::owner_cpu(&target, n == Syscall::ProcFreeze)
+        }
+        _ => None,
+    }
 }
 
 /// Validate a user pointer range inside the current address space.
@@ -189,7 +233,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::MemUnmap => {
             let target = target_process(cur, a)?;
-            target.space.lock().unmap(b, c)?;
+            let (gone, l4) = {
+                let mut space = target.space.lock();
+                (space.unmap(b, c)?, space.l4())
+            };
+            // Other CPUs drop the pages from their TLBs before the frames can be reused.
+            crate::cpu::shootdown(l4.as_u64());
+            drop(gone);
             ok(0)
         }
         Syscall::MemInfo => {
@@ -215,11 +265,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if Arc::ptr_eq(&target, &proc_) {
                 return Err(Error::InvalidArgument); // use ThreadExit from within
             }
-            if target.destroyed.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                return ok(0);
-            }
+            target.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
             let threads: alloc::vec::Vec<Arc<Thread>> =
                 target.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
+            // `owner_cpu` brought us to the CPU owning them (all of them, or every one
+            // still alive: the others were killed where they were on earlier rounds).
             for t in &threads {
                 sched::kill_thread(t);
             }
@@ -329,7 +379,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if t.state() != ThreadState::Suspended {
                 return Err(Error::Busy);
             }
-            sched::make_ready(&t);
+            sched::start_thread(&t);
             ok(0)
         }
         Syscall::ForeignResume => {
@@ -385,6 +435,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (ep, _) = proc_.caps.lock().endpoint(a as u32, Rights::RECV)?;
             // A missing caller (it died) is not an error for the server loop.
             let _ = ipc::reply(cur);
+            let owner = ep.senders.owner();
+            if owner != crate::cpu::current() {
+                // The receive half belongs to another CPU: re-issued there, the reply part
+                // finds nothing left to reply to.
+                rerun_on(f, owner);
+                return Ok(Outcome::Blocked);
+            }
             Ok(ipc::recv(cur, &ep))
         }
         Syscall::NtfCreate => {

@@ -66,6 +66,9 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     mm::init(&mut info);
     arch::x86_64::init_interrupts(&info);
     sched::init();
+    arch::x86_64::smp::init_bsp();
+    let cpus = arch::x86_64::smp::start_aps(info.rsdp);
+    kprintln!("smp: {cpus} CPU(s) online");
 
     let _root = root::create(&info);
     kprintln!("kernel: entering scheduler");

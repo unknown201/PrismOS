@@ -1,12 +1,15 @@
-//! Scheduler: fixed-priority round robin over 16 run queues, one CPU, preemptive via the
-//! APIC timer. The only "context switch" is returning a different `TrapFrame` pointer to
-//! the assembly exit path.
+//! Scheduler: fixed-priority round robin over 16 run queues per CPU, preemptive via each
+//! CPU's APIC timer. The only "context switch" is returning a different `TrapFrame` pointer
+//! to the assembly exit path. A thread runs on the CPU that owns it; it moves to another
+//! CPU (`move_current`) when it needs an object that CPU owns (SMP proposal, Section 6).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+
+use spin::Once;
 
 use x86_64::VirtAddr;
 use x86_64::registers::model_specific::FsBase;
@@ -27,31 +30,45 @@ struct Scheduler {
     /// Threads that exited while running; their kernel stacks are freed once we are no
     /// longer on them.
     reaper: Vec<Arc<Thread>>,
+    /// Threads leaving this CPU, handed over once it is off their stacks.
+    moving: Vec<(Arc<Thread>, u32)>,
 }
 
-/// TSC at the last context switch, for CPU accounting.
-static LAST_SWITCH: AtomicU64 = AtomicU64::new(0);
+const MAX_CPUS: usize = crate::cpu::MAX_CPUS;
+
+/// TSC at each CPU's last context switch, for CPU accounting.
+static LAST_SWITCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Each CPU's idle thread (its cycles are the CPU's idle time).
+static IDLE: [Once<Arc<Thread>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
+/// Each CPU's queued threads, published at every switch for other CPUs to read.
+static QUEUED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// Charge the time since the last switch to `t` and restart the interval.
 fn account(t: &Arc<Thread>) {
     let now = crate::arch::x86_64::tsc::rdtsc();
-    let last = LAST_SWITCH.swap(now, Ordering::Relaxed);
+    let last = LAST_SWITCH[crate::cpu::current() as usize].swap(now, Ordering::Relaxed);
     if last != 0 {
         t.cpu_cycles.fetch_add(now.wrapping_sub(last), Ordering::Relaxed);
     }
 }
 
-/// Idle CPU time in microseconds.
+/// Idle time in microseconds, averaged over the CPUs (so that idle time over wall time
+/// stays the idle fraction of the machine).
 pub fn idle_us() -> u64 {
-    let s = SCHED.borrow();
-    let cycles = s.idle.as_ref().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
-    cycles / crate::arch::x86_64::tsc::per_us().max(1)
+    let n = crate::cpu::count() as u64;
+    let cycles: u64 =
+        (0..n as usize).filter_map(|c| IDLE[c].get()).map(|i| i.cpu_cycles.load(Ordering::Relaxed)).sum();
+    cycles / crate::arch::x86_64::tsc::per_us().max(1) / n.max(1)
 }
 
-/// Runnable threads waiting in the queues.
+/// Runnable threads waiting in the queues, all CPUs.
 pub fn runq_depth() -> u64 {
-    let s = SCHED.borrow();
-    s.queues.iter().map(|q| q.iter().filter(|t| t.state() == ThreadState::Ready).count() as u64).sum()
+    (0..crate::cpu::count() as usize).map(|c| QUEUED[c].load(Ordering::Relaxed)).sum()
+}
+
+fn publish_queued(sched: &Scheduler) {
+    let n = sched.queues.iter().map(|q| q.len() as u64).sum();
+    QUEUED[crate::cpu::current() as usize].store(n, Ordering::Relaxed);
 }
 
 /// One scheduler per CPU, touched only by its CPU (no lock: SMP proposal).
@@ -63,6 +80,7 @@ static SCHED: PerCpuSlot<Scheduler> = PerCpuSlot::new(
             idle: None,
             need_resched: false,
             reaper: Vec::new(),
+            moving: Vec::new(),
         })
     }; crate::cpu::MAX_CPUS],
 );
@@ -76,8 +94,18 @@ fn idle_loop() -> ! {
 
 pub fn init() {
     SCHED.assign_owners();
+    crate::cpu::init_inboxes();
     crate::mm::frame::init_caches();
     crate::timer::init();
+    make_idle();
+}
+
+/// An AP's scheduler: just its idle thread to begin with.
+pub fn init_ap() {
+    make_idle();
+}
+
+fn make_idle() {
     let kstack = KernelStack::new().expect("idle stack");
     let frame_ptr = kstack.frame_slot();
     let rsp = (kstack.top() - 64u64).as_u64() & !0xF;
@@ -109,7 +137,61 @@ pub fn init() {
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
+    IDLE[crate::cpu::current() as usize].call_once(|| idle.clone());
     SCHED.borrow().idle = Some(idle);
+}
+
+/// Move the current thread to CPU `to`: it stops here, and once this CPU is off its stack
+/// (`after_switch`) its state is handed to `to`, which makes it ready.
+pub fn move_current(to: u32) {
+    let mut sched = SCHED.borrow();
+    let cur = sched.current.clone().expect("move with no current thread");
+    cur.set_state(ThreadState::Moving);
+    sched.moving.push((cur, to));
+    sched.need_resched = true;
+    percpu::get().moves_pending = 1;
+}
+
+/// Called by the exit path after it left the previous thread's stack.
+pub fn after_switch() {
+    let moving = core::mem::take(&mut SCHED.borrow().moving);
+    percpu::get().moves_pending = 0;
+    for (t, to) in moving {
+        t.hand_over(to);
+        crate::cpu::post(to, crate::cpu::Msg::Wake(t));
+    }
+}
+
+/// Which CPU a thread being started runs on: a process's first thread goes to the next
+/// CPU in turn (spreading services over the machine); later ones start beside their
+/// creator.
+pub fn place(t: &Arc<Thread>) -> u32 {
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    let n = crate::cpu::count();
+    if t.index == 0 && n > 1 {
+        NEXT.fetch_add(1, Ordering::Relaxed) % n
+    } else {
+        crate::cpu::current()
+    }
+}
+
+/// Start a suspended thread that this CPU owns, on the CPU `place` picks.
+pub fn start_thread(t: &Arc<Thread>) {
+    let to = place(t);
+    if to == crate::cpu::current() {
+        make_ready(t);
+    } else {
+        t.hand_over(to);
+        crate::cpu::post(to, crate::cpu::Msg::Wake(t.clone()));
+    }
+}
+
+/// Finish a blocked thread with `rax`/`rdx`, on whichever CPU owns it.
+pub fn complete(t: &Arc<Thread>, rax: u64, rdx: u64) {
+    crate::cpu::on_thread(t, move |t| {
+        t.set_return(rax, rdx);
+        make_ready(t);
+    });
 }
 
 pub fn current() -> Option<Arc<Thread>> {
@@ -217,10 +299,10 @@ pub fn exit_current() {
     if let Some(cur) = sched.current.clone() {
         cur.set_state(ThreadState::Dead);
         // Anyone waiting on a reply from us will never get it.
-        if let Some(caller) = cur.reply_to.borrow().take() {
-            caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
+        let caller = cur.reply_to.borrow().take();
+        if let Some(caller) = caller {
             drop(sched);
-            make_ready(&caller);
+            complete(&caller, prism_abi::Error::Interrupted as i64 as u64, 0);
             sched = SCHED.borrow();
         }
         if let Some(p) = &cur.process {
@@ -274,6 +356,7 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
     }
 
     let next = pick_next(&mut sched);
+    publish_queued(&sched);
     if let Some(c) = &cur
         && Arc::ptr_eq(c, &next)
     {
@@ -313,6 +396,16 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
         // SAFETY: a valid fxsave64 image (initial or saved by `finish`), 16-byte aligned.
         unsafe { core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)) };
     } else {
+        // A kernel thread (idle) runs on the kernel's own table, so that no CPU keeps a
+        // dead process's table loaded.
+        use x86_64::registers::control::Cr3;
+        let kernel = crate::arch::x86_64::smp::kernel_cr3();
+        let (cur_l4, flags) = Cr3::read();
+        if cur_l4.start_address() != kernel {
+            crate::cpu::note_cr3(kernel.as_u64());
+            // SAFETY: the kernel table maps everything the kernel uses.
+            unsafe { Cr3::write(x86_64::structures::paging::PhysFrame::containing_address(kernel), flags) };
+        }
         percpu::set_kernel_stack(next.kstack.top());
     }
     sched.current = Some(next);
@@ -338,9 +431,9 @@ pub fn kill_thread(t: &Arc<Thread>) {
         }
         t.set_state(ThreadState::Dead);
     }
-    if let Some(caller) = t.reply_to.borrow().take() {
-        caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
-        make_ready(&caller);
+    let caller = t.reply_to.borrow().take();
+    if let Some(caller) = caller {
+        complete(&caller, prism_abi::Error::Interrupted as i64 as u64, 0);
     }
     *t.blocked_on.borrow() = None;
     if let Some(p) = &t.process {

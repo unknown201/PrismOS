@@ -139,7 +139,7 @@ impl AddressSpace {
         Ok(())
     }
 
-    pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<(), MapError> {
+    pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
         if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
@@ -152,11 +152,14 @@ impl AddressSpace {
                 Err(_) => return Err(MapError::InvalidAddress),
             }
         }
-        // Drop bookkeeping for mappings fully inside the range.
+        // Drop bookkeeping for mappings fully inside the range. They go back to the
+        // caller, which frees their frames only after the TLB shootdown (other CPUs may
+        // still have the pages cached).
         let end = vaddr + count * 4096;
-        self.mappings
-            .retain(|m| !(m.vaddr >= vaddr && m.vaddr + m.count * 4096 <= end));
-        Ok(())
+        let (gone, kept): (Vec<Mapping>, Vec<Mapping>) =
+            self.mappings.drain(..).partition(|m| m.vaddr >= vaddr && m.vaddr + m.count * 4096 <= end);
+        self.mappings = kept;
+        Ok(gone)
     }
 
     /// Rights of the mapping at `vaddr`, from the page-table flags.
@@ -184,6 +187,7 @@ impl AddressSpace {
     pub fn activate(&self) {
         let (cur, flags) = Cr3::read();
         if cur.start_address() != self.l4 {
+            crate::cpu::note_cr3(self.l4.as_u64());
             // SAFETY: l4 is a valid level-4 table with the kernel half mapped.
             unsafe { Cr3::write(PhysFrame::containing_address(self.l4), flags) };
         }

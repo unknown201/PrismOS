@@ -1,5 +1,6 @@
 //! x86_64 architecture layer. Everything `unsafe` about the CPU lives under here.
 
+pub mod acpi;
 pub mod apic;
 pub mod gdt;
 pub mod idt;
@@ -7,6 +8,7 @@ pub mod irq;
 pub mod percpu;
 pub mod rtc;
 pub mod serial;
+pub mod smp;
 pub mod syscall;
 pub mod trap;
 pub mod tsc;

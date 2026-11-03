@@ -52,9 +52,27 @@ impl Out<'_> {
     }
 }
 
-/// Freeze every thread: they stop being scheduled and remember whether they were blocked.
-pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
+/// The CPU a process operation must run on next (SMP): one that owns a thread of `p` still
+/// to be handled. Frozen threads are gathered on CPU 0, so resume and export end up there;
+/// `freezing` asks for the CPU of a thread not yet frozen (or frozen but not yet on CPU 0).
+/// None when this CPU owns everything left.
+pub fn owner_cpu(p: &Arc<Process>, freezing: bool) -> Option<u32> {
+    let me = crate::cpu::current();
     let threads: Vec<Arc<Thread>> = p.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
+    threads
+        .iter()
+        .filter(|t| t.state() != ThreadState::Dead)
+        .filter(|t| !freezing || t.state() != ThreadState::Frozen || t.owner() != 0)
+        .map(|t| t.owner())
+        .find(|&o| o != me)
+}
+
+/// Freeze every thread: they stop being scheduled and remember whether they were blocked.
+/// Frozen threads are handed to CPU 0 (`owner_cpu` brings the caller to each CPU in turn).
+pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
+    let me = crate::cpu::current();
+    let threads: Vec<Arc<Thread>> =
+        p.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.owner() == me).collect();
     for t in &threads {
         let mut s = t.sched.borrow();
         match t.state() {
@@ -74,8 +92,12 @@ pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
         if !parked.iter().any(|x| Arc::ptr_eq(x, t)) {
             parked.push(t.clone());
         }
+        drop(parked);
+        if me != 0 && t.state() == ThreadState::Frozen {
+            t.hand_over(0);
+        }
     }
-    Ok(threads.len() as u64)
+    Ok(p.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.state() == ThreadState::Frozen).count() as u64)
 }
 
 /// Resume: frozen threads become runnable; ones that were blocked see `Interrupted`.

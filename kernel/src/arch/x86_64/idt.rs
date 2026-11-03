@@ -14,6 +14,8 @@ pub const VECTOR_TIMER: u8 = IRQ_BASE;
 /// Vectors handed out to user-space drivers through `Interrupt` capabilities.
 pub const VECTOR_USER_BASE: u8 = 48;
 pub const VECTOR_USER_END: u8 = 0xF0;
+/// Another CPU has work for this one (its inbox, a TLB flush).
+pub const VECTOR_IPI: u8 = 0xF2;
 pub const VECTOR_SPURIOUS: u8 = 0xFF;
 
 static IDT: Lazy<InterruptDescriptorTable> = Lazy::new(|| {
@@ -100,6 +102,7 @@ const EXCEPTION_NAMES: [&str; 32] = [
 /// Called from the assembly entry for every vector with interrupts disabled. Returns the
 /// frame to resume.
 pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
+    crate::cpu::flush_check();
     crate::sched::note_entry(frame);
     let vector = frame.vector as u8;
     match vector {
@@ -112,6 +115,10 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
         }
         VECTOR_USER_BASE..VECTOR_USER_END => {
             super::irq::on_user_irq(vector);
+            apic::end_of_interrupt();
+        }
+        VECTOR_IPI => {
+            // The inbox was drained on entry (`note_entry`).
             apic::end_of_interrupt();
         }
         VECTOR_SPURIOUS => {}

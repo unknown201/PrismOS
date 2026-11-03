@@ -45,11 +45,22 @@ fn fill_registers(t: &Thread, frame: &TrapFrame, label: u64) -> bool {
     true
 }
 
-/// Send the message in the thread's IPC buffer to the supervisor as a `call`. Returns
-/// false when there is no supervisor (the thread is then killed by the caller).
-fn call_supervisor(t: &Arc<Thread>) -> bool {
-    let Some(p) = &t.process else { return false };
-    let Some(ep) = p.supervisor.lock().clone() else { return false };
+enum Call {
+    Sent,
+    /// No supervisor (the thread is then killed by the caller).
+    NoSupervisor,
+    /// The supervisor's endpoint belongs to this CPU: the thread must move there first.
+    MoveTo(u32),
+}
+
+/// Send the message in the thread's IPC buffer to the supervisor as a `call`.
+fn call_supervisor(t: &Arc<Thread>) -> Call {
+    let Some(p) = &t.process else { return Call::NoSupervisor };
+    let Some(ep) = p.supervisor.lock().clone() else { return Call::NoSupervisor };
+    let owner = ep.senders.owner();
+    if owner != crate::cpu::current() {
+        return Call::MoveTo(owner);
+    }
     let cap = Capability {
         object: Object::Endpoint(ep.clone()),
         rights: Rights::SEND,
@@ -58,24 +69,39 @@ fn call_supervisor(t: &Arc<Thread>) -> bool {
     // Always blocks (the supervisor replies through `on_reply`), unless the supervisor is
     // already waiting, in which case the thread parks in BlockedReply straight away.
     let _ = ipc::send(t, &ep, &cap, true);
-    true
+    Call::Sent
 }
 
 /// A redirected syscall from the current (foreign) thread.
 pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
     // The supervisor sees the thread now; a requested interrupt is moot.
     t.interrupt_pending.store(false, Ordering::Relaxed);
-    if !fill_registers(t, frame, SYSCALL) || !call_supervisor(t) {
-        crate::kprintln!("{}: foreign syscall {} with no supervisor; thread killed", t.name(), frame.rax);
+    if !fill_registers(t, frame, SYSCALL) {
+        crate::kprintln!("{}: foreign syscall {} with no IPC buffer; thread killed", t.name(), frame.rax);
         sched::exit_current();
+        return;
+    }
+    match call_supervisor(t) {
+        Call::Sent => {}
+        // Re-issued on the supervisor's CPU.
+        Call::MoveTo(cpu) => crate::syscall::rerun_on(frame, cpu),
+        Call::NoSupervisor => {
+            crate::kprintln!("{}: foreign syscall {} with no supervisor; thread killed", t.name(), frame.rax);
+            sched::exit_current();
+        }
     }
 }
 
 /// `ForeignInterrupt` was requested and the current (foreign) thread is about to return to
 /// user mode from an interrupt: call the supervisor with its registers instead.
 pub fn on_interrupt(t: &Arc<Thread>, frame: &mut TrapFrame) {
-    if !fill_registers(t, frame, INTERRUPT) || !call_supervisor(t) {
-        t.interrupt_pending.store(false, Ordering::Relaxed);
+    if !fill_registers(t, frame, INTERRUPT) {
+        return;
+    }
+    if let Call::MoveTo(cpu) = call_supervisor(t) {
+        // Delivered when it next returns to user mode, there.
+        t.interrupt_pending.store(true, Ordering::Relaxed);
+        sched::move_current(cpu);
     }
 }
 
@@ -105,7 +131,15 @@ pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
         buf.data[FAULT_ADDR] = addr;
         buf.len = (FAULT_ADDR + 1) as u32;
     }
-    call_supervisor(t)
+    match call_supervisor(t) {
+        Call::Sent => true,
+        Call::NoSupervisor => false,
+        Call::MoveTo(cpu) => {
+            // The faulting instruction runs again there and faults again.
+            sched::move_current(cpu);
+            true
+        }
+    }
 }
 
 /// `ForeignResume`: the supervisor finishes a parked syscall with the message in its own

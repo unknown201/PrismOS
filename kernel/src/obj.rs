@@ -1,6 +1,7 @@
 //! Kernel objects (spec Section 3.1). All are reference counted; a capability holds an
-//! `Arc`. Interrupts are disabled whenever kernel code runs, and there is one CPU, so the
-//! spin locks here never spin; they document what is mutable.
+//! `Arc`. Interrupts are disabled whenever kernel code runs. IPC and scheduling state is in
+//! `CpuCell`s, owned by one CPU each (SMP proposal); a process's own tables keep spin locks,
+//! which another CPU can now contend for.
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -282,6 +283,8 @@ pub enum ThreadState {
     /// Stopped for migration (`ProcFreeze`); never scheduled until `ProcResume`.
     Frozen,
     Dead,
+    /// Leaving for another CPU (SMP): made ready there once handed over.
+    Moving,
 }
 
 pub const KERNEL_STACK_FRAMES: usize = 8; // 32 KiB
@@ -313,7 +316,7 @@ impl KernelStack {
 pub struct StateWord(core::sync::atomic::AtomicU8);
 
 impl StateWord {
-    const ALL: [ThreadState; 9] = [
+    const ALL: [ThreadState; 10] = [
         ThreadState::Suspended,
         ThreadState::Ready,
         ThreadState::Running,
@@ -323,6 +326,7 @@ impl StateWord {
         ThreadState::BlockedNotification,
         ThreadState::Frozen,
         ThreadState::Dead,
+        ThreadState::Moving,
     ];
 
     pub const fn new(s: ThreadState) -> StateWord {
@@ -436,6 +440,22 @@ impl Thread {
             Some(p) => alloc::format!("{}:{}", p.name.lock(), self.index),
             None => String::from("idle"),
         }
+    }
+
+    /// The CPU that owns this thread's state: the one it runs on, or, while it is
+    /// blocked, the one that owns what it waits for (SMP proposal, Section 6).
+    pub fn owner(&self) -> u32 {
+        self.sched.owner()
+    }
+
+    /// Give the thread's state to CPU `to`. Only the owner may, while the thread is not
+    /// running on it.
+    pub fn hand_over(&self, to: u32) {
+        self.sched.hand_over(to);
+        self.reply_to.hand_over(to);
+        self.blocked_on.hand_over(to);
+        self.wants_reply.hand_over(to);
+        self.pending_send.hand_over(to);
     }
 
     /// Any CPU may read this.

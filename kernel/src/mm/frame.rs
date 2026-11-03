@@ -198,6 +198,12 @@ pub fn free_frames(start: PhysAddr, count: usize) {
     }
 }
 
+/// A free frame below 1 MiB (for the AP trampoline), straight from the bitmap.
+pub fn alloc_low() -> Option<PhysAddr> {
+    let f = frames();
+    (1..256usize).find(|&i| i < f.free.frames() && f.free.claim(i)).map(|i| PhysAddr::new(i as u64 * FRAME_SIZE))
+}
+
 /// True if any page of the range is RAM known to the allocator (free or allocated).
 pub fn is_ram(start: PhysAddr, count: usize) -> bool {
     let f = frames();

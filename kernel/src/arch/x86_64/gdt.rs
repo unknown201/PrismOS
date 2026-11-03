@@ -1,6 +1,9 @@
-//! GDT and TSS. Kernel code/data, user data/code, one TSS with a dedicated double-fault
-//! stack and the ring-0 stack used on entry from ring 3 (`rsp0`, updated per thread).
+//! GDT and TSS. Kernel code/data, user data/code, and a TSS with a dedicated double-fault
+//! stack and the ring-0 stack used on entry from ring 3 (`rsp0`, updated per thread). Each
+//! CPU has its own GDT and TSS (same selectors); the bootstrap CPU's are static.
 
+use alloc::boxed::Box;
+use alloc::vec;
 use spin::Lazy;
 use x86_64::VirtAddr;
 use x86_64::instructions::segmentation::{CS, DS, ES, FS, GS, SS, Segment};
@@ -47,7 +50,10 @@ static TSS: Lazy<TaskStateSegment> = Lazy::new(|| {
     tss
 });
 
-static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
+static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| build(&TSS));
+
+/// A GDT in the layout the entry paths expect, with `tss`.
+fn build(tss: &'static TaskStateSegment) -> (GlobalDescriptorTable, Selectors) {
     let mut gdt = GlobalDescriptorTable::new();
     let kernel_code = gdt.append(Descriptor::kernel_code_segment());
     let kernel_data = gdt.append(Descriptor::kernel_data_segment());
@@ -55,7 +61,7 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
     // user code.
     let user_data = gdt.append(Descriptor::user_data_segment());
     let user_code = gdt.append(Descriptor::user_code_segment());
-    let tss = gdt.append(Descriptor::tss_segment(&TSS));
+    let tss = gdt.append(Descriptor::tss_segment(tss));
     (
         gdt,
         Selectors {
@@ -66,14 +72,39 @@ static GDT: Lazy<(GlobalDescriptorTable, Selectors)> = Lazy::new(|| {
             tss,
         },
     )
-});
+}
+
+pub fn bsp_tss() -> *mut TaskStateSegment {
+    &*TSS as *const TaskStateSegment as *mut TaskStateSegment
+}
 
 pub fn selectors() -> Selectors {
     GDT.1
 }
 
 pub fn init() {
-    let (gdt, sel) = &*GDT;
+    load(&GDT.0, &GDT.1);
+}
+
+/// An AP's own GDT and TSS, with its own double-fault and boot interrupt stacks. Returns
+/// the TSS for the AP's per-CPU block (set up after this: loading the GDT clears GS).
+pub fn init_ap() -> *mut TaskStateSegment {
+    fn stack(size: usize) -> VirtAddr {
+        let s: &'static mut [u8] = vec![0u8; size].leak();
+        (VirtAddr::from_ptr(s.as_ptr()) + size as u64).align_down(16u64)
+    }
+    let mut tss = TaskStateSegment::new();
+    tss.interrupt_stack_table[DOUBLE_FAULT_IST_INDEX as usize] = stack(IST_STACK_SIZE);
+    tss.privilege_stack_table[0] = stack(BOOT_INT_STACK_SIZE);
+    let tss: &'static mut TaskStateSegment = Box::leak(Box::new(tss));
+    let tss_ptr: *mut TaskStateSegment = tss;
+    // SAFETY: the TSS lives for good; the GDT references it.
+    let g: &'static (GlobalDescriptorTable, Selectors) = Box::leak(Box::new(build(unsafe { &*tss_ptr })));
+    load(&g.0, &g.1);
+    tss_ptr
+}
+
+fn load(gdt: &'static GlobalDescriptorTable, sel: &Selectors) {
     assert_eq!(sel.kernel_code.0 as u64, KERNEL_CS);
     assert_eq!(sel.kernel_data.0 as u64, KERNEL_SS);
     assert_eq!(sel.user_data.0 as u64, USER_SS);
@@ -91,12 +122,4 @@ pub fn init() {
     }
 }
 
-/// Set the ring-0 stack used when entering the kernel from ring 3.
-pub fn set_kernel_stack(top: VirtAddr) {
-    // SAFETY: the TSS is only mutated here, with interrupts disabled, and the CPU reads
-    // rsp0 only on a privilege-level change.
-    unsafe {
-        let tss = &*TSS as *const TaskStateSegment as *mut TaskStateSegment;
-        (*tss).privilege_stack_table[0] = top;
-    }
-}
+

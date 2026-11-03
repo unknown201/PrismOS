@@ -147,6 +147,12 @@ unsafe extern "C" fn trap_common() {
 pub unsafe extern "C" fn trap_restore() {
     naked_asm!(
         "mov rsp, rax",
+        // Off the previous thread's stack now: hand over threads that are leaving this
+        // CPU (the call uses the free stack below the frame; rsp is 16-byte aligned).
+        "cmp qword ptr gs:[{moves}], 0",
+        "je 3f",
+        "call {after_switch}",
+        "3:",
         "test qword ptr [rsp + 18*8], 3",
         "jz 2f",
         "swapgs",
@@ -168,7 +174,13 @@ pub unsafe extern "C" fn trap_restore() {
         "pop rax",
         "add rsp, 16", // vector + error code
         "iretq",
+        moves = const super::percpu::PERCPU_MOVES_PENDING,
+        after_switch = sym after_switch,
     )
+}
+
+extern "C" fn after_switch() {
+    crate::sched::after_switch();
 }
 
 /// Jump into `frame` and never return. Used once, to start the scheduler.

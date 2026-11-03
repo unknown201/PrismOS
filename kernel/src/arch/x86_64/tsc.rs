@@ -36,3 +36,11 @@ pub fn uptime_us() -> u64 {
 pub fn uptime_ms() -> u64 {
     uptime_us() / 1000
 }
+
+/// Busy-wait `us` microseconds.
+pub fn spin_us(us: u64) {
+    let until = uptime_us() + us;
+    while uptime_us() < until {
+        core::hint::spin_loop();
+    }
+}

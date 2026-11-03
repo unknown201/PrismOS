@@ -2,6 +2,12 @@
 //!
 //! Message data lives in each thread's IPC buffer page; the kernel copies between the two
 //! pages at rendezvous and moves capabilities between tables.
+//!
+//! SMP: an endpoint's queues and a notification's waiters belong to the CPU that created
+//! the object. `send`, `recv`, `reply` and `notification_wait` run on that CPU (the system
+//! call moves the thread there first, see `syscall::owner_cpu`), so every thread they
+//! touch is owned by the CPU running them. A signal from another CPU sets the bits at once
+//! and asks the owner to wake a waiter.
 
 use alloc::sync::Arc;
 
@@ -150,7 +156,20 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
 }
 
 pub fn notification_signal(ntf: &Arc<Notification>, bits: u64) {
-    ntf.word.fetch_or(bits, core::sync::atomic::Ordering::Relaxed);
+    ntf.word.fetch_or(bits, core::sync::atomic::Ordering::AcqRel);
+    let owner = ntf.waiters.owner();
+    if owner != crate::cpu::current() {
+        crate::cpu::post(owner, crate::cpu::Msg::Signal(ntf.clone()));
+        return;
+    }
+    notification_wake(ntf);
+}
+
+/// Wake a waiter of `ntf` (on the CPU that owns it) if bits are set.
+pub fn notification_wake(ntf: &Arc<Notification>) {
+    if ntf.word.load(core::sync::atomic::Ordering::Acquire) == 0 {
+        return;
+    }
     let waiter = pop_live(&mut ntf.waiters.borrow(), ThreadState::BlockedNotification);
     if let Some(w) = waiter {
         let word = ntf.word.swap(0, core::sync::atomic::Ordering::Relaxed);
