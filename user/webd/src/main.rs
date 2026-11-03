@@ -4,8 +4,11 @@
 //! service's endpoint, so their output streams back to the tab that started them, and the
 //! tables of the interface are answered straight from `procd`, `fabricd`, `pkgd`, `init` and
 //! `fsd`. Files and store objects stream in and out through frames (`PUT`/`GET /file`,
-//! `/object`). Access is a token the operator sets with `web token <secret>`, carried in a
-//! cookie after `POST /login`. The browser does the rendering; this service only relays.
+//! `/object`). People log in with an account (`POST /login` with a name and a token; authd
+//! issues a session and its secret becomes the cookie); everything a browser then asks for
+//! runs with capabilities minted with that person's badge, so procd, pkgd and the store see
+//! who it is, not webd. While no account has a token the interface is open, as the machine.
+//! The browser does the rendering; this service only relays.
 //!
 //! Two threads: the main thread is the console every web-started program writes to (its
 //! endpoint, badge = the command id), the network thread owns the sockets.
@@ -23,19 +26,136 @@ use alloc::collections::VecDeque;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, console, net, slots};
+use prism_abi::{CapSlot, Rights, auth, console, net, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
 
 prism_rt::entry!(main);
 
 pub const NETD: CapSlot = slots::ARG1;
-pub const FABRIC: CapSlot = slots::ARG2;
-pub const PROCD: CapSlot = slots::ARG3;
-pub const PKGD: CapSlot = slots::ARG4;
-pub const SVC: CapSlot = slots::ARG5;
+/// webd's own capabilities: the machine's (badge 0, with DERIVE for minting people's).
+pub const OWN_FABRIC: CapSlot = slots::ARG2;
+pub const OWN_PROCD: CapSlot = slots::ARG3;
+pub const OWN_PKGD: CapSlot = slots::ARG4;
+pub const OWN_SVC: CapSlot = slots::ARG5;
 /// The store (`casd`).
-pub const STORE: CapSlot = slots::ARG6;
+pub const OWN_STORE: CapSlot = slots::ARG6;
+pub const AUTHD: CapSlot = slots::AUTH;
+
+/// What a request acts as: the services, minted with the person's badge (webd's own for the
+/// machine, when no login is needed).
+#[derive(Clone, Copy)]
+pub struct Caps {
+    pub badge: u64,
+    pub procd: CapSlot,
+    pub pkgd: CapSlot,
+    pub svc: CapSlot,
+    pub store: CapSlot,
+    pub fabric: CapSlot,
+}
+
+const MACHINE: Caps = Caps { badge: 0, procd: OWN_PROCD, pkgd: OWN_PKGD, svc: OWN_SVC, store: OWN_STORE, fabric: OWN_FABRIC };
+
+/// The request being handled acts as this (the network thread handles one connection at a
+/// time and sets it first).
+static CALLER: Mutex<(Caps, String)> = Mutex::new((MACHINE, String::new()));
+
+pub fn c_procd() -> CapSlot {
+    CALLER.lock().0.procd
+}
+pub fn c_pkgd() -> CapSlot {
+    CALLER.lock().0.pkgd
+}
+pub fn c_svc() -> CapSlot {
+    CALLER.lock().0.svc
+}
+pub fn c_store() -> CapSlot {
+    CALLER.lock().0.store
+}
+pub fn c_fabric() -> CapSlot {
+    CALLER.lock().0.fabric
+}
+pub fn caller_name() -> String {
+    let n = CALLER.lock().1.clone();
+    if n.is_empty() { String::from("machine") } else { n }
+}
+
+fn set_caller(who: &Option<(Caps, String)>) {
+    *CALLER.lock() = who.clone().unwrap_or((MACHINE, String::new()));
+}
+
+/// Signed-in browsers: (session secret, their capabilities, name, last confirmed ms).
+static PEOPLE: Mutex<Vec<(String, Caps, String, u64)>> = Mutex::new(Vec::new());
+/// Whether any account has a token (then every request needs a session), and when asked.
+static LOCKED: Mutex<(bool, u64)> = Mutex::new((false, 0));
+/// How long a session is trusted before authd is asked again (a `user kick` or a logout
+/// elsewhere takes effect within this).
+const RECHECK_MS: u64 = 10_000;
+
+fn locked() -> bool {
+    let now = sys::uptime_ms();
+    {
+        let l = LOCKED.lock();
+        if l.1 != 0 && now < l.1 + 3000 {
+            return l.0;
+        }
+    }
+    // When authd cannot answer, err on the side of a login.
+    let v = ipc::Message::new(auth::LOCKED).call(AUTHD).map(|r| r.word(0) != 0).unwrap_or(true);
+    *LOCKED.lock() = (v, now);
+    v
+}
+
+fn mint_caps(badge: u64) -> Option<Caps> {
+    let m = |src: CapSlot| cap::mint(0, src, 0, Rights::SEND | Rights::GRANT, badge).ok();
+    Some(Caps { badge, procd: m(OWN_PROCD)?, pkgd: m(OWN_PKGD)?, svc: m(OWN_SVC)?, store: m(OWN_STORE)?, fabric: m(OWN_FABRIC)? })
+}
+
+fn drop_caps(c: Caps) {
+    for s in [c.procd, c.pkgd, c.svc, c.store, c.fabric] {
+        let _ = cap::delete(s);
+    }
+}
+
+/// Who a request with this cookie is: Some((caps, name)) when it may come in (the machine
+/// itself while no account has a token), None when it must log in.
+fn who_is(cookie: Option<&str>) -> Option<(Caps, String)> {
+    if !locked() {
+        return Some((MACHINE, String::new()));
+    }
+    let secret = cookie.filter(|c| !c.is_empty())?;
+    let now = sys::uptime_ms();
+    if let Some((_, caps, name, at)) = PEOPLE.lock().iter().find(|(s, _, _, _)| s == secret)
+        && now < at + RECHECK_MS
+    {
+        return Some((*caps, name.clone()));
+    }
+    let r = ipc::Message::new(auth::SESSION).bytes(secret.as_bytes()).call(AUTHD).ok();
+    let found = r.filter(|r| r.label() == 0).map(|r| {
+        let mut b = [0u8; 64];
+        let n = r.bytes_at(1, &mut b);
+        (r.word(0), String::from_utf8_lossy(&b[..n]).into_owned())
+    });
+    let mut people = PEOPLE.lock();
+    match found {
+        Some((badge, name)) => {
+            if let Some(e) = people.iter_mut().find(|(s, _, _, _)| s == secret) {
+                e.3 = now;
+                return Some((e.1, e.2.clone()));
+            }
+            let caps = mint_caps(badge)?;
+            people.push((String::from(secret), caps, name.clone(), now));
+            Some((caps, name))
+        }
+        None => {
+            // Ended (logout, `user kick`, authd restarted): forget it.
+            if let Some(i) = people.iter().position(|(s, _, _, _)| s == secret) {
+                drop_caps(people.remove(i).1);
+            }
+            None
+        }
+    }
+}
 const PORT: u64 = 8080;
 const TLS_PORT: u64 = 443;
 
@@ -202,11 +322,13 @@ struct Conn {
     download: Option<Download>,
     /// The upload and the body bytes still to come.
     upload: Option<(Upload, u64)>,
+    /// Who this connection acts for (its cookie's session), once known.
+    who: Option<(Caps, String)>,
 }
 
 impl Conn {
     fn new(handle: u64, now: u64, tls: Option<tls::Tls>) -> Conn {
-        Conn { handle, rx: Vec::new(), tx: Vec::new(), wire: Vec::new(), tls, ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None }
+        Conn { handle, rx: Vec::new(), tx: Vec::new(), wire: Vec::new(), tls, ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None, who: None }
     }
 
     /// Bytes queued for the socket, whichever buffer holds them.
@@ -365,6 +487,8 @@ extern "C" fn net_thread(ntf: u64) -> ! {
 
         for (i, slot) in conns.iter_mut().enumerate() {
             let Some(c) = slot.as_mut() else { continue };
+            // Everything done for this connection is done as its person.
+            set_caller(&c.who);
             let mut finished = false;
             if c.tls.is_some() {
                 // Encrypted bytes come in through the frame and out of rustls into rx.
@@ -626,27 +750,52 @@ fn receive_tls(c: &mut Conn) -> bool {
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
 fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    let authed = ops::authorized(req.cookie.as_deref());
+    c.who = who_is(req.cookie.as_deref());
+    set_caller(&c.who);
+    let authed = c.who.is_some();
     match (req.method.as_str(), path) {
         ("GET", "/auth") => {
             let state = if authed { "ok" } else { "locked" };
             let https = if SHARED.lock().https { "X-Prism-Https: 1\r\n" } else { "" };
-            c.tx.extend_from_slice(&http::response_with("200 OK", "text/plain", https, state.as_bytes()));
+            let user = alloc::format!("{https}X-Prism-User: {}\r\n", c.who.as_ref().map(|w| w.1.clone()).unwrap_or_default());
+            c.tx.extend_from_slice(&http::response_with("200 OK", "text/plain", &user, state.as_bytes()));
             c.close_after_flush = true;
         }
         ("POST", "/login") => {
-            let token = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            let token = token.trim();
-            if ops::token_matches(token) {
-                let secure = if c.tls.is_some() { "; Secure" } else { "" };
-                let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
-                c.tx.extend_from_slice(head.as_bytes());
-            } else {
-                c.tx.extend_from_slice(b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            // Body: `name\ntoken` (a bare token is the admin account's, as before accounts).
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            let (name, token) = body.trim().split_once('\n').map(|(n, t)| (n.trim(), t.trim())).unwrap_or(("admin", body.trim()));
+            let q = alloc::format!("{name}\n{token}\nweb");
+            match ipc::Message::new(auth::LOGIN).bytes(q.as_bytes()).call(AUTHD) {
+                Ok(r) if r.label() == 0 => {
+                    let mut b = [0u8; 80];
+                    let n = r.bytes_at(1, &mut b);
+                    let secret = String::from_utf8_lossy(&b[..n]).into_owned();
+                    let secure = if c.tls.is_some() { "; Secure" } else { "" };
+                    let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
+                    c.tx.extend_from_slice(head.as_bytes());
+                }
+                Ok(r) => {
+                    let mut b = [0u8; 120];
+                    let n = r.bytes_at(0, &mut b);
+                    let why = String::from_utf8_lossy(&b[..n]).into_owned();
+                    c.tx.extend_from_slice(&http::response("401 Unauthorized", "text/plain", why.as_bytes()));
+                }
+                Err(_) => c.tx.extend_from_slice(&http::response("503 Service Unavailable", "text/plain", b"authd is not answering")),
             }
             c.close_after_flush = true;
         }
         ("POST", "/logout") => {
+            if let Some((caps, _)) = &c.who
+                && caps.badge != 0
+            {
+                let _ = ipc::Message::new(auth::LOGOUT).word(caps.badge).call(AUTHD);
+                let mut people = PEOPLE.lock();
+                if let Some(i) = people.iter().position(|e| e.1.badge == caps.badge) {
+                    drop_caps(people.remove(i).1);
+                }
+            }
+            c.who = None;
             c.tx.extend_from_slice(b"HTTP/1.1 204 No Content\r\nSet-Cookie: prism=; Path=/; HttpOnly; Max-Age=0\r\nConnection: close\r\n\r\n");
             c.close_after_flush = true;
         }
@@ -800,7 +949,7 @@ fn write_filled(c: &mut Conn) {
     }
     let ok = match c.upload.as_mut() {
         Some((Upload::File(id, off) | Upload::Object(id, off), _)) => {
-            let r = prism_store::Cluster::new(STORE, FABRIC).write_frame(prism_store::NODE | *id, *off, n, cap);
+            let r = prism_store::Cluster::new(c_store(), c_fabric()).write_frame(prism_store::NODE | *id, *off, n, cap);
             *off += n as u64;
             r.is_ok()
         }
@@ -815,7 +964,7 @@ fn write_filled(c: &mut Conn) {
 fn finish_upload(c: &mut Conn) {
     match c.upload.take() {
         Some((Upload::File(id, written), _)) => {
-            let _ = prism_store::Cluster::new(STORE, FABRIC).fsync(prism_store::NODE | id);
+            let _ = prism_store::Cluster::new(c_store(), c_fabric()).fsync(prism_store::NODE | id);
             c.respond("200 OK", &alloc::format!("{written} bytes written\n"));
         }
         Some((Upload::Object(id, written), _)) => {
@@ -843,7 +992,7 @@ fn pump_download(c: &mut Conn) {
     };
     let Some(d) = c.download.as_mut() else { return };
     let want = ((d.size - d.off) as usize).min(FRAME_BYTES);
-    let n = prism_store::Cluster::new(STORE, FABRIC).read_frame(prism_store::NODE | d.ino, d.off, want, cap, 0).unwrap_or(0);
+    let n = prism_store::Cluster::new(c_store(), c_fabric()).read_frame(prism_store::NODE | d.ino, d.off, want, cap, 0).unwrap_or(0);
     if n == 0 {
         // Short file or a read error: the browser sees a truncated download.
         c.download = None;

@@ -1,6 +1,10 @@
 //! `shell`: a line editor and launcher. Every command is its own program (package): the
 //! shell asks `procd` to run `<word> <rest>` on this node with this console, then waits
 //! for the process to exit before showing the next prompt.
+//!
+//! The shell is the console: its programs run as `console` (the machine's admin at the
+//! serial line) until someone types `login <name>`; then they run as that person, with
+//! that person's limits, until `logout`.
 
 #![no_std]
 #![no_main]
@@ -12,12 +16,13 @@ use alloc::vec::Vec;
 use core::cell::Cell;
 
 use prism_abi::console::{MAX_BYTES, READ, SUBSCRIBE, WRITE};
-use prism_abi::{CapSlot, procd, slots};
+use prism_abi::{CapSlot, auth, procd, slots};
 use prism_rt::{cap, ipc};
 
 prism_rt::entry!(main);
 
 const PROCD: CapSlot = slots::ARG3;
+const AUTHD: CapSlot = slots::ARG5;
 
 struct Console {
     ep: CapSlot,
@@ -75,11 +80,48 @@ impl Console {
 }
 
 /// Start `line` as a program on this node and wait for it to finish.
-fn launch(con: &Console, line: &str, exit_ntf: CapSlot) {
+/// Who the console's programs run as: (session badge, name), or None for `console`.
+struct Login(Option<(u64, String)>);
+
+fn text_of(r: &ipc::Reply, at: usize) -> String {
+    let mut b = [0u8; 300];
+    let n = r.bytes_at(at, &mut b);
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+fn login(con: &Console, who: &mut Login, name: &str, token: &str) {
+    let q = alloc::format!("{name}\n{token}\nconsole");
+    match ipc::Message::new(auth::LOGIN).bytes(q.as_bytes()).call(AUTHD) {
+        Ok(r) if r.label() == 0 => {
+            let badge = r.word(0);
+            if let Some((old, _)) = who.0.take() {
+                let _ = ipc::Message::new(auth::LOGOUT).word(old).call(AUTHD);
+            }
+            who.0 = Some((badge, String::from(name)));
+            con.write(&alloc::format!("Welcome to PrismOS, {name}. `store cat readme` is the welcome note; `user` shows who you are.\r\n"));
+        }
+        Ok(r) => con.write(&alloc::format!("login: {}\r\n", text_of(&r, 0))),
+        Err(e) => con.write(&alloc::format!("authd: {e:?}\r\n")),
+    }
+}
+
+fn logout(con: &Console, who: &mut Login) {
+    match who.0.take() {
+        Some((badge, name)) => {
+            let _ = ipc::Message::new(auth::LOGOUT).word(badge).call(AUTHD);
+            con.write(&alloc::format!("{name} logged out; the console is the machine's again\r\n"));
+        }
+        None => con.write("not logged in (this is the console)\r\n"),
+    }
+}
+
+fn launch(con: &Console, line: &str, exit_ntf: CapSlot, who: &Login) {
     let mut words = line.splitn(2, ' ');
     let program = words.next().unwrap_or("").trim();
     let args = words.next().unwrap_or("").trim();
-    let blob = alloc::format!("{program}\0{args}\0\0\0");
+    // The fifth field: the logged-in person's session, which procd runs the program as.
+    let as_badge = who.0.as_ref().map(|(b, _)| alloc::format!("{b}")).unwrap_or_default();
+    let blob = alloc::format!("{program}\0{args}\0\0\0{as_badge}\0");
     let r = match ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).call(PROCD) {
         Ok(r) => r,
         Err(e) => {
@@ -137,10 +179,17 @@ fn main(_arg: u64) {
     con.subscribe();
     let exit_ntf = ipc::notification_create().expect("exit notification");
 
-    con.write("\r\nPrismOS 0.1.0 shell. Type `help`.\r\n");
+    con.write("\r\nPrismOS 0.1.0 shell. Type `help`; `login <name>` to work as someone.\r\n");
     let mut line = String::new();
     let mut history: Vec<String> = Vec::new();
     let mut escape: Vec<u8> = Vec::new();
+    let mut who = Login(None);
+    // `login <name>` without a token asks for one, without echoing it.
+    let mut asking_token: Option<String> = None;
+    let prompt = |who: &Login| match &who.0 {
+        Some((_, n)) => alloc::format!("{n}@prism> "),
+        None => String::from("prism> "),
+    };
     con.write("prism> ");
     loop {
         for b in con.read() {
@@ -163,31 +212,55 @@ fn main(_arg: u64) {
                 b'\r' | b'\n' => {
                     con.write("\r\n");
                     let cmd = String::from(line.trim());
-                    if !cmd.is_empty() {
-                        launch(&con, &cmd, exit_ntf);
-                        history.push(cmd);
-                    }
                     line.clear();
-                    con.write("prism> ");
+                    if let Some(name) = asking_token.take() {
+                        login(&con, &mut who, &name, &cmd);
+                    } else {
+                        let words: Vec<&str> = cmd.split_whitespace().collect();
+                        match words.as_slice() {
+                            ["login", name] => {
+                                asking_token = Some(String::from(*name));
+                                con.write("token: ");
+                                history.push(cmd.clone());
+                                continue;
+                            }
+                            ["login", name, token] => {
+                                login(&con, &mut who, name, token);
+                                // Never keep a token in the history.
+                                history.push(alloc::format!("login {name}"));
+                            }
+                            ["login", ..] => con.write("usage: login <name> [token]\r\n"),
+                            ["logout"] => logout(&con, &mut who),
+                            [] => {}
+                            _ => {
+                                launch(&con, &cmd, exit_ntf, &who);
+                                history.push(cmd);
+                            }
+                        }
+                    }
+                    con.write(&prompt(&who));
                 }
                 0x7f | 0x08 => {
-                    if line.pop().is_some() {
+                    if line.pop().is_some() && asking_token.is_none() {
                         con.write("\x08 \x08");
                     }
                 }
                 0x1b => escape.push(b),
                 0x03 => {
-                    con.write("^C\r\nprism> ");
+                    con.write("^C\r\n");
+                    con.write(&prompt(&who));
                     line.clear();
+                    asking_token = None;
                 }
                 0x0c => {
                     let _ = ipc::Message::new(prism_abi::console::CLEAR).call(ep);
-                    con.write("prism> ");
+                    con.write(&prompt(&who));
                     con.write(&line);
                 }
                 b if (0x20..0x7f).contains(&b) => {
                     line.push(b as char);
-                    con.write(core::str::from_utf8(&[b]).unwrap_or(""));
+                    let echo = [b];
+                    con.write(if asking_token.is_some() { "*" } else { core::str::from_utf8(&echo).unwrap_or("") });
                 }
                 _ => {}
             }

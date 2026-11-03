@@ -40,6 +40,8 @@ pub struct FrameObj {
     pub phys: PhysAddr,
     pub count: usize,
     pub device: bool,
+    /// The budget these frames were charged to; they go back to it when freed.
+    pool: Option<Arc<MemoryPool>>,
 }
 
 impl FrameObj {
@@ -52,6 +54,7 @@ impl FrameObj {
             phys,
             count,
             device: false,
+            pool: None,
         }))
     }
 
@@ -60,6 +63,7 @@ impl FrameObj {
             phys,
             count,
             device: true,
+            pool: None,
         })
     }
 
@@ -69,6 +73,7 @@ impl FrameObj {
             phys,
             count,
             device: false,
+            pool: None,
         })
     }
 
@@ -90,38 +95,75 @@ impl Drop for FrameObj {
         if !self.device {
             frame::free_frames(self.phys, self.count);
         }
+        if let Some(pool) = self.pool.take() {
+            pool.refund(self.count);
+        }
     }
 }
 
 /// Budget of frames a holder may allocate. The root process gets one covering all free
-/// memory and hands out sub-budgets.
+/// memory and hands out sub-budgets (`PoolSplit`): a sub-budget also draws on its parent,
+/// so it caps a holder's use without setting memory aside. Frames go back to the budget
+/// they were charged to when their last capability goes.
 pub struct MemoryPool {
     pub remaining: AtomicUsize,
+    parent: Option<Arc<MemoryPool>>,
 }
 
 impl MemoryPool {
     pub fn new(frames: usize) -> Arc<Self> {
         Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
+            parent: None,
         })
     }
 
-    pub fn alloc(&self, count: usize, align: usize) -> Option<Arc<FrameObj>> {
+    /// A budget of `frames` inside this one.
+    pub fn split(self: &Arc<Self>, frames: usize) -> Arc<Self> {
+        Arc::new(MemoryPool {
+            remaining: AtomicUsize::new(frames),
+            parent: Some(self.clone()),
+        })
+    }
+
+    /// Take `count` frames from this budget and every one above it, or from none.
+    fn charge(&self, count: usize) -> bool {
         loop {
             let cur = self.remaining.load(Ordering::Relaxed);
-            let next = cur.checked_sub(count)?;
-            if self
-                .remaining
-                .compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed)
-                .is_ok()
-            {
+            let Some(next) = cur.checked_sub(count) else { return false };
+            if self.remaining.compare_exchange(cur, next, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
                 break;
             }
         }
+        if let Some(p) = &self.parent
+            && !p.charge(count)
+        {
+            self.remaining.fetch_add(count, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    fn refund(&self, count: usize) {
+        self.remaining.fetch_add(count, Ordering::Relaxed);
+        if let Some(p) = &self.parent {
+            p.refund(count);
+        }
+    }
+
+    pub fn alloc(self: &Arc<Self>, count: usize, align: usize) -> Option<Arc<FrameObj>> {
+        if !self.charge(count) {
+            return None;
+        }
         match FrameObj::alloc(count, align) {
-            Some(f) => Some(f),
+            Some(f) => {
+                // Fresh: nobody else holds it yet.
+                let mut f = Arc::try_unwrap(f).ok()?;
+                f.pool = Some(self.clone());
+                Some(Arc::new(f))
+            }
             None => {
-                self.remaining.fetch_add(count, Ordering::Relaxed);
+                self.refund(count);
                 None
             }
         }

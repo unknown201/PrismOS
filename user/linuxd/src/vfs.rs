@@ -83,8 +83,10 @@ impl Vfs {
     /// there.
     pub fn with_mounts(mounts: &[(String, String)]) -> Vfs {
         let mut tags = Vec::new();
+        // Only what the manifest maps: a Linux program sees nothing of the machine's store
+        // unless it declares a mount (`mounts = [...]`).
         let mounts: Vec<(String, String)> = if mounts.is_empty() {
-            alloc::vec![(String::from(crate::remote::MOUNT), String::from("/"))]
+            Vec::new()
         } else {
             mounts
                 .iter()

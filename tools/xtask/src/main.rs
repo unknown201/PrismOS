@@ -23,15 +23,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "gpud", "webd", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
-const COMMANDS: &[&str] = &["store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web"];
+const COMMANDS: &[&str] = &["store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
-const PACKAGED_PROGRAMS: &[&str] = &["hello", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web"];
+const PACKAGED_PROGRAMS: &[&str] = &["hello", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).
-const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "casd", "gpud", "webd"];
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -342,6 +342,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             }
         }
     }
+    // Documents for people, found by tag in the store (`store cat readme`): doc/<name>.
+    if let Ok(dir) = fs::read_dir(root.join("docs").join("welcome")) {
+        for entry in dir.flatten() {
+            let path = entry.path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                tar.add_file(&format!("doc/{name}"), &fs::read(&path).expect("read doc"));
+            }
+        }
+    }
     // The web interface's certificate and key (`cargo xtask cert`), as etc/<name>.
     cert_ensure(root, out, false);
     for name in ["web.crt", "web.key"] {
@@ -362,7 +372,11 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             }
         }
     }
-    // Linux programs built in the package container (`linux/`), when fetched to out/linux.
+    // Linux programs built in the package container (`linux/`), when fetched to out/linux;
+    // their root file systems are packed here from the source tree.
+    if out.join("linux").is_dir() {
+        pack_rootfs(root, out);
+    }
     if let Ok(dir) = fs::read_dir(out.join("linux")) {
         for entry in dir.flatten() {
             let path = entry.path();
@@ -540,7 +554,17 @@ fn linux_build(root: &Path, out: &Path, node: &Node) {
     let mut scp = Command::new("scp");
     scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes", "-q", "-r"]).arg(format!("{}:/root/linux-out/.", node.ssh)).arg(out.join("linux"));
     status_ok(scp.status().expect("scp"), "fetch linux binaries");
-    // Root file systems.
+    pack_rootfs(root, out);
+    for e in fs::read_dir(out.join("linux")).unwrap().flatten() {
+        println!("xtask: out/linux/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
+    }
+}
+
+/// Archive each Linux program's `rootfs/` (configuration, a site) into
+/// `out/linux/<name>-rootfs.tar`. Local and quick, so `build` does it every time: a changed
+/// nginx.conf needs no container build.
+fn pack_rootfs(root: &Path, out: &Path) {
+    let _ = fs::create_dir_all(out.join("linux"));
     for entry in fs::read_dir(root.join("linux")).unwrap().flatten() {
         let rootfs = entry.path().join("rootfs");
         if !rootfs.is_dir() {
@@ -556,10 +580,6 @@ fn linux_build(root: &Path, out: &Path, node: &Node) {
         }
         let path = out.join("linux").join(format!("{name}-rootfs.tar"));
         fs::write(&path, b.finish()).unwrap();
-        println!("xtask: {} ({} files)", path.display(), files.len());
-    }
-    for e in fs::read_dir(out.join("linux")).unwrap().flatten() {
-        println!("xtask: out/linux/{} ({} bytes)", e.file_name().to_string_lossy(), e.metadata().map(|m| m.len()).unwrap_or(0));
     }
 }
 
@@ -629,12 +649,18 @@ fn collect_files(base: &Path, dir: &Path, out: &mut Vec<String>) {
 /// must already exist (see vm/create-vm.sh).
 fn deploy(root: &Path, out: &Path, node: &Node, format: bool) {
     let img = out.join("prismos-head.img");
+    let tail = out.join("prismos-tail.img");
     println!("xtask: uploading {} to {}", img.display(), node.name);
     let mut scp = Command::new("scp");
     scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes"])
         .arg(&img)
         .arg(format!("{}:/root/prismos.img", node.ssh));
     status_ok(scp.status().expect("run scp"), "scp image");
+    let mut scp = Command::new("scp");
+    scp.args(["-i", SSH_KEY, "-o", "BatchMode=yes"])
+        .arg(&tail)
+        .arg(format!("{}:/root/prismos-tail.img", node.ssh));
+    status_ok(scp.status().expect("run scp"), "scp image tail");
 
     let script = fs::read_to_string(root.join("vm").join("flash.sh")).expect("vm/flash.sh");
     let mut c = ssh(node, &["bash", "-s", node.vmid, if format { "--format" } else { "" }]);

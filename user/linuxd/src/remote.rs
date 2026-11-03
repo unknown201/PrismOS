@@ -23,8 +23,6 @@ use crate::linux::{EEXIST, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
 const STORE: CapSlot = slots::ARG2;
 const FABRIC: CapSlot = slots::ARG3;
 
-/// The default mount point inside Linux processes.
-pub const MOUNT: &str = "/data";
 
 /// `open` flags.
 pub const OPEN_CREATE: u64 = 1;
@@ -248,6 +246,20 @@ pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 
 pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
     s().truncate(addr(ino), size).map_err(errno)
+}
+
+/// Make a folder of the store and the ones above it (explicit folders, kept when empty):
+/// a manifest's mount of a folder that does not exist yet (`/data=/var/nginx`) works the
+/// first time.
+pub fn ensure_folder(path: &str) {
+    let mut acc = String::new();
+    for part in path.split('/').filter(|p| !p.is_empty()) {
+        acc.push('/');
+        acc.push_str(part);
+        if s().resolve(&acc).is_err() {
+            let _ = s().mkdir(&acc);
+        }
+    }
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {

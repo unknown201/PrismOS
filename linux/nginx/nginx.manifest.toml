@@ -14,10 +14,11 @@ name = "nginx"
 binary = "nginx"
 args = "-c /etc/nginx/nginx.conf"
 rootfs = "nginx-rootfs.tar"
-# The site root and /data are the node's store (CasFS): `gpu render` images and anything
-# written with `store put /www/...` are served at the root; files nginx writes (logs, the
-# pid file) are tagged `linux linux:nginx nginx`. /www/models (served at /models/) is a tag
-# query: every node tagged `model`, wherever it is filed.
-mounts = ["/www=/www", "/data=/ tags=nginx", "/www/models=?model"]
+# Only what it serves and what it writes: the site root /www (`gpu render` images and
+# anything written with `store put /www/...` are served at the root), its own folder for
+# the pid file and the access log (/data is /var/nginx in the store, files tagged `linux
+# linux:nginx nginx`), and /www/models (served at /models/), a tag query: every node tagged
+# `model`, wherever it is filed. Nothing else of the store is visible to it.
+mounts = ["/www=/www", "/data=/var/nginx tags=nginx", "/www/models=?model"]
 latency_class = "interactive"
 trace = false

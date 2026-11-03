@@ -23,6 +23,16 @@ pub fn alloc_frames_from(pool_slot: CapSlot, pages: u64, align_pages: u64) -> Re
     check(syscall3(Syscall::MemAlloc, pool_slot as u64, pages, align_pages)).map(|v| v as CapSlot)
 }
 
+/// A budget of `pages` inside `pool` (it also draws on `pool`); returns its capability.
+pub fn pool_split(pool: CapSlot, pages: u64) -> Result<CapSlot> {
+    check(syscall2(Syscall::PoolSplit, pool as u64, pages)).map(|v| v as CapSlot)
+}
+
+/// Frames left in a budget.
+pub fn pool_remaining_in(pool: CapSlot) -> Result<u64> {
+    check(syscall1(Syscall::PoolInfo, pool as u64))
+}
+
 pub fn alloc_frames(pages: u64) -> Result<CapSlot> {
     alloc_frames_from(slots::MEMORY_POOL, pages, 1)
 }
@@ -71,7 +81,12 @@ pub fn devmem_create(phys: u64, pages: u64) -> Result<CapSlot> {
 /// Allocate fresh zeroed memory and map it read-write into this process. Returns
 /// (frame cap, virtual address).
 pub fn alloc_mapped(pages: u64) -> Result<(CapSlot, u64)> {
-    let frame = alloc_frames(pages)?;
+    alloc_mapped_from(slots::MEMORY_POOL, pages)
+}
+
+/// Like `alloc_mapped`, charged to `pool`.
+pub fn alloc_mapped_from(pool: CapSlot, pages: u64) -> Result<(CapSlot, u64)> {
+    let frame = alloc_frames_from(pool, pages, 1)?;
     let va = reserve_va(pages);
     map_into(0, frame, va, Rights::RW, 0, pages)?;
     Ok((frame, va))

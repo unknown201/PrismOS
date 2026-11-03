@@ -124,6 +124,13 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         .filter_map(|m| m.strip_prefix("mount=").and_then(|m| m.split_once('=')).map(|(l, f)| (String::from(l), String::from(f))))
         .collect();
     let name = argv.first().cloned().unwrap_or_else(|| String::from("linux"));
+    // The store folders the manifest maps (not tag queries) exist before the program looks.
+    for (_, target) in &mounts {
+        let folder = target.split_whitespace().next().unwrap_or("");
+        if !folder.starts_with('?') && folder != "/" {
+            remote::ensure_folder(folder);
+        }
+    }
 
     let elf = take_frame(elf_cap, elf_len).ok_or_else(|| {
         let kinds: Vec<String> = caps.iter().map(|&c| alloc::format!("{:?}", cap::identify(c).map(|(k, _)| k))).collect();

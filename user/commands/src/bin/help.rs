@@ -29,7 +29,11 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
   pkg list|install <n>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
   svc list|reboot  supervised services; reboot this node\r\n\
-  web [token <secret>|token off]  the web interface's address and access token\r\n\
+  web [token <secret>|off]  the web interface's address; the admin account's token\r\n\
+  login <name> [token] / logout  work as an account at this console (`user` shows who you are)\r\n\
+  user [list|add|token|tag|join|limit|del|kick|sessions|audit]  accounts (changes: admins)\r\n\
+  policy [allow|deny <verb> <what> to <who> | rm <n>]  who may run which program and use which service\r\n\
+  store cat readme  the welcome note (a store target may be tags naming one node)\r\n\
   store ls|find|stat|cat|put|tag|attr|alias|mv|rm|history|verify|info  the node's store: nodes, tags, aliases\r\n\
   gpu [info]|rd <off>|wr <off> <val>|bios|fw|boot|chan|run  the node's GPU (gpud); boot GSP-RM, chan = compute channel, run = kernels\r\n\
   gpu render rt|tri [<w> <h> [<param>]] [<name>]  ray trace or rasterise on the GPU into /www/<name>.bmp (nginx: /data/<name>.bmp)\r\n\

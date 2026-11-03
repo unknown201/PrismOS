@@ -124,7 +124,7 @@ impl Pane {
     fn columns(self) -> &'static [&'static str] {
         match self {
             Pane::Terminal => &[],
-            Pane::Processes => &["Node", "PID", "State", "Threads", "CPU ms", "Program", "Placement"],
+            Pane::Processes => &["Node", "PID", "State", "Threads", "CPU ms", "Program", "User", "Placement"],
             Pane::Nodes => &["Node", "Address", "RTT us", "Uptime ms", "Free MiB", "CPUs", "CPU %", "Run queue", "Features"],
             Pane::Packages => &["Package", "Version", "Kind", "Size", "Installed", "Update"],
             Pane::Store => &["Node", "Size", "Name", "Tags", "Version", "Digest"],
@@ -183,6 +183,10 @@ struct App {
     status: String,
     connected: bool,
     node: String,
+    /// Who the interface acts as (the account logged in; empty: the machine).
+    user: String,
+    /// The name typed into the login pane, until the token's Enter.
+    login_name: String,
     /// `locked` shows the login pane; `open` means no token is set on the node.
     auth: String,
 }
@@ -208,6 +212,8 @@ impl App {
             status: String::from("connecting"),
             connected: false,
             node: String::new(),
+            user: String::new(),
+            login_name: String::new(),
             auth: String::from("checking"),
         }
     }
@@ -315,7 +321,9 @@ impl App {
                 }
             }
             (Pending::Whoami, _) => {
-                self.node = payload.to_string();
+                let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
+                self.node = node.to_string();
+                self.user = user.to_string();
                 self.render_header();
             }
         }
@@ -451,7 +459,10 @@ impl App {
                 self.refresh(Pane::Files);
                 self.render_view();
             }
-            "login" => login(value.trim()),
+            "login" => {
+                let name = if self.login_name.trim().is_empty() { "admin" } else { self.login_name.trim() };
+                login(&format!("{name}\n{}", value.trim()));
+            }
             "query" => {
                 self.query = value.trim().to_string();
                 self.refresh(Pane::Store);
@@ -473,18 +484,15 @@ impl App {
     fn on_host(&mut self, text: &str) {
         let mut f = text.splitn(3, '\t');
         match (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("")) {
-            ("auth", state, _) => {
+            ("auth", state, why) => {
                 let was_locked = self.auth == "locked";
                 self.auth = match state {
-                    "bad" => {
-                        self.status = String::from("wrong token");
-                        String::from("locked")
-                    }
+                    "bad" => String::from("locked"),
                     s => s.to_string(),
                 };
                 if self.auth == "locked" {
                     self.connected = false;
-                    self.status = if state == "bad" { String::from("wrong token") } else { String::from("login required") };
+                    self.status = if state == "bad" { if why.is_empty() { String::from("wrong name or token") } else { why.to_string() } } else { String::from("login required") };
                 }
                 if was_locked && self.auth != "locked" {
                     self.status = String::from("logged in");
@@ -504,7 +512,9 @@ impl App {
     }
 
     fn on_input(&mut self, name: &str, value: &str) {
-        if name == "filter" {
+        if name == "login-name" {
+            self.login_name = value.to_string();
+        } else if name == "filter" {
             let pane = self.pane;
             self.tables.get_mut(&pane).unwrap().filter = value.to_string();
             self.render_table();
@@ -527,8 +537,9 @@ impl App {
 
     fn render_header(&self) {
         let dot = if self.connected { "on" } else { "off" };
-        let logout = if self.auth == "ok" { "<button data-ev=\"logout\" class=\"small\">Log out</button>" } else { "" };
-        set_html("status", &format!("<span class=\"dot {dot}\"></span>{}{}{logout}", esc(&self.node), if self.status.is_empty() { String::new() } else { format!(" · {}", esc(&self.status)) }));
+        let logout = if self.auth == "ok" && !self.user.is_empty() && self.user != "machine" { "<button data-ev=\"logout\" class=\"small\">Log out</button>" } else { "" };
+        let who = if self.user.is_empty() || self.user == "machine" { String::new() } else { format!(" · <b>{}</b>", esc(&self.user)) };
+        set_html("status", &format!("<span class=\"dot {dot}\"></span>{}{who}{}{logout}", esc(&self.node), if self.status.is_empty() { String::new() } else { format!(" · {}", esc(&self.status)) }));
     }
 
     fn render_tabs(&self) {
@@ -542,7 +553,13 @@ impl App {
     fn render_view(&self) {
         let mut h = String::new();
         if self.auth == "locked" {
-            h.push_str("<div class=\"login\"><h2>This node requires a token</h2><p class=\"muted\">Set on the console with <code>web token &lt;secret&gt;</code>; the cookie lasts thirty days.</p><input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\"></div>");
+            let _ = write!(
+                h,
+                "<div class=\"login\"><h2>Log in to PrismOS</h2><p class=\"muted\">An admin makes accounts on the console (<code>user add &lt;name&gt;</code>, <code>user token &lt;name&gt; &lt;secret&gt;</code>); the session lasts thirty days.</p>\
+                 <input id=\"login-name\" data-in=\"login-name\" data-live placeholder=\"name\" autocomplete=\"username\" value=\"{}\">\
+                 <input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\"></div>",
+                esc(&self.login_name)
+            );
             set_html("view", &h);
             return;
         }

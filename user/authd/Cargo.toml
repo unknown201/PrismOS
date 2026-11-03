@@ -1,0 +1,18 @@
+[package]
+name = "authd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "authd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-store = { path = "../prism-store" }
+spin.workspace = true
+blake3 = { version = "1", default-features = false }

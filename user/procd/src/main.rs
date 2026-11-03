@@ -21,7 +21,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use manifest::{Manifest, Placement};
-use prism_abi::{CapSlot, Rights, fabric, net, procd, slots};
+use prism_abi::{CapSlot, Rights, auth, fabric, net, procd, slots};
 use prism_abi::{PROGRAM_INFO_MAGIC, ProgramInfo};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
@@ -43,12 +43,46 @@ const LINUXD: CapSlot = slots::ARG6;
 const STORE: CapSlot = slots::ARG7;
 /// `gpud`'s endpoint (init grants it at the first free slot; the ARG slots are taken).
 const GPUD: CapSlot = slots::FIRST_FREE;
+/// `authd`: who a badge is, what they may run and use, their limits.
+const AUTHD: CapSlot = slots::FIRST_FREE + 1;
+
+/// Services closed by default (authd): without them a program cannot do its job.
+const MACHINE_SERVICES: [&str; 5] = ["gpu", "svc", "ramdisk", "endpoint", "login"];
+
+/// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
+const GATED: [&str; 11] = ["net", "fabric", "procd", "pkgd", "svc", "store", "gpu", "auth", "endpoint", "ramdisk", "login"];
+
+/// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
+/// carries through remote starts and moves). Absent: the machine (`system`).
+fn badge_of(services: &[String]) -> u64 {
+    services.iter().find_map(|s| s.strip_prefix("principal=")).and_then(|b| b.parse().ok()).unwrap_or(0)
+}
+
+/// A capability to give a program: `src` minted with the program's badge (rights without
+/// DERIVE, so the program cannot change it), or the machine's own for system programs.
+/// Minted copies are listed in `made` for procd to drop after the spawn.
+fn badged(src: CapSlot, badge: u64, derive: bool, made: &mut Vec<CapSlot>) -> CapSlot {
+    let rights = if derive { Rights::SEND | Rights::GRANT | Rights::DERIVE } else { Rights::SEND | Rights::GRANT };
+    match cap::mint(0, src, 0, rights, badge) {
+        Ok(c) => {
+            made.push(c);
+            c
+        }
+        // Without DERIVE on `src` nobody but the machine may have it.
+        Err(_) if badge == 0 => src,
+        Err(_) => 0,
+    }
+}
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
 /// ARG0 console (always), ARG1 net, ARG2 fabric, ARG3 procd, ARG4 pkgd.
 /// `net`: the component's network endpoint (`network_for`), 0 for none.
-fn service_grants(services: &[String], console: CapSlot, net: CapSlot) -> Vec<loader::Grant> {
-    let mut g = alloc::vec![loader::Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL)];
+fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: CapSlot, made: &mut Vec<CapSlot>) -> Vec<loader::Grant> {
+    let badge = badge_of(services);
+    // A login service of the machine (webd) acts for the people who log in to it: it gets
+    // DERIVE to mint their badges on what it holds.
+    let derive = badge == 0 && services.iter().any(|s| s == "login");
+    let mut g = alloc::vec![loader::Grant(pool, slots::MEMORY_POOL, Rights::ALL)];
     // A service workload (`endpoint`) gets an endpoint of its own at ARG0 instead of a
     // console: it serves it (and mints badged copies); `ramdisk` maps the boot image.
     if services.iter().any(|s| s == "endpoint")
@@ -63,19 +97,112 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot) -> Vec<lo
     }
     for s in services {
         let (src, dst) = match s.as_str() {
+            // netd's badge says which network; gpud does not ask who.
             "net" if net != 0 => (net, slots::ARG1),
-            "fabric" => (FABRIC, slots::ARG2),
-            "procd" => (slots::ARG0, slots::ARG3),
-            "pkgd" => (PKGD, slots::ARG4),
-            "svc" => (slots::ARG5, slots::ARG5),
-            "store" => (STORE, slots::ARG6),
             "gpu" => (GPUD, slots::ARG7),
+            "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
+            "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
+            "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
+            "svc" => (badged(slots::ARG5, badge, derive, made), slots::ARG5),
+            "store" => (badged(STORE, badge, derive, made), slots::ARG6),
+            "auth" => (badged(AUTHD, badge, derive, made), slots::AUTH),
             _ => continue,
         };
-        g.push(loader::Grant(src, dst, Rights::SEND | Rights::GRANT));
+        if src != 0 {
+            let rights = if derive { Rights::SEND | Rights::GRANT | Rights::DERIVE } else { Rights::SEND | Rights::GRANT };
+            g.push(loader::Grant(src, dst, rights));
+        }
     }
     g
 }
+
+/// The budget a principal's programs on this node draw on: the machine's for `system`,
+/// `console` and admins, else a sub-budget made once (authd's limit, by default a quarter of
+/// the node's memory) that all their programs here share.
+fn pool_for(badge: u64) -> Result<CapSlot, String> {
+    let pid = auth::principal_of(badge);
+    if auth::is_machine(badge) {
+        return Ok(slots::MEMORY_POOL);
+    }
+    let r = ipc::Message::new(auth::LIMITS).word(badge).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(String::from("no such session (log in again)"));
+    }
+    let mib = r.word(0);
+    if mib == 0 {
+        return Ok(slots::MEMORY_POOL);
+    }
+    let frames = (if mib == u64::MAX { *NODE_FRAMES.lock() / 4 } else { mib * 256 }).max(256);
+    // The same budget while the limit stays; a changed limit makes a new one (programs
+    // already running keep drawing on the old).
+    if let Some(&(_, f, p)) = TABLE.lock().pools.iter().find(|(id, _, _)| *id == pid)
+        && f == frames
+    {
+        return Ok(p);
+    }
+    let p = mem::pool_split(slots::MEMORY_POOL, frames).map_err(|e| alloc::format!("memory budget: {e:?}"))?;
+    let mut t = TABLE.lock();
+    if let Some(i) = t.pools.iter().position(|(id, _, _)| *id == pid) {
+        let (_, _, old) = t.pools.remove(i);
+        let _ = cap::delete(old);
+    }
+    t.pools.push((pid, frames, p));
+    Ok(p)
+}
+
+/// The node's memory in frames, as procd found it at start (the default budgets are shares
+/// of it).
+static NODE_FRAMES: Mutex<u64> = Mutex::new(0);
+
+/// Whether a principal may start one more program here (authd's process limit).
+fn under_process_limit(badge: u64) -> Result<(), String> {
+    if auth::is_machine(badge) {
+        return Ok(());
+    }
+    let r = ipc::Message::new(auth::LIMITS).word(badge).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(String::from("no such session (log in again)"));
+    }
+    let limit = r.word(1);
+    let pid = auth::principal_of(badge);
+    let running = TABLE.lock().procs.iter().filter(|p| p.state == procd::STATE_RUNNING && auth::principal_of(p.badge) == pid).count() as u64;
+    if limit != 0 && running >= limit {
+        return Err(alloc::format!("process limit reached ({limit} running)"));
+    }
+    Ok(())
+}
+
+/// May `badge` run this program, and which of its services may it use? Returns the
+/// services to grant (`principal=` added, refused ones left out, required ones refusing
+/// the run) and notes for the person.
+fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, String> {
+    let mut out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
+    if badge == 0 {
+        return Ok(out);
+    }
+    prism_rt::auth::check(AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
+    let mut refused = Vec::new();
+    out.retain(|s| {
+        if !GATED.contains(&s.as_str()) {
+            return true;
+        }
+        match prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")) {
+            Ok(_) => true,
+            Err(_) => {
+                refused.push(s.clone());
+                false
+            }
+        }
+    });
+    // A program that cannot reach the device or the machine service it is for does not
+    // start (the others it simply goes without).
+    if let Some(s) = refused.iter().find(|s| MACHINE_SERVICES.contains(&s.as_str())) {
+        return Err(alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"));
+    }
+    out.push(alloc::format!("principal={badge}"));
+    Ok(out)
+}
+
 
 /// A file by its name in a package or the boot image (`gpu`, `gpu.manifest.toml`,
 /// `nginx-rootfs.tar`): the store's installed node with that identity
@@ -91,6 +218,9 @@ fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
 struct Proc {
     pid: u64,
     cap: CapSlot,
+    /// Its owner's badge (0: the machine) and name.
+    badge: u64,
+    user: String,
     label: String, // program/component
     reason: String,
     state: u64,
@@ -155,6 +285,8 @@ struct Table {
     /// source whose MIGRATE_END went unanswered asks again rather than guess.
     importing: Vec<u64>,
     finished: Vec<(u64, Result<u64, String>)>,
+    /// Each person's memory budget on this node: (principal, frames, pool cap).
+    pools: Vec<(u32, u64, CapSlot)>,
 }
 
 static TABLE: Mutex<Table> = Mutex::new(Table {
@@ -166,6 +298,7 @@ static TABLE: Mutex<Table> = Mutex::new(Table {
     next_transfer: 1,
     importing: Vec::new(),
     finished: Vec::new(),
+    pools: Vec::new(),
 });
 
 static RAMDISK: Mutex<(u64, usize)> = Mutex::new((0, 0));
@@ -322,6 +455,18 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         None => console_cap(console_ref, &node).ok_or_else(|| alloc::format!("console {console_ref} not found"))?,
     };
     let fb = *FB.lock();
+    let badge = badge_of(services);
+    let user = prism_rt::auth::name_of(AUTHD, badge);
+    let pool = match under_process_limit(badge).and_then(|_| pool_for(badge)) {
+        Ok(p) => p,
+        Err(e) => {
+            if owned {
+                let _ = cap::delete(con);
+            }
+            prism_rt::auth::note(AUTHD, badge, false, "run", &alloc::format!("program:{binary} ({e})"));
+            return Err(e);
+        }
+    };
     let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
     let is_linux = services.iter().any(|s| s == "linux");
     // Its network: its workload's own interface (`vif=` from the leader), else the node's
@@ -343,9 +488,11 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(),
         None => 0,
     };
+    let mut made = Vec::new();
     let res = if is_linux {
         spawn_linux(binary, &elf_bytes, args, con, priority, services, net)
     } else {
+        let grants = service_grants(services, con, net, pool, &mut made);
         loader::spawn(
         &elf_bytes,
         &loader::SpawnSpec {
@@ -353,11 +500,15 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             args,
             node: &node,
             framebuffer: fb,
-            grants: &service_grants(services, con, net),
+            grants: &grants,
             priority,
+            pool,
         },
     )
     };
+    for c in made {
+        let _ = cap::delete(c);
+    }
     if owned {
         let _ = cap::delete(con);
     }
@@ -377,6 +528,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     t.procs.push(Proc {
         pid,
         cap,
+        badge,
+        user: user.clone(),
         label: String::from(label),
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
@@ -394,7 +547,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         window: (0, 0, 0),
     });
     if !quiet {
-        dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
+        dprintln!("procd: {node}:{pid} {label} started from {origin} as {user} ({reason})");
     }
     Ok(pid)
 }
@@ -478,9 +631,9 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     // Store mounts (`mounts = [...]` in the manifest), after the environment. With
     // `backup = true` every file the program writes carries the `backup` tag.
     let backup = services.iter().any(|s| s == "backup");
+    // No mapping of the store unless the manifest declares one: a Linux program sees its
+    // rootfs and nothing of the machine's store by default.
     let mounts: Vec<&String> = services.iter().filter(|s| s.starts_with("mount=")).collect();
-    let default_mount = String::from("mount=/data=/");
-    let mounts = if mounts.is_empty() && backup { alloc::vec![&default_mount] } else { mounts };
     for m in mounts {
         let m = if !backup || m.contains("=?") {
             m.clone()
@@ -590,7 +743,8 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
 /// `vif`: its network interface (`name;mac;mode`), `hint`: a node it must run on (empty:
 /// any).
 fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Result<(u64, String), String> {
-    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif)
+    // Workloads are the machine's: they run as `system`.
+    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif, 0)
 }
 
 // --- networks (One-machine W2) ----------------------------------------------------------------
@@ -729,7 +883,8 @@ fn reconcile_soon() {
 /// `own_console`: each component writes to its own node's console (workloads).
 /// `vif`: a workload's network interface (`name;mac;mode`), given to every component that
 /// uses the network (`net`, or a Linux program).
-fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool, vif: Option<&str>) -> Result<(u64, String), String> {
+#[allow(clippy::too_many_arguments)]
+fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool, vif: Option<&str>, badge: u64) -> Result<(u64, String), String> {
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
@@ -752,7 +907,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let quiet = manifest.kind == "command";
-        let mut services = c.services.clone();
+        // May they run it, and which services may it have? (Every component, before any
+        // starts: refused means nothing runs.)
+        let mut services = gate(badge, &manifest.name, &c.services)?;
         if let Some(v) = vif
             && services.iter().any(|s| s == "net" || s == "linux")
         {
@@ -809,6 +966,8 @@ fn main(_arg: u64) {
     let info = ProgramInfo::current();
     assert_eq!(info.magic, PROGRAM_INFO_MAGIC);
     *FB.lock() = info.framebuffer;
+    // The node's memory: default budgets are shares of it.
+    *NODE_FRAMES.lock() = mem::pool_remaining().unwrap_or(0);
 
     // Ramdisk: frames come from the RAMDISK cap; its size from MemInfo.
     let (_, frames) = prism_rt::mem::frame_info(slots::RAMDISK).expect("ramdisk info");
@@ -838,34 +997,51 @@ fn main(_arg: u64) {
     thread::spawn(workload::reconcile_thread, 0).expect("workloads");
 
     // Publish ourselves so other nodes can start components here.
-    let send_side = cap::copy(0, slots::ARG0, 0, Rights::SEND).expect("procd send cap");
+    // DERIVE: fabricd delivers each request from another node with its caller's badge.
+    let send_side = cap::copy(0, slots::ARG0, 0, Rights::SEND | Rights::DERIVE).expect("procd send cap");
     let _ = ipc::Message::new(fabric::REGISTER).bytes(b"procd").cap(send_side).call(FABRIC);
     dprintln!("procd: up on {node}");
 
     serve(slots::ARG0);
 }
 
+/// Requests only the machine makes (node-to-node starts and moves): refused for anyone
+/// else, since they carry who a program runs as.
+fn machine_only(caller: u64) -> Option<ipc::Message<'static>> {
+    (caller != 0).then(|| ipc::Message::new(1).bytes(b"not allowed: node-to-node request"))
+}
+
 fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; 1024];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        // Who asks: the badge on the capability the request came through (read before any
+        // other IPC reuses the buffer).
+        let caller = msg.badge();
         let reply = match msg.label() {
             procd::RUN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (program, args, console_ref, hint) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let (program, args, console_ref, hint, as_badge) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let (program, args, console_ref, hint) = (program.to_string(), args.to_string(), console_ref.to_string(), hint.to_string());
+                // A login service (the shell, webd) runs programs as whoever logged in.
+                let badge = match as_badge.parse::<u64>() {
+                    Ok(b) if auth::is_machine(caller) => b,
+                    _ => caller,
+                };
                 let console = msg.caps().first().copied();
                 // A workload is not started here: its desired state changes and the leader
-                // starts the one instance where it fits.
+                // starts the one instance where it fits. That is the machine's business.
                 let singleton = hint.is_empty() && load_manifest(&program, &args).is_ok_and(|m| m.singleton);
                 let r = if singleton {
-                    workload::set_desired(&program, &program, &args, true).map(|_| {
-                        reconcile_soon();
-                        (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
+                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
+                        workload::set_desired(&program, &program, &args, true).map(|_| {
+                            reconcile_soon();
+                            (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
+                        })
                     })
                 } else {
-                    run(&program, &args, &console_ref, &hint, console, false, None)
+                    run(&program, &args, &console_ref, &hint, console, false, None, badge)
                 };
                 if let Some(c) = console {
                     let _ = cap::delete(c);
@@ -886,7 +1062,9 @@ fn serve(ep: CapSlot) -> ! {
             procd::STOP => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("stop {name}"));
                 let r = match workload::rows().into_iter().find(|r| r.name == name) {
+                    _ if allowed.is_err() => Err(alloc::format!("not allowed: {}", allowed.unwrap_err())),
                     Some(r) => workload::set_desired(&r.name, &r.program, &r.args, false).map(|_| {
                         reconcile_soon();
                         alloc::format!("{name}: stopping (it stays stopped until `run {name}`)")
@@ -909,7 +1087,8 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
-                match move_request(&target, &dest) {
+                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
+                match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -918,6 +1097,7 @@ fn serve(ep: CapSlot) -> ! {
                 let text = workload::listing();
                 ipc::Message::new(0).bytes(text.as_bytes())
             }
+            procd::SPAWN if caller != 0 => machine_only(caller).unwrap(),
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
@@ -960,13 +1140,26 @@ fn serve(ep: CapSlot) -> ! {
                     m = m.word(p.pid).word(p.state).word(threads).word(cpu_ms);
                     names.push(0);
                     let r = &p.reason;
-                    names.extend_from_slice(&r.as_bytes()[..r.len().min(40)]);
+                    names.extend_from_slice(&r.as_bytes()[..r.len().min(32)]);
+                    names.push(0);
+                    names.extend_from_slice(&p.user.as_bytes()[..p.user.len().min(16)]);
                     names.push(0);
                 }
                 m.bytes(&names)
             }
             procd::KILL => {
-                if kill_local(msg.word(0)) { ipc::Message::new(0) } else { ipc::Message::new(1) }
+                // Their own processes, or anyone's for an admin.
+                let pid = msg.word(0);
+                let owner = TABLE.lock().procs.iter().find(|p| p.pid == pid).map(|p| p.badge);
+                let mine = owner.is_some_and(|o| auth::principal_of(o) == auth::principal_of(caller));
+                let allowed = mine || prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("kill {pid}")).is_ok();
+                if !allowed {
+                    ipc::Message::new(2).bytes(b"not allowed: not your process")
+                } else if kill_local(pid) {
+                    ipc::Message::new(0)
+                } else {
+                    ipc::Message::new(1)
+                }
             }
             procd::EXPLAIN => {
                 let n = msg.bytes_at(0, &mut scratch);
@@ -1012,6 +1205,7 @@ fn serve(ep: CapSlot) -> ! {
                     None => ipc::Message::new(1),
                 }
             }
+            procd::MIGRATE_BEGIN | procd::MIGRATE_CHUNK | procd::MIGRATE_END | procd::MIGRATE_DONE if caller != 0 => machine_only(caller).unwrap(),
             procd::MIGRATE_BEGIN => {
                 let total = msg.word(0) as usize;
                 let address = (msg.word(1), msg.word(2), msg.word(3));
@@ -1179,8 +1373,11 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
             let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total - tr.net_len) };
             // Its services are this node's: every slot they occupy is filled here, not
-            // recreated from the blob (the boot image too: it is not copied across).
-            let grants = service_grants(&tr.services, con, net);
+            // recreated from the blob (the boot image too: it is not copied across). Its
+            // owner's badge and budget come with it.
+            let mut made = Vec::new();
+            let pool = pool_for(badge_of(&tr.services))?;
+            let grants = service_grants(&tr.services, con, net, pool, &mut made);
             let mut reserved: u64 = 1 << slots::SELF_PROCESS;
             for g in &grants {
                 reserved |= 1 << g.1;
@@ -1189,6 +1386,9 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             cap::copy(process, process, slots::SELF_PROCESS, Rights::ALL).map_err(|e| alloc::format!("self cap: {e:?}"))?;
             for g in &grants {
                 cap::copy(process, g.0, g.1, g.2).map_err(|e| alloc::format!("slot {}: {e:?}", g.1))?;
+            }
+            for c in made {
+                let _ = cap::delete(c);
             }
             Ok::<_, String>((process, threads))
         })();
@@ -1217,9 +1417,13 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         let mut history: Vec<String> = tr.history.split('\n').filter(|h| !h.is_empty()).map(String::from).collect();
         let what = if is_linux { String::from("its Linux processes") } else { alloc::format!("{threads} thread(s)") };
         history.push(alloc::format!("arrived on {node} at {} s with {what}", sys::uptime_ms() / 1000));
+        let badge = badge_of(&tr.services);
+        let user = t.procs.iter().find(|p| p.badge == badge).map(|p| p.user.clone()).unwrap_or_else(|| alloc::format!("#{}", auth::principal_of(badge)));
         t.procs.push(Proc {
             pid,
             cap: process,
+            badge,
+            user,
             label: tr.label.clone(),
             reason: tr.reason.clone(),
             state: procd::STATE_RUNNING,

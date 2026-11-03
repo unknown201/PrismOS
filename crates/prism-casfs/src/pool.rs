@@ -44,7 +44,7 @@ const LIST_RUN: usize = 80;
 const CHUNK_CACHE: usize = 4;
 pub const ROOT_FOLDER: u64 = 1;
 /// Tags whose holder together with `installed` is unique (proposal Section 5.2).
-pub const UNIQUE_KINDS: [&str; 7] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:"];
+pub const UNIQUE_KINDS: [&str; 8] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:", "doc:"];
 pub const INSTALLED: &str = "installed";
 const NODE_ZOMBIE: u32 = 1;
 

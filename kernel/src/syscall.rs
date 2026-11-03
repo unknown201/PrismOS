@@ -354,6 +354,16 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
             ok(pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64)
         }
+        Syscall::PoolSplit => {
+            // Splitting is handing out part of a budget: the holder must be allowed to derive.
+            let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::DERIVE)?;
+            if b == 0 || b > 1 << 32 {
+                return Err(Error::InvalidArgument);
+            }
+            let sub = pool.split(b as usize);
+            let slot = proc_.caps.lock().insert(0, Capability::new(Object::MemoryPool(sub), Rights::ALL))?;
+            ok(slot as u64)
+        }
         Syscall::ProcSetName => {
             let target = target_process(cur, a)?;
             let bytes = user_slice(b, c.min(32))?;

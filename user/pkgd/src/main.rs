@@ -26,6 +26,8 @@ const NET: CapSlot = slots::ARG1;
 const BLK: CapSlot = slots::ARG2;
 const SVC: CapSlot = slots::ARG3;
 const FABRIC: CapSlot = slots::ARG4;
+/// authd: installs, updates and removals are an admin's.
+const AUTHD: CapSlot = slots::ARG6;
 
 /// Kernel file on the ESP: a FAT16 volume written by xtask with `kernel-x86_64` padded to
 /// a fixed slot size, so an update overwrites the file's clusters in place.
@@ -686,7 +688,8 @@ fn main(_arg: u64) {
         None => dprintln!("pkgd: no repository configured"),
     }
     // Reachable as `pkgd@<node>` for cluster-wide updates.
-    if let Ok(send_side) = cap::copy(0, slots::ARG0, 0, Rights::SEND) {
+    // DERIVE: fabricd delivers each request from another node with its caller's badge.
+    if let Ok(send_side) = cap::copy(0, slots::ARG0, 0, Rights::SEND | Rights::DERIVE) {
         let _ = ipc::Message::new(prism_abi::fabric::REGISTER).bytes(b"pkgd").cap(send_side).call(FABRIC);
     }
     // Persistent store: load what survived the last boot.
@@ -732,6 +735,17 @@ fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; 512];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        // What changes the machine's software is an admin's to ask for.
+        let caller = msg.badge();
+        let label = msg.label();
+        if matches!(label, pkg::INSTALL | pkg::ROLLBACK | pkg::UPDATE | pkg::REMOVE | pkg::SET_REPO) && caller != 0 {
+            let n = msg.bytes_at(0, &mut scratch);
+            let what = alloc::format!("pkg {} {}", ["", "list", "install", "update", "remove", "repo", "", "", "", "", "rollback"].get(label as usize).copied().unwrap_or("?"), core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
+            if let Err(e) = prism_rt::auth::require(AUTHD, caller, "admin", what.trim()) {
+                msg = ipc::Message::new(1).bytes(alloc::format!("not allowed: {e}").as_bytes()).reply_recv(ep).expect("reply_recv");
+                continue;
+            }
+        }
         let reply = match msg.label() {
             pkg::LIST => match list_text() {
                 Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),

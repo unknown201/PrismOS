@@ -18,6 +18,8 @@ pub struct SpawnSpec<'a> {
     pub grants: &'a [Grant],
     /// Priority of the first thread (latency class).
     pub priority: u64,
+    /// The budget its image, stack and IPC page are charged to (its owner's).
+    pub pool: CapSlot,
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -55,7 +57,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{}: {e:?}", spec.binary))?;
     let pages = elf.page_count();
 
-    let (image, image_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("image frames: {e:?}"))?;
+    let (image, image_va) = mem::alloc_mapped_from(spec.pool, pages).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
     // SAFETY: `pages` writable pages were just mapped at image_va.
     let image_bytes = unsafe { core::slice::from_raw_parts_mut(image_va as *mut u8, (pages * PAGE_SIZE) as usize) };
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
@@ -81,7 +83,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let _ = mem::unmap_from(0, image_va, pages);
 
     let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
-    let stack = mem::alloc_frames(stack_pages).map_err(|e| alloc::format!("stack: {e:?}"))?;
+    let stack = mem::alloc_frames_from(spec.pool, stack_pages, 1).map_err(|e| alloc::format!("stack: {e:?} (memory budget)"))?;
     mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
         .map_err(|e| alloc::format!("map stack: {e:?}"))?;
 
@@ -92,7 +94,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
         cap::copy(process, *src, *dst, *rights).map_err(|e| alloc::format!("grant {src}->{dst}: {e:?}"))?;
     }
 
-    let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
+    let ipc_frame = mem::alloc_frames_from(spec.pool, 1, 1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
     let t = thread::create(process, entry_point, INIT_STACK_TOP - 8, 0, ipc_frame)
         .map_err(|e| alloc::format!("thread: {e:?}"))?;
     let _ = thread::set_priority(t, spec.priority.min(11)); // realtime is reserved for init

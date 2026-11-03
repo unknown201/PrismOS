@@ -24,7 +24,8 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 \x20      | history <target> | restore <target> <seq> | verify [query] | info | clean\r\n\
 \x20      | snapshot list | snapshot create <name> [query] | snapshot show|drop|restore <name>\r\n\
 \x20      | unlock <secret>   (an encrypted pool whose secret the host did not supply)\r\n\
-targets: /alias/path, #<node id>, @<digest prefix>; queries: tags, key:*, -tag\r\n";
+targets: /alias/path, #<node id>, @<digest prefix>, or tags naming one node (`store cat readme`)\r\n\
+queries: tags, key:*, -tag\r\n";
 
 /// The machine's store: this node's casd first, every other node's through the fabric.
 fn s() -> Cluster {
@@ -58,6 +59,31 @@ fn when(ms: u64) -> String {
 }
 
 fn node(t: &str) -> Result<u64, String> {
+    // Not a path, an id or a digest: tags, and they must name exactly one node.
+    if !t.starts_with(['/', '#', '@']) {
+        let q = t.replace(',', " ");
+        let mut found = s().find(&q).map_err(|e| alloc::format!("{t}: {}", e.msg))?;
+        // Several versions of the same thing: the installed one(s).
+        if found.len() > 1
+            && let Ok(installed) = s().find(&alloc::format!("{q} installed"))
+            && !installed.is_empty()
+        {
+            found = installed;
+        }
+        // The same content on several nodes (each seeds its own copy of the boot image's
+        // files) is one thing: the first copy, this node's when it has one.
+        if found.len() > 1 {
+            let digests: Vec<Option<[u8; 32]>> = found.iter().map(|&id| s().stat(id).ok().and_then(|st| st.digest)).collect();
+            if digests[0].is_some() && digests.iter().all(|d| *d == digests[0]) {
+                found.truncate(1);
+            }
+        }
+        return match found.as_slice() {
+            [one] => Ok(*one),
+            [] => Err(alloc::format!("{t}: no node has these tags")),
+            many => Err(alloc::format!("{t}: {} nodes have these tags (`store find {t}`)", many.len())),
+        };
+    }
     s().node(t).map_err(|e| alloc::format!("{t}: {}", e.msg))
 }
 

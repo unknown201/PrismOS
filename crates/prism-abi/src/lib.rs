@@ -117,6 +117,10 @@ pub enum Syscall {
     /// () -> Unix milliseconds (the CMOS clock read at boot plus the uptime since); 0 when
     /// the machine has no usable clock.
     WallMs = 73,
+    /// (pool, frames) -> a new MemoryPool cap: a budget of `frames` that also draws on
+    /// `pool`, so it can never hand out more than its parent has left. Frames return to
+    /// the pool (and its parents) they came from when their last capability goes.
+    PoolSplit = 74,
 
     // IPC
     /// () -> Endpoint cap
@@ -195,6 +199,7 @@ impl Syscall {
             71 => ForeignResume,
             72 => ForeignInterrupt,
             73 => WallMs,
+            74 => PoolSplit,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -430,6 +435,8 @@ pub mod slots {
     pub const ARG7: CapSlot = 15;
     /// First slot programs may use freely.
     pub const FIRST_FREE: CapSlot = 16;
+    /// A program's capability to `authd` (manifest service `auth`), granted before it starts.
+    pub const AUTH: CapSlot = 16;
 }
 
 pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"
@@ -905,7 +912,7 @@ pub mod store {
 
     /// Tag prefixes that name what a node is; together with `installed` each is held by one
     /// node (casd enforces it, `casfs::pool::UNIQUE_KINDS`).
-    pub const IDENTITY_PREFIXES: &[&str] = &["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:"];
+    pub const IDENTITY_PREFIXES: &[&str] = &["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:", "doc:"];
 
     /// What a file of the boot image or of a package is, by its name in the archive:
     /// (identity tag prefix, the name after it, the folder its alias goes in). The identity
@@ -919,6 +926,9 @@ pub mod store {
             ("cuda:", f, "/lib/cuda")
         } else if let Some(f) = fname.strip_prefix("ui/") {
             ("ui:", f, "/lib/ui")
+        } else if let Some(f) = fname.strip_prefix("doc/") {
+            // Documents are found by tag (`store cat readme`), not by path: no folder.
+            ("doc:", f, "")
         } else if let Some(stem) = fname.strip_suffix(".manifest.toml") {
             ("manifest:", stem, "/etc/manifests")
         } else if fname.ends_with("-rootfs.tar") {
@@ -1062,8 +1072,11 @@ pub mod fabric {
 
 /// Process manager protocol (`procd`, spec Sections 3.5 to 3.7).
 pub mod procd {
-    /// Request: bytes = `program\0args\0console_ref\0node_hint\0` where `node_hint` is a
-    /// node name, `*` for any, or empty for the launching node. Reply label 0: data[0] = pid,
+    /// Request: bytes = `program\0args\0console_ref\0node_hint\0[as\0]` where `node_hint` is a
+    /// node name, `*` for any, or empty for the launching node, and `as` (decimal) is the
+    /// session badge (`auth::badge`) of the person to run it as: honoured only from a caller
+    /// whose own badge is `system` or `console` (the login services: webd, the shell); anyone
+    /// else's programs run as the caller. Reply label 0: data[0] = pid,
     /// data[1] = RUN_WORKLOAD when the program is a workload (then the machine starts it, the
     /// pid is 0 and the bytes say so), bytes from data[2] = the node the first component
     /// landed on; label 1: bytes = error text.
@@ -1073,7 +1086,7 @@ pub mod procd {
     /// `binary\0args\0console_ref\0program\0component\0reason\0`. Reply label 0: data[0] = pid.
     pub const SPAWN: u64 = 2;
     /// Reply: data[0] = n; per process 4 words: pid, state (0 running, 1 exited, 2 killed),
-    /// threads, cpu_ms; bytes = `program/component\0reason\0` per process.
+    /// threads, cpu_ms; bytes = `program/component\0reason\0user\0` per process.
     pub const LIST: u64 = 3;
     /// Request: data[0] = pid (local). Reply label 0 ok, 1 not found.
     pub const KILL: u64 = 4;
@@ -1134,4 +1147,78 @@ pub mod console {
     pub const CLEAR: u64 = 4;
     /// Maximum payload bytes per WRITE/READ.
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 1) * 8;
+}
+
+/// Accounts, sessions, policy and the audit trail (`authd`, spec Section 5.9).
+///
+/// Who is asking is the **badge** on the capability a request arrives through. procd mints
+/// every service capability a program receives with its owner's badge, so a service knows
+/// the person behind a request without a lookup by name, and a program cannot change it
+/// (it holds no `DERIVE`). A badge is `(principal << 32) | session`:
+///
+/// - principal 0 is `system`: every unbadged capability init hands to the services, and
+///   the workloads the machine runs; principal 1 is `console`, whoever is at a node's
+///   serial line; 2 is `node`, a request from another node that carried no identity; ids
+///   from 16 are people and groups (`P_FIRST`).
+/// - the session is `(node tag << 16) | n`: the low 16 bits of the fabric id of the node
+///   whose `authd` issued it, so any node can confirm it with that one (`auth@<node>`).
+///   Session 0 means "no login": the implicit principals have none.
+pub mod auth {
+    pub const P_SYSTEM: u32 = 0;
+    pub const P_CONSOLE: u32 = 1;
+    pub const P_NODE: u32 = 2;
+    /// First id of a person or group.
+    pub const P_FIRST: u32 = 16;
+
+    pub const fn badge(principal: u32, session: u32) -> u64 {
+        ((principal as u64) << 32) | session as u64
+    }
+    pub const fn principal_of(badge: u64) -> u32 {
+        (badge >> 32) as u32
+    }
+    pub const fn session_of(badge: u64) -> u32 {
+        badge as u32
+    }
+    /// The node tag in a session id.
+    pub const fn session_node(session: u32) -> u16 {
+        (session >> 16) as u16
+    }
+    /// `system` and `console` act for the machine (and may run programs as someone else).
+    pub const fn is_machine(badge: u64) -> bool {
+        matches!(principal_of(badge), P_SYSTEM | P_CONSOLE)
+    }
+
+    /// Request bytes = `name\ntoken\nhow` (how: `web`, `console`). Reply label 0: data[0] =
+    /// session badge, bytes = the session secret (for a cookie); label 1: bytes = why not.
+    pub const LOGIN: u64 = 1;
+    /// Request bytes = a session secret. Reply label 0: data[0] = badge, bytes = name.
+    pub const SESSION: u64 = 2;
+    /// Request data[0] = badge. Ends that session.
+    pub const LOGOUT: u64 = 3;
+    /// Request data[0] = badge, bytes = `verb what` (verbs `run`, `use`, `read`, `write`,
+    /// `share`, `admin`). Reply label 0: bytes = the principal's name; label 1: bytes = why.
+    /// Every decision on `run`, `use` and `admin`, and every refusal, goes to the audit trail.
+    pub const CHECK: u64 = 4;
+    /// Request data[0] = badge (0: the caller's own). Reply label 0: data[0] = principal id,
+    /// bytes = `name\ttag,tag,...`; label 1: no such session.
+    pub const WHOAMI: u64 = 5;
+    /// Account management (`user` command), admin only: bytes = the command line.
+    /// Reply label 0: bytes = text.
+    pub const USER: u64 = 6;
+    /// Policy management (`policy` command), admin only for changes. bytes = the command line.
+    pub const RULE: u64 = 7;
+    /// The audit trail, admin only: data[0] = how many lines, data[1] = how many of the
+    /// newest to skip. Reply data[0] = lines returned (as many as fit), bytes from data[1] =
+    /// the lines, oldest first.
+    pub const AUDIT: u64 = 8;
+    /// Request bytes = `program`: the principal's memory budget and process limit on this
+    /// node for procd. data[0] = badge. Reply data[0] = MiB (0 = unlimited), data[1] = max
+    /// processes (0 = unlimited).
+    pub const LIMITS: u64 = 9;
+    /// Whether any login is required for the web interface: reply data[0] = 1 when some
+    /// person has a token.
+    pub const LOCKED: u64 = 10;
+    /// Report a decision a service took on its own (pkgd, init, fabricd): data[0] = badge,
+    /// data[1] = 1 allowed / 0 refused, bytes = `verb what`.
+    pub const NOTE: u64 = 11;
 }

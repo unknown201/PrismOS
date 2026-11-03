@@ -1,7 +1,18 @@
 # User access in PrismOS: a proposal
 
-Status: proposal, revision 2, 2026-11-01. Nothing here is implemented. Written against the
-V6 specification (Sections 3.1, 3.5, 3.7, 5.4, 5.6, 5.8) and the code as of commit 96c3fba.
+Status: revision 2, 2026-11-01; **step U1 built 2026-11-03** (spec Section 5.9 describes it
+as built). Written against the V6 specification (Sections 3.1, 3.5, 3.7, 5.4, 5.6, 5.8) and
+the code as of commit 96c3fba; U1 was built on the CasFS store (commit 3455490 onward).
+
+How U1 differs from this text: principals, the policy and the audit trail are store nodes
+found by tag (`principal:<name>`, `policy`, `audit:<node>`), not files under `/etc`; badge 0
+stays `system` so that every existing unbadged capability keeps its meaning, and `console` is
+principal 1; the session id carries the issuing node's tag and other nodes confirm it with
+that node's authd; fabricd carries every caller's badge across nodes (needed at once, since
+a person's program reaches other nodes' procd and store through the fabric); the policy is
+open by default except the services listed in Section 5.9, rather than compiled into a
+snapshot (services ask authd, which refreshes its view every 5 s); budgets are per person
+per node rather than per session; ownership (U2) is not yet enforced by the store.
 
 ## 1. The milestone
 

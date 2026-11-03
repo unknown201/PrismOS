@@ -19,12 +19,15 @@ use alloc::vec::Vec;
 use prism_abi::svc::ROLLBACK_MS;
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, blk, fabric, slots, svc,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, auth, blk, fabric, slots, svc,
 };
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
 
 prism_rt::entry!(main);
+
+/// authd's endpoint (for the admin check on `svc reboot`).
+static AUTHD: Mutex<CapSlot> = Mutex::new(0);
 
 /// A capability to hand to a child: (slot in our table, slot in the child's table, rights).
 #[derive(Clone)]
@@ -98,6 +101,8 @@ fn main(_arg: u64) {
     let linux_ep = ipc::endpoint_create().expect("linux endpoint");
     let fs_ep = ipc::endpoint_create().expect("fs endpoint");
     let gpu_ep = ipc::endpoint_create().expect("gpu endpoint");
+    let auth_ep = ipc::endpoint_create().expect("auth endpoint");
+    *AUTHD.lock() = auth_ep;
 
     let pool = Grant(slots::MEMORY_POOL, slots::MEMORY_POOL, Rights::ALL);
     let hw = [
@@ -131,7 +136,8 @@ fn main(_arg: u64) {
     send_fabric_key(fabric_ep, &key);
     // Publish the console in the cluster namespace: init owns the endpoint, so init names it.
     {
-        let send_side = cap::copy(0, console_ep, 0, Rights::SEND).expect("console send cap");
+        // DERIVE: fabricd delivers each remote request with its caller's badge.
+        let send_side = cap::copy(0, console_ep, 0, Rights::SEND | Rights::DERIVE).expect("console send cap");
         match ipc::Message::new(fabric::REGISTER).bytes(b"console").cap(send_side).call(fabric_ep) {
             Ok(r) if r.label() == 0 => {}
             other => dprintln!("init: registering console failed: {:?}", other.map(|r| r.label())),
@@ -162,7 +168,7 @@ fn main(_arg: u64) {
         Ok(_) => {
             SUP.lock().as_mut().unwrap().store = Some(fs_ep);
             // One store for the machine: other nodes reach this one as `store@<node>`.
-            if let Ok(send_side) = cap::copy(0, fs_ep, 0, Rights::SEND) {
+            if let Ok(send_side) = cap::copy(0, fs_ep, 0, Rights::SEND | Rights::DERIVE) {
                 match ipc::Message::new(fabric::REGISTER).bytes(b"store").cap(send_side).call(fabric_ep) {
                     Ok(r) if r.label() == 0 => {}
                     other => dprintln!("init: registering the store failed: {:?}", other.map(|r| r.label())),
@@ -180,6 +186,14 @@ fn main(_arg: u64) {
         }
         Err(e) => dprintln!("init: no store ({e}); services run from the ramdisk"),
     }
+    // Accounts, sessions, policy and the audit trail live in the store.
+    start_service(&archive, "authd", &[
+        pool.clone(),
+        // authd registers a copy with the fabric for other nodes' authd (DERIVE: see above).
+        Grant(auth_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(fs_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+    ]);
     start_service(&archive, "pkgd", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -190,6 +204,8 @@ fn main(_arg: u64) {
         Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
         // The object store lives on the shared file system.
         Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
+        // Installs, updates and removals are for admins.
+        Grant(auth_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "gpud", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
@@ -210,27 +226,34 @@ fn main(_arg: u64) {
     start_service(&archive, "procd", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
-        // procd publishes a SEND copy of its own endpoint, so it needs SEND too.
-        Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on
+        // what it hands to programs: every copy is minted with its owner's badge.
+        Grant(procd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(console_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-        Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(pkgd_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(net_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
-        Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
+        Grant(svc_ep, slots::ARG5, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(linux_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
-        Grant(fs_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
-        // The ARG slots are full: the GPU service sits at the first free slot.
+        Grant(fs_ep, slots::ARG7, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        // The ARG slots are full: the GPU service sits at the first free slot, authd next.
         Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
+        Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
     // The web interface is not started here: it is a workload (webd.manifest.toml:
     // `singleton`, `autostart`), one instance for the machine, placed by procd's leader.
+    // The shell is the console: whatever it asks for (and every program typed there) is
+    // asked as `console`, until someone logs in with `login`.
+    let as_console = |ep: CapSlot| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("console cap");
+    let (sh_fabric, sh_procd, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(procd_ep), as_console(pkgd_ep), as_console(auth_ep));
     start_service(&archive, "shell", &[
         pool.clone(),
         Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-        Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
-        Grant(pkgd_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        Grant(sh_fabric, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(sh_procd, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(sh_pkgd, slots::ARG4, Rights::SEND | Rights::GRANT),
+        Grant(sh_auth, slots::ARG5, Rights::SEND | Rights::GRANT),
     ]);
 
     serve(svc_ep);
@@ -365,6 +388,16 @@ fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; 256];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        let caller = msg.badge();
+        if msg.label() != svc::LIST && caller != 0 {
+            // Only the services restart services (pkgd's updates); a person reboots a node
+            // only as an admin.
+            let ok = msg.label() == svc::REBOOT && prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc reboot").is_ok();
+            if !ok {
+                msg = ipc::Message::new(1).bytes(b"not allowed: an admin's request").reply_recv(ep).expect("reply_recv");
+                continue;
+            }
+        }
         let reply = match msg.label() {
             svc::RESTART => {
                 let n = msg.bytes_at(1, &mut scratch);

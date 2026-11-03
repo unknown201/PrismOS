@@ -12,6 +12,8 @@ network = "dhcp"
 name = "webd"
 binary = "webd"
 # Its own endpoint (it mints badged copies as consoles for programs started from a browser),
-# the boot image (the interface's files when the store has none), and the services it shows.
-services = ["endpoint", "ramdisk", "net", "fabric", "procd", "pkgd", "svc", "store"]
+# the boot image (the interface's files when the store has none), the services it shows,
+# authd, and `login`: it acts for the people who log in, so it may mint their badges on
+# what it holds.
+services = ["endpoint", "ramdisk", "net", "fabric", "procd", "pkgd", "svc", "store", "auth", "login"]
 latency_class = "realtime"

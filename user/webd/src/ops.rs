@@ -10,11 +10,11 @@ use prism_rt::{cap, ipc};
 use prism_store::{Cluster, Entry, hex};
 
 use crate::http::OP_TEXT;
-use crate::{BIT_EXIT, FABRIC, PKGD, PROCD, SHARED, STORE, SVC, Session};
+use crate::{BIT_EXIT, OWN_PROCD, SHARED, Session, c_fabric, c_pkgd, c_procd, c_store, c_svc};
 
 /// The machine's store: this node's casd first, the others through the fabric.
 fn st() -> Cluster {
-    Cluster::new(STORE, FABRIC)
+    Cluster::new(c_store(), c_fabric())
 }
 
 fn se(e: prism_store::Error) -> String {
@@ -57,7 +57,7 @@ pub fn self_node() -> String {
     if !cached.is_empty() {
         return cached;
     }
-    let Ok(r) = ipc::Message::new(fabric::SELF).call(FABRIC) else { return String::new() };
+    let Ok(r) = ipc::Message::new(fabric::SELF).call(c_fabric()) else { return String::new() };
     let mut b = [0u8; 128];
     let n = r.bytes_at(1 + fabric::NODE_WORDS, &mut b);
     let name = String::from_utf8_lossy(b[..n].split(|&c| c == 0).next().unwrap_or(b"")).into_owned();
@@ -70,7 +70,7 @@ pub fn self_node() -> String {
 /// (name, the other 8 node words, features) per node, this node first.
 fn nodes() -> Vec<(String, [u64; 8], String)> {
     let mut out = Vec::new();
-    let Ok(r) = ipc::Message::new(fabric::NODES).call(FABRIC) else { return out };
+    let Ok(r) = ipc::Message::new(fabric::NODES).call(c_fabric()) else { return out };
     let n = r.word(0) as usize;
     let mut names = [0u8; 936];
     let len = r.bytes_at(1 + n * fabric::NODE_WORDS, &mut names);
@@ -90,10 +90,10 @@ fn nodes() -> Vec<(String, [u64; 8], String)> {
 /// procd of `node`: ours, or a proxy we own.
 fn procd_for(node: &str) -> Option<(CapSlot, bool)> {
     if node == self_node() {
-        return Some((PROCD, false));
+        return Some((c_procd(), false));
     }
     let q = alloc::format!("procd@{node}");
-    let r = ipc::Message::new(fabric::LOOKUP).bytes(q.as_bytes()).call(FABRIC).ok()?;
+    let r = ipc::Message::new(fabric::LOOKUP).bytes(q.as_bytes()).call(c_fabric()).ok()?;
     if r.label() != 0 {
         return None;
     }
@@ -124,8 +124,8 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "stdin" => stdin(rest).map(|_| ("ok", String::new())),
         "ps" => ps().map(|s| ("rows", s)),
         "nodes" => Ok(("rows", node_rows())),
-        "pkgs" => text_call(ipc::Message::new(pkg::LIST), PKGD).map(|t| ("rows", tsv(&t))),
-        "services" => text_call(ipc::Message::new(prism_abi::svc::LIST), SVC).map(|t| ("rows", tsv(&t))),
+        "pkgs" => text_call(ipc::Message::new(pkg::LIST), c_pkgd()).map(|t| ("rows", tsv(&t))),
+        "services" => text_call(ipc::Message::new(prism_abi::svc::LIST), c_svc()).map(|t| ("rows", tsv(&t))),
         "find" => find_rows(rest).map(|s| ("rows", s)),
         "tag" => tag_op(rest, true).map(|_| ("ok", String::new())),
         "untag" => tag_op(rest, false).map(|_| ("ok", String::new())),
@@ -138,7 +138,7 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "rm" => remove(rest).map(|_| ("ok", String::new())),
         "rmdir" => st().rmdir(rest).map(|_| ("ok", String::new())).map_err(se),
         "write" => write(rest).map(|_| ("ok", String::new())),
-        "whoami" => Ok(("ok", self_node())),
+        "whoami" => Ok(("ok", alloc::format!("{}\t{}", self_node(), crate::caller_name()))),
         _ => Err(alloc::format!("unknown op {op}")),
     };
     match r {
@@ -158,7 +158,7 @@ fn run(conn: usize, id: u64, line: &str) -> Result<String, String> {
     let args = words[1..].join(" ");
     let con = cap::mint(0, slots::ARG0, 0, Rights::SEND, id).map_err(|e| alloc::format!("console cap: {e:?}"))?;
     let blob = alloc::format!("{program}\0{args}\0\0{hint}\0");
-    let r = ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).cap(con).call(PROCD);
+    let r = ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).cap(con).call(c_procd());
     let _ = cap::delete(con);
     let r = r.map_err(|e| alloc::format!("procd: {e:?}"))?;
     if r.label() != 0 {
@@ -175,7 +175,7 @@ fn run(conn: usize, id: u64, line: &str) -> Result<String, String> {
     }
     let node = text;
     // Exit notification from the procd that owns the process.
-    let (pep, owned) = procd_for(&node).unwrap_or((PROCD, false));
+    let (pep, owned) = procd_for(&node).unwrap_or((c_procd(), false));
     let ntf = SHARED.lock().net_ntf;
     if let Ok(c) = cap::copy(0, ntf, 0, Rights::SEND) {
         let _ = ipc::Message::new(procd::SUBSCRIBE).word(pid).word(BIT_EXIT).cap(c).call(pep);
@@ -208,7 +208,7 @@ fn running(pep: CapSlot, pid: u64) -> bool {
 
 /// Mark sessions whose program is no longer running as done.
 pub fn check_exits() {
-    let live: Vec<(u64, u64, CapSlot)> = SHARED.lock().sessions.iter().filter(|s| !s.done).map(|s| (s.id, s.pid, s.procd.unwrap_or(PROCD))).collect();
+    let live: Vec<(u64, u64, CapSlot)> = SHARED.lock().sessions.iter().filter(|s| !s.done).map(|s| (s.id, s.pid, s.procd.unwrap_or(OWN_PROCD))).collect();
     for (id, pid, pep) in live {
         let gone = !running(pep, pid);
         if gone {
@@ -255,7 +255,7 @@ fn ps() -> Result<String, String> {
             && r.label() == 0
         {
             let n = r.word(0) as usize;
-            let mut b = [0u8; 936];
+            let mut b = [0u8; prism_abi::IPC_DATA_BYTES];
             let len = r.bytes_at(1 + 4 * n, &mut b);
             let mut names = b[..len].split(|&c| c == 0);
             for i in 0..n {
@@ -269,7 +269,8 @@ fn ps() -> Result<String, String> {
                 };
                 let label = String::from_utf8_lossy(names.next().unwrap_or(b"?")).into_owned();
                 let reason = String::from_utf8_lossy(names.next().unwrap_or(b"")).into_owned();
-                out.push_str(&alloc::format!("{node}\t{}\t{state}\t{}\t{}\t{label}\t{reason}\n", w(0), w(2), w(3)));
+                let user = String::from_utf8_lossy(names.next().unwrap_or(b"")).into_owned();
+                out.push_str(&alloc::format!("{node}\t{}\t{state}\t{}\t{}\t{label}\t{user}\t{reason}\n", w(0), w(2), w(3)));
             }
         }
         if owned {
@@ -385,7 +386,7 @@ fn pkg_op(rest: &str) -> Result<String, String> {
         "remove" => pkg::REMOVE,
         _ => return Err(alloc::format!("unknown package operation {op}")),
     };
-    text_call(ipc::Message::new(label).bytes(name.trim().as_bytes()), PKGD)
+    text_call(ipc::Message::new(label).bytes(name.trim().as_bytes()), c_pkgd())
 }
 
 /// "path\ttext": replace a file's contents (a new node when there is none).
@@ -396,38 +397,9 @@ fn write(rest: &str) -> Result<(), String> {
 
 // --- access ----------------------------------------------------------------------------------------
 
-const TOKEN_FILE: &str = "/etc/web.token";
-
 /// A small file's contents through ordinary reads, None if it does not exist.
 pub fn read_file_small(path: &str) -> Option<Vec<u8>> {
-    read_small(path)
-}
-
-fn read_small(path: &str) -> Option<Vec<u8>> {
     st().read_path(path).ok().flatten()
-}
-
-/// The BLAKE3 hex of the token the operator set, if any (`web token <secret>`).
-fn token_hash() -> Option<String> {
-    let data = read_small(TOKEN_FILE)?;
-    let s = String::from_utf8_lossy(&data).trim().to_lowercase();
-    if s.len() == 64 { Some(s) } else { None }
-}
-
-/// Does this token open the interface? Always, when none was set.
-pub fn token_matches(token: &str) -> bool {
-    match token_hash() {
-        None => true,
-        Some(h) => !token.is_empty() && crate::http::hex(blake3::hash(token.as_bytes()).as_bytes()) == h,
-    }
-}
-
-/// Is a request with this `prism` cookie allowed in?
-pub fn authorized(cookie: Option<&str>) -> bool {
-    match token_hash() {
-        None => true,
-        Some(h) => cookie.is_some_and(|c| !c.is_empty() && crate::http::hex(blake3::hash(c.as_bytes()).as_bytes()) == h),
-    }
 }
 
 // --- transfers ---------------------------------------------------------------------------------------

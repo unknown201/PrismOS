@@ -24,17 +24,17 @@ const imports = {
       const el = document.getElementById(id);
       if (!el) return;
       el.innerHTML = str(htmlPtr, htmlLen);
-      if (id === "view") { const f = document.getElementById("cmd") || document.getElementById("login"); if (f) f.focus(); }
+      if (id === "view") { const n = document.getElementById("login-name"); const f = document.getElementById("cmd") || (n && !n.value ? n : document.getElementById("login")); if (f) f.focus(); }
     },
     js_send(ptr, len) { if (ws && ws.readyState === 1) ws.send(str(ptr, len)); },
     js_scroll(idPtr, idLen) { const el = document.getElementById(str(idPtr, idLen)); if (el) el.scrollTop = el.scrollHeight; },
     js_log(ptr, len) { console.log(str(ptr, len)); },
-    // POST the token; an empty token logs out. The module hears `auth\tok|bad|locked`.
+    // POST `name\ntoken`; empty logs out. The module hears `auth\tok|bad\t<why>|locked`.
     js_login(ptr, len) {
-      const token = str(ptr, len);
-      fetch(token === "" ? "/logout" : "/login", { method: "POST", body: token }).then((r) => {
-        if (token === "") { if (ws) ws.close(); start(); return; }
-        if (r.status === 204) { pass(8, "auth\tok"); connect(); } else { pass(8, "auth\tbad"); }
+      const body = str(ptr, len);
+      fetch(body === "" ? "/logout" : "/login", { method: "POST", body: body }).then((r) => {
+        if (body === "") { if (ws) ws.close(); start(); return; }
+        if (r.status === 204) { pass(8, "auth\tok"); connect(); } else { r.text().then((t) => pass(8, "auth\tbad\t" + t.trim())); }
       }).catch(() => pass(8, "auth\tbad"));
     },
     // Pick a file and PUT it to url + its name; progress and the result come back as events.

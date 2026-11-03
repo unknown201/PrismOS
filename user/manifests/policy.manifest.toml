@@ -1,0 +1,4 @@
+[program]
+name = "policy"
+kind = "command"
+services = ["auth"]

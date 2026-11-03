@@ -115,7 +115,19 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
     let mut src = File::open(out_img).expect("open image");
     let mut dst = File::create(&head).expect("create head image");
     io::copy(&mut io::Read::take(&mut src, head_len), &mut dst).expect("copy head");
+    // And its tail: the backup GPT (entries and header, the last 33 sectors), written at the
+    // end of the disk by a deploy so both headers always come from the same build. Without
+    // it the disk kept the backup header of its first format (another disk GUID).
+    let tail = out_img.with_file_name("prismos-tail.img");
+    let len = fs::metadata(out_img).expect("image size").len();
+    let mut src = File::open(out_img).expect("open image");
+    io::Seek::seek(&mut src, io::SeekFrom::Start(len - TAIL_SECTORS * 512)).expect("seek tail");
+    let mut dst = File::create(&tail).expect("create tail image");
+    io::copy(&mut io::Read::take(&mut src, TAIL_SECTORS * 512), &mut dst).expect("copy tail");
 }
+
+/// The backup GPT: 32 sectors of partition entries and the header in the last sector.
+pub const TAIL_SECTORS: u64 = 33;
 
 fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
     const MB: u64 = 1024 * 1024;

@@ -189,3 +189,15 @@ name = "web"
 path = "src/bin/web.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "user"
+path = "src/bin/user.rs"
+test = false
+bench = false
+
+[[bin]]
+name = "policy"
+path = "src/bin/policy.rs"
+test = false
+bench = false

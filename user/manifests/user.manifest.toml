@@ -1,0 +1,4 @@
+[program]
+name = "user"
+kind = "command"
+services = ["auth"]

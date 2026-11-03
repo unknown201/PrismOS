@@ -260,6 +260,21 @@ fn counted(name: &str, node: &str, pid: u64) -> bool {
     true
 }
 
+/// The instance this leader last started for each workload: (name, node, pid). A row read
+/// through the federated store can be another node's stale copy naming an older instance
+/// (whose pid may now be another program); the leader trusts what it started itself.
+static STARTED: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
+
+fn started(name: &str) -> Option<(String, u64)> {
+    STARTED.lock().iter().find(|(n, _, _)| n == name).map(|(_, node, pid)| (node.clone(), *pid))
+}
+
+fn set_started(name: &str, node: &str, pid: u64) {
+    let mut s = STARTED.lock();
+    s.retain(|(n, _, _)| n != name);
+    s.push((String::from(name), String::from(node), pid));
+}
+
 fn last_try(name: &str) -> Option<u64> {
     LAST_TRY.lock().iter().find(|(n, _)| n == name).map(|(_, t)| *t)
 }
@@ -331,6 +346,17 @@ pub fn reconcile() {
     let all = rows.clone();
     for r in rows {
         let up = r.instance.as_ref().is_some_and(|(n, p)| alive(n, *p, &r.program, &me, &live));
+        // The row may be a stale copy: an instance this leader started and that still runs
+        // is the instance (and the row is put right).
+        if !up
+            && r.running
+            && let Some((n, p)) = started(&r.name)
+            && r.instance.as_ref() != Some(&(n.clone(), p))
+            && alive(&n, p, &r.program, &me, &live)
+        {
+            let _ = s.set_attr(r.id, "instance", alloc::format!("{n} {p}").as_bytes());
+            continue;
+        }
         match (r.running, up) {
             (true, false) => {
                 if last_try(&r.name).is_some_and(|t| now < t + backoff_ms(r.restarts)) {
@@ -357,6 +383,7 @@ pub fn reconcile() {
                 }
                 match crate::run_workload(&r.program, &r.args, vif.as_deref(), &hint) {
                     Ok((pid, node)) => {
+                        set_started(&r.name, &node, pid);
                         crate::history::update(&r.name, &node, |h| h.runs += 1);
                         let restarts = if r.instance.is_some() { r.restarts + 1 } else { r.restarts };
                         let _ = s.set_attr(r.id, "instance", alloc::format!("{node} {pid}").as_bytes());

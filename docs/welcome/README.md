@@ -1,0 +1,27 @@
+# Welcome to PrismOS
+
+You are reading a node of the machine's store. Everything durable here, from the programs
+the machine runs to this note, is a node: content addressed by its BLAKE3 digest, with
+tags that say what it is and attributes that describe it. Paths exist only where someone
+gave a node one; this note has none. You found it by its tags (`readme welcome`), and that
+is how everything is found here.
+
+## Finding your way
+
+- `store find <tags>` lists the nodes with those tags: `store find model`, `store find
+  program:*`, `store find readme`. `store stat <target>` and `store cat <target>` show one;
+  a target is a set of tags naming one node (`store cat readme`), `#<id>`, or a path.
+- `store ls` shows the paths people gave nodes; `store tag <target> <tag>` adds a tag.
+- `ps`, `top` and `nodes` show what runs and where. `run <program> [@node]` starts one
+  anywhere on the machine; `help` lists every command.
+- `llm run <model> <prompt>` answers from the GPU, wherever you type it, if you may use it.
+
+## Who you are
+
+`user` shows your name and tags. What you may run, and which services your programs get,
+is set by an admin's rules (`policy` lists them): ask for a tag or a rule, not a password.
+Each account has a memory budget on every node, and every login, every program you start
+and every refusal is written to the audit trail.
+
+Linux programs see the store only where their manifest maps it; nothing of yours is in a
+Linux file tree unless you put it there.

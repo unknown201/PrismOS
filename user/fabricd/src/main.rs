@@ -29,7 +29,7 @@ use alloc::vec::Vec;
 
 use prism_abi::fabric::{self, MAX_NAME, MAX_PROXY_WORDS};
 use prism_abi::net::{self, FABRIC_PORT};
-use prism_abi::{CapSlot, Rights, slots};
+use prism_abi::{CapSlot, Rights, auth, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
 use spin::Mutex;
 
@@ -106,6 +106,8 @@ struct InboundRequest {
     service: String,
     label: u64,
     data: Vec<u64>,
+    /// Who asked on the sending node (their badge): the service here sees the same.
+    badge: u64,
 }
 
 struct State {
@@ -428,6 +430,9 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
             let (Some(req), Some(service), Some(label), Some(data)) = (r.u64(), r.lstr(), r.u64(), r.words()) else {
                 return;
             };
+            // The caller's badge on the sending node (sealed with the cluster key like the
+            // rest). A sender that says nothing is treated as a guest, never as the machine.
+            let badge = r.u64().unwrap_or(auth::badge(auth::P_NODE, 0));
             // Retransmission of something we already answered: resend the cached reply.
             if let Some((_, _, bytes)) = st.replay.iter().find(|(o, q, _)| *o == id && *q == req) {
                 udp_send(src_ip, bytes);
@@ -444,6 +449,7 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
                 service,
                 label,
                 data,
+                badge,
             });
             let _ = ipc::signal(*WORK_NTF.lock(), 1);
         }
@@ -565,16 +571,27 @@ extern "C" fn worker_thread(ntf: u64) -> ! {
         let (status, label, data): (u8, u64, Vec<u64>) = match target {
             None => (fabric::ERR_NO_SERVICE as u8, 0, Vec::new()),
             Some(ep) => {
-                let mut m = ipc::Message::new(job.label);
-                for w in &job.data {
-                    m = m.word(*w);
-                }
-                match m.call(ep) {
-                    Ok(r) => {
-                        let n = r.len().min(MAX_PROXY_WORDS);
-                        (0, r.label(), (0..n).map(|i| r.word(i)).collect())
+                // Deliver it with the remote caller's badge, as if they had called here.
+                let target = if job.badge == 0 { Some(ep) } else { cap::mint(0, ep, 0, Rights::SEND, job.badge).ok() };
+                match target {
+                    None => (fabric::ERR_CALL_FAILED as u8, 0, Vec::new()),
+                    Some(t) => {
+                        let mut m = ipc::Message::new(job.label);
+                        for w in &job.data {
+                            m = m.word(*w);
+                        }
+                        let out = match m.call(t) {
+                            Ok(r) => {
+                                let n = r.len().min(MAX_PROXY_WORDS);
+                                (0, r.label(), (0..n).map(|i| r.word(i)).collect())
+                            }
+                            Err(_) => (fabric::ERR_CALL_FAILED as u8, 0, Vec::new()),
+                        };
+                        if t != ep {
+                            let _ = cap::delete(t);
+                        }
+                        out
                     }
-                    Err(_) => (fabric::ERR_CALL_FAILED as u8, 0, Vec::new()),
                 }
             }
         };
@@ -603,6 +620,7 @@ extern "C" fn proxy_thread(arg: u64) -> ! {
     };
     loop {
         let Ok(msg) = ipc::recv(proxy.ep) else { continue };
+        let caller = msg.badge();
         let label = msg.label();
         let n = msg.len().min(MAX_PROXY_WORDS);
         let data: Vec<u64> = (0..n).map(|i| msg.word(i)).collect();
@@ -623,6 +641,7 @@ extern "C" fn proxy_thread(arg: u64) -> ! {
                 w.lstr(&proxy.service);
                 w.u64(label);
                 w.words(&data);
+                w.u64(caller);
                 *proxy.outstanding.lock() = req;
                 *proxy.reply.lock() = None;
                 let mut result = Err(fabric::ERR_TIMEOUT);
@@ -669,8 +688,9 @@ extern "C" fn proxy_thread(arg: u64) -> ! {
     }
 }
 
-/// Find or create the proxy for (node, service); returns a SEND cap for the client.
-fn proxy_cap(node_id: u64, service: &str) -> Option<CapSlot> {
+/// Find or create the proxy for (node, service); returns a SEND cap for the client, minted
+/// with the client's badge (the proxy forwards it).
+fn proxy_cap(node_id: u64, service: &str, badge: u64) -> Option<CapSlot> {
     let existing = {
         let st = STATE.lock();
         st.proxies.iter().find(|p| p.node_id == node_id && p.service == service).map(|p| p.ep)
@@ -696,7 +716,7 @@ fn proxy_cap(node_id: u64, service: &str) -> Option<CapSlot> {
             ep
         }
     };
-    cap::copy(0, ep, 0, Rights::SEND).ok()
+    cap::mint(0, ep, 0, Rights::SEND, badge).ok()
 }
 
 // --- server ------------------------------------------------------------------------------------
@@ -759,6 +779,20 @@ fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; net::MAX_BYTES];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        // Who asks (procd mints every program's fabric capability with its owner's badge).
+        let caller = msg.badge();
+        // Naming the node, its features, its services and the cluster key are the machine's
+        // (system, or someone at the console). fabricd never asks authd: authd calls the
+        // fabric itself, so waiting on it here could deadlock.
+        if matches!(msg.label(), fabric::SET_NAME | fabric::REGISTER | fabric::SET_KEY | fabric::FEATURE_ADD | fabric::FEATURE_DEL)
+            && !(auth::is_machine(caller) && (caller == 0 || !matches!(msg.label(), fabric::REGISTER | fabric::SET_KEY)))
+        {
+            for &c in msg.caps() {
+                let _ = cap::delete(c);
+            }
+            msg = ipc::Message::new(1).bytes(b"not allowed: the machine's (use the console)").reply_recv(ep).expect("reply_recv");
+            continue;
+        }
         let reply = match msg.label() {
             fabric::NODES | fabric::SELF => {
                 let st = STATE.lock();
@@ -853,7 +887,9 @@ fn serve(ep: CapSlot) -> ! {
                     if is_me { st.registry.iter().find(|(n, _)| n == name).map(|(_, c)| *c) } else { None }
                 };
                 let result = match local {
-                    Some(c) => cap::copy(0, c, 0, Rights::SEND).ok(),
+                    // The service sees the caller's badge, never the registration's.
+                    Some(c) if caller == 0 => cap::copy(0, c, 0, Rights::SEND).ok(),
+                    Some(c) => cap::mint(0, c, 0, Rights::SEND, caller).ok(),
                     None => {
                         let owner = {
                             let st = STATE.lock();
@@ -862,7 +898,7 @@ fn serve(ep: CapSlot) -> ! {
                                 .find(|p| node.is_none_or(|h| h == p.name) && p.services.iter().any(|s| s == name))
                                 .map(|p| p.id)
                         };
-                        owner.and_then(|id| proxy_cap(id, name))
+                        owner.and_then(|id| proxy_cap(id, name, caller))
                     }
                 };
                 match result {

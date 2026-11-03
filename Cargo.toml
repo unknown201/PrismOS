@@ -25,6 +25,7 @@ members = [
     "user/linuxd",
     "user/casd",
     "user/webd",
+    "user/authd",
     "tools/xtask",
 ]
 # The web interface is a wasm32 cdylib with its own profile; xtask builds it by manifest path.

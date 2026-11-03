@@ -456,10 +456,13 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   side-effect free until it succeeds, and resumes the thread with `ForeignResume`.
   `EPOLLET` is emulated by reporting an fd only when its readiness bits changed.
 - **Files.** The package's rootfs archive is unpacked into a private RAM tree per process
-  (`/etc/nginx/nginx.conf`, `/www`). The node's **store** (Section 5.7, `casd`) is mounted
-  at `/data` by default and wherever the manifest's `mounts` say: a Linux path prefix onto
-  an alias prefix (`"/www=/www"`, `"/data=/ tags=nginx"`) or onto a tag query
-  (`"/www/models=?model"`, read-only, one file per matching node). `linuxd` owns the POSIX
+  (`/etc/nginx/nginx.conf`, `/www`). The node's **store** (Section 5.7, `casd`) is mapped
+  only where the manifest's `mounts` say (nothing by default since 2026-11-03: the Linux
+  view is an abstraction of the store, used where a program needs paths): a Linux path
+  prefix onto an alias prefix (`"/www=/www"`, `"/data=/var/nginx tags=nginx"`; the folder is
+  made when the program starts) or onto a tag query (`"/www/models=?model"`, read-only, one
+  file per matching node). nginx sees its site, its own folder for the pid file and the log,
+  and the models, nothing else of the store. `linuxd` owns the POSIX
   view (`user/linuxd/src/remote.rs`): `open`, `stat`, `getdents64`, `mkdir`, `unlink`,
   `rename`, `truncate`, reads, writes and `sendfile` become store requests by node id;
   files a Linux program creates are nodes tagged `linux linux:<program>` plus the mount's
@@ -944,8 +947,16 @@ with `services = ["store"]`. The shell's `store` command (`ls`, `find`, `stat`, 
 `put`, `append`, `tag`, `untag`, `attr`, `alias`, `unalias`, `mv`, `rm`, `history`,
 `restore`, `verify`, `info`) replaces the earlier `fs` and `cas` commands; the web
 interface's Files pane is the alias tree and its Tags pane a query over every node.
+Documents for people are `doc:<name>` nodes with no alias, found by tag: the welcome note
+is `doc:README.md readme welcome` (from `docs/welcome/` in the boot image), and `store cat
+readme` shows it, since a `store` target may be tags naming one node (the installed one,
+and one copy when every node holds the same content).
 `cargo xtask deploy --format` wipes both partitions (`vm/flash.sh --format`); otherwise a
-flash keeps the store.
+flash keeps the store. A deploy writes the head of the image (partition table and ESP, up
+to the first sector of `prism-meta`) and, since 2026-11-03, the backup GPT of the same build
+at the end of the disk (`prismos-tail.img`, the last 33 sectors): before that the backup
+header kept the disk GUID of the disk's first format, which `sgdisk -v` reported on both
+VMs (the partition entries agreed, so nothing misbehaved).
 
 **Updates, rollback, maintenance.** init starts every service (except blkd and casd) from
 its installed node, so a package update survives a reboot; a boot image the store has not
@@ -1049,12 +1060,15 @@ but relay. Two parts:
   store as a tagged object without ever being whole in memory. `netd` gained
   `TCP_SEND_FRAME` for the way out. In QEMU a 3 MiB upload takes 0.3 s and the download
   0.1 s.
-- **Access.** `web token <secret>` on the console stores the token's BLAKE3 hash in
-  `/etc/web.token`; from then on `GET /auth` says `locked`, the socket, files and objects
-  answer 401, and only the page itself is served. `POST /login` with the token sets an
-  `HttpOnly; SameSite=Strict` cookie for thirty days and `POST /logout` clears it; the
-  interface shows a login pane until then. Without a token the interface is open, as the
-  serial console is: the house LAN is the boundary.
+- **Access.** Accounts (Section 5.9): once any account has a token, `GET /auth` says
+  `locked`, the socket, files and objects answer 401, and only the page itself is served.
+  `POST /login` with `name\ntoken` asks authd for a session, whose secret becomes an
+  `HttpOnly; SameSite=Strict` cookie for thirty days (`Secure` over TLS); `POST /logout`
+  ends the session. Every request from a logged-in browser is made with capabilities webd
+  mints with that person's badge, so procd, pkgd and the store see the person, not webd.
+  While no account has a token the interface is open, as the machine (the house LAN is the
+  boundary, as at the serial console). `web token <secret>` sets the `admin` account's
+  token (it replaced the `/etc/web.token` hash, which authd migrates).
 - **TLS.** `webd` also listens on 443 with TLS 1.3 through `rustls` and a pure-Rust crypto
   provider (`rustls-rustcrypto`: x25519, ChaCha20-Poly1305 and AES-GCM, HKDF-SHA256, ECDSA
   P-256), built for the node like any other crate; the RustCrypto SIMD paths are turned
@@ -1102,18 +1116,87 @@ work over `https://` against the PrismOS CA. Known gaps: one HTTP request per co
 `pkg info`-style long text replies are cut at one IPC message; no rate limit on `/login`;
 the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 
-### 5.9 Principals and access (proposal)
+### 5.9 Accounts, sessions and policy (`authd`)
 
-How people and programs get identity and how services decide what they may do is written
-up in `docs/proposals/2026-11-01-user-access.md`: principals as store objects, a login
-session expressed as a badge on every service capability a program receives, an `authd`
-that compiles tag-and-rule policy (`allow run program:llm to tag:team:ml`) into a snapshot
-every service checks locally, `run` and `use` gates in `procd` so an account runs only the
-programs and services it was given, private home directories and shared spaces with
-invisible-when-unreadable directories, per-session memory sub-pools and request quotas, a
-tamper-evident audit stream, passkeys for the web interface, node keys for the fabric,
-program principals through signed manifests. Nothing of it is implemented yet; the serial
-console is physical access and the web interface has one admin token.
+The design and its later steps are in `docs/proposals/2026-11-01-user-access.md`; step U1
+is built (2026-11-03). The kernel knows nothing of people: identity is the **badge** a
+capability carries, which the receiving service sees and the holder cannot change.
+
+- **Principals.** A badge is `(principal << 32) | session` (`prism_abi::auth`). Principal 0
+  is `system`: every unbadged capability init hands to a service, and the workloads the
+  machine runs; 1 is `console`, whoever is at a node's serial line; 2 is `node`, a request
+  from another node that carried no identity; people and groups start at 16. `authd` keeps
+  each as a store node tagged `principal principal:<name> history sync`, with no alias, so
+  no folder listing or Linux program ever shows one: id, kind, tags, the BLAKE3 of the login
+  token, group members, a memory limit and a process limit. Every node's authd reads every
+  node's principals through the federated store, so the machine has one set of accounts. The
+  first boot makes `admin` (tagged `role:admin`, taking over the old `web token` hash) and
+  the group `admins`.
+- **Sessions.** `login <name>` at the console or the web interface's login asks authd,
+  which checks the token (five wrong tries pause that name for 30 s) and issues a session
+  whose id carries the issuing node's tag. Its badge is what the person's programs act as.
+  Another node that meets the badge asks the issuing node's authd (`auth@<node>`) whether
+  the session is live, and remembers the answer for 10 s, so a logout or `user kick` ends
+  it everywhere. Sessions live in authd's memory: a reboot logs everyone out.
+- **Every capability a program gets is badged.** procd mints each service capability it
+  hands a program (procd, pkgd, svc, store, fabric, authd) with the owner's badge; it holds
+  `DERIVE` on them (init's grants) and the program does not. The shell runs as `console`
+  until `login`, then passes the session to procd in `RUN`; procd honours that only from
+  callers whose own badge is `system` or `console`. webd is a workload of the machine with
+  the `login` service, which gives it `DERIVE` on its own capabilities: after a browser logs
+  in, webd mints that person's set and handles every request from that browser with it.
+  fabricd carries the caller's badge to the other node and delivers the request there
+  through a capability minted with it (registrations carry `DERIVE` for that), local
+  lookups hand out the caller's badge rather than the registration's, a sender that says
+  nothing is treated as `node`, and only the machine may register services, set the key,
+  rename a node or change its features (fabricd never calls authd: authd calls the fabric,
+  so waiting on it could deadlock).
+- **Policy** is one store node tagged `policy` for the whole machine: lines `allow|deny
+  <verb> <what> to <who>,...`; verbs `run` (a program) and `use` (a service inside a
+  program), with `read`, `write` and `share` recorded for the store's checks in U2; what is
+  `program:<name>`, `service:<name>` or `*`; who is `user:<name>`, `group:<name>`, a tag or
+  `*`. Open by default: a verb and thing no rule names is allowed, except the services that
+  reach hardware or the machine itself (`gpu`, `svc`, `ramdisk`, `endpoint`, `login`), which
+  need a rule; the first rule about a thing closes it to everyone it does not name; deny
+  wins; `role:admin` is never limited. procd checks `run` for the program and `use` for each
+  service its manifest asks for before any component starts; a refused ordinary service is
+  left out, a refused closed one refuses the run. The milestone's example is three rules:
+  `allow use service:gpu to user:alice,user:bob`, `allow run program:llm to user:alice`,
+  `allow run program:gpu to user:bob`.
+- **What the machine guards for itself.** pkgd refuses installs, updates, removals,
+  rollbacks and repository changes from anyone but the machine and admins; init refuses
+  service restarts from anyone but the system and reboots from non-admins; procd lets a
+  person kill only their own processes, and starting, stopping and moving workloads (the
+  machine's singletons) is an admin's; node-to-node `SPAWN` and migrations are accepted only
+  from the system. Programs keep the latency limit procd always applied (realtime is init's).
+- **Budgets.** The kernel's `MemoryPool` became a real budget: frames return to the pool
+  they were charged to when their last capability goes (before, freed frames never went
+  back), and `PoolSplit` makes a sub-budget that also draws on its parent. procd gives each
+  person one per node, by default a quarter of the node's memory (`user limit <name> memory
+  <MiB>`; admins are unlimited), charges the program's image, stack and every allocation to
+  it, and enforces a process limit (`user limit <name> procs <n>`). A program over budget
+  fails its allocation; nothing else is affected.
+- **Audit.** Every login, logout, admin action, `run` and `use` decision for a person, and
+  every refusal (including the process limit and services' own refusals, sent with
+  `auth::NOTE`) is a line in a store node per node tagged `audit audit:<node> append`, each
+  line ending with 16 hex digits of a keyed BLAKE3 chain over the previous one. `user audit
+  [n]` pages it for admins.
+- **Commands.** `login <name> [token]` (the token is not echoed) and `logout` in the shell;
+  `user` (who am I), `user list|sessions|add|del|token|tag|join|leave|limit|kick|audit`;
+  `policy [allow|deny ... | rm <n>]`; `web token <secret>` sets admin's token. The web
+  interface asks for a name and a token and shows who is logged in; its Processes pane and
+  `ps` show each process's owner.
+
+**Built and checked 2026-11-03** in QEMU (two boots: accounts, rules and limits persist,
+the audit chain continues) and on both VMs: accounts and rules made at piper's console are
+seen by host's; bob runs `gpu` on host and is refused `llm`; alice is refused `gpu`, and her
+`llm run` typed on piper is placed on host's GPU as alice and answers at 41.1 tokens per
+second; refusals for `pkg install`, `svc`, `user add`, `policy` and killing others'
+processes; a 1 MiB budget stops alice's large allocation; a process limit of 1 stops bob's
+second program; the web login, its session and its refusals. Not in U1: the store does not
+yet check owners or hide what a person may not read (U2), Linux programs act through
+linuxd's own capabilities, netd and gpud do not look at badges, sessions do not survive a
+reboot, and there are no passkeys (U4).
 
 ## 6. Verification Strategy
 
@@ -1152,6 +1235,7 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
 | **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
+| **3g** | Accounts (user access U1) | `authd` (principals, sessions, machine-wide tag-and-rule policy, audit trail as store nodes), every program capability badged with its owner by procd, `run`/`use` gates, per-person memory budgets (`PoolSplit`, frames refunded to their pool) and process limits, admin-only package, service and workload control, badges carried across the fabric, console `login`, web login by account. Section 5.9, `docs/proposals/2026-11-01-user-access.md`. | **Done** 2026-11-03 on QEMU and both VMs: alice may run `llm`, bob `gpu`, each refused the other's, alice's `llm` typed on piper runs on host's GPU as alice at 41.1 tok/s; budgets, limits, refusals and the audit chain checked; Linux programs map the store only where their manifest says; the welcome note is a tagged node (`store cat readme`) |
 | **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |

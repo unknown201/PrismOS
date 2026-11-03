@@ -1,8 +1,9 @@
-//! `web`: the web interface's address and access token (spec Section 5.8).
+//! `web`: the web interface's address and who may log in to it (spec Sections 5.8, 5.9).
 //!
-//!   web                    where the interface is and whether a token is set
-//!   web token <secret>     require this token (its BLAKE3 hash goes to /etc/web.token)
-//!   web token off          open the interface to the LAN again
+//!   web                    where the interface is and whether a login is required
+//!   web token <secret>     the `admin` account's token (same as `user token admin <secret>`)
+//!   web token off          admin cannot log in from a browser (the interface is open only
+//!                          while no account has a token)
 #![no_std]
 #![no_main]
 
@@ -10,24 +11,19 @@ extern crate alloc;
 
 use alloc::string::String;
 
-use prism_abi::{CapSlot, net, slots};
+use prism_abi::{CapSlot, auth, net, slots};
 use prism_commands::{Console, cprint};
 use prism_rt::ipc;
 
 prism_rt::entry!(main);
 
 const NETD: CapSlot = slots::ARG1;
-const STORE: CapSlot = slots::ARG6;
-const TOKEN_FILE: &str = "/etc/web.token";
 
-fn hex(b: &[u8]) -> String {
-    let mut s = String::with_capacity(b.len() * 2);
-    for x in b {
-        s.push_str(&alloc::format!("{x:02x}"));
-    }
-    s
+fn text(r: &ipc::Reply) -> String {
+    let mut b = [0u8; 400];
+    let n = r.bytes_at(0, &mut b);
+    String::from_utf8_lossy(&b[..n]).into_owned()
 }
-
 
 fn main(_arg: u64) {
     let con = Console::new();
@@ -47,29 +43,21 @@ fn main(_arg: u64) {
                     _ => String::from("<node>"),
                 },
             };
-            let locked = prism_store::Store(STORE).resolve(TOKEN_FILE).is_ok();
+            let locked = ipc::Message::new(auth::LOCKED).call(slots::AUTH).map(|r| r.word(0) != 0).unwrap_or(false);
             cprint!(&con, "web interface: https://{addr}/ (TLS, with the node's certificate) or http://{addr}:8080/\r\n");
             if locked {
-                cprint!(&con, "access: token required (set with `web token <secret>`, `web token off` opens it)\r\n");
+                cprint!(&con, "access: log in with an account (`user list`; `user token <name> <secret>` sets one)\r\n");
             } else {
-                cprint!(&con, "access: open to the LAN; `web token <secret>` requires a login\r\n");
-            }
-        }
-        ["token", "off"] => {
-            let s = prism_store::Store(STORE);
-            match s.node(TOKEN_FILE).and_then(|id| s.delete(id)) {
-                Ok(()) => cprint!(&con, "token removed: the interface is open to the LAN\r\n"),
-                Err(e) => cprint!(&con, "web: {}\r\n", e.msg),
+                cprint!(&con, "access: open to the LAN until an account has a token (`web token <secret>` gives admin one)\r\n");
             }
         }
         ["token", secret] => {
-            let digest = hex(blake3::hash(secret.as_bytes()).as_bytes());
-            // A node tagged `secret web-token sync`: durable the moment it is written.
-            match prism_store::Store(STORE).write_path(TOKEN_FILE, &["secret", "web-token", "sync"], digest.as_bytes()) {
-                Ok(_) => cprint!(&con, "token set: browsers must log in (the hash is in {TOKEN_FILE})\r\n"),
-                Err(e) => cprint!(&con, "web: {}\r\n", e.msg),
+            let line = alloc::format!("token admin {secret}");
+            match ipc::Message::new(auth::USER).bytes(line.as_bytes()).call(slots::AUTH) {
+                Ok(r) => cprint!(&con, "{}\r\n", text(&r).trim_end()),
+                Err(e) => cprint!(&con, "authd: {e:?}\r\n"),
             }
         }
-        _ => cprint!(&con, "usage: web | web token <secret> | web token off\r\n"),
+        _ => cprint!(&con, "usage: web | web token <secret>|off\r\n"),
     }
 }

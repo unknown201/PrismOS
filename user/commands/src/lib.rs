@@ -457,7 +457,7 @@ pub fn ps(con: &Console, args: &str) {
         return;
     }
     let nodes = node_names();
-    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} REASON\r\n", "NODE:PID", "STATE", "THR", "PROGRAM");
+    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} {:<10} REASON\r\n", "NODE:PID", "STATE", "THR", "PROGRAM", "USER");
     for (i, node) in nodes.iter().enumerate() {
         let Some((ep, owned)) = procd_for(node, i == 0) else {
             let _ = write!(o, "{node}: no procd\r\n");
@@ -468,20 +468,21 @@ pub fn ps(con: &Console, args: &str) {
                 let _ = write!(o, "{node}: unreachable (fabric error {})\r\n", r.word(0));
             } else {
                 let n = r.word(0) as usize;
-                let mut names = [0u8; 480];
+                let mut names = [0u8; prism_abi::IPC_DATA_BYTES];
                 let len = r.bytes_at(1 + n * 4, &mut names);
                 let mut it = names[..len].split(|&b| b == 0);
                 for k in 0..n {
                     let base = 1 + k * 4;
                     let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
                     let reason = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
+                    let user = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
                     let state = match r.word(base + 1) {
                         procd::STATE_RUNNING => "running",
                         procd::STATE_EXITED => "exited",
                         procd::STATE_MOVED => "moved",
                         _ => "killed",
                     };
-                    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} {}\r\n", alloc::format!("{node}:{}", r.word(base)), state, r.word(base + 2), label, reason);
+                    let _ = write!(o, "{:<22} {:<8} {:>3}  {:<22} {:<10} {}\r\n", alloc::format!("{node}:{}", r.word(base)), state, r.word(base + 2), label, user, reason);
                 }
             }
         }
@@ -494,22 +495,23 @@ pub fn ps(con: &Console, args: &str) {
 /// The machine's running processes without the nodes they are on.
 fn ps_plain(con: &Console) {
     let mut o = Out(con, String::new());
-    let _ = write!(o, "{:<22} {:>3} {:>9}\r\n", "PROGRAM", "THR", "CPU MS");
+    let _ = write!(o, "{:<22} {:<10} {:>3} {:>9}\r\n", "PROGRAM", "USER", "THR", "CPU MS");
     for (i, node) in node_names().iter().enumerate() {
         let Some((ep, owned)) = procd_for(node, i == 0) else { continue };
         if let Ok(r) = ipc::Message::new(procd::LIST).call(ep)
             && r.label() == 0
         {
             let n = r.word(0) as usize;
-            let mut names = [0u8; 480];
+            let mut names = [0u8; prism_abi::IPC_DATA_BYTES];
             let len = r.bytes_at(1 + n * 4, &mut names);
             let mut it = names[..len].split(|&b| b == 0);
             for k in 0..n {
                 let base = 1 + k * 4;
                 let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
                 let _reason = it.next();
+                let user = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
                 if r.word(base + 1) == procd::STATE_RUNNING {
-                    let _ = write!(o, "{:<22} {:>3} {:>9}\r\n", label, r.word(base + 2), r.word(base + 3));
+                    let _ = write!(o, "{:<22} {:<10} {:>3} {:>9}\r\n", label, user, r.word(base + 2), r.word(base + 3));
                 }
             }
         }
@@ -640,17 +642,18 @@ pub fn top(con: &Console) {
             && r.label() == 0
         {
             let n = r.word(0) as usize;
-            let mut names = [0u8; 480];
+            let mut names = [0u8; prism_abi::IPC_DATA_BYTES];
             let len = r.bytes_at(1 + n * 4, &mut names);
             let mut it = names[..len].split(|&b| b == 0);
             for k in 0..n {
                 let base = 1 + k * 4;
                 let label = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("?");
                 let _reason = it.next();
+                let user = it.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("");
                 if r.word(base + 1) != procd::STATE_RUNNING {
                     continue;
                 }
-                rows.push((r.word(base + 3), alloc::format!("{node}:{}", r.word(base)), String::from(label), alloc::format!("{} thr", r.word(base + 2))));
+                rows.push((r.word(base + 3), alloc::format!("{node}:{}", r.word(base)), String::from(label), alloc::format!("{} thr {user}", r.word(base + 2))));
             }
         }
         if owned {
@@ -718,6 +721,7 @@ pub fn kill_cmd(con: &Console, rest: &str) {
     match ipc::Message::new(procd::KILL).word(pid).call(ep) {
         Ok(r) if r.label() == 0 => cprint!(con, "killed {node}:{pid}\r\n"),
         Ok(r) if r.label() == fabric::PROXY_ERROR => cprint!(con, "{node} unreachable (fabric error {})\r\n", r.word(0)),
+        Ok(r) if r.label() == 2 => cprint!(con, "{node}:{pid}: not allowed (not your process)\r\n"),
         Ok(_) => cprint!(con, "{node}:{pid} is not a running process\r\n"),
         Err(e) => cprint!(con, "procd: {e:?}\r\n"),
     }
@@ -793,7 +797,7 @@ pub fn feature_cmd(con: &Console, rest: &str) {
 pub fn services(con: &Console) {
     match ipc::Message::new(fabric::SERVICES).call(FABRIC) {
         Ok(r) => {
-            let mut names = [0u8; 480];
+            let mut names = [0u8; prism_abi::IPC_DATA_BYTES];
             let len = r.bytes_at(1, &mut names);
             let mut o = Out(con, String::new());
             for entry in names[..len].split(|&b| b == 0).filter(|e| !e.is_empty()) {

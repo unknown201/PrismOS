@@ -19,8 +19,18 @@ if [ "$DISK_SIZE" -lt "$WANT" ]; then
   qm disk resize "$VMID" virtio0 8G
 fi
 dd if="$IMG" of="$DISK" bs=4M conv=fsync,notrunc status=none
-# Put the backup GPT at the end of the real disk (the image's sits at its own end).
-command -v sgdisk >/dev/null 2>&1 && sgdisk -e "$DISK" >/dev/null 2>&1 || true
+# The backup GPT of the same build, where the primary header says it is (the image's last
+# 33 sectors: an 8 GiB image on an 8 GiB disk puts it at the disk's end).
+TAIL=/root/prismos-tail.img
+if [ -f "$TAIL" ]; then
+  IMG_SECTORS=$((8 * 1024 * 1024 * 1024 / 512))
+  dd if="$TAIL" of="$DISK" bs=512 seek=$((IMG_SECTORS - 33)) conv=fsync,notrunc status=none
+  rm -f "$TAIL"
+fi
+# A disk larger than the image: move the backup to its real end.
+if command -v sgdisk >/dev/null 2>&1 && [ "$(blockdev --getsize64 "$DISK")" -gt "$WANT" ]; then
+  sgdisk -e "$DISK" >/dev/null 2>&1 || true
+fi
 if [ "$FORMAT" = "--format" ]; then
   command -v sgdisk >/dev/null 2>&1 || { echo "--format needs sgdisk"; exit 1; }
   for part in 2 3; do

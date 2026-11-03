@@ -6,6 +6,7 @@
 
 extern crate alloc;
 
+pub mod auth;
 pub mod cap;
 pub mod ipc;
 pub mod mem;

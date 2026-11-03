@@ -56,10 +56,23 @@ fn file_tags(fname: &str, kind: &str) -> (String, &'static str, String) {
         "cuda:" => "cuda",
         "rootfs:" => "rootfs",
         "ui:" => "ui",
+        "doc:" => "doc",
         _ => KINDS.iter().copied().find(|k| *k == kind).unwrap_or("program"),
     };
     let base = fname.rsplit('/').next().unwrap_or(fname);
-    (alloc::format!("{prefix}{rest}"), what, alloc::format!("{dir}/{base}"))
+    // Documents have no folder: they are found by tag (`store cat readme`).
+    let alias = if dir.is_empty() { String::new() } else { alloc::format!("{dir}/{base}") };
+    (alloc::format!("{prefix}{rest}"), what, alias)
+}
+
+/// Tags a file gets for what it says, beyond what it is: the welcome note is `readme
+/// welcome`, so a new account finds it with `store cat readme`.
+fn extra_tags(fname: &str) -> &'static [&'static str] {
+    if fname.eq_ignore_ascii_case("doc/README.md") { &["readme", "welcome"] } else { &[] }
+}
+
+fn alias_opt(alias: &str) -> Option<&str> {
+    (!alias.is_empty()).then_some(alias)
 }
 
 fn e(err: prism_store::Error) -> String {
@@ -124,12 +137,13 @@ pub fn put_file(package: &str, version: &str, kind: &str, fname: &str, data: &[u
         return Ok(());
     }
     let mut tags = alloc::vec![ident.as_str(), what, origin.as_str()];
+    tags.extend_from_slice(extra_tags(fname));
     let v = version_tag(version);
     if let Some(v) = &v {
         tags.push(v);
     }
     tags.push("installed");
-    s.put(&tags, Some(&alias), true, data).map_err(e)?;
+    s.put(&tags, alias_opt(&alias), true, data).map_err(e)?;
     Ok(())
 }
 
@@ -162,17 +176,20 @@ pub fn seed_ramdisk(archive: &prism_tar::Archive, build: &str) -> Result<(usize,
             // Seen before: an installed package (or this very node) stays installed.
             if holder.is_none() {
                 s.tag(k, "installed").map_err(e)?;
-                let _ = s.alias_set(k, &alias, true);
+                if !alias.is_empty() {
+                    let _ = s.alias_set(k, &alias, true);
+                }
             }
             continue;
         }
         let mut tags = alloc::vec![ident.as_str(), what, "ramdisk"];
+        tags.extend_from_slice(extra_tags(en.name));
         let v = version_tag(&version);
         if let Some(v) = &v {
             tags.push(v);
         }
         tags.push("installed");
-        s.put(&tags, Some(&alias), true, en.data).map_err(e)?;
+        s.put(&tags, alias_opt(&alias), true, en.data).map_err(e)?;
         n += 1;
         bytes += en.data.len() as u64;
     }
