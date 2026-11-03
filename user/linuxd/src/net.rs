@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
 
 use prism_abi::{CapSlot, Rights, net, slots};
-use prism_rt::{cap, ipc};
+use prism_rt::{cap, ipc, mem};
 
 use crate::linux::*;
 use crate::sys::now_us;
@@ -40,6 +40,30 @@ static MY_IP: AtomicU32 = AtomicU32::new(0);
 /// The node's address for connecting out only: the network of programs without one of
 /// their own (One-machine proposal W2: inbound is off unless the manifest asks for it).
 static OUTBOUND: AtomicU32 = AtomicU32::new(0);
+
+/// A frame for bulk socket transfers (TCP_RECV_FRAME, TCP_SEND_FRAME, sendfile), mapped
+/// here and kept: one request per read instead of one per `net::MAX_BYTES`.
+const BULK_BYTES: usize = 256 << 10;
+static BULK: spin::Mutex<Option<(CapSlot, u64)>> = spin::Mutex::new(None);
+
+/// Runs `f` with the bulk frame (its cap and bytes); with a frame of its own while another
+/// thread holds the shared one.
+fn with_bulk<T>(f: impl FnOnce(CapSlot, &mut [u8]) -> Result<T, i64>) -> Result<T, i64> {
+    let pages = (BULK_BYTES / 4096) as u64;
+    // SAFETY (both slices): BULK_BYTES mapped read-write at va while the frame is in use.
+    if let Some(mut g) = BULK.try_lock() {
+        if g.is_none() {
+            *g = Some(mem::alloc_mapped(pages).map_err(|_| ENOMEM)?);
+        }
+        let (frame, va) = g.unwrap();
+        return f(frame, unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BULK_BYTES) });
+    }
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+    let r = f(frame, unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BULK_BYTES) });
+    let _ = mem::unmap_from(0, va, pages);
+    let _ = cap::delete(frame);
+    r
+}
 
 /// The `netd` endpoint a task makes connections and listeners with.
 fn netd_of(t: &Task) -> CapSlot {
@@ -565,6 +589,22 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
     let ep = s.ep;
+    if len as usize > net::MAX_BYTES {
+        // Through the bulk frame: netd takes no more than `want` from the socket.
+        let want = (len as usize).min(BULK_BYTES);
+        return with_bulk(|frame, b| {
+            let r = ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(want as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
+            if r.label() != 0 {
+                return Err(ECONNRESET);
+            }
+            let n = (r.word(1) as usize).min(want);
+            if n == 0 {
+                return Ok((r.word(0) == net::TCP_FINISHED).then_some(0));
+            }
+            t.mm.write_bytes(buf, &b[..n])?;
+            Ok(Some(n as i64))
+        });
+    }
     let mut got = 0u64;
     let mut scratch = [0u8; net::MAX_BYTES];
     while got < len {
@@ -649,6 +689,46 @@ fn write_inner(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
         }
     }
     if sent == 0 && !data.is_empty() {
+        return Err(EAGAIN);
+    }
+    Ok(sent as i64)
+}
+
+/// `sendfile` from a store file to a socket: casd fills the bulk frame and netd sends from
+/// it. No more is read than the socket can queue now, so no byte is read twice (a server
+/// socket queues 16 KiB, sendfile asks for up to 64 KiB at a time).
+pub fn sendfile_store(t: &mut Task, fd: u64, ino: u64, pos: u64, count: u64) -> Result<i64, i64> {
+    let si = sock_of(t, fd)?;
+    let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+    let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
+    let ep = s.ep;
+    let r = ipc::Message::new(net::TCP_INFO).word(h).call(ep).map_err(|_| EIO)?;
+    if r.label() != 0 {
+        return Err(EPIPE);
+    }
+    let want = (count as usize).min(r.word(6) as usize).min(BULK_BYTES);
+    if want == 0 {
+        if count == 0 {
+            return Ok(0);
+        }
+        rearm(t, fd, EPOLLOUT);
+        return Err(EAGAIN);
+    }
+    let (read, sent) = with_bulk(|frame, _| {
+        let n = crate::remote::read_frame(ino, pos, want, frame)?;
+        if n == 0 {
+            return Ok((0, 0));
+        }
+        let r = ipc::Message::new(net::TCP_SEND_FRAME).word(h).word(n as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
+        if r.label() != 0 {
+            return Err(EPIPE);
+        }
+        Ok((n, r.word(0) as usize))
+    })?;
+    if sent < want {
+        rearm(t, fd, EPOLLOUT);
+    }
+    if sent == 0 && read != 0 {
         return Err(EAGAIN);
     }
     Ok(sent as i64)

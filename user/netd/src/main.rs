@@ -1242,7 +1242,8 @@ fn serve(ep: CapSlot) -> ! {
                             _ => (0, 0),
                         };
                         let waiting = if c.listening_port.is_some() { 0 } else { s.recv_queue() };
-                        ipc::Message::new(0).word(bits).word(local_ip as u64).word(lport as u64).word(rip as u64).word(rport as u64).word(waiting as u64)
+                        let room = if c.listening_port.is_some() { 0 } else { s.send_capacity() - s.send_queue() };
+                        ipc::Message::new(0).word(bits).word(local_ip as u64).word(lport as u64).word(rip as u64).word(rport as u64).word(waiting as u64).word(room as u64)
                     }
                     _ => ipc::Message::new(1),
                 }
