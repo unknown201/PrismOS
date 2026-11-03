@@ -281,8 +281,8 @@ the cluster level.*
   (the interface is per node; webd and nginx have one component); the TLS certificate is
   still the node's; connections are reset on a move (Decision 4); a DHCP server that keys
   leases on something other than the MAC may hand out a new address; busybox `wget` over
-  linuxd reads a 29-byte page one byte short (curl gets it whole: a linuxd client-side
-  issue, not the interface); a node's data does not follow its workloads (nginx's `/www`
+  linuxd read a 29-byte page one byte short (fixed in 34a7538: linuxd dropped the bytes a
+  read had no room for); a node's data does not follow its workloads (nginx's `/www`
   files on a stopped node are gone until they are tagged `backup` or W5's cluster store).
 
 ## 10. W3: service workloads move live (built)
@@ -414,9 +414,15 @@ version is kept in history; **smoltcp is vendored** so connections can move.
   original's node, so lookups by id (not by path) fail while it is gone; a true partition
   can run two leaders and two instances (W1's gap); only a workload with its own network
   keeps its connections (connections through the node's address are reset); QUIC/UDP state
-  does not move; in QEMU, bulk downloads between a workload and a program on the same node
-  stall (the loopback path) and busybox `wget` reads one byte short; pre-copy is still not
-  built.
+  does not move; pre-copy is still not built; a download between two programs on one node
+  runs at about 300 KB/s in QEMU (one CPU does the store's software encryption for both
+  ends; across nodes it is fast).
+- **Fixed after W5** (34a7538): linuxd dropped the bytes a read had no room for (netd had
+  already taken them: every response lost its tail, the "one byte short"); `connect`
+  returned before the handshake (the first request to a new address went to a socket still
+  opening); an edge-triggered epoll item was not re-armed by EAGAIN (nginx was never woken
+  once its buffer filled and drained between two waits: same-node downloads stopped near
+  150 KB); netd also sent frames for its own interfaces out on the wire.
 
 ## 6. Decisions
 
