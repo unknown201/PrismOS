@@ -149,7 +149,10 @@ fn main(_arg: u64) {
         msg = match reply.reply_recv(ep) {
             Ok(m) => m,
             // Interrupted: we moved to another node (W3) and our endpoint is a new one.
-            Err(_) => recv(ep),
+            Err(e) => {
+                dprintln!("webd: reply/receive: {e:?}");
+                recv(ep)
+            }
         };
     }
 }
@@ -314,7 +317,13 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             ipc::poll(ntf).unwrap_or(0)
         } else {
             let _ = ipc::timer_set(ntf, 1000, BIT_TIMER);
-            ipc::wait(ntf).unwrap_or(0)
+            match ipc::wait(ntf) {
+                Ok(b) => b,
+                Err(e) => {
+                    dprintln!("webd: net wait: {e:?}");
+                    0
+                }
+            }
         };
         busy = false;
         let now = sys::uptime_ms();

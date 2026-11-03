@@ -3,8 +3,10 @@
 //! Export serialises a frozen process: its user mappings (page data, zero pages elided),
 //! its capability table (kinds and slots; objects are recreated on import) and its threads
 //! (register frames). Import rebuilds all of that into a fresh, empty process. Kernel
-//! objects never travel: endpoints and notifications come back empty, and a thread that
-//! was blocked in a syscall resumes with `Error::Interrupted` so its runtime can retry.
+//! objects never travel: endpoints the process serves and notifications come back empty,
+//! endpoints it only calls are dropped (the importer grants its services again), and a
+//! thread that was blocked in a syscall resumes with `Error::Interrupted` so its runtime
+//! can retry.
 //!
 //! Blob layout, little-endian u64 words unless noted:
 //!   MAGIC VERSION n_maps n_caps n_threads next_thread_index
@@ -334,6 +336,10 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
                     Object::Frame(FrameObj::alloc(count, 1).ok_or(Error::OutOfMemory)?)
                 }
             },
+            // An endpoint it serves comes back empty (its clients find it again); one it only
+            // calls is a service of the node it left: the slot stays empty, so a call fails at
+            // once instead of waiting for a server that will never come.
+            ObjectKind::Endpoint if !rights.contains(Rights::RECV) => continue,
             ObjectKind::Endpoint => Object::Endpoint(Endpoint::new()),
             ObjectKind::Notification => Object::Notification(Notification::new()),
             _ => continue,
