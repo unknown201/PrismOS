@@ -160,8 +160,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(sched::idle_us())
         }
         Syscall::CpuInfo => {
-            let (idle, queued) = sched::cpu_info(a as u32).ok_or(Error::InvalidArgument)?;
+            let (idle, queued, busy) = sched::cpu_info(a as u32).ok_or(Error::InvalidArgument)?;
             f.rdx = queued;
+            f.rsi = busy;
             ok(idle)
         }
         Syscall::LockStats => {

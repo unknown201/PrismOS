@@ -154,10 +154,17 @@ pub fn sys_info() -> (u64, u64) {
     (ret.max(0) as u64, runq)
 }
 
-/// (idle microseconds, waiting threads) of CPU `cpu` of this node; None past the last CPU.
-pub fn cpu_info(cpu: u32) -> Option<(u64, u64)> {
-    let (ret, queued) = syscall1_2(Syscall::CpuInfo, cpu as u64);
-    (ret >= 0).then_some((ret as u64, queued))
+/// (idle microseconds since boot, waiting threads, busy percent over the last second) of
+/// CPU `cpu` of this node; None past the last CPU.
+pub fn cpu_info(cpu: u32) -> Option<(u64, u64, u64)> {
+    let ret: i64;
+    let queued: u64;
+    let busy: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::CpuInfo as u64 as i64 => ret, in("rdi") cpu as u64,
+             out("rcx") _, out("r11") _, out("rdx") queued, out("rsi") busy, options(nostack));
+    }
+    (ret >= 0).then_some((ret as u64, queued, busy))
 }
 
 /// (lock acquisitions that waited, all acquisitions, threads handed to idle CPUs).

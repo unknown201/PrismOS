@@ -48,8 +48,8 @@ pub enum Syscall {
     UptimeUs = 5,
     /// -> idle CPU time in microseconds; rdx = runnable threads waiting (run-queue depth)
     SysInfo = 6,
-    /// (cpu) -> that CPU's idle microseconds; rdx = its waiting threads. InvalidArgument
-    /// past the last CPU.
+    /// (cpu) -> that CPU's idle microseconds since boot; rdx = its waiting threads; rsi =
+    /// its busy percent over the last second. InvalidArgument past the last CPU.
     CpuInfo = 7,
     /// -> lock acquisitions (process capability tables, address spaces) that had to wait;
     /// rdx = all acquisitions; rsi = threads handed to idle CPUs so far.

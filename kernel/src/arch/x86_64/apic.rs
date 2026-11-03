@@ -208,8 +208,8 @@ pub fn send_ipi(apic_id: u32, vector: u8) {
 }
 
 /// INIT, then STARTUP at page `page`; a second STARTUP only if the AP has not reached the
-/// kernel (`arrived()`) 10 ms later. Then wait up to a second for `started()`.
-pub fn start_ap(apic_id: u32, page: u8, arrived: impl Fn() -> bool, started: impl Fn() -> bool) {
+/// kernel (`arrived()`) 10 ms later.
+pub fn start_ap(apic_id: u32, page: u8, arrived: impl Fn() -> bool) {
     send_icr(apic_id, 0x4500); // INIT, assert
     super::tsc::spin_us(10_000);
     for _ in 0..2 {
@@ -221,10 +221,6 @@ pub fn start_ap(apic_id: u32, page: u8, arrived: impl Fn() -> bool, started: imp
         if arrived() {
             break;
         }
-    }
-    let until = super::tsc::uptime_us() + 1_000_000;
-    while !started() && super::tsc::uptime_us() < until {
-        core::hint::spin_loop();
     }
 }
 

@@ -127,6 +127,10 @@ static KERNEL_CR3: AtomicU64 = AtomicU64::new(0);
 static STARTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Set by an AP as soon as it runs kernel code (no second STARTUP needed).
 static ARRIVED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Set by an AP once its TSC offset is measured.
+static SYNCED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// The last AP's measured offset in microseconds (logged).
+static TSC_OFFSET_US: core::sync::atomic::AtomicI64 = core::sync::atomic::AtomicI64::new(0);
 
 pub fn kernel_cr3() -> PhysAddr {
     PhysAddr::new(KERNEL_CR3.load(Ordering::Relaxed))
@@ -205,10 +209,23 @@ pub fn start_aps(rsdp: Option<PhysAddr>) -> u32 {
             apic_id,
             (base >> 12) as u8,
             || ARRIVED[cpu].load(Ordering::Acquire),
-            || STARTED[cpu].load(Ordering::Acquire),
         );
+        let until = super::tsc::uptime_us() + 1_000_000;
+        while !ARRIVED[cpu].load(Ordering::Acquire) && super::tsc::uptime_us() < until {
+            core::hint::spin_loop();
+        }
+        if ARRIVED[cpu].load(Ordering::Acquire) {
+            // Answer its clock handshake, then let it finish starting.
+            let until = super::tsc::uptime_us() + 1_000_000;
+            super::tsc::sync_bsp(|| SYNCED[cpu].load(Ordering::Acquire) || super::tsc::uptime_us() > until);
+            let until = super::tsc::uptime_us() + 1_000_000;
+            while !STARTED[cpu].load(Ordering::Acquire) && super::tsc::uptime_us() < until {
+                core::hint::spin_loop();
+            }
+        }
         if STARTED[cpu].load(Ordering::Acquire) {
             online += 1;
+            crate::kprintln!("smp: CPU {cpu} up, clock offset {} us", TSC_OFFSET_US.load(Ordering::Relaxed));
         } else {
             crate::kprintln!("smp: CPU {cpu} (apic {apic_id}) did not start");
             break;
@@ -232,6 +249,9 @@ extern "C" fn ap_entry(cpu: u64) -> ! {
     }
     let tss = super::gdt::init_ap();
     super::percpu::init_ap(cpu as u32, tss);
+    let off = super::tsc::sync_ap(cpu as u32);
+    TSC_OFFSET_US.store(off / super::tsc::per_us().max(1) as i64, Ordering::Relaxed);
+    SYNCED[cpu as usize].store(true, Ordering::Release);
     super::idt::init();
     super::syscall::init();
     super::apic::init_ap();

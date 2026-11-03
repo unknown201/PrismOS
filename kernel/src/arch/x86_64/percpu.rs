@@ -69,6 +69,11 @@ pub fn init_ap(cpu: u32, tss: *mut TaskStateSegment) {
     install(p);
 }
 
+/// Whether this CPU's block is installed (GS points at it).
+pub fn ready() -> bool {
+    x86_64::registers::model_specific::GsBase::read().as_u64() != 0
+}
+
 /// This CPU's block.
 #[inline]
 pub fn get() -> &'static mut PerCpu {

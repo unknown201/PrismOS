@@ -621,13 +621,12 @@ pub fn top(con: &Console) {
         );
         nodes.push(String::from(name));
     }
-    // This node's CPUs: busy share since boot, threads waiting now.
+    // This node's CPUs: busy over the last second, threads waiting now, idle since boot.
     let up = sys::uptime_us().max(1);
-    let _ = write!(o, "\r\n{:<14} {:>5} {:>4}\r\n", "CPU (here)", "BUSY", "RUNQ");
+    let _ = write!(o, "\r\n{:<14} {:>5} {:>4}   IDLE / UP (since boot)\r\n", "CPU (here)", "BUSY", "RUNQ");
     let mut cpu = 0;
-    while let Some((idle, queued)) = sys::cpu_info(cpu) {
-        let busy = 100 - (idle.min(up) * 100 / up);
-        let _ = write!(o, "cpu{:<11} {:>4}% {:>4}\r\n", cpu, busy, queued);
+    while let Some((idle, queued, busy)) = sys::cpu_info(cpu) {
+        let _ = write!(o, "cpu{:<11} {:>4}% {:>4}   {}.{:03} / {}.{:03} s\r\n", cpu, busy, queued, idle / 1_000_000, idle / 1000 % 1000, up / 1_000_000, up / 1000 % 1000);
         cpu += 1;
     }
     let (waited, taken, stolen) = sys::lock_stats();

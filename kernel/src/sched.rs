@@ -40,6 +40,10 @@ const MAX_CPUS: usize = crate::cpu::MAX_CPUS;
 static LAST_SWITCH: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 /// Each CPU's idle thread (its cycles are the CPU's idle time).
 static IDLE: [Once<Arc<Thread>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
+/// Each CPU's busy percent over its last whole second, and where that second started
+/// (TSC, idle cycles then).
+static BUSY_PCT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static WINDOW: [(AtomicU64, AtomicU64); MAX_CPUS] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MAX_CPUS];
 /// Each CPU's queued threads, published at every switch for other CPUs to read.
 static QUEUED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
@@ -303,8 +307,42 @@ fn reap() {
     }
 }
 
+/// Idle cycles of this CPU so far, counting an idle stretch still going on.
+fn idle_cycles_now(sched: &Scheduler, now: u64) -> u64 {
+    let c = crate::cpu::current() as usize;
+    let mut cycles = IDLE[c].get().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
+    if sched.current.as_ref().is_some_and(|t| t.process.is_none()) {
+        let last = LAST_SWITCH[c].load(Ordering::Relaxed);
+        if last != 0 {
+            cycles += now.wrapping_sub(last);
+        }
+    }
+    cycles
+}
+
+/// Close this CPU's busy window once a second has passed.
+fn measure_busy(sched: &Scheduler) {
+    let c = crate::cpu::current() as usize;
+    let now = crate::arch::x86_64::tsc::rdtsc();
+    let per_s = crate::arch::x86_64::tsc::per_us().max(1) * 1_000_000;
+    let (start, idle0) = (&WINDOW[c].0, &WINDOW[c].1);
+    let s = start.load(Ordering::Relaxed);
+    if s != 0 && now.wrapping_sub(s) < per_s {
+        return;
+    }
+    let idle = idle_cycles_now(sched, now);
+    if s != 0 {
+        let span = now.wrapping_sub(s).max(1);
+        let idle_d = idle.saturating_sub(idle0.load(Ordering::Relaxed)).min(span);
+        BUSY_PCT[c].store(100 - idle_d * 100 / span, Ordering::Relaxed);
+    }
+    start.store(now, Ordering::Relaxed);
+    idle0.store(idle, Ordering::Relaxed);
+}
+
 pub fn on_tick() {
     let mut sched = SCHED.borrow();
+    measure_busy(&sched);
     let mut idle = false;
     if let Some(cur) = &sched.current {
         idle = cur.process.is_none();
@@ -366,13 +404,19 @@ pub fn give_work(thief: u32) {
     }
 }
 
-/// CPU `cpu`'s idle microseconds and waiting threads.
-pub fn cpu_info(cpu: u32) -> Option<(u64, u64)> {
+/// CPU `cpu`'s idle microseconds since boot, waiting threads, and busy percent over its
+/// last second.
+pub fn cpu_info(cpu: u32) -> Option<(u64, u64, u64)> {
     if cpu >= crate::cpu::count() {
         return None;
     }
-    let idle = IDLE[cpu as usize].get().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
-    Some((idle / crate::arch::x86_64::tsc::per_us().max(1), QUEUED[cpu as usize].load(Ordering::Relaxed)))
+    let c = cpu as usize;
+    let idle = IDLE[c].get().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
+    Some((
+        idle / crate::arch::x86_64::tsc::per_us().max(1),
+        QUEUED[c].load(Ordering::Relaxed),
+        BUSY_PCT[c].load(Ordering::Relaxed),
+    ))
 }
 
 /// Block the current thread in `state`. The caller has already queued it on the object
