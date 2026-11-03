@@ -156,6 +156,11 @@ impl Drop for Frame {
 /// Largest piece moved through one frame (casd fills it in 1 MiB steps).
 const BULK: usize = 32 << 20;
 
+/// The frame `read_bulk` reuses (one per process): reads of a few dozen KiB, such as
+/// linuxd's for every `read` and `sendfile`, would otherwise pay for a new frame each.
+const READ_FRAME_BYTES: usize = 256 << 10;
+static READ_FRAME: spin::Mutex<Option<Frame>> = spin::Mutex::new(None);
+
 impl Store {
     fn call(&self, m: ipc::Message<'static>) -> R<ipc::Reply> {
         let r = m.call(self.0).map_err(|e| Error { errno: 5, msg: alloc::format!("casd: {e:?}") })?;
@@ -228,6 +233,35 @@ impl Store {
             let want = (out.len() - done).min(s::MAX_BYTES);
             let r = self.call(ipc::Message::new(s::READ).word(h).word(off + done as u64).word(want as u64))?;
             let n = r.bytes_at(0, &mut out[done..done + want]);
+            done += n;
+            if n < want {
+                break;
+            }
+        }
+        Ok(done)
+    }
+
+    /// Reads into `out` at `off` through a frame: one request per 256 KiB instead of one
+    /// per `MAX_BYTES`. This store's own casd only (frames do not cross nodes).
+    pub fn read_bulk(&self, h: u64, off: u64, out: &mut [u8]) -> R<usize> {
+        // Another thread of this process using the shared frame gets one of its own.
+        let mut shared = READ_FRAME.try_lock();
+        let mut own = None;
+        let f = match shared.as_deref_mut() {
+            Some(slot) => {
+                if slot.is_none() {
+                    *slot = Some(Frame::new(READ_FRAME_BYTES)?);
+                }
+                slot.as_mut().unwrap()
+            }
+            None => own.insert(Frame::new(out.len().min(READ_FRAME_BYTES))?),
+        };
+        let cap = f.slice().len();
+        let mut done = 0;
+        while done < out.len() {
+            let want = (out.len() - done).min(cap);
+            let n = self.read_frame(h, off + done as u64, want, f.cap, 0)?;
+            out[done..done + n].copy_from_slice(&f.slice()[..n]);
             done += n;
             if n < want {
                 break;
