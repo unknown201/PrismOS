@@ -1,8 +1,7 @@
 # One machine: workloads, not nodes
 
 Status: accepted, revision 2, 2026-11-01. **Remote store access and opt-in backup are
-implemented** (Section 7); **W1, W2 and W3 are implemented** (Sections 8-10; W3 without pre-copy); W4-W5 not
-started. Written against the
+implemented** (Section 7); **W1-W4 are implemented** (Sections 8-11; W3 without pre-copy); W5 not started. Written against the
 V6 specification (Sections 3.5-3.7), the CasFS proposal and the code as of commit c57fba8.
 
 Revision 2 (Josh's decisions, Section 6): only the minimal kernel and hardware-management
@@ -338,6 +337,37 @@ the cluster level.*
   - Found while testing, not fixed: a busybox `sh` loop forking `wget` quickly exhausts a
     QEMU node's memory (a leak per fork); busybox `wget` over linuxd reads a response
     one byte short (curl gets it whole).
+
+## 11. W4: placement and moves by history (built)
+
+- **The history.** One store node per workload and node,
+  `/var/placement/<workload>/<node>` (tagged `placement-history history-of:<workload>
+  backup`): runs, crashes, node losses, moves in, the last move's pause, run time, CPU
+  time and peak memory. The leader counts starts and ends: an instance its node's procd
+  still knows ended there (a crash, or a kill); one it does not went with the node (gone or
+  rebooted: a node loss). The node running an instance adds its run time, CPU and memory
+  every 30 s; a move records its pause on the destination. Counts and totals only (node
+  clocks are their own). `where <workload>` shows it.
+- **Placement.** A workload's start scores each node with it as well: a crash there
+  weighs -400 per run there (so one crash in ten runs is -40), a clean run of five
+  minutes or more +24, and a node that cannot give it the CPU it is known to use (load +
+  its share over 90 %) or the memory it peaked at loses points. `explain <workload>`
+  shows the leader's view.
+- **Moves (the mover, on every node).** A move is weighed by what it changes, not by
+  comparing node scores: how much more even the CPU load gets once the process's measured
+  CPU use (over the last 2 s window) goes with it, so a lone busy process gains nothing by
+  moving and nothing bounces back; the free memory; and for a workload its history on
+  both nodes. A move must pay for its pause: the required gain is 300 plus a tenth of the
+  longest pause a move of it took.
+- **Verified.** Two QEMU nodes: webd killed on A restarted on B (A now scored -400), killed
+  on B it came back to A; two CPU burners on A, the mover moved one to B (gain 384, 78 ms)
+  and nothing moved back. VMs 124 and 126: history recorded across moves and a redeploy
+  (node losses, not crashes); `where`/`explain` show it.
+- **Gaps:** a `kill` of an instance counts as a crash; a Linux program's CPU and memory
+  are its first process's only (its forked children live in linuxd); history never
+  forgets (old crashes weigh until many clean runs dilute them); no affinity between
+  workloads yet (the IPC traffic matrix is not used); the leader does not rebalance by
+  itself, each node's mover moves its own processes.
 
 ## 6. Decisions
 

@@ -987,6 +987,13 @@ pairs, pipes, signals, file system), listeners listen again, connections are res
 source keeps its copy until the destination confirms or denies the import. One-machine
 proposal Section 10.
 
+**Placement history.** procd records per workload and node (in the store, backed up)
+runs, crashes, node losses, moves and their pause, run and CPU time and peak memory.
+Placing a workload weighs a node by it (crashes there, a long clean run, CPU and memory it
+is known to need); the mover weighs a move by how much more even the CPU load becomes with
+the process's measured use, free memory, history, and the cost of its pause. `where
+<workload>` shows the history. One-machine proposal Section 11.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,
