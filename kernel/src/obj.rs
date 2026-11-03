@@ -201,8 +201,8 @@ pub struct Process {
     pub pid: u64,
     pub name: Mutex<String>,
     pub flags: ProcFlags,
-    pub space: Mutex<AddressSpace>,
-    pub caps: Mutex<CapTable>,
+    pub space: crate::cpu::Lock<AddressSpace>,
+    pub caps: crate::cpu::Lock<CapTable>,
     pub threads: Mutex<Vec<Weak<Thread>>>,
     pub next_thread_index: AtomicU32,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
@@ -226,8 +226,8 @@ impl Process {
             pid: next_id(),
             name: Mutex::new(String::from(name)),
             flags,
-            space: Mutex::new(AddressSpace::new()?),
-            caps: Mutex::new(CapTable::new()),
+            space: crate::cpu::Lock::new(AddressSpace::new()?),
+            caps: crate::cpu::Lock::new(CapTable::new()),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             supervisor: Mutex::new(None),
@@ -383,6 +383,12 @@ pub struct Thread {
     pub pending_send: CpuCell<(u64, bool)>,
     /// Run state: written only by the CPU that owns the thread, read by any CPU.
     pub run_state: StateWord,
+    /// The CPU it runs on when it is not visiting another CPU's objects; a wake-up sends
+    /// it back here (SMP proposal, step S3).
+    pub home: AtomicU32,
+    /// Its recent visits to one other CPU: (CPU, count, start of the window in us). A
+    /// thread that keeps calling objects on one CPU moves its home there (`sched`).
+    pub visits: CpuCell<(u32, u32, u64)>,
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
@@ -456,6 +462,7 @@ impl Thread {
         self.blocked_on.hand_over(to);
         self.wants_reply.hand_over(to);
         self.pending_send.hand_over(to);
+        self.visits.hand_over(to);
     }
 
     /// Any CPU may read this.

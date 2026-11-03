@@ -154,6 +154,24 @@ pub fn sys_info() -> (u64, u64) {
     (ret.max(0) as u64, runq)
 }
 
+/// (idle microseconds, waiting threads) of CPU `cpu` of this node; None past the last CPU.
+pub fn cpu_info(cpu: u32) -> Option<(u64, u64)> {
+    let (ret, queued) = syscall1_2(Syscall::CpuInfo, cpu as u64);
+    (ret >= 0).then_some((ret as u64, queued))
+}
+
+/// (lock acquisitions that waited, all acquisitions, threads handed to idle CPUs).
+pub fn lock_stats() -> (u64, u64, u64) {
+    let ret: i64;
+    let taken: u64;
+    let stolen: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::LockStats as u64 as i64 => ret,
+             out("rcx") _, out("r11") _, out("rdx") taken, out("rsi") stolen, options(nostack));
+    }
+    (ret.max(0) as u64, taken, stolen)
+}
+
 pub fn check(raw: i64) -> Result<u64> {
     decode(raw)
 }

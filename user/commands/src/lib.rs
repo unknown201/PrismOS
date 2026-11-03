@@ -621,6 +621,17 @@ pub fn top(con: &Console) {
         );
         nodes.push(String::from(name));
     }
+    // This node's CPUs: busy share since boot, threads waiting now.
+    let up = sys::uptime_us().max(1);
+    let _ = write!(o, "\r\n{:<14} {:>5} {:>4}\r\n", "CPU (here)", "BUSY", "RUNQ");
+    let mut cpu = 0;
+    while let Some((idle, queued)) = sys::cpu_info(cpu) {
+        let busy = 100 - (idle.min(up) * 100 / up);
+        let _ = write!(o, "cpu{:<11} {:>4}% {:>4}\r\n", cpu, busy, queued);
+        cpu += 1;
+    }
+    let (waited, taken, stolen) = sys::lock_stats();
+    let _ = write!(o, "locks: {waited} of {taken} acquisitions waited; {stolen} thread(s) stolen by idle CPUs\r\n");
     drop(o);
     // Processes, every node, sorted by CPU time.
     let mut rows: Vec<(u64, String, String, String)> = Vec::new();

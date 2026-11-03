@@ -155,8 +155,13 @@ pub type ThreadWork = Box<dyn FnOnce(&Arc<Thread>) + Send>;
 
 /// Work one CPU hands another.
 pub enum Msg {
-    /// Make this thread (now owned by the receiving CPU) ready.
+    /// Make this thread (now owned by the receiving CPU) ready; it goes on to its home
+    /// CPU if this is not it.
     Wake(Arc<Thread>),
+    /// This thread moved here (or was stolen): make it ready here.
+    Arrive(Arc<Thread>),
+    /// The CPU named is idle: hand it a ready thread if there is one.
+    Steal(u32),
     /// Run this on the CPU that owns the thread (forwarded if the thread has moved on).
     OnThread(Arc<Thread>, ThreadWork),
     /// Bits were set on a notification this CPU owns: wake a waiter.
@@ -209,6 +214,8 @@ pub fn drain() {
 fn handle(msg: Msg) {
     match msg {
         Msg::Wake(t) => crate::sched::make_ready(&t),
+        Msg::Arrive(t) => crate::sched::queue_here(&t),
+        Msg::Steal(thief) => crate::sched::give_work(thief),
         Msg::OnThread(t, f) => {
             if t.owner() == current() {
                 f(&t);
@@ -264,4 +271,37 @@ pub fn shootdown(l4: u64) {
             core::hint::spin_loop();
         }
     }
+}
+
+// --- counted locks ---------------------------------------------------------------------
+
+/// A spin lock that counts how often a CPU found it taken (SMP step S3: the locks left,
+/// a process's capability table and address space, are justified by these numbers).
+pub struct Lock<T> {
+    inner: spin::Mutex<T>,
+}
+
+static LOCK_TAKEN: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static LOCK_WAITED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+impl<T> Lock<T> {
+    pub const fn new(v: T) -> Lock<T> {
+        Lock { inner: spin::Mutex::new(v) }
+    }
+
+    pub fn lock(&self) -> spin::MutexGuard<'_, T> {
+        let me = current() as usize;
+        LOCK_TAKEN[me].fetch_add(1, Ordering::Relaxed);
+        if let Some(g) = self.inner.try_lock() {
+            return g;
+        }
+        LOCK_WAITED[me].fetch_add(1, Ordering::Relaxed);
+        self.inner.lock()
+    }
+}
+
+/// (acquisitions that had to wait, all acquisitions), every CPU.
+pub fn lock_stats() -> (u64, u64) {
+    let sum = |a: &[AtomicU64; MAX_CPUS]| a.iter().map(|x| x.load(Ordering::Relaxed)).sum();
+    (sum(&LOCK_WAITED), sum(&LOCK_TAKEN))
 }

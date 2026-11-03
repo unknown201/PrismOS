@@ -48,6 +48,12 @@ pub enum Syscall {
     UptimeUs = 5,
     /// -> idle CPU time in microseconds; rdx = runnable threads waiting (run-queue depth)
     SysInfo = 6,
+    /// (cpu) -> that CPU's idle microseconds; rdx = its waiting threads. InvalidArgument
+    /// past the last CPU.
+    CpuInfo = 7,
+    /// -> lock acquisitions (process capability tables, address spaces) that had to wait;
+    /// rdx = all acquisitions; rsi = threads handed to idle CPUs so far.
+    LockStats = 8,
 
     // Capabilities. `target` is a Process cap (or CAP_NULL for the caller's own table).
     /// (target, src_slot, dst_slot | 0 = any, rights_mask) -> dst_slot
@@ -160,6 +166,8 @@ impl Syscall {
             4 => TimerSet,
             5 => UptimeUs,
             6 => SysInfo,
+            7 => CpuInfo,
+            8 => LockStats,
             10 => CapCopy,
             11 => CapMint,
             12 => CapDelete,

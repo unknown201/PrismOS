@@ -134,6 +134,8 @@ fn make_idle() {
         wants_reply: crate::cpu::CpuCell::new(false),
         pending_send: crate::cpu::CpuCell::new((0, false)),
         run_state: crate::obj::StateWord::new(ThreadState::Ready),
+        home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
+        visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -143,9 +145,30 @@ fn make_idle() {
 
 /// Move the current thread to CPU `to`: it stops here, and once this CPU is off its stack
 /// (`after_switch`) its state is handed to `to`, which makes it ready.
+/// Visits to one CPU within `VISIT_WINDOW_US` that make it the thread's home: a thread
+/// talking to objects there that often runs faster beside them (no cross-CPU trip per
+/// call); a thread that computes and rarely calls keeps its own CPU.
+const VISITS_TO_MOVE_HOME: u32 = 32;
+const VISIT_WINDOW_US: u64 = 100_000;
+/// Threads whose home moved to the CPU they kept calling (diagnostics).
+pub static REHOMED: AtomicU64 = AtomicU64::new(0);
+
 pub fn move_current(to: u32) {
     let mut sched = SCHED.borrow();
     let cur = sched.current.clone().expect("move with no current thread");
+    if cur.home.load(Ordering::Relaxed) != to {
+        let now = crate::arch::x86_64::tsc::uptime_us();
+        let mut v = cur.visits.borrow();
+        if v.0 != to || now.saturating_sub(v.2) > VISIT_WINDOW_US {
+            *v = (to, 0, now);
+        }
+        v.1 += 1;
+        if v.1 >= VISITS_TO_MOVE_HOME {
+            cur.home.store(to, Ordering::Relaxed);
+            REHOMED.fetch_add(1, Ordering::Relaxed);
+            *v = (to, 0, now);
+        }
+    }
     cur.set_state(ThreadState::Moving);
     sched.moving.push((cur, to));
     sched.need_resched = true;
@@ -158,7 +181,7 @@ pub fn after_switch() {
     percpu::get().moves_pending = 0;
     for (t, to) in moving {
         t.hand_over(to);
-        crate::cpu::post(to, crate::cpu::Msg::Wake(t));
+        crate::cpu::post(to, crate::cpu::Msg::Arrive(t));
     }
 }
 
@@ -178,6 +201,7 @@ pub fn place(t: &Arc<Thread>) -> u32 {
 /// Start a suspended thread that this CPU owns, on the CPU `place` picks.
 pub fn start_thread(t: &Arc<Thread>) {
     let to = place(t);
+    t.home.store(to, Ordering::Relaxed);
     if to == crate::cpu::current() {
         make_ready(t);
     } else {
@@ -205,11 +229,25 @@ pub fn current_name() -> String {
 /// Make a thread runnable. A thread homed on another CPU is made ready by that CPU: the
 /// request goes to its inbox.
 pub fn make_ready(t: &Arc<Thread>) {
-    let home = t.sched.owner();
-    if home != crate::cpu::current() {
+    let me = crate::cpu::current();
+    let owner = t.owner();
+    if owner != me {
+        crate::cpu::post(owner, crate::cpu::Msg::Wake(t.clone()));
+        return;
+    }
+    // A thread visiting this CPU (it called an object here) goes back to its home CPU.
+    let home = t.home.load(Ordering::Relaxed);
+    if home != me && home < crate::cpu::count() && !matches!(t.state(), ThreadState::Dead | ThreadState::Frozen) {
+        t.hand_over(home);
         crate::cpu::post(home, crate::cpu::Msg::Wake(t.clone()));
         return;
     }
+    queue_here(t);
+}
+
+/// Make a thread this CPU owns ready here, wherever its home is (it moved or was stolen
+/// to run here).
+pub fn queue_here(t: &Arc<Thread>) {
     let prio = {
         let mut s = t.sched.borrow();
         if matches!(t.state(), ThreadState::Dead) {
@@ -267,7 +305,9 @@ fn reap() {
 
 pub fn on_tick() {
     let mut sched = SCHED.borrow();
+    let mut idle = false;
     if let Some(cur) = &sched.current {
+        idle = cur.process.is_none();
         let mut s = cur.sched.borrow();
         if s.slice_left > 0 {
             s.slice_left -= 1;
@@ -277,6 +317,62 @@ pub fn on_tick() {
             sched.need_resched = true;
         }
     }
+    drop(sched);
+    if idle {
+        ask_to_steal();
+    }
+}
+
+/// This CPU has nothing to run: ask the CPU with the most waiting threads for one. One
+/// request at a time; the victim clears it.
+fn ask_to_steal() {
+    let me = crate::cpu::current();
+    let n = crate::cpu::count();
+    if n < 2 || STEAL_ASKED[me as usize].load(Ordering::Relaxed) {
+        return;
+    }
+    let victim = (0..n).filter(|&c| c != me).max_by_key(|&c| QUEUED[c as usize].load(Ordering::Relaxed));
+    let Some(v) = victim.filter(|&c| QUEUED[c as usize].load(Ordering::Relaxed) > 0) else { return };
+    STEAL_ASKED[me as usize].store(true, Ordering::Relaxed);
+    crate::cpu::post(v, crate::cpu::Msg::Steal(me));
+}
+
+static STEAL_ASKED: [core::sync::atomic::AtomicBool; MAX_CPUS] =
+    [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
+/// Threads handed to idle CPUs (diagnostics).
+pub static STOLEN: AtomicU64 = AtomicU64::new(0);
+
+/// An idle CPU `thief` asked for work: give it the most urgent ready thread waiting here.
+pub fn give_work(thief: u32) {
+    let taken = {
+        let mut sched = SCHED.borrow();
+        let mut found = None;
+        'scan: for q in sched.queues.iter_mut().rev() {
+            while let Some(t) = q.pop_front() {
+                if t.state() == ThreadState::Ready {
+                    found = Some(t);
+                    break 'scan;
+                }
+            }
+        }
+        publish_queued(&sched);
+        found
+    };
+    STEAL_ASKED[thief as usize].store(false, Ordering::Relaxed);
+    if let Some(t) = taken {
+        STOLEN.fetch_add(1, Ordering::Relaxed);
+        t.hand_over(thief);
+        crate::cpu::post(thief, crate::cpu::Msg::Arrive(t));
+    }
+}
+
+/// CPU `cpu`'s idle microseconds and waiting threads.
+pub fn cpu_info(cpu: u32) -> Option<(u64, u64)> {
+    if cpu >= crate::cpu::count() {
+        return None;
+    }
+    let idle = IDLE[cpu as usize].get().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
+    Some((idle / crate::arch::x86_64::tsc::per_us().max(1), QUEUED[cpu as usize].load(Ordering::Relaxed)))
 }
 
 /// Block the current thread in `state`. The caller has already queued it on the object
@@ -357,6 +453,12 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
 
     let next = pick_next(&mut sched);
     publish_queued(&sched);
+    if next.process.is_none() {
+        // Going idle: look for work elsewhere at once rather than at the next tick.
+        drop(sched);
+        ask_to_steal();
+        sched = SCHED.borrow();
+    }
     if let Some(c) = &cur
         && Arc::ptr_eq(c, &next)
     {

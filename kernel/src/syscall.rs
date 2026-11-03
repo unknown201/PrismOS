@@ -159,6 +159,17 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.rdx = sched::runq_depth();
             ok(sched::idle_us())
         }
+        Syscall::CpuInfo => {
+            let (idle, queued) = sched::cpu_info(a as u32).ok_or(Error::InvalidArgument)?;
+            f.rdx = queued;
+            ok(idle)
+        }
+        Syscall::LockStats => {
+            let (waited, taken) = crate::cpu::lock_stats();
+            f.rdx = taken;
+            f.rsi = sched::STOLEN.load(core::sync::atomic::Ordering::Relaxed);
+            ok(waited)
+        }
         Syscall::ProcGetStats => {
             let target = target_process(cur, a)?;
             f.rdx = target.ipc_ops.load(core::sync::atomic::Ordering::Relaxed);
@@ -625,6 +636,8 @@ pub fn create_thread(
         wants_reply: crate::cpu::CpuCell::new(false),
         pending_send: crate::cpu::CpuCell::new((0, false)),
         run_state: crate::obj::StateWord::new(ThreadState::Suspended),
+        home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
+        visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
