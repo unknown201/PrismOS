@@ -979,6 +979,14 @@ gratuitous ARPs on the node it runs on. The badge of a program's netd endpoint s
 network; programs without a `network` may only connect out, through their node's address.
 One-machine proposal Section 9.
 
+**Moving services.** Any process but a GPU context moves live (`move`, or the mover): the
+destination grants its services from its own node and brings its network interface up at
+the same address while the source pauses it; a Linux program is written out and rebuilt
+by the two linuxd (memory, threads re-running their parked syscalls, descriptors, sockets,
+pairs, pipes, signals, file system), listeners listen again, connections are reset. The
+source keeps its copy until the destination confirms or denies the import. One-machine
+proposal Section 10.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,

@@ -1,7 +1,8 @@
 # One machine: workloads, not nodes
 
 Status: accepted, revision 2, 2026-11-01. **Remote store access and opt-in backup are
-implemented** (Section 7); **W1 and W2 are implemented** (Sections 8, 9); W3-W5 not started. Written against the
+implemented** (Section 7); **W1, W2 and W3 are implemented** (Sections 8-10; W3 without pre-copy); W4-W5 not
+started. Written against the
 V6 specification (Sections 3.5-3.7), the CasFS proposal and the code as of commit c57fba8.
 
 Revision 2 (Josh's decisions, Section 6): only the minimal kernel and hardware-management
@@ -283,6 +284,60 @@ the cluster level.*
   linuxd reads a 29-byte page one byte short (curl gets it whole: a linuxd client-side
   issue, not the interface); a node's data does not follow its workloads (nginx's `/www`
   files on a stopped node are gone until they are tagged `backup` or W5's cluster store).
+
+## 10. W3: service workloads move live (built)
+
+- **What moves.** Everything but a GPU context: only `gpu` (and `placement = "fixed"`)
+  pins a component now. `move <workload|node:pid> [node]` moves one by hand; procd's mover
+  moves movable processes on load as before. Connections are reset (Decision 4); the
+  address stays.
+- **Native services (webd).** The kernel export/import carries memory and threads as
+  before. The transfer now carries the process's services and its interface's address: the
+  destination grants every service slot from its own node (store, fabric, pkgd, procd, svc,
+  the boot image, a fresh endpoint of its own), brings the same interface (MAC) up at the
+  same address while DHCP renews it, then resumes it. The source pauses the interface while
+  the process is in flight (`VIF_PAUSE`: no frames, no ARP answers), so the LAN learns the
+  MAC on the destination. Kernel import leaves endpoints the process only *calls* empty
+  (they were the old node's services; a call fails at once instead of waiting forever);
+  ones it serves come back empty. webd survives its interrupted receive and listens again
+  when its listeners are gone.
+- **Linux programs (nginx).** Their state lives in linuxd, so linuxd moves them
+  (`user/linuxd/src/migrate.rs`): `EXPORT` writes the program and its descendants (master
+  and workers) into a blob while every thread is parked in a syscall, and holds them;
+  `IMPORT` builds them on the destination the way `fork` builds a child (fresh processes
+  and frames with the same bytes; threads loaded with their registers and set to run their
+  syscall again; descriptors, sockets, epoll sets, socket pairs and pipes with queued data,
+  signal state, timers as time left, the private file system, store pins); listeners
+  listen again on the program's network, connections are reset; `EXPORT_END` ends or wakes
+  the originals. The blob writes each large byte string once (forked workers repeat their
+  master), so nginx's three tasks travel in 2.15 MB instead of 4.18 MB.
+- **Safety.** The source resumes its copy only when the destination says the import failed
+  (`MIGRATE_END` is idempotent, `MIGRATE_DONE` asks again after a lost reply); the workload
+  row names the new instance before the old one is marked moved, and a moved instance
+  counts as alive, so the leader never starts a second one. A move asked for on another
+  node runs on the holder's mover thread (waiting would block the asker's procd while the
+  destination calls it).
+- **Fixed on the way:** fabricd counted an earlier request's timer as a timeout of the
+  current one, so a stream of proxied requests (a migration) failed after about a second.
+- **Verified.** Two QEMU nodes: webd and nginx moved both ways, kept their addresses and
+  served from both nodes, with and without a client fetching during the move. VMs 124 and
+  126 with a LAN client polling every 100 ms: four moves each of nginx and webd, about
+  1.2 s of failed requests per move, all recovered.
+- **Gaps:**
+  - **Pre-copy is not built.** The pause is the whole transfer: about 1.2-1.8 s for
+    webd's 1.76 MB and nginx's 2.15 MB, at about 1.2 MB/s through 776-byte proxied
+    requests. Pre-copy (send while it runs, then only the changed pages) or a faster
+    transfer would shorten it.
+  - A Linux program moves only when all its threads are parked (an idle server is; a busy
+    one is retried for 2 s).
+  - Shared memory between a master and its workers is copied per task (as `fork` does
+    here).
+  - FPU/SSE state is not carried for native threads; a Linux thread restarts its syscall.
+  - Endpoints a moved process served come back empty: clients holding them (consoles
+    webd minted) must find it again.
+  - Found while testing, not fixed: a busybox `sh` loop forking `wget` quickly exhausts a
+    QEMU node's memory (a leak per fork); busybox `wget` over linuxd reads a response
+    one byte short (curl gets it whole).
 
 ## 6. Decisions
 
