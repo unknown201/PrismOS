@@ -1,7 +1,8 @@
 # One machine: workloads, not nodes
 
 Status: accepted, revision 2, 2026-11-01. **Remote store access and opt-in backup are
-implemented** (Section 7); **W1-W4 are implemented** (Sections 8-11; W3 without pre-copy); W5 not started. Written against the
+implemented** (Section 7); **W1-W5 are implemented** (Sections 8-12; W3 without pre-copy; W5's replication is
+opt-in, as decided). Written against the
 V6 specification (Sections 3.5-3.7), the CasFS proposal and the code as of commit c57fba8.
 
 Revision 2 (Josh's decisions, Section 6): only the minimal kernel and hardware-management
@@ -368,6 +369,54 @@ the cluster level.*
   forgets (old crashes weigh until many clean runs dilute them); no affinity between
   workloads yet (the IPC traffic matrix is not used); the leader does not rebalance by
   itself, each node's mover moves its own processes.
+
+## 12. W5: replicas that take over, connections that move (built)
+
+Josh's decisions for W5: replication stays **opt-in** (the `backup` tag, or `backup = true`
+in a manifest); when both sides of a replica changed, the **newest write wins** and the other
+version is kept in history; **smoltcp is vendored** so connections can move.
+
+- **Chunk-level replicas (CasFS C7).** A replicated node travels as its chunk list; only the
+  chunks the other store lacks travel as bytes (pool `chunk_digests`, `has_chunk`,
+  `chunk_bytes`, `stage_chunk`, `set_chunks`; store `CHUNKS`, `CHUNK_READ`, `SYNC_NEED`,
+  `SYNC_CHUNK`, `SYNC_LIST`, `SYNC_SET`). Appending to a 3 MiB file sent its changed tail
+  (339 KB), not the file. `set_chunks` commits a generation (staged chunks are not in the
+  intent log) and always keeps the content it replaces as a version.
+- **The copy takes over.** While the original's node is gone, writes to the path land in
+  the copy. Each pass brings the side that changed since the two last matched to the other;
+  when both changed (a partition), the newer write wins and the other side's version is kept
+  (`store history`).
+- **"Newer"** is a hybrid logical clock (`repl.lc`): the machine's clock when it is ahead of
+  every stamp seen, else one past them. The kernel now reads the CMOS clock at boot
+  (`Syscall::WallMs`; QEMU and Proxmox give the host's clock), and casd dates its pool by it.
+- **Connections move.** smoltcp 0.14 lives in `third_party/smoltcp` with a TCP `Snapshot`
+  (state, sequence numbers, windows, buffered bytes; `PRISMOS.md` says what changed). netd
+  keeps a TCP table per network, so a handle means the same on the node an interface moves
+  to; `VIF_EXPORT`/`VIF_IMPORT` carry an interface's table (listeners, backlog, connections)
+  inside the move, and an arriving interface stays paused until its table is in (a segment
+  meeting an empty table got a reset). A restored connection resends from the oldest
+  unacknowledged byte and assumes a segment of window, so the peer answers with its real
+  one. linuxd sockets keep the endpoint their handle belongs to; moved programs subscribe to
+  their handles again.
+- **Found on the way:** netd waited up to a second before polling again when frames sat in a
+  queue (looped back between interfaces, or for a workload's interface) or when smoltcp
+  asked for a sooner timer; the workload code wrote a row's backup copy as well as its
+  original (they then always differed); a backup pass stopped at one node's error; reading a
+  chunk 776 bytes at a time decrypted the whole 512 KiB chunk each time.
+- **Verified.** Two QEMU nodes: replicas by chunks, writes to the copy while the original's
+  node was stopped taken over on its return (its version in history), a partition with
+  writes on both sides resolved to the later one; nginx moved during a download and "1
+  connection(s) came along". VMs 124 and 126: a LAN `curl` of a 10 MiB file at 400 KB/s
+  while nginx moved finished with every byte intact (exit 0, 25.6 s; the move paused nginx
+  1.4 s); a 10 MiB file tagged `backup` was copied to the other VM.
+- **Gaps:** replication is per node and one copy (no placement of replicas, no read
+  caching near the reader, no quorum); a deleted original leaves its copy; ids name the
+  original's node, so lookups by id (not by path) fail while it is gone; a true partition
+  can run two leaders and two instances (W1's gap); only a workload with its own network
+  keeps its connections (connections through the node's address are reset); QUIC/UDP state
+  does not move; in QEMU, bulk downloads between a workload and a program on the same node
+  stall (the loopback path) and busybox `wget` reads one byte short; pre-copy is still not
+  built.
 
 ## 6. Decisions
 

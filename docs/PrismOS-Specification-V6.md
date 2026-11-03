@@ -994,6 +994,13 @@ is known to need); the mover weighs a move by how much more even the CPU load be
 the process's measured use, free memory, history, and the cost of its pause. `where
 <workload>` shows the history. One-machine proposal Section 11.
 
+**Replicas and moving connections.** A node tagged `backup` has a copy on another node,
+synced by chunks (only the chunks the other store lacks travel); while the original's node
+is gone the copy takes writes, and when both sides changed the newer write (a hybrid clock
+over the machine's CMOS clock) wins, the other kept as a version. A workload with its own
+network keeps its TCP connections across a move: netd's per-network TCP table travels with
+the process (smoltcp vendored with socket snapshots). One-machine proposal Section 12.
+
 **Encryption at rest.** When the host passes the cluster secret through QEMU's fw_cfg
 (`-fw_cfg name=opt/prism/pool-key,file=...`; the same random key file on every host),
 init hands it to casd at boot and blank partitions are formatted encrypted: chunks,
