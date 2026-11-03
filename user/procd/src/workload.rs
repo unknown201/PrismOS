@@ -231,6 +231,19 @@ fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, Str
 /// clock, or this node's from before it rebooted.
 static LAST_TRY: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
+/// Instances whose end was written to the history: true the first time one is asked about.
+static COUNTED: Mutex<Vec<(String, String, u64)>> = Mutex::new(Vec::new());
+
+fn counted(name: &str, node: &str, pid: u64) -> bool {
+    let mut c = COUNTED.lock();
+    if c.iter().any(|(w, n, p)| w == name && n == node && *p == pid) {
+        return false;
+    }
+    c.retain(|(w, _, _)| w != name);
+    c.push((String::from(name), String::from(node), pid));
+    true
+}
+
 fn last_try(name: &str) -> Option<u64> {
     LAST_TRY.lock().iter().find(|(n, _)| n == name).map(|(_, t)| *t)
 }
@@ -254,6 +267,10 @@ pub fn moved(label: &str, from: &str, pid: u64, to: &str, new_pid: u64, pause_ms
             note(&s, id, &alloc::format!("{} s: moved from {from} to {to} ({pause_ms} ms pause)", now / 1000));
         }
     }
+    crate::history::update(name, to, |h| {
+        h.moves_in += 1;
+        h.move_ms = pause_ms;
+    });
     // A lease renewal on the new node may take a moment; the address it had is kept.
     if let Some(p) = crate::TABLE.lock().procs.iter_mut().find(|p| p.pid == pid) {
         p.address.clear();
@@ -300,8 +317,20 @@ pub fn reconcile() {
                     }
                 };
                 set_last_try(&r.name, now);
+                // What happened to the last instance goes into its node's history (once:
+                // a start that fails leaves the row naming it).
+                if let Some((n, p)) = &r.instance
+                    && counted(&r.name, n, *p)
+                {
+                    if live.iter().any(|l| l == n) {
+                        crate::history::update(&r.name, n, |h| h.crashes += 1);
+                    } else {
+                        crate::history::update(&r.name, n, |h| h.lost += 1);
+                    }
+                }
                 match crate::run_workload(&r.program, &r.args, vif.as_deref(), &hint) {
                     Ok((pid, node)) => {
+                        crate::history::update(&r.name, &node, |h| h.runs += 1);
                         let restarts = if r.instance.is_some() { r.restarts + 1 } else { r.restarts };
                         let _ = s.set_attr(r.id, "instance", alloc::format!("{node} {pid}").as_bytes());
                         let _ = s.set_attr(r.id, "started", now.to_string().as_bytes());
@@ -359,11 +388,16 @@ pub extern "C" fn reconcile_thread(_: u64) -> ! {
     // `run` and `stop` of a workload wake us at once (bit 2); otherwise the timer (bit 1).
     *crate::RECONCILE_NTF.lock() = ntf;
     let mut last_autostart: Option<u64> = None;
+    let mut last_sample = 0u64;
     loop {
         let _ = ipc::timer_set(ntf, RECONCILE_MS, 1);
         let _ = ipc::wait(ntf);
         let now = sys::uptime_ms();
         report_addresses();
+        if now >= last_sample + crate::history::SAMPLE_MS {
+            last_sample = now;
+            crate::history::sample();
+        }
         if now < STARTUP_GRACE_MS {
             continue;
         }

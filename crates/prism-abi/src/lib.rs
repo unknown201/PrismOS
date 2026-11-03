@@ -1063,6 +1063,9 @@ pub mod procd {
     /// another node is moved by that node in the background (the reply says it started):
     /// waiting for it here would block this procd while the destination calls it.
     pub const MOVE: u64 = 14;
+    /// Request: bytes = workload name. Reply bytes: its placement history, one line per
+    /// node it ran on (One-machine W4).
+    pub const HISTORY: u64 = 16;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

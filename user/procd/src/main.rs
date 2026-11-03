@@ -10,6 +10,7 @@
 
 extern crate alloc;
 
+mod history;
 mod loader;
 mod manifest;
 mod workload;
@@ -108,6 +109,11 @@ struct Proc {
     vif: Option<(u64, CapSlot)>,
     /// The services it was started with (granted again where it moves).
     services: Vec<String>,
+    /// Placement history sampling: (uptime ms, CPU ms) at the last sample.
+    sample: (u64, u64),
+    /// The mover's view of its load: (uptime ms, CPU ms) at the last window, and its CPU
+    /// use over that window (percent of the node).
+    window: (u64, u64, u64),
     /// The interface's address last written to the workload's row.
     address: String,
 }
@@ -214,14 +220,15 @@ fn cluster_nodes() -> Vec<Node> {
 
 // --- placement ------------------------------------------------------------------------------------
 
-/// The scoring function shared by initial placement and the mover.
+/// A node's score for initial placement (the mover weighs a move with `move_gain`).
 fn node_score(n: &Node, siblings: i64) -> i64 {
     n.free_mib.min(MEM_CAP_MIB) as i64 - 256 * siblings - 4 * n.cpu_pct as i64 + if n.is_self { 16 } else { 0 }
 }
 
 /// Pick a node for one component. `already` counts components of the same program per
 /// node (spread). Returns (node name, reason).
-fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String, u32)]) -> Result<(String, String), String> {
+/// `profile`: a workload's history (W4): what it needs, and how it did on each node.
+fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String, u32)], profile: Option<&history::Profile>) -> Result<(String, String), String> {
     let self_name = nodes.iter().find(|n| n.is_self).map(|n| n.name.clone()).unwrap_or_default();
     // Hard constraint: requires.
     let eligible: Vec<&Node> = nodes
@@ -261,8 +268,26 @@ fn place(c: &manifest::Component, hint: &str, nodes: &[Node], already: &[(String
     let mut best: Option<(i64, &Node, String)> = None;
     for n in &eligible {
         let siblings = already.iter().find(|(name, _)| *name == n.name).map(|(_, k)| *k).unwrap_or(0) as i64;
-        let score = node_score(n, siblings);
-        let why = alloc::format!("free {} MiB, cpu {}%, {} sibling(s){}", n.free_mib.min(MEM_CAP_MIB), n.cpu_pct, siblings, if n.is_self { ", local" } else { "" });
+        let mut score = node_score(n, siblings);
+        let mut why = alloc::format!("free {} MiB, cpu {}%, {} sibling(s){}", n.free_mib.min(MEM_CAP_MIB), n.cpu_pct, siblings, if n.is_self { ", local" } else { "" });
+        if let Some(p) = profile {
+            // What it is known to need: CPU it would not get, memory the node lacks.
+            let need = p.cpu_pct();
+            if n.cpu_pct + need > 90 {
+                score -= 8 * (n.cpu_pct + need - 90) as i64;
+                why.push_str(&alloc::format!(", needs ~{need}% cpu"));
+            }
+            let mib = p.mem_mib();
+            if mib > 0 && n.free_mib < mib + 32 {
+                score -= 500;
+                why.push_str(&alloc::format!(", needs {mib} MiB"));
+            }
+            let (adj, h) = p.adjust(&n.name);
+            score += adj;
+            if !h.is_empty() {
+                why.push_str(&alloc::format!(", {h}"));
+            }
+        }
         if best.as_ref().is_none_or(|(b, _, _)| score > *b) {
             best = Some((score, n, why));
         }
@@ -363,6 +388,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         vif,
         address: String::new(),
         services: services.to_vec(),
+        sample: (0, 0),
+        window: (0, 0, 0),
     });
     if !quiet {
         dprintln!("procd: {node}:{pid} {label} started from {origin} ({reason})");
@@ -533,13 +560,16 @@ fn load_manifest(program: &str, args: &str) -> Result<Manifest, String> {
 /// Dry-run placement: one line per component.
 fn explain(program: &str, hint: &str) -> Result<String, String> {
     let manifest = load_manifest(program, "")?;
+    let profile = manifest.singleton.then(|| history::profile(&manifest.name));
+    // A workload is placed by the leader on any node, not on the asker's.
+    let hint = if manifest.singleton && hint.is_empty() { "*" } else { hint };
     let nodes = cluster_nodes();
     let mut placed: Vec<(String, u32)> = Vec::new();
     let mut out = String::new();
     let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
     order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
     for c in order {
-        match place(c, hint, &nodes, &placed) {
+        match place(c, hint, &nodes, &placed, profile.as_ref()) {
             Ok((node, reason)) => {
                 out.push_str(&alloc::format!("{}: {node} ({reason})\n", c.name));
                 match placed.iter_mut().find(|(n, _)| *n == node) {
@@ -696,6 +726,8 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
+    // A workload is placed by its history too.
+    let profile = own_console.then(|| history::profile(&manifest.name));
     let console_ref = if own_console {
         String::new()
     } else if console_ref.is_empty() {
@@ -709,7 +741,7 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
     let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
     order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
     for c in order {
-        let (node, reason) = place(c, hint, &nodes, &placed)?;
+        let (node, reason) = place(c, hint, &nodes, &placed, profile.as_ref())?;
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let quiet = manifest.kind == "command";
@@ -858,6 +890,13 @@ fn serve(ep: CapSlot) -> ! {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
+            }
+            procd::HISTORY => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                // Before the reply is built: the report's store calls use this IPC buffer.
+                let text = history::report(&name);
+                ipc::Message::new(0).bytes(text.as_bytes())
             }
             procd::MOVE => {
                 let n = msg.bytes_at(0, &mut scratch);
@@ -1172,6 +1211,8 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             vif,
             address: String::new(),
             services: tr.services.clone(),
+            sample: (0, 0),
+            window: (0, 0, 0),
         });
         dprintln!("procd: {node}:{pid} {} arrived ({} bytes, {what}; import {} ms)", tr.label, tr.total, (sys::uptime_us() - t_vif) / 1000);
         Ok(pid)
@@ -1442,32 +1483,34 @@ extern "C" fn mover_thread(ntf: u64) -> ! {
             continue;
         }
         let Some(me) = nodes.iter().find(|n| n.is_self) else { continue };
-        let mut decision: Option<(u64, String, i64)> = None;
-        {
+        // Each movable process's CPU use over the last window.
+        let now = sys::uptime_ms();
+        let movable: Vec<(u64, String, u64)> = {
             let mut t = TABLE.lock();
-            // Siblings per node for spread: count running processes of the same program.
-            for p in t.procs.iter_mut() {
-                if p.state != procd::STATE_RUNNING || !p.movable {
-                    continue;
+            t.procs
+                .iter_mut()
+                .filter(|p| p.state == procd::STATE_RUNNING && p.movable)
+                .map(|p| {
+                    let cpu = thread::process_stats(p.cap).map(|(us, _)| us / 1000).unwrap_or(0);
+                    let (at, last, _) = p.window;
+                    let pct = if at != 0 && now > at { (cpu.saturating_sub(last) * 100 / (now - at)).min(100) } else { 0 };
+                    p.window = (now, cpu, pct);
+                    (p.pid, p.label.split('/').next().unwrap_or("").to_string(), pct)
+                })
+                .collect()
+        };
+        let mut decision: Option<(u64, String, i64)> = None;
+        for (pid, program, d) in movable {
+            let (node, gain, needed) = move_gain(me, &nodes, &program, d);
+            let mut t = TABLE.lock();
+            let Some(p) = t.procs.iter_mut().find(|p| p.pid == pid) else { continue };
+            if gain > needed {
+                p.votes += 1;
+                if p.votes >= MOVE_VOTES && decision.is_none() {
+                    decision = Some((pid, node, gain));
                 }
-                let here = node_score(me, 0);
-                let mut best: Option<(&Node, i64)> = None;
-                for n in nodes.iter().filter(|n| !n.is_self) {
-                    let s = node_score(n, 0) - 16; // no local bonus for a remote candidate
-                    if best.is_none_or(|(_, b)| s > b) {
-                        best = Some((n, s));
-                    }
-                }
-                let Some((cand, score)) = best else { continue };
-                let gain = score - here;
-                if gain > MOVE_HYSTERESIS {
-                    p.votes += 1;
-                    if p.votes >= MOVE_VOTES && decision.is_none() {
-                        decision = Some((p.pid, cand.name.clone(), gain));
-                    }
-                } else {
-                    p.votes = 0;
-                }
+            } else {
+                p.votes = 0;
             }
         }
         if let Some((pid, node, gain)) = decision {
@@ -1476,7 +1519,25 @@ extern "C" fn mover_thread(ntf: u64) -> ! {
     }
 }
 
-#[allow(dead_code)]
-fn _unused(_: &str) -> u64 {
-    sys::uptime_ms()
+/// What moving a process using `d`% CPU from this node to the best other node would gain,
+/// and the gain a move needs: (node, gain, needed). The gain is how much more even the CPU
+/// load becomes (a lone busy process gains nothing by moving: it takes its load along), the
+/// free memory there, and for a workload its history on both nodes. A move must pay for
+/// its pause: the longer a move of it took before, the more it must gain.
+fn move_gain(me: &Node, nodes: &[Node], program: &str, d: u64) -> (String, i64, i64) {
+    let profile = history::profile(program);
+    let (here_hist, _) = profile.adjust(&me.name);
+    let mut best: (String, i64) = (String::new(), i64::MIN);
+    for n in nodes.iter().filter(|n| !n.is_self) {
+        let (a, b, d) = (me.cpu_pct as i64, n.cpu_pct as i64, d as i64);
+        let balance = 4 * ((a - b).abs() - ((a - d) - (b + d)).abs());
+        let mem = (n.free_mib.min(MEM_CAP_MIB) as i64 - me.free_mib.min(MEM_CAP_MIB) as i64) / 4;
+        let (there_hist, _) = profile.adjust(&n.name);
+        let gain = balance + mem + there_hist - here_hist;
+        if gain > best.1 {
+            best = (n.name.clone(), gain);
+        }
+    }
+    let needed = MOVE_HYSTERESIS + profile.move_ms().map(|m| m as i64 / 10).unwrap_or(0);
+    (best.0, best.1, needed)
 }

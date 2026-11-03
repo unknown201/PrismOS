@@ -716,7 +716,19 @@ pub fn kill_cmd(con: &Console, rest: &str) {
 
 pub fn where_cmd(con: &Console, rest: &str) {
     let Some((node, is_self, pid)) = parse_target(rest.trim()) else {
-        cprint!(con, "usage: where <node:pid>\r\n");
+        // A workload: where it ran and how it did there (its placement history).
+        let name = rest.trim();
+        if name.is_empty() {
+            cprint!(con, "usage: where <node:pid> | where <workload>\r\n");
+            return;
+        }
+        if let Ok(r) = ipc::Message::new(procd::HISTORY).bytes(name.as_bytes()).call(PROCD) {
+            let mut b = [0u8; 900];
+            let n = r.bytes_at(0, &mut b);
+            for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
+                cprint!(con, "{line}\r\n");
+            }
+        }
         return;
     };
     let Some((ep, owned)) = procd_for(&node, is_self) else {
