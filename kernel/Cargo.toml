@@ -12,6 +12,7 @@ test = false
 bench = false
 
 [dependencies]
+prism-lockfree.workspace = true
 prism-abi.workspace = true
 prism-tar.workspace = true
 prism-elf.workspace = true

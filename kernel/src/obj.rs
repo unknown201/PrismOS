@@ -10,6 +10,8 @@ use core::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use prism_abi::ProcFlags;
 use spin::Mutex;
+
+use crate::cpu::CpuCell;
 use x86_64::{PhysAddr, VirtAddr};
 
 use crate::arch::x86_64::trap::TrapFrame;
@@ -144,17 +146,17 @@ impl IoPortRange {
 pub struct Endpoint {
     pub id: u64,
     /// Threads blocked in send/call, oldest first.
-    pub senders: Mutex<VecDeque<Arc<Thread>>>,
+    pub senders: CpuCell<VecDeque<Arc<Thread>>>,
     /// Threads blocked in recv, oldest first.
-    pub receivers: Mutex<VecDeque<Arc<Thread>>>,
+    pub receivers: CpuCell<VecDeque<Arc<Thread>>>,
 }
 
 impl Endpoint {
     pub fn new() -> Arc<Self> {
         Arc::new(Endpoint {
             id: next_id(),
-            senders: Mutex::new(VecDeque::new()),
-            receivers: Mutex::new(VecDeque::new()),
+            senders: CpuCell::new(VecDeque::new()),
+            receivers: CpuCell::new(VecDeque::new()),
         })
     }
 }
@@ -163,7 +165,7 @@ impl Endpoint {
 pub struct Notification {
     pub id: u64,
     pub word: AtomicU64,
-    pub waiters: Mutex<VecDeque<Arc<Thread>>>,
+    pub waiters: CpuCell<VecDeque<Arc<Thread>>>,
 }
 
 impl Notification {
@@ -171,7 +173,7 @@ impl Notification {
         Arc::new(Notification {
             id: next_id(),
             word: AtomicU64::new(0),
-            waiters: Mutex::new(VecDeque::new()),
+            waiters: CpuCell::new(VecDeque::new()),
         })
     }
 }
@@ -331,18 +333,20 @@ pub struct Thread {
     /// IPC page (kernel view) and its user address.
     pub ipc_frame: Option<Arc<FrameObj>>,
     pub ipc_vaddr: u64,
-    pub sched: Mutex<SchedState>,
+    pub sched: CpuCell<SchedState>,
     /// TSC cycles this thread has run (accounted at every context switch).
     pub cpu_cycles: AtomicU64,
     /// User FS base for foreign-ABI threads (their TLS); native threads use the IPC page.
     pub fs_base: AtomicU64,
     /// The thread whose `call` we received and must `reply` to.
-    pub reply_to: Mutex<Option<Arc<Thread>>>,
+    pub reply_to: CpuCell<Option<Arc<Thread>>>,
     /// While blocked on an endpoint or notification: which one (for cleanup on exit).
-    pub blocked_on: Mutex<Option<BlockedOn>>,
+    pub blocked_on: CpuCell<Option<BlockedOn>>,
     /// While in `call`: the message to be transferred when a receiver shows up is in our
     /// IPC buffer; this records whether we want a reply.
-    pub wants_reply: Mutex<bool>,
+    pub wants_reply: CpuCell<bool>,
+    /// The badge and grant right of the endpoint capability it is blocked sending on.
+    pub pending_send: CpuCell<(u64, bool)>,
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
@@ -403,16 +407,16 @@ impl Thread {
     }
 
     pub fn state(&self) -> ThreadState {
-        self.sched.lock().state
+        self.sched.borrow().state
     }
 
     pub fn set_state(&self, s: ThreadState) {
-        self.sched.lock().state = s;
+        self.sched.borrow().state = s;
     }
 
     /// Record the value the thread will see in rax (and rdx) when it next runs.
     pub fn set_return(&self, rax: u64, rdx: u64) {
-        let mut s = self.sched.lock();
+        let mut s = self.sched.borrow();
         if s.saved_frame.is_null() {
             s.pending_ret = Some((rax, rdx));
         } else {

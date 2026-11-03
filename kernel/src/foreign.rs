@@ -114,7 +114,7 @@ pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
 /// state); the thread stays suspended until `ThreadStart`.
 pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
     let state = t.state();
-    if !t.is_foreign() || !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.lock().is_some() {
+    if !t.is_foreign() || !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.borrow().is_some() {
         return Err(Error::Busy);
     }
     let (Some(src), Some(dst)) = (cur.ipc_buffer(), t.ipc_buffer()) else {
@@ -145,7 +145,7 @@ pub fn on_reply(t: &Arc<Thread>) {
             sched::kill_thread(t);
         }
         REPLY_REGISTERS => {
-            let mut s = t.sched.lock();
+            let mut s = t.sched.borrow();
             // SAFETY: the thread is blocked; its frame sits at the top of its own kernel stack.
             let f = unsafe { &mut *s.saved_frame };
             s.pending_ret = None;
@@ -179,7 +179,7 @@ pub fn on_reply(t: &Arc<Thread>) {
             // syscall (rcx/r11 are clobbered by the instruction itself).
             let rax = if buf.len > 0 { buf.data[0] } else { Error::Fault as i64 as u64 };
             {
-                let mut s = t.sched.lock();
+                let mut s = t.sched.borrow();
                 s.pending_ret = None;
                 if !s.saved_frame.is_null() {
                     // SAFETY: the thread is blocked; its frame sits on its own kernel stack.

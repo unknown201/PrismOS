@@ -56,7 +56,7 @@ impl Out<'_> {
 pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
     let threads: Vec<Arc<Thread>> = p.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
     for t in &threads {
-        let mut s = t.sched.lock();
+        let mut s = t.sched.borrow();
         match s.state {
             ThreadState::Dead | ThreadState::Frozen => {}
             ThreadState::Ready | ThreadState::Running | ThreadState::Suspended => {
@@ -69,7 +69,7 @@ pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
             }
         }
         drop(s);
-        *t.blocked_on.lock() = None;
+        *t.blocked_on.borrow() = None;
         let mut parked = p.parked.lock();
         if !parked.iter().any(|x| Arc::ptr_eq(x, t)) {
             parked.push(t.clone());
@@ -85,7 +85,7 @@ pub fn resume(p: &Arc<Process>) -> Result<u64, Error> {
     let mut n = 0;
     for t in &threads {
         let (state, blocked) = {
-            let s = t.sched.lock();
+            let s = t.sched.borrow();
             (s.state, s.frozen_blocked)
         };
         match state {
@@ -186,7 +186,7 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
         }
     }
     for t in live {
-        let s = t.sched.lock();
+        let s = t.sched.borrow();
         out.word(t.index as u64);
         out.word(s.priority as u64);
         out.word(s.frozen_blocked as u64);
@@ -289,7 +289,7 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
         let ipc = FrameObj::alloc(1, 1).ok_or(Error::OutOfMemory)?;
         let t = crate::syscall::create_thread(p, frame.rip, frame.rsp, 0, ipc)?;
         {
-            let mut s = t.sched.lock();
+            let mut s = t.sched.borrow();
             s.priority = priority.min(prism_abi::PRIORITY_MAX) as u8;
             s.frozen_blocked = was_blocked;
             // Keep the imported registers, but never the exporter's segment state.

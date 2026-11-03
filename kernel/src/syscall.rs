@@ -314,8 +314,8 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let t = create_thread(&target, b, c, d, ipc_frame)?;
             // Helper threads run at their creator's level: a service's poll thread must not
             // sit below the service's own threads, or a spinlock they share deadlocks.
-            let inherited = cur.sched.lock().priority;
-            t.sched.lock().priority = inherited;
+            let inherited = cur.sched.borrow().priority;
+            t.sched.borrow().priority = inherited;
             // The index within the process rides in rdx (foreign-ABI badges carry it).
             f.rdx = t.index as u64;
             let slot = proc_
@@ -350,7 +350,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if b > prism_abi::PRIORITY_MAX {
                 return Err(Error::InvalidArgument);
             }
-            t.sched.lock().priority = b as u8;
+            t.sched.borrow().priority = b as u8;
             ok(0)
         }
 
@@ -554,7 +554,7 @@ pub fn create_thread(
         kstack,
         ipc_frame: Some(ipc_frame),
         ipc_vaddr,
-        sched: spin::Mutex::new(SchedState {
+        sched: crate::cpu::CpuCell::new(SchedState {
             state: ThreadState::Suspended,
             priority: prism_abi::PRIORITY_DEFAULT as u8,
             slice_left: sched::SLICE_TICKS,
@@ -564,9 +564,10 @@ pub fn create_thread(
         }),
         cpu_cycles: core::sync::atomic::AtomicU64::new(0),
         fs_base: core::sync::atomic::AtomicU64::new(0),
-        reply_to: spin::Mutex::new(None),
-        blocked_on: spin::Mutex::new(None),
-        wants_reply: spin::Mutex::new(false),
+        reply_to: crate::cpu::CpuCell::new(None),
+        blocked_on: crate::cpu::CpuCell::new(None),
+        wants_reply: crate::cpu::CpuCell::new(false),
+        pending_send: crate::cpu::CpuCell::new((0, false)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });

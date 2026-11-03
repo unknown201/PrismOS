@@ -8,11 +8,11 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use spin::Mutex;
 use x86_64::VirtAddr;
 use x86_64::registers::model_specific::FsBase;
 
 use crate::arch::x86_64::percpu;
+use crate::cpu::{CpuCell, PerCpuSlot};
 use crate::arch::x86_64::trap::{TrapFrame, enter_frame};
 use crate::obj::{KernelStack, SchedState, Thread, ThreadState};
 
@@ -43,24 +43,29 @@ fn account(t: &Arc<Thread>) {
 
 /// Idle CPU time in microseconds.
 pub fn idle_us() -> u64 {
-    let s = SCHED.lock();
+    let s = SCHED.borrow();
     let cycles = s.idle.as_ref().map(|i| i.cpu_cycles.load(Ordering::Relaxed)).unwrap_or(0);
     cycles / crate::arch::x86_64::tsc::per_us().max(1)
 }
 
 /// Runnable threads waiting in the queues.
 pub fn runq_depth() -> u64 {
-    let s = SCHED.lock();
+    let s = SCHED.borrow();
     s.queues.iter().map(|q| q.iter().filter(|t| t.state() == ThreadState::Ready).count() as u64).sum()
 }
 
-static SCHED: Mutex<Scheduler> = Mutex::new(Scheduler {
-    queues: [const { VecDeque::new() }; PRIORITIES],
-    current: None,
-    idle: None,
-    need_resched: false,
-    reaper: Vec::new(),
-});
+/// One scheduler per CPU, touched only by its CPU (no lock: SMP proposal).
+static SCHED: PerCpuSlot<Scheduler> = PerCpuSlot::new(
+    [const {
+        CpuCell::on(0, Scheduler {
+            queues: [const { VecDeque::new() }; PRIORITIES],
+            current: None,
+            idle: None,
+            need_resched: false,
+            reaper: Vec::new(),
+        })
+    }; crate::cpu::MAX_CPUS],
+);
 
 fn idle_loop() -> ! {
     loop {
@@ -70,6 +75,8 @@ fn idle_loop() -> ! {
 }
 
 pub fn init() {
+    SCHED.assign_owners();
+    crate::timer::init();
     let kstack = KernelStack::new().expect("idle stack");
     let frame_ptr = kstack.frame_slot();
     let rsp = (kstack.top() - 64u64).as_u64() & !0xF;
@@ -84,7 +91,7 @@ pub fn init() {
         kstack,
         ipc_frame: None,
         ipc_vaddr: 0,
-        sched: Mutex::new(SchedState {
+        sched: crate::cpu::CpuCell::new(SchedState {
             state: ThreadState::Ready,
             priority: 0,
             slice_left: SLICE_TICKS,
@@ -94,27 +101,34 @@ pub fn init() {
         }),
         cpu_cycles: AtomicU64::new(0),
         fs_base: AtomicU64::new(0),
-        reply_to: Mutex::new(None),
-        blocked_on: Mutex::new(None),
-        wants_reply: Mutex::new(false),
+        reply_to: crate::cpu::CpuCell::new(None),
+        blocked_on: crate::cpu::CpuCell::new(None),
+        wants_reply: crate::cpu::CpuCell::new(false),
+        pending_send: crate::cpu::CpuCell::new((0, false)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
-    SCHED.lock().idle = Some(idle);
+    SCHED.borrow().idle = Some(idle);
 }
 
 pub fn current() -> Option<Arc<Thread>> {
-    SCHED.lock().current.clone()
+    SCHED.borrow().current.clone()
 }
 
 pub fn current_name() -> String {
     current().map(|t| t.name()).unwrap_or_else(|| String::from("?"))
 }
 
-/// Make a thread runnable.
+/// Make a thread runnable. A thread homed on another CPU is made ready by that CPU: the
+/// request goes to its inbox.
 pub fn make_ready(t: &Arc<Thread>) {
+    let home = t.sched.owner();
+    if home != crate::cpu::current() {
+        crate::cpu::post(home, crate::cpu::Msg::Wake(t.clone()));
+        return;
+    }
     let prio = {
-        let mut s = t.sched.lock();
+        let mut s = t.sched.borrow();
         if matches!(s.state, ThreadState::Dead) {
             return;
         }
@@ -127,10 +141,10 @@ pub fn make_ready(t: &Arc<Thread>) {
         s.slice_left = SLICE_TICKS;
         s.priority as usize
     };
-    let mut sched = SCHED.lock();
+    let mut sched = SCHED.borrow();
     // Preempt a lower-priority current thread.
     if let Some(cur) = &sched.current
-        && cur.sched.lock().priority < prio as u8
+        && cur.sched.borrow().priority < prio as u8
     {
         sched.need_resched = true;
     }
@@ -139,15 +153,17 @@ pub fn make_ready(t: &Arc<Thread>) {
 
 /// Called first thing on every kernel entry: remember where the current thread's frame is.
 pub fn note_entry(frame: &mut TrapFrame) {
-    if let Some(cur) = &SCHED.lock().current {
-        cur.sched.lock().saved_frame = frame;
+    if let Some(cur) = &SCHED.borrow().current {
+        cur.sched.borrow().saved_frame = frame;
     }
+    // Work other CPUs handed this one.
+    crate::cpu::drain();
     reap();
 }
 
 fn reap() {
     let dead = {
-        let mut s = SCHED.lock();
+        let mut s = SCHED.borrow();
         if s.reaper.is_empty() {
             return;
         }
@@ -167,9 +183,9 @@ fn reap() {
 }
 
 pub fn on_tick() {
-    let mut sched = SCHED.lock();
+    let mut sched = SCHED.borrow();
     if let Some(cur) = &sched.current {
-        let mut s = cur.sched.lock();
+        let mut s = cur.sched.borrow();
         if s.slice_left > 0 {
             s.slice_left -= 1;
         }
@@ -183,33 +199,33 @@ pub fn on_tick() {
 /// Block the current thread in `state`. The caller has already queued it on the object
 /// it waits for. A reschedule follows at `finish`.
 pub fn block_current(state: ThreadState) {
-    let mut sched = SCHED.lock();
+    let mut sched = SCHED.borrow();
     if let Some(cur) = &sched.current {
-        cur.sched.lock().state = state;
+        cur.sched.borrow().state = state;
     }
     sched.need_resched = true;
 }
 
 pub fn yield_current() {
-    SCHED.lock().need_resched = true;
+    SCHED.borrow().need_resched = true;
 }
 
 /// Terminate the current thread.
 pub fn exit_current() {
-    let mut sched = SCHED.lock();
+    let mut sched = SCHED.borrow();
     if let Some(cur) = sched.current.clone() {
-        cur.sched.lock().state = ThreadState::Dead;
+        cur.sched.borrow().state = ThreadState::Dead;
         // Anyone waiting on a reply from us will never get it.
-        if let Some(caller) = cur.reply_to.lock().take() {
+        if let Some(caller) = cur.reply_to.borrow().take() {
             caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
             drop(sched);
             make_ready(&caller);
-            sched = SCHED.lock();
+            sched = SCHED.borrow();
         }
         if let Some(p) = &cur.process {
             drop(sched);
             p.on_thread_dead(cur.cpu_cycles.load(Ordering::Relaxed));
-            sched = SCHED.lock();
+            sched = SCHED.borrow();
         }
         sched.reaper.push(cur);
     }
@@ -231,7 +247,7 @@ fn pick_next(sched: &mut Scheduler) -> Arc<Thread> {
 /// Decide what runs next. Returns the frame to resume: the same one if the current thread
 /// continues, another thread's saved frame otherwise.
 pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
-    let mut sched = SCHED.lock();
+    let mut sched = SCHED.borrow();
     let cur = sched.current.clone();
     let cur_state = cur.as_ref().map(|c| c.state());
     let must_switch = sched.need_resched || !matches!(cur_state, Some(ThreadState::Running));
@@ -243,7 +259,7 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
     // Put the outgoing thread back in its queue if it is still runnable.
     if let Some(c) = &cur {
         account(c);
-        let mut s = c.sched.lock();
+        let mut s = c.sched.borrow();
         s.saved_frame = frame;
         if s.state == ThreadState::Running {
             s.state = ThreadState::Ready;
@@ -276,7 +292,7 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
 
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
     let frame_ptr = {
-        let mut s = next.sched.lock();
+        let mut s = next.sched.borrow();
         s.state = ThreadState::Running;
         s.slice_left = s.slice_left.max(1);
         if let Some((rax, rdx)) = s.pending_ret.take() {
@@ -305,7 +321,7 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
 /// Hand the CPU to the scheduler for good. Called once from `kernel_main`.
 pub fn start() -> ! {
     let frame = {
-        let mut sched = SCHED.lock();
+        let mut sched = SCHED.borrow();
         let next = pick_next(&mut sched);
         switch_to(&mut sched, next)
     };
@@ -316,17 +332,17 @@ pub fn start() -> ! {
 /// Queues that still hold it skip dead entries when they pop.
 pub fn kill_thread(t: &Arc<Thread>) {
     {
-        let mut s = t.sched.lock();
+        let mut s = t.sched.borrow();
         if s.state == ThreadState::Dead {
             return;
         }
         s.state = ThreadState::Dead;
     }
-    if let Some(caller) = t.reply_to.lock().take() {
+    if let Some(caller) = t.reply_to.borrow().take() {
         caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
         make_ready(&caller);
     }
-    *t.blocked_on.lock() = None;
+    *t.blocked_on.borrow() = None;
     if let Some(p) = &t.process {
         p.on_thread_dead(t.cpu_cycles.load(Ordering::Relaxed));
     }
@@ -335,15 +351,15 @@ pub fn kill_thread(t: &Arc<Thread>) {
 /// Snapshot for diagnostics: (name, state, priority) per known thread.
 #[allow(dead_code)]
 pub fn snapshot() -> Vec<(String, ThreadState, u8)> {
-    let sched = SCHED.lock();
+    let sched = SCHED.borrow();
     let mut out = Vec::new();
     if let Some(c) = &sched.current {
-        let s = c.sched.lock();
+        let s = c.sched.borrow();
         out.push((c.name(), s.state, s.priority));
     }
     for q in sched.queues.iter() {
         for t in q {
-            let s = t.sched.lock();
+            let s = t.sched.borrow();
             out.push((t.name(), s.state, s.priority));
         }
     }

@@ -1026,6 +1026,7 @@ dependencies = [
  "prism-abi",
  "prism-elf",
  "prism-fbtext",
+ "prism-lockfree",
  "prism-tar",
  "seq-macro",
  "spin 0.10.1",

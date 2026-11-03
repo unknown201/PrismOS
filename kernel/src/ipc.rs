@@ -54,10 +54,10 @@ fn transfer(from: &Arc<Thread>, to: &Arc<Thread>, badge: u64, grant: bool) {
 }
 
 fn park_on_endpoint(t: &Arc<Thread>, ep: &Arc<Endpoint>, state: ThreadState) {
-    *t.blocked_on.lock() = Some(BlockedOn::Endpoint(ep.clone()));
+    *t.blocked_on.borrow() = Some(BlockedOn::Endpoint(ep.clone()));
     match state {
-        ThreadState::BlockedSend => ep.senders.lock().push_back(t.clone()),
-        ThreadState::BlockedRecv => ep.receivers.lock().push_back(t.clone()),
+        ThreadState::BlockedSend => ep.senders.borrow().push_back(t.clone()),
+        ThreadState::BlockedRecv => ep.receivers.borrow().push_back(t.clone()),
         _ => {}
     }
     sched::block_current(state);
@@ -66,14 +66,14 @@ fn park_on_endpoint(t: &Arc<Thread>, ep: &Arc<Endpoint>, state: ThreadState) {
 /// `send`/`call`: deliver to a waiting receiver or block until one arrives.
 pub fn send(cur: &Arc<Thread>, ep: &Arc<Endpoint>, cap: &Capability, want_reply: bool) -> Outcome {
     let grant = cap.rights.contains(Rights::GRANT);
-    let receiver = pop_live(&mut ep.receivers.lock(), ThreadState::BlockedRecv);
+    let receiver = pop_live(&mut ep.receivers.borrow(), ThreadState::BlockedRecv);
     match receiver {
         Some(rx) => {
             transfer(cur, &rx, cap.badge, grant);
-            *rx.blocked_on.lock() = None;
+            *rx.blocked_on.borrow() = None;
             if want_reply {
-                *rx.reply_to.lock() = Some(cur.clone());
-                *cur.blocked_on.lock() = None;
+                *rx.reply_to.borrow() = Some(cur.clone());
+                *cur.blocked_on.borrow() = None;
                 sched::block_current(ThreadState::BlockedReply);
                 rx.set_return(0, 0);
                 sched::make_ready(&rx);
@@ -85,10 +85,10 @@ pub fn send(cur: &Arc<Thread>, ep: &Arc<Endpoint>, cap: &Capability, want_reply:
             }
         }
         None => {
-            *cur.wants_reply.lock() = want_reply;
+            *cur.wants_reply.borrow() = want_reply;
             // The badge and grant right travel with the blocked sender.
-            cur.sched.lock().pending_ret = None;
-            PENDING_SEND.lock().push((cur.tid, cap.badge, grant));
+            cur.sched.borrow().pending_ret = None;
+            *cur.pending_send.borrow() = (cap.badge, grant);
             park_on_endpoint(cur, ep, ThreadState::BlockedSend);
             Outcome::Blocked
         }
@@ -106,29 +106,17 @@ fn pop_live(q: &mut alloc::collections::VecDeque<Arc<Thread>>, state: ThreadStat
     None
 }
 
-/// Badge/grant of senders parked on endpoints, keyed by thread id. Small and short-lived.
-static PENDING_SEND: spin::Mutex<alloc::vec::Vec<(u64, u64, bool)>> = spin::Mutex::new(alloc::vec::Vec::new());
-
-fn take_pending(tid: u64) -> (u64, bool) {
-    let mut p = PENDING_SEND.lock();
-    if let Some(i) = p.iter().position(|(t, _, _)| *t == tid) {
-        let (_, badge, grant) = p.swap_remove(i);
-        (badge, grant)
-    } else {
-        (0, false)
-    }
-}
 
 /// `recv`: take a waiting sender's message or block.
 pub fn recv(cur: &Arc<Thread>, ep: &Arc<Endpoint>) -> Outcome {
-    let sender = pop_live(&mut ep.senders.lock(), ThreadState::BlockedSend);
+    let sender = pop_live(&mut ep.senders.borrow(), ThreadState::BlockedSend);
     match sender {
         Some(tx) => {
-            let (badge, grant) = take_pending(tx.tid);
+            let (badge, grant) = core::mem::take(&mut *tx.pending_send.borrow());
             transfer(&tx, cur, badge, grant);
-            *tx.blocked_on.lock() = None;
-            if *tx.wants_reply.lock() {
-                *cur.reply_to.lock() = Some(tx.clone());
+            *tx.blocked_on.borrow() = None;
+            if *tx.wants_reply.borrow() {
+                *cur.reply_to.borrow() = Some(tx.clone());
                 tx.set_state(ThreadState::BlockedReply);
             } else {
                 tx.set_return(0, 0);
@@ -145,7 +133,7 @@ pub fn recv(cur: &Arc<Thread>, ep: &Arc<Endpoint>) -> Outcome {
 
 /// `reply`: send our IPC buffer back to the thread whose call we hold.
 pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
-    let caller = cur.reply_to.lock().take().ok_or(Error::NotFound)?;
+    let caller = cur.reply_to.borrow().take().ok_or(Error::NotFound)?;
     if caller.state() != ThreadState::BlockedReply {
         return Err(Error::NotFound);
     }
@@ -163,10 +151,10 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
 
 pub fn notification_signal(ntf: &Arc<Notification>, bits: u64) {
     ntf.word.fetch_or(bits, core::sync::atomic::Ordering::Relaxed);
-    let waiter = pop_live(&mut ntf.waiters.lock(), ThreadState::BlockedNotification);
+    let waiter = pop_live(&mut ntf.waiters.borrow(), ThreadState::BlockedNotification);
     if let Some(w) = waiter {
         let word = ntf.word.swap(0, core::sync::atomic::Ordering::Relaxed);
-        *w.blocked_on.lock() = None;
+        *w.blocked_on.borrow() = None;
         w.set_return(word, 0);
         sched::make_ready(&w);
     }
@@ -177,8 +165,8 @@ pub fn notification_wait(cur: &Arc<Thread>, ntf: &Arc<Notification>) -> Outcome 
     if word != 0 {
         return Outcome::Done(word);
     }
-    *cur.blocked_on.lock() = Some(BlockedOn::Notification(ntf.clone()));
-    ntf.waiters.lock().push_back(cur.clone());
+    *cur.blocked_on.borrow() = Some(BlockedOn::Notification(ntf.clone()));
+    ntf.waiters.borrow().push_back(cur.clone());
     sched::block_current(ThreadState::BlockedNotification);
     Outcome::Blocked
 }

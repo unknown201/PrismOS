@@ -13,6 +13,7 @@ mod boot;
 mod cap;
 mod foreign;
 mod console;
+mod cpu;
 mod ipc;
 mod log;
 mod migrate;
