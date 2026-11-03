@@ -100,7 +100,9 @@ pub fn net_info(con: &Console) {
         let n = r.bytes_at(0, &mut b);
         for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
             let f: Vec<&str> = line.split(' ').collect();
-            if f.len() >= 3 {
+            if f.first() == Some(&"tcp") {
+                cprint!(con, "{line}\r\n");
+            } else if f.len() >= 3 {
                 cprint!(con, "workload {:<12} mac {}  ipv4 {}\r\n", f[0], f[1], f[2]);
             }
         }

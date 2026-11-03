@@ -497,8 +497,9 @@ pub mod net {
     /// Request: data[0] = handle, bytes from data[1]. Reply label 0: data[0] = bytes queued
     /// (less than sent when the window is full; 0 = try again after a notification).
     pub const TCP_SEND: u64 = 11;
-    /// Request: data[0] = handle. Reply label 0: data[0] = state (0 open, 1 finished:
-    /// no more data will arrive), bytes from data[1].
+    /// Request: data[0] = handle, data[1] = most bytes wanted (absent or 0: MAX_BYTES).
+    /// Reply label 0: data[0] = state (0 open, 1 finished: no more data will arrive), bytes
+    /// from data[1] (taken from the socket: ask for no more than you can keep).
     pub const TCP_RECV: u64 = 12;
     /// Request: data[0] = handle.
     pub const TCP_CLOSE: u64 = 13;

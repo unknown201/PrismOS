@@ -124,6 +124,8 @@ pub struct Socket {
     /// node's network, else a copy of its task's network endpoint, kept until the last
     /// reference to the handle goes (forked children share it).
     pub ep: CapSlot,
+    /// `connect` started and the handshake has not finished yet.
+    pub connecting: bool,
 }
 
 /// The endpoint for a new handle of task `t`: its own network's (a copy the socket owns),
@@ -336,7 +338,7 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
         SYS_LISTEN => listen(t, a[0], a[1]),
         SYS_ACCEPT => return accept(t, ti, a[0], a[1], a[2], 0),
         SYS_ACCEPT4 => return accept(t, ti, a[0], a[1], a[2], a[3]),
-        SYS_CONNECT => connect(t, a[0], a[1], a[2]),
+        SYS_CONNECT => return connect(t, a[0], a[1], a[2]),
         SYS_SENDTO => {
             let data = match t.mm.slice(a[1], a[2]) {
                 Ok(s) => s.to_vec(),
@@ -411,7 +413,7 @@ fn socket(t: &mut Task, domain: u64, stype: u64, _proto: u64) -> Result<i64, i64
     if stype & SOCK_CLOEXEC != 0 {
         flags |= O_CLOEXEC;
     }
-    new_socket(t, Socket { state: SockState::Unbound, refs: 1, bound_port: 0, ep: NETD }, flags)
+    new_socket(t, Socket { state: SockState::Unbound, refs: 1, bound_port: 0, ep: NETD, connecting: false }, flags)
 }
 
 fn bind(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
@@ -471,11 +473,14 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
                 if flags & SOCK_CLOEXEC != 0 {
                     fl |= O_CLOEXEC;
                 }
-                let nfd = new_socket(t, Socket { state: SockState::Connected(ch), refs: 1, bound_port: 0, ep: cep }, fl)?;
+                let nfd = new_socket(t, Socket { state: SockState::Connected(ch), refs: 1, bound_port: 0, ep: cep, connecting: false }, fl)?;
                 write_sockaddr(t, addr, lenp, rip, rport)?;
                 Ok(Some(nfd))
             }
-            2 => Ok(None),
+            2 => {
+                rearm(t, fd, EPOLLIN);
+                Ok(None)
+            }
             _ => Err(EINVAL),
         }
     })();
@@ -492,26 +497,67 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
     }
 }
 
-fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
-    let si = sock_of(t, fd)?;
-    let (ip, port) = read_sockaddr(t, addr, len)?;
-    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
-    if !matches!(s.state, SockState::Unbound | SockState::Bound(_)) {
-        return Err(EISCONN);
+/// connect(2): starts the handshake; a blocking socket then waits for it to finish (the
+/// syscall runs again when netd signals), a non-blocking one says EINPROGRESS and is
+/// writable once connected. (Returning at once let a program write to a socket that was
+/// still opening: the first connection to an address, which waits for ARP, lost its request.)
+fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
+    let res: Result<Option<i64>, i64> = (|| {
+        let si = sock_of(t, fd)?;
+        let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+        let started_now = matches!(s.state, SockState::Unbound | SockState::Bound(_));
+        if started_now {
+            let (ip, port) = read_sockaddr(t, addr, len)?;
+            // Asked before the request is built: both use this thread's IPC buffer.
+            let ep = netd_of(t);
+            let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|_| EIO)?;
+            if r.label() != 0 {
+                return Err(ENETUNREACH);
+            }
+            let h = r.word(0);
+            let hep = handle_ep(t);
+            let s = t.sockets[si].as_mut().ok_or(EBADF)?;
+            s.state = SockState::Connected(h);
+            s.ep = hep;
+            s.connecting = true;
+            subscribe(hep, h);
+        }
+        let s = t.sockets[si].as_mut().ok_or(EBADF)?;
+        let SockState::Connected(h) = s.state else { return Err(EINVAL) };
+        if !s.connecting {
+            return Err(EISCONN);
+        }
+        match info(s.ep, h) {
+            Some(i) if i[0] & net::READY_ERROR != 0 => {
+                s.connecting = false;
+                Err(ECONNREFUSED)
+            }
+            None => {
+                s.connecting = false;
+                Err(ECONNREFUSED)
+            }
+            Some(i) if i[0] & net::READY_SEND != 0 => {
+                s.connecting = false;
+                Ok(Some(0))
+            }
+            // Still opening.
+            Some(_) if started_now => Ok(None),
+            Some(_) => Err(EALREADY),
+        }
+    })();
+    match res {
+        Ok(Some(v)) => Action::Ret(v),
+        Ok(None) => {
+            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+                Action::Ret(-EINPROGRESS)
+            } else {
+                Action::Park(Wait::Socket { deadline: None })
+            }
+        }
+        // A blocking connect woken while still opening waits again.
+        Err(EALREADY) if !t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) => Action::Park(Wait::Socket { deadline: None }),
+        Err(e) => Action::Ret(-e),
     }
-    // Asked before the request is built: both use this thread's IPC buffer.
-    let ep = netd_of(t);
-    let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|_| EIO)?;
-    if r.label() != 0 {
-        return Err(ENETUNREACH);
-    }
-    let h = r.word(0);
-    let hep = handle_ep(t);
-    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
-    s.state = SockState::Connected(h);
-    s.ep = hep;
-    subscribe(hep, h);
-    Ok(0)
 }
 
 /// Receive into `buf`; Ok(None) = nothing yet (caller blocks or EAGAINs).
@@ -522,11 +568,13 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
     let mut got = 0u64;
     let mut scratch = [0u8; net::MAX_BYTES];
     while got < len {
-        let r = ipc::Message::new(net::TCP_RECV).word(h).call(ep).map_err(|_| EIO)?;
+        // Ask for no more than fits: netd takes what it returns from the socket.
+        let want = ((len - got) as usize).min(net::MAX_BYTES);
+        let r = ipc::Message::new(net::TCP_RECV).word(h).word(want as u64).call(ep).map_err(|_| EIO)?;
         if r.label() != 0 {
             return Err(ECONNRESET);
         }
-        let n = r.bytes_at(1, &mut scratch[..]).min((len - got) as usize);
+        let n = r.bytes_at(1, &mut scratch[..]).min(want);
         if n == 0 {
             if got == 0 && r.word(0) == net::TCP_FINISHED {
                 return Ok(Some(0));
@@ -553,6 +601,7 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
     match recv_into(t, si, buf, len) {
         Ok(Some(n)) => Action::Ret(n),
         Ok(None) => {
+            rearm(t, fd, EPOLLIN);
             if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
                 Action::Ret(-EAGAIN)
             } else {
@@ -563,7 +612,26 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
     }
 }
 
+/// The fd ran dry (EAGAIN, or a short write): its edge-triggered epoll items report the
+/// readiness again next time, as on Linux. Without this a socket whose buffer filled and
+/// drained between two epoll_waits never woke a waiting nginx (a download on the same node).
+fn rearm(t: &mut Task, fd: u64, bits: u32) {
+    for ep in t.epolls.iter_mut().flatten() {
+        for item in ep.items.iter_mut().filter(|i| i.fd == fd) {
+            item.last &= !bits;
+        }
+    }
+}
+
 pub fn write(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
+    let r = write_inner(t, fd, data);
+    if !matches!(r, Ok(n) if n as usize == data.len()) {
+        rearm(t, fd, EPOLLOUT);
+    }
+    r
+}
+
+fn write_inner(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
@@ -869,7 +937,7 @@ pub fn sock_from(kind: u8, handle: u64, port: u16, refs: u32, ep: CapSlot) -> So
         3 => SockState::Connected(handle),
         _ => SockState::Unbound,
     };
-    Socket { state, refs, bound_port: port, ep }
+    Socket { state, refs, bound_port: port, ep, connecting: false }
 }
 
 /// The endpoint for a moved task's socket handles (its network's, as `handle_ep`).

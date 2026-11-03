@@ -49,6 +49,8 @@ const DHCP_WAIT_MS: u64 = 6000;
 const VIF_RX_QUEUE: usize = 256;
 /// Gratuitous ARPs sent for a new address.
 const ANNOUNCEMENTS: u8 = 3;
+/// Rounds of polling every interface per poll while they send each other frames.
+const LOOP_ROUNDS: usize = 64;
 /// The network id of the node's own interface.
 const NODE: u64 = 0;
 
@@ -433,16 +435,20 @@ impl phy::TxToken for TxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let mut out = None;
         let (looped, local) = (self.looped, self.local);
-        self.nic.tx_send(len, |b| {
-            out = Some(f(b));
-            // Broadcasts and frames for another interface of this node also go to it here.
-            if b.len() >= 14 && (b[0] & 1 != 0 || local.iter().any(|m| m[..] == b[..6])) {
-                looped.push(b.to_vec());
-            }
-        });
-        out.expect("tx_send had no free descriptor after tx_available")
+        let mut frame = vec![0u8; len];
+        let out = f(&mut frame);
+        let group = len >= 14 && frame[0] & 1 != 0;
+        let for_us = len >= 14 && local.iter().any(|m| m[..] == frame[..6]);
+        // A frame for another interface of this node goes to it here, not on the wire (it
+        // would only fill the NIC's ring); a broadcast goes both ways.
+        if !for_us {
+            self.nic.tx_send(len, |b| b.copy_from_slice(&frame));
+        }
+        if group || for_us {
+            looped.push(frame);
+        }
+        out
     }
 }
 
@@ -491,7 +497,9 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
     let mut looped: Vec<Vec<u8>> = Vec::new();
 
     // Every interface, then whatever they sent each other, until quiet.
-    for round in 0..4 {
+    // Looped frames (between interfaces of this node) are answered in the same poll: a
+    // download between them would otherwise move a few segments per millisecond.
+    for round in 0..LOOP_ROUNDS {
         {
             let mut dev = NicDevice { nic, node_rx, vifs, looped: &mut looped, local: &local };
             node.iface.poll(ts, &mut dev, &mut node.sockets);
@@ -1033,8 +1041,10 @@ fn serve(ep: CapSlot) -> ! {
             }
             net::TCP_RECV => {
                 let h = msg.word(0) as usize;
+                // Never take more than the caller keeps: what it drops would be lost.
+                let want = if msg.len() >= 2 && msg.word(1) != 0 { (msg.word(1) as usize).min(net::MAX_BYTES) } else { net::MAX_BYTES };
                 let got = with_conn(my_net, h, |s| {
-                    let n = if s.can_recv() { s.recv_slice(&mut scratch[..net::MAX_BYTES]).unwrap_or(0) } else { 0 };
+                    let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
                     (n, n == 0 && peer_finished(s))
                 });
                 kick();
@@ -1368,6 +1378,24 @@ fn serve(ep: CapSlot) -> ! {
                         "{} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {ip} {}\n",
                         v.name, m[0], m[1], m[2], m[3], m[4], m[5], v.users
                     ));
+                }
+                // Connections (for diagnosis): `tcp <net> <handle> <state> rx=<queued> tx=<queued>`.
+                let mut nets: Vec<(&str, &Net)> = Vec::new();
+                if let Some(n) = st.node.as_ref() {
+                    nets.push(("node", n));
+                }
+                for v in &st.vifs {
+                    nets.push((v.name.as_str(), &v.net));
+                }
+                for (name, n) in nets {
+                    for (i, c) in n.tcp.iter().enumerate() {
+                        let Some(c) = c else { continue };
+                        if c.listening_port.is_some() || c.listener_of.is_some() {
+                            continue;
+                        }
+                        let k = n.sockets.get::<tcp::Socket>(c.handle);
+                        out.push_str(&alloc::format!("tcp {name} {i} {} rx={} tx={}\n", k.state(), k.recv_queue(), k.send_queue()));
+                    }
                 }
                 ipc::Message::new(0).bytes(out.as_bytes())
             }
