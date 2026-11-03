@@ -235,6 +235,11 @@ pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
     s().read(addr(ino), off, out).map_err(errno)
 }
 
+/// Fills `frame` from its start with up to `len` bytes at `off`; returns the bytes read.
+pub fn read_frame(ino: u64, off: u64, len: usize, frame: CapSlot) -> Result<usize, i64> {
+    s().read_frame(addr(ino), off, len, frame, 0).map_err(errno)
+}
+
 /// `off` = u64::MAX appends. Returns bytes written.
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     s().write(addr(ino), off, data).map_err(errno)?;

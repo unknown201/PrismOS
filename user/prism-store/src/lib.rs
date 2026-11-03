@@ -156,6 +156,27 @@ impl Drop for Frame {
 /// Largest piece moved through one frame (casd fills it in 1 MiB steps).
 const BULK: usize = 32 << 20;
 
+/// The frame reads and smaller bulk writes reuse (one per process): requests of a few KiB
+/// to a few dozen KiB, such as linuxd's for every Linux `read` and `write` of a store file,
+/// would otherwise pay for a new frame each.
+const KEPT_BYTES: usize = 256 << 10;
+static KEPT: spin::Mutex<Option<Frame>> = spin::Mutex::new(None);
+
+/// Runs `f` with the kept frame, or with one of `len` bytes (at most `KEPT_BYTES`) while
+/// another thread of this process is using it.
+fn with_kept<T>(len: usize, f: impl FnOnce(&mut Frame) -> R<T>) -> R<T> {
+    let mut shared = KEPT.try_lock();
+    match shared.as_deref_mut() {
+        Some(slot) => {
+            if slot.is_none() {
+                *slot = Some(Frame::new(KEPT_BYTES)?);
+            }
+            f(slot.as_mut().unwrap())
+        }
+        None => f(&mut Frame::new(len.min(KEPT_BYTES))?),
+    }
+}
+
 impl Store {
     fn call(&self, m: ipc::Message<'static>) -> R<ipc::Reply> {
         let r = m.call(self.0).map_err(|e| Error { errno: 5, msg: alloc::format!("casd: {e:?}") })?;
@@ -236,6 +257,25 @@ impl Store {
         Ok(done)
     }
 
+    /// Reads into `out` at `off` through a frame: one request per 256 KiB instead of one
+    /// per `MAX_BYTES`. This store's own casd only (frames do not cross nodes).
+    pub fn read_bulk(&self, h: u64, off: u64, out: &mut [u8]) -> R<usize> {
+        with_kept(out.len(), |f| {
+            let cap = f.slice().len();
+            let mut done = 0;
+            while done < out.len() {
+                let want = (out.len() - done).min(cap);
+                let n = self.read_frame(h, off + done as u64, want, f.cap, 0)?;
+                out[done..done + n].copy_from_slice(&f.slice()[..n]);
+                done += n;
+                if n < want {
+                    break;
+                }
+            }
+            Ok(done)
+        })
+    }
+
     /// Writes `data` at `off` (u64::MAX appends); returns the new size.
     pub fn write(&self, h: u64, off: u64, data: &[u8]) -> R<u64> {
         if data.len() > s::MAX_BYTES * 4 {
@@ -259,6 +299,12 @@ impl Store {
     }
 
     fn write_bulk(&self, h: u64, off: u64, data: &[u8]) -> R<u64> {
+        if data.len() <= KEPT_BYTES {
+            return with_kept(data.len(), |f| {
+                f.slice()[..data.len()].copy_from_slice(data);
+                Ok(self.write_frame(h, off, data.len(), f.cap)?.1)
+            });
+        }
         let mut f = Frame::new(data.len().min(BULK))?;
         let mut size = 0;
         for (i, piece) in data.chunks(BULK).enumerate() {

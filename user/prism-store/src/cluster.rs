@@ -319,7 +319,10 @@ impl Cluster {
     }
 
     pub fn read(&self, h: u64, off: u64, out: &mut [u8]) -> R<usize> {
-        let (s, l, _) = self.at(h)?;
+        let (s, l, tag) = self.at(h)?;
+        if tag == Some(self.me().0) && out.len() > prism_abi::store::MAX_BYTES * 4 {
+            return s.read_bulk(l, off, out);
+        }
         s.read(l, off, out)
     }
 

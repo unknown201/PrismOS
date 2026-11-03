@@ -38,6 +38,10 @@ const INLINE_ATTRS: usize = 256;
 const HISTORY_DEFAULT: u64 = 32;
 const HISTORY_BYTES: u64 = 1 << 30;
 const LIST_RUN: usize = 80;
+/// Decrypted chunks kept (most recent first). More than one: a read that crosses a chunk
+/// boundary, or two files read in turn, would otherwise decrypt the same chunks again and
+/// again.
+const CHUNK_CACHE: usize = 4;
 pub const ROOT_FOLDER: u64 = 1;
 /// Tags whose holder together with `installed` is unique (proposal Section 5.2).
 pub const UNIQUE_KINDS: [&str; 7] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:"];
@@ -319,7 +323,7 @@ pub struct Pool {
     commits: [u64; TRIGGERS],
     ilog_writes: u64,
     cleaned: (u64, u64),
-    chunk_cache: Option<(u64, Rc<Vec<u8>>)>,
+    chunk_cache: Vec<(u64, Rc<Vec<u8>>)>,
     tag_names: BTreeMap<u32, String>,
     /// The pool key of an encrypted pool.
     key: Option<PoolKey>,
@@ -455,7 +459,7 @@ impl Pool {
             commits: [0; TRIGGERS],
             ilog_writes: 0,
             cleaned: (0, 0),
-            chunk_cache: None,
+            chunk_cache: Vec::new(),
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
             key: None,
@@ -820,7 +824,7 @@ impl Pool {
             self.segment_live(old_seg, -(blocks as i64))?;
             bytes += r.len as u64;
         }
-        self.chunk_cache = None;
+        self.chunk_cache.clear();
         self.cleaned.0 += segs.len() as u64;
         self.cleaned.1 += bytes;
         let now = self.now;
@@ -865,21 +869,22 @@ impl Pool {
         }
         self.tree.del(&k1(keys::CHUNK, c))?;
         self.tree.del(&ks(keys::CHUNKDIGEST, &r.digest))?;
-        if self.chunk_cache.as_ref().is_some_and(|(n, _)| *n == c) {
-            self.chunk_cache = None;
-        }
+        self.chunk_cache.retain(|(n, _)| *n != c);
         let seg = (r.block - 1) / self.sb.seg_blocks;
         self.segment_live(seg, -(chunk_blocks(self.stored_len(r.len as usize)) as i64))
     }
 
     fn read_chunk(&mut self, c: u64) -> Result<Rc<Vec<u8>>> {
-        if let Some((n, b)) = &self.chunk_cache
-            && *n == c {
-                return Ok(b.clone());
-            }
+        if let Some(i) = self.chunk_cache.iter().position(|(n, _)| *n == c) {
+            let e = self.chunk_cache.remove(i);
+            let b = e.1.clone();
+            self.chunk_cache.insert(0, e);
+            return Ok(b);
+        }
         let r = self.get_chunk(c)?;
         let b = Rc::new(self.chunk_content(&r)?);
-        self.chunk_cache = Some((c, b.clone()));
+        self.chunk_cache.truncate(CHUNK_CACHE - 1);
+        self.chunk_cache.insert(0, (c, b.clone()));
         Ok(b)
     }
 

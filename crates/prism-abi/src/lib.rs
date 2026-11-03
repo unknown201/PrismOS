@@ -518,7 +518,8 @@ pub mod net {
     pub const TCP_ACCEPT: u64 = 16;
     /// Request: data[0] = handle. Reply label 0: data[0] = readiness bits (READY_*),
     /// data[1] = local ipv4, data[2] = local port, data[3] = remote ipv4, data[4] = remote
-    /// port, data[5] = bytes waiting to be received.
+    /// port, data[5] = bytes waiting to be received, data[6] = bytes that can be queued
+    /// to send now.
     pub const TCP_INFO: u64 = 17;
     /// Request: data[0] = handle. Graceful close (FIN); the handle stays until TCP_CLOSE.
     pub const TCP_SHUTDOWN: u64 = 18;

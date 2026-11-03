@@ -1472,6 +1472,16 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let (out_fd, in_fd, off_ptr, count) = (a[0], a[1], a[2], a[3]);
     let f = t.fd(in_fd)?;
     let pos = if off_ptr != 0 { t.mm.read_u64(off_ptr)? } else { f.pos };
+    if let (FdKind::Remote(ino, _), Ok(FdKind::Socket(_))) = (&f.kind, t.fd(out_fd).map(|o| &o.kind)) {
+        let ino = *ino;
+        let written = crate::net::sendfile_store(t, out_fd, ino, pos, count)?;
+        if off_ptr != 0 {
+            t.mm.write_u64(off_ptr, pos + written as u64)?;
+        } else {
+            t.fd_mut(in_fd)?.pos = pos + written as u64;
+        }
+        return Ok(written);
+    }
     let chunk = match f.kind {
         FdKind::Node(n) => {
             let data = &t.vfs.nodes[n].data;
