@@ -320,8 +320,19 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             match ipc::wait(ntf) {
                 Ok(b) => b,
                 Err(e) => {
-                    dprintln!("webd: net wait: {e:?}");
-                    0
+                    // Interrupted: we moved (W3). Our connections came along (W5), but not
+                    // netd's subscriptions: ask again.
+                    dprintln!("webd: net wait: {e:?}; subscribing again");
+                    subscribe(listener, BIT_LISTEN, ntf);
+                    if let Some(l) = tls_listener {
+                        subscribe(l, BIT_LISTEN, ntf);
+                    }
+                    for (i, c) in conns.iter().enumerate() {
+                        if let Some(c) = c {
+                            subscribe(c.handle, 1 << (CONN_BIT0 + i as u32), ntf);
+                        }
+                    }
+                    BIT_TIMER
                 }
             }
         };

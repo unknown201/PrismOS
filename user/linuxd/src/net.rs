@@ -73,22 +73,23 @@ fn task_ip(t: &Task) -> u32 {
 }
 /// `netd` handles referenced by more than one task (after `fork`): handle -> tasks. A handle
 /// that is absent belongs to one task.
-static HANDLE_REFS: spin::Mutex<BTreeMap<u64, u32>> = spin::Mutex::new(BTreeMap::new());
+/// Keyed by (endpoint, handle): handles are per network in netd.
+static HANDLE_REFS: spin::Mutex<BTreeMap<(CapSlot, u64), u32>> = spin::Mutex::new(BTreeMap::new());
 
-fn retain_handle(h: u64) {
-    *HANDLE_REFS.lock().entry(h).or_insert(1) += 1;
+fn retain_handle(ep: CapSlot, h: u64) {
+    *HANDLE_REFS.lock().entry((ep, h)).or_insert(1) += 1;
 }
 
 /// Drop one task's reference; true when it was the last.
-fn release_handle(h: u64) -> bool {
+fn release_handle(ep: CapSlot, h: u64) -> bool {
     let mut m = HANDLE_REFS.lock();
-    match m.get_mut(&h) {
+    match m.get_mut(&(ep, h)) {
         Some(n) if *n > 1 => {
             *n -= 1;
             false
         }
         Some(_) => {
-            m.remove(&h);
+            m.remove(&(ep, h));
             true
         }
         None => true,
@@ -100,7 +101,7 @@ pub fn fork_sockets(parent: &[Option<Socket>]) -> Vec<Option<Socket>> {
     let v = parent.to_vec();
     for s in v.iter().flatten() {
         if let Some(h) = s.handle() {
-            retain_handle(h);
+            retain_handle(s.ep, h);
         }
     }
     v
@@ -119,6 +120,29 @@ pub struct Socket {
     pub state: SockState,
     pub refs: u32,
     pub bound_port: u16,
+    /// The netd endpoint its handle belongs to (handles are per network): ours for the
+    /// node's network, else a copy of its task's network endpoint, kept until the last
+    /// reference to the handle goes (forked children share it).
+    pub ep: CapSlot,
+}
+
+/// The endpoint for a new handle of task `t`: its own network's (a copy the socket owns),
+/// or the node's.
+fn handle_ep(t: &Task) -> CapSlot {
+    if t.net != 0
+        && let Ok(c) = cap::copy(0, t.net, 0, Rights::SEND | Rights::GRANT)
+    {
+        return c;
+    }
+    NETD
+}
+
+/// Another socket (accept) on the same network as `ep`.
+fn same_network(ep: CapSlot) -> CapSlot {
+    if ep == NETD {
+        return NETD;
+    }
+    cap::copy(0, ep, 0, Rights::SEND | Rights::GRANT).unwrap_or(NETD)
 }
 
 impl Socket {
@@ -131,9 +155,12 @@ impl Socket {
 
     pub fn close(&mut self) {
         if let Some(h) = self.handle()
-            && release_handle(h)
+            && release_handle(self.ep, h)
         {
-            let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(NETD);
+            let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(self.ep);
+            if self.ep != NETD {
+                let _ = cap::delete(self.ep);
+            }
         }
         self.state = SockState::Unbound;
     }
@@ -170,16 +197,16 @@ fn my_ip() -> u32 {
 }
 
 /// Let `netd` wake our event thread when `handle` changes readiness.
-fn subscribe(handle: u64) {
+pub fn subscribe(ep: CapSlot, handle: u64) {
     let ntf = crate::event_ntf();
     if let Ok(copy) = cap::copy(0, ntf, 0, Rights::SEND) {
-        let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(handle).word(crate::BIT_NET).cap(copy).call(NETD);
+        let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(handle).word(crate::BIT_NET).cap(copy).call(ep);
         let _ = cap::delete(copy);
     }
 }
 
-fn info(handle: u64) -> Option<[u64; 6]> {
-    let r = ipc::Message::new(net::TCP_INFO).word(handle).call(NETD).ok()?;
+fn info(ep: CapSlot, handle: u64) -> Option<[u64; 6]> {
+    let r = ipc::Message::new(net::TCP_INFO).word(handle).call(ep).ok()?;
     if r.label() != 0 {
         return None;
     }
@@ -246,14 +273,14 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
             let Some(Some(s)) = t.sockets.get(*si) else { return EPOLLERR | EPOLLHUP };
             match s.state {
                 SockState::Listening(h) => {
-                    let i = info(h);
+                    let i = info(s.ep, h);
                     match i {
                         Some(i) if i[0] & net::READY_RECV != 0 => EPOLLIN,
                         Some(_) => 0,
                         None => EPOLLERR,
                     }
                 }
-                SockState::Connected(h) => match info(h) {
+                SockState::Connected(h) => match info(s.ep, h) {
                     Some(i) => {
                         let bits = i[0];
                         let mut r = 0;
@@ -384,7 +411,7 @@ fn socket(t: &mut Task, domain: u64, stype: u64, _proto: u64) -> Result<i64, i64
     if stype & SOCK_CLOEXEC != 0 {
         flags |= O_CLOEXEC;
     }
-    new_socket(t, Socket { state: SockState::Unbound, refs: 1, bound_port: 0 }, flags)
+    new_socket(t, Socket { state: SockState::Unbound, refs: 1, bound_port: 0, ep: NETD }, flags)
 }
 
 fn bind(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
@@ -416,10 +443,12 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
         3 => return Err(EACCES),
         _ => return Err(EADDRINUSE),
     }
-    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     let h = r.word(0);
+    let hep = handle_ep(t);
+    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     s.state = SockState::Listening(h);
-    subscribe(h);
+    s.ep = hep;
+    subscribe(hep, h);
     Ok(0)
 }
 
@@ -428,11 +457,13 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
         let si = sock_of(t, fd)?;
         let s = t.sockets[si].as_ref().ok_or(EBADF)?;
         let SockState::Listening(h) = s.state else { return Err(EINVAL) };
-        let r = ipc::Message::new(net::TCP_ACCEPT).word(h).call(NETD).map_err(|_| EIO)?;
+        let lep = s.ep;
+        let r = ipc::Message::new(net::TCP_ACCEPT).word(h).call(lep).map_err(|_| EIO)?;
         match r.label() {
             0 => {
                 let (ch, rip, rport) = (r.word(0), r.word(1) as u32, r.word(2) as u16);
-                subscribe(ch);
+                let cep = same_network(lep);
+                subscribe(cep, ch);
                 let mut fl = 0;
                 if flags & SOCK_NONBLOCK != 0 {
                     fl |= O_NONBLOCK;
@@ -440,7 +471,7 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
                 if flags & SOCK_CLOEXEC != 0 {
                     fl |= O_CLOEXEC;
                 }
-                let nfd = new_socket(t, Socket { state: SockState::Connected(ch), refs: 1, bound_port: 0 }, fl)?;
+                let nfd = new_socket(t, Socket { state: SockState::Connected(ch), refs: 1, bound_port: 0, ep: cep }, fl)?;
                 write_sockaddr(t, addr, lenp, rip, rport)?;
                 Ok(Some(nfd))
             }
@@ -474,10 +505,12 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
     if r.label() != 0 {
         return Err(ENETUNREACH);
     }
-    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     let h = r.word(0);
+    let hep = handle_ep(t);
+    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     s.state = SockState::Connected(h);
-    subscribe(h);
+    s.ep = hep;
+    subscribe(hep, h);
     Ok(0)
 }
 
@@ -485,10 +518,11 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
 fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>, i64> {
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
+    let ep = s.ep;
     let mut got = 0u64;
     let mut scratch = [0u8; net::MAX_BYTES];
     while got < len {
-        let r = ipc::Message::new(net::TCP_RECV).word(h).call(NETD).map_err(|_| EIO)?;
+        let r = ipc::Message::new(net::TCP_RECV).word(h).call(ep).map_err(|_| EIO)?;
         if r.label() != 0 {
             return Err(ECONNRESET);
         }
@@ -533,9 +567,10 @@ pub fn write(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
+    let ep = s.ep;
     let mut sent = 0usize;
     for chunk in data.chunks(net::MAX_BYTES) {
-        let r = ipc::Message::new(net::TCP_SEND).word(h).bytes(chunk).call(NETD).map_err(|_| EIO)?;
+        let r = ipc::Message::new(net::TCP_SEND).word(h).bytes(chunk).call(ep).map_err(|_| EIO)?;
         if r.label() != 0 {
             return Err(EPIPE);
         }
@@ -608,7 +643,7 @@ fn shutdown(t: &mut Task, fd: u64) -> Result<i64, i64> {
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     if let SockState::Connected(h) = s.state {
-        let _ = ipc::Message::new(net::TCP_SHUTDOWN).word(h).call(NETD);
+        let _ = ipc::Message::new(net::TCP_SHUTDOWN).word(h).call(s.ep);
     }
     Ok(0)
 }
@@ -618,7 +653,7 @@ fn sockname(t: &mut Task, fd: u64, addr: u64, lenp: u64, peer: bool) -> Result<i
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     let (ip, port) = match (s.handle(), peer) {
         (Some(h), _) => {
-            let i = info(h).ok_or(ENOTCONN)?;
+            let i = info(s.ep, h).ok_or(ENOTCONN)?;
             if peer { (i[3] as u32, i[4] as u16) } else { (i[1] as u32, i[2] as u16) }
         }
         (None, true) => return Err(ENOTCONN),
@@ -785,7 +820,7 @@ pub fn socket_dup(t: &mut Task, si: usize) {
 }
 
 pub fn readable_bytes(t: &Task, si: usize) -> usize {
-    match t.sockets.get(si).and_then(|s| s.as_ref()).and_then(|s| s.handle()).and_then(info) {
+    match t.sockets.get(si).and_then(|s| s.as_ref()).and_then(|s| s.handle().and_then(|h| info(s.ep, h))) {
         Some(i) => i[5] as usize,
         None => 0,
     }
@@ -827,32 +862,43 @@ pub fn sock_parts(s: &Socket) -> (u8, u64, u16, u32) {
     }
 }
 
-pub fn sock_from(kind: u8, handle: u64, port: u16, refs: u32) -> Socket {
+pub fn sock_from(kind: u8, handle: u64, port: u16, refs: u32, ep: CapSlot) -> Socket {
     let state = match kind {
         1 => SockState::Bound(handle as u16),
         2 => SockState::Listening(handle),
         3 => SockState::Connected(handle),
         _ => SockState::Unbound,
     };
-    Socket { state, refs, bound_port: port }
+    Socket { state, refs, bound_port: port, ep }
+}
+
+/// The endpoint for a moved task's socket handles (its network's, as `handle_ep`).
+pub fn task_handle_ep(t: &Task) -> CapSlot {
+    handle_ep(t)
+}
+
+/// Whether a moved task's connections came along (they did when it has a network of its
+/// own: its interface's TCP table moved with it).
+pub fn connections_move(t: &Task) -> bool {
+    t.net != 0
 }
 
 /// Listen on `port` again, on the task's network here (its listener came with it).
-pub fn relisten(t: &Task, port: u16) -> Option<u64> {
-    let ep = netd_of(t);
-    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(8).call(ep).ok()?;
+pub fn relisten(t: &Task, port: u16, ep: CapSlot) -> Option<u64> {
+    let lep = netd_of(t);
+    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(8).call(lep).ok()?;
     if r.label() != 0 {
         return None;
     }
     let h = r.word(0);
-    subscribe(h);
+    subscribe(ep, h);
     Some(h)
 }
 
-/// `users` tasks share netd handle `h` (one is the default).
-pub fn share_handle(h: u64, users: u32) {
+/// `users` sockets share netd handle `h` on `ep` (one is the default).
+pub fn share_handle(ep: CapSlot, h: u64, users: u32) {
     if users > 1 {
-        HANDLE_REFS.lock().insert(h, users);
+        HANDLE_REFS.lock().insert((ep, h), users);
     }
 }
 

@@ -27,7 +27,7 @@ members = [
     "tools/xtask",
 ]
 # The web interface is a wasm32 cdylib with its own profile; xtask builds it by manifest path.
-exclude = ["ui"]
+exclude = ["ui", "third_party/smoltcp"]
 # `cargo build` at the root only builds the host tool. Kernel and user packages are
 # built by xtask for x86_64-unknown-none.
 default-members = ["tools/xtask"]
@@ -66,3 +66,8 @@ opt-level = 2
 debug = true
 lto = "thin"
 codegen-units = 4
+
+# smoltcp with TCP socket snapshots (One-machine W5: connections survive a move);
+# third_party/smoltcp/PRISMOS.md says what changed.
+[patch.crates-io]
+smoltcp = { path = "third_party/smoltcp" }

@@ -579,8 +579,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
     let mut built: Vec<(usize, Vec<CapSlot>)> = Vec::new();
     let mut pair_map: Vec<(usize, usize)> = Vec::new();
     let mut pipe_map: Vec<(usize, usize)> = Vec::new();
-    // Listening handles: (old handle, new handle, sockets sharing it).
-    let mut handles: Vec<(u64, u64, u32)> = Vec::new();
+    // Handles as rebuilt here: (old handle, new handle, its endpoint, sockets sharing it).
+    let mut handles: Vec<(u64, u64, CapSlot, u32)> = Vec::new();
     let result = (|| {
         pair_map = local::restore_all(pair_states);
         for (old, buf, refs) in pipe_states {
@@ -756,25 +756,31 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 zombies,
                 exe,
             };
-            // Listeners listen again here (once per shared handle); connections are reset.
+            // With a network of its own, its interface's TCP table came along (netd
+            // VIF_IMPORT): the same handles, connections included; they only need our
+            // subscription again. Otherwise listeners listen again here and connections are
+            // reset. A handle shared by several sockets (fork) shares one endpoint.
+            let moved = net::connections_move(&t);
             for s in socks {
-                let sock = s.map(|(kind, h, port, refs)| match kind {
-                    2 => {
-                        let new = match handles.iter_mut().find(|(o, _, _)| *o == h) {
-                            Some(e) => {
-                                e.2 += 1;
-                                e.1
-                            }
-                            None => {
-                                let n = net::relisten(&t, port).unwrap_or(net::DEAD_HANDLE);
-                                handles.push((h, n, 1));
-                                n
-                            }
-                        };
-                        net::sock_from(2, new, port, refs)
+                let sock = s.map(|(kind, h, port, refs)| {
+                    if kind != 2 && kind != 3 {
+                        return net::sock_from(kind, h, port, refs, 0);
                     }
-                    3 => net::sock_from(3, net::DEAD_HANDLE, port, refs),
-                    k => net::sock_from(k, h, port, refs),
+                    if let Some(e) = handles.iter_mut().find(|e| e.0 == h) {
+                        e.3 += 1;
+                        return net::sock_from(kind, e.1, port, refs, e.2);
+                    }
+                    let ep = net::task_handle_ep(&t);
+                    let new = if moved {
+                        net::subscribe(ep, h);
+                        h
+                    } else if kind == 2 {
+                        net::relisten(&t, port, ep).unwrap_or(net::DEAD_HANDLE)
+                    } else {
+                        net::DEAD_HANDLE
+                    };
+                    handles.push((h, new, ep, 1));
+                    net::sock_from(kind, new, port, refs, ep)
                 });
                 t.sockets.push(sock);
             }
@@ -798,9 +804,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
         }
         return Err(e);
     }
-    for (_, new, users) in &handles {
+    for (_, new, ep, users) in &handles {
         if *new != net::DEAD_HANDLE {
-            net::share_handle(*new, *users);
+            net::share_handle(*ep, *new, *users);
         }
     }
     // Start them all; each thread enters its syscall again.

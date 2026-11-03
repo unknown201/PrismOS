@@ -552,6 +552,10 @@ pub mod net {
     pub const VIF_UP: u64 = 31;
     pub const VIF_DHCP: u64 = 0;
     pub const VIF_STATIC: u64 = 1;
+    /// With a mode: the interface starts paused (VIF_PAUSE to start it): a workload
+    /// arriving with connections gets its TCP table (VIF_IMPORT) before the interface
+    /// answers anything, so no segment of theirs meets an empty table and a reset.
+    pub const VIF_PAUSED: u64 = 0x100;
     /// Request (badge 0): data[0] = vif id. The last user gone, its sockets are closed and
     /// the interface removed.
     pub const VIF_DOWN: u64 = 32;
@@ -560,6 +564,14 @@ pub mod net {
     /// Request (badge 0): data[0] = vif id, data[1] = 1 pause / 0 resume. A paused interface
     /// neither receives nor answers (its workload is moving to another node).
     pub const VIF_PAUSE: u64 = 34;
+    /// Request (badge 0): data[0] = vif id. Reply label 0: data[0] = bytes, cap = a Frame
+    /// holding the interface's TCP table (listeners, backlog, connections with their state)
+    /// for VIF_IMPORT on another node (W5: connections survive a move).
+    pub const VIF_EXPORT: u64 = 35;
+    /// Request (badge 0): data[0] = vif id, data[1] = bytes, cap = the Frame from VIF_EXPORT.
+    /// Its table replaces the interface's: the same handles, the connections carried on.
+    /// Reply label 0: data[0] = connections restored.
+    pub const VIF_IMPORT: u64 = 36;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with

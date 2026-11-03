@@ -124,6 +124,8 @@ struct Transfer {
     services: Vec<String>,
     /// Its interface's address on the source (ip, prefix, gateway), zeros without one.
     address: (u64, u64, u64),
+    /// The last bytes of the blob are its interface's TCP table (netd VIF_EXPORT), this many.
+    net_len: usize,
     label: String,
     reason: String,
     console_ref: String,
@@ -647,12 +649,17 @@ fn vif_up(spec: &str) -> Result<(u64, CapSlot), String> {
 /// `vif_up` with the address it had on the node it comes from (ip, prefix, gateway), for a
 /// DHCP interface: it answers there at once while the lease is renewed.
 fn vif_up_at(spec: &str, at: (u64, u64, u64)) -> Result<(u64, CapSlot), String> {
+    vif_up_with(spec, at, 0)
+}
+
+/// `vif_up_at` with extra mode flags (`net::VIF_PAUSED`).
+fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64) -> Result<(u64, CapSlot), String> {
     let mut f = spec.splitn(3, ';');
     let (name, mac, mode) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("dhcp"));
     let mac = u64::from_str_radix(mac, 16).map_err(|_| alloc::format!("{name}: bad MAC {mac}"))?;
     let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
     let (ip, prefix, gw) = if kind == net::VIF_DHCP { at } else { (ip, prefix, gw) };
-    let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind).word(ip).word(prefix).word(gw).bytes(name.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
+    let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind | flags).word(ip).word(prefix).word(gw).bytes(name.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
     match (r.label(), r.caps().first()) {
         (0, Some(&c)) => Ok((r.word(0), c)),
         _ => {
@@ -1008,7 +1015,8 @@ fn serve(ep: CapSlot) -> ! {
             procd::MIGRATE_BEGIN => {
                 let total = msg.word(0) as usize;
                 let address = (msg.word(1), msg.word(2), msg.word(3));
-                let n = msg.bytes_at(4, &mut scratch);
+                let net_len = msg.word(4) as usize;
+                let n = msg.bytes_at(5, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (label, reason, console_ref, prio, mov, services, history) = (
                     field(&mut f).to_string(),
@@ -1020,7 +1028,7 @@ fn serve(ep: CapSlot) -> ! {
                     field(&mut f).to_string(),
                 );
                 let services: Vec<String> = services.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
-                match begin_transfer(total, label, reason, console_ref, prio.parse().unwrap_or(8), mov != "0", history, services, address) {
+                match begin_transfer(total, label, reason, console_ref, prio.parse().unwrap_or(8), mov != "0", history, services, address, net_len) {
                     Ok(id) => ipc::Message::new(0).word(id),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -1084,8 +1092,8 @@ fn serve(ep: CapSlot) -> ! {
 // --- migration: receiving side ------------------------------------------------------------------
 
 #[allow(clippy::too_many_arguments)]
-fn begin_transfer(total: usize, label: String, reason: String, console_ref: String, priority: u64, movable: bool, history: String, services: Vec<String>, address: (u64, u64, u64)) -> Result<u64, String> {
-    if total == 0 || total > 48 << 20 {
+fn begin_transfer(total: usize, label: String, reason: String, console_ref: String, priority: u64, movable: bool, history: String, services: Vec<String>, address: (u64, u64, u64), net_len: usize) -> Result<u64, String> {
+    if total == 0 || total > 48 << 20 || net_len >= total {
         return Err(alloc::format!("blob size {total} out of range"));
     }
     let pages = (total as u64).div_ceil(4096);
@@ -1097,6 +1105,7 @@ fn begin_transfer(total: usize, label: String, reason: String, console_ref: Stri
         id,
         services,
         address,
+        net_len,
         label,
         reason,
         console_ref,
@@ -1125,7 +1134,20 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         let (con, owned) = console_cap(&tr.console_ref, &node).ok_or_else(|| alloc::format!("console {} not found", tr.console_ref))?;
         // Its network: the same interface (MAC and address) brought up here.
         let vif = match tr.services.iter().find_map(|s| s.strip_prefix("vif=")) {
-            Some(spec) => Some(vif_up_at(spec, tr.address)?),
+            Some(spec) => {
+                // Its connections, at the handles it holds (W5), before the interface answers
+                // anything (a segment meeting an empty table would get a reset).
+                let carried = tr.net_len > 0;
+                let v = vif_up_with(spec, tr.address, if carried { net::VIF_PAUSED } else { 0 })?;
+                if carried {
+                    if let Err(e) = import_connections(v.0, &tr) {
+                        vif_down(v);
+                        return Err(e);
+                    }
+                    let _ = ipc::Message::new(net::VIF_PAUSE).word(v.0).word(0).call(NET);
+                }
+                Some(v)
+            }
             None => None,
         };
         let net = match vif {
@@ -1140,7 +1162,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
                 let frame = cap::copy(0, tr.blob_cap, 0, Rights::ALL).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
-                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word(tr.total as u64).word(flags).cap(frame).cap(con);
+                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).cap(frame).cap(con);
                 if net != 0 {
                     m = m.cap(net);
                 }
@@ -1155,7 +1177,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             let process = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
             let _ = thread::process_set_name(process, tr.label.split('/').next_back().unwrap_or("moved"));
             // SAFETY: blob_va maps `total` bytes filled by MIGRATE_CHUNK.
-            let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total) };
+            let blob = unsafe { core::slice::from_raw_parts(tr.blob_va as *const u8, tr.total - tr.net_len) };
             // Its services are this node's: every slot they occupy is filled here, not
             // recreated from the blob (the boot image too: it is not copied across).
             let grants = service_grants(&tr.services, con, net);
@@ -1223,6 +1245,47 @@ fn end_transfer(id: u64) -> Result<u64, String> {
 }
 
 // --- migration: sending side and the mover ------------------------------------------------------
+
+/// netd's TCP table of interface `id` (VIF_EXPORT), as bytes.
+fn export_connections(id: u64) -> Result<Vec<u8>, String> {
+    let r = ipc::Message::new(net::VIF_EXPORT).word(id).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
+    let (len, frame) = match (r.label(), r.caps().first()) {
+        (0, Some(&f)) => (r.word(0) as usize, f),
+        _ => return Err(String::from("netd: no TCP table for the interface")),
+    };
+    let pages = (len as u64).div_ceil(4096).max(1);
+    let out = match mem::map_frame(frame, pages, Rights::READ) {
+        Ok(va) => {
+            // SAFETY: pages read-only pages mapped at va holding len bytes.
+            let v = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
+            let _ = mem::unmap_from(0, va, pages);
+            Ok(v)
+        }
+        Err(e) => Err(alloc::format!("map TCP table: {e:?}")),
+    };
+    let _ = cap::delete(frame);
+    out
+}
+
+/// Give interface `id` the TCP table at the end of transfer `tr` (VIF_IMPORT).
+fn import_connections(id: u64, tr: &Transfer) -> Result<(), String> {
+    let pages = (tr.net_len as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("TCP table frame: {e:?}"))?;
+    // SAFETY: blob_va maps `total` bytes; the TCP table is its last net_len; the frame was
+    // just mapped with room for it.
+    unsafe { core::ptr::copy_nonoverlapping((tr.blob_va as usize + tr.total - tr.net_len) as *const u8, va as *mut u8, tr.net_len) };
+    let _ = mem::unmap_from(0, va, pages);
+    let r = ipc::Message::new(net::VIF_IMPORT).word(id).word(tr.net_len as u64).cap(frame).call(NET);
+    let _ = cap::delete(frame);
+    match r {
+        Ok(r) if r.label() == 0 => {
+            dprintln!("procd: {} connection(s) came along", r.word(0));
+            Ok(())
+        }
+        Ok(r) => Err(remote_error(&r, "netd: TCP table")),
+        Err(e) => Err(alloc::format!("netd: {e:?}")),
+    }
+}
 
 /// How long a source waits to learn whether the destination imported a process.
 const IMPORT_WAIT_MS: u64 = 30_000;
@@ -1296,7 +1359,20 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             }
         };
         // SAFETY: `pages` pages mapped at buf_va hold the blob's n bytes.
-        let blob = unsafe { core::slice::from_raw_parts(buf_va as *const u8, n) };
+        let proc_blob = unsafe { core::slice::from_raw_parts(buf_va as *const u8, n) };
+        // Its interface's TCP table goes with it (W5: connections survive the move).
+        let net_blob = match vif {
+            Some((id, _)) => export_connections(id)?,
+            None => Vec::new(),
+        };
+        let combined: Vec<u8>;
+        let (blob, net_len) = if net_blob.is_empty() {
+            (proc_blob, 0)
+        } else {
+            combined = [proc_blob, &net_blob[..]].concat();
+            (&combined[..], net_blob.len())
+        };
+        let n = blob.len();
 
         let target = alloc::format!("procd@{node}");
         let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
@@ -1311,6 +1387,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
                 .word(address.0)
                 .word(address.1)
                 .word(address.2)
+                .word(net_len as u64)
                 .bytes(meta.as_bytes())
                 .call(ep)
                 .map_err(|e| alloc::format!("{e:?}"))?;
