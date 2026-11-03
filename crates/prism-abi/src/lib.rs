@@ -108,6 +108,9 @@ pub enum Syscall {
     /// message at its next return to user mode (signal delivery to a thread that is not
     /// in a syscall). The flag is cleared by any supervisor reply.
     ForeignInterrupt = 72,
+    /// () -> Unix milliseconds (the CMOS clock read at boot plus the uptime since); 0 when
+    /// the machine has no usable clock.
+    WallMs = 73,
 
     // IPC
     /// () -> Endpoint cap
@@ -183,6 +186,7 @@ impl Syscall {
             70 => Reboot,
             71 => ForeignResume,
             72 => ForeignInterrupt,
+            73 => WallMs,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -823,6 +827,29 @@ pub mod store {
     /// sends it by hand. A blank pool is formatted encrypted when the first message carries
     /// a secret. Reply 0 = serving; 13 = still locked (wrong secret).
     pub const UNLOCK: u64 = 34;
+
+    // Replication (CasFS C7): a node travels between stores as its chunk list; only the
+    // chunks the other store lacks travel as bytes (chunk ids are content digests).
+    /// Request: data[0] = node, data[1] = first entry. Reply: data[0] = entries, data[1] = 1
+    /// when the content is inline (read it instead); bytes = CHUNK_ENTRY-byte entries
+    /// (digest, then raw length u32 LE) from the first, as many as fit.
+    pub const CHUNKS: u64 = 40;
+    /// Request: data[0] = offset, data[1] = most bytes, bytes = chunk digest. Reply bytes.
+    pub const CHUNK_READ: u64 = 41;
+    /// Request bytes: digests. Reply bytes: one per digest, 1 = this store lacks it.
+    pub const SYNC_NEED: u64 = 42;
+    /// A chunk arriving in pieces. Request: data[0] = slot (0 = a new one), data[1] = the
+    /// chunk's length, data[2] = offset, bytes = piece. Reply data[0] = slot.
+    pub const SYNC_CHUNK: u64 = 43;
+    /// Request: data[0] = slot, bytes = the digest it must have. The store keeps it.
+    pub const SYNC_CHUNK_END: u64 = 44;
+    /// A chunk list arriving in pieces. Request: data[0] = slot (0 = new), bytes = entries.
+    /// Reply data[0] = slot.
+    pub const SYNC_LIST: u64 = 45;
+    /// Request: data[0] = node, data[1] = list slot, bytes = the content's digest. The list
+    /// becomes the node's content; the previous one is kept as a version.
+    pub const SYNC_SET: u64 = 46;
+    pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).
     pub const TICK: u64 = 0x7f00;

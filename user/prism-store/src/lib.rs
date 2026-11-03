@@ -116,6 +116,9 @@ fn err(r: &ipc::Reply) -> Error {
     Error { errno: r.label(), msg: String::from_utf8_lossy(&b[..n]).into_owned() }
 }
 
+/// A node's content as (chunk digest, length) in order.
+pub type ChunkList = Vec<([u8; 32], u32)>;
+
 fn bytes(r: &ipc::Reply, at: usize) -> Vec<u8> {
     let mut b = alloc::vec![0u8; prism_abi::IPC_DATA_BYTES];
     let n = r.bytes_at(at, &mut b);
@@ -422,6 +425,86 @@ impl Store {
 
     pub fn restore(&self, id: u64, seq: u64) -> R<()> {
         self.call(ipc::Message::new(s::RESTORE).word(id).word(seq)).map(|_| ())
+    }
+
+    // --- replication (CasFS C7) --------------------------------------------------------------
+
+
+    /// A node's content as (chunk digest, length); `None` when it is inline (read it).
+    pub fn chunks(&self, id: u64) -> R<Option<ChunkList>> {
+        let mut out = Vec::new();
+        loop {
+            let r = self.call(ipc::Message::new(s::CHUNKS).word(id).word(out.len() as u64))?;
+            if r.word(1) == 1 {
+                return Ok(None);
+            }
+            let total = r.word(0) as usize;
+            let b = bytes(&r, 2);
+            for e in b.as_chunks::<{ s::CHUNK_ENTRY }>().0 {
+                out.push((e[..32].try_into().unwrap(), u32::from_le_bytes(e[32..36].try_into().unwrap())));
+            }
+            if out.len() >= total || b.is_empty() {
+                return Ok(Some(out));
+            }
+        }
+    }
+
+    /// A chunk's bytes (`len` of them).
+    pub fn chunk_read(&self, digest: &[u8; 32], len: u32) -> R<Vec<u8>> {
+        let mut out = Vec::with_capacity(len as usize);
+        while out.len() < len as usize {
+            let r = self.call(ipc::Message::new(s::CHUNK_READ).word(out.len() as u64).word((len as usize - out.len()) as u64).bytes(digest))?;
+            let b = bytes(&r, 0);
+            if b.is_empty() {
+                break;
+            }
+            out.extend_from_slice(&b);
+        }
+        Ok(out)
+    }
+
+    /// Which of `digests` this store lacks.
+    pub fn sync_need(&self, digests: &[[u8; 32]]) -> R<Vec<bool>> {
+        let mut out = Vec::new();
+        for batch in digests.chunks(s::room(0) / 32) {
+            let mut b = Vec::with_capacity(batch.len() * 32);
+            for d in batch {
+                b.extend_from_slice(d);
+            }
+            let r = self.call(ipc::Message::new(s::SYNC_NEED).bytes(&b))?;
+            out.extend(bytes(&r, 0).iter().map(|&x| x != 0));
+        }
+        Ok(out)
+    }
+
+    /// Hand this store a chunk (it checks the digest).
+    pub fn sync_chunk(&self, digest: &[u8; 32], data: &[u8]) -> R<()> {
+        let mut slot = 0;
+        let mut off = 0;
+        loop {
+            let end = (off + s::room(3)).min(data.len());
+            let r = self.call(ipc::Message::new(s::SYNC_CHUNK).word(slot).word(data.len() as u64).word(off as u64).bytes(&data[off..end]))?;
+            slot = r.word(0);
+            off = end;
+            if off >= data.len() {
+                break;
+            }
+        }
+        self.call(ipc::Message::new(s::SYNC_CHUNK_END).word(slot).bytes(digest)).map(|_| ())
+    }
+
+    /// Make `list` (chunks this store holds) node `id`'s content, whose digest is `digest`.
+    pub fn sync_set(&self, id: u64, list: &[([u8; 32], u32)], digest: &[u8; 32]) -> R<()> {
+        let mut slot = 0;
+        for batch in list.chunks((s::room(1) / s::CHUNK_ENTRY).max(1)) {
+            let mut b = Vec::with_capacity(batch.len() * s::CHUNK_ENTRY);
+            for (d, len) in batch {
+                b.extend_from_slice(d);
+                b.extend_from_slice(&len.to_le_bytes());
+            }
+            slot = self.call(ipc::Message::new(s::SYNC_LIST).word(slot).bytes(&b))?.word(0);
+        }
+        self.call(ipc::Message::new(s::SYNC_SET).word(id).word(slot).bytes(digest)).map(|_| ())
     }
 
     pub fn digest(&self, id: u64) -> R<[u8; 32]> {

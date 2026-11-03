@@ -17,3 +17,4 @@ prism-abi.workspace = true
 prism-store.workspace = true
 prism-casfs = { path = "../../crates/prism-casfs" }
 blake3 = { version = "1", default-features = false }
+spin.workspace = true

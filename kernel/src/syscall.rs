@@ -110,6 +110,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
         Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),
+        Syscall::WallMs => ok(crate::arch::x86_64::rtc::wall_ms()),
         Syscall::SysInfo => {
             f.rdx = sched::runq_depth();
             ok(sched::idle_us())

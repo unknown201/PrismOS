@@ -272,12 +272,23 @@ fn set_last_try(name: &str, now: u64) {
     }
 }
 
+/// The row of workload `name` to write: the original, or its backup copy while the
+/// original's node is gone (the copy follows the original by replication; writing both
+/// would make them differ).
+fn row_ids(s: &Cluster, name: &str) -> Vec<u64> {
+    let originals = s.find(&alloc::format!("workload:{name} -backup-copy")).unwrap_or_default();
+    if !originals.is_empty() {
+        return originals;
+    }
+    s.find(&alloc::format!("workload:{name} backup-copy")).unwrap_or_default()
+}
+
 /// A workload's instance moved (live): its row names the new one.
 pub fn moved(label: &str, from: &str, pid: u64, to: &str, new_pid: u64, pause_ms: u64) {
     let name = label.split('/').next().unwrap_or(label);
     let s = store();
     let now = sys::uptime_ms();
-    for id in s.find(&alloc::format!("workload:{name}")).unwrap_or_default() {
+    for id in row_ids(&s, name) {
         if attr(&s, id, "instance") == alloc::format!("{from} {pid}") {
             let _ = s.set_attr(id, "instance", alloc::format!("{to} {new_pid}").as_bytes());
             note(&s, id, &alloc::format!("{} s: moved from {from} to {to} ({pause_ms} ms pause)", now / 1000));
@@ -446,7 +457,7 @@ fn report_addresses() {
             continue;
         }
         let s = store();
-        let ids = s.find(&alloc::format!("workload:{name}")).unwrap_or_default();
+        let ids = row_ids(&s, &name);
         for id in &ids {
             let _ = s.set_attr(*id, "address", addr.as_bytes());
         }

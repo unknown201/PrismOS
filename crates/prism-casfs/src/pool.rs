@@ -323,6 +323,9 @@ pub struct Pool {
     tag_names: BTreeMap<u32, String>,
     /// The pool key of an encrypted pool.
     key: Option<PoolKey>,
+    /// Chunks received from another node (`stage_chunk`), each holding a reference until
+    /// `set_chunks` puts them in a node (or `release_staged`).
+    staged: Vec<u64>,
 }
 
 fn split_path(path: &str) -> Result<Vec<&str>> {
@@ -338,6 +341,12 @@ fn split_path(path: &str) -> Result<Vec<&str>> {
     }
     Ok(parts)
 }
+
+/// A node's content as (chunk digest, raw length) in order.
+pub type ChunkList = Vec<([u8; 32], u32)>;
+
+/// Versions kept of a replicated node that has no history tag (the losing side of a sync).
+const REPLICA_HISTORY: u64 = 4;
 
 fn history_depth(tags: &[String]) -> Option<(u64, bool)> {
     for t in tags {
@@ -447,6 +456,7 @@ impl Pool {
             ilog_writes: 0,
             cleaned: (0, 0),
             chunk_cache: None,
+            staged: Vec::new(),
             tag_names: BTreeMap::new(),
             key: None,
         }
@@ -1284,11 +1294,18 @@ impl Pool {
     /// The previous content of a node: kept as history if the node is tagged for it, else
     /// released.
     fn retire(&mut self, node: u64, old: u64, writer: u32) -> Result<()> {
+        self.retire_keeping(node, old, writer, false)
+    }
+
+    /// `retire`; with `keep` the old content becomes a version even without a history tag
+    /// (a replica's losing side: nothing is lost).
+    fn retire_keeping(&mut self, node: u64, old: u64, writer: u32, keep: bool) -> Result<()> {
         if old == 0 {
             return Ok(());
         }
         let tags = self.node_tags(node)?;
-        let Some((depth, budget)) = history_depth(&tags) else { return self.unref_object(old) };
+        let depth = history_depth(&tags).or(keep.then_some((REPLICA_HISTORY, false)));
+        let Some((depth, budget)) = depth else { return self.unref_object(old) };
         let size = self.get_obj(old)?.size;
         let seq = self.next(CTR_HISTORY);
         let rec = Enc::new().u64(old).u64(size).u64(self.now).u32(writer).done();
@@ -2331,6 +2348,101 @@ impl Pool {
         self.retire(id, old, owner)?;
         self.changed(Op::Restore { node: id, seq });
         self.durable(Trigger::Explicit)
+    }
+
+    // -----------------------------------------------------------------------------------
+    // Replication (C7): a node's content travels as its chunk list; only the chunks the
+    // other pool lacks travel as bytes. Chunk ids are content digests, so they are the same
+    // in every pool of the machine.
+
+    /// A node's content as (chunk digest, raw length) in order; `None` when it is stored
+    /// inline (small: send its bytes).
+    pub fn chunk_digests(&mut self, id: u64) -> Result<Option<ChunkList>> {
+        self.materialize(id)?;
+        let n = self.live_node(id)?;
+        if n.object == 0 {
+            return Ok(Some(Vec::new()));
+        }
+        if self.get_obj(n.object)?.inline {
+            return Ok(None);
+        }
+        let mut out = Vec::new();
+        for (c, len) in self.chunk_list(n.object)? {
+            out.push((self.get_chunk(c)?.digest, len));
+        }
+        Ok(Some(out))
+    }
+
+    pub fn has_chunk(&mut self, digest: &[u8; 32]) -> Result<bool> {
+        Ok(self.tree.get(&ks(keys::CHUNKDIGEST, digest))?.is_some())
+    }
+
+    /// A chunk's bytes by its digest (the last one read is kept: a replica reads a chunk in
+    /// many small pieces).
+    pub fn chunk_bytes(&mut self, digest: &[u8; 32]) -> Result<Rc<Vec<u8>>> {
+        let v = self.tree.get(&ks(keys::CHUNKDIGEST, digest))?.ok_or(Error::NotFound)?;
+        self.read_chunk(get_u64(&v, 0))
+    }
+
+    /// Stores a chunk that came from another pool (its digest is checked by the caller's
+    /// promise only: `set_chunks` checks the whole content against the object digest).
+    pub fn stage_chunk(&mut self, raw: &[u8]) -> Result<[u8; 32]> {
+        let digest = *blake3::hash(raw).as_bytes();
+        let c = self.put_chunk(raw)?;
+        self.staged.push(c);
+        Ok(digest)
+    }
+
+    /// Drops the references staged chunks hold (an abandoned transfer).
+    pub fn release_staged(&mut self) -> Result<()> {
+        for c in core::mem::take(&mut self.staged) {
+            self.unref_chunk(c)?;
+        }
+        Ok(())
+    }
+
+    /// Makes the chunks `list` (all in this pool) a node's content, `digest` being the
+    /// content's digest. The previous content becomes a version of the node (always: a
+    /// replica's losing side is kept). Commits: staged chunks are not in the intent log.
+    pub fn set_chunks(&mut self, id: u64, list: &[([u8; 32], u32)], digest: [u8; 32]) -> Result<()> {
+        self.materialize(id)?;
+        let mut n = self.live_node(id)?;
+        let mut refs: Vec<(u64, u32)> = Vec::with_capacity(list.len());
+        let mut size = 0u64;
+        for (d, len) in list {
+            let Some(v) = self.tree.get(&ks(keys::CHUNKDIGEST, d))? else {
+                for &(c, _) in &refs {
+                    self.unref_chunk(c)?;
+                }
+                return Err(Error::NotFound);
+            };
+            let c = get_u64(&v, 0);
+            if self.get_chunk(c)?.len != *len {
+                for &(c, _) in &refs {
+                    self.unref_chunk(c)?;
+                }
+                return Err(Error::Corrupt("chunk length differs"));
+            }
+            self.ref_chunk(c)?;
+            refs.push((c, *len));
+            size += *len as u64;
+        }
+        let o = if refs.is_empty() { 0 } else { self.object_from_chunks(&refs, size, Some(digest))? };
+        if o != 0 && o == n.object {
+            self.unref_object(o)?;
+        } else {
+            let old = n.object;
+            n.object = o;
+            n.modified = self.now;
+            n.changed = self.now;
+            self.put_node(id, &n)?;
+            let owner = n.owner;
+            self.retire_keeping(id, old, owner, true)?;
+        }
+        self.release_staged()?;
+        self.last_change.get_or_insert(self.now);
+        self.oldest_change.get_or_insert(self.now);
+        self.commit(Trigger::Explicit)
     }
 
     // -----------------------------------------------------------------------------------

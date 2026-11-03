@@ -650,3 +650,55 @@ fn pools_of_one_cluster_share_ciphertext() {
     assert_eq!(images[0][4096..4096 + 65536], images[1][4096..4096 + 65536]);
     assert!(!contains(&images[0], &data[..64]));
 }
+
+/// Replication (C7): a node travels as its chunk list; a changed file sends only the
+/// chunks the other pool lacks; the replaced content stays as a version.
+#[test]
+fn replica_by_chunks() {
+    let (ma, da) = devs();
+    let (mb, db) = devs();
+    let mut a = format(&ma, &da);
+    let mut b = format(&mb, &db);
+    let big = noise(4 << 20, 21);
+    let src = a.put_bytes(1, &["backup"], Some("/data/log.bin"), &big).unwrap();
+    let dst = b.put_bytes(1, &["backup-copy"], Some("/backups/a/data/log.bin"), b"").unwrap();
+
+    let sync = |a: &mut Pool, b: &mut Pool| -> usize {
+        let list = a.chunk_digests(src).unwrap().expect("chunked");
+        let mut sent = 0;
+        for (d, _) in &list {
+            if !b.has_chunk(d).unwrap() {
+                let bytes = a.chunk_bytes(d).unwrap().to_vec();
+                assert_eq!(b.stage_chunk(&bytes).unwrap(), *d);
+                sent += 1;
+            }
+        }
+        let digest = a.digest(src).unwrap();
+        b.set_chunks(dst, &list, digest).unwrap();
+        sent
+    };
+    let first = sync(&mut a, &mut b);
+    assert!(first > 100, "every chunk travels the first time ({first})");
+    assert_eq!(b.read_all(dst).unwrap(), big);
+    b.verify(dst).unwrap();
+
+    // Append: only the tail chunks differ.
+    let mut more = big.clone();
+    more.extend_from_slice(&noise(40 << 10, 5));
+    let h = a.open(src, w()).unwrap();
+    a.write(h, big.len() as u64, &more[big.len()..]).unwrap();
+    a.close(h).unwrap();
+    let second = sync(&mut a, &mut b);
+    assert!(second <= 4, "an append sends only the changed tail ({second} chunks)");
+    assert_eq!(b.read_all(dst).unwrap(), more);
+    // The copy's previous content is a version, though the copy has no history tag.
+    assert_eq!(b.history(dst).unwrap().len(), 1, "the first sync's content (an empty node has none)");
+
+    // Survives a remount (set_chunks commits).
+    drop(b);
+    let mut b = mount(&mb, &db);
+    assert_eq!(b.read_all(dst).unwrap(), more);
+    // A chunk the pool does not hold refuses the list.
+    let bad = [([9u8; 32], 100u32)];
+    assert!(b.set_chunks(dst, &bad, [0; 32]).is_err());
+}

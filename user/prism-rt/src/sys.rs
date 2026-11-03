@@ -138,6 +138,11 @@ pub fn uptime_us() -> u64 {
     syscall0(Syscall::UptimeUs) as u64
 }
 
+/// Unix milliseconds (the machine's clock), or 0 when it has none.
+pub fn wall_ms() -> u64 {
+    syscall0(Syscall::WallMs) as u64
+}
+
 /// (idle microseconds, run-queue depth) of this node.
 pub fn sys_info() -> (u64, u64) {
     let ret: i64;

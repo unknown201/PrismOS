@@ -53,8 +53,12 @@ const OWNER: u32 = 1;
 /// Bytes moved per pool call when filling a client frame.
 const PIECE: usize = 1 << 20;
 
+/// The machine's clock (Unix ms), or a fixed epoch plus the uptime where it has none.
 fn now_ms() -> u64 {
-    1_793_404_800_000 + sys::uptime_ms()
+    match sys::wall_ms() {
+        0 => 1_793_404_800_000 + sys::uptime_ms(),
+        w => w,
+    }
 }
 
 fn main(_arg: u64) {
@@ -90,10 +94,64 @@ fn main(_arg: u64) {
     serve(&mut pool, ep, msg);
 }
 
+/// Transfers into this store in progress (replication, C7): chunks arriving in pieces and
+/// chunk lists, by slot. A few at a time; the oldest goes when a new one needs room.
+struct SyncState {
+    next: u64,
+    chunks: Vec<(u64, Vec<u8>)>,
+    lists: Vec<(u64, prism_store::ChunkList)>,
+}
+
+impl SyncState {
+    /// The slot `id`, or a new one (a chunk buffer of `len` bytes, or a list) when 0.
+    fn slot(&mut self, id: u64, chunk: bool, len: usize) -> u64 {
+        if id != 0 && (if chunk { self.chunks.iter().any(|c| c.0 == id) } else { self.lists.iter().any(|l| l.0 == id) }) {
+            return id;
+        }
+        self.next += 1;
+        let id = self.next;
+        if chunk {
+            if self.chunks.len() >= 4 {
+                self.chunks.remove(0);
+            }
+            self.chunks.push((id, alloc::vec![0u8; len.min(8 << 20)]));
+        } else {
+            if self.lists.len() >= 4 {
+                self.lists.remove(0);
+            }
+            self.lists.push((id, Vec::new()));
+        }
+        id
+    }
+}
+
+static SYNC: spin::Mutex<SyncState> = spin::Mutex::new(SyncState { next: 0, chunks: Vec::new(), lists: Vec::new() });
+
+/// This store's clock for replicated writes (`repl.lc`): wall time where the machine has a
+/// clock, kept past every stamp seen from another node. Of two versions changed apart,
+/// the higher stamp is the newer one.
+static LCLOCK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn saw_clock(v: u64) {
+    LCLOCK.fetch_max(v, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// A write to a replicated node (an original or a copy) gets the next stamp: the machine's
+/// clock (Unix ms) when it is ahead of the stamps seen so far, else one past them (a hybrid
+/// logical clock): the newest write by wall time wins, and a stamp never goes backwards.
+fn stamp(pool: &mut Pool, node: u64) {
+    let replicated = pool.has_tag(node, "backup").unwrap_or(false) || pool.has_tag(node, "backup-copy").unwrap_or(false);
+    if replicated {
+        let wall = sys::wall_ms();
+        let next = |cur: u64| cur.saturating_add(1).max(wall);
+        let order = core::sync::atomic::Ordering::Relaxed;
+        let lc = next(LCLOCK.try_update(order, order, |cur| Some(next(cur))).unwrap_or(0));
+        let _ = pool.set_attr(node, "repl.lc", lc.to_string().as_bytes());
+    }
+}
+
 /// Seconds between backup passes.
 const BACKUP_EVERY_MS: u64 = 10_000;
-/// Bytes copied per read from this store during a backup.
-const BACKUP_PIECE: usize = 64 << 10;
 
 /// Opt-in backups (One-machine proposal Section 3.4): every node here tagged `backup` gets a
 /// copy in another node's store, made again whenever its content changes. The copy carries
@@ -114,6 +172,77 @@ extern "C" fn backup_thread(ep: u64) -> ! {
     }
 }
 
+/// What a copy must match: the content and the attributes (workload rows keep their state
+/// in attributes), less the replication's own bookkeeping (`backup.*`, `repl.*`).
+/// A node's attributes as (key, value).
+type Attrs = Vec<(String, Vec<u8>)>;
+
+fn fingerprint(st: prism_store::Store, id: u64) -> Result<(String, Attrs), String> {
+    let attrs: Attrs = st.attrs(id).map_err(|e| e.msg)?.into_iter().filter(|(k, _)| !k.starts_with("backup.") && !k.starts_with("repl.")).collect();
+    let mut fp = 0xcbf2_9ce4_8422_2325u64;
+    for (k, v) in &attrs {
+        for &b in k.as_bytes().iter().chain([0u8].iter()).chain(v.iter()).chain([0u8].iter()) {
+            fp = (fp ^ b as u64).wrapping_mul(0x100_0000_01b3);
+        }
+    }
+    Ok((alloc::format!("{}.{fp:016x}", hex(&st.digest(id).map_err(|e| e.msg)?)), attrs))
+}
+
+fn attr_text(st: prism_store::Store, id: u64, key: &str) -> Option<String> {
+    st.get_attr(id, key).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned())
+}
+
+/// Copy node `from` (in `src`) onto node `to` (in `dst`): the chunks `dst` lacks, then the
+/// chunk list (small, inline content goes as bytes), then the attributes. Returns the bytes
+/// that travelled.
+fn transfer(src: prism_store::Store, from: u64, dst: prism_store::Store, to: u64, attrs: &[(String, Vec<u8>)]) -> Result<u64, String> {
+    let mut sent = 0u64;
+    match src.chunks(from).map_err(|e| e.msg)? {
+        Some(list) => {
+            let digests: Vec<[u8; 32]> = list.iter().map(|(d, _)| *d).collect();
+            let need = dst.sync_need(&digests).map_err(|e| e.msg)?;
+            for ((d, len), missing) in list.iter().zip(need) {
+                if missing {
+                    let data = src.chunk_read(d, *len).map_err(|e| e.msg)?;
+                    dst.sync_chunk(d, &data).map_err(|e| e.msg)?;
+                    sent += data.len() as u64;
+                }
+            }
+            let digest = src.digest(from).map_err(|e| e.msg)?;
+            dst.sync_set(to, &list, &digest).map_err(|e| e.msg)?;
+        }
+        None => {
+            // Inline (a few KiB at most): as one chunk, so the other side keeps the version
+            // it replaces as it does for chunked content.
+            let data = src.read_all(from).map_err(|e| e.msg)?;
+            let digest = *blake3::hash(&data).as_bytes();
+            let list = if data.is_empty() { Vec::new() } else { alloc::vec![(digest, data.len() as u32)] };
+            if !data.is_empty() && dst.sync_need(&[digest]).map_err(|e| e.msg)?.first() == Some(&true) {
+                dst.sync_chunk(&digest, &data).map_err(|e| e.msg)?;
+                sent += data.len() as u64;
+            }
+            dst.sync_set(to, &list, &digest).map_err(|e| e.msg)?;
+        }
+    }
+    for (k, v) in attrs {
+        if k.len() + v.len() + 2 <= s::MAX_BYTES {
+            dst.set_attr(to, k, v).map_err(|e| e.msg)?;
+        }
+    }
+    // Attributes the source no longer has go too (the bookkeeping stays).
+    for (k, _) in dst.attrs(to).map_err(|e| e.msg)? {
+        if !k.starts_with("backup.") && !k.starts_with("repl.") && !attrs.iter().any(|(a, _)| *a == k) {
+            dst.del_attr(to, &k).map_err(|e| e.msg)?;
+        }
+    }
+    Ok(sent)
+}
+
+/// One pass over this store's opted-in nodes (CasFS C7). Each `backup` node has a copy on
+/// another node; a pass brings the side that changed since the last sync to the other.
+/// The copy can change too: while this node was gone, writes to the path went to it. When
+/// both changed, the higher Lamport stamp (`repl.lc`) is the newer version and wins; the
+/// other is kept as a version of the node (`store history`), so nothing is lost.
 fn backup_pass(c: &prism_store::Cluster) -> Result<(), String> {
     let peers = c.peers();
     if peers.is_empty() {
@@ -122,83 +251,86 @@ fn backup_pass(c: &prism_store::Cluster) -> Result<(), String> {
     let (my_tag, my_name) = c.me();
     let local = c.local;
     for id in local.find("backup -backup-copy").map_err(|e| e.msg)? {
-        let st = local.stat(id).map_err(|e| e.msg)?;
-        // What the copy must match: the content and the attributes (workload rows keep their
-        // state in attributes), less the backup's own bookkeeping.
-        let attrs: Vec<(String, Vec<u8>)> = local.attrs(id).map_err(|e| e.msg)?.into_iter().filter(|(k, _)| !k.starts_with("backup.")).collect();
-        let mut fp = 0xcbf2_9ce4_8422_2325u64;
-        for (k, v) in &attrs {
-            for &b in k.as_bytes().iter().chain([0u8].iter()).chain(v.iter()).chain([0u8].iter()) {
-                fp = (fp ^ b as u64).wrapping_mul(0x100_0000_01b3);
-            }
-        }
-        let digest = alloc::format!("{}.{fp:016x}", hex(&local.digest(id).map_err(|e| e.msg)?));
-        let done = local.get_attr(id, "backup.digest").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
-        let at = local.get_attr(id, "backup.node").ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned());
-        let alive = at.as_ref().and_then(|n| peers.iter().find(|p| &p.1 == n));
-        if done.as_deref() == Some(digest.as_str()) && alive.is_some() {
-            continue;
-        }
-        let (_, peer_name, peer_cap) = alive.unwrap_or(&peers[0]).clone();
-        let peer = prism_store::Store(peer_cap);
-        let mark = alloc::format!("backup-of:{my_tag:04x}.{id}");
-        let alias = st.aliases.first().cloned();
-        let copy = match peer.find(&mark).map_err(|e| e.msg)?.first() {
-            Some(&n) => n,
-            None => {
-                let mut tags: Vec<String> = alloc::vec![String::from("backup-copy"), mark.clone()];
-                if let Some(a) = &alias
-                    && a.len() + 13 <= 128
-                {
-                    tags.push(alloc::format!("backup-alias:{a}"));
-                }
-                for t in &st.tags {
-                    if t != "backup" && t != "installed" && !s::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p)) && !t.starts_with("backup-") {
-                        tags.push(t.clone());
+        // One node's trouble does not hold up the others.
+        let r = (|| -> Result<(), String> {
+            let st = local.stat(id).map_err(|e| e.msg)?;
+            let (fp_here, attrs_here) = fingerprint(local, id)?;
+            let synced_here = attr_text(local, id, "backup.digest");
+            let at = attr_text(local, id, "backup.node");
+            let alive = at.as_ref().and_then(|n| peers.iter().find(|p| &p.1 == n));
+            let lc_here: u64 = attr_text(local, id, "repl.lc").and_then(|v| v.parse().ok()).unwrap_or(0);
+            saw_clock(lc_here);
+            let (_, peer_name, peer_cap) = alive.unwrap_or(&peers[0]).clone();
+            let peer = prism_store::Store(peer_cap);
+            let mark = alloc::format!("backup-of:{my_tag:04x}.{id}");
+            let alias = st.aliases.first().cloned();
+            let (copy, fresh) = match peer.find(&mark).map_err(|e| e.msg)?.first() {
+                Some(&n) => (n, false),
+                None => {
+                    let mut tags: Vec<String> = alloc::vec![String::from("backup-copy"), mark.clone()];
+                    if let Some(a) = &alias
+                        && a.len() + 13 <= 128
+                    {
+                        tags.push(alloc::format!("backup-alias:{a}"));
                     }
+                    for t in &st.tags {
+                        if t != "backup" && t != "installed" && !s::IDENTITY_PREFIXES.iter().any(|p| t.starts_with(p)) && !t.starts_with("backup-") {
+                            tags.push(t.clone());
+                        }
+                    }
+                    let refs: Vec<&str> = tags.iter().map(|t| t.as_str()).collect();
+                    let path = alias.as_ref().map(|a| alloc::format!("/backups/{my_name}{a}"));
+                    (peer.create(&refs, path.as_deref(), true).map_err(|e| e.msg)?, true)
                 }
-                let refs: Vec<&str> = tags.iter().map(|t| t.as_str()).collect();
-                let path = alias.as_ref().map(|a| alloc::format!("/backups/{my_name}{a}"));
-                peer.create(&refs, path.as_deref(), true).map_err(|e| e.msg)?
-            }
-        };
-        // Stream the content across in word-sized pieces (frames do not cross nodes).
-        let (h, _) = peer.open(copy, s::OPEN_WRITE | s::OPEN_TRUNC).map_err(|e| e.msg)?;
-        let mut buf = alloc::vec![0u8; BACKUP_PIECE];
-        let mut off = 0u64;
-        let r = loop {
-            let n = match local.read(prism_store::NODE | id, off, &mut buf) {
-                Ok(n) => n,
-                Err(e) => break Err(e.msg),
             };
-            if n == 0 {
-                break Ok(());
-            }
-            let mut sent = 0;
-            let mut fail = None;
-            for piece in buf[..n].chunks(s::MAX_BYTES) {
-                if let Err(e) = peer.write_small(h, off + sent as u64, piece) {
-                    fail = Some(e.msg);
-                    break;
+            // Which side changed since they last matched?
+            let here_changed = synced_here.as_deref() != Some(fp_here.as_str());
+            let (copy_changed, lc_there) = if fresh {
+                (false, 0)
+            } else {
+                let (fp_there, _) = fingerprint(peer, copy)?;
+                let synced_there = attr_text(peer, copy, "backup.synced");
+                let lc: u64 = attr_text(peer, copy, "repl.lc").and_then(|v| v.parse().ok()).unwrap_or(0);
+                saw_clock(lc);
+                // A copy from before C7 has no `backup.synced`: it only ever followed.
+                (synced_there.is_some_and(|s| s != fp_there), lc)
+            };
+            let pull = match (here_changed || fresh, copy_changed) {
+                (false, false) => return Ok(()),
+                (_, false) => false,
+                (false, true) => true,
+                (true, true) => {
+                    dprintln!(
+                        "casd: {} changed on both sides; the newer ({}) wins, the other is kept as a version",
+                        alias.as_deref().unwrap_or("a node"),
+                        if lc_there > lc_here { peer_name.as_str() } else { my_name.as_str() }
+                    );
+                    lc_there > lc_here
                 }
-                sent += piece.len();
+            };
+            let (sent, fp) = if pull {
+                let (_, attrs_there) = fingerprint(peer, copy)?;
+                let sent = transfer(peer, copy, local, id, &attrs_there)?;
+                (sent, fingerprint(local, id)?.0)
+            } else {
+                (transfer(local, id, peer, copy, &attrs_here)?, fp_here)
+            };
+            let lc = lc_here.max(lc_there).to_string();
+            local.set_attr(id, "backup.digest", fp.as_bytes()).map_err(|e| e.msg)?;
+            local.set_attr(id, "backup.node", peer_name.as_bytes()).map_err(|e| e.msg)?;
+            local.set_attr(id, "repl.lc", lc.as_bytes()).map_err(|e| e.msg)?;
+            peer.set_attr(copy, "backup.synced", fp.as_bytes()).map_err(|e| e.msg)?;
+            peer.set_attr(copy, "repl.lc", lc.as_bytes()).map_err(|e| e.msg)?;
+            if pull {
+                dprintln!("casd: {} updated from {peer_name} ({sent} bytes)", alias.as_deref().unwrap_or("a node"));
+            } else {
+                dprintln!("casd: backed up {} to {peer_name} ({sent} bytes sent)", alias.as_deref().unwrap_or("an unfiled node"));
             }
-            if let Some(e) = fail {
-                break Err(e);
-            }
-            off += n as u64;
-        };
-        let closed = peer.close(h).map_err(|e| e.msg);
-        r?;
-        closed?;
-        for (k, v) in &attrs {
-            if k.len() + v.len() + 2 <= s::MAX_BYTES {
-                peer.set_attr(copy, k, v).map_err(|e| e.msg)?;
-            }
+            Ok(())
+        })();
+        if let Err(e) = r {
+            dprintln!("casd: backup of #{id}: {e}");
         }
-        local.set_attr(id, "backup.digest", digest.as_bytes()).map_err(|e| e.msg)?;
-        local.set_attr(id, "backup.node", peer_name.as_bytes()).map_err(|e| e.msg)?;
-        dprintln!("casd: backed up {} ({} bytes) to {peer_name}", alias.as_deref().unwrap_or("an unfiled node"), off);
     }
     Ok(())
 }
@@ -389,6 +521,10 @@ fn parse(msg: &ipc::Reply) -> Req {
         s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED | s::UNLOCK => Some(0),
         s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
+        s::SYNC_NEED => Some(0),
+        s::CHUNK_READ | s::SYNC_SET => Some(2),
+        s::SYNC_CHUNK => Some(3),
+        s::SYNC_CHUNK_END | s::SYNC_LIST => Some(1),
         _ => None,
     };
     let mut data = Vec::new();
@@ -600,7 +736,10 @@ impl Server<'_> {
             s::CLOSE => {
                 let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
                 let (size, digest) = match self.pool.close(Handle(w[0])).map_err(errno)? {
-                    Some(r) => r,
+                    Some(r) => {
+                        stamp(self.pool, node);
+                        r
+                    }
                     None => match self.pool.stat(node) {
                         Ok(st) => (st.size, st.digest),
                         Err(_) => (0, None),
@@ -704,6 +843,80 @@ impl Server<'_> {
                 Ok(with_bytes(&[], b.into_bytes()))
             }
             s::RESTORE => self.pool.restore(w[0], w[1]).map(|_| Out::default()).map_err(errno),
+            s::CHUNKS => {
+                let first = w[1] as usize;
+                match self.pool.chunk_digests(w[0]).map_err(errno)? {
+                    None => Ok(with_bytes(&[0, 1], Vec::new())),
+                    Some(list) => {
+                        let fit = room(2) / s::CHUNK_ENTRY;
+                        let mut b = Vec::new();
+                        for (d, len) in list.iter().skip(first).take(fit) {
+                            b.extend_from_slice(d);
+                            b.extend_from_slice(&len.to_le_bytes());
+                        }
+                        Ok(with_bytes(&[list.len() as u64, 0], b))
+                    }
+                }
+            }
+            s::CHUNK_READ => {
+                let d: [u8; 32] = q.data.get(..32).and_then(|d| d.try_into().ok()).ok_or((EINVAL, String::from("digest")))?;
+                let all = self.pool.chunk_bytes(&d).map_err(errno)?;
+                let off = (w[0] as usize).min(all.len());
+                let end = (off + (w[1] as usize).min(room(0))).min(all.len());
+                Ok(with_bytes(&[], all[off..end].to_vec()))
+            }
+            s::SYNC_NEED => {
+                let mut out = Vec::new();
+                for d in q.data.as_chunks::<32>().0 {
+                    out.push(!self.pool.has_chunk(d).map_err(errno)? as u8);
+                }
+                Ok(with_bytes(&[], out))
+            }
+            s::SYNC_CHUNK => {
+                let mut st = SYNC.lock();
+                let slot = st.slot(w[0], true, w[1] as usize);
+                let buf = &mut st.chunks.iter_mut().find(|c| c.0 == slot).unwrap().1;
+                let off = w[2] as usize;
+                if off + q.data.len() > buf.len() {
+                    return fail(EINVAL, "chunk piece past its end");
+                }
+                buf[off..off + q.data.len()].copy_from_slice(&q.data);
+                Ok(words(&[slot]))
+            }
+            s::SYNC_CHUNK_END => {
+                let buf = {
+                    let mut st = SYNC.lock();
+                    let i = st.chunks.iter().position(|c| c.0 == w[0]).ok_or((ENOENT, String::from("no such chunk upload")))?;
+                    st.chunks.remove(i).1
+                };
+                if blake3::hash(&buf).as_bytes()[..] != q.data[..q.data.len().min(32)] {
+                    return fail(EIO, "chunk does not match its digest");
+                }
+                self.pool.stage_chunk(&buf).map_err(errno)?;
+                Ok(Out::default())
+            }
+            s::SYNC_LIST => {
+                let mut st = SYNC.lock();
+                let slot = st.slot(w[0], false, 0);
+                let list = &mut st.lists.iter_mut().find(|l| l.0 == slot).unwrap().1;
+                for e in q.data.as_chunks::<{ s::CHUNK_ENTRY }>().0 {
+                    list.push((e[..32].try_into().unwrap(), u32::from_le_bytes(e[32..36].try_into().unwrap())));
+                }
+                Ok(words(&[slot]))
+            }
+            s::SYNC_SET => {
+                let list = {
+                    let mut st = SYNC.lock();
+                    match st.lists.iter().position(|l| l.0 == w[1]) {
+                        Some(i) => st.lists.remove(i).1,
+                        None if w[1] == 0 => Vec::new(),
+                        None => return fail(ENOENT, "no such chunk list"),
+                    }
+                };
+                let d: [u8; 32] = q.data.get(..32).and_then(|d| d.try_into().ok()).ok_or((EINVAL, String::from("digest")))?;
+                self.pool.set_chunks(w[0], &list, d).map_err(errno)?;
+                Ok(Out::default())
+            }
             s::DIGEST => self.pool.digest(w[0]).map(|d| with_bytes(&[], d.to_vec())).map_err(errno),
             s::VERIFY => self.pool.verify(w[0]).map(|_| Out::default()).map_err(errno),
             s::INFO => {

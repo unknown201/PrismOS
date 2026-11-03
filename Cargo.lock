@@ -147,6 +147,7 @@ dependencies = [
  "prism-casfs",
  "prism-rt",
  "prism-store",
+ "spin 0.10.1",
 ]
 
 [[package]]

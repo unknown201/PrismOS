@@ -5,6 +5,7 @@ pub mod gdt;
 pub mod idt;
 pub mod irq;
 pub mod percpu;
+pub mod rtc;
 pub mod serial;
 pub mod syscall;
 pub mod trap;
@@ -33,6 +34,7 @@ pub fn init_cpu(_info: &BootInfo) {
 /// only when the scheduler enters the first thread.
 pub fn init_interrupts(info: &BootInfo) {
     apic::init(info);
+    rtc::init();
 }
 
 /// Reset the machine: the PCI reset register, then the keyboard controller, then a
