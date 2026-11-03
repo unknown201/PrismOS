@@ -57,14 +57,14 @@ pub fn freeze(p: &Arc<Process>) -> Result<u64, Error> {
     let threads: Vec<Arc<Thread>> = p.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
     for t in &threads {
         let mut s = t.sched.borrow();
-        match s.state {
+        match t.state() {
             ThreadState::Dead | ThreadState::Frozen => {}
             ThreadState::Ready | ThreadState::Running | ThreadState::Suspended => {
-                s.state = ThreadState::Frozen;
+                t.set_state(ThreadState::Frozen);
                 s.frozen_blocked = false;
             }
             _ => {
-                s.state = ThreadState::Frozen;
+                t.set_state(ThreadState::Frozen);
                 s.frozen_blocked = true;
             }
         }
@@ -86,7 +86,7 @@ pub fn resume(p: &Arc<Process>) -> Result<u64, Error> {
     for t in &threads {
         let (state, blocked) = {
             let s = t.sched.borrow();
-            (s.state, s.frozen_blocked)
+            (t.state(), s.frozen_blocked)
         };
         match state {
             ThreadState::Frozen => {

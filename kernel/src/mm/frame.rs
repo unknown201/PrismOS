@@ -1,17 +1,20 @@
 //! Physical frame allocator: a bitmap over all usable RAM, 4 KiB granularity, that every
-//! CPU claims from without a lock (`prism_lockfree::AtomicBitmap`).
+//! CPU claims from without a lock (`prism_lockfree::AtomicBitmap`). In front of it, each
+//! CPU keeps a small cache of single frames, so the common case (one frame for a page
+//! table, a stack page, a user page) touches no shared memory at all.
 //!
 //! Simple and verifiable. Contiguous multi-frame allocation is a linear scan, which is
 //! fine for the kernel's own needs (page tables, stacks); user-space bulk memory comes from
 //! `MemoryPool` capabilities carved out of this at boot.
 
-use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use prism_lockfree::AtomicBitmap;
 use spin::Once;
 use x86_64::PhysAddr;
 
 use crate::boot::BootInfo;
+use crate::cpu::{CpuCell, MAX_CPUS, PerCpuSlot};
 
 pub const FRAME_SIZE: u64 = 4096;
 
@@ -27,6 +30,35 @@ struct Frames {
 }
 
 static ALLOC: Once<Frames> = Once::new();
+
+/// Frames a CPU keeps for itself.
+const CACHE: usize = 64;
+/// How many it takes from, or gives back to, the bitmap at a time.
+const BATCH: usize = CACHE / 2;
+
+/// A CPU's cached free frames (indices). `len` is published so `stats` can count cached
+/// frames as free from any CPU.
+struct Cache {
+    frames: [usize; CACHE],
+    len: usize,
+}
+
+static CACHES: PerCpuSlot<Cache> =
+    PerCpuSlot::new([const { CpuCell::on(0, Cache { frames: [0; CACHE], len: 0 }) }; MAX_CPUS]);
+static CACHED: [AtomicUsize; MAX_CPUS] = [const { AtomicUsize::new(0) }; MAX_CPUS];
+/// Set once every CPU's cache has its owner (the scheduler's init); before that, frames
+/// come straight from the bitmap.
+static CACHES_READY: AtomicBool = AtomicBool::new(false);
+
+/// Give each CPU its cache (call once, when per-CPU data is set up).
+pub fn init_caches() {
+    CACHES.assign_owners();
+    CACHES_READY.store(true, Ordering::Release);
+}
+
+fn caching() -> bool {
+    CACHES_READY.load(Ordering::Acquire)
+}
 
 fn frames() -> &'static Frames {
     ALLOC.get().expect("frame allocator not initialised")
@@ -86,16 +118,79 @@ pub fn init(info: &BootInfo) {
 /// Allocate `count` physically contiguous frames aligned to `align` frames. Frames are not
 /// zeroed; callers that expose memory to user space must zero it.
 pub fn alloc_frames(count: usize, align: usize) -> Option<PhysAddr> {
-    frames().free.claim_run(count, align.max(1)).map(|i| PhysAddr::new(i as u64 * FRAME_SIZE))
+    if count == 1 && align <= 1 {
+        return alloc_frame();
+    }
+    let f = frames();
+    let run = f.free.claim_run(count, align.max(1)).or_else(|| {
+        // Short of memory: this CPU's cached frames may be what the run needs.
+        flush_cache();
+        f.free.claim_run(count, align.max(1))
+    });
+    run.map(|i| PhysAddr::new(i as u64 * FRAME_SIZE))
+}
+
+/// Return this CPU's cached frames to the bitmap.
+fn flush_cache() {
+    if !caching() {
+        return;
+    }
+    let f = frames();
+    let mut c = CACHES.borrow();
+    for k in 0..c.len {
+        f.free.free(c.frames[k]);
+    }
+    c.len = 0;
+    CACHED[crate::cpu::current() as usize].store(0, Ordering::Relaxed);
 }
 
 pub fn alloc_frame() -> Option<PhysAddr> {
-    frames().free.claim_one().map(|i| PhysAddr::new(i as u64 * FRAME_SIZE))
+    let f = frames();
+    if !caching() {
+        return f.free.claim_one().map(|i| PhysAddr::new(i as u64 * FRAME_SIZE));
+    }
+    let cpu = crate::cpu::current() as usize;
+    let mut c = CACHES.borrow();
+    if c.len == 0 {
+        while c.len < BATCH {
+            let Some(i) = f.free.claim_one() else { break };
+            let n = c.len;
+            c.frames[n] = i;
+            c.len += 1;
+        }
+    }
+    if c.len == 0 {
+        return None;
+    }
+    c.len -= 1;
+    CACHED[cpu].store(c.len, Ordering::Relaxed);
+    Some(PhysAddr::new(c.frames[c.len] as u64 * FRAME_SIZE))
 }
 
 pub fn free_frames(start: PhysAddr, count: usize) {
     let f = frames();
     let first = (start.as_u64() / FRAME_SIZE) as usize;
+    if count == 1 && caching() {
+        debug_assert!(f.ram[first / 64] & (1 << (first % 64)) != 0, "freeing frame {first} that is not RAM");
+        debug_assert!(!f.free.is_free(first), "frame {first} freed twice");
+        let cpu = crate::cpu::current() as usize;
+        let mut c = CACHES.borrow();
+        debug_assert!(!c.frames[..c.len].contains(&first), "frame {first} freed twice");
+        if c.len == CACHE {
+            // Full: hand the older half back to the bitmap.
+            for k in 0..BATCH {
+                let fresh = f.free.free(c.frames[k]);
+                debug_assert!(fresh);
+            }
+            c.frames.copy_within(BATCH..CACHE, 0);
+            c.len -= BATCH;
+        }
+        let n = c.len;
+        c.frames[n] = first;
+        c.len += 1;
+        CACHED[cpu].store(c.len, Ordering::Relaxed);
+        return;
+    }
     for i in first..first + count {
         debug_assert!(f.ram[i / 64] & (1 << (i % 64)) != 0, "freeing frame {i} that is not RAM");
         let fresh = f.free.free(i);
@@ -113,5 +208,6 @@ pub fn is_ram(start: PhysAddr, count: usize) -> bool {
 /// (free frames, total frames tracked)
 pub fn stats() -> (usize, usize) {
     let f = frames();
-    (f.free.free_count(), f.total)
+    let cached: usize = CACHED.iter().map(|n| n.load(Ordering::Relaxed)).sum();
+    (f.free.free_count() + cached, f.total)
 }

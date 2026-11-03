@@ -266,6 +266,7 @@ impl Process {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
 pub enum ThreadState {
     /// Created, not yet started.
     Suspended,
@@ -307,8 +308,37 @@ impl KernelStack {
     }
 }
 
+/// A thread's run state as one atomic byte, so that other CPUs read it without touching
+/// the owner's state (SMP proposal, Section 3.1).
+pub struct StateWord(core::sync::atomic::AtomicU8);
+
+impl StateWord {
+    const ALL: [ThreadState; 9] = [
+        ThreadState::Suspended,
+        ThreadState::Ready,
+        ThreadState::Running,
+        ThreadState::BlockedSend,
+        ThreadState::BlockedRecv,
+        ThreadState::BlockedReply,
+        ThreadState::BlockedNotification,
+        ThreadState::Frozen,
+        ThreadState::Dead,
+    ];
+
+    pub const fn new(s: ThreadState) -> StateWord {
+        StateWord(core::sync::atomic::AtomicU8::new(s as u8))
+    }
+
+    pub fn get(&self) -> ThreadState {
+        Self::ALL[self.0.load(Ordering::Acquire) as usize]
+    }
+
+    pub fn set(&self, s: ThreadState) {
+        self.0.store(s as u8, Ordering::Release);
+    }
+}
+
 pub struct SchedState {
-    pub state: ThreadState,
     pub priority: u8,
     pub slice_left: u32,
     /// Where this thread's register state lives while it is not running.
@@ -347,6 +377,8 @@ pub struct Thread {
     pub wants_reply: CpuCell<bool>,
     /// The badge and grant right of the endpoint capability it is blocked sending on.
     pub pending_send: CpuCell<(u64, bool)>,
+    /// Run state: written only by the CPU that owns the thread, read by any CPU.
+    pub run_state: StateWord,
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
@@ -406,12 +438,16 @@ impl Thread {
         }
     }
 
+    /// Any CPU may read this.
     pub fn state(&self) -> ThreadState {
-        self.sched.borrow().state
+        self.run_state.get()
     }
 
+    /// Only the CPU that owns the thread may change it.
+    #[track_caller]
     pub fn set_state(&self, s: ThreadState) {
-        self.sched.borrow().state = s;
+        debug_assert_eq!(self.sched.owner(), crate::cpu::current(), "thread state changed by a CPU that does not own it");
+        self.run_state.set(s);
     }
 
     /// Record the value the thread will see in rax (and rdx) when it next runs.

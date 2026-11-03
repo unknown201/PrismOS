@@ -555,7 +555,6 @@ pub fn create_thread(
         ipc_frame: Some(ipc_frame),
         ipc_vaddr,
         sched: crate::cpu::CpuCell::new(SchedState {
-            state: ThreadState::Suspended,
             priority: prism_abi::PRIORITY_DEFAULT as u8,
             slice_left: sched::SLICE_TICKS,
             saved_frame: frame_ptr,
@@ -568,6 +567,7 @@ pub fn create_thread(
         blocked_on: crate::cpu::CpuCell::new(None),
         wants_reply: crate::cpu::CpuCell::new(false),
         pending_send: crate::cpu::CpuCell::new((0, false)),
+        run_state: crate::obj::StateWord::new(ThreadState::Suspended),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });

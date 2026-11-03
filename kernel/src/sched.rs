@@ -76,6 +76,7 @@ fn idle_loop() -> ! {
 
 pub fn init() {
     SCHED.assign_owners();
+    crate::mm::frame::init_caches();
     crate::timer::init();
     let kstack = KernelStack::new().expect("idle stack");
     let frame_ptr = kstack.frame_slot();
@@ -92,7 +93,6 @@ pub fn init() {
         ipc_frame: None,
         ipc_vaddr: 0,
         sched: crate::cpu::CpuCell::new(SchedState {
-            state: ThreadState::Ready,
             priority: 0,
             slice_left: SLICE_TICKS,
             saved_frame: frame_ptr,
@@ -105,6 +105,7 @@ pub fn init() {
         blocked_on: crate::cpu::CpuCell::new(None),
         wants_reply: crate::cpu::CpuCell::new(false),
         pending_send: crate::cpu::CpuCell::new((0, false)),
+        run_state: crate::obj::StateWord::new(ThreadState::Ready),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -129,15 +130,15 @@ pub fn make_ready(t: &Arc<Thread>) {
     }
     let prio = {
         let mut s = t.sched.borrow();
-        if matches!(s.state, ThreadState::Dead) {
+        if matches!(t.state(), ThreadState::Dead) {
             return;
         }
-        if s.state == ThreadState::Frozen && !crate::migrate_resuming() {
+        if t.state() == ThreadState::Frozen && !crate::migrate_resuming() {
             // A wake-up for a frozen thread: remember it was no longer blocked.
             s.frozen_blocked = false;
             return;
         }
-        s.state = ThreadState::Ready;
+        t.set_state(ThreadState::Ready);
         s.slice_left = SLICE_TICKS;
         s.priority as usize
     };
@@ -201,7 +202,7 @@ pub fn on_tick() {
 pub fn block_current(state: ThreadState) {
     let mut sched = SCHED.borrow();
     if let Some(cur) = &sched.current {
-        cur.sched.borrow().state = state;
+        cur.set_state(state);
     }
     sched.need_resched = true;
 }
@@ -214,7 +215,7 @@ pub fn yield_current() {
 pub fn exit_current() {
     let mut sched = SCHED.borrow();
     if let Some(cur) = sched.current.clone() {
-        cur.sched.borrow().state = ThreadState::Dead;
+        cur.set_state(ThreadState::Dead);
         // Anyone waiting on a reply from us will never get it.
         if let Some(caller) = cur.reply_to.borrow().take() {
             caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
@@ -261,8 +262,8 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
         account(c);
         let mut s = c.sched.borrow();
         s.saved_frame = frame;
-        if s.state == ThreadState::Running {
-            s.state = ThreadState::Ready;
+        if c.state() == ThreadState::Running {
+            c.set_state(ThreadState::Ready);
             s.slice_left = SLICE_TICKS;
             let p = s.priority as usize;
             drop(s);
@@ -293,7 +294,7 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
     let frame_ptr = {
         let mut s = next.sched.borrow();
-        s.state = ThreadState::Running;
+        next.set_state(ThreadState::Running);
         s.slice_left = s.slice_left.max(1);
         if let Some((rax, rdx)) = s.pending_ret.take() {
             // SAFETY: saved_frame is this thread's frame on its own kernel stack.
@@ -332,11 +333,10 @@ pub fn start() -> ! {
 /// Queues that still hold it skip dead entries when they pop.
 pub fn kill_thread(t: &Arc<Thread>) {
     {
-        let mut s = t.sched.borrow();
-        if s.state == ThreadState::Dead {
+        if t.state() == ThreadState::Dead {
             return;
         }
-        s.state = ThreadState::Dead;
+        t.set_state(ThreadState::Dead);
     }
     if let Some(caller) = t.reply_to.borrow().take() {
         caller.set_return(prism_abi::Error::Interrupted as i64 as u64, 0);
@@ -355,12 +355,12 @@ pub fn snapshot() -> Vec<(String, ThreadState, u8)> {
     let mut out = Vec::new();
     if let Some(c) = &sched.current {
         let s = c.sched.borrow();
-        out.push((c.name(), s.state, s.priority));
+        out.push((c.name(), c.state(), s.priority));
     }
     for q in sched.queues.iter() {
         for t in q {
             let s = t.sched.borrow();
-            out.push((t.name(), s.state, s.priority));
+            out.push((t.name(), t.state(), s.priority));
         }
     }
     out
