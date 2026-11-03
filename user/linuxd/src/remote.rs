@@ -9,12 +9,20 @@
 //! one store handle for it and reads and writes go through it, so a file unlinked while
 //! open stays readable until its last fd closes, as in POSIX. `chmod` keeps the mode in the
 //! node's `posix.mode` attribute.
+//!
+//! A Linux program acts as its owner (user access U2): every store call goes through
+//! capabilities badged as the person who started it (procd's EXEC), so the store shows it
+//! what that person may see, `~` is their home, and what it creates is theirs. The machine's
+//! own workloads (nginx) act as the machine.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, slots, store as abi};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use prism_abi::{CapSlot, Rights, slots, store as abi};
+use prism_rt::{cap, dprintln};
 use prism_store::{Cluster, Entry, NODE};
 use spin::Mutex;
 
@@ -22,6 +30,54 @@ use crate::linux::{EEXIST, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
 
 const STORE: CapSlot = slots::ARG2;
 const FABRIC: CapSlot = slots::ARG3;
+/// No capability: every call through it fails (a person never falls back to the machine's).
+const REFUSED: CapSlot = CapSlot::MAX;
+
+/// Whom store calls act for: the badge of the program being served (0 = the machine). Set
+/// with the state lock held, before a task's syscall is handled.
+static OWNER: AtomicU64 = AtomicU64::new(0);
+
+pub fn act_as(badge: u64) {
+    OWNER.store(badge, Ordering::Relaxed);
+}
+
+/// Store and fabric capabilities badged as each owner, minted on first use.
+static CAPS: Mutex<Vec<(u64, CapSlot, CapSlot)>> = Mutex::new(Vec::new());
+
+fn caps_for(badge: u64) -> (CapSlot, CapSlot) {
+    if badge == 0 {
+        return (STORE, FABRIC);
+    }
+    let mut caps = CAPS.lock();
+    if let Some(&(_, st, fb)) = caps.iter().find(|c| c.0 == badge) {
+        return (st, fb);
+    }
+    let st = cap::mint(0, STORE, 0, Rights::SEND | Rights::GRANT, badge);
+    let fb = cap::mint(0, FABRIC, 0, Rights::SEND | Rights::GRANT, badge);
+    match (st, fb) {
+        (Ok(st), Ok(fb)) => {
+            if caps.len() >= 64 {
+                let (_, a, b) = caps.remove(0);
+                let _ = cap::delete(a);
+                let _ = cap::delete(b);
+            }
+            caps.push((badge, st, fb));
+            (st, fb)
+        }
+        (st, fb) => {
+            dprintln!("linuxd: no store capability for owner {badge:#x}");
+            for c in [st, fb].into_iter().flatten() {
+                let _ = cap::delete(c);
+            }
+            (REFUSED, REFUSED)
+        }
+    }
+}
+
+fn store_of(badge: u64) -> Cluster {
+    let (st, fb) = caps_for(badge);
+    Cluster::new(st, fb)
+}
 
 
 /// `open` flags.
@@ -41,48 +97,53 @@ pub struct Stat {
     pub mode: u32,
 }
 
-/// Per node: (store handle, fds holding it).
-static PINS: Mutex<BTreeMap<u64, (u64, u32)>> = Mutex::new(BTreeMap::new());
+/// Per (owner, node): (store handle, fds holding it). A handle is used only by the owner
+/// that opened it (casd's rule), so each owner pins on its own.
+static PINS: Mutex<BTreeMap<(u64, u64), (u64, u32)>> = Mutex::new(BTreeMap::new());
 
-/// One fd's hold on a node (see the module text). Cloning (dup, fork) and dropping (close,
-/// exit) keep the count.
+/// One fd's hold on a node (see the module text): (owner, node). Cloning (dup, fork) and
+/// dropping (close, exit) keep the count.
 #[derive(Debug)]
-pub struct Pin(u64);
+pub struct Pin(u64, u64);
 
 impl Pin {
     pub fn new(ino: u64) -> Pin {
+        let owner = OWNER.load(Ordering::Relaxed);
         let mut pins = PINS.lock();
-        match pins.get_mut(&ino) {
+        match pins.get_mut(&(owner, ino)) {
             Some(p) => p.1 += 1,
             None => {
-                let h = s().open(ino, abi::OPEN_WRITE).map(|(h, _)| h).unwrap_or(0);
-                pins.insert(ino, (h, 1));
+                // Writable when the owner may change it, else for reading.
+                let st = store_of(owner);
+                let h = st.open(ino, abi::OPEN_WRITE).or_else(|_| st.open(ino, 0)).map(|(h, _)| h).unwrap_or(0);
+                pins.insert((owner, ino), (h, 1));
             }
         }
-        Pin(ino)
+        Pin(owner, ino)
     }
 }
 
 impl Clone for Pin {
     fn clone(&self) -> Pin {
-        if let Some(p) = PINS.lock().get_mut(&self.0) {
+        if let Some(p) = PINS.lock().get_mut(&(self.0, self.1)) {
             p.1 += 1;
         }
-        Pin(self.0)
+        Pin(self.0, self.1)
     }
 }
 
 impl Drop for Pin {
     fn drop(&mut self) {
         let mut pins = PINS.lock();
-        if let Some(p) = pins.get_mut(&self.0) {
+        let key = (self.0, self.1);
+        if let Some(p) = pins.get_mut(&key) {
             p.1 -= 1;
             if p.1 == 0 {
                 let h = p.0;
-                pins.remove(&self.0);
+                pins.remove(&key);
                 drop(pins);
                 if h != 0 {
-                    let _ = s().close(h);
+                    let _ = store_of(key.0).close(h);
                 }
             }
         }
@@ -91,15 +152,16 @@ impl Drop for Pin {
 
 /// The word to address a node with: its pinned handle when an fd holds one.
 fn addr(ino: u64) -> u64 {
-    match PINS.lock().get(&ino) {
+    match PINS.lock().get(&(OWNER.load(Ordering::Relaxed), ino)) {
         Some(&(h, _)) if h != 0 => h,
         _ => NODE | ino,
     }
 }
 
-/// The machine's store: this node's casd first, the others through the fabric.
+/// The machine's store as the current owner sees it: this node's casd first, the others
+/// through the fabric.
 fn s() -> Cluster {
-    Cluster::new(STORE, FABRIC)
+    store_of(OWNER.load(Ordering::Relaxed))
 }
 
 fn errno(e: prism_store::Error) -> i64 {

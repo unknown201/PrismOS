@@ -295,18 +295,19 @@ fn node_rows() -> String {
 }
 
 /// The row of one node: id, size, name (its alias, or `#id`), tags (comma separated),
-/// version, digest.
+/// version, digest, owner.
 fn node_row(s: &Cluster, id: u64) -> Option<String> {
     let stat = s.stat(id).ok()?;
     let label = s.label(id);
     let name = stat.aliases.first().cloned().unwrap_or_else(|| label.clone());
     let tags: Vec<&str> = stat.tags.iter().map(|t| t.as_str()).filter(|t| !t.starts_with("version:")).collect();
     Some(alloc::format!(
-        "{label}\t{}\t{name}\t{}\t{}\t{}\n",
+        "{label}\t{}\t{name}\t{}\t{}\t{}\t{}\n",
         stat.size,
         tags.join(","),
         stat.tag_value("version").unwrap_or(""),
-        stat.digest.map(|d| hex(&d)).unwrap_or_default()
+        stat.digest.map(|d| hex(&d)).unwrap_or_default(),
+        stat.owner_name
     ))
 }
 
@@ -336,14 +337,14 @@ fn remove(path: &str) -> Result<(), String> {
     s.delete(id).map_err(se)
 }
 
-/// Folder entries: kind (d/f), size, name, node id, tags.
+/// Folder entries: kind (d/f), size, name, node id, tags, owner.
 fn ls(path: &str) -> Result<String, String> {
     let path = if path.is_empty() { "/" } else { path };
     let s = st();
     let mut out = String::new();
     for e in s.list(path).map_err(se)? {
-        let tags = if e.folder { String::new() } else { s.stat(e.id).map(|st| st.tags.join(",")).unwrap_or_default() };
-        out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{tags}\n", if e.folder { 'd' } else { 'f' }, e.size, e.name, if e.folder { 0 } else { e.id }));
+        let (tags, owner) = if e.folder { (String::new(), String::new()) } else { s.stat(e.id).map(|st| (st.tags.join(","), st.owner_name)).unwrap_or_default() };
+        out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{tags}\t{owner}\n", if e.folder { 'd' } else { 'f' }, e.size, e.name, if e.folder { 0 } else { e.id }));
     }
     Ok(out)
 }
@@ -441,15 +442,15 @@ pub fn create_file(path: &str) -> Result<u64, String> {
     }
 }
 
-/// A new tagged node for an upload into the store; filed under /models for models, else
-/// /objects (the alias is only for people).
+/// A new tagged node for an upload into the store; filed under `~/models` for models, else
+/// `~/objects` (a person's home; the root for the machine). The alias is only for people.
 pub fn begin_object(name: &str, tags: &str) -> Result<u64, String> {
     if name.is_empty() {
         return Err(String::from("expected a name"));
     }
     let tags: Vec<&str> = tags.split(',').map(|t| t.trim()).filter(|t| !t.is_empty()).collect();
     let tags = if tags.is_empty() { alloc::vec!["file"] } else { tags };
-    let dir = if tags.contains(&"model") { "/models" } else { "/objects" };
+    let dir = if tags.contains(&"model") { "~/models" } else { "~/objects" };
     st().create(&tags, Some(&alloc::format!("{dir}/{name}")), true).map_err(se)
 }
 

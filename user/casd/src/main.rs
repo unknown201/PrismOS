@@ -12,23 +12,28 @@
 //! Encryption at rest: the first message is init's `UNLOCK` with the host-supplied secret
 //! (or none). Blank partitions are formatted encrypted when it carries one; an encrypted
 //! pool without the right secret stays locked, answering only `UNLOCK` (`store unlock`).
+//!
+//! Every request is answered for its caller, the principal in the capability's badge
+//! (`access`): people see their own nodes, what is shared with them and the machine's files.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
+mod access;
 mod blkdev;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, blk, slots, store as s};
+use prism_abi::{CapSlot, Rights, auth, blk, slots, store as s};
 use prism_casfs::pool::{Entry, FormatOptions, OpenFlags};
 use prism_casfs::{BLOCK, BlockDev, Error, Handle, Pool};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 
+use access::{Access, Caller, Class};
 use blkdev::BlkDev;
 
 prism_rt::entry!(main);
@@ -48,7 +53,8 @@ const EINVAL: u64 = 22;
 const ENOSPC: u64 = 28;
 const ENOTEMPTY: u64 = 39;
 
-/// Owner recorded for new nodes (`system`, until accounts exist).
+/// Owner recorded for the nodes the machine makes (shown as `system`; people's nodes carry
+/// their principal id).
 const OWNER: u32 = 1;
 /// Bytes moved per pool call when filling a client frame.
 const PIECE: usize = 1 << 20;
@@ -522,7 +528,7 @@ fn parse(msg: &ipc::Reply) -> Req {
         s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
         s::SYNC_NEED => Some(0),
-        s::CHUNK_READ | s::SYNC_SET => Some(2),
+        s::CHUNK_READ | s::SYNC_SET | s::ACCESS => Some(2),
         s::SYNC_CHUNK => Some(3),
         s::SYNC_CHUNK_END | s::SYNC_LIST => Some(1),
         _ => None,
@@ -617,26 +623,165 @@ fn room(words: usize) -> usize {
     s::room(words)
 }
 
+/// A folder path joined with a name in it.
+fn join(path: &str, name: &str) -> String {
+    if path == "/" { alloc::format!("/{name}") } else { alloc::format!("{path}/{name}") }
+}
+
+/// What a caller is told about a node it may not see: that there is none.
+fn hidden<T>() -> R<T> {
+    Err(errno(Error::NotFound))
+}
+
+/// Folder entries looked at, at most, to decide whether a folder shows.
+const FOLDER_BUDGET: usize = 256;
+
 struct Server<'a> {
     pool: &'a mut Pool,
+    acc: &'a mut Access,
+    c: Caller,
 }
 
 impl Server<'_> {
-    /// A path, `#id` or `@digest prefix`.
+    /// Ok when the caller may read the node; ENOENT (as for a node that does not exist)
+    /// otherwise.
+    fn see(&mut self, id: u64) -> R<()> {
+        if self.c.full() {
+            return Ok(());
+        }
+        let (owner, tags) = self.pool.owner_tags(id).map_err(errno)?;
+        if self.acc.can_read(self.c, owner, &tags) { Ok(()) } else { hidden() }
+    }
+
+    fn visible(&mut self, id: u64) -> bool {
+        self.see(id).is_ok()
+    }
+
+    fn writable(&mut self, id: u64) -> R<()> {
+        if self.c.full() {
+            return Ok(());
+        }
+        let (owner, tags) = self.pool.owner_tags(id).map_err(errno)?;
+        if !self.acc.can_read(self.c, owner, &tags) {
+            return hidden();
+        }
+        if self.acc.can_write(self.c, owner, &tags) { Ok(()) } else { fail(EACCES, "not yours to change (it is not shared with you for writing)") }
+    }
+
+    /// Tags, deletion: the owner's.
+    fn shareable(&mut self, id: u64) -> R<()> {
+        if self.c.full() {
+            return Ok(());
+        }
+        let (owner, tags) = self.pool.owner_tags(id).map_err(errno)?;
+        if !self.acc.can_read(self.c, owner, &tags) {
+            return hidden();
+        }
+        if self.acc.can_share(self.c, owner) { Ok(()) } else { fail(EACCES, "only its owner may change its tags or delete it") }
+    }
+
+    fn machine_only(&self) -> R<()> {
+        if self.c.class == Class::Machine { Ok(()) } else { fail(EACCES, "only the machine may do that") }
+    }
+
+    fn admin_only(&self) -> R<()> {
+        if self.c.full() { Ok(()) } else { fail(EACCES, "only an admin may do that") }
+    }
+
+    /// A path as the caller names it: `~` is its home; normalised.
+    fn path(&self, raw: &str) -> String {
+        norm(&self.acc.expand(self.c, raw))
+    }
+
+    /// People arrange aliases and folders in their own home only.
+    fn area(&self, path: &str) -> R<()> {
+        if self.acc.in_area(self.c, path) { Ok(()) } else { fail(EACCES, "outside your home folder (~)") }
+    }
+
+    /// A handle word: the node it addresses must be readable (writable, for a write); a
+    /// handle must be one the caller opened.
+    fn target(&mut self, word: u64, write: bool) -> R<()> {
+        if word & s::NODE != 0 {
+            let id = word & !s::NODE;
+            return if write { self.writable(id) } else { self.see(id) };
+        }
+        if self.acc.may_use(word, self.c) { Ok(()) } else { fail(EBADF, "not a handle of yours") }
+    }
+
+    /// Whether a folder shows to the caller: it leads to (or is in) its home, or it holds
+    /// something the caller may read among the first `budget` entries looked at.
+    fn folder_visible(&mut self, path: &str, budget: &mut usize) -> bool {
+        if self.c.full() || self.acc.toward_home(self.c, path) {
+            return true;
+        }
+        let mut after: Option<String> = None;
+        loop {
+            let Ok(entries) = self.pool.list(path, after.as_deref(), 64) else { return false };
+            let full = entries.len() == 64;
+            for (name, e) in entries {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                let seen = match e {
+                    Entry::Node(id) => self.visible(id),
+                    Entry::Folder(_) => {
+                        let child = join(path, &name);
+                        self.folder_visible(&child, budget)
+                    }
+                };
+                if seen {
+                    return true;
+                }
+                after = Some(name);
+            }
+            if !full {
+                return false;
+            }
+        }
+    }
+
+    /// A path, `#id` or `@digest prefix`, as the caller may see it.
     fn resolve(&mut self, target: &str) -> R<Entry> {
         let t = target.trim();
         if let Some(id) = t.strip_prefix('#') {
             let id: u64 = id.parse().map_err(|_| (EINVAL, String::from("bad node id")))?;
             self.pool.stat(id).map_err(errno)?;
+            self.see(id)?;
             return Ok(Entry::Node(id));
         }
         if let Some(prefix) = t.strip_prefix('@') {
             return match self.pool.node_by_digest_prefix(prefix).map_err(errno)? {
-                Some(n) => Ok(Entry::Node(n)),
-                None => fail(ENOENT, "no node holds that content"),
+                Some(n) if self.visible(n) => Ok(Entry::Node(n)),
+                _ => fail(ENOENT, "no node holds that content"),
             };
         }
-        self.pool.resolve(&norm(t)).map_err(errno)
+        let path = self.path(t);
+        let e = self.pool.resolve(&path).map_err(errno)?;
+        match e {
+            Entry::Node(n) => self.see(n)?,
+            Entry::Folder(_) => {
+                let mut budget = FOLDER_BUDGET;
+                if !self.folder_visible(&path, &mut budget) {
+                    return hidden();
+                }
+            }
+        }
+        Ok(e)
+    }
+
+    /// The checks that only need the request's first word, before it is served.
+    fn check(&mut self, q: &Req) -> R<()> {
+        let w0 = q.w[0];
+        match q.label {
+            s::TRUNCATE | s::FSYNC => self.target(w0, true),
+            s::SETATTR | s::DELATTR | s::RESTORE => self.writable(w0),
+            s::GETATTR | s::ATTRS | s::HISTORY | s::DIGEST | s::VERIFY => self.see(w0),
+            s::DELETE => self.shareable(w0),
+            s::CHUNKS | s::CHUNK_READ | s::SYNC_NEED | s::SYNC_CHUNK | s::SYNC_CHUNK_END | s::SYNC_LIST | s::SYNC_SET | s::TICK => self.machine_only(),
+            s::CLEAN | s::SNAPSHOT => self.admin_only(),
+            _ => Ok(()),
+        }
     }
 
     fn open_flags(f: u64) -> OpenFlags {
@@ -661,6 +806,7 @@ impl Server<'_> {
     }
 
     fn handle(&mut self, q: Req) -> R<Out> {
+        self.check(&q)?;
         let w = q.w;
         match q.label {
             s::RESOLVE => match self.resolve(&q.text)? {
@@ -679,9 +825,16 @@ impl Server<'_> {
                 Ok(with_bytes(&[s::KIND_FOLDER, n, 0, 0, 0, 0, 0, 0], alloc::vec![0; 32]))
             }
             s::STAT => {
+                if w[0] & s::HANDLE != 0 {
+                    if !self.acc.may_use(w[0] & !s::HANDLE, self.c) {
+                        return fail(EBADF, "not a handle of yours");
+                    }
+                } else {
+                    self.see(w[0])?;
+                }
                 let st = if w[0] & s::HANDLE != 0 { self.pool.stat_handle(Handle(w[0] & !s::HANDLE)) } else { self.pool.stat(w[0]) }.map_err(errno)?;
                 let mut b = st.digest.unwrap_or([0; 32]).to_vec();
-                let tail = alloc::format!("{}\0{}", st.tags.join("\n"), st.aliases.join("\n"));
+                let tail = alloc::format!("{}\0{}\0{}", self.acc.name_of(st.owner), st.tags.join("\n"), st.aliases.join("\n"));
                 let mut flags = if st.digest.is_some() { s::STAT_DIGEST } else { 0 };
                 let fit = room(8) - 32;
                 if tail.len() > fit {
@@ -695,9 +848,17 @@ impl Server<'_> {
             s::CREATE => {
                 let (tags, alias) = pair(&q.text);
                 let tags: Vec<&str> = tags.split('\n').filter(|t| !t.is_empty()).collect();
-                let id = self.pool.create(OWNER, &tags, None).map_err(errno)?;
+                let Some(owner) = self.acc.owner_for(self.c, OWNER) else { return fail(EACCES, "only people and the machine may create") };
+                if let Some(t) = tags.iter().find(|t| !self.acc.may_tag(self.c, t)) {
+                    return fail(EACCES, &alloc::format!("the tag {t} is the machine's to set"));
+                }
+                let alias = if alias.trim().is_empty() { String::new() } else { self.path(alias) };
+                if !alias.is_empty() {
+                    self.area(&alias)?;
+                }
+                let id = self.pool.create(owner, &tags, None).map_err(errno)?;
                 if !alias.is_empty()
-                    && let Err(e) = self.pool.alias_set(id, &norm(alias), w[0] & s::CREATE_REPLACE != 0)
+                    && let Err(e) = self.pool.alias_set(id, &alias, w[0] & s::CREATE_REPLACE != 0)
                 {
                     let _ = self.pool.delete(id);
                     return Err(errno(e));
@@ -705,27 +866,35 @@ impl Server<'_> {
                 Ok(words(&[id]))
             }
             s::OPEN => {
+                if w[1] & (s::OPEN_WRITE | s::OPEN_TRUNC | s::OPEN_APPEND) != 0 {
+                    self.writable(w[0])?;
+                } else {
+                    self.see(w[0])?;
+                }
                 let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
+                self.acc.opened(h.0, self.c);
                 let size = self.pool.size(w[0]).map_err(errno)?;
                 Ok(words(&[h.0, size]))
             }
             s::READ => {
+                self.target(w[0], false)?;
                 let b = self.read(w[0], w[1], (w[2] as usize).min(s::MAX_BYTES))?;
                 Ok(with_bytes(&[], b))
             }
             s::WRITE => {
+                self.target(w[0], true)?;
                 let size = self.write(w[0], w[1], &q.data)?;
                 Ok(words(&[q.data.len() as u64, size]))
             }
             s::READ_FRAME => {
                 let frame = q.frame.ok_or((EINVAL, String::from("no frame")))?;
-                let r = self.read_frame(w[0], w[1], w[2] as usize, frame, w[3] as usize);
+                let r = self.target(w[0], false).and_then(|_| self.read_frame(w[0], w[1], w[2] as usize, frame, w[3] as usize));
                 let _ = cap::delete(frame);
                 r.map(|k| words(&[k as u64]))
             }
             s::WRITE_FRAME => {
                 let frame = q.frame.ok_or((EINVAL, String::from("no frame")))?;
-                let r = self.write_frame(w[0], w[1], w[2] as usize, frame);
+                let r = self.target(w[0], true).and_then(|_| self.write_frame(w[0], w[1], w[2] as usize, frame));
                 let _ = cap::delete(frame);
                 r.map(|size| words(&[w[2], size]))
             }
@@ -734,6 +903,10 @@ impl Server<'_> {
             s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {
+                if !self.acc.may_use(w[0], self.c) {
+                    return fail(EBADF, "not a handle of yours");
+                }
+                self.acc.closed(w[0]);
                 let node = self.pool.node_of(Handle(w[0])).map_err(errno)?;
                 let (size, digest) = match self.pool.close(Handle(w[0])).map_err(errno)? {
                     Some(r) => {
@@ -747,8 +920,21 @@ impl Server<'_> {
                 };
                 Ok(with_bytes(&[size, digest.is_some() as u64], digest.unwrap_or([0; 32]).to_vec()))
             }
-            s::TAG => self.pool.tag(w[0], q.text.trim()).map(|_| Out::default()).map_err(errno),
-            s::UNTAG => self.pool.untag(w[0], q.text.trim()).map(|_| Out::default()).map_err(errno),
+            s::TAG | s::UNTAG => {
+                let tag = q.text.trim();
+                self.shareable(w[0])?;
+                if !self.acc.may_tag(self.c, tag) {
+                    return fail(EACCES, &alloc::format!("the tag {tag} is the machine's to set"));
+                }
+                if q.label == s::TAG { self.pool.tag(w[0], tag) } else { self.pool.untag(w[0], tag) }.map(|_| Out::default()).map_err(errno)
+            }
+            s::ACCESS => {
+                if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
+                    return fail(EACCES, "the access table comes from authd");
+                }
+                self.acc.load(w[0] as usize, w[1] as usize, &q.data);
+                Ok(words(&[self.acc.people() as u64]))
+            }
             s::SETATTR => {
                 let i = q.data.iter().position(|&b| b == 0).unwrap_or(q.data.len());
                 let key = String::from_utf8_lossy(&q.data[..i]).into_owned();
@@ -774,36 +960,79 @@ impl Server<'_> {
                 Ok(with_bytes(&[], b))
             }
             s::FIND => {
-                let cursor = (w[0] == 1).then_some((w[1] as u32, w[2]));
+                let mut next = (w[0] == 1).then_some((w[1] as u32, w[2]));
                 let max = (w[3] as usize).clamp(1, s::FIND_MAX);
-                let (ids, next) = self.pool.find(&q.text, cursor, max).map_err(errno)?;
+                // Only what the caller may read: pages until the reply is full or the query
+                // is done.
+                let mut ids = Vec::new();
+                loop {
+                    let (found, cursor) = self.pool.find(&q.text, next, max - ids.len()).map_err(errno)?;
+                    for id in found {
+                        if self.visible(id) {
+                            ids.push(id);
+                        }
+                    }
+                    next = cursor;
+                    if next.is_none() || ids.len() >= max {
+                        break;
+                    }
+                }
                 let mut out = alloc::vec![ids.len() as u64, next.is_some() as u64, next.map_or(0, |c| c.0 as u64), next.map_or(0, |c| c.1)];
                 out.extend(ids);
                 Ok(words(&out))
             }
             s::LIST => {
                 let (path, after) = pair(&q.text);
-                let path = norm(path);
-                let entries = self.pool.list(&path, (!after.is_empty()).then_some(after), 64).map_err(errno)?;
-                let total = entries.len();
+                let path = self.path(path);
+                let mut cur = (!after.is_empty()).then(|| String::from(after));
+                if !self.c.full() {
+                    let mut budget = FOLDER_BUDGET;
+                    if matches!(self.pool.resolve(&path), Ok(Entry::Folder(_))) && !self.folder_visible(&path, &mut budget) {
+                        return hidden();
+                    }
+                }
+                // Entries the caller may see, up to 64 or a reply's room; invisible ones are
+                // skipped (pages are read until the reply is full or the folder ends).
                 let mut b = Vec::new();
                 let mut n = 0u64;
-                for (name, e) in entries {
-                    let line = match e {
-                        Entry::Folder(f) => alloc::format!("d {} 0 {name}\0", s::FOLDER | f),
-                        Entry::Node(id) => alloc::format!("f {id} {} {name}\0", self.pool.size(id).unwrap_or(0)),
-                    };
-                    if b.len() + line.len() > room(2) {
+                let mut more = false;
+                'pages: loop {
+                    let entries = self.pool.list(&path, cur.as_deref(), 64).map_err(errno)?;
+                    let full = entries.len() == 64;
+                    for (name, e) in entries {
+                        let show = self.c.full()
+                            || match e {
+                                Entry::Node(id) => self.visible(id),
+                                Entry::Folder(_) => {
+                                    let mut budget = FOLDER_BUDGET;
+                                    let child = join(&path, &name);
+                                    self.folder_visible(&child, &mut budget)
+                                }
+                            };
+                        if show {
+                            let line = match e {
+                                Entry::Folder(f) => alloc::format!("d {} 0 {name}\0", s::FOLDER | f),
+                                Entry::Node(id) => alloc::format!("f {id} {} {name}\0", self.pool.size(id).unwrap_or(0)),
+                            };
+                            if n == 64 || b.len() + line.len() > room(2) {
+                                more = true;
+                                break 'pages;
+                            }
+                            b.extend_from_slice(line.as_bytes());
+                            n += 1;
+                        }
+                        cur = Some(name);
+                    }
+                    if !full {
                         break;
                     }
-                    b.extend_from_slice(line.as_bytes());
-                    n += 1;
                 }
-                let more = n < total as u64 || total == 64;
                 Ok(with_bytes(&[n, more as u64], b))
             }
             s::ALIAS_SET => {
-                let path = norm(&q.text);
+                let path = self.path(&q.text);
+                self.area(&path)?;
+                self.see(w[0])?;
                 let before = match self.pool.resolve(&path) {
                     Ok(Entry::Node(o)) if o != w[0] => o,
                     _ => 0,
@@ -812,14 +1041,17 @@ impl Server<'_> {
                 Ok(words(&[before]))
             }
             s::ALIAS_DEL => {
-                let path = norm(&q.text);
+                let path = self.path(&q.text);
+                self.area(&path)?;
                 let Entry::Node(n) = self.pool.resolve(&path).map_err(errno)? else { return fail(EISDIR, "is a folder") };
                 self.pool.alias_del(&path).map_err(errno)?;
                 Ok(words(&[n]))
             }
             s::ALIAS_MOVE => {
                 let (from, to) = pair(&q.text);
-                let (from, to) = (norm(from), norm(to));
+                let (from, to) = (self.path(from), self.path(to));
+                self.area(&from)?;
+                self.area(&to)?;
                 let src = self.pool.resolve(&from).map_err(errno)?;
                 let replaced = match self.pool.resolve(&to) {
                     Ok(Entry::Node(o)) if Entry::Node(o) != src => o,
@@ -828,8 +1060,11 @@ impl Server<'_> {
                 self.pool.alias_move(&from, &to, w[0] == 1).map_err(errno)?;
                 Ok(words(&[replaced]))
             }
-            s::MKDIR => self.pool.mkdir(&norm(&q.text)).map(|_| Out::default()).map_err(errno),
-            s::RMDIR => self.pool.rmdir(&norm(&q.text)).map(|_| Out::default()).map_err(errno),
+            s::MKDIR | s::RMDIR => {
+                let path = self.path(&q.text);
+                self.area(&path)?;
+                if q.label == s::MKDIR { self.pool.mkdir(&path) } else { self.pool.rmdir(&path) }.map(|_| Out::default()).map_err(errno)
+            }
             s::DELETE => self.pool.delete(w[0]).map(|_| Out::default()).map_err(errno),
             s::HISTORY => {
                 let mut b = String::new();
@@ -930,7 +1165,7 @@ impl Server<'_> {
                 Ok(words(&out))
             }
             s::INSTALLED => match self.pool.installed(q.text.trim()).map_err(errno)? {
-                Some(n) if self.pool.stat(n).is_ok() => Ok(words(&[n])),
+                Some(n) if self.pool.stat(n).is_ok() && self.visible(n) => Ok(words(&[n])),
                 _ => fail(ENOENT, "nothing installed with that tag"),
             },
             s::TICK => {
@@ -1044,10 +1279,13 @@ impl Server<'_> {
 }
 
 fn serve(pool: &mut Pool, ep: CapSlot, mut msg: ipc::Reply) -> ! {
+    // Who is who: empty until this node's authd sends the table (people are then guests).
+    let mut acc = Access::default();
     loop {
+        let c = acc.caller(msg.badge());
         let req = parse(&msg);
         pool.set_time(now_ms());
-        let r = Server { pool }.handle(req);
+        let r = Server { pool: &mut *pool, acc: &mut acc, c }.handle(req);
         // Built only now: everything above may have used the IPC buffer.
         let reply = match r {
             Ok(out) => {

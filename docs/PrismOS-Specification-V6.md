@@ -460,9 +460,11 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   only where the manifest's `mounts` say (nothing by default since 2026-11-03: the Linux
   view is an abstraction of the store, used where a program needs paths): a Linux path
   prefix onto an alias prefix (`"/www=/www"`, `"/data=/var/nginx tags=nginx"`; the folder is
-  made when the program starts) or onto a tag query (`"/www/models=?model"`, read-only, one
-  file per matching node). nginx sees its site, its own folder for the pid file and the log,
-  and the models, nothing else of the store. `linuxd` owns the POSIX
+  made when the program starts) or onto a tag query (`"/www/models=?model+public"`,
+  read-only, one file per matching node). nginx sees its site, its own folder for the pid
+  file and the log, and the published models, nothing else of the store. A Linux program
+  acts in the store as its owner (Section 5.9): a person's sees what that person may see and
+  writes only in their home. `linuxd` owns the POSIX
   view (`user/linuxd/src/remote.rs`): `open`, `stat`, `getdents64`, `mkdir`, `unlink`,
   `rename`, `truncate`, reads, writes and `sendfile` become store requests by node id;
   files a Linux program creates are nodes tagged `linux linux:<program>` plus the mount's
@@ -935,7 +937,9 @@ casd keeps unique per identity, so installing or falling back is one tag move. `
 spawns `program:<name> installed` and reads `manifest:<name> installed`, `gpud` loads
 `firmware:` and `cuda:` nodes, `webd` serves `ui:` nodes (the ramdisk is the fallback before
 the store is up), `llm` keeps models as `model gguf model:<name>`. History is a tag
-(`history`, `history:<n>`): a node tagged so keeps its previous contents.
+(`history`, `history:<n>`): a node tagged so keeps its previous contents. The owner is the
+principal that created the node, and casd answers every request for its caller: a person
+sees their own nodes, what is shared with them and the machine's files (Section 5.9).
 
 **The interface** is `prism-abi::store`, the only storage protocol, served by `casd` and
 used through `user/prism-store`: `RESOLVE` (a path, `#<id>` or `@<digest prefix>`), `STAT`,
@@ -1118,9 +1122,10 @@ the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 
 ### 5.9 Accounts, sessions and policy (`authd`)
 
-The design and its later steps are in `docs/proposals/2026-11-01-user-access.md`; step U1
-is built (2026-11-03). The kernel knows nothing of people: identity is the **badge** a
-capability carries, which the receiving service sees and the holder cannot change.
+The design and its later steps are in `docs/proposals/2026-11-01-user-access.md`; steps U1
+(accounts) and U2 (owners, private and shared files) are built (2026-11-03). The kernel
+knows nothing of people: identity is the **badge** a capability carries, which the
+receiving service sees and the holder cannot change.
 
 - **Principals.** A badge is `(principal << 32) | session` (`prism_abi::auth`). Principal 0
   is `system`: every unbadged capability init hands to a service, and the workloads the
@@ -1152,10 +1157,10 @@ capability carries, which the receiving service sees and the holder cannot chang
   rename a node or change its features (fabricd never calls authd: authd calls the fabric,
   so waiting on it could deadlock).
 - **Policy** is one store node tagged `policy` for the whole machine: lines `allow|deny
-  <verb> <what> to <who>,...`; verbs `run` (a program) and `use` (a service inside a
-  program), with `read`, `write` and `share` recorded for the store's checks in U2; what is
-  `program:<name>`, `service:<name>` or `*`; who is `user:<name>`, `group:<name>`, a tag or
-  `*`. Open by default: a verb and thing no rule names is allowed, except the services that
+  <verb> <what> to <who>,...`; verbs `run` (a program), `use` (a service inside a
+  program), and `read` and `write` (store nodes with a tag: what is `tag:<t>`); what is
+  `program:<name>`, `service:<name>`, `tag:<t>` or `*`; who is `user:<name>`,
+  `group:<name>`, a tag or `*`. Open by default: a verb and thing no rule names is allowed, except the services that
   reach hardware or the machine itself (`gpu`, `svc`, `ramdisk`, `endpoint`, `login`), which
   need a rule; the first rule about a thing closes it to everyone it does not name; deny
   wins; `role:admin` is never limited. procd checks `run` for the program and `use` for each
@@ -1181,6 +1186,41 @@ capability carries, which the receiving service sees and the holder cannot chang
   `auth::NOTE`) is a line in a store node per node tagged `audit audit:<node> append`, each
   line ending with 16 hex digits of a keyed BLAKE3 chain over the previous one. `user audit
   [n]` pages it for admins.
+- **Owners, private and shared files (U2).** Every store node has an owner, the principal
+  whose badge created it (the machine, shown as `system`, for everything the services make),
+  and casd decides every request from the badge it came with (`user/casd/src/access.rs`):
+  - the owner may read, write, tag and delete a node; admins may do everything;
+  - everyone may read nodes tagged `public` and the machine's own files (an identity tag:
+    `program:`, `manifest:`, `firmware:`, `cuda:`, `rootfs:`, `ui:`, `package:`, `doc:`);
+  - people may read and write nodes tagged `shared` (every person) or `share:<name>` (that
+    person, or that group's members), and what `allow read|write tag:<t>` rules give them;
+    `deny` rules take that away again (never from the owner); the machine's files change
+    only by installing packages;
+  - everything else is invisible: absent from `FIND` and `LIST`, and "not found" on every
+    lookup by path, `#id` or `@digest`, so neither a private node's name nor its id leaks. A
+    folder shows when it leads to the caller's home or holds something it may read;
+  - a person's aliases and folders live in their home, `/home/<name>`, which `~` names in
+    every path (the root for the machine); authd makes each person's home on every node;
+  - the tags the machine trusts when it looks things up (identity tags, `installed`,
+    `ramdisk`, `principal`, `policy`, `audit`, `workload`, `placement-history`, backups,
+    `origin:`, `version:`; `store::machine_tag`) are the machine's and admins' to set, so a
+    person cannot make a node that procd, pkgd or authd would take for theirs; authd and
+    procd also read accounts, rules and workload rows only from nodes the machine owns;
+  - a handle belongs to the principal that opened it.
+
+  casd never asks authd (authd uses the store): authd compiles an **access table** (per
+  person: admin or not, the names `share:` tags may use, the tags of read and write rules)
+  and sends it to its node's casd (`store::ACCESS`, system only) when it changes and every
+  30 s; until it arrives, people are guests (public and system files only). A person's
+  programs act as them everywhere: procd badges their store and fabric capabilities, a
+  remote store sees the badge through the fabric, `linuxd` mints store capabilities badged
+  as each Linux program's owner (procd passes it in `EXEC`) and keeps one handle per owner
+  and file, and webd lists and uploads with the person's capabilities (uploads go to
+  `~/objects`, `~/models`; `llm fetch` to `~/models`). nginx, a workload of the machine,
+  maps only `model public` nodes. `store share <file> public|everyone|<name>` and `store
+  unshare` set the tags; `store stat` shows the owner and who else may use a node; the web
+  interface's Files pane opens in the person's home with an Owner column and Make public /
+  Share buttons, and its Tags pane shows owners.
 - **Commands.** `login <name> [token]` (the token is not echoed) and `logout` in the shell;
   `user` (who am I), `user list|sessions|add|del|token|tag|join|leave|limit|kick|audit`;
   `policy [allow|deny ... | rm <n>]`; `web token <secret>` sets admin's token. The web
@@ -1193,10 +1233,22 @@ seen by host's; bob runs `gpu` on host and is refused `llm`; alice is refused `g
 `llm run` typed on piper is placed on host's GPU as alice and answers at 41.1 tokens per
 second; refusals for `pkg install`, `svc`, `user add`, `policy` and killing others'
 processes; a 1 MiB budget stops alice's large allocation; a process limit of 1 stops bob's
-second program; the web login, its session and its refusals. Not in U1: the store does not
-yet check owners or hide what a person may not read (U2), Linux programs act through
-linuxd's own capabilities, netd and gpud do not look at badges, sessions do not survive a
-reboot, and there are no passkeys (U4).
+second program; the web login, its session and its refusals.
+
+**U2 built and checked 2026-11-03**: in QEMU, 34 checks over two boots (alice's private
+file is invisible to bob by path and by id; bob reads and writes what she shared with him,
+cannot re-tag or delete it, and only reads what she made public; carol sees the file shared
+with her group and the one a `read tag:team` rule gives her, and cannot write it; accounts,
+the policy and workload rows are invisible to people; machine and identity tags and aliases
+outside the home are refused; busybox run by alice sees her home, writes there and is
+refused elsewhere; everything holds after a reboot; the web interface lists per person). On
+both VMs: alice's file on piper, shared with bob, is read and appended by bob on host
+through the fabric, her private one is not found there; the console published the model
+(`store share model:... public`), alice's `llm` used it at 41.0 tokens per second and nginx
+serves it. Not yet: netd and gpud do not look at badges, there are no storage quotas or rate
+limits (U3), sessions do not survive a reboot, no passkeys (U4), workloads act as the
+machine and see everything (program principals, U6), no `chown`, and a deleted account's
+nodes stay, visible to admins only.
 
 ## 6. Verification Strategy
 
@@ -1235,6 +1287,7 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
 | **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
+| **3h** | Private and shared files (user access U2) | Node owners enforced by `casd` for every request (`access.rs`): private by default, `public`, `shared`, `share:<name>` and `read`/`write` tag rules, invisible nodes and folders, homes (`~`), machine-only tags, handles per principal; authd's access table (`store::ACCESS`); Linux programs, web sessions and remote requests act as their owner; `store share|unshare`, owners in `store`, the Files and Tags panes. Section 5.9. | **Done** 2026-11-03: 34 QEMU checks over two boots; on both VMs a file shared across nodes, a private one invisible, a published model used by alice's `llm` and served by nginx |
 | **3g** | Accounts (user access U1) | `authd` (principals, sessions, machine-wide tag-and-rule policy, audit trail as store nodes), every program capability badged with its owner by procd, `run`/`use` gates, per-person memory budgets (`PoolSplit`, frames refunded to their pool) and process limits, admin-only package, service and workload control, badges carried across the fabric, console `login`, web login by account. Section 5.9, `docs/proposals/2026-11-01-user-access.md`. | **Done** 2026-11-03 on QEMU and both VMs: alice may run `llm`, bob `gpu`, each refused the other's, alice's `llm` typed on piper runs on host's GPU as alice at 41.1 tok/s; budgets, limits, refusals and the audit chain checked; Linux programs map the store only where their manifest says; the welcome note is a tagged node (`store cat readme`) |
 | **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |

@@ -1376,6 +1376,13 @@ impl Pool {
         self.stat_any(id)
     }
 
+    /// A live node's owner and tags: what access checks need, without the aliases and
+    /// sizes `stat` gathers.
+    pub fn owner_tags(&mut self, id: u64) -> Result<(u32, Vec<String>)> {
+        let n = self.live_node(id)?;
+        Ok((n.owner, self.node_tags(id)?))
+    }
+
     /// Stat of the node behind an open handle, also after it was deleted.
     pub fn stat_handle(&mut self, h: Handle) -> Result<Stat> {
         let id = self.node_of(h)?;

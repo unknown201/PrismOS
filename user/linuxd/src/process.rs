@@ -200,6 +200,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         pgid: parent.pgid,
         sid: parent.sid,
         name: parent.name.clone(),
+        owner: parent.owner,
         process,
         console,
         net,

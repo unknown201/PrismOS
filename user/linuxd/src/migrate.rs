@@ -382,6 +382,7 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         w.u64(t.pgid as u64);
         w.u64(t.sid as u64);
         w.str(&t.name);
+        w.u64(t.owner);
         w.u64(t.umask as u64);
         w.u64(t.cwd as u64);
         w.u64(t.priority);
@@ -596,6 +597,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             let slot = st.tasks.iter().position(|t| t.is_none()).ok_or("too many Linux processes")?;
             let (ppid, pgid, sid) = (r.u64()? as u32, r.u64()? as u32, r.u64()? as u32);
             let name = r.str()?;
+            let owner = r.u64()?;
+            // Its files reopen as their owner.
+            remote::act_as(owner);
             let (umask, cwd, priority, trace, syscalls) = (r.u64()? as u32, r.n()?, r.u64()?, r.u64()? != 0, r.u64()?);
             let exe = exes.get(r.n()?).cloned().ok_or("blob names an unknown image")?;
             let mut sigactions = Vec::new();
@@ -729,6 +733,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 pgid,
                 sid,
                 name,
+                owner,
                 process,
                 console,
                 net,

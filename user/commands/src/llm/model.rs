@@ -98,7 +98,7 @@ fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, Str
     }
     let s = Stream::get(source)?;
     let tag = alloc::format!("model:{name}");
-    let id = match store().create(&["model", "gguf", &tag], Some(&alloc::format!("/models/{name}")), true) {
+    let id = match store().create(&["model", "gguf", &tag], Some(&alloc::format!("~/models/{name}")), true) {
         Ok(id) => Some((id, 0)),
         Err(e) => {
             note(alloc::format!("not storing ({e})"));

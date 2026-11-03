@@ -61,6 +61,10 @@ fn attr(s: &Cluster, id: u64, key: &str) -> String {
 
 fn read_row(s: &Cluster, id: u64) -> Option<Row> {
     let st = s.stat(id).ok()?;
+    // Workloads run as the machine: only a row the machine wrote is one.
+    if st.owner >= prism_abi::auth::P_FIRST {
+        return None;
+    }
     let name = st.tag_value("workload")?.to_string();
     let text = String::from_utf8_lossy(&s.read_all(id).ok()?).into_owned();
     let get = |k: &str| text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).unwrap_or("").to_string();

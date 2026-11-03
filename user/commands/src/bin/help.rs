@@ -34,7 +34,8 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   user [list|add|token|tag|join|limit|del|kick|sessions|audit]  accounts (changes: admins)\r\n\
   policy [allow|deny <verb> <what> to <who> | rm <n>]  who may run which program and use which service\r\n\
   store cat readme  the welcome note (a store target may be tags naming one node)\r\n\
-  store ls|find|stat|cat|put|tag|attr|alias|mv|rm|history|verify|info  the node's store: nodes, tags, aliases\r\n\
+  store ls|find|stat|cat|put|tag|attr|alias|mv|rm|history|verify|info  the machine's store: nodes, tags, aliases\r\n\
+  store share <file> public|everyone|<name>  share a file; `store ls ~` lists your home\r\n\
   gpu [info]|rd <off>|wr <off> <val>|bios|fw|boot|chan|run  the node's GPU (gpud); boot GSP-RM, chan = compute channel, run = kernels\r\n\
   gpu render rt|tri [<w> <h> [<param>]] [<name>]  ray trace or rasterise on the GPU into /www/<name>.bmp (nginx: /data/<name>.bmp)\r\n\
   llm test|fetch <url>   a language model on the GPU (gpud client protocol; model streamed into VRAM)\r\n\

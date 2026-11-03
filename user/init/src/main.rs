@@ -219,9 +219,10 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
-        // Linux programs see the whole machine's store (other nodes through the fabric).
-        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+        // Linux programs see the whole machine's store (other nodes through the fabric), as
+        // their owner: linuxd mints capabilities badged as each program's owner.
+        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
     start_service(&archive, "procd", &[
         pool.clone(),

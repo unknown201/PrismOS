@@ -109,12 +109,12 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         return Err(String::from("EXEC needs process, console and ELF capabilities"));
     }
     let (process, console, elf_cap) = (caps[0], caps[1], caps[2]);
-    let (elf_len, rootfs_len, priority, flags) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2), msg.word(3));
+    let (elf_len, rootfs_len, priority, flags, owner) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2), msg.word(3), msg.word(4));
     let trace = flags & prism_abi::linux::EXEC_TRACE != 0;
     let rootfs_cap = if rootfs_len > 0 { caps.get(3).copied() } else { None };
     let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_cap.is_some() as usize).copied() } else { None };
     let mut scratch = [0u8; 1024];
-    let n = msg.bytes_at(4, &mut scratch);
+    let n = msg.bytes_at(5, &mut scratch);
     let mut fields = scratch[..n].split(|&b| b == 0).map(|f| String::from(core::str::from_utf8(f).unwrap_or("")));
     let argc: usize = fields.next().and_then(|s| s.parse().ok()).unwrap_or(0);
     let argv: Vec<String> = fields.by_ref().take(argc).collect();
@@ -124,7 +124,9 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         .filter_map(|m| m.strip_prefix("mount=").and_then(|m| m.split_once('=')).map(|(l, f)| (String::from(l), String::from(f))))
         .collect();
     let name = argv.first().cloned().unwrap_or_else(|| String::from("linux"));
-    // The store folders the manifest maps (not tag queries) exist before the program looks.
+    // The store folders the manifest maps (not tag queries) exist before the program looks
+    // (where its owner may make them).
+    remote::act_as(owner);
     for (_, target) in &mounts {
         let folder = target.split_whitespace().next().unwrap_or("");
         if !folder.starts_with('?') && folder != "/" {
@@ -197,6 +199,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         children: Vec::new(),
         zombies: Vec::new(),
         exe: Arc::new(elf),
+        owner,
     });
     drop(st);
     thread::start(tcap).map_err(|e| alloc::format!("start: {e:?}"))?;
@@ -333,6 +336,7 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
         return ipc::Message::new(REPLY_KILL);
     };
     t.threads[ti].in_syscall = true;
+    remote::act_as(t.owner);
     let act = if process::handles(regs.nr()) {
         process::dispatch(&mut st, slot, ti, &mut regs)
     } else {
@@ -678,6 +682,7 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 continue;
             }
             let t = st.tasks[slot].as_mut().unwrap();
+            remote::act_as(t.owner);
             let mut ti = 0;
             while ti < t.threads.len() {
                 if let Some(v) = check_thread_next(t, ti, now, &mut next) {

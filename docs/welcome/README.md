@@ -23,5 +23,20 @@ is set by an admin's rules (`policy` lists them): ask for a tag or a rule, not a
 Each account has a memory budget on every node, and every login, every program you start
 and every refusal is written to the audit trail.
 
-Linux programs see the store only where their manifest maps it; nothing of yours is in a
-Linux file tree unless you put it there.
+## Your files
+
+What you store is yours and private: nobody else sees it, not even its name, until you
+share it. Keep it in your home, `~` (`/home/<your name>`): `store put ~/notes.txt hello`,
+`store ls ~`. Sharing is a tag, and `store share` sets it:
+
+- `store share ~/notes.txt public`: anyone may read it.
+- `store share ~/notes.txt everyone`: every account may read and change it.
+- `store share ~/notes.txt bob`: bob (or every member of a group with that name) may read
+  and change it.
+
+`store unshare` takes it back, and `store stat` shows who may use a file. Files others
+shared with you appear in their home folders and in `store find`. The machine's own files
+(programs, manifests, this note) are readable by everyone.
+
+Linux programs see the store only where their manifest maps it, and they act as you: they
+see what you may see and write only in your home.

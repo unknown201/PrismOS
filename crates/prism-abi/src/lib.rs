@@ -648,9 +648,10 @@ pub mod linux {
     /// Start a Linux program in a prepared `FOREIGN_ABI` process whose supervisor is
     /// `linuxd`. caps = [process, console, ELF frame, rootfs tar frame (when data[1] > 0),
     /// network endpoint (when data[3] has EXEC_NET)]; data[0] = ELF bytes, data[1] = rootfs
-    /// bytes, data[2] = priority, data[3] = flags (EXEC_TRACE, EXEC_NET). Without a network
-    /// endpoint the program may only connect out;
-    /// bytes from data[4] = `argc\0arg0\0arg1\0...env0\0env1\0`. Reply label 0: data[0] =
+    /// bytes, data[2] = priority, data[3] = flags (EXEC_TRACE, EXEC_NET), data[4] = the badge
+    /// of its owner (the store sees the program as that person; 0 = the machine). Without a
+    /// network endpoint the program may only connect out;
+    /// bytes from data[5] = `argc\0arg0\0arg1\0...env0\0env1\0`. Reply label 0: data[0] =
     /// Linux pid; label 1: bytes = error text.
     pub const EXEC: u64 = 0x100;
     pub const EXEC_TRACE: u64 = 1;
@@ -757,7 +758,14 @@ pub mod store {
     /// Request: data[0] = id (a folder id with FOLDER). Reply: data[0] = KIND_*, [1] size,
     /// [2] owner, [3] created, [4] modified, [5] changed (ms), [6] chunk average, [7] flags
     /// (STAT_DIGEST, STAT_TRUNCATED); bytes from data[8] = 32-byte digest (zeros when
-    /// unknown), then tags `\n`-separated, `\0`, aliases `\n`-separated.
+    /// unknown), then the owner's name, `\0`, tags `\n`-separated, `\0`, aliases
+    /// `\n`-separated.
+    ///
+    /// Every request is answered for the caller, the principal in the capability's badge
+    /// (user access U2, spec Section 5.9): a node the caller may not read does not exist for
+    /// it (absent from FIND and LIST, ENOENT everywhere else), one it may read but not change
+    /// answers EACCES. A path starting with `~` is the caller's home (`/home/<name>`; the root
+    /// for the machine).
     pub const STAT: u64 = 2;
     /// Request: data[0] = flags (CREATE_REPLACE), bytes = tags `\0` alias (alias may be
     /// empty). Reply: data[0] = node id.
@@ -856,6 +864,13 @@ pub mod store {
     /// sends it by hand. A blank pool is formatted encrypted when the first message carries
     /// a secret. Reply 0 = serving; 13 = still locked (wrong secret).
     pub const UNLOCK: u64 = 34;
+    /// The access table, from this node's `authd` (system only): data[0] = offset, data[1]
+    /// = total bytes, bytes from data[2] = a piece of the text; the table takes effect when
+    /// the last piece arrives. One line per person: `id\tname\tadmin(0|1)\tnames\tread\t
+    /// read-deny\twrite\twrite-deny`, lists comma-separated (`names`: the person's own name
+    /// and their groups', for `share:<name>`; the others: tags from `allow|deny read|write
+    /// tag:<t>` rules, `*` for every node). Reply data[0] = people in the table.
+    pub const ACCESS: u64 = 35;
 
     // Replication (CasFS C7): a node travels between stores as its chunk list; only the
     // chunks the other store lacks travel as bytes (chunk ids are content digests).
@@ -913,6 +928,28 @@ pub mod store {
     /// Tag prefixes that name what a node is; together with `installed` each is held by one
     /// node (casd enforces it, `casfs::pool::UNIQUE_KINDS`).
     pub const IDENTITY_PREFIXES: &[&str] = &["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:", "doc:"];
+
+    /// Tags the machine trusts when it looks things up (packages, accounts, the policy,
+    /// workloads, placement history, backups): only the machine and admins may set or
+    /// remove them, so a person cannot make a node the system would take for its own.
+    pub const MACHINE_TAGS: &[&str] = &["installed", "ramdisk", "archive", "principal", "policy", "audit", "workload", "placement-history", "backup", "backup-copy"];
+    pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
+
+    pub fn machine_tag(t: &str) -> bool {
+        MACHINE_TAGS.contains(&t) || MACHINE_TAG_PREFIXES.iter().chain(IDENTITY_PREFIXES).any(|p| t.starts_with(p))
+    }
+
+    /// The machine's own files (a program, manifest, firmware, CUDA kernel, Linux root file
+    /// system, web interface file, package or document): readable by everyone.
+    pub fn system_file<S: AsRef<str>>(tags: &[S]) -> bool {
+        tags.iter().any(|t| IDENTITY_PREFIXES.iter().any(|p| t.as_ref().starts_with(p)))
+    }
+
+    /// Sharing tags: `public` (everyone may read), `shared` (every person may read and
+    /// write), `share:<name>` (that person, or that group's members, may read and write).
+    pub const PUBLIC: &str = "public";
+    pub const SHARED: &str = "shared";
+    pub const SHARE_PREFIX: &str = "share:";
 
     /// What a file of the boot image or of a package is, by its name in the archive:
     /// (identity tag prefix, the name after it, the folder its alias goes in). The identity

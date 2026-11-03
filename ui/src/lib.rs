@@ -127,8 +127,8 @@ impl Pane {
             Pane::Processes => &["Node", "PID", "State", "Threads", "CPU ms", "Program", "User", "Placement"],
             Pane::Nodes => &["Node", "Address", "RTT us", "Uptime ms", "Free MiB", "CPUs", "CPU %", "Run queue", "Features"],
             Pane::Packages => &["Package", "Version", "Kind", "Size", "Installed", "Update"],
-            Pane::Store => &["Node", "Size", "Name", "Tags", "Version", "Digest"],
-            Pane::Files => &["", "Size", "Name", "Tags"],
+            Pane::Store => &["Node", "Size", "Name", "Tags", "Version", "Digest", "Owner"],
+            Pane::Files => &["", "Size", "Name", "Tags", "Owner"],
             Pane::Services => &["Service", "State", "Generation"],
         }
     }
@@ -324,6 +324,11 @@ impl App {
                 let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
                 self.node = node.to_string();
                 self.user = user.to_string();
+                // A person starts in their home folder (the machine at the root).
+                if self.path == "/" && !matches!(user, "" | "system" | "console" | "node" | "machine") {
+                    self.path = format!("/home/{user}");
+                    self.refresh(Pane::Files);
+                }
                 self.render_header();
             }
         }
@@ -404,6 +409,11 @@ impl App {
             }
             "kill" => {
                 self.request("kill", &format!("{a}\t{b}"), Pending::Action("kill", vec![Pane::Processes]));
+            }
+            // Sharing is tagging: `public` (anyone reads), `shared` (every account).
+            "tagon" | "tagoff" => {
+                let op = if kind == "tagon" { "tag" } else { "untag" };
+                self.request(op, &format!("{a}\t{b}"), Pending::Action("share", vec![Pane::Files, Pane::Store]));
             }
             "pkg" => {
                 self.request("pkg", &format!("{a}\t{b}"), Pending::Action("package", vec![Pane::Packages, Pane::Store]));
@@ -658,12 +668,17 @@ impl App {
                 Pane::Files => {
                     let (kind, size, name) = (r.first().map(String::as_str).unwrap_or(""), r.get(1).map(String::as_str).unwrap_or(""), r.get(2).map(String::as_str).unwrap_or(""));
                     let tags = r.get(4).map(String::as_str).unwrap_or("");
+                    let owner = r.get(5).map(String::as_str).unwrap_or("");
                     let full = join(&self.path, name);
                     if kind == "d" {
-                        let _ = write!(h, "<td>📁</td><td class=\"num\"></td><td><a data-ev=\"cd:{}\">{}/</a></td><td></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(&full), esc(name), esc(&full));
+                        let _ = write!(h, "<td>📁</td><td class=\"num\"></td><td><a data-ev=\"cd:{}\">{}/</a></td><td></td><td></td><td class=\"actions\"><button data-ev=\"rm:{}/\">Remove</button></td>", esc(&full), esc(name), esc(&full));
                         let _ = size;
                     } else {
-                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"muted\">{}</td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a><button data-ev=\"rm:{}\">Delete</button></td>", esc(size), esc(&full), esc(name), esc(tags), esc(&url_encode(&full)), esc(name), esc(&full));
+                        let id = r.get(3).map(String::as_str).unwrap_or("0");
+                        let has = |t: &str| tags.split(',').any(|x| x == t);
+                        let toggle = |t: &str, on: &str, off: &str| if has(t) { format!("<button data-ev=\"tagoff:{id}:{t}\">{off}</button>") } else { format!("<button data-ev=\"tagon:{id}:{t}\">{on}</button>") };
+                        let share = format!("{}{}", toggle("public", "Make public", "Unpublish"), toggle("shared", "Share", "Unshare"));
+                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"muted\">{}</td><td class=\"muted\">{}</td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a>{share}<button data-ev=\"rm:{}\">Delete</button></td>", esc(size), esc(&full), esc(name), esc(tags), esc(owner), esc(&url_encode(&full)), esc(name), esc(&full));
                     }
                 }
                 _ => {

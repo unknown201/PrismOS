@@ -67,6 +67,8 @@ pub struct Stat {
     pub folder: bool,
     pub size: u64,
     pub owner: u32,
+    /// The owner's name (`system` for the machine's nodes).
+    pub owner_name: String,
     pub created: u64,
     pub modified: u64,
     pub changed: u64,
@@ -222,11 +224,28 @@ impl Store {
                 st.digest = Some(b[..32].try_into().unwrap());
             }
             let rest = String::from_utf8_lossy(&b[32..]).into_owned();
-            let (tags, aliases) = rest.split_once('\0').unwrap_or((&rest, ""));
+            let mut parts = rest.splitn(3, '\0');
+            st.owner_name = String::from(parts.next().unwrap_or(""));
+            let (tags, aliases) = (parts.next().unwrap_or(""), parts.next().unwrap_or(""));
             st.tags = tags.split('\n').filter(|t| !t.is_empty()).map(String::from).collect();
             st.aliases = aliases.split('\n').filter(|t| !t.is_empty()).map(String::from).collect();
         }
         Ok(st)
+    }
+
+    /// Sends the access table (authd, to its own node's store): in pieces that fit a
+    /// request. Returns the people the store now knows.
+    pub fn set_access(&self, text: &[u8]) -> R<u64> {
+        let piece = s::room(2);
+        let mut off = 0;
+        loop {
+            let end = (off + piece).min(text.len());
+            let r = self.call(ipc::Message::new(s::ACCESS).word(off as u64).word(text.len() as u64).bytes(&text[off..end]))?;
+            off = end;
+            if off >= text.len() {
+                return Ok(r.word(0));
+            }
+        }
     }
 
     /// A new node with tags and an optional alias (`replace` takes the alias over).

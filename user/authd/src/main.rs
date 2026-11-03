@@ -19,6 +19,14 @@
 //! - The **audit trail** is one node per node tagged `audit audit:<node> append`: a line per
 //!   login, run, service grant, admin action and refusal, each ending with the first 16
 //!   hex digits of BLAKE3(previous line), so an edited or removed line breaks the chain.
+//! - The **access table** (U2) tells this node's store who each person is: admin or not,
+//!   the names `share:<name>` tags may use (their own and their groups'), and the tags
+//!   `allow|deny read|write tag:<t>` rules give or take. casd decides every request from it
+//!   (it never asks authd, which itself uses the store). A thread sends it when it changes
+//!   and every 30 s, and makes each person's home folder, `/home/<name>`.
+//!
+//! authd trusts only records the machine owns: people cannot set these tags (casd keeps
+//! them for the machine), and a node a person made is never taken for an account or rule.
 #![no_std]
 #![no_main]
 
@@ -28,7 +36,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
 use prism_abi::{CapSlot, Rights, auth, fabric, slots};
-use prism_rt::{cap, dprintln, ipc, sys};
+use prism_rt::{cap, dprintln, ipc, sys, thread};
 use prism_store::{Cluster, Store};
 use spin::Mutex;
 
@@ -120,6 +128,23 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 fn local() -> Store {
     Store(STORE)
+}
+
+/// The state, without spinning: the main loop holds it across store calls, and the access
+/// thread must not starve the store while it waits.
+fn lock_state() -> spin::MutexGuard<'static, State> {
+    loop {
+        if let Some(g) = STATE.try_lock() {
+            return g;
+        }
+        sys::yield_now();
+    }
+}
+
+/// Whether the machine made this node (accounts, rules and the audit trail are the
+/// machine's; a person's node with the same tags is not one).
+fn machine_owned(m: &Cluster, id: u64) -> bool {
+    m.stat(id).is_ok_and(|st| st.owner < auth::P_FIRST)
 }
 
 fn machine() -> Cluster {
@@ -236,7 +261,7 @@ fn audit_line(st: &mut State, event: &str, who: &str, detail: &str) {
 }
 
 fn audit(event: &str, who: &str, detail: &str) {
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     audit_line(&mut st, event, who, detail);
 }
 
@@ -244,7 +269,7 @@ fn audit(event: &str, who: &str, detail: &str) {
 fn open_audit(node: &str) -> (u64, [u8; 32]) {
     let s = local();
     let tag = alloc::format!("audit:{node}");
-    let id = match s.find(&alloc::format!("audit {tag}")).ok().and_then(|v| v.first().copied()) {
+    let id = match s.find(&alloc::format!("audit {tag}")).ok().and_then(|v| v.into_iter().find(|&id| s.stat(id).is_ok_and(|st| st.owner < auth::P_FIRST))) {
         Some(id) => id,
         None => match s.create(&["audit", &tag, "append"], None, false) {
             Ok(id) => id,
@@ -313,7 +338,8 @@ fn load_principals() -> Vec<Principal> {
     let m = machine();
     let mut out: Vec<Principal> = Vec::new();
     for id in m.find("principal").unwrap_or_default() {
-        if let Ok(data) = m.read_all(id)
+        if machine_owned(&m, id)
+            && let Ok(data) = m.read_all(id)
             && let Some(p) = parse_principal(&String::from_utf8_lossy(&data), id)
             && !out.iter().any(|o| o.name == p.name || o.id == p.id)
         {
@@ -363,19 +389,12 @@ fn rules_text(rules: &[Rule]) -> String {
 /// The machine's policy: one node tagged `policy`, wherever it is (every node's authd
 /// reads the same one). Two nodes that booted at once may each have made one: their rules
 /// are merged into the first and the other goes.
-fn load_rules(st: &mut State) {
+/// The policy nodes (the machine's own) and their rules, merged.
+fn fetch_rules() -> (Vec<u64>, Vec<Rule>) {
     let m = machine();
     let mut ids = m.find("policy").unwrap_or_default();
+    ids.retain(|&id| machine_owned(&m, id));
     ids.sort_unstable();
-    if ids.is_empty() {
-        match local().create(&["policy", "history", "sync"], None, false) {
-            Ok(id) => ids.push(id),
-            Err(e) => {
-                dprintln!("authd: no policy node ({e})");
-                return;
-            }
-        }
-    }
     let mut rules: Vec<Rule> = Vec::new();
     for &id in &ids {
         if let Ok(data) = m.read_all(id) {
@@ -383,6 +402,21 @@ fn load_rules(st: &mut State) {
                 if !rules.iter().any(|x| rules_text(core::slice::from_ref(x)) == rules_text(core::slice::from_ref(&r))) {
                     rules.push(r);
                 }
+            }
+        }
+    }
+    (ids, rules)
+}
+
+fn load_rules(st: &mut State) {
+    let m = machine();
+    let (mut ids, rules) = fetch_rules();
+    if ids.is_empty() {
+        match local().create(&["policy", "history", "sync"], None, false) {
+            Ok(id) => ids.push(id),
+            Err(e) => {
+                dprintln!("authd: no policy node ({e})");
+                return;
             }
         }
     }
@@ -441,7 +475,7 @@ impl State {
 /// without the state lock (it is a call through the fabric), remembered a few seconds.
 fn confirm_remote(badge: u64) -> Option<Who> {
     let now = sys::uptime_ms();
-    if let Some((_, _, r)) = STATE.lock().remote.iter().find(|(b, until, _)| *b == badge && now < *until) {
+    if let Some((_, _, r)) = lock_state().remote.iter().find(|(b, until, _)| *b == badge && now < *until) {
         return r.clone();
     }
     let tag = auth::session_node(auth::session_of(badge));
@@ -472,7 +506,7 @@ fn confirm_remote(badge: u64) -> Option<Who> {
         let (name, tags) = text.split_once('\t').unwrap_or((&text, ""));
         Some((String::from(name), tags.split(',').filter(|x| !x.is_empty()).map(String::from).collect()))
     })();
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     st.remote.retain(|(b, until, _)| *b != badge && now < *until);
     st.remote.push((badge, now + REMOTE_TTL_MS, answer.clone()));
     answer
@@ -488,7 +522,7 @@ fn resolve(badge: u64) -> Option<Who> {
         _ => {}
     }
     let sid = auth::session_of(badge);
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     if sid == 0 {
         return None;
     }
@@ -518,7 +552,7 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
     if admin {
         return Ok(name);
     }
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     refresh(&mut st);
     let about: Vec<&Rule> = st.rules.iter().filter(|r| r.verb == verb && (r.what == what || r.what == "*")).collect();
     if about.iter().any(|r| !r.allow && r.who.iter().any(|w| covers(w, &tags))) {
@@ -533,12 +567,111 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
     Err(alloc::format!("{name}: no rule allows {verb} {what}"))
 }
 
+// --- the access table (U2) -------------------------------------------------------------------
+
+/// One line per person for casd (`store::ACCESS`).
+fn access_text(st: &State) -> String {
+    let mut out = String::new();
+    for p in st.principals.iter().filter(|p| p.kind == "person") {
+        let tags = st.effective_tags(p);
+        let admin = tags.iter().any(|t| t == "role:admin");
+        let mut names = alloc::vec![p.name.clone()];
+        names.extend(tags.iter().filter_map(|t| t.strip_prefix("group:")).map(String::from));
+        // read, read-deny, write, write-deny
+        let mut lists: [Vec<String>; 4] = Default::default();
+        for r in st.rules.iter().filter(|r| r.who.iter().any(|w| covers(w, &tags))) {
+            let i = match (r.verb.as_str(), r.allow) {
+                ("read", true) => 0,
+                ("read", false) => 1,
+                ("write", true) => 2,
+                ("write", false) => 3,
+                _ => continue,
+            };
+            let what = if r.what == "*" {
+                "*"
+            } else if let Some(t) = r.what.strip_prefix("tag:") {
+                t
+            } else {
+                continue;
+            };
+            if !lists[i].iter().any(|x| x == what) {
+                lists[i].push(String::from(what));
+            }
+        }
+        out.push_str(&alloc::format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            p.id,
+            p.name,
+            admin as u8,
+            names.join(","),
+            lists[0].join(","),
+            lists[1].join(","),
+            lists[2].join(","),
+            lists[3].join(",")
+        ));
+    }
+    out
+}
+
+/// Keeps this node's store told who is who (see the module text). Accounts and rules are
+/// reloaded here without holding the state (the loads are calls to every node's store).
+extern "C" fn access_thread(_: u64) -> ! {
+    let ntf = ipc::notification_create().expect("access notification");
+    let mut last = String::new();
+    let mut sent_at = 0u64;
+    let mut homes: Vec<String> = Vec::new();
+    loop {
+        let _ = ipc::timer_set(ntf, 2000, 1);
+        let _ = ipc::wait(ntf);
+        let seen = lock_state().loaded_at;
+        if seen == 0 || sys::uptime_ms() >= seen + 5000 {
+            let found = load_principals();
+            let (ids, rules) = fetch_rules();
+            let mut st = lock_state();
+            // Someone reloaded meanwhile (an account change): theirs is newer.
+            if st.loaded_at == seen {
+                if !found.is_empty() || st.principals.is_empty() {
+                    st.principals = found;
+                }
+                if let Some(&first) = ids.first() {
+                    st.policy_node = first;
+                    st.rules = rules;
+                }
+                st.loaded_at = sys::uptime_ms();
+            }
+        }
+        let (text, people) = {
+            let st = lock_state();
+            (access_text(&st), st.principals.iter().filter(|p| p.kind == "person").map(|p| p.name.clone()).collect::<Vec<_>>())
+        };
+        let now = sys::uptime_ms();
+        if text != last || now >= sent_at + 30_000 {
+            match local().set_access(text.as_bytes()) {
+                Ok(_) => {
+                    last = text;
+                    sent_at = now;
+                }
+                Err(e) => dprintln!("authd: the store did not take the access table ({e})"),
+            }
+        }
+        // Every person has a home on every node (empty until they keep something there).
+        for name in people {
+            if !homes.contains(&name) {
+                let path = alloc::format!("/home/{name}");
+                if local().resolve(&path).is_ok() || local().mkdir(&path).is_ok() {
+                    homes.push(name);
+                }
+            }
+        }
+    }
+}
+
 // --- requests ----------------------------------------------------------------------------------
 
 fn login(name: &str, token: &str, how: &str) -> Result<(u64, String), String> {
     let name = if name.is_empty() { "admin" } else { name };
     let now = sys::uptime_ms();
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     if let Some((_, n, until)) = st.failures.iter().find(|(n, _, _)| n == name)
         && *n >= FAIL_LIMIT
         && now < *until
@@ -576,7 +709,7 @@ fn login(name: &str, token: &str, how: &str) -> Result<(u64, String), String> {
 /// Account management; `who` is the admin asking.
 fn user_op(line: &str, who: &str) -> Result<String, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
-    let mut st = STATE.lock();
+    let mut st = lock_state();
     st.loaded_at = 0;
     refresh(&mut st);
     let r = match w.as_slice() {
@@ -623,6 +756,9 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                 let tags: Vec<String> = rest.iter().skip(group as usize).map(|t| t.to_string()).collect();
                 let mut p = Principal { id: st.next_id(), kind: String::from(if group { "group" } else { "person" }), name: name.to_string(), tags, ..Principal::default() };
                 save(&mut p)?;
+                if !group {
+                    let _ = local().mkdir(&alloc::format!("/home/{name}"));
+                }
                 let kind = p.kind.clone();
                 st.principals.push(p);
                 Ok(alloc::format!("{kind} {name} added{}\n", if group { "" } else { "; `user token` lets them log in, `store cat readme` welcomes them" }))
@@ -735,7 +871,7 @@ fn rule_op(line: &str, badge: u64) -> Result<String, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
     if !matches!(w.first(), None | Some(&"list")) {
         let who = decide(badge, "admin", "policy")?;
-        let mut st = STATE.lock();
+        let mut st = lock_state();
         st.loaded_at = 0;
         refresh(&mut st);
         let r = match w.as_slice() {
@@ -762,7 +898,7 @@ fn rule_op(line: &str, badge: u64) -> Result<String, String> {
         }
         return r;
     }
-    let st = STATE.lock();
+    let st = lock_state();
     let mut t = String::new();
     for (i, r) in st.rules.iter().enumerate() {
         t.push_str(&alloc::format!("{i:>3}  {} {} {} to {}\n", if r.allow { "allow" } else { "deny" }, r.verb, r.what, r.who.join(",")));
@@ -779,7 +915,7 @@ fn rule_op(line: &str, badge: u64) -> Result<String, String> {
 /// Up to `lines` lines of the audit trail ending `skip` lines before its end, oldest first,
 /// as many as fit one reply (the command asks page by page): (lines, text).
 fn audit_tail(lines: usize, skip: usize) -> (usize, String) {
-    let id = STATE.lock().audit_node;
+    let id = lock_state().audit_node;
     let s = local();
     let size = s.stat(id).map(|st| st.size).unwrap_or(0);
     let take = size.min(((lines + skip) as u64 * 200).max(2048));
@@ -831,6 +967,7 @@ fn first_boot(st: &mut State) {
         return;
     }
     st.principals.push(admin);
+    let _ = s.mkdir("/home/admin");
     let mut admins = Principal { id: st.next_id(), kind: String::from("group"), name: String::from("admins"), tags: alloc::vec![String::from("role:admin")], members: alloc::vec![String::from("admin")], ..Principal::default() };
     let _ = save(&mut admins);
     st.principals.push(admins);
@@ -842,7 +979,7 @@ fn main(_arg: u64) {
     let (tag, name) = machine().me();
     let seed = gather_seed();
     {
-        let mut st = STATE.lock();
+        let mut st = lock_state();
         st.my_tag = tag;
         st.my_name = if name.is_empty() { String::from("?") } else { name.clone() };
         st.seed = seed;
@@ -855,6 +992,7 @@ fn main(_arg: u64) {
         dprintln!("authd: {people} account(s), {} rule(s), audit trail node {}", st.rules.len(), st.audit_node);
         audit_line(&mut st, "boot", "system", "authd up");
     }
+    thread::spawn(access_thread, 0).expect("access thread");
     // Other nodes confirm this node's sessions through the fabric (`auth@<node>`).
     if let Ok(c) = cap::copy(0, slots::ARG0, 0, Rights::SEND | Rights::GRANT | Rights::DERIVE) {
         let _ = ipc::Message::new(fabric::REGISTER).bytes(b"auth").cap(c).call(FABRIC);
@@ -884,7 +1022,7 @@ fn main(_arg: u64) {
             }
             auth::SESSION => {
                 let secret = text.trim();
-                let st = STATE.lock();
+                let st = lock_state();
                 let found = (!secret.is_empty() && auth::is_machine(caller))
                     .then(|| st.sessions.iter().find(|s| s.secret == secret).map(|s| (s.badge, st.by_id(s.principal).map(|p| p.name.clone()).unwrap_or_default())))
                     .flatten();
@@ -898,7 +1036,7 @@ fn main(_arg: u64) {
                 let badge = w0;
                 if auth::is_machine(caller) || caller == badge {
                     let name = resolve(badge).map(|(n, _)| n).unwrap_or_default();
-                    let mut st = STATE.lock();
+                    let mut st = lock_state();
                     let before = st.sessions.len();
                     st.sessions.retain(|s| s.badge != badge);
                     if st.sessions.len() < before {
@@ -963,7 +1101,7 @@ fn main(_arg: u64) {
                     if tags.iter().any(|t| t == "role:admin") {
                         return Some((0, 0));
                     }
-                    let st = STATE.lock();
+                    let st = lock_state();
                     let p = st.by_id(auth::principal_of(badge))?;
                     Some((if p.memory == 0 { u64::MAX } else { p.memory }, p.procs))
                 })();
@@ -973,7 +1111,7 @@ fn main(_arg: u64) {
                 }
             }
             auth::LOCKED => {
-                let mut st = STATE.lock();
+                let mut st = lock_state();
                 refresh(&mut st);
                 let locked = st.principals.iter().any(|p| p.kind == "person" && !p.token.is_empty());
                 ipc::Message::new(0).word(locked as u64)

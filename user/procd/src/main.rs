@@ -490,7 +490,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     };
     let mut made = Vec::new();
     let res = if is_linux {
-        spawn_linux(binary, &elf_bytes, args, con, priority, services, net)
+        spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge)
     } else {
         let grants = service_grants(services, con, net, pool, &mut made);
         loader::spawn(
@@ -605,7 +605,9 @@ fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
 /// Start a Linux program (spec Section 4.2): create the FOREIGN_ABI process, make `linuxd`
 /// its supervisor and hand it the ELF, the root file system and the console. We keep the
 /// process capability, so exit tracking, `ps` and `kill` work as for native programs.
-fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot) -> Result<CapSlot, String> {
+/// A Linux program under linuxd, acting in the store as `badge` (its owner).
+#[allow(clippy::too_many_arguments)]
+fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64) -> Result<CapSlot, String> {
     let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, binary);
     thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
@@ -650,6 +652,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         .word(rootfs.as_ref().map(|d| d.len()).unwrap_or(0) as u64)
         .word(priority.min(11))
         .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
+        .word(badge)
         .bytes(blob.as_bytes())
         .cap(process)
         .cap(con)

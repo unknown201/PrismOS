@@ -18,7 +18,8 @@ rootfs = "nginx-rootfs.tar"
 # anything written with `store put /www/...` are served at the root), its own folder for
 # the pid file and the access log (/data is /var/nginx in the store, files tagged `linux
 # linux:nginx nginx`), and /www/models (served at /models/), a tag query: every node tagged
-# `model`, wherever it is filed. Nothing else of the store is visible to it.
-mounts = ["/www=/www", "/data=/var/nginx tags=nginx", "/www/models=?model"]
+# `model` and `public` (a model someone published), wherever it is filed. Nothing else of the
+# store is visible to it.
+mounts = ["/www=/www", "/data=/var/nginx tags=nginx", "/www/models=?model+public"]
 latency_class = "interactive"
 trace = false

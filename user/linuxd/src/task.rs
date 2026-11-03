@@ -184,6 +184,8 @@ pub struct Task {
     pub zombies: Vec<Zombie>,
     /// The executable image (`/proc/self/exe`; shared with forked children).
     pub exe: Arc<Vec<u8>>,
+    /// The badge of the person (or the machine, 0) the program acts for in the store.
+    pub owner: u64,
 }
 
 impl Task {

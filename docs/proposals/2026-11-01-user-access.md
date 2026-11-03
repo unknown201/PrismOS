@@ -1,6 +1,6 @@
 # User access in PrismOS: a proposal
 
-Status: revision 2, 2026-11-01; **step U1 built 2026-11-03** (spec Section 5.9 describes it
+Status: revision 2, 2026-11-01; **steps U1 and U2 built 2026-11-03** (spec Section 5.9 describes them
 as built). Written against the V6 specification (Sections 3.1, 3.5, 3.7, 5.4, 5.6, 5.8) and
 the code as of commit 96c3fba; U1 was built on the CasFS store (commit 3455490 onward).
 
@@ -12,7 +12,16 @@ that node's authd; fabricd carries every caller's badge across nodes (needed at 
 a person's program reaches other nodes' procd and store through the fabric); the policy is
 open by default except the services listed in Section 5.9, rather than compiled into a
 snapshot (services ask authd, which refreshes its view every 5 s); budgets are per person
-per node rather than per session; ownership (U2) is not yet enforced by the store.
+per node rather than per session.
+
+How U2 differs (it was written for `fsd`, which CasFS replaced): the store enforces owners
+and tags in `casd` for every request, so there are no inode owner bits; `/shared` and `/pub`
+became tags (`shared`: every person reads and writes, `public`: everyone reads, plus
+`share:<name>` for a person or a group), since a path must not grant anything in CasFS; a
+person's aliases live in `/home/<name>` (`~`); the store refuses people the tags the
+machine trusts (identity, `installed`, `principal`, `policy`, `workload`, backups); casd
+gets an access table from authd rather than calling it; `cas tag|share` became `store
+share|unshare`.
 
 ## 1. The milestone
 
@@ -268,7 +277,7 @@ admin: Section 5.4's signed manifests become the way a program gets standing aut
 | Step | Work | Where |
 | :--- | :--- | :--- |
 | U1 | `authd`: principals, groups, tags, sessions, rules as store objects, the compiled policy frame; `user` and `policy` commands; `procd` RUN with a principal and the `run`/`use` gates; per-session memory sub-pools and process caps; `pkgd`, `svc` admin checks; web login by name and token | new `authd`, `procd`, `pkgd`, `webd`, `init`, `console` |
-| U2 | Owner on `fsd` inodes, `/home/<name>`, `/shared`, `/pub`, invisible directories; owner and tag checks on store refs, filtered listing, `cas tag|share`; the Files and Store panes follow | `fsd`, `pkgd`, `cas`, `fs`, `ui` |
+| U2 | Owner on `fsd` inodes, `/home/<name>`, `/shared`, `/pub`, invisible directories; owner and tag checks on store refs, filtered listing, `cas tag|share`; the Files and Store panes follow (**built** on CasFS: see the status note) | `fsd`, `pkgd`, `cas`, `fs`, `ui` |
 | U3 | Audit log stream, `audit` command, Audit pane; rate limits and quotas in `netd`, `fsd`, `pkgd` | `authd`, services, `ui` |
 | U4 | Passkeys (WebAuthn, ES256 verified with the `p256` crate already built for the node) | `webd`, `ui` |
 | U5 | Node keys, authenticated fabric, principal propagation, `nodes trust` | `fabricd` |

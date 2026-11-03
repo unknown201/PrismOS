@@ -21,10 +21,14 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 \x20      | put <path> <text> | append <path> <text> | rm <target> | mkdir <path> | rmdir <path>\r\n\
 \x20      | tag <target> <tag>... | untag <target> <tag>... | attr <target> [key [value]]\r\n\
 \x20      | alias <target> <path> | unalias <path> | mv <from> <to>\r\n\
+\x20      | share <target> <who>... | unshare <target> <who>...\r\n\
+\x20        (who: public = anyone reads; everyone = every account reads and writes;\r\n\
+\x20         a person or group name = they read and write)\r\n\
 \x20      | history <target> | restore <target> <seq> | verify [query] | info | clean\r\n\
 \x20      | snapshot list | snapshot create <name> [query] | snapshot show|drop|restore <name>\r\n\
 \x20      | unlock <secret>   (an encrypted pool whose secret the host did not supply)\r\n\
-targets: /alias/path, #<node id>, @<digest prefix>, or tags naming one node (`store cat readme`)\r\n\
+targets: /alias/path, ~/path (your home), #<node id>, @<digest prefix>, or tags naming one node\r\n\
+\x20        (`store cat readme`); you see your own nodes, what is shared with you and the system's\r\n\
 queries: tags, key:*, -tag\r\n";
 
 /// The machine's store: this node's casd first, every other node's through the fabric.
@@ -60,7 +64,7 @@ fn when(ms: u64) -> String {
 
 fn node(t: &str) -> Result<u64, String> {
     // Not a path, an id or a digest: tags, and they must name exactly one node.
-    if !t.starts_with(['/', '#', '@']) {
+    if !t.starts_with(['/', '~', '#', '@']) {
         let q = t.replace(',', " ");
         let mut found = s().find(&q).map_err(|e| alloc::format!("{t}: {}", e.msg))?;
         // Several versions of the same thing: the installed one(s).
@@ -105,11 +109,38 @@ fn ls(o: &mut Out, path: &str) -> Result<(), String> {
         if e.folder {
             let _ = write!(o, "{:>9}  {}/\r\n", "", e.name);
         } else {
-            let tags = st.stat(e.id).map(|x| x.tags.join(" ")).unwrap_or_default();
-            let _ = write!(o, "{:>9}  {:<32} {:<7} {tags}\r\n", size(e.size), e.name, st.label(e.id));
+            let (tags, owner) = st.stat(e.id).map(|x| (x.tags.join(" "), x.owner_name)).unwrap_or_default();
+            let _ = write!(o, "{:>9}  {:<32} {:<7} {:<8} {tags}\r\n", size(e.size), e.name, st.label(e.id), owner);
         }
     }
     Ok(())
+}
+
+/// The tag that shares with `who` (see `store share`).
+fn share_tag(who: &str) -> String {
+    match who {
+        "public" | "anyone" => String::from(prism_abi::store::PUBLIC),
+        "everyone" | "all" => String::from(prism_abi::store::SHARED),
+        name => alloc::format!("{}{name}", prism_abi::store::SHARE_PREFIX),
+    }
+}
+
+/// Who besides its owner (and admins) may use a node, from its tags.
+fn access_of(tags: &[String]) -> String {
+    let mut out: Vec<String> = Vec::new();
+    if prism_abi::store::system_file(tags) {
+        out.push(String::from("everyone reads (a system file)"));
+    }
+    for t in tags {
+        if t == prism_abi::store::PUBLIC {
+            out.push(String::from("anyone reads (public)"));
+        } else if t == prism_abi::store::SHARED {
+            out.push(String::from("every account reads and writes (shared)"));
+        } else if let Some(n) = t.strip_prefix(prism_abi::store::SHARE_PREFIX) {
+            out.push(alloc::format!("{n} reads and writes"));
+        }
+    }
+    if out.is_empty() { String::from("private (its owner and admins; policy rules may add readers)") } else { out.join("; ") }
 }
 
 fn stat(o: &mut Out, t: &str) -> Result<(), String> {
@@ -126,7 +157,8 @@ fn stat(o: &mut Out, t: &str) -> Result<(), String> {
     let _ = write!(o, "content  {}\r\n", x.digest.map(|d| alloc::format!("blake3:{}", hex(&d))).unwrap_or_else(|| String::from("(digest computed on demand: `store verify`)")));
     let _ = write!(o, "tags     {}\r\n", if x.tags.is_empty() { String::from("(none)") } else { x.tags.join(" ") });
     let _ = write!(o, "aliases  {}\r\n", if x.aliases.is_empty() { String::from("(none: unfiled)") } else { x.aliases.join("  ") });
-    let _ = write!(o, "owner    {}   created {}   modified {}\r\n", x.owner, when(x.created), when(x.modified));
+    let _ = write!(o, "owner    {}   created {}   modified {}\r\n", if x.owner_name.is_empty() { alloc::format!("#{}", x.owner) } else { x.owner_name.clone() }, when(x.created), when(x.modified));
+    let _ = write!(o, "access   {}\r\n", access_of(&x.tags));
     let _ = write!(o, "chunks   {} average\r\n", size(x.chunk_avg as u64));
     for (k, v) in st.attrs(id).map_err(|e| e.msg)? {
         let _ = write!(o, "attr     {k} = {}\r\n", String::from_utf8_lossy(&v));
@@ -234,6 +266,18 @@ fn main(_arg: u64) {
             let _ = write!(o, "{p} removed; node {l} stays (`store rm {l}` deletes it)\r\n");
         }),
         ["mv", f, t] => st.alias_move(f, t, false).map_err(|e| e.msg).map(|_| ()),
+        ["share", t, who @ ..] if !who.is_empty() => node(t).and_then(|id| {
+            who.iter().try_for_each(|w| st.tag(id, &share_tag(w)).map_err(|e| alloc::format!("{w}: {}", e.msg)))?;
+            let tags = st.stat(id).map(|x| x.tags).unwrap_or_default();
+            let _ = write!(o, "{t}: {}\r\n", access_of(&tags));
+            Ok(())
+        }),
+        ["unshare", t, who @ ..] if !who.is_empty() => node(t).and_then(|id| {
+            who.iter().try_for_each(|w| st.untag(id, &share_tag(w)).map_err(|e| alloc::format!("{w}: {}", e.msg)))?;
+            let tags = st.stat(id).map(|x| x.tags).unwrap_or_default();
+            let _ = write!(o, "{t}: {}\r\n", access_of(&tags));
+            Ok(())
+        }),
         ["history", t] => node(t).and_then(|id| st.history(id).map_err(|e| e.msg)).map(|h| {
             if h.is_empty() {
                 let _ = write!(o, "no versions kept (tag the node `history` or `history:<n>` to keep them)\r\n");
