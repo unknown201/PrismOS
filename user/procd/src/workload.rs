@@ -169,6 +169,22 @@ fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) ->
     r.label() == 0 && counts(r.word(0)) && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
 }
 
+/// Whether an instance that is not running ended on its node (its procd still knows the
+/// pid: a crash, or a kill) rather than going with the node (gone, or rebooted since: its
+/// procd starts a new table).
+fn ended_there(node: &str, pid: u64, my_node: &str, live: &[String]) -> bool {
+    if node == my_node {
+        return crate::TABLE.lock().procs.iter().any(|p| p.pid == pid);
+    }
+    if !live.iter().any(|n| n == node) {
+        return false;
+    }
+    let Some(ep) = procd_at(node) else { return false };
+    let r = ipc::Message::new(procd::STATE).word(pid).call(ep);
+    let _ = cap::delete(ep);
+    matches!(r, Ok(ref r) if r.label() == 0)
+}
+
 pub fn procd_at(node: &str) -> Option<CapSlot> {
     let r = ipc::Message::new(fabric::LOOKUP).bytes(alloc::format!("procd@{node}").as_bytes()).call(crate::FABRIC).ok()?;
     if r.label() != 0 {
@@ -322,7 +338,7 @@ pub fn reconcile() {
                 if let Some((n, p)) = &r.instance
                     && counted(&r.name, n, *p)
                 {
-                    if live.iter().any(|l| l == n) {
+                    if ended_there(n, *p, &me, &live) {
                         crate::history::update(&r.name, n, |h| h.crashes += 1);
                     } else {
                         crate::history::update(&r.name, n, |h| h.lost += 1);

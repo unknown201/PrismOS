@@ -150,11 +150,13 @@ impl Profile {
         let Some(r) = self.on(node) else { return (0, String::new()) };
         let mut score = 0i64;
         let mut why: Vec<String> = Vec::new();
+        // Arriving by a move is a run there too.
+        let runs = (r.runs + r.moves_in).max(r.crashes).max(1);
         if r.crashes > 0 {
             // A crash weighs less the more often it ran there without one.
-            let p = (400 * r.crashes / r.runs.max(1)).min(600) as i64;
+            let p = (400 * r.crashes / runs).min(600) as i64;
             score -= p;
-            why.push(alloc::format!("crashed {} of {} runs here -{p}", r.crashes, r.runs));
+            why.push(alloc::format!("crashed {} of {runs} runs here -{p}", r.crashes));
         } else if r.run_s >= 300 {
             score += 24;
             why.push(alloc::format!("ran here {} min without a crash +24", r.run_s / 60));
