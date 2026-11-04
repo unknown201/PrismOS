@@ -17,8 +17,10 @@
 //!   `service:ramdisk`, `service:endpoint`, `service:login`), which need a rule. `admin`
 //!   needs the `role:admin` tag; admins are never limited.
 //! - The **audit trail** is one node per node tagged `audit audit:<node> append`: a line per
-//!   login, run, service grant, admin action and refusal, each ending with the first 16
-//!   hex digits of BLAKE3(previous line), so an edited or removed line breaks the chain.
+//!   login, run, service grant, admin action and refusal (the store's refusals of people
+//!   too), each ending with the first 16 hex digits of BLAKE3(previous line), so an edited or
+//!   removed line breaks the chain. At 1 MiB the node becomes `audit-archive` and a new one
+//!   continues the chain.
 //! - The **access table** (U2) tells this node's store who each person is: admin or not,
 //!   the names `share:<name>` tags may use (their own and their groups'), and the tags
 //!   `allow|deny read|write tag:<t>` rules give or take. casd decides every request from it
@@ -66,6 +68,9 @@ struct Principal {
     /// MiB of memory on a node (0: the node's default for people; admins are unlimited).
     memory: u64,
     procs: u64,
+    /// MiB and nodes the person may keep in each node's store (0: the store's default).
+    store: u64,
+    nodes: u64,
     /// Its node in the store (a global id when it lives on another node).
     node: u64,
 }
@@ -98,6 +103,8 @@ struct State {
     my_name: String,
     audit_node: u64,
     audit_prev: [u8; 32],
+    /// Bytes in the audit node (it rotates at AUDIT_ROTATE).
+    audit_size: u64,
     seed: [u8; 32],
     counter: u64,
     /// (name, failures, pause until ms)
@@ -120,6 +127,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     my_name: String::new(),
     audit_node: 0,
     audit_prev: [0; 32],
+    audit_size: 0,
     seed: [0; 32],
     counter: 0,
     failures: Vec::new(),
@@ -255,8 +263,33 @@ fn audit_line(st: &mut State, event: &str, who: &str, detail: &str) {
         Ok((h, _)) => {
             let _ = s.write(h, u64::MAX, line.as_bytes());
             let _ = s.close(h);
+            st.audit_size += line.len() as u64;
         }
         Err(e) => dprintln!("authd: audit: {e}"),
+    }
+    if st.audit_size >= AUDIT_ROTATE {
+        rotate_audit(st);
+    }
+}
+
+/// An audit node this large is archived and a new one continues.
+const AUDIT_ROTATE: u64 = 1 << 20;
+
+/// The current audit node becomes `audit-archive` (kept, readable by admins) and a new one
+/// takes over; its first line carries the chain on.
+fn rotate_audit(st: &mut State) {
+    let s = local();
+    let tag = alloc::format!("audit:{}", st.my_name);
+    match s.create(&["audit", &tag, "append"], None, false) {
+        Ok(id) => {
+            let old = st.audit_node;
+            let _ = s.untag(old, "audit");
+            let _ = s.tag(old, "audit-archive");
+            st.audit_node = id;
+            st.audit_size = 0;
+            audit_line(st, "rotate", "system", &alloc::format!("audit trail continues from node #{old} (now audit-archive)"));
+        }
+        Err(e) => dprintln!("authd: cannot rotate the audit trail ({e})"),
     }
 }
 
@@ -266,7 +299,7 @@ fn audit(event: &str, who: &str, detail: &str) {
 }
 
 /// This node's audit node, and the chain value its last line ended with.
-fn open_audit(node: &str) -> (u64, [u8; 32]) {
+fn open_audit(node: &str) -> (u64, [u8; 32], u64) {
     let s = local();
     let tag = alloc::format!("audit:{node}");
     let id = match s.find(&alloc::format!("audit {tag}")).ok().and_then(|v| v.into_iter().find(|&id| s.stat(id).is_ok_and(|st| st.owner < auth::P_FIRST))) {
@@ -275,7 +308,7 @@ fn open_audit(node: &str) -> (u64, [u8; 32]) {
             Ok(id) => id,
             Err(e) => {
                 dprintln!("authd: no audit trail ({e})");
-                return (0, [0; 32]);
+                return (0, [0; 32], 0);
             }
         },
     };
@@ -293,7 +326,7 @@ fn open_audit(node: &str) -> (u64, [u8; 32]) {
             }
         }
     }
-    (id, prev)
+    (id, prev, size)
 }
 
 // --- principals ----------------------------------------------------------------------------------
@@ -313,6 +346,8 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
             "members" => p.members = list(v),
             "memory" => p.memory = v.parse().unwrap_or(0),
             "procs" => p.procs = v.parse().unwrap_or(0),
+            "store" => p.store = v.parse().unwrap_or(0),
+            "nodes" => p.nodes = v.parse().unwrap_or(0),
             _ => {}
         }
     }
@@ -321,7 +356,7 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
 
 fn render(p: &Principal) -> String {
     alloc::format!(
-        "id = {}\nkind = {}\nname = {}\ntags = {}\ntoken = {}\nmembers = {}\nmemory = {}\nprocs = {}\n",
+        "id = {}\nkind = {}\nname = {}\ntags = {}\ntoken = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\n",
         p.id,
         p.kind,
         p.name,
@@ -329,7 +364,9 @@ fn render(p: &Principal) -> String {
         p.token,
         p.members.join(","),
         p.memory,
-        p.procs
+        p.procs,
+        p.store,
+        p.nodes
     )
 }
 
@@ -598,8 +635,9 @@ fn access_text(st: &State) -> String {
                 lists[i].push(String::from(what));
             }
         }
+        let quota = |v: u64| if admin { String::from("u") } else { alloc::format!("{v}") };
         out.push_str(&alloc::format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             p.id,
             p.name,
             admin as u8,
@@ -607,7 +645,9 @@ fn access_text(st: &State) -> String {
             lists[0].join(","),
             lists[1].join(","),
             lists[2].join(","),
-            lists[3].join(",")
+            lists[3].join(","),
+            quota(p.store),
+            quota(p.nodes)
         ));
     }
     out
@@ -726,6 +766,12 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                     if p.procs != 0 {
                         x.push(alloc::format!("{} processes", p.procs));
                     }
+                    if p.store != 0 {
+                        x.push(alloc::format!("{} MiB stored", p.store));
+                    }
+                    if p.nodes != 0 {
+                        x.push(alloc::format!("{} nodes", p.nodes));
+                    }
                     if p.token.is_empty() {
                         x.push(String::from("no token: cannot log in"));
                     }
@@ -840,11 +886,16 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
             match *what {
                 "memory" => p.memory = v,
                 "procs" => p.procs = v,
-                _ => return Err(String::from("limit <name> memory <MiB> | procs <n>")),
+                "store" => p.store = v,
+                "nodes" => p.nodes = v,
+                _ => return Err(String::from("limit <name> memory <MiB> | procs <n> | store <MiB> | nodes <n>")),
             }
             let mut p = p.clone();
             save(&mut p)?;
-            Ok(alloc::format!("{name}: memory {} MiB, {} processes (0 = the default)\n", p.memory, p.procs))
+            Ok(alloc::format!(
+                "{name}: memory {} MiB, {} processes, store {} MiB, {} nodes per node (0 = the default)\n",
+                p.memory, p.procs, p.store, p.nodes
+            ))
         }
         ["kick", name] => {
             let Some(id) = st.by_name(name).map(|p| p.id) else { return Err(String::from("no such account")) };
@@ -854,7 +905,7 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
         }
         _ => Err(String::from(
             "usage: user list | sessions | add <name> [group] [tag...] | del <name> | token <name> <secret>|off\n\
-             \x20      | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs <n> | kick <name>",
+             \x20      | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs|store|nodes <n> | kick <name>",
         )),
     };
     if r.is_ok() && !matches!(w.first(), Some(&"list") | Some(&"sessions")) {
@@ -914,16 +965,21 @@ fn rule_op(line: &str, badge: u64) -> Result<String, String> {
 
 /// Up to `lines` lines of the audit trail ending `skip` lines before its end, oldest first,
 /// as many as fit one reply (the command asks page by page): (lines, text).
-fn audit_tail(lines: usize, skip: usize) -> (usize, String) {
+/// The newest `lines` lines after skipping `skip`, oldest first, as many as fit a reply. With
+/// a filter, only lines holding every one of its words (a name, an event, a path), from the
+/// newest 256 KiB.
+fn audit_tail(lines: usize, skip: usize, filter: &str) -> (usize, String) {
     let id = lock_state().audit_node;
     let s = local();
     let size = s.stat(id).map(|st| st.size).unwrap_or(0);
-    let take = size.min(((lines + skip) as u64 * 200).max(2048));
+    let want = if filter.is_empty() { ((lines + skip) as u64 * 200).max(2048) } else { 256 << 10 };
+    let take = size.min(want);
     let mut b = alloc::vec![0u8; take as usize];
     let n = s.read(prism_abi::store::NODE | id, size - take, &mut b).unwrap_or(0);
     b.truncate(n);
     let text = String::from_utf8_lossy(&b).into_owned();
-    let all: Vec<&str> = text.lines().skip(if take < size { 1 } else { 0 }).collect();
+    let words: Vec<&str> = filter.split_whitespace().collect();
+    let all: Vec<&str> = text.lines().skip(if take < size { 1 } else { 0 }).filter(|l| words.iter().all(|w| l.contains(w))).collect();
     let end = all.len().saturating_sub(skip);
     let mut picked: Vec<&str> = Vec::new();
     let mut bytes = 0;
@@ -983,9 +1039,10 @@ fn main(_arg: u64) {
         st.my_tag = tag;
         st.my_name = if name.is_empty() { String::from("?") } else { name.clone() };
         st.seed = seed;
-        let (node, prev) = open_audit(&st.my_name.clone());
+        let (node, prev, size) = open_audit(&st.my_name.clone());
         st.audit_node = node;
         st.audit_prev = prev;
+        st.audit_size = size;
         refresh(&mut st);
         first_boot(&mut st);
         let people = st.principals.iter().filter(|p| p.kind == "person").count();
@@ -1006,8 +1063,12 @@ fn main(_arg: u64) {
         let caller = msg.badge();
         let label = msg.label();
         let (w0, w1) = (msg.word(0), msg.word(1));
-        let at = if label == auth::CHECK || label == auth::NOTE { if label == auth::NOTE { 2 } else { 1 } } else { 0 };
-        let n = msg.bytes_at(at, &mut scratch);
+        let at = match label {
+            auth::CHECK => 1,
+            auth::NOTE | auth::AUDIT => 2,
+            _ => 0,
+        };
+        let n = if msg.len() > at { msg.bytes_at(at, &mut scratch) } else { 0 };
         let text = String::from_utf8_lossy(&scratch[..n]).into_owned();
         let reply = match label {
             auth::LOGIN => {
@@ -1089,7 +1150,7 @@ fn main(_arg: u64) {
             },
             auth::AUDIT => match decide(caller, "admin", "audit") {
                 Ok(_) => {
-                    let (n, text) = audit_tail(w0.clamp(1, 200) as usize, w1 as usize);
+                    let (n, text) = audit_tail(w0.clamp(1, 200) as usize, w1 as usize, text.trim());
                     ipc::Message::new(0).word(n as u64).bytes(text.as_bytes())
                 }
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

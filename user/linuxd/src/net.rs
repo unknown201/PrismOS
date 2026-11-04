@@ -74,7 +74,7 @@ fn netd_of(t: &Task) -> CapSlot {
     if c != 0 {
         return c;
     }
-    match ipc::Message::new(net::OUTBOUND_CAP).call(NETD) {
+    match ipc::Message::new(net::OUTBOUND_CAP).word(0).call(NETD) {
         Ok(r) if r.label() == 0 && !r.caps().is_empty() => {
             let c = r.caps()[0];
             OUTBOUND.store(c, Ordering::Relaxed);

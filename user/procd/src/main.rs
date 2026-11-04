@@ -485,7 +485,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     };
     let net = match vif {
         Some((_, c)) => c,
-        None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(),
+        None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(badge),
         None => 0,
     };
     let mut made = Vec::new();
@@ -753,19 +753,25 @@ fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Res
 // --- networks (One-machine W2) ----------------------------------------------------------------
 
 /// The node's address for connecting out only (what programs without a network of their own
-/// get as `net`), fetched from netd once.
-static OUTBOUND: Mutex<CapSlot> = Mutex::new(0);
+/// get as `net`), fetched from netd once per person: netd counts each person's sockets by
+/// the endpoint's badge (the machine's programs share one).
+static OUTBOUND: Mutex<Vec<(u32, CapSlot)>> = Mutex::new(Vec::new());
 
-fn outbound_cap() -> CapSlot {
+fn outbound_cap(badge: u64) -> CapSlot {
+    let p = prism_abi::auth::principal_of(badge);
+    let p = if p < prism_abi::auth::P_FIRST { 0 } else { p };
     let mut o = OUTBOUND.lock();
-    if *o == 0
-        && let Ok(r) = ipc::Message::new(net::OUTBOUND_CAP).call(NET)
+    if let Some(&(_, c)) = o.iter().find(|x| x.0 == p) {
+        return c;
+    }
+    if let Ok(r) = ipc::Message::new(net::OUTBOUND_CAP).word(p as u64).call(NET)
         && r.label() == 0
         && let Some(&c) = r.caps().first()
     {
-        *o = c;
+        o.push((p, c));
+        return c;
     }
-    *o
+    0
 }
 
 fn parse_ipv4(s: &str) -> Option<u64> {
@@ -1349,7 +1355,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         };
         let net = match vif {
             Some((_, c)) => c,
-            None if tr.services.iter().any(|s| s == "net") => outbound_cap(),
+            None if tr.services.iter().any(|s| s == "net") => outbound_cap(badge_of(&tr.services)),
             None => 0,
         };
         let t_vif = sys::uptime_us();

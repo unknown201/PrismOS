@@ -75,6 +75,10 @@ pub fn c_store() -> CapSlot {
 pub fn c_fabric() -> CapSlot {
     CALLER.lock().0.fabric
 }
+pub fn caller_badge() -> u64 {
+    CALLER.lock().0.badge
+}
+
 pub fn caller_name() -> String {
     let n = CALLER.lock().1.clone();
     if n.is_empty() { String::from("machine") } else { n }

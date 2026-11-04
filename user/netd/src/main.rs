@@ -74,12 +74,20 @@ struct TcpConn {
     listening_port: Option<u16>,
     /// Closed gracefully; freed once the socket is no longer open.
     closing: bool,
+    /// The person who made it (0: the machine), for the per-person limit.
+    owner: u32,
 }
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, closing: false }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, closing: false, owner: 0 }
     }
+}
+
+/// Sockets a person holds on every network of this node (closing ones still hold buffers).
+fn sockets_of(st: &Stack, person: u32) -> usize {
+    let count = |tcp: &Vec<Option<TcpConn>>| tcp.iter().flatten().filter(|c| c.owner == person).count();
+    st.node.as_ref().map_or(0, |n| count(&n.tcp)) + st.vifs.iter().map(|v| count(&v.net.tcp)).sum::<usize>()
 }
 
 fn new_tcp_socket(rx_kib: usize, tx_kib: usize) -> tcp::Socket<'static> {
@@ -282,9 +290,10 @@ fn net_of<'a>(node: &'a mut Option<Net>, vifs: &'a mut [Vif], id: u64) -> Option
     if id == NODE { node.as_mut() } else { vifs.iter_mut().find(|v| v.id == id).map(|v| &mut v.net) }
 }
 
-/// The network a caller's badge puts it on, and whether it may accept connections.
+/// The network a caller's badge puts it on (its low half; the high half is the person),
+/// and whether it may accept connections.
 fn caller_net(badge: u64) -> (u64, bool) {
-    match badge {
+    match badge & 0xffff_ffff {
         0 => (NODE, true),
         net::BADGE_OUTBOUND => (NODE, false),
         b if b >= net::BADGE_VIF => (b - net::BADGE_VIF, true),
@@ -968,6 +977,8 @@ fn serve(ep: CapSlot) -> ! {
         let mut minted: Option<CapSlot> = None;
         let (my_net, may_listen) = caller_net(msg.badge());
         let substrate = msg.badge() == 0;
+        // The person behind the endpoint (0 for the machine and workloads).
+        let person = (msg.badge() >> 32) as u32;
         let reply = match msg.label() {
             net::INFO => {
                 let mut st = STACK.lock();
@@ -1009,7 +1020,11 @@ fn serve(ep: CapSlot) -> ! {
                 let ip = msg.word(0) as u32;
                 let port = msg.word(1) as u16;
                 let mut st = STACK.lock();
+                let used = if person >= 16 { sockets_of(&st, person) } else { 0 };
                 let result = (|| {
+                    if used >= net::SOCKETS_PER_PERSON {
+                        return Err(net::E_LIMIT);
+                    }
                     let Stack { node, vifs, next_port, .. } = &mut *st;
                     let net = net_of(node, vifs, my_net).ok_or(2u64)?;
                     if net.ip.is_none() {
@@ -1020,7 +1035,9 @@ fn serve(ep: CapSlot) -> ! {
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
                     sock.connect(net.iface.context(), (Ipv4Address::from_bits(ip), port), local).map_err(|_| 1u64)?;
                     let handle = net.sockets.add(sock);
-                    Ok(tcp_insert(&mut net.tcp, TcpConn::new(handle)) as u64)
+                    let mut conn = TcpConn::new(handle);
+                    conn.owner = person;
+                    Ok(tcp_insert(&mut net.tcp, conn) as u64)
                 })();
                 drop(st);
                 kick();
@@ -1326,7 +1343,7 @@ fn serve(ep: CapSlot) -> ! {
                 }
                 None => ipc::Message::new(1),
             },
-            net::OUTBOUND_CAP if substrate => match cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, net::BADGE_OUTBOUND) {
+            net::OUTBOUND_CAP if substrate => match cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, (if msg.is_empty() { 0 } else { msg.word(0) & 0xffff_ffff }) << 32 | net::BADGE_OUTBOUND) {
                 Ok(c) => {
                     minted = Some(c);
                     ipc::Message::new(0).cap(c)

@@ -159,6 +159,8 @@ fn main(_arg: u64) {
         Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
         // Backups go to other nodes' stores through the fabric.
         Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // What the store refuses people goes to the audit trail.
+        Grant(auth_ep, slots::ARG3, Rights::SEND),
     ]);
     // casd's first message is the secret; it answers once its pool is mounted.
     if let Err(e) = prism_store::Store(fs_ep).unlock(&key) {

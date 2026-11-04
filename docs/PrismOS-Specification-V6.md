@@ -1123,7 +1123,8 @@ the entropy on a CPU without `rdrand` is timing jitter, not a hardware source.
 ### 5.9 Accounts, sessions and policy (`authd`)
 
 The design and its later steps are in `docs/proposals/2026-11-01-user-access.md`; steps U1
-(accounts) and U2 (owners, private and shared files) are built (2026-11-03). The kernel
+(accounts), U2 (owners, private and shared files) and U3 (quotas, limits, the audit trail's
+filters and rotation) are built (2026-11-03). The kernel
 knows nothing of people: identity is the **badge** a capability carries, which the
 receiving service sees and the holder cannot change.
 
@@ -1185,7 +1186,10 @@ receiving service sees and the holder cannot change.
   every refusal (including the process limit and services' own refusals, sent with
   `auth::NOTE`) is a line in a store node per node tagged `audit audit:<node> append`, each
   line ending with 16 hex digits of a keyed BLAKE3 chain over the previous one. `user audit
-  [n]` pages it for admins.
+  [n] [word...]` pages it for admins, showing only lines that hold every word given (a
+  name, an event, a path), and the web interface's Audit pane lists the newest 200 lines.
+  At 1 MiB the node is retagged `audit-archive` (kept, an admin's to read) and a new one
+  continues the chain with a `rotate` line naming the old one.
 - **Owners, private and shared files (U2).** Every store node has an owner, the principal
   whose badge created it (the machine, shown as `system`, for everything the services make),
   and casd decides every request from the badge it came with (`user/casd/src/access.rs`):
@@ -1221,6 +1225,26 @@ receiving service sees and the holder cannot change.
   unshare` set the tags; `store stat` shows the owner and who else may use a node; the web
   interface's Files pane opens in the person's home with an Owner column and Make public /
   Share buttons, and its Tags pane shows owners.
+- **Limits (U3).** For people other than admins:
+  - **Storage quotas**, per person and per node's store: bytes (by default a quarter of the
+    store's data partition) and nodes (50000), set with `user limit <name> store <MiB>` and
+    `nodes <n>`. casd counts what each owner's nodes hold (their current size; shared
+    content counts in full for each owner) once at start and keeps the totals with every
+    write, truncate, create, delete, restore and replication; a change that would pass the
+    quota answers EDQUOT (a Linux program sees "Quota exceeded"), and the owner is charged
+    whoever writes. `store usage` shows a person what they keep on each node against their
+    quota, `store usage all` shows admins every owner's, and the web Files pane shows it.
+  - **Open handles**: 256 per person in each store (EMFILE).
+  - **Scans**: lookups that walk many entries (FIND, LIST, the folder visibility checks
+    behind them, `@digest`) spend a budget of entries that refills at 50000 a second; an
+    empty budget answers EAGAIN, so no account can keep a store busy walking its tree.
+    Plain reads and writes are not limited.
+  - **Sockets**: netd's endpoint badges carry the person in their high half (procd asks netd
+    for an outbound endpoint per person); each person may hold 32 TCP sockets on a node.
+    People's programs connect out only (they get no listening network).
+  - **Refusals are audited**: what the store refuses a person (EACCES, EDQUOT, EMFILE,
+    EAGAIN) goes to the audit trail through a casd thread of its own (`auth::NOTE`; casd
+    never waits on authd), once per person and reason every 10 s.
 - **Commands.** `login <name> [token]` (the token is not echoed) and `logout` in the shell;
   `user` (who am I), `user list|sessions|add|del|token|tag|join|leave|limit|kick|audit`;
   `policy [allow|deny ... | rm <n>]`; `web token <secret>` sets admin's token. The web
@@ -1245,10 +1269,23 @@ refused elsewhere; everything holds after a reboot; the web interface lists per 
 both VMs: alice's file on piper, shared with bob, is read and appended by bob on host
 through the fabric, her private one is not found there; the console published the model
 (`store share model:... public`), alice's `llm` used it at 41.0 tokens per second and nginx
-serves it. Not yet: netd and gpud do not look at badges, there are no storage quotas or rate
-limits (U3), sessions do not survive a reboot, no passkeys (U4), workloads act as the
-machine and see everything (program principals, U6), no `chown`, and a deleted account's
-nodes stay, visible to admins only.
+serves it.
+
+**U3 built and checked 2026-11-03**: in QEMU, 17 checks over two boots (a 1 MiB quota stops
+alice's copy of a 2 MiB file with "Quota exceeded" and lets a small one through; a 3-node
+quota stops her fourth node, also after a reboot, when the totals are counted again from
+disk; bob keeps the default; the refusals are in the audit trail and `user audit 10 quota`
+finds them; the web Audit pane lists the trail for an admin and refuses alice), and U2's 34
+checks still pass. On both VMs: alice's usage on both nodes, her busybox fetching the
+package index through her own netd endpoint, a quota refusal and its audit line. Found on
+the VMs: casd counted usage before reading init's first request, and the disk reads behind
+the count overwrote it in the IPC buffer, so init saw no store and nothing registered
+`store@<node>` (QEMU's small, cached store hid it); the first request is now read first. Not
+yet: gpud does not look at badges (GPU memory is never freed and one channel serves every
+caller, so a per-person GPU limit needs GPU memory management first), sessions do not
+survive a reboot, no passkeys (U4), workloads act as the machine and see everything
+(program principals, U6), no `chown`, a deleted account's nodes stay, visible to admins
+only, and the scan and socket limits were not driven to their edge in a test.
 
 ## 6. Verification Strategy
 
@@ -1287,6 +1324,7 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
 | **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
+| **3i** | Quotas, limits and the audit trail (user access U3) | Per-person storage quotas (bytes, nodes) kept by casd for every change, `user limit ... store|nodes`, `store usage [all]`; open-handle and scan limits in casd; per-person socket limit in netd (principal in the endpoint badge); store refusals audited; `user audit [n] [words]`, audit rotation at 1 MiB, the web Audit pane and usage line. Section 5.9. | **Done** 2026-11-03: 17 QEMU checks over two boots; on both VMs quota refusal and its audit line, per-person network, usage on both nodes |
 | **3h** | Private and shared files (user access U2) | Node owners enforced by `casd` for every request (`access.rs`): private by default, `public`, `shared`, `share:<name>` and `read`/`write` tag rules, invisible nodes and folders, homes (`~`), machine-only tags, handles per principal; authd's access table (`store::ACCESS`); Linux programs, web sessions and remote requests act as their owner; `store share|unshare`, owners in `store`, the Files and Tags panes. Section 5.9. | **Done** 2026-11-03: 34 QEMU checks over two boots; on both VMs a file shared across nodes, a private one invisible, a published model used by alice's `llm` and served by nginx |
 | **3g** | Accounts (user access U1) | `authd` (principals, sessions, machine-wide tag-and-rule policy, audit trail as store nodes), every program capability badged with its owner by procd, `run`/`use` gates, per-person memory budgets (`PoolSplit`, frames refunded to their pool) and process limits, admin-only package, service and workload control, badges carried across the fabric, console `login`, web login by account. Section 5.9, `docs/proposals/2026-11-01-user-access.md`. | **Done** 2026-11-03 on QEMU and both VMs: alice may run `llm`, bob `gpu`, each refused the other's, alice's `llm` typed on piper runs on host's GPU as alice at 41.1 tok/s; budgets, limits, refusals and the audit chain checked; Linux programs map the store only where their manifest says; the welcome note is a tagged node (`store cat readme`) |
 | **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |

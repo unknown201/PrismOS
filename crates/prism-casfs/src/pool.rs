@@ -1376,6 +1376,35 @@ impl Pool {
         self.stat_any(id)
     }
 
+    /// A node's owner (also one deleted while open).
+    pub fn owner(&mut self, id: u64) -> Result<u32> {
+        Ok(self.get_node(id)?.owner)
+    }
+
+    /// What each owner keeps: (owner, bytes of current content, live nodes). One pass over
+    /// every node, for quotas (casd keeps the totals up to date from then on).
+    pub fn usage_by_owner(&mut self) -> Result<Vec<(u32, u64, u64)>> {
+        let mut nodes = Vec::new();
+        for (key, v) in self.tree.prefix(&k(keys::NODE))? {
+            let n = NodeRec::decode(&v)?;
+            if n.flags & NODE_ZOMBIE == 0 {
+                nodes.push((num(&key, 1), n.owner));
+            }
+        }
+        let mut out: Vec<(u32, u64, u64)> = Vec::new();
+        for (id, owner) in nodes {
+            let size = self.size(id).unwrap_or(0);
+            match out.iter_mut().find(|o| o.0 == owner) {
+                Some(o) => {
+                    o.1 += size;
+                    o.2 += 1;
+                }
+                None => out.push((owner, size, 1)),
+            }
+        }
+        Ok(out)
+    }
+
     /// A live node's owner and tags: what access checks need, without the aliases and
     /// sizes `stat` gathers.
     pub fn owner_tags(&mut self, id: u64) -> Result<(u32, Vec<String>)> {

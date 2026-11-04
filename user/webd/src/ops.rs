@@ -139,6 +139,8 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "rmdir" => st().rmdir(rest).map(|_| ("ok", String::new())).map_err(se),
         "write" => write(rest).map(|_| ("ok", String::new())),
         "whoami" => Ok(("ok", alloc::format!("{}\t{}", self_node(), crate::caller_name()))),
+        "audit" => audit_rows(rest).map(|s| ("rows", s)),
+        "usage" => usage_text().map(|s| ("ok", s)),
         _ => Err(alloc::format!("unknown op {op}")),
     };
     match r {
@@ -309,6 +311,57 @@ fn node_row(s: &Cluster, id: u64) -> Option<String> {
         stat.digest.map(|d| hex(&d)).unwrap_or_default(),
         stat.owner_name
     ))
+}
+
+/// The newest lines of the audit trail (admins only), newest first: time, node, event, who,
+/// detail. `rest` = words every line must hold.
+fn audit_rows(rest: &str) -> Result<String, String> {
+    prism_rt::auth::require(crate::AUTHD, crate::caller_badge(), "admin", "audit")?;
+    let mut lines: Vec<String> = Vec::new();
+    let want = 200u64;
+    while (lines.len() as u64) < want {
+        let r = ipc::Message::new(prism_abi::auth::AUDIT).word(want - lines.len() as u64).word(lines.len() as u64).bytes(rest.trim().as_bytes()).call(crate::AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(errtext(&r));
+        }
+        let n = r.word(0);
+        let mut b = [0u8; prism_abi::IPC_DATA_BYTES];
+        let k = r.bytes_at(1, &mut b);
+        if n == 0 {
+            break;
+        }
+        // Each page is oldest first; pages come newest first.
+        let page: Vec<String> = String::from_utf8_lossy(&b[..k]).lines().map(String::from).collect();
+        lines.extend(page.into_iter().rev());
+    }
+    let mut out = String::new();
+    for l in lines {
+        let mut w = l.split_whitespace();
+        let (date, time, node, event, who) = (w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""), w.next().unwrap_or(""));
+        let detail: Vec<&str> = w.collect();
+        out.push_str(&alloc::format!("{date} {time}\t{node}\t{event}\t{who}\t{}\n", detail.join(" ").replace('\t', " ")));
+    }
+    Ok(out)
+}
+
+fn human(n: u64) -> String {
+    match n {
+        u64::MAX => String::from("no limit"),
+        n if n >= 1 << 30 => alloc::format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
+        n if n >= 1 << 20 => alloc::format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
+        n if n >= 1 << 10 => alloc::format!("{} KiB", n >> 10),
+        n => alloc::format!("{n} B"),
+    }
+}
+
+/// What the caller keeps in this node's store, against its quota.
+fn usage_text() -> Result<String, String> {
+    let [b, qb, n, qn, _] = prism_store::Store(c_store()).usage().map_err(se)?;
+    Ok(if qb == u64::MAX {
+        alloc::format!("{} in {n} files here", human(b))
+    } else {
+        alloc::format!("{} of {} in {n} of {qn} files here", human(b), human(qb))
+    })
 }
 
 /// Nodes matching a tag query (empty = all), as rows (see `node_row`).

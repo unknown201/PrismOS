@@ -79,9 +79,10 @@ enum Pane {
     Store,
     Files,
     Services,
+    Audit,
 }
 
-const PANES: [Pane; 7] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services];
+const PANES: [Pane; 8] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services, Pane::Audit];
 
 impl Pane {
     fn key(self) -> &'static str {
@@ -93,6 +94,7 @@ impl Pane {
             Pane::Store => "tags",
             Pane::Files => "files",
             Pane::Services => "services",
+            Pane::Audit => "audit",
         }
     }
     fn from_key(k: &str) -> Option<Pane> {
@@ -107,6 +109,7 @@ impl Pane {
             Pane::Store => "Tags",
             Pane::Files => "Files",
             Pane::Services => "Services",
+            Pane::Audit => "Audit",
         }
     }
     /// The webd op that fills the pane's table.
@@ -119,6 +122,7 @@ impl Pane {
             Pane::Store => "find",
             Pane::Files => "ls",
             Pane::Services => "services",
+            Pane::Audit => "audit",
         }
     }
     fn columns(self) -> &'static [&'static str] {
@@ -130,6 +134,7 @@ impl Pane {
             Pane::Store => &["Node", "Size", "Name", "Tags", "Version", "Digest", "Owner"],
             Pane::Files => &["", "Size", "Name", "Tags", "Owner"],
             Pane::Services => &["Service", "State", "Generation"],
+            Pane::Audit => &["Time", "Node", "Event", "Who", "Detail"],
         }
     }
     /// Columns compared as numbers when sorting.
@@ -141,7 +146,7 @@ impl Pane {
             Pane::Store => col <= 1,
             Pane::Files => col == 1,
             Pane::Services => col == 2,
-            Pane::Terminal => false,
+            Pane::Terminal | Pane::Audit => false,
         }
     }
     /// Refreshed on the two-second tick while shown.
@@ -166,6 +171,7 @@ enum Pending {
     /// An action whose outcome shows in the status line; refresh these panes after.
     Action(&'static str, Vec<Pane>),
     Whoami,
+    Usage,
 }
 
 struct App {
@@ -177,6 +183,8 @@ struct App {
     running: Option<(u64, String)>,
     tables: HashMap<Pane, Table>,
     path: String,
+    /// What the person keeps in this node's store (the Files pane shows it).
+    usage: String,
     /// The Tags pane's query (empty = every node).
     query: String,
     viewer: Option<(String, String)>,
@@ -207,6 +215,7 @@ impl App {
             running: None,
             tables,
             path: String::from("/"),
+            usage: String::new(),
             query: String::new(),
             viewer: None,
             status: String::from("connecting"),
@@ -236,6 +245,9 @@ impl App {
             _ => String::new(),
         };
         self.request(pane.op(), &args, Pending::Table(pane));
+        if pane == Pane::Files {
+            self.request("usage", "", Pending::Usage);
+        }
     }
 
     fn refresh_all(&mut self) {
@@ -320,6 +332,13 @@ impl App {
                     self.refresh(p);
                 }
             }
+            (Pending::Usage, "ok") => {
+                self.usage = payload.to_string();
+                if self.pane == Pane::Files {
+                    self.render_view();
+                }
+            }
+            (Pending::Usage, _) => {}
             (Pending::Whoami, _) => {
                 let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
                 self.node = node.to_string();
@@ -585,6 +604,7 @@ impl App {
                 let t = &self.tables[&Pane::Files];
                 h.push_str("<div class=\"bar\">");
                 h.push_str(&breadcrumb(&self.path));
+                let _ = write!(h, "<span class=\"muted\">{}</span>", esc(&self.usage));
                 let _ = write!(h, "<span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", esc(&t.filter));
                 h.push_str("<input data-in=\"mkdir\" data-clear placeholder=\"new directory ⏎\"><input data-in=\"newfile\" data-clear placeholder=\"new file ⏎\">");
                 h.push_str("<button data-ev=\"upload:files\">Upload…</button><button data-ev=\"refresh:files\">Refresh</button></div>");

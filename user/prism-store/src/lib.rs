@@ -62,6 +62,9 @@ pub struct Resolved {
     pub mode: u32,
 }
 
+/// One owner's usage of a store: (name, bytes, nodes, byte quota, node quota).
+pub type Usage = (String, u64, u64, u64, u64);
+
 #[derive(Clone, Debug, Default)]
 pub struct Stat {
     pub folder: bool,
@@ -602,6 +605,26 @@ impl Store {
         let body = alloc::format!("{name}\0{query}");
         let r = self.call(ipc::Message::new(s::SNAPSHOT).word(op).bytes(body.as_bytes()))?;
         Ok(String::from_utf8_lossy(&bytes(&r, 0)).into_owned())
+    }
+
+    /// What the caller keeps in this store and may keep: (bytes, byte quota, nodes, node
+    /// quota, open handles); quotas are u64::MAX when there is none.
+    pub fn usage(&self) -> R<[u64; 5]> {
+        let r = self.call(ipc::Message::new(s::USAGE).word(0))?;
+        Ok([r.word(0), r.word(1), r.word(2), r.word(3), r.word(4)])
+    }
+
+    /// Every owner's usage here (admins).
+    pub fn usage_all(&self) -> R<Vec<Usage>> {
+        let r = self.call(ipc::Message::new(s::USAGE).word(1))?;
+        let text = String::from_utf8_lossy(&bytes(&r, 0)).into_owned();
+        Ok(text
+            .lines()
+            .filter_map(|l| {
+                let f: Vec<&str> = l.split('\t').collect();
+                Some((String::from(*f.first()?), f.get(1)?.parse().ok()?, f.get(2)?.parse().ok()?, f.get(3)?.parse().ok()?, f.get(4)?.parse().ok()?))
+            })
+            .collect())
     }
 
     /// Gives casd the secret of an encrypted pool (empty: there is none).

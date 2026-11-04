@@ -14,7 +14,9 @@
 //! pool without the right secret stays locked, answering only `UNLOCK` (`store unlock`).
 //!
 //! Every request is answered for its caller, the principal in the capability's badge
-//! (`access`): people see their own nodes, what is shared with them and the machine's files.
+//! (`access`): people see their own nodes, what is shared with them and the machine's files,
+//! within their quotas and limits; what the store refuses a person goes to the audit trail
+//! (a thread of its own sends it to authd, so serving never waits on authd).
 
 #![no_std]
 #![no_main]
@@ -41,6 +43,8 @@ prism_rt::entry!(main);
 const BLK: CapSlot = slots::ARG1;
 /// The fabric (backups to other nodes' stores).
 const FABRIC: CapSlot = slots::ARG2;
+/// authd, for the audit trail (the note thread only).
+const AUTHD: CapSlot = slots::ARG3;
 
 const ENOENT: u64 = 2;
 const EIO: u64 = 5;
@@ -52,6 +56,9 @@ const EISDIR: u64 = 21;
 const EINVAL: u64 = 22;
 const ENOSPC: u64 = 28;
 const ENOTEMPTY: u64 = 39;
+const EDQUOT: u64 = s::EDQUOT;
+const EMFILE: u64 = s::EMFILE;
+const EAGAIN: u64 = s::EAGAIN;
 
 /// Owner recorded for the nodes the machine makes (shown as `system`; people's nodes carry
 /// their principal id).
@@ -98,6 +105,85 @@ fn main(_arg: u64) {
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
     thread::spawn(backup_thread, ep as u64).expect("backup thread");
     serve(&mut pool, ep, msg);
+}
+
+
+// --- refusals into the audit trail ---------------------------------------------------------
+
+/// Refusals waiting for the note thread: (badge, text).
+static NOTES: spin::Mutex<alloc::collections::VecDeque<(u64, String)>> = spin::Mutex::new(alloc::collections::VecDeque::new());
+/// The note thread's notification (0 until it runs).
+static NOTE_NTF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// What was noted lately (principal, text, ms), so a program retrying does not flood the trail.
+static NOTED: spin::Mutex<Vec<(u32, String, u64)>> = spin::Mutex::new(Vec::new());
+
+fn start_notes() {
+    if let Ok(ntf) = ipc::notification_create() {
+        NOTE_NTF.store(ntf as u64, core::sync::atomic::Ordering::Relaxed);
+        let _ = thread::spawn(note_thread, ntf as u64);
+    }
+}
+
+/// Queue a refusal for the audit trail (once per principal and text every 10 s).
+fn note(badge: u64, text: String) {
+    let now = sys::uptime_ms();
+    let p = auth::principal_of(badge);
+    {
+        let mut noted = NOTED.lock();
+        noted.retain(|n| now < n.2 + 10_000);
+        if noted.iter().any(|n| n.0 == p && n.1 == text) {
+            return;
+        }
+        noted.push((p, text.clone(), now));
+    }
+    {
+        let mut q = NOTES.lock();
+        if q.len() >= 64 {
+            return;
+        }
+        q.push_back((badge, text));
+    }
+    let ntf = NOTE_NTF.load(core::sync::atomic::Ordering::Relaxed);
+    if ntf != 0 {
+        let _ = ipc::signal(ntf as CapSlot, 1);
+    }
+}
+
+extern "C" fn note_thread(ntf: u64) -> ! {
+    loop {
+        let _ = ipc::wait(ntf as CapSlot);
+        loop {
+            let next = NOTES.lock().pop_front();
+            let Some((badge, text)) = next else { break };
+            let _ = ipc::Message::new(auth::NOTE).word(badge).word(0).bytes(text.as_bytes()).call(AUTHD);
+        }
+    }
+}
+
+/// A request's name in the audit trail.
+fn op_name(label: u64) -> &'static str {
+    match label {
+        s::RESOLVE => "lookup",
+        s::CREATE => "create",
+        s::OPEN => "open",
+        s::WRITE | s::WRITE_FRAME => "write",
+        s::TRUNCATE => "truncate",
+        s::TAG => "tag",
+        s::UNTAG => "untag",
+        s::SETATTR | s::DELATTR => "attr",
+        s::FIND => "find",
+        s::LIST => "list",
+        s::ALIAS_SET => "alias",
+        s::ALIAS_DEL => "unalias",
+        s::ALIAS_MOVE => "move",
+        s::MKDIR => "mkdir",
+        s::RMDIR => "rmdir",
+        s::DELETE => "delete",
+        s::RESTORE => "restore",
+        s::SNAPSHOT => "snapshot",
+        s::CLEAN => "clean",
+        _ => "request",
+    }
 }
 
 /// Transfers into this store in progress (replication, C7): chunks arriving in pieces and
@@ -741,6 +827,43 @@ impl Server<'_> {
         }
     }
 
+    /// `folder_visible` with a fresh budget, spending what it walked.
+    fn folder_shows(&mut self, path: &str) -> bool {
+        let mut budget = FOLDER_BUDGET;
+        let shows = self.folder_visible(path, &mut budget);
+        self.acc.scan_spend(self.c, (FOLDER_BUDGET - budget) as u64);
+        shows
+    }
+
+    /// A lookup that walks entries may start (the caller's scan budget is not spent).
+    fn may_scan(&mut self) -> R<()> {
+        if self.acc.scan_ok(self.c, sys::uptime_ms()) { Ok(()) } else { fail(EAGAIN, "too many lookups at once; slow down") }
+    }
+
+    /// The node a handle word addresses.
+    fn node_of_word(&mut self, word: u64) -> R<u64> {
+        if word & s::NODE != 0 { Ok(word & !s::NODE) } else { self.pool.node_of(Handle(word & !s::NODE)).map_err(errno) }
+    }
+
+    /// Before a write that ends at `end` (u64::MAX: appends `len`): the node's owner and
+    /// size, once the owner's quota has room for what it grows by.
+    fn quota_room(&mut self, id: u64, off: u64, len: u64) -> R<(u32, u64)> {
+        let owner = self.pool.owner(id).map_err(errno)?;
+        let old = self.pool.size(id).map_err(errno)?;
+        let end = if off == u64::MAX { old.saturating_add(len) } else { off.saturating_add(len) };
+        if end > old {
+            self.acc.fits(owner, end - old, 0).map_err(|e| (EDQUOT, e))?;
+        }
+        Ok((owner, old))
+    }
+
+    /// After a change to node `id`: charge its owner what its size changed by.
+    fn settle(&mut self, id: u64, owner: u32, old: u64) {
+        if let Ok(new) = self.pool.size(id) {
+            self.acc.charge(owner, new as i64 - old as i64, 0);
+        }
+    }
+
     /// A path, `#id` or `@digest prefix`, as the caller may see it.
     fn resolve(&mut self, target: &str) -> R<Entry> {
         let t = target.trim();
@@ -751,6 +874,10 @@ impl Server<'_> {
             return Ok(Entry::Node(id));
         }
         if let Some(prefix) = t.strip_prefix('@') {
+            // A walk over every node.
+            self.may_scan()?;
+            let all = self.acc.total_nodes();
+            self.acc.scan_spend(self.c, all);
             return match self.pool.node_by_digest_prefix(prefix).map_err(errno)? {
                 Some(n) if self.visible(n) => Ok(Entry::Node(n)),
                 _ => fail(ENOENT, "no node holds that content"),
@@ -760,9 +887,10 @@ impl Server<'_> {
         let e = self.pool.resolve(&path).map_err(errno)?;
         match e {
             Entry::Node(n) => self.see(n)?,
+            Entry::Folder(_) if self.c.full() || self.acc.toward_home(self.c, &path) => {}
             Entry::Folder(_) => {
-                let mut budget = FOLDER_BUDGET;
-                if !self.folder_visible(&path, &mut budget) {
+                self.may_scan()?;
+                if !self.folder_shows(&path) {
                     return hidden();
                 }
             }
@@ -780,6 +908,7 @@ impl Server<'_> {
             s::DELETE => self.shareable(w0),
             s::CHUNKS | s::CHUNK_READ | s::SYNC_NEED | s::SYNC_CHUNK | s::SYNC_CHUNK_END | s::SYNC_LIST | s::SYNC_SET | s::TICK => self.machine_only(),
             s::CLEAN | s::SNAPSHOT => self.admin_only(),
+            s::FIND | s::LIST => self.may_scan(),
             _ => Ok(()),
         }
     }
@@ -856,6 +985,7 @@ impl Server<'_> {
                 if !alias.is_empty() {
                     self.area(&alias)?;
                 }
+                self.acc.fits(owner, 0, 1).map_err(|e| (EDQUOT, e))?;
                 let id = self.pool.create(owner, &tags, None).map_err(errno)?;
                 if !alias.is_empty()
                     && let Err(e) = self.pool.alias_set(id, &alias, w[0] & s::CREATE_REPLACE != 0)
@@ -863,6 +993,7 @@ impl Server<'_> {
                     let _ = self.pool.delete(id);
                     return Err(errno(e));
                 }
+                self.acc.charge(owner, 0, 1);
                 Ok(words(&[id]))
             }
             s::OPEN => {
@@ -871,7 +1002,14 @@ impl Server<'_> {
                 } else {
                     self.see(w[0])?;
                 }
+                if !self.c.full() && self.acc.handles_of(self.c.principal) >= access::HANDLES_PER_PERSON {
+                    return fail(EMFILE, "too many open files");
+                }
+                let before = if w[1] & s::OPEN_TRUNC != 0 && w[1] & s::OPEN_WRITE != 0 { Some((self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?)) } else { None };
                 let h = self.pool.open(w[0], Self::open_flags(w[1])).map_err(errno)?;
+                if let Some((owner, old)) = before {
+                    self.settle(w[0], owner, old);
+                }
                 self.acc.opened(h.0, self.c);
                 let size = self.pool.size(w[0]).map_err(errno)?;
                 Ok(words(&[h.0, size]))
@@ -883,7 +1021,10 @@ impl Server<'_> {
             }
             s::WRITE => {
                 self.target(w[0], true)?;
+                let id = self.node_of_word(w[0])?;
+                let (owner, old) = self.quota_room(id, w[1], q.data.len() as u64)?;
                 let size = self.write(w[0], w[1], &q.data)?;
+                self.acc.charge(owner, size as i64 - old as i64, 0);
                 Ok(words(&[q.data.len() as u64, size]))
             }
             s::READ_FRAME => {
@@ -894,12 +1035,17 @@ impl Server<'_> {
             }
             s::WRITE_FRAME => {
                 let frame = q.frame.ok_or((EINVAL, String::from("no frame")))?;
-                let r = self.target(w[0], true).and_then(|_| self.write_frame(w[0], w[1], w[2] as usize, frame));
+                let r = self.write_frame_checked(w[0], w[1], w[2], frame);
                 let _ = cap::delete(frame);
                 r.map(|size| words(&[w[2], size]))
             }
-            s::TRUNCATE if w[0] & s::NODE != 0 => self.pool.truncate_at(w[0] & !s::NODE, w[1]).map(|_| Out::default()).map_err(errno),
-            s::TRUNCATE => self.pool.truncate(Handle(w[0]), w[1]).map(|_| Out::default()).map_err(errno),
+            s::TRUNCATE => {
+                let id = self.node_of_word(w[0])?;
+                let (owner, old) = self.quota_room(id, 0, w[1])?;
+                if w[0] & s::NODE != 0 { self.pool.truncate_at(w[0] & !s::NODE, w[1]) } else { self.pool.truncate(Handle(w[0]), w[1]) }.map_err(errno)?;
+                self.settle(id, owner, old);
+                Ok(Out::default())
+            }
             s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {
@@ -927,6 +1073,18 @@ impl Server<'_> {
                     return fail(EACCES, &alloc::format!("the tag {tag} is the machine's to set"));
                 }
                 if q.label == s::TAG { self.pool.tag(w[0], tag) } else { self.pool.untag(w[0], tag) }.map(|_| Out::default()).map_err(errno)
+            }
+            s::USAGE if w[0] == 1 => {
+                self.admin_only()?;
+                let mut t = self.acc.usage_text();
+                t.truncate(room(0));
+                Ok(with_bytes(&[], t.into_bytes()))
+            }
+            s::USAGE => {
+                let owner = if self.c.class == Class::Machine { OWNER } else { self.c.principal };
+                let (b, n) = self.acc.usage(owner);
+                let (qb, qn) = self.acc.quota(owner);
+                Ok(words(&[b, qb, n, qn, self.acc.handles_of(self.c.principal) as u64]))
             }
             s::ACCESS => {
                 if self.c.class != Class::Machine || self.c.principal != auth::P_SYSTEM {
@@ -967,6 +1125,7 @@ impl Server<'_> {
                 let mut ids = Vec::new();
                 loop {
                     let (found, cursor) = self.pool.find(&q.text, next, max - ids.len()).map_err(errno)?;
+                    self.acc.scan_spend(self.c, found.len() as u64);
                     for id in found {
                         if self.visible(id) {
                             ids.push(id);
@@ -985,11 +1144,8 @@ impl Server<'_> {
                 let (path, after) = pair(&q.text);
                 let path = self.path(path);
                 let mut cur = (!after.is_empty()).then(|| String::from(after));
-                if !self.c.full() {
-                    let mut budget = FOLDER_BUDGET;
-                    if matches!(self.pool.resolve(&path), Ok(Entry::Folder(_))) && !self.folder_visible(&path, &mut budget) {
-                        return hidden();
-                    }
+                if !self.c.full() && matches!(self.pool.resolve(&path), Ok(Entry::Folder(_))) && !self.folder_shows(&path) {
+                    return hidden();
                 }
                 // Entries the caller may see, up to 64 or a reply's room; invisible ones are
                 // skipped (pages are read until the reply is full or the folder ends).
@@ -1004,9 +1160,8 @@ impl Server<'_> {
                             || match e {
                                 Entry::Node(id) => self.visible(id),
                                 Entry::Folder(_) => {
-                                    let mut budget = FOLDER_BUDGET;
                                     let child = join(&path, &name);
-                                    self.folder_visible(&child, &mut budget)
+                                    self.folder_shows(&child)
                                 }
                             };
                         if show {
@@ -1065,7 +1220,12 @@ impl Server<'_> {
                 self.area(&path)?;
                 if q.label == s::MKDIR { self.pool.mkdir(&path) } else { self.pool.rmdir(&path) }.map(|_| Out::default()).map_err(errno)
             }
-            s::DELETE => self.pool.delete(w[0]).map(|_| Out::default()).map_err(errno),
+            s::DELETE => {
+                let (owner, size) = (self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?);
+                self.pool.delete(w[0]).map_err(errno)?;
+                self.acc.charge(owner, -(size as i64), -1);
+                Ok(Out::default())
+            }
             s::HISTORY => {
                 let mut b = String::new();
                 for v in self.pool.history(w[0]).map_err(errno)? {
@@ -1077,7 +1237,12 @@ impl Server<'_> {
                 }
                 Ok(with_bytes(&[], b.into_bytes()))
             }
-            s::RESTORE => self.pool.restore(w[0], w[1]).map(|_| Out::default()).map_err(errno),
+            s::RESTORE => {
+                let (owner, old) = (self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?);
+                self.pool.restore(w[0], w[1]).map_err(errno)?;
+                self.settle(w[0], owner, old);
+                Ok(Out::default())
+            }
             s::CHUNKS => {
                 let first = w[1] as usize;
                 match self.pool.chunk_digests(w[0]).map_err(errno)? {
@@ -1149,7 +1314,9 @@ impl Server<'_> {
                     }
                 };
                 let d: [u8; 32] = q.data.get(..32).and_then(|d| d.try_into().ok()).ok_or((EINVAL, String::from("digest")))?;
+                let (owner, old) = (self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?);
                 self.pool.set_chunks(w[0], &list, d).map_err(errno)?;
+                self.settle(w[0], owner, old);
                 Ok(Out::default())
             }
             s::DIGEST => self.pool.digest(w[0]).map(|d| with_bytes(&[], d.to_vec())).map_err(errno),
@@ -1225,6 +1392,10 @@ impl Server<'_> {
                     }
                     s::SNAP_RESTORE => {
                         let (r, same, gone) = self.pool.restore_snapshot(name).map_err(errno)?;
+                        // Many nodes changed: count again.
+                        if let Ok(u) = self.pool.usage_by_owner() {
+                            self.acc.set_usage(u);
+                        }
                         alloc::format!("{r} {same} {gone}")
                     }
                     _ => return fail(EINVAL, "unknown snapshot operation"),
@@ -1264,6 +1435,16 @@ impl Server<'_> {
         r
     }
 
+    /// WRITE_FRAME with the access check and the owner's quota.
+    fn write_frame_checked(&mut self, h: u64, off: u64, len: u64, frame: CapSlot) -> R<u64> {
+        self.target(h, true)?;
+        let id = self.node_of_word(h)?;
+        let (owner, old) = self.quota_room(id, off, len)?;
+        let size = self.write_frame(h, off, len as usize, frame)?;
+        self.acc.charge(owner, size as i64 - old as i64, 0);
+        Ok(size)
+    }
+
     fn write_frame(&mut self, h: u64, off: u64, len: usize, frame: CapSlot) -> R<u64> {
         let (_, pages) = mem::frame_info(frame).map_err(|_| (EINVAL, String::from("not a frame")))?;
         if len > (pages * 4096) as usize {
@@ -1278,14 +1459,38 @@ impl Server<'_> {
     }
 }
 
-fn serve(pool: &mut Pool, ep: CapSlot, mut msg: ipc::Reply) -> ! {
+fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
+    // The first request, read before anything else touches the IPC buffer: counting usage
+    // below reads the disk through blkd, which would overwrite it.
+    let mut next = (msg.badge(), parse(&msg));
     // Who is who: empty until this node's authd sends the table (people are then guests).
     let mut acc = Access::default();
+    // What every owner keeps, counted once; kept up to date by every change from here on.
+    match pool.usage_by_owner() {
+        Ok(u) => acc.set_usage(u),
+        Err(e) => dprintln!("casd: cannot count usage ({e}); quotas start from zero"),
+    }
+    let i = pool.info();
+    acc.default_bytes = i.segments_total * i.segment_bytes / 4;
+    start_notes();
     loop {
-        let c = acc.caller(msg.badge());
-        let req = parse(&msg);
+        let (badge, req) = next;
+        let c = acc.caller(badge);
+        // What a refusal is about, for the audit trail (people's refusals only).
+        let about = (c.class != Class::Machine).then(|| match req.label {
+            s::RESOLVE | s::LIST | s::CREATE | s::ALIAS_SET | s::ALIAS_DEL | s::ALIAS_MOVE | s::MKDIR | s::RMDIR | s::FIND => {
+                let t: String = req.text.chars().take(80).map(|ch| if ch == '\0' { ' ' } else { ch }).collect();
+                (req.label, t)
+            }
+            l => (l, alloc::format!("#{}", req.w[0] & !(s::NODE | s::HANDLE))),
+        });
         pool.set_time(now_ms());
         let r = Server { pool: &mut *pool, acc: &mut acc, c }.handle(req);
+        if let (Err((n, why)), Some((label, what))) = (&r, about)
+            && matches!(*n, EACCES | EDQUOT | EMFILE | EAGAIN)
+        {
+            note(badge, alloc::format!("store {} {what}: {why}", op_name(label)));
+        }
         // Built only now: everything above may have used the IPC buffer.
         let reply = match r {
             Ok(out) => {
@@ -1300,6 +1505,7 @@ fn serve(pool: &mut Pool, ep: CapSlot, mut msg: ipc::Reply) -> ! {
             }
             Err((n, why)) => ipc::Message::new(n).bytes(why.as_bytes()),
         };
-        msg = reply.reply_recv(ep).expect("reply_recv");
+        let msg = reply.reply_recv(ep).expect("reply_recv");
+        next = (msg.badge(), parse(&msg));
     }
 }

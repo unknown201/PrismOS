@@ -6,9 +6,10 @@
 //!   user token <name> <secret>|off         the token they log in with (`login <name>`)
 //!   user tag <name> +tag|-tag...           tags, e.g. +role:admin, +team:ml
 //!   user join|leave <name> <group>
-//!   user limit <name> memory <MiB>|procs <n>   0 = the default
+//!   user limit <name> memory <MiB>|procs <n>|store <MiB>|nodes <n>   0 = the default
 //!   user del <name> | kick <name>
-//!   user audit [n]                         the last lines of the audit trail
+//!   user audit [n] [word...]               the last lines of the audit trail (those with
+//!                                          every word: a name, an event, a path)
 //!
 //! Everything but `user` alone is an admin's (the console is one).
 #![no_std]
@@ -64,11 +65,16 @@ fn main(_arg: u64) {
         },
         Some("audit") => {
             // Page backwards from the end, then print oldest first.
-            let want: u64 = words.next().and_then(|w| w.parse().ok()).unwrap_or(20).clamp(1, 200);
+            let rest: alloc::vec::Vec<&str> = words.collect();
+            let (want, filter) = match rest.first().and_then(|w| w.parse::<u64>().ok()) {
+                Some(n) => (n, rest[1..].join(" ")),
+                None => (20, rest.join(" ")),
+            };
+            let want = want.clamp(1, 200);
             let mut pages: alloc::vec::Vec<String> = alloc::vec::Vec::new();
             let mut got = 0u64;
             while got < want {
-                match ipc::Message::new(auth::AUDIT).word(want - got).word(got).call(slots::AUTH) {
+                match ipc::Message::new(auth::AUDIT).word(want - got).word(got).bytes(filter.as_bytes()).call(slots::AUTH) {
                     Ok(r) if r.label() == 0 => {
                         let n = r.word(0);
                         let mut b = [0u8; prism_abi::IPC_DATA_BYTES];

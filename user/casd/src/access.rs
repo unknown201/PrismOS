@@ -23,12 +23,48 @@
 //!   things up (`store::machine_tag`: identity tags, `installed`, `principal`, `policy`,
 //!   `workload`, backups, ...) are the machine's and admins' to set.
 //! - **Handles** belong to the principal that opened them.
+//!
+//! Limits (U3), for people other than admins:
+//! - **Quotas.** What an owner's nodes hold now (their current size, shared content counted
+//!   in full for each) and how many there are, against the person's quota from the access
+//!   table (by default a quarter of this store's data partition and 50000 nodes). A write,
+//!   truncate or create past it answers EDQUOT; the owner is charged, whoever writes.
+//! - **Open handles:** 256 per person (EMFILE).
+//! - **Scans:** lookups that walk many entries (FIND, LIST and the folder checks behind
+//!   them, `@digest`) spend a budget of entries refilled at 50000 a second; an empty budget
+//!   answers EAGAIN, so one account cannot keep the store busy walking the tree.
 
 use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use prism_abi::{auth, store as s};
+
+/// A quota as the access table gives it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Limit {
+    /// The store's default.
+    #[default]
+    Default,
+    Max(u64),
+    Unlimited,
+}
+
+fn limit(field: Option<&str>, unit: u64) -> Limit {
+    match field.map(str::trim) {
+        Some("u") => Limit::Unlimited,
+        None | Some("") | Some("0") => Limit::Default,
+        Some(v) => v.parse::<u64>().map(|n| Limit::Max(n.saturating_mul(unit))).unwrap_or(Limit::Default),
+    }
+}
+
+/// Nodes a person may keep by default.
+pub const DEFAULT_NODES: u64 = 50_000;
+/// Open handles per person.
+pub const HANDLES_PER_PERSON: usize = 256;
+/// Entries a person's lookups may walk per second, and at once.
+const SCAN_RATE: i64 = 50_000;
+const SCAN_BURST: i64 = 100_000;
 
 #[derive(Clone, Debug, Default)]
 pub struct Person {
@@ -41,6 +77,8 @@ pub struct Person {
     pub read_deny: Vec<String>,
     pub write: Vec<String>,
     pub write_deny: Vec<String>,
+    pub store_quota: Limit,
+    pub nodes_quota: Limit,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -74,6 +112,12 @@ pub struct Access {
     staging: Vec<u8>,
     /// Open handles and the principal that opened each.
     handles: BTreeMap<u64, u32>,
+    /// Per owner: (bytes of current content, live nodes).
+    usage: BTreeMap<u32, (u64, u64)>,
+    /// A person's byte quota when the table says "default".
+    pub default_bytes: u64,
+    /// Per principal: (scan budget left, when it was last refilled, ms).
+    scans: BTreeMap<u32, (i64, u64)>,
 }
 
 fn list(field: &str) -> Vec<String> {
@@ -261,6 +305,8 @@ impl Access {
                 read_deny: list(f[5]),
                 write: list(f[6]),
                 write_deny: list(f[7]),
+                store_quota: limit(f.get(8).copied(), 1 << 20),
+                nodes_quota: limit(f.get(9).copied(), 1),
             });
         }
         self.people = people;
@@ -269,5 +315,95 @@ impl Access {
 
     pub fn people(&self) -> usize {
         self.people.len()
+    }
+
+    // --- limits (U3) -----------------------------------------------------------------------
+
+    pub fn set_usage(&mut self, all: Vec<(u32, u64, u64)>) {
+        self.usage = all.into_iter().map(|(o, b, n)| (o, (b, n))).collect();
+    }
+
+    /// (bytes, nodes) an owner keeps here.
+    pub fn usage(&self, owner: u32) -> (u64, u64) {
+        self.usage.get(&owner).copied().unwrap_or((0, 0))
+    }
+
+    pub fn total_nodes(&self) -> u64 {
+        self.usage.values().map(|u| u.1).sum()
+    }
+
+    /// (byte quota, node quota) of an owner: people's; the machine, admins and principals
+    /// the table does not name (they cannot write) have none.
+    pub fn quota(&self, owner: u32) -> (u64, u64) {
+        let Some(p) = self.people.iter().find(|p| p.id == owner) else { return (u64::MAX, u64::MAX) };
+        if p.admin {
+            return (u64::MAX, u64::MAX);
+        }
+        let bytes = match p.store_quota {
+            Limit::Default => self.default_bytes,
+            Limit::Max(n) => n,
+            Limit::Unlimited => u64::MAX,
+        };
+        let nodes = match p.nodes_quota {
+            Limit::Default => DEFAULT_NODES,
+            Limit::Max(n) => n,
+            Limit::Unlimited => u64::MAX,
+        };
+        (bytes, nodes)
+    }
+
+    /// Whether an owner may keep `bytes` and `nodes` more.
+    pub fn fits(&self, owner: u32, bytes: u64, nodes: u64) -> Result<(), String> {
+        let (qb, qn) = self.quota(owner);
+        let (ub, un) = self.usage(owner);
+        if bytes > 0 && ub.saturating_add(bytes) > qb {
+            return Err(alloc::format!("over {}'s storage quota ({} of {} MiB used here)", self.name_of(owner), ub >> 20, qb >> 20));
+        }
+        if nodes > 0 && un.saturating_add(nodes) > qn {
+            return Err(alloc::format!("over {}'s node quota ({un} of {qn} nodes here)", self.name_of(owner)));
+        }
+        Ok(())
+    }
+
+    pub fn charge(&mut self, owner: u32, bytes: i64, nodes: i64) {
+        let e = self.usage.entry(owner).or_default();
+        e.0 = (e.0 as i64).saturating_add(bytes).max(0) as u64;
+        e.1 = (e.1 as i64).saturating_add(nodes).max(0) as u64;
+    }
+
+    /// Every owner's usage and quota, as USAGE's text.
+    pub fn usage_text(&self) -> String {
+        let mut out = String::new();
+        for (&owner, &(b, n)) in &self.usage {
+            let (qb, qn) = self.quota(owner);
+            out.push_str(&alloc::format!("{}\t{b}\t{n}\t{qb}\t{qn}\n", self.name_of(owner)));
+        }
+        out
+    }
+
+    pub fn handles_of(&self, principal: u32) -> usize {
+        self.handles.values().filter(|&&p| p == principal).count()
+    }
+
+    /// Whether the caller may start a lookup that walks entries now (its budget refills
+    /// with time).
+    pub fn scan_ok(&mut self, c: Caller, now_ms: u64) -> bool {
+        if c.full() {
+            return true;
+        }
+        let e = self.scans.entry(c.principal).or_insert((SCAN_BURST, now_ms));
+        let refill = (now_ms.saturating_sub(e.1) as i64).saturating_mul(SCAN_RATE) / 1000;
+        e.0 = e.0.saturating_add(refill).min(SCAN_BURST);
+        e.1 = now_ms;
+        e.0 > 0
+    }
+
+    /// Entries a lookup walked.
+    pub fn scan_spend(&mut self, c: Caller, entries: u64) {
+        if !c.full()
+            && let Some(e) = self.scans.get_mut(&c.principal)
+        {
+            e.0 = e.0.saturating_sub(entries as i64);
+        }
     }
 }

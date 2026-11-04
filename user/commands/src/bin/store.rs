@@ -25,6 +25,7 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 \x20        (who: public = anyone reads; everyone = every account reads and writes;\r\n\
 \x20         a person or group name = they read and write)\r\n\
 \x20      | history <target> | restore <target> <seq> | verify [query] | info | clean\r\n\
+\x20      | usage [all]   (what you keep on each node, against your quota; all: everyone's)\r\n\
 \x20      | snapshot list | snapshot create <name> [query] | snapshot show|drop|restore <name>\r\n\
 \x20      | unlock <secret>   (an encrypted pool whose secret the host did not supply)\r\n\
 targets: /alias/path, ~/path (your home), #<node id>, @<digest prefix>, or tags naming one node\r\n\
@@ -111,6 +112,45 @@ fn ls(o: &mut Out, path: &str) -> Result<(), String> {
         } else {
             let (tags, owner) = st.stat(e.id).map(|x| (x.tags.join(" "), x.owner_name)).unwrap_or_default();
             let _ = write!(o, "{:>9}  {:<32} {:<7} {:<8} {tags}\r\n", size(e.size), e.name, st.label(e.id), owner);
+        }
+    }
+    Ok(())
+}
+
+fn limit(n: u64, unit: fn(u64) -> String) -> String {
+    if n == u64::MAX { String::from("no limit") } else { unit(n) }
+}
+
+/// What the caller keeps on each node (quotas are per node), or everyone's (admins).
+fn usage(o: &mut Out, all: bool) -> Result<(), String> {
+    let c = s();
+    let (_, me) = c.me();
+    let mut stores: Vec<(String, prism_store::Store)> = alloc::vec![(me, c.local)];
+    for (_, name, cap) in c.peers() {
+        stores.push((name, prism_store::Store(cap)));
+    }
+    for (node, st) in stores {
+        if all {
+            let _ = write!(o, "{node}:\r\n");
+            match st.usage_all() {
+                Ok(rows) => {
+                    for (name, b, n, qb, qn) in rows {
+                        let _ = write!(o, "  {name:<12} {:>9} of {:<10} {n:>6} of {} nodes\r\n", size(b), limit(qb, size), limit(qn, |x| alloc::format!("{x}")));
+                    }
+                }
+                Err(e) => {
+                    let _ = write!(o, "  {}\r\n", e.msg);
+                }
+            }
+        } else {
+            match st.usage() {
+                Ok([b, qb, n, qn, h]) => {
+                    let _ = write!(o, "{node:<12} {:>9} of {:<10} {n:>6} of {} nodes, {h} open\r\n", size(b), limit(qb, size), limit(qn, |x| alloc::format!("{x}")));
+                }
+                Err(e) => {
+                    let _ = write!(o, "{node:<12} {}\r\n", e.msg);
+                }
+            }
         }
     }
     Ok(())
@@ -296,6 +336,8 @@ fn main(_arg: u64) {
         ["verify"] => verify(&mut o, ""),
         ["verify", ..] => verify(&mut o, a.strip_prefix("verify").unwrap_or("").trim()),
         ["info"] => info(&mut o),
+        ["usage"] => usage(&mut o, false),
+        ["usage", "all"] => usage(&mut o, true),
         ["unlock", secret] => st.local.unlock(secret.as_bytes()).map_err(|e| e.msg).map(|_| {
             let _ = write!(o, "store unlocked; services that started without it pick it up when restarted\r\n");
         }),

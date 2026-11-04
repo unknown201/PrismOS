@@ -34,7 +34,8 @@ share it. Keep it in your home, `~` (`/home/<your name>`): `store put ~/notes.tx
 - `store share ~/notes.txt bob`: bob (or every member of a group with that name) may read
   and change it.
 
-`store unshare` takes it back, and `store stat` shows who may use a file. Files others
+`store unshare` takes it back, and `store stat` shows who may use a file. Each account may
+keep a limited amount on every node: `store usage` shows yours. Files others
 shared with you appear in their home folders and in `store find`. The machine's own files
 (programs, manifests, this note) are readable by everyone.
 

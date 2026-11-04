@@ -553,13 +553,18 @@ pub mod net {
     pub const TCP_SEND_FRAME: u64 = 20;
 
     // Virtual interfaces (One-machine proposal W2). The badge on a caller's endpoint says
-    // which network it is on: 0 = the node (substrate: full access), BADGE_OUTBOUND = the
-    // node's address for connecting out only (TCP_LISTEN refused with label 3), and
-    // BADGE_VIF + id = a workload's own interface (its own MAC and address). TCP calls on a
-    // handle act on the network the handle was made on.
+    // which network it is on (its low 32 bits): 0 = the node (substrate: full access),
+    // BADGE_OUTBOUND = the node's address for connecting out only (TCP_LISTEN refused with
+    // label 3), and BADGE_VIF + id = a workload's own interface (its own MAC and address).
+    // TCP calls on a handle act on the network the handle was made on. The high 32 bits are
+    // the person the endpoint was made for (user access U3): each person has at most
+    // SOCKETS_PER_PERSON sockets open, beyond that TCP_CONNECT answers E_LIMIT.
     pub const BADGE_OUTBOUND: u64 = 1;
     pub const BADGE_VIF: u64 = 16;
-    /// Request (badge 0). Reply label 0: cap = an outbound-only endpoint.
+    pub const SOCKETS_PER_PERSON: usize = 32;
+    pub const E_LIMIT: u64 = 24;
+    /// Request (badge 0): data[0] = the principal it is for (0 = the machine). Reply label 0:
+    /// cap = an outbound-only endpoint.
     pub const OUTBOUND_CAP: u64 = 30;
     /// Request (badge 0): data[0] = MAC (low 48 bits), data[1] = mode (VIF_DHCP or
     /// VIF_STATIC), data[2] = ipv4, data[3] = prefix length, data[4] = gateway (for DHCP,
@@ -869,8 +874,21 @@ pub mod store {
     /// the last piece arrives. One line per person: `id\tname\tadmin(0|1)\tnames\tread\t
     /// read-deny\twrite\twrite-deny`, lists comma-separated (`names`: the person's own name
     /// and their groups', for `share:<name>`; the others: tags from `allow|deny read|write
-    /// tag:<t>` rules, `*` for every node). Reply data[0] = people in the table.
+    /// tag:<t>` rules, `*` for every node). Then (user access U3) `\tstore\tnodes`: the
+    /// person's quota in this store, MiB and nodes, `0` = the store's default (a quarter of
+    /// its data partition, 50000 nodes), `u` = unlimited. Reply data[0] = people in the table.
     pub const ACCESS: u64 = 35;
+    /// What the caller keeps in this store and may keep: reply data[0] = bytes, [1] = byte
+    /// quota (u64::MAX = unlimited), [2] = nodes, [3] = node quota, [4] = open handles.
+    /// data[0] = 1 (admins): every owner instead, bytes = `name\tbytes\tnodes\tbyte
+    /// quota\tnode quota\n` lines. Quotas count what an owner's nodes hold now (their size,
+    /// shared content counted in full for each); a write past one answers EDQUOT (122).
+    pub const USAGE: u64 = 36;
+    /// Errors the store answers for its limits (U3): over quota, too many open handles,
+    /// too many lookups (scans) in a short time.
+    pub const EDQUOT: u64 = 122;
+    pub const EMFILE: u64 = 24;
+    pub const EAGAIN: u64 = 11;
 
     // Replication (CasFS C7): a node travels between stores as its chunk list; only the
     // chunks the other store lacks travel as bytes (chunk ids are content digests).
@@ -932,7 +950,7 @@ pub mod store {
     /// Tags the machine trusts when it looks things up (packages, accounts, the policy,
     /// workloads, placement history, backups): only the machine and admins may set or
     /// remove them, so a person cannot make a node the system would take for its own.
-    pub const MACHINE_TAGS: &[&str] = &["installed", "ramdisk", "archive", "principal", "policy", "audit", "workload", "placement-history", "backup", "backup-copy"];
+    pub const MACHINE_TAGS: &[&str] = &["installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy"];
     pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
 
     pub fn machine_tag(t: &str) -> bool {
@@ -1245,8 +1263,9 @@ pub mod auth {
     /// Policy management (`policy` command), admin only for changes. bytes = the command line.
     pub const RULE: u64 = 7;
     /// The audit trail, admin only: data[0] = how many lines, data[1] = how many of the
-    /// newest to skip. Reply data[0] = lines returned (as many as fit), bytes from data[1] =
-    /// the lines, oldest first.
+    /// newest to skip, bytes from data[2] = words a line must all hold (empty = every line).
+    /// Reply data[0] = lines returned (as many as fit), bytes from data[1] = the lines,
+    /// oldest first.
     pub const AUDIT: u64 = 8;
     /// Request bytes = `program`: the principal's memory budget and process limit on this
     /// node for procd. data[0] = badge. Reply data[0] = MiB (0 = unlimited), data[1] = max

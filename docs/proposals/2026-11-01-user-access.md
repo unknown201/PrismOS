@@ -1,6 +1,6 @@
 # User access in PrismOS: a proposal
 
-Status: revision 2, 2026-11-01; **steps U1 and U2 built 2026-11-03** (spec Section 5.9 describes them
+Status: revision 2, 2026-11-01; **steps U1, U2 and U3 built 2026-11-03** (spec Section 5.9 describes them
 as built). Written against the V6 specification (Sections 3.1, 3.5, 3.7, 5.4, 5.6, 5.8) and
 the code as of commit 96c3fba; U1 was built on the CasFS store (commit 3455490 onward).
 
@@ -22,6 +22,16 @@ person's aliases live in `/home/<name>` (`~`); the store refuses people the tags
 machine trusts (identity, `installed`, `principal`, `policy`, `workload`, backups); casd
 gets an access table from authd rather than calling it; `cas tag|share` became `store
 share|unshare`.
+
+How U3 differs: the audit trail itself was built in U1 (one chained node per node rather
+than one object per day; U3 added filters, rotation at 1 MiB and the web Audit pane); the
+store limits a person's quota (bytes and nodes per node's store, the owner charged), open
+handles and lookups that walk many entries rather than every request, since plain reads are
+cheap and a request rate would only slow legitimate programs; netd limits sockets per
+person and people's programs cannot listen at all; pkgd needs no rate limit, since
+everything costly in it is an admin's; gpud is not covered (it never frees GPU memory and
+serves every caller on one channel, so a per-person limit waits for GPU memory
+management).
 
 ## 1. The milestone
 
