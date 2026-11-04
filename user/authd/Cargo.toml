@@ -16,3 +16,6 @@ prism-abi.workspace = true
 prism-store = { path = "../prism-store" }
 spin.workspace = true
 blake3 = { version = "1", default-features = false }
+# Passkeys (WebAuthn ES256): the versions rustls-rustcrypto already builds for the node.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.10", default-features = false }

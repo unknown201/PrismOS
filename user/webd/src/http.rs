@@ -13,6 +13,53 @@ pub struct Request {
     pub content_length: Option<u64>,
     /// The `prism` cookie's value, if any.
     pub cookie: Option<String>,
+    /// The `Host` header: the name (and port) the browser used.
+    pub host: Option<String>,
+}
+
+impl Request {
+    /// A small POST whose body has not all arrived yet (the head comes first).
+    pub fn awaits_body(&self, head: usize, have: usize) -> bool {
+        self.method == "POST" && self.content_length.is_some_and(|n| n <= 16 << 10 && have < head + n as usize)
+    }
+}
+
+const B64: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+/// base64url without padding (WebAuthn's encoding).
+pub fn b64url(data: &[u8]) -> String {
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for c in data.chunks(3) {
+        let n = (c[0] as u32) << 16 | (*c.get(1).unwrap_or(&0) as u32) << 8 | *c.get(2).unwrap_or(&0) as u32;
+        for i in 0..=c.len() {
+            out.push(B64[(n >> (18 - 6 * i)) as usize & 63] as char);
+        }
+    }
+    out
+}
+
+/// base64url (or standard base64), padding optional.
+pub fn unb64url(s: &str) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(s.len() * 3 / 4);
+    let (mut acc, mut bits) = (0u32, 0u32);
+    for ch in s.trim().bytes() {
+        let v = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'-' | b'+' => 62,
+            b'_' | b'/' => 63,
+            b'=' => break,
+            _ => return None,
+        };
+        acc = acc << 6 | v as u32;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((acc >> bits) as u8);
+        }
+    }
+    Some(out)
 }
 
 /// Parse the head if it is complete; (request, bytes consumed).
@@ -26,6 +73,7 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
     let mut ws_key = None;
     let mut content_length = None;
     let mut cookie = None;
+    let mut host = None;
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -33,6 +81,8 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
             upgrade = true;
         } else if k.eq_ignore_ascii_case("sec-websocket-key") {
             ws_key = Some(v);
+        } else if k.eq_ignore_ascii_case("host") {
+            host = Some(String::from(v));
         } else if k.eq_ignore_ascii_case("content-length") {
             content_length = v.parse().ok();
         } else if k.eq_ignore_ascii_case("cookie") {
@@ -43,7 +93,7 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
             }
         }
     }
-    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from) }, end))
+    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from), host }, end))
 }
 
 /// The value of `key` in a query string, percent-decoded.

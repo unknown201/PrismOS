@@ -8,6 +8,8 @@
 //!   user join|leave <name> <group>
 //!   user limit <name> memory <MiB>|procs <n>|store <MiB>|nodes <n>   0 = the default
 //!   user del <name> | kick <name>
+//!   user keys [<name>] | unkey [<name>] <n>   passkeys (your own without a name; added from the
+//!                                          web interface's Add passkey)
 //!   user audit [n] [word...]               the last lines of the audit trail (those with
 //!                                          every word: a name, an event, a path)
 //!

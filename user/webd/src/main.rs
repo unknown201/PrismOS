@@ -536,7 +536,9 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             }
             // HTTP request or WebSocket frames.
             if !c.ws && c.upload.is_none() {
-                if let Some((req, used)) = http::parse_request(&c.rx) {
+                if let Some((req, used)) = http::parse_request(&c.rx)
+                    && !req.awaits_body(used, c.rx.len())
+                {
                     handle_request(c, &req, used, &mut files);
                     let body: Vec<u8> = c.rx.drain(..).skip(used).collect();
                     if c.upload.is_some() {
@@ -751,6 +753,134 @@ fn receive_tls(c: &mut Conn) -> bool {
     finished
 }
 
+// --- passkeys (U4): webd carries the browser's WebAuthn messages; authd checks them ---------
+
+/// The site (WebAuthn rpId) and origin of a request, from its Host header. WebAuthn takes
+/// names, not addresses: a browser that came by IP address is told to use a name.
+fn site(c: &Conn, req: &http::Request) -> Result<(String, String), String> {
+    let host = req.host.clone().unwrap_or_default();
+    let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
+    if name.is_empty() || name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(alloc::format!("passkeys need the interface's name, not an address: open https://<name>/ (this node's certificate names are in vm/cert-sans.txt), not {host}"));
+    }
+    let scheme = if c.tls.is_some() { "https" } else { "http" };
+    Ok((name.to_ascii_lowercase(), alloc::format!("{scheme}://{host}")))
+}
+
+fn auth_text(r: &ipc::Reply, at: usize) -> String {
+    let mut b = [0u8; 400];
+    let n = r.bytes_at(at, &mut b);
+    String::from_utf8_lossy(&b[..n]).into_owned()
+}
+
+/// `{"challenge", "rpId", "userId", "userName"}` for `navigator.credentials`: a login's, or
+/// (`register`) the signed-in person's for a new passkey.
+fn passkey_options(c: &mut Conn, req: &http::Request, register: bool) {
+    c.close_after_flush = true;
+    let (rp, _) = match site(c, req) {
+        Ok(s) => s,
+        Err(e) => return c.respond("400 Bad Request", &e),
+    };
+    let badge = if register {
+        match &c.who {
+            Some((caps, _)) if caps.badge != 0 => caps.badge,
+            _ => return c.respond("401 Unauthorized", "log in first (with your token) to add a passkey"),
+        }
+    } else {
+        0
+    };
+    match ipc::Message::new(auth::KEY_CHALLENGE).word(badge).call(AUTHD) {
+        Ok(r) if r.label() == 0 => {
+            let id = r.word(0);
+            let mut b = [0u8; 160];
+            let n = r.bytes_at(1, &mut b);
+            if n < 32 {
+                return c.respond("503 Service Unavailable", "authd gave no challenge");
+            }
+            let name = String::from_utf8_lossy(&b[32..n]).into_owned();
+            let json = alloc::format!(
+                "{{\"challenge\":\"{}\",\"rpId\":\"{rp}\",\"userId\":\"{}\",\"userName\":\"{}\"}}",
+                http::b64url(&b[..32]),
+                http::b64url(&id.to_be_bytes()),
+                name.replace('"', "")
+            );
+            c.tx.extend_from_slice(&http::response("200 OK", "application/json", json.as_bytes()));
+        }
+        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
+        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
+    }
+}
+
+/// Body lines: label, clientDataJSON, attestationObject (base64url).
+fn passkey_register(c: &mut Conn, req: &http::Request, body: &str) {
+    c.close_after_flush = true;
+    let badge = match &c.who {
+        Some((caps, _)) if caps.badge != 0 => caps.badge,
+        _ => return c.respond("401 Unauthorized", "log in first (with your token) to add a passkey"),
+    };
+    let (rp, origin) = match site(c, req) {
+        Ok(s) => s,
+        Err(e) => return c.respond("400 Bad Request", &e),
+    };
+    let mut lines = body.lines();
+    let label = lines.next().unwrap_or("").trim().replace('\0', "");
+    let (Some(cdj), Some(att)) = (lines.next().and_then(http::unb64url), lines.next().and_then(http::unb64url)) else {
+        return c.respond("400 Bad Request", "expected a label, clientDataJSON and attestationObject");
+    };
+    let mut b = alloc::format!("{rp}\0{origin}\0{label}\0").into_bytes();
+    b.extend_from_slice(&(cdj.len() as u16).to_le_bytes());
+    b.extend_from_slice(&cdj);
+    b.extend_from_slice(&att);
+    if b.len() > prism_abi::IPC_DATA_BYTES - 16 {
+        return c.respond("400 Bad Request", "the passkey's registration is too large (ask for attestation \"none\")");
+    }
+    match ipc::Message::new(auth::KEY_REGISTER).word(badge).bytes(&b).call(AUTHD) {
+        Ok(r) if r.label() == 0 => {
+            let t = auth_text(&r, 0);
+            c.tx.extend_from_slice(&http::response("200 OK", "text/plain", t.as_bytes()));
+        }
+        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
+        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
+    }
+}
+
+/// Body lines: credential id, clientDataJSON, authenticatorData, signature (base64url).
+fn passkey_login(c: &mut Conn, req: &http::Request, body: &str) {
+    c.close_after_flush = true;
+    let (rp, origin) = match site(c, req) {
+        Ok(s) => s,
+        Err(e) => return c.respond("400 Bad Request", &e),
+    };
+    let f: Vec<Vec<u8>> = body.lines().filter_map(http::unb64url).collect();
+    let [id, cdj, ad, sig] = f.as_slice() else { return c.respond("400 Bad Request", "expected the credential id, clientDataJSON, authenticatorData and signature") };
+    if id.len() > 255 {
+        return c.respond("400 Bad Request", "credential id too long");
+    }
+    let mut b = alloc::format!("{rp}\0{origin}\0web\0").into_bytes();
+    b.push(id.len() as u8);
+    b.extend_from_slice(id);
+    b.extend_from_slice(&(cdj.len() as u16).to_le_bytes());
+    b.extend_from_slice(cdj);
+    b.extend_from_slice(&(ad.len() as u16).to_le_bytes());
+    b.extend_from_slice(ad);
+    b.extend_from_slice(sig);
+    if b.len() > prism_abi::IPC_DATA_BYTES - 8 {
+        return c.respond("400 Bad Request", "the passkey's answer is too large");
+    }
+    match ipc::Message::new(auth::KEY_LOGIN).bytes(&b).call(AUTHD) {
+        Ok(r) if r.label() == 0 => {
+            let mut s = [0u8; 80];
+            let n = r.bytes_at(1, &mut s);
+            let secret = String::from_utf8_lossy(&s[..n]).into_owned();
+            let secure = if c.tls.is_some() { "; Secure" } else { "" };
+            let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
+            c.tx.extend_from_slice(head.as_bytes());
+        }
+        Ok(r) => c.respond("401 Unauthorized", &auth_text(&r, 0)),
+        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
+    }
+}
+
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
 fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
@@ -788,6 +918,15 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
                 Err(_) => c.tx.extend_from_slice(&http::response("503 Service Unavailable", "text/plain", b"authd is not answering")),
             }
             c.close_after_flush = true;
+        }
+        ("POST", "/passkey/options") => passkey_options(c, req, http::query(query, "purpose") == "register"),
+        ("POST", "/passkey/register") => {
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            passkey_register(c, req, &body);
+        }
+        ("POST", "/passkey/login") => {
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            passkey_login(c, req, &body);
         }
         ("POST", "/logout") => {
             if let Some((caps, _)) = &c.who

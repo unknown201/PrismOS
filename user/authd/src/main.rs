@@ -27,6 +27,11 @@
 //!   (it never asks authd, which itself uses the store). A thread sends it when it changes
 //!   and every 30 s, and makes each person's home folder, `/home/<name>`.
 //!
+//! - **Passkeys** (U4): a person logged in by token registers passkeys from the web
+//!   interface; each is a line in their record (label, credential id, P-256 public key,
+//!   counter, site). authd itself checks every registration and every passkey login
+//!   (`webauthn`), against challenges it issued: webd only carries the browser's messages.
+//!
 //! authd trusts only records the machine owns: people cannot set these tags (casd keeps
 //! them for the machine), and a node a person made is never taken for an account or rule.
 #![no_std]
@@ -41,6 +46,8 @@ use prism_abi::{CapSlot, Rights, auth, fabric, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
 use prism_store::{Cluster, Store};
 use spin::Mutex;
+
+mod webauthn;
 
 prism_rt::entry!(main);
 
@@ -71,8 +78,33 @@ struct Principal {
     /// MiB and nodes the person may keep in each node's store (0: the store's default).
     store: u64,
     nodes: u64,
+    passkeys: Vec<Passkey>,
     /// Its node in the store (a global id when it lives on another node).
     node: u64,
+}
+
+/// A registered passkey.
+#[derive(Clone, Debug)]
+struct Passkey {
+    label: String,
+    id: Vec<u8>,
+    /// P-256 public key: x then y.
+    key: [u8; 64],
+    count: u32,
+    /// The site (WebAuthn rpId) it was made for.
+    rp: String,
+}
+
+impl Passkey {
+    fn render(&self) -> String {
+        alloc::format!("{}:{}:{}:{}:{}", self.label, webauthn::b64url(&self.id), webauthn::b64url(&self.key), self.count, self.rp)
+    }
+
+    fn parse(s: &str) -> Option<Passkey> {
+        let f: Vec<&str> = s.split(':').collect();
+        let key: [u8; 64] = webauthn::unb64url(f.get(2)?)?.try_into().ok()?;
+        Some(Passkey { label: String::from(f[0]), id: webauthn::unb64url(f.get(1)?)?, key, count: f.get(3)?.parse().ok()?, rp: String::from(*f.get(4)?) })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -109,6 +141,8 @@ struct State {
     counter: u64,
     /// (name, failures, pause until ms)
     failures: Vec<(String, u32, u64)>,
+    /// Passkey challenges: (bytes, the session registering or 0 for a login, until ms).
+    challenges: Vec<([u8; 32], u64, u64)>,
     /// Sessions of other nodes: (badge, until ms, name and tags or None when refused).
     remote: Vec<(u64, u64, Option<Who>)>,
 }
@@ -131,6 +165,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     seed: [0; 32],
     counter: 0,
     failures: Vec::new(),
+    challenges: Vec::new(),
     remote: Vec::new(),
 });
 
@@ -229,8 +264,13 @@ fn gather_seed() -> [u8; 32] {
 }
 
 impl State {
-    /// 64 hex digits nobody can guess: the seed, a counter and fresh jitter, keyed.
+    /// 64 hex digits nobody can guess (see `random`).
     fn secret(&mut self) -> String {
+        hex(&self.random())
+    }
+
+    /// 32 bytes nobody can guess: the seed, a counter and fresh jitter, keyed.
+    fn random(&mut self) -> [u8; 32] {
         self.counter += 1;
         let mut h = blake3::Hasher::new_keyed(&self.seed);
         h.update(&self.counter.to_le_bytes());
@@ -243,7 +283,7 @@ impl State {
         let out = *h.finalize().as_bytes();
         // Ratchet: a secret never reveals the seed that made the next one.
         self.seed = *blake3::keyed_hash(&self.seed, b"PrismOS authd ratchet").as_bytes();
-        hex(&out)
+        out
     }
 }
 
@@ -347,6 +387,7 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
             "memory" => p.memory = v.parse().unwrap_or(0),
             "procs" => p.procs = v.parse().unwrap_or(0),
             "store" => p.store = v.parse().unwrap_or(0),
+            "passkeys" => p.passkeys = v.split(';').filter_map(Passkey::parse).collect(),
             "nodes" => p.nodes = v.parse().unwrap_or(0),
             _ => {}
         }
@@ -356,7 +397,7 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
 
 fn render(p: &Principal) -> String {
     alloc::format!(
-        "id = {}\nkind = {}\nname = {}\ntags = {}\ntoken = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\n",
+        "id = {}\nkind = {}\nname = {}\ntags = {}\ntoken = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n",
         p.id,
         p.kind,
         p.name,
@@ -366,7 +407,8 @@ fn render(p: &Principal) -> String {
         p.memory,
         p.procs,
         p.store,
-        p.nodes
+        p.nodes,
+        p.passkeys.iter().map(Passkey::render).collect::<Vec<_>>().join(";")
     )
 }
 
@@ -736,14 +778,205 @@ fn login(name: &str, token: &str, how: &str) -> Result<(u64, String), String> {
     }
     st.failures.retain(|(n, _, _)| n != name);
     let p = st.by_name(name).cloned().unwrap();
+    Ok(open_session(&mut st, &p, how))
+}
+
+/// A new session for `p` (its badge and secret), in the audit trail.
+fn open_session(st: &mut State, p: &Principal, how: &str) -> (u64, String) {
+    let now = sys::uptime_ms();
     let sid = ((st.my_tag as u32) << 16) | (st.next_session & 0xffff);
     st.next_session = st.next_session.wrapping_add(1).max(1);
     let badge = auth::badge(p.id, sid);
     let secret = st.secret();
     st.sessions.retain(|s| s.badge != badge);
     st.sessions.push(Session { badge, principal: p.id, secret: secret.clone(), started: now, how: how.into() });
-    audit_line(&mut st, "login", name, &alloc::format!("{how} session {:#x}", sid));
-    Ok((badge, secret))
+    audit_line(st, "login", &p.name, &alloc::format!("{how} session {:#x}", sid));
+    (badge, secret)
+}
+
+/// Whether a name is paused after too many failed logins (seconds left).
+fn paused(st: &State, name: &str, now: u64) -> Option<u64> {
+    st.failures.iter().find(|(n, c, until)| n == name && *c >= FAIL_LIMIT && now < *until).map(|(_, _, until)| (*until - now) / 1000 + 1)
+}
+
+fn failed(st: &mut State, name: &str, now: u64) {
+    match st.failures.iter_mut().find(|(n, _, _)| n == name) {
+        Some(f) => {
+            f.1 = if now >= f.2 && f.1 >= FAIL_LIMIT { 1 } else { f.1 + 1 };
+            f.2 = now + FAIL_PAUSE_MS;
+        }
+        None => st.failures.push((String::from(name), 1, now + FAIL_PAUSE_MS)),
+    }
+}
+
+// --- passkeys (U4) -----------------------------------------------------------------------------
+
+/// The first `n` NUL-terminated strings, and what follows them.
+fn head(b: &[u8], n: usize) -> Option<(Vec<String>, &[u8])> {
+    let mut out = Vec::new();
+    let mut rest = b;
+    for _ in 0..n {
+        let i = rest.iter().position(|&c| c == 0)?;
+        out.push(String::from_utf8_lossy(&rest[..i]).into_owned());
+        rest = &rest[i + 1..];
+    }
+    Some((out, rest))
+}
+
+/// A piece with a length before it (`wide`: u16 LE, else u8), and what follows.
+fn piece(b: &[u8], wide: bool) -> Option<(&[u8], &[u8])> {
+    let (len, at) = if wide { (u16::from_le_bytes(b.get(..2)?.try_into().ok()?) as usize, 2) } else { (*b.first()? as usize, 1) };
+    Some((b.get(at..at + len)?, &b[at + len..]))
+}
+
+/// A challenge for a login (`badge` 0) or for the session `badge` to register a passkey.
+fn key_challenge(badge: u64) -> Result<(u32, [u8; 32], String), String> {
+    let (id, name) = if badge == 0 {
+        (0, String::new())
+    } else {
+        let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
+        if auth::principal_of(badge) < auth::P_FIRST {
+            return Err(String::from("only people have passkeys"));
+        }
+        (auth::principal_of(badge), name)
+    };
+    let now = sys::uptime_ms();
+    let mut st = lock_state();
+    let ch = st.random();
+    st.challenges.retain(|c| now < c.2);
+    if st.challenges.len() >= 32 {
+        st.challenges.remove(0);
+    }
+    st.challenges.push((ch, badge, now + 120_000));
+    Ok((id, ch, name))
+}
+
+/// Takes the challenge a browser signed, once: it must have been issued for `badge`.
+fn take_challenge(st: &mut State, signed: &[u8], badge: u64) -> Result<(), String> {
+    let now = sys::uptime_ms();
+    match st.challenges.iter().position(|c| c.0[..] == *signed && c.1 == badge && now < c.2) {
+        Some(i) => {
+            st.challenges.remove(i);
+            Ok(())
+        }
+        None => Err(String::from("the challenge is unknown or expired; try again")),
+    }
+}
+
+fn clean_label(s: &str, n: usize) -> String {
+    let l: String = s.chars().filter(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.')).take(32).collect();
+    let l = l.trim();
+    if l.is_empty() { alloc::format!("passkey {n}") } else { String::from(l) }
+}
+
+fn key_register(badge: u64, raw: &[u8]) -> Result<String, String> {
+    let (h, rest) = head(raw, 3).ok_or("malformed registration")?;
+    let (cdj, att) = piece(rest, true).ok_or("malformed registration")?;
+    let c = webauthn::client(cdj)?;
+    let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
+    let me = auth::principal_of(badge);
+    let mut st = lock_state();
+    take_challenge(&mut st, &c.challenge, badge)?;
+    let cred = match webauthn::register(&c.challenge, &h[0], &h[1], cdj, att) {
+        Ok(c) => c,
+        Err(e) => {
+            audit_line(&mut st, "deny", &name, &alloc::format!("passkey registration: {e}"));
+            return Err(e);
+        }
+    };
+    st.loaded_at = 0;
+    refresh(&mut st);
+    if st.principals.iter().any(|p| p.passkeys.iter().any(|k| k.id == cred.id)) {
+        return Err(String::from("this passkey is registered already"));
+    }
+    let Some(p) = st.principals.iter_mut().find(|p| p.id == me) else { return Err(String::from("no such account")) };
+    let label = clean_label(&h[2], p.passkeys.len() + 1);
+    p.passkeys.push(Passkey { label: label.clone(), id: cred.id, key: cred.key, count: cred.count, rp: h[0].clone() });
+    let mut copy = p.clone();
+    save(&mut copy)?;
+    let uv = if cred.verified { "" } else { " (the authenticator did not verify the person)" };
+    audit_line(&mut st, "passkey", &name, &alloc::format!("added {label} for {}{uv}", h[0]));
+    Ok(alloc::format!("passkey {label} added for {}{uv}", h[0]))
+}
+
+fn key_login(raw: &[u8]) -> Result<(u64, String), String> {
+    let (h, rest) = head(raw, 3).ok_or("malformed login")?;
+    let (id, rest) = piece(rest, false).ok_or("malformed login")?;
+    let (cdj, rest) = piece(rest, true).ok_or("malformed login")?;
+    let (ad, sig) = piece(rest, true).ok_or("malformed login")?;
+    let c = webauthn::client(cdj)?;
+    let now = sys::uptime_ms();
+    let mut st = lock_state();
+    take_challenge(&mut st, &c.challenge, 0)?;
+    st.loaded_at = 0;
+    refresh(&mut st);
+    let Some(mut p) = st.principals.iter().find(|p| p.kind == "person" && p.passkeys.iter().any(|k| k.id == id)).cloned() else {
+        audit_line(&mut st, "deny", "?", &alloc::format!("passkey login {}: a passkey no account has", h[2]));
+        return Err(String::from("this passkey belongs to no account here"));
+    };
+    if let Some(wait) = paused(&st, &p.name, now) {
+        return Err(alloc::format!("too many failed logins; try again in {wait} s"));
+    }
+    let i = p.passkeys.iter().position(|k| k.id == id).unwrap();
+    let k = p.passkeys[i].clone();
+    let checked = if k.rp != h[0] { Err(alloc::format!("this passkey was made for {}", k.rp)) } else { webauthn::login(&c.challenge, &h[0], &h[1], cdj, ad, sig, &k.key) };
+    let checked = checked.and_then(|(count, uv)| {
+        // A counter that does not grow means a copy of the key signed (both 0: the provider
+        // keeps none, as synced passkeys do).
+        if (count != 0 || k.count != 0) && count <= k.count { Err(String::from("the passkey's counter went back (a copied key?)")) } else { Ok((count, uv)) }
+    });
+    match checked {
+        Err(e) => {
+            failed(&mut st, &p.name.clone(), now);
+            audit_line(&mut st, "deny", &p.name.clone(), &alloc::format!("passkey login {} with {}: {e}", h[2], k.label));
+            Err(e)
+        }
+        Ok((count, uv)) => {
+            st.failures.retain(|(n, _, _)| *n != p.name);
+            if count != k.count {
+                p.passkeys[i].count = count;
+                let _ = save(&mut p);
+                if let Some(q) = st.principals.iter_mut().find(|q| q.id == p.id) {
+                    *q = p.clone();
+                }
+            }
+            let how = alloc::format!("{}/passkey {}{}", h[2], k.label, if uv { "" } else { " (unverified)" });
+            Ok(open_session(&mut st, &p, &how))
+        }
+    }
+}
+
+/// A person's own passkeys: list, or remove one (`unkey <n>`).
+fn own_keys(badge: u64, line: &str) -> Result<String, String> {
+    let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
+    let mut st = lock_state();
+    keys_op(&mut st, &name, line.split_whitespace().nth(1))
+}
+
+/// `keys` lists `name`'s passkeys; with `remove` (a number from the list), removes one.
+fn keys_op(st: &mut State, name: &str, remove: Option<&str>) -> Result<String, String> {
+    st.loaded_at = 0;
+    refresh(st);
+    let Some(p) = st.principals.iter_mut().find(|p| p.name == name && p.kind == "person") else { return Err(String::from("no such person")) };
+    if let Some(n) = remove {
+        let n: usize = n.parse().map_err(|_| String::from("expected the passkey's number from the list"))?;
+        if n == 0 || n > p.passkeys.len() {
+            return Err(String::from("no such passkey"));
+        }
+        let k = p.passkeys.remove(n - 1);
+        let mut copy = p.clone();
+        save(&mut copy)?;
+        audit_line(st, "passkey", name, &alloc::format!("removed {}", k.label));
+        return Ok(alloc::format!("passkey {} removed\n", k.label));
+    }
+    let mut t = String::new();
+    for (i, k) in p.passkeys.iter().enumerate() {
+        t.push_str(&alloc::format!("{:>2}  {:<24} {:<20} counter {}\n", i + 1, k.label, k.rp, k.count));
+    }
+    if t.is_empty() {
+        t.push_str("no passkeys (add one from the web interface)\n");
+    }
+    Ok(t)
 }
 
 /// Account management; `who` is the admin asking.
@@ -768,6 +1001,9 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                     }
                     if p.store != 0 {
                         x.push(alloc::format!("{} MiB stored", p.store));
+                    }
+                    if !p.passkeys.is_empty() {
+                        x.push(alloc::format!("{} passkey(s)", p.passkeys.len()));
                     }
                     if p.nodes != 0 {
                         x.push(alloc::format!("{} nodes", p.nodes));
@@ -897,6 +1133,8 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                 p.memory, p.procs, p.store, p.nodes
             ))
         }
+        ["keys", name] => keys_op(&mut st, name, None),
+        ["unkey", name, n] => keys_op(&mut st, name, Some(n)),
         ["kick", name] => {
             let Some(id) = st.by_name(name).map(|p| p.id) else { return Err(String::from("no such account")) };
             let before = st.sessions.len();
@@ -905,7 +1143,7 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
         }
         _ => Err(String::from(
             "usage: user list | sessions | add <name> [group] [tag...] | del <name> | token <name> <secret>|off\n\
-             \x20      | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs|store|nodes <n> | kick <name>",
+             \x20      | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs|store|nodes <n> | keys <name> | unkey <name> <n> | kick <name>",
         )),
     };
     if r.is_ok() && !matches!(w.first(), Some(&"list") | Some(&"sessions")) {
@@ -1064,7 +1302,7 @@ fn main(_arg: u64) {
         let label = msg.label();
         let (w0, w1) = (msg.word(0), msg.word(1));
         let at = match label {
-            auth::CHECK => 1,
+            auth::CHECK | auth::KEY_REGISTER => 1,
             auth::NOTE | auth::AUDIT => 2,
             _ => 0,
         };
@@ -1130,6 +1368,27 @@ fn main(_arg: u64) {
                     None => ipc::Message::new(1).bytes(b"no such session"),
                 }
             }
+            auth::KEY_CHALLENGE => match if auth::is_machine(caller) { key_challenge(w0) } else { Err(String::from("not a login service")) } {
+                Ok((id, ch, name)) => {
+                    let mut b = ch.to_vec();
+                    b.extend_from_slice(name.as_bytes());
+                    ipc::Message::new(0).word(id as u64).bytes(&b)
+                }
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::KEY_REGISTER => match if auth::is_machine(caller) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::KEY_LOGIN => match if auth::is_machine(caller) { key_login(&scratch[..n]) } else { Err(String::from("not a login service")) } {
+                Ok((badge, secret)) => ipc::Message::new(0).word(badge).bytes(secret.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            // A person's own passkeys need no admin.
+            auth::USER if matches!(text.split_whitespace().collect::<Vec<_>>().as_slice(), ["keys"] | ["unkey", _]) => match own_keys(caller, text.trim()) {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
             auth::USER => {
                 let line = text.trim().to_string();
                 let r = match decide(caller, "admin", "users") {

@@ -21,7 +21,8 @@ is how everything is found here.
 `user` shows your name and tags. What you may run, and which services your programs get,
 is set by an admin's rules (`policy` lists them): ask for a tag or a rule, not a password.
 Each account has a memory budget on every node, and every login, every program you start
-and every refusal is written to the audit trail.
+and every refusal is written to the audit trail. In the web interface, *Add passkey* lets
+you log in with your device's passkey instead of typing the token; `user keys` lists yours.
 
 ## Your files
 

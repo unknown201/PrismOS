@@ -1277,4 +1277,17 @@ pub mod auth {
     /// Report a decision a service took on its own (pkgd, init, fabricd): data[0] = badge,
     /// data[1] = 1 allowed / 0 refused, bytes = `verb what`.
     pub const NOTE: u64 = 11;
+    /// Passkeys (U4), from the login services only (webd). A challenge: data[0] = the
+    /// session that will register a passkey, or 0 for a login. Reply label 0: data[0] = the
+    /// person's principal id (0 for a login), bytes = 32 challenge bytes, then their name.
+    /// A challenge is good once, for two minutes.
+    pub const KEY_CHALLENGE: u64 = 12;
+    /// Register: data[0] = the session; bytes from data[1] = `rpId\0origin\0label\0`, the
+    /// clientDataJSON's length (u16 LE), clientDataJSON, then the attestationObject. Reply
+    /// label 0: bytes = what was added.
+    pub const KEY_REGISTER: u64 = 13;
+    /// Log in: bytes = `rpId\0origin\0how\0`, the credential id's length (u8), the id, the
+    /// clientDataJSON's length (u16 LE), clientDataJSON, authenticatorData's length (u16 LE),
+    /// authenticatorData, then the DER signature. Reply as LOGIN.
+    pub const KEY_LOGIN: u64 = 14;
 }

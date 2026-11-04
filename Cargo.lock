@@ -57,9 +57,11 @@ name = "authd"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "p256",
  "prism-abi",
  "prism-rt",
  "prism-store",
+ "sha2",
  "spin 0.10.1",
 ]
 

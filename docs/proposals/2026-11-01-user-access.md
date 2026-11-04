@@ -1,6 +1,6 @@
 # User access in PrismOS: a proposal
 
-Status: revision 2, 2026-11-01; **steps U1, U2 and U3 built 2026-11-03** (spec Section 5.9 describes them
+Status: revision 2, 2026-11-01; **steps U1 to U4 built 2026-11-03** (spec Section 5.9 describes them
 as built). Written against the V6 specification (Sections 3.1, 3.5, 3.7, 5.4, 5.6, 5.8) and
 the code as of commit 96c3fba; U1 was built on the CasFS store (commit 3455490 onward).
 
@@ -32,6 +32,13 @@ person and people's programs cannot listen at all; pkgd needs no rate limit, sin
 everything costly in it is an admin's; gpud is not covered (it never frees GPU memory and
 serves every caller on one channel, so a per-person limit waits for GPU memory
 management).
+
+How U4 differs: authd, not webd, checks registrations and logins (webd carries the
+browser's messages; a compromised webd still cannot log anyone in without their
+authenticator); the `p256` and `sha2` crates are the ones rustls-rustcrypto already built;
+passkeys are discoverable, so the login asks for no name; the site (rpId) is the name the
+browser used, which rules out IP addresses, so the interface needs a DNS name in its
+certificate before a browser on the LAN can offer passkeys.
 
 ## 1. The milestone
 

@@ -20,6 +20,11 @@ unsafe extern "C" {
     fn js_log(text: *const u8, len: usize);
     fn js_login(token: *const u8, len: usize);
     fn js_upload(url: *const u8, len: usize);
+    fn js_passkey(what: *const u8, len: usize);
+}
+/// `login`, or `add\t<label>` (see app.js).
+fn passkey(what: &str) {
+    unsafe { js_passkey(what.as_ptr(), what.len()) }
 }
 fn login(token: &str) {
     unsafe { js_login(token.as_ptr(), token.len()) }
@@ -458,6 +463,11 @@ impl App {
                 }
             }
             "logout" => login(""),
+            "passkey" => {
+                self.status = String::from(if a == "login" { "waiting for your passkey" } else { "adding a passkey: follow your browser" });
+                self.render_header();
+                passkey(if a == "login" { "login" } else { "add\t" });
+            }
             _ => {}
         }
     }
@@ -528,6 +538,10 @@ impl App {
                 }
                 self.render_all();
             }
+            ("passkey", message, _) => {
+                self.status = message.to_string();
+                self.render_header();
+            }
             ("upload", name, progress) => {
                 self.status = format!("upload {name}: {progress}");
                 self.render_header();
@@ -566,7 +580,11 @@ impl App {
 
     fn render_header(&self) {
         let dot = if self.connected { "on" } else { "off" };
-        let logout = if self.auth == "ok" && !self.user.is_empty() && self.user != "machine" { "<button data-ev=\"logout\" class=\"small\">Log out</button>" } else { "" };
+        let logout = if self.auth == "ok" && !self.user.is_empty() && self.user != "machine" {
+            "<button data-ev=\"passkey:add\" class=\"small\">Add passkey</button><button data-ev=\"logout\" class=\"small\">Log out</button>"
+        } else {
+            ""
+        };
         let who = if self.user.is_empty() || self.user == "machine" { String::new() } else { format!(" · <b>{}</b>", esc(&self.user)) };
         set_html("status", &format!("<span class=\"dot {dot}\"></span>{}{who}{}{logout}", esc(&self.node), if self.status.is_empty() { String::new() } else { format!(" · {}", esc(&self.status)) }));
     }
@@ -586,7 +604,8 @@ impl App {
                 h,
                 "<div class=\"login\"><h2>Log in to PrismOS</h2><p class=\"muted\">An admin makes accounts on the console (<code>user add &lt;name&gt;</code>, <code>user token &lt;name&gt; &lt;secret&gt;</code>); the session lasts thirty days.</p>\
                  <input id=\"login-name\" data-in=\"login-name\" data-live placeholder=\"name\" autocomplete=\"username\" value=\"{}\">\
-                 <input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\"></div>",
+                 <input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\">\
+                 <p class=\"muted\">or</p><button data-ev=\"passkey:login\">Log in with a passkey</button></div>",
                 esc(&self.login_name)
             );
             set_html("view", &h);
