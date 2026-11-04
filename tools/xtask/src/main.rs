@@ -23,11 +23,11 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
-const COMMANDS: &[&str] = &["store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
+const COMMANDS: &[&str] = &["store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
-const PACKAGED_PROGRAMS: &[&str] = &["hello", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy"];
+const PACKAGED_PROGRAMS: &[&str] = &["hello", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).

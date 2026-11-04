@@ -201,3 +201,9 @@ name = "policy"
 path = "src/bin/policy.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "cluster"
+path = "src/bin/cluster.rs"
+test = false
+bench = false

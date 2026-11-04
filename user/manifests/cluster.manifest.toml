@@ -1,0 +1,4 @@
+[program]
+name = "cluster"
+kind = "command"
+services = ["procd", "auth"]

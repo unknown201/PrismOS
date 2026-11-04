@@ -1064,15 +1064,17 @@ but relay. Two parts:
   store as a tagged object without ever being whole in memory. `netd` gained
   `TCP_SEND_FRAME` for the way out. In QEMU a 3 MiB upload takes 0.3 s and the download
   0.1 s.
-- **Access.** Accounts (Section 5.9): once any account has a token, `GET /auth` says
-  `locked`, the socket, files and objects answer 401, and only the page itself is served.
-  `POST /login` with `name\ntoken` asks authd for a session, whose secret becomes an
+- **Access.** Accounts (Section 5.9): `GET /auth` says `locked` until the browser has a
+  session, and the socket, files and objects answer 401; only the page, the setup page and
+  the cluster's CA certificate are served without one. People log in with **passkeys only**
+  (since the setup proposal's S1; tokens are gone and `POST /login` answers 410): the login
+  pane's *Log in with a passkey*, or an admin's invite (a link `https://<name>/#invite=...`
+  or its code typed into the pane) to enroll a first passkey. A session's secret becomes an
   `HttpOnly; SameSite=Strict` cookie for thirty days (`Secure` over TLS); `POST /logout`
   ends the session. Every request from a logged-in browser is made with capabilities webd
   mints with that person's badge, so procd, pkgd and the store see the person, not webd.
-  While no account has a token the interface is open, as the machine (the house LAN is the
-  boundary, as at the serial console). `web token <secret>` sets the `admin` account's
-  token (it replaced the `/etc/web.token` hash, which authd migrates).
+  The *Accounts* pane (admins) adds people (showing their invite), issues new invites and
+  removes accounts; the *Audit* pane shows the trail.
 - **TLS.** `webd` also listens on 443 with TLS 1.3 through `rustls` and a pure-Rust crypto
   provider (`rustls-rustcrypto`: x25519, ChaCha20-Poly1305 and AES-GCM, HKDF-SHA256, ECDSA
   P-256), built for the node like any other crate; the RustCrypto SIMD paths are turned
@@ -1136,11 +1138,13 @@ receiving service sees and the holder cannot change.
   no folder listing or Linux program ever shows one: id, kind, tags, the BLAKE3 of the login
   token, group members, a memory limit and a process limit. Every node's authd reads every
   node's principals through the federated store, so the machine has one set of accounts. The
-  first boot makes `admin` (tagged `role:admin`, taking over the old `web token` hash) and
-  the group `admins`.
-- **Sessions.** `login <name>` at the console or the web interface's login asks authd,
-  which checks the token (five wrong tries pause that name for 30 s) and issues a session
-  whose id carries the issuing node's tag. Its badge is what the person's programs act as.
+  first boot makes `admin` (tagged `role:admin`, with no credential: the setup page or `user
+  invite admin` enrolls its passkey) and the group `admins`. Accounts, the policy and the
+  cluster record are replicated (`backup`, CasFS C7), so a node logs people in while the
+  node that holds the originals is down; deleting an account deletes its copies too.
+- **Sessions.** A passkey login in the web interface (U4; tokens and console logins for
+  people are gone since S1) makes authd issue a session whose id carries the issuing node's
+  tag (five failed logins pause that account for 30 s). Its badge is what the person's programs act as.
   Another node that meets the badge asks the issuing node's authd (`auth@<node>`) whether
   the session is live, and remembers the answer for 10 s, so a logout or `user kick` ends
   it everywhere. Sessions live in authd's memory: a reboot logs everyone out.
@@ -1225,9 +1229,10 @@ receiving service sees and the holder cannot change.
   unshare` set the tags; `store stat` shows the owner and who else may use a node; the web
   interface's Files pane opens in the person's home with an Owner column and Make public /
   Share buttons, and its Tags pane shows owners.
-- **Passkeys (U4).** A person logged in to the web interface by token adds a passkey with
-  *Add passkey* (WebAuthn: the browser's or phone's passkey, a security key) and from then on
-  logs in with *Log in with a passkey*, nothing typed. authd checks every step itself
+- **Passkeys (U4).** A person enrolls their first passkey from an invite (S1: `user add`
+  and `user invite` make one, 12 characters, valid 24 hours, used once, stored hashed) and
+  adds more with *Add passkey* once logged in (WebAuthn: the browser's or phone's passkey, a
+  security key); they log in with *Log in with a passkey*, nothing typed. authd checks every step itself
   (`user/authd/src/webauthn.rs`), so webd, which only carries the browser's messages, cannot
   log anyone in: it issues single-use challenges good for two minutes (`auth::KEY_CHALLENGE`),
   and on registration (`KEY_REGISTER`, for the session the challenge was issued to) checks
@@ -1265,11 +1270,28 @@ receiving service sees and the holder cannot change.
   - **Refusals are audited**: what the store refuses a person (EACCES, EDQUOT, EMFILE,
     EAGAIN) goes to the audit trail through a casd thread of its own (`auth::NOTE`; casd
     never waits on authd), once per person and reason every 10 s.
-- **Commands.** `login <name> [token]` (the token is not echoed) and `logout` in the shell;
-  `user` (who am I), `user list|sessions|add|del|token|tag|join|leave|limit|kick|audit`;
-  `policy [allow|deny ... | rm <n>]`; `web token <secret>` sets admin's token. The web
-  interface asks for a name and a token and shows who is logged in; its Processes pane and
-  `ps` show each process's owner.
+- **The cluster's name and certificate (setup proposal S2).** Passkeys are made for one
+  site name, so the cluster has one: `cluster setup` at a console prints a one-time code
+  (ten minutes, five tries) and the setup page's address; the setup page
+  (`/setup`, served without a login, every step checked against the code by authd) takes the
+  name, then the certificate: **your own** (certbot's `fullchain.pem` and `privkey.pem`,
+  ECDSA or RSA, PKCS#8, SEC1 or PKCS#1; a wildcard covers one label: `*.example.com` serves
+  `prism.example.com`), which webd checks (the key belongs to the leaf, the leaf names the
+  cluster, days left) before storing it, or **a local CA** made by authd (P-256, ten years,
+  key identifiers for strict clients) that signs a 397-day certificate for the name and the
+  names under it, with `/ca.crt` to trust once per device; it ends with an invite for
+  `admin`. The certificate, its key, the CA and its key and the cluster record
+  (`cluster-config`) are machine records in the store (machine tags, replicated, the keys
+  invisible to people); webd serves the cluster's certificate from the store and swaps in a
+  new one within ten seconds (the build's certificate, the same in every image, is only the
+  stand-in before setup), and passkeys work only under the cluster's name. `cluster`,
+  `cluster name <name>` and `cluster local` do the same at a console. Fresh-node setup,
+  key slots, unlocking and joining (S3-S5) are not built yet.
+- **Commands.** `user` (who am I), `user
+  list|sessions|add|invite|keys|unkey|del|tag|join|leave|limit|kick|audit`; `policy [allow|deny
+  ... | rm <n>]`; `cluster [setup|name|local]`; `web` (where the interface is). The console
+  is the machine's and needs no login (`login` says so). The web interface shows who is
+  logged in; its Processes pane and `ps` show each process's owner.
 
 **Built and checked 2026-11-03** in QEMU (two boots: accounts, rules and limits persist,
 the audit chain continues) and on both VMs: accounts and rules made at piper's console are
@@ -1357,6 +1379,7 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
 | **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
+| **3k** | Passkey-only accounts and the cluster's name (setup proposal S1-S2) | Invites (`user add|invite`, the login pane, `#invite=` links), tokens removed, accounts and policy replicated; `cluster setup` codes and the setup page: the cluster's name, the owner's certificate (certbot PEM, checked) or a local CA (`/ca.crt`), webd serving and reloading the cluster's certificate, passkeys under the name; the Accounts pane; `cluster` command. `docs/proposals/2026-11-03-setup.md`. | **Done** 2026-11-03 in QEMU (29 checks over two boots: own ECDSA wildcard and RSA certificates served and verified under the name, a mismatched key and a certificate for another name refused, a local CA certificate verified by OpenSSL's strict checks, invites enrolling admin and alice in the browser, logins after a reboot) and on both VMs (token logins refused, account and policy records copied to the other node, the setup page reachable); the VMs await their name and certificate |
 | **3j** | Passkeys (user access U4) | WebAuthn ES256 registration and login checked by authd (`webauthn.rs`: CBOR, client data, site hash, user presence, P-256 signature, counters) against single-use challenges; webd carries the browser's messages (`/passkey/options|register|login`, the site from the Host header, names only); the web login pane and *Add passkey*; `user keys|unkey`. Section 5.9. | **Done** 2026-11-03 with a software authenticator in the browser pane: QEMU (two boots, five forged or replayed answers refused) and both VMs through a tunnel; a hardware authenticator not yet used |
 | **3i** | Quotas, limits and the audit trail (user access U3) | Per-person storage quotas (bytes, nodes) kept by casd for every change, `user limit ... store|nodes`, `store usage [all]`; open-handle and scan limits in casd; per-person socket limit in netd (principal in the endpoint badge); store refusals audited; `user audit [n] [words]`, audit rotation at 1 MiB, the web Audit pane and usage line. Section 5.9. | **Done** 2026-11-03: 17 QEMU checks over two boots; on both VMs quota refusal and its audit line, per-person network, usage on both nodes |
 | **3h** | Private and shared files (user access U2) | Node owners enforced by `casd` for every request (`access.rs`): private by default, `public`, `shared`, `share:<name>` and `read`/`write` tag rules, invisible nodes and folders, homes (`~`), machine-only tags, handles per principal; authd's access table (`store::ACCESS`); Linux programs, web sessions and remote requests act as their owner; `store share|unshare`, owners in `store`, the Files and Tags panes. Section 5.9. | **Done** 2026-11-03: 34 QEMU checks over two boots; on both VMs a file shared across nodes, a private one invisible, a published model used by alice's `llm` and served by nginx |

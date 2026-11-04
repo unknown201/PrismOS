@@ -950,7 +950,10 @@ pub mod store {
     /// Tags the machine trusts when it looks things up (packages, accounts, the policy,
     /// workloads, placement history, backups): only the machine and admins may set or
     /// remove them, so a person cannot make a node the system would take for its own.
-    pub const MACHINE_TAGS: &[&str] = &["installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy"];
+    pub const MACHINE_TAGS: &[&str] = &[
+        "installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy",
+        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key",
+    ];
     pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
 
     pub fn machine_tag(t: &str) -> bool {
@@ -1290,4 +1293,11 @@ pub mod auth {
     /// clientDataJSON's length (u16 LE), clientDataJSON, authenticatorData's length (u16 LE),
     /// authenticatorData, then the DER signature. Reply as LOGIN.
     pub const KEY_LOGIN: u64 = 14;
+    /// The cluster's name and certificate (setup proposal S2), bytes = a command line:
+    /// `status`, `setup` (a console only: a one-time code for the setup page), `name <n>`,
+    /// `local` (a local CA's certificate for the name); and from the setup page (webd), each
+    /// with the console's code: `setup-check <code>`, `setup-name <code> <name>`,
+    /// `setup-local <code>`, `setup-own <code>` (webd stored a checked certificate),
+    /// `setup-finish <code>` (ends setup, answers an invite for admin). Reply bytes = text.
+    pub const CLUSTER: u64 = 15;
 }

@@ -85,9 +85,10 @@ enum Pane {
     Files,
     Services,
     Audit,
+    Accounts,
 }
 
-const PANES: [Pane; 8] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services, Pane::Audit];
+const PANES: [Pane; 9] = [Pane::Terminal, Pane::Processes, Pane::Nodes, Pane::Packages, Pane::Store, Pane::Files, Pane::Services, Pane::Accounts, Pane::Audit];
 
 impl Pane {
     fn key(self) -> &'static str {
@@ -100,6 +101,7 @@ impl Pane {
             Pane::Files => "files",
             Pane::Services => "services",
             Pane::Audit => "audit",
+            Pane::Accounts => "accounts",
         }
     }
     fn from_key(k: &str) -> Option<Pane> {
@@ -115,6 +117,7 @@ impl Pane {
             Pane::Files => "Files",
             Pane::Services => "Services",
             Pane::Audit => "Audit",
+            Pane::Accounts => "Accounts",
         }
     }
     /// The webd op that fills the pane's table.
@@ -128,6 +131,7 @@ impl Pane {
             Pane::Files => "ls",
             Pane::Services => "services",
             Pane::Audit => "audit",
+            Pane::Accounts => "users",
         }
     }
     fn columns(self) -> &'static [&'static str] {
@@ -140,6 +144,7 @@ impl Pane {
             Pane::Files => &["", "Size", "Name", "Tags", "Owner"],
             Pane::Services => &["Service", "State", "Generation"],
             Pane::Audit => &["Time", "Node", "Event", "Who", "Detail"],
+            Pane::Accounts => &["ID", "Kind", "Name", "Tags", "Passkeys", "State"],
         }
     }
     /// Columns compared as numbers when sorting.
@@ -151,6 +156,7 @@ impl Pane {
             Pane::Store => col <= 1,
             Pane::Files => col == 1,
             Pane::Services => col == 2,
+            Pane::Accounts => matches!(col, 0 | 4),
             Pane::Terminal | Pane::Audit => false,
         }
     }
@@ -177,6 +183,8 @@ enum Pending {
     Action(&'static str, Vec<Pane>),
     Whoami,
     Usage,
+    /// An account change whose answer (an invite) is shown in the Accounts pane.
+    Invite,
 }
 
 struct App {
@@ -190,6 +198,10 @@ struct App {
     path: String,
     /// What the person keeps in this node's store (the Files pane shows it).
     usage: String,
+    /// An invite code from the page's link (`#invite=...`), for the login pane.
+    invite: String,
+    /// The last account change's answer (an invite to pass on), in the Accounts pane.
+    notice: String,
     /// The Tags pane's query (empty = every node).
     query: String,
     viewer: Option<(String, String)>,
@@ -221,6 +233,8 @@ impl App {
             tables,
             path: String::from("/"),
             usage: String::new(),
+            invite: String::new(),
+            notice: String::new(),
             query: String::new(),
             viewer: None,
             status: String::from("connecting"),
@@ -344,6 +358,13 @@ impl App {
                 }
             }
             (Pending::Usage, _) => {}
+            (Pending::Invite, k) => {
+                self.notice = if k == "ok" { payload.to_string() } else { format!("failed: {payload}") };
+                self.status = String::from(if k == "ok" { "done: pass the invite on (it works once, for a day)" } else { "the account change failed" });
+                self.render_header();
+                self.refresh(Pane::Accounts);
+                self.render_view();
+            }
             (Pending::Whoami, _) => {
                 let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
                 self.node = node.to_string();
@@ -464,9 +485,23 @@ impl App {
             }
             "logout" => login(""),
             "passkey" => {
-                self.status = String::from(if a == "login" { "waiting for your passkey" } else { "adding a passkey: follow your browser" });
+                self.status = String::from(match a {
+                    "login" => "waiting for your passkey",
+                    "enroll" => "enrolling your passkey: follow your browser",
+                    _ => "adding a passkey: follow your browser",
+                });
                 self.render_header();
-                passkey(if a == "login" { "login" } else { "add\t" });
+                match a {
+                    "login" => passkey("login"),
+                    "enroll" => passkey(&format!("enroll\t{}", self.invite.trim())),
+                    _ => passkey("add\t"),
+                }
+            }
+            "invite" => {
+                self.request("invite", a, Pending::Invite);
+            }
+            "userdel" => {
+                self.request("userdel", a, Pending::Invite);
             }
             _ => {}
         }
@@ -498,9 +533,14 @@ impl App {
                 self.refresh(Pane::Files);
                 self.render_view();
             }
-            "login" => {
-                let name = if self.login_name.trim().is_empty() { "admin" } else { self.login_name.trim() };
-                login(&format!("{name}\n{}", value.trim()));
+            "invite" => {
+                self.invite = value.trim().to_string();
+                self.status = String::from("enrolling your passkey: follow your browser");
+                self.render_header();
+                passkey(&format!("enroll\t{}", self.invite));
+            }
+            "useradd" => {
+                self.request("useradd", value.trim(), Pending::Invite);
             }
             "query" => {
                 self.query = value.trim().to_string();
@@ -535,8 +575,15 @@ impl App {
                 }
                 if was_locked && self.auth != "locked" {
                     self.status = String::from("logged in");
+                    // An invite is good once: it is used now.
+                    self.invite.clear();
                 }
                 self.render_all();
+            }
+            // The page was opened from an invite link.
+            ("invite", code, _) => {
+                self.invite = code.to_string();
+                self.render_view();
             }
             ("passkey", message, _) => {
                 self.status = message.to_string();
@@ -602,11 +649,15 @@ impl App {
         if self.auth == "locked" {
             let _ = write!(
                 h,
-                "<div class=\"login\"><h2>Log in to PrismOS</h2><p class=\"muted\">An admin makes accounts on the console (<code>user add &lt;name&gt;</code>, <code>user token &lt;name&gt; &lt;secret&gt;</code>); the session lasts thirty days.</p>\
-                 <input id=\"login-name\" data-in=\"login-name\" data-live placeholder=\"name\" autocomplete=\"username\" value=\"{}\">\
-                 <input id=\"login\" type=\"password\" data-in=\"login\" data-clear placeholder=\"token ⏎\" autocomplete=\"current-password\">\
-                 <p class=\"muted\">or</p><button data-ev=\"passkey:login\">Log in with a passkey</button></div>",
-                esc(&self.login_name)
+                "<div class=\"login\"><h2>Log in to PrismOS</h2>{}\
+                 <p class=\"muted\">New here? An admin's invite (a link, or a code for the box below) enrolls your passkey: your phone's, your computer's or a security key. There is nothing to type and nothing to remember; the session lasts thirty days.</p>\
+                 <input id=\"invite\" data-in=\"invite\" placeholder=\"invite code ⏎\" autocomplete=\"off\" value=\"{}\"></div>",
+                if self.invite.is_empty() {
+                    String::from("<button data-ev=\"passkey:login\">Log in with a passkey</button>")
+                } else {
+                    String::from("<p>You have an invite.</p><button data-ev=\"passkey:enroll\">Enroll your passkey</button> <button data-ev=\"passkey:login\">Log in with a passkey</button>")
+                },
+                esc(&self.invite)
             );
             set_html("view", &h);
             return;
@@ -635,11 +686,18 @@ impl App {
             p => {
                 let t = &self.tables[&p];
                 let _ = write!(h, "<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", p.title(), esc(&t.filter));
+                if p == Pane::Accounts {
+                    h.push_str("<input data-in=\"useradd\" data-clear placeholder=\"add a person ⏎\">");
+                }
                 if p == Pane::Store {
                     let _ = write!(h, "<input data-in=\"query\" placeholder=\"tags: model -tmp, program:* installed ⏎\" value=\"{}\">", esc(&self.query));
                     h.push_str("<button data-ev=\"upload:store:file\">Upload object…</button><button data-ev=\"upload:store:model,gguf\">Upload model…</button>");
                 }
-                let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div><div id=\"table\"></div>", p.key());
+                let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div>", p.key());
+                if p == Pane::Accounts && !self.notice.is_empty() {
+                    let _ = write!(h, "<pre class=\"file\">{}</pre>", esc(&self.notice));
+                }
+                h.push_str("<div id=\"table\"></div>");
                 set_html("view", &h);
                 self.render_table();
             }
@@ -754,6 +812,15 @@ impl App {
                         }
                         Pane::Nodes => {
                             let _ = write!(h, "<button data-ev=\"run:nodes:{}\">nodes here</button>", esc(&r[0]));
+                        }
+                        Pane::Accounts => {
+                            let name = esc(r.get(2).map(String::as_str).unwrap_or(""));
+                            if r.get(1).map(String::as_str) == Some("person") {
+                                let _ = write!(h, "<button data-ev=\"invite:{name}\">New invite</button>");
+                            }
+                            if !matches!(r.get(2).map(String::as_str), Some("admin") | Some("admins")) {
+                                let _ = write!(h, "<button data-ev=\"userdel:{name}\">Remove</button>");
+                            }
                         }
                         Pane::Store => {
                             let id = r[0].as_str();

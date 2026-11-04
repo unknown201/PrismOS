@@ -140,6 +140,10 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "write" => write(rest).map(|_| ("ok", String::new())),
         "whoami" => Ok(("ok", alloc::format!("{}\t{}", self_node(), crate::caller_name()))),
         "audit" => audit_rows(rest).map(|s| ("rows", s)),
+        "users" => user_call("rows").map(|s| ("rows", s)),
+        "useradd" => user_call(&alloc::format!("add {}", rest.trim())).map(|s| ("ok", s)),
+        "invite" => user_call(&alloc::format!("invite {}", rest.trim())).map(|s| ("ok", s)),
+        "userdel" => user_call(&alloc::format!("del {}", rest.trim())).map(|s| ("ok", s)),
         "usage" => usage_text().map(|s| ("ok", s)),
         _ => Err(alloc::format!("unknown op {op}")),
     };
@@ -313,6 +317,17 @@ fn node_row(s: &Cluster, id: u64) -> Option<String> {
     ))
 }
 
+/// Account management for an admin's browser (authd's `user` lines): webd holds the
+/// machine's authd capability, so it checks the person first.
+fn user_call(line: &str) -> Result<String, String> {
+    prism_rt::auth::require(crate::AUTHD, crate::caller_badge(), "admin", "users")?;
+    let r = ipc::Message::new(prism_abi::auth::USER).bytes(line.as_bytes()).call(crate::AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+    let mut b = [0u8; prism_abi::IPC_DATA_BYTES];
+    let n = r.bytes_at(0, &mut b);
+    let t = String::from_utf8_lossy(&b[..n]).into_owned();
+    if r.label() == 0 { Ok(t) } else { Err(t) }
+}
+
 /// The newest lines of the audit trail (admins only), newest first: time, node, event, who,
 /// detail. `rest` = words every line must hold.
 fn audit_rows(rest: &str) -> Result<String, String> {
@@ -447,13 +462,6 @@ fn pkg_op(rest: &str) -> Result<String, String> {
 fn write(rest: &str) -> Result<(), String> {
     let (path, text) = rest.split_once('\t').ok_or("expected path and text")?;
     st().write_path(path, &[], text.as_bytes()).map(|_| ()).map_err(se)
-}
-
-// --- access ----------------------------------------------------------------------------------------
-
-/// A small file's contents through ordinary reads, None if it does not exist.
-pub fn read_file_small(path: &str) -> Option<Vec<u8>> {
-    st().read_path(path).ok().flatten()
 }
 
 // --- transfers ---------------------------------------------------------------------------------------

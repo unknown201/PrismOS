@@ -2,8 +2,9 @@
 //!
 //!   user                                   who am I, with my tags
 //!   user list | sessions                   accounts; sessions on this node
-//!   user add <name> [group] [tag...]       a person (or a group), e.g. `user add bob team:ml`
-//!   user token <name> <secret>|off         the token they log in with (`login <name>`)
+//!   user add <name> [group] [tag...]       a person (with an invite) or a group, e.g.
+//!                                          `user add bob team:ml`
+//!   user invite <name>                     a new one-time invite (24 h): it enrolls a passkey
 //!   user tag <name> +tag|-tag...           tags, e.g. +role:admin, +team:ml
 //!   user join|leave <name> <group>
 //!   user limit <name> memory <MiB>|procs <n>|store <MiB>|nodes <n>   0 = the default

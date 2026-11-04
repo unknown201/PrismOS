@@ -11,7 +11,7 @@ use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
-use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer, UnixTime};
+use rustls::pki_types::{CertificateDer, PrivateKeyDer, UnixTime};
 use rustls::server::UnbufferedServerConnection;
 use rustls::time_provider::TimeProvider;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
@@ -28,13 +28,15 @@ impl TimeProvider for Clock {
     }
 }
 
-pub fn config(cert_der: Vec<u8>, key_der: Vec<u8>) -> Result<Arc<ServerConfig>, String> {
+/// A server configuration for a certificate chain (leaf first) and its key. rustls refuses
+/// a key that does not match the leaf.
+pub fn config(chain: Vec<Vec<u8>>, key: PrivateKeyDer<'static>) -> Result<Arc<ServerConfig>, String> {
     let provider = Arc::new(rustls_rustcrypto::provider());
     let mut cfg = ServerConfig::builder_with_details(provider, Arc::new(Clock))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .map_err(|e| alloc::format!("tls versions: {e}"))?
         .with_no_client_auth()
-        .with_single_cert(alloc::vec![CertificateDer::from(cert_der)], PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key_der)))
+        .with_single_cert(chain.into_iter().map(CertificateDer::from).collect(), key)
         .map_err(|e| alloc::format!("certificate: {e}"))?;
     cfg.send_tls13_tickets = 0;
     Ok(Arc::new(cfg))

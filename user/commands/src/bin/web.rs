@@ -1,9 +1,6 @@
-//! `web`: the web interface's address and who may log in to it (spec Sections 5.8, 5.9).
-//!
-//!   web                    where the interface is and whether a login is required
-//!   web token <secret>     the `admin` account's token (same as `user token admin <secret>`)
-//!   web token off          admin cannot log in from a browser (the interface is open only
-//!                          while no account has a token)
+//! `web`: where the web interface is (spec Sections 5.8, 5.9). People log in there with
+//! passkeys; `cluster setup` gives the cluster its name and certificate, `user invite`
+//! enrolls a person.
 #![no_std]
 #![no_main]
 
@@ -43,21 +40,15 @@ fn main(_arg: u64) {
                     _ => String::from("<node>"),
                 },
             };
-            let locked = ipc::Message::new(auth::LOCKED).call(slots::AUTH).map(|r| r.word(0) != 0).unwrap_or(false);
-            cprint!(&con, "web interface: https://{addr}/ (TLS, with the node's certificate) or http://{addr}:8080/\r\n");
-            if locked {
-                cprint!(&con, "access: log in with an account (`user list`; `user token <name> <secret>` sets one)\r\n");
-            } else {
-                cprint!(&con, "access: open to the LAN until an account has a token (`web token <secret>` gives admin one)\r\n");
+            let status = ipc::Message::new(auth::CLUSTER).bytes(b"status").call(slots::AUTH).map(|r| text(&r)).unwrap_or_default();
+            let name = status.lines().find_map(|l| l.strip_prefix("name: ")).filter(|n| !n.starts_with('(')).map(String::from);
+            match name {
+                Some(n) => cprint!(&con, "web interface: https://{n}/ (at {addr}; http://{addr}:8080/ without TLS)\r\n"),
+                None => cprint!(&con, "web interface: https://{addr}/ or http://{addr}:8080/; it has no name yet (`cluster setup`), so passkeys cannot be used\r\n"),
             }
+            cprint!(&con, "access: passkeys only; `user invite <name>` enrolls a person, `user list` shows who has one\r\n");
         }
-        ["token", secret] => {
-            let line = alloc::format!("token admin {secret}");
-            match ipc::Message::new(auth::USER).bytes(line.as_bytes()).call(slots::AUTH) {
-                Ok(r) => cprint!(&con, "{}\r\n", text(&r).trim_end()),
-                Err(e) => cprint!(&con, "authd: {e:?}\r\n"),
-            }
-        }
-        _ => cprint!(&con, "usage: web | web token <secret>|off\r\n"),
+        ["token", ..] => cprint!(&con, "there are no tokens: people log in with passkeys (`user invite <name>`)\r\n"),
+        _ => cprint!(&con, "usage: web\r\n"),
     }
 }

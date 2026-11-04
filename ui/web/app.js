@@ -37,20 +37,23 @@ const imports = {
         if (r.status === 204) { pass(8, "auth\tok"); connect(); } else { r.text().then((t) => pass(8, "auth\tbad\t" + t.trim())); }
       }).catch(() => pass(8, "auth\tbad"));
     },
-    // Passkeys (WebAuthn): "login", or "add\t<label>" for the signed-in person. webd only
+    // Passkeys (WebAuthn), the only way people log in: "login", "add\t<label>" for the
+    // signed-in person, or "enroll\t<invite code>" for a new person's first passkey. webd only
     // carries these messages; authd checks them. The module hears `auth\tok|bad\t<why>` after
-    // a login and `passkey\t<message>` after an addition.
+    // a login or an enrollment and `passkey\t<message>` after an addition.
     js_passkey(ptr, len) {
-      const [what, label] = str(ptr, len).split("\t");
-      const login = what === "login";
+      const [what, arg] = str(ptr, len).split("\t");
+      const enroll = what === "enroll";
+      const login = what === "login" || enroll;
+      const label = enroll ? "" : arg;
       const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
       const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
       const fail = (e) => pass(8, login ? "auth\tbad\t" + e : "passkey\t" + e);
       if (!window.PublicKeyCredential) return fail("this browser offers no passkeys here (WebAuthn needs https or localhost)");
       const post = (url, body) => fetch(url, { method: "POST", body: body });
-      post("/passkey/options?purpose=" + (login ? "login" : "register"), "")
+      post("/passkey/options?purpose=" + (enroll ? "enroll" : login ? "login" : "register"), enroll ? arg : "")
         .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(t.trim()))))
-        .then((o) => login
+        .then((o) => login && !enroll
           ? navigator.credentials.get({ publicKey: { challenge: unb64(o.challenge), rpId: o.rpId, userVerification: "preferred", timeout: 120000 } })
               .then((c) => post("/passkey/login", [b64(c.rawId), b64(c.response.clientDataJSON), b64(c.response.authenticatorData), b64(c.response.signature)].join("\n")))
           : navigator.credentials.create({ publicKey: {
@@ -59,7 +62,7 @@ const imports = {
               pubKeyCredParams: [{ type: "public-key", alg: -7 }],
               authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
               attestation: "none", timeout: 120000 } })
-              .then((c) => post("/passkey/register", [label || "", b64(c.response.clientDataJSON), b64(c.response.attestationObject)].join("\n"))))
+              .then((c) => post("/passkey/register", [label || "", b64(c.response.clientDataJSON), b64(c.response.attestationObject), enroll ? arg : ""].join("\n"))))
         .then((r) => {
           if (r.status >= 300) return r.text().then((t) => fail(t.trim()));
           if (login) { pass(8, "auth\tok"); connect(); return null; }
@@ -129,5 +132,8 @@ setInterval(() => { if (wasm) wasm.ui_tick(); }, 2000);
 fetch("app.wasm").then((r) => r.arrayBuffer()).then((buf) => WebAssembly.instantiate(buf, imports)).then((r) => {
   wasm = r.instance.exports;
   wasm.ui_init();
+  // An invite link (`#invite=CODE`): the login pane offers to enroll a passkey with it.
+  const m = location.hash.match(/invite=([A-Za-z0-9-]+)/);
+  if (m) { pass(8, "invite\t" + m[1]); history.replaceState(null, "", location.pathname); }
   start();
 }).catch((e) => { document.getElementById("view").textContent = "failed to load app.wasm: " + e; });

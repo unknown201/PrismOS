@@ -218,18 +218,9 @@ fn main(_arg: u64) {
                     } else {
                         let words: Vec<&str> = cmd.split_whitespace().collect();
                         match words.as_slice() {
-                            ["login", name] => {
-                                asking_token = Some(String::from(*name));
-                                con.write("token: ");
-                                history.push(cmd.clone());
-                                continue;
-                            }
-                            ["login", name, token] => {
-                                login(&con, &mut who, name, token);
-                                // Never keep a token in the history.
-                                history.push(alloc::format!("login {name}"));
-                            }
-                            ["login", ..] => con.write("usage: login <name> [token]\r\n"),
+                            // People log in with passkeys, in the web interface (setup
+                            // proposal S1); the console is the machine's.
+                            ["login", ..] => con.write("people log in to the web interface with a passkey; this console is the machine's and needs no login\r\n"),
                             ["logout"] => logout(&con, &mut who),
                             [] => {}
                             _ => {

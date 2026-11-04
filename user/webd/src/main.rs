@@ -17,6 +17,7 @@
 
 extern crate alloc;
 
+mod certs;
 mod entropy;
 mod http;
 mod ops;
@@ -199,9 +200,11 @@ pub struct Shared {
     pub node: String,
     /// A certificate was found and port 443 is open.
     pub https: bool,
+    /// The cluster's name (setup proposal S2): the site passkeys are made for.
+    pub cluster: String,
 }
 
-pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net_ntf: 0, node: String::new(), https: false });
+pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net_ntf: 0, node: String::new(), https: false, cluster: String::new() });
 
 // --- the console side: programs talk to us like they talk to the console service --------------
 
@@ -380,17 +383,25 @@ fn listen(ntf: CapSlot, port: u64) -> u64 {
     }
 }
 
-/// The TLS configuration from the certificate on the file system or in the ramdisk.
-fn tls_config() -> Option<alloc::sync::Arc<rustls::ServerConfig>> {
-    let cert = ops::read_file_small("/etc/web.crt").or_else(|| ramdisk_file("etc/web.crt"))?;
-    let key = ops::read_file_small("/etc/web.key").or_else(|| ramdisk_file("etc/web.key"))?;
-    match tls::config(cert, key) {
-        Ok(c) => Some(c),
-        Err(e) => {
-            dprintln!("webd: no TLS: {e}");
-            None
-        }
+/// The TLS configuration: the cluster's certificate (S2) when one is stored, else the
+/// build's (the ramdisk's `etc/web.*`, the same in every image: a stand-in until setup).
+/// Also its fingerprint (zeros for the build's).
+fn tls_config() -> (Option<alloc::sync::Arc<rustls::ServerConfig>>, [u8; 32]) {
+    if let Some((cfg, print)) = certs::current() {
+        return (Some(cfg), print);
     }
+    let built = (|| {
+        let cert = ramdisk_file("etc/web.crt")?;
+        let key = ramdisk_file("etc/web.key")?;
+        match tls::config(alloc::vec![cert], rustls::pki_types::PrivateKeyDer::Pkcs8(key.into())) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                dprintln!("webd: no TLS: {e}");
+                None
+            }
+        }
+    })();
+    (built, [0; 32])
 }
 
 /// Accept everything waiting on a listener.
@@ -426,8 +437,10 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
 extern "C" fn net_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
     let mut listener = listen(ntf, PORT);
-    let tls_cfg = tls_config();
+    let (mut tls_cfg, mut tls_print) = tls_config();
     let mut tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
+    SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
+    let mut looked = sys::uptime_ms();
     if tls_listener.is_none() {
         dprintln!("webd: no certificate (cargo xtask cert); HTTPS is off");
     }
@@ -475,6 +488,24 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             listener = listen(ntf, PORT);
             if tls_listener.is_some() {
                 tls_listener = Some(listen(ntf, TLS_PORT));
+            }
+        }
+
+        // The cluster's name and certificate (S2): a new one is served from the next
+        // connection on.
+        if now >= looked + 10_000 {
+            looked = now;
+            SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
+            if let Some((cfg, print)) = certs::current()
+                && print != tls_print
+            {
+                dprintln!("webd: serving the cluster's certificate");
+                tls_cfg = Some(cfg);
+                tls_print = print;
+                if tls_listener.is_none() {
+                    tls_listener = Some(listen(ntf, TLS_PORT));
+                    SHARED.lock().https = true;
+                }
             }
         }
 
@@ -760,11 +791,95 @@ fn receive_tls(c: &mut Conn) -> bool {
 fn site(c: &Conn, req: &http::Request) -> Result<(String, String), String> {
     let host = req.host.clone().unwrap_or_default();
     let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
-    if name.is_empty() || name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(alloc::format!("passkeys need the interface's name, not an address: open https://<name>/ (this node's certificate names are in vm/cert-sans.txt), not {host}"));
-    }
+    let name = name.to_ascii_lowercase();
     let scheme = if c.tls.is_some() { "https" } else { "http" };
-    Ok((name.to_ascii_lowercase(), alloc::format!("{scheme}://{host}")))
+    let cluster = SHARED.lock().cluster.clone();
+    // Passkeys are made for the cluster's name (the browser may be on it or a name under it).
+    if !cluster.is_empty() {
+        if name != cluster && !name.ends_with(&alloc::format!(".{cluster}")) {
+            return Err(alloc::format!("passkeys work at https://{cluster}/ (the cluster's name), not {host}"));
+        }
+        return Ok((cluster, alloc::format!("{scheme}://{host}")));
+    }
+    if name.is_empty() || name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return Err(alloc::format!("passkeys need a name, not an address, and this cluster has none yet: run `cluster setup` at a console (not {host})"));
+    }
+    Ok((name, alloc::format!("{scheme}://{host}")))
+}
+
+/// A `cluster` request to authd: Ok(text) or Err(why).
+fn cluster_call(cmd: &str) -> Result<String, String> {
+    match ipc::Message::new(auth::CLUSTER).bytes(cmd.as_bytes()).call(AUTHD) {
+        Ok(r) if r.label() == 0 => Ok(auth_text(&r, 0)),
+        Ok(r) => Err(auth_text(&r, 0)),
+        Err(_) => Err(String::from("authd is not answering")),
+    }
+}
+
+/// The PEM blocks of `text` whose label `keep` accepts, as text.
+fn pem_text(text: &str, keep: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("-----BEGIN ") {
+        let block = &rest[at..];
+        let label = block[11..].split("-----").next().unwrap_or("");
+        let end_marker = alloc::format!("-----END {label}-----");
+        let Some(end) = block.find(&end_marker) else { break };
+        if keep(label) {
+            out.push_str(&block[..end + end_marker.len()]);
+            out.push('\n');
+        }
+        rest = &block[end + end_marker.len()..];
+    }
+    out
+}
+
+/// The setup page's steps (S2): each carries the code a console handed out
+/// (`cluster setup`); authd checks it. Body: the code, a newline, the step's argument.
+fn setup_step(c: &mut Conn, step: &str, body: &str) {
+    c.close_after_flush = true;
+    let (code, rest) = body.split_once('\n').unwrap_or((body, ""));
+    let code = code.trim();
+    let r = match step {
+        "check" => cluster_call(&alloc::format!("setup-check {code}")),
+        "name" => cluster_call(&alloc::format!("setup-name {code} {}", rest.trim())),
+        "local" => cluster_call(&alloc::format!("setup-local {code}")),
+        "finish" => cluster_call(&alloc::format!("setup-finish {code}")).map(|invite| alloc::format!("{}\n{}", invite.trim(), SHARED.lock().cluster)),
+        "own" => setup_own(code, rest),
+        _ => return c.respond("404 Not Found", "no such setup step"),
+    };
+    match r {
+        Ok(t) => {
+            // A new name is used at once (the timer would take up to ten seconds).
+            SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
+            c.tx.extend_from_slice(&http::response("200 OK", "text/plain; charset=utf-8", t.as_bytes()));
+        }
+        Err(e) => c.respond(if e.contains("code") || e.contains("setup") { "403 Forbidden" } else { "400 Bad Request" }, &e),
+    }
+}
+
+/// The owner's certificate: the chain and key as PEM (certbot's fullchain.pem and
+/// privkey.pem, pasted or read from files), checked, then stored for every node.
+fn setup_own(code: &str, pem: &str) -> Result<String, String> {
+    cluster_call(&alloc::format!("setup-check {code}"))?;
+    let name = certs::cluster_name().ok_or("name the cluster first")?;
+    let (chain, key) = certs::material(pem, pem)?;
+    certs::key_matches(&chain[0], &key)?;
+    tls::config(chain.clone(), key.clone_key()).map_err(|e| alloc::format!("the key and the certificate do not belong together ({e})"))?;
+    let (names, not_after) = certs::cert_info(&chain[0]).ok_or("the certificate could not be read")?;
+    if !certs::covers(&names, &name) {
+        return Err(alloc::format!("the certificate is for {}, not {name}", names.join(", ")));
+    }
+    let now = sys::wall_ms() / 1000;
+    if now > 0 && not_after <= now {
+        return Err(String::from("the certificate has expired"));
+    }
+    let days = not_after.saturating_sub(now) / 86400;
+    certs::write_record("web-key", pem_text(pem, |l| l.ends_with("PRIVATE KEY")).as_bytes())?;
+    certs::write_record("web-cert", pem_text(pem, |l| l == "CERTIFICATE").as_bytes())?;
+    let t = cluster_call(&alloc::format!("setup-own {code}"))?;
+    let warn = if now > 0 && days < 21 { " (renew it soon: import the new files here)" } else { "" };
+    Ok(alloc::format!("{t}certificate for {}, {} more days{warn}\n", names.join(", "), days))
 }
 
 fn auth_text(r: &ipc::Reply, at: usize) -> String {
@@ -775,21 +890,22 @@ fn auth_text(r: &ipc::Reply, at: usize) -> String {
 
 /// `{"challenge", "rpId", "userId", "userName"}` for `navigator.credentials`: a login's, or
 /// (`register`) the signed-in person's for a new passkey.
-fn passkey_options(c: &mut Conn, req: &http::Request, register: bool) {
+fn passkey_options(c: &mut Conn, req: &http::Request, purpose: &str, invite: &str) {
     c.close_after_flush = true;
     let (rp, _) = match site(c, req) {
         Ok(s) => s,
         Err(e) => return c.respond("400 Bad Request", &e),
     };
-    let badge = if register {
-        match &c.who {
-            Some((caps, _)) if caps.badge != 0 => caps.badge,
-            _ => return c.respond("401 Unauthorized", "log in first (with your token) to add a passkey"),
-        }
-    } else {
-        0
+    let (badge, invite) = match purpose {
+        "register" => match &c.who {
+            Some((caps, _)) if caps.badge != 0 => (caps.badge, ""),
+            _ => return c.respond("401 Unauthorized", "log in first to add a passkey"),
+        },
+        "enroll" if !invite.is_empty() => (0, invite),
+        "enroll" => return c.respond("400 Bad Request", "expected the invite code"),
+        _ => (0, ""),
     };
-    match ipc::Message::new(auth::KEY_CHALLENGE).word(badge).call(AUTHD) {
+    match ipc::Message::new(auth::KEY_CHALLENGE).word(badge).bytes(invite.as_bytes()).call(AUTHD) {
         Ok(r) if r.label() == 0 => {
             let id = r.word(0);
             let mut b = [0u8; 160];
@@ -812,22 +928,27 @@ fn passkey_options(c: &mut Conn, req: &http::Request, register: bool) {
 }
 
 /// Body lines: label, clientDataJSON, attestationObject (base64url).
+/// Body lines: label, clientDataJSON, attestationObject (base64url), and for a first
+/// passkey the invite code (the person is then logged in).
 fn passkey_register(c: &mut Conn, req: &http::Request, body: &str) {
     c.close_after_flush = true;
-    let badge = match &c.who {
-        Some((caps, _)) if caps.badge != 0 => caps.badge,
-        _ => return c.respond("401 Unauthorized", "log in first (with your token) to add a passkey"),
-    };
-    let (rp, origin) = match site(c, req) {
-        Ok(s) => s,
-        Err(e) => return c.respond("400 Bad Request", &e),
-    };
     let mut lines = body.lines();
     let label = lines.next().unwrap_or("").trim().replace('\0', "");
     let (Some(cdj), Some(att)) = (lines.next().and_then(http::unb64url), lines.next().and_then(http::unb64url)) else {
         return c.respond("400 Bad Request", "expected a label, clientDataJSON and attestationObject");
     };
-    let mut b = alloc::format!("{rp}\0{origin}\0{label}\0").into_bytes();
+    let invite = lines.next().unwrap_or("").trim().replace('\0', "");
+    let badge = match &c.who {
+        Some((caps, _)) if caps.badge != 0 => caps.badge,
+        _ if !invite.is_empty() => 0,
+        _ => return c.respond("401 Unauthorized", "log in first to add a passkey"),
+    };
+    let invite = if badge != 0 { String::new() } else { invite };
+    let (rp, origin) = match site(c, req) {
+        Ok(s) => s,
+        Err(e) => return c.respond("400 Bad Request", &e),
+    };
+    let mut b = alloc::format!("{rp}\0{origin}\0{label}\0{invite}\0").into_bytes();
     b.extend_from_slice(&(cdj.len() as u16).to_le_bytes());
     b.extend_from_slice(&cdj);
     b.extend_from_slice(&att);
@@ -836,8 +957,17 @@ fn passkey_register(c: &mut Conn, req: &http::Request, body: &str) {
     }
     match ipc::Message::new(auth::KEY_REGISTER).word(badge).bytes(&b).call(AUTHD) {
         Ok(r) if r.label() == 0 => {
-            let t = auth_text(&r, 0);
-            c.tx.extend_from_slice(&http::response("200 OK", "text/plain", t.as_bytes()));
+            let session = r.word(0);
+            let t = auth_text(&r, 1);
+            let (secret, text) = t.split_once('\n').unwrap_or(("", t.as_str()));
+            if session != 0 && !secret.is_empty() {
+                // Enrolled from an invite: logged in.
+                let secure = if c.tls.is_some() { "; Secure" } else { "" };
+                let head = alloc::format!("Set-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\n");
+                c.tx.extend_from_slice(&http::response_with("200 OK", "text/plain", &head, text.as_bytes()));
+            } else {
+                c.tx.extend_from_slice(&http::response("200 OK", "text/plain", text.as_bytes()));
+            }
         }
         Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
         Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
@@ -896,30 +1026,31 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
             c.close_after_flush = true;
         }
         ("POST", "/login") => {
-            // Body: `name\ntoken` (a bare token is the admin account's, as before accounts).
+            // There are no tokens any more (setup proposal S1): authd says so, and audits it.
             let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            let (name, token) = body.trim().split_once('\n').map(|(n, t)| (n.trim(), t.trim())).unwrap_or(("admin", body.trim()));
-            let q = alloc::format!("{name}\n{token}\nweb");
-            match ipc::Message::new(auth::LOGIN).bytes(q.as_bytes()).call(AUTHD) {
-                Ok(r) if r.label() == 0 => {
-                    let mut b = [0u8; 80];
-                    let n = r.bytes_at(1, &mut b);
-                    let secret = String::from_utf8_lossy(&b[..n]).into_owned();
-                    let secure = if c.tls.is_some() { "; Secure" } else { "" };
-                    let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
-                    c.tx.extend_from_slice(head.as_bytes());
+            let name = String::from(body.trim().split('\n').next().unwrap_or("").trim());
+            let _ = ipc::Message::new(auth::LOGIN).bytes(alloc::format!("{name}\n\nweb").as_bytes()).call(AUTHD);
+            c.respond("410 Gone", "there are no tokens: log in with your passkey (an invite from an admin enrolls one)");
+        }
+        ("POST", "/passkey/options") => {
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            passkey_options(c, req, &http::query(query, "purpose"), body.trim());
+        }
+        ("GET", "/setup") => serve_static(c, "/setup.html", files),
+        ("GET", "/ca.crt") => {
+            match certs::read_record("cluster-ca") {
+                Some(pem) => {
+                    let head = "Content-Disposition: attachment; filename=\"prismos-cluster-ca.crt\"\r\n";
+                    c.tx.extend_from_slice(&http::response_with("200 OK", "application/x-x509-ca-cert", head, pem.as_bytes()));
                 }
-                Ok(r) => {
-                    let mut b = [0u8; 120];
-                    let n = r.bytes_at(0, &mut b);
-                    let why = String::from_utf8_lossy(&b[..n]).into_owned();
-                    c.tx.extend_from_slice(&http::response("401 Unauthorized", "text/plain", why.as_bytes()));
-                }
-                Err(_) => c.tx.extend_from_slice(&http::response("503 Service Unavailable", "text/plain", b"authd is not answering")),
+                None => c.tx.extend_from_slice(&http::response("404 Not Found", "text/plain", b"this cluster has no local CA (it uses its own certificate, or none yet)\n")),
             }
             c.close_after_flush = true;
         }
-        ("POST", "/passkey/options") => passkey_options(c, req, http::query(query, "purpose") == "register"),
+        ("POST", p) if p.starts_with("/setup/") => {
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            setup_step(c, &p[7..], &body);
+        }
         ("POST", "/passkey/register") => {
             let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
             passkey_register(c, req, &body);

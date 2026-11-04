@@ -27,10 +27,17 @@
 //!   (it never asks authd, which itself uses the store). A thread sends it when it changes
 //!   and every 30 s, and makes each person's home folder, `/home/<name>`.
 //!
-//! - **Passkeys** (U4): a person logged in by token registers passkeys from the web
-//!   interface; each is a line in their record (label, credential id, P-256 public key,
-//!   counter, site). authd itself checks every registration and every passkey login
-//!   (`webauthn`), against challenges it issued: webd only carries the browser's messages.
+//! - **Passkeys** (U4) are the only way people log in (setup proposal S1): a new account
+//!   gets a one-time **invite** (24 h, stored hashed), which enrolls its first passkey from
+//!   the web interface; a logged-in person adds more. Each is a line in their record (label,
+//!   credential id, P-256 public key, counter, site). authd itself checks every
+//!   registration and every passkey login (`webauthn`), against challenges it issued: webd
+//!   only carries the browser's messages. There are no tokens.
+//! - **The cluster's name and certificate** (S2, `cluster`): the name passkeys are made
+//!   for, a local CA when the owner has no certificate of their own, and one-time setup
+//!   codes a console hands out for the setup page.
+//! - Accounts, the policy and the cluster record are replicated (`backup`), so a node logs
+//!   people in while the node that holds the originals is down.
 //!
 //! authd trusts only records the machine owns: people cannot set these tags (casd keeps
 //! them for the machine), and a node a person made is never taken for an account or rule.
@@ -47,6 +54,7 @@ use prism_rt::{cap, dprintln, ipc, sys, thread};
 use prism_store::{Cluster, Store};
 use spin::Mutex;
 
+mod cluster;
 mod webauthn;
 
 prism_rt::entry!(main);
@@ -55,7 +63,6 @@ const STORE: CapSlot = slots::ARG1;
 const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
-const LEGACY_TOKEN: &str = "/etc/web.token";
 /// Services a person's program gets only through a rule an admin wrote.
 const CLOSED: [&str; 5] = ["service:gpu", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
 /// Wrong tokens tolerated per name before a pause.
@@ -70,7 +77,8 @@ struct Principal {
     kind: String,
     name: String,
     tags: Vec<String>,
-    token: String,
+    /// A pending invite: `hash:until` (wall ms), empty when none.
+    invite: String,
     members: Vec<String>,
     /// MiB of memory on a node (0: the node's default for people; admins are unlimited).
     memory: u64,
@@ -143,6 +151,10 @@ struct State {
     failures: Vec<(String, u32, u64)>,
     /// Passkey challenges: (bytes, the session registering or 0 for a login, until ms).
     challenges: Vec<([u8; 32], u64, u64)>,
+    /// The cluster's name and certificate mode (S2), as last read.
+    cluster: Option<ClusterConfig>,
+    /// A setup code a console handed out: (normalised code, until uptime ms, tries left).
+    setup: Option<(String, u64, u32)>,
     /// Sessions of other nodes: (badge, until ms, name and tags or None when refused).
     remote: Vec<(u64, u64, Option<Who>)>,
 }
@@ -166,6 +178,8 @@ static STATE: Mutex<State> = Mutex::new(State {
     counter: 0,
     failures: Vec::new(),
     challenges: Vec::new(),
+    cluster: None,
+    setup: None,
     remote: Vec::new(),
 });
 
@@ -382,7 +396,7 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
             "kind" => p.kind = v.to_string(),
             "name" => p.name = v.to_string(),
             "tags" => p.tags = list(v),
-            "token" => p.token = v.to_string(),
+            "invite" => p.invite = v.to_string(),
             "members" => p.members = list(v),
             "memory" => p.memory = v.parse().unwrap_or(0),
             "procs" => p.procs = v.parse().unwrap_or(0),
@@ -397,12 +411,12 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
 
 fn render(p: &Principal) -> String {
     alloc::format!(
-        "id = {}\nkind = {}\nname = {}\ntags = {}\ntoken = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n",
+        "id = {}\nkind = {}\nname = {}\ntags = {}\ninvite = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n",
         p.id,
         p.kind,
         p.name,
         p.tags.join(","),
-        p.token,
+        p.invite,
         p.members.join(","),
         p.memory,
         p.procs,
@@ -416,7 +430,9 @@ fn render(p: &Principal) -> String {
 fn load_principals() -> Vec<Principal> {
     let m = machine();
     let mut out: Vec<Principal> = Vec::new();
-    for id in m.find("principal").unwrap_or_default() {
+    let mut ids = m.find("principal -backup-copy").unwrap_or_default();
+    ids.extend(m.find("principal backup-copy").unwrap_or_default());
+    for id in ids {
         if machine_owned(&m, id)
             && let Ok(data) = m.read_all(id)
             && let Some(p) = parse_principal(&String::from_utf8_lossy(&data), id)
@@ -439,7 +455,7 @@ fn save(p: &mut Principal) -> Result<(), String> {
         return w.and(c).map(|_| ()).map_err(|e| e.to_string());
     }
     let tag = alloc::format!("principal:{}", p.name);
-    let (id, _) = local().put(&["principal", &tag, "history", "sync"], None, false, data.as_bytes()).map_err(|e| e.to_string())?;
+    let (id, _) = local().put(&["principal", &tag, "history", "sync", "backup"], None, false, data.as_bytes()).map_err(|e| e.to_string())?;
     p.node = id;
     Ok(())
 }
@@ -471,9 +487,13 @@ fn rules_text(rules: &[Rule]) -> String {
 /// The policy nodes (the machine's own) and their rules, merged.
 fn fetch_rules() -> (Vec<u64>, Vec<Rule>) {
     let m = machine();
-    let mut ids = m.find("policy").unwrap_or_default();
+    let mut ids = m.find("policy -backup-copy").unwrap_or_default();
     ids.retain(|&id| machine_owned(&m, id));
     ids.sort_unstable();
+    // The original's node is gone: its copy stands in (one, read and written in place).
+    if ids.is_empty() {
+        ids = m.find("policy backup-copy").unwrap_or_default().into_iter().filter(|&id| machine_owned(&m, id)).take(1).collect();
+    }
     let mut rules: Vec<Rule> = Vec::new();
     for &id in &ids {
         if let Ok(data) = m.read_all(id) {
@@ -491,7 +511,7 @@ fn load_rules(st: &mut State) {
     let m = machine();
     let (mut ids, rules) = fetch_rules();
     if ids.is_empty() {
-        match local().create(&["policy", "history", "sync"], None, false) {
+        match local().create(&["policy", "history", "sync", "backup"], None, false) {
             Ok(id) => ids.push(id),
             Err(e) => {
                 dprintln!("authd: no policy node ({e})");
@@ -702,6 +722,7 @@ extern "C" fn access_thread(_: u64) -> ! {
     let mut last = String::new();
     let mut sent_at = 0u64;
     let mut homes: Vec<String> = Vec::new();
+    let mut replicated = false;
     loop {
         let _ = ipc::timer_set(ntf, 2000, 1);
         let _ = ipc::wait(ntf);
@@ -720,6 +741,21 @@ extern "C" fn access_thread(_: u64) -> ! {
                     st.rules = rules;
                 }
                 st.loaded_at = sys::uptime_ms();
+            }
+            drop(st);
+            let c = load_cluster();
+            lock_state().cluster = c;
+            // Records made before replication (S1): copied to another node from now on.
+            if !replicated {
+                let m = machine();
+                for q in ["principal -backup -backup-copy", "policy -backup -backup-copy", "cluster-config -backup -backup-copy"] {
+                    for id in m.find(q).unwrap_or_default() {
+                        if machine_owned(&m, id) {
+                            let _ = m.tag(id, "backup");
+                        }
+                    }
+                }
+                replicated = true;
             }
         }
         let (text, people) = {
@@ -748,38 +784,228 @@ extern "C" fn access_thread(_: u64) -> ! {
     }
 }
 
-// --- requests ----------------------------------------------------------------------------------
+// --- the cluster's name and certificate (S2) ---------------------------------------------------
 
-fn login(name: &str, token: &str, how: &str) -> Result<(u64, String), String> {
-    let name = if name.is_empty() { "admin" } else { name };
-    let now = sys::uptime_ms();
-    let mut st = lock_state();
-    if let Some((_, n, until)) = st.failures.iter().find(|(n, _, _)| n == name)
-        && *n >= FAIL_LIMIT
-        && now < *until
-    {
-        let wait = (*until - now) / 1000 + 1;
-        audit_line(&mut st, "deny", name, &alloc::format!("login {how}: paused after {FAIL_LIMIT} wrong tokens"));
-        return Err(alloc::format!("too many wrong tokens; try again in {wait} s"));
-    }
-    st.loaded_at = 0;
-    refresh(&mut st);
-    let ok = st.by_name(name).is_some_and(|p| p.kind == "person" && !p.token.is_empty() && p.token == token_hash(token));
-    if !ok {
-        match st.failures.iter_mut().find(|(n, _, _)| n == name) {
-            Some(f) => {
-                f.1 = if now >= f.2 && f.1 >= FAIL_LIMIT { 1 } else { f.1 + 1 };
-                f.2 = now + FAIL_PAUSE_MS;
-            }
-            None => st.failures.push((String::from(name), 1, now + FAIL_PAUSE_MS)),
-        }
-        audit_line(&mut st, "deny", name, &alloc::format!("login {how}: wrong name or token"));
-        return Err(String::from("wrong name or token"));
-    }
-    st.failures.retain(|(n, _, _)| n != name);
-    let p = st.by_name(name).cloned().unwrap();
-    Ok(open_session(&mut st, &p, how))
+#[derive(Clone, Debug, Default)]
+struct ClusterConfig {
+    name: String,
+    /// `own` (the owner's certificate, imported by webd) or `local` (the local CA's).
+    mode: String,
+    node: u64,
 }
+
+/// A machine record by tag: the original, else a copy standing in for it (0: none).
+fn record(tag: &str) -> u64 {
+    let m = machine();
+    let mut ids = m.find(&alloc::format!("{tag} -backup-copy")).unwrap_or_default();
+    ids.extend(m.find(&alloc::format!("{tag} backup-copy")).unwrap_or_default());
+    ids.into_iter().find(|&id| machine_owned(&m, id)).unwrap_or(0)
+}
+
+/// Rewrites a machine record (its node, or a new one here with `tags`).
+fn write_record(node: &mut u64, tags: &[&str], data: &[u8]) -> Result<(), String> {
+    if *node != 0 {
+        let m = machine();
+        let (h, _) = m.open(*node, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC).map_err(|e| e.to_string())?;
+        let w = m.write(h, 0, data);
+        let c = m.close(h);
+        return w.and(c).map(|_| ()).map_err(|e| e.to_string());
+    }
+    let (id, _) = local().put(tags, None, false, data).map_err(|e| e.to_string())?;
+    *node = id;
+    Ok(())
+}
+
+fn load_cluster() -> Option<ClusterConfig> {
+    let id = record("cluster-config");
+    if id == 0 {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&machine().read_all(id).ok()?).into_owned();
+    let get = |k: &str| text.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, v)| String::from(v.trim()))).unwrap_or_default();
+    Some(ClusterConfig { name: get("name"), mode: get("mode"), node: id })
+}
+
+fn save_cluster(c: &mut ClusterConfig) -> Result<(), String> {
+    let text = alloc::format!("name = {}\nmode = {}\n", c.name, c.mode);
+    write_record(&mut c.node, &["cluster-config", "history", "sync", "backup"], text.as_bytes())
+}
+
+fn serial(st: &mut State) -> [u8; 16] {
+    st.random()[..16].try_into().unwrap()
+}
+
+/// The interface's certificate from the local CA (made the first time and kept, so devices
+/// that trust it keep doing so when the name changes).
+fn make_local(st: &mut State, name: &str) -> Result<String, String> {
+    let m = machine();
+    let now = now_wall();
+    let mut ca_key_node = record("cluster-ca-key");
+    let mut ca_node = record("cluster-ca");
+    let existing = (ca_key_node != 0 && ca_node != 0)
+        .then(|| {
+            let key = cluster::from_sec1(&cluster::unpem(&String::from_utf8_lossy(&m.read_all(ca_key_node).ok()?), "EC PRIVATE KEY")?)?;
+            let cert = String::from_utf8_lossy(&m.read_all(ca_node).ok()?).into_owned();
+            Some((key, cert))
+        })
+        .flatten();
+    let (ca_key, ca_pem, made) = match existing {
+        Some((k, c)) => (k, c, false),
+        None => {
+            let k = cluster::key_from(|| st.random());
+            let s = serial(st);
+            let pem = cluster::pem("CERTIFICATE", &cluster::ca_certificate(&s, &k, name, now));
+            write_record(&mut ca_key_node, &["cluster-ca-key", "backup"], cluster::pem("EC PRIVATE KEY", &cluster::sec1(&k)).as_bytes())?;
+            write_record(&mut ca_node, &["cluster-ca", "public", "backup"], pem.as_bytes())?;
+            (k, pem, true)
+        }
+    };
+    let leaf = cluster::key_from(|| st.random());
+    let s = serial(st);
+    let chain = alloc::format!("{}{ca_pem}", cluster::pem("CERTIFICATE", &cluster::server_certificate(&s, &ca_key, name, &leaf, now)));
+    let mut cert_node = record("web-cert");
+    let mut key_node = record("web-key");
+    write_record(&mut key_node, &["web-key", "backup"], cluster::pem("EC PRIVATE KEY", &cluster::sec1(&leaf)).as_bytes())?;
+    write_record(&mut cert_node, &["web-cert", "backup"], chain.as_bytes())?;
+    audit_line(st, "cluster", "system", &alloc::format!("local certificate for {name}{}", if made { " (a new cluster CA)" } else { "" }));
+    Ok(alloc::format!(
+        "the interface's certificate for {name} and *.{name} is the local CA's{}: devices trust it once by installing https://{name}/ca.crt\n",
+        if made { " (a new CA)" } else { "" }
+    ))
+}
+
+fn set_name(st: &mut State, name: &str) -> Result<String, String> {
+    let name = name.trim().to_ascii_lowercase();
+    if !cluster::valid_name(&name) {
+        return Err(String::from("a cluster name is a DNS name (letters, digits, - and dots), not an address"));
+    }
+    let mut c = load_cluster().unwrap_or_default();
+    let changed = c.name != name;
+    c.name = name.clone();
+    save_cluster(&mut c)?;
+    st.cluster = Some(c.clone());
+    audit_line(st, "cluster", "system", &alloc::format!("name {name}"));
+    let mut t = alloc::format!("the cluster is {name}: passkeys are made for it; point it at the web interface's address in your DNS\n");
+    if changed && c.mode == "local" {
+        t.push_str(&make_local(st, &name)?);
+    } else if changed && c.mode == "own" {
+        t.push_str("check that your certificate covers the new name (import a new one on the setup page otherwise)\n");
+    }
+    Ok(t)
+}
+
+fn cluster_status(st: &State) -> String {
+    let c = st.cluster.clone().unwrap_or_default();
+    let mode = match c.mode.as_str() {
+        "own" => "your own certificate",
+        "local" => "the local CA's certificate (devices trust /ca.crt)",
+        _ => "the build's certificate (no cluster certificate yet)",
+    };
+    let setup = match &st.setup {
+        Some((_, until, _)) if sys::uptime_ms() < *until => alloc::format!("a setup is open for {} s more\n", (until - sys::uptime_ms()) / 1000),
+        _ => String::new(),
+    };
+    alloc::format!("name: {}\ncertificate: {mode}\n{setup}", if c.name.is_empty() { "(none: `cluster setup`)" } else { &c.name })
+}
+
+/// A setup step from the setup page: the console's code must match (five wrong tries end
+/// the setup).
+fn check_setup(st: &mut State, c: &str) -> Result<(), String> {
+    let now = sys::uptime_ms();
+    let Some((code, until, tries)) = st.setup.clone() else { return Err(String::from("no setup is open: run `cluster setup` at a console")) };
+    if now >= until {
+        st.setup = None;
+        return Err(String::from("the setup code expired: run `cluster setup` at a console again"));
+    }
+    if norm_code(c) != code {
+        st.setup = if tries <= 1 { None } else { Some((code, until, tries - 1)) };
+        audit_line(st, "deny", "?", "setup: wrong code");
+        return Err(String::from("wrong setup code"));
+    }
+    Ok(())
+}
+
+fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
+    let w: Vec<&str> = line.split_whitespace().collect();
+    let machine_caller = auth::is_machine(caller);
+    // From the setup page (webd), with a console's code.
+    if let Some(step) = w.first().and_then(|s| s.strip_prefix("setup-")) {
+        if !machine_caller {
+            return Err(String::from("not a login service"));
+        }
+        let mut st = lock_state();
+        check_setup(&mut st, w.get(1).copied().unwrap_or(""))?;
+        return match (step, &w[2..]) {
+            ("check", []) => {
+                st.cluster = load_cluster();
+                Ok(cluster_status(&st))
+            }
+            ("name", [n]) => set_name(&mut st, n),
+            ("local" | "own", []) => {
+                let mut c = load_cluster().unwrap_or_default();
+                if c.name.is_empty() {
+                    return Err(String::from("name the cluster first"));
+                }
+                let t = if step == "local" {
+                    make_local(&mut st, &c.name.clone())?
+                } else {
+                    audit_line(&mut st, "cluster", "system", &alloc::format!("own certificate for {}", c.name));
+                    String::from("the interface now serves your certificate\n")
+                };
+                c.mode = String::from(step);
+                save_cluster(&mut c)?;
+                st.cluster = Some(c);
+                Ok(t)
+            }
+            ("finish", []) => {
+                st.loaded_at = 0;
+                refresh(&mut st);
+                let Some(mut admin) = st.principals.iter().find(|p| p.name == "admin" && p.kind == "person").cloned() else { return Err(String::from("there is no admin account")) };
+                let c = new_invite(&mut st, &mut admin);
+                save(&mut admin)?;
+                if let Some(q) = st.principals.iter_mut().find(|q| q.id == admin.id) {
+                    *q = admin;
+                }
+                st.setup = None;
+                audit_line(&mut st, "cluster", "console", "setup finished");
+                Ok(c)
+            }
+            _ => Err(String::from("unknown setup step")),
+        };
+    }
+    // The console, the system, admins.
+    if !machine_caller {
+        decide(caller, "admin", "cluster")?;
+    }
+    let mut st = lock_state();
+    st.cluster = load_cluster();
+    match w.as_slice() {
+        [] | ["status"] => Ok(cluster_status(&st)),
+        // Physical access opens a setup: the code goes only to a console.
+        ["setup"] if machine_caller => {
+            let c = code(&mut st, 8);
+            st.setup = Some((norm_code(&c), sys::uptime_ms() + 600_000, 5));
+            audit_line(&mut st, "cluster", "console", "setup opened");
+            Ok(alloc::format!("{c}\n"))
+        }
+        ["setup"] => Err(String::from("a setup is opened at a console")),
+        ["name", n] => set_name(&mut st, n),
+        ["local"] => {
+            let mut c = load_cluster().unwrap_or_default();
+            if c.name.is_empty() {
+                return Err(String::from("name the cluster first: `cluster name <name>`"));
+            }
+            let t = make_local(&mut st, &c.name.clone())?;
+            c.mode = String::from("local");
+            save_cluster(&mut c)?;
+            st.cluster = Some(c);
+            Ok(t)
+        }
+        _ => Err(String::from("usage: cluster [status] | setup | name <name> | local")),
+    }
+}
+
+// --- requests ----------------------------------------------------------------------------------
 
 /// A new session for `p` (its badge and secret), in the audit trail.
 fn open_session(st: &mut State, p: &Principal, how: &str) -> (u64, String) {
@@ -829,16 +1055,23 @@ fn piece(b: &[u8], wide: bool) -> Option<(&[u8], &[u8])> {
     Some((b.get(at..at + len)?, &b[at + len..]))
 }
 
-/// A challenge for a login (`badge` 0) or for the session `badge` to register a passkey.
-fn key_challenge(badge: u64) -> Result<(u32, [u8; 32], String), String> {
-    let (id, name) = if badge == 0 {
-        (0, String::new())
+/// A challenge for a login (`badge` 0, no invite), for the session `badge` to register a
+/// passkey, or for an invite's first passkey (`badge` 0 and the code).
+fn key_challenge(badge: u64, invite: &str) -> Result<(u32, [u8; 32], String), String> {
+    let (id, name, badge) = if badge == 0 && !invite.trim().is_empty() {
+        let mut st = lock_state();
+        st.loaded_at = 0;
+        refresh(&mut st);
+        let p = invited(&st, invite).ok_or("this invite is unknown, used or expired: ask an admin for a new one")?;
+        (p.id, p.name.clone(), auth::badge(p.id, 0))
+    } else if badge == 0 {
+        (0, String::new(), 0)
     } else {
         let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
         if auth::principal_of(badge) < auth::P_FIRST {
             return Err(String::from("only people have passkeys"));
         }
-        (auth::principal_of(badge), name)
+        (auth::principal_of(badge), name, badge)
     };
     let now = sys::uptime_ms();
     let mut st = lock_state();
@@ -869,12 +1102,23 @@ fn clean_label(s: &str, n: usize) -> String {
     if l.is_empty() { alloc::format!("passkey {n}") } else { String::from(l) }
 }
 
-fn key_register(badge: u64, raw: &[u8]) -> Result<String, String> {
-    let (h, rest) = head(raw, 3).ok_or("malformed registration")?;
+/// Registers a passkey for a session's person, or (an invite) for the invited person, who
+/// is then logged in: (session badge or 0, its secret, what was added).
+fn key_register(badge: u64, raw: &[u8]) -> Result<(u64, String, String), String> {
+    let (h, rest) = head(raw, 4).ok_or("malformed registration")?;
     let (cdj, att) = piece(rest, true).ok_or("malformed registration")?;
     let c = webauthn::client(cdj)?;
-    let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
-    let me = auth::principal_of(badge);
+    let by_invite = badge == 0 && !h[3].trim().is_empty();
+    let (name, me, badge) = if by_invite {
+        let mut st = lock_state();
+        st.loaded_at = 0;
+        refresh(&mut st);
+        let p = invited(&st, &h[3]).ok_or("this invite is unknown, used or expired: ask an admin for a new one")?;
+        (p.name.clone(), p.id, auth::badge(p.id, 0))
+    } else {
+        let (name, _) = resolve(badge).ok_or("no such session (log in again)")?;
+        (name, auth::principal_of(badge), badge)
+    };
     let mut st = lock_state();
     take_challenge(&mut st, &c.challenge, badge)?;
     let cred = match webauthn::register(&c.challenge, &h[0], &h[1], cdj, att) {
@@ -892,11 +1136,79 @@ fn key_register(badge: u64, raw: &[u8]) -> Result<String, String> {
     let Some(p) = st.principals.iter_mut().find(|p| p.id == me) else { return Err(String::from("no such account")) };
     let label = clean_label(&h[2], p.passkeys.len() + 1);
     p.passkeys.push(Passkey { label: label.clone(), id: cred.id, key: cred.key, count: cred.count, rp: h[0].clone() });
+    if by_invite {
+        // Used up.
+        p.invite.clear();
+    }
     let mut copy = p.clone();
     save(&mut copy)?;
     let uv = if cred.verified { "" } else { " (the authenticator did not verify the person)" };
-    audit_line(&mut st, "passkey", &name, &alloc::format!("added {label} for {}{uv}", h[0]));
-    Ok(alloc::format!("passkey {label} added for {}{uv}", h[0]))
+    audit_line(&mut st, "passkey", &name, &alloc::format!("added {label} for {}{}{uv}", h[0], if by_invite { " from an invite" } else { "" }));
+    let text = alloc::format!("passkey {label} added for {}{uv}", h[0]);
+    if by_invite {
+        let (badge, secret) = open_session(&mut st, &copy, &alloc::format!("web/passkey {label} (enrolled)"));
+        return Ok((badge, secret, text));
+    }
+    Ok((0, String::new(), text))
+}
+
+// --- invites (S1) ------------------------------------------------------------------------------
+
+/// Invites last a day.
+const INVITE_MS: u64 = 24 * 3600 * 1000;
+/// Unambiguous characters for codes people type.
+const CODE_CHARS: &[u8; 32] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
+
+fn now_wall() -> u64 {
+    match sys::wall_ms() {
+        0 => 1_793_404_800_000 + sys::uptime_ms(),
+        w => w,
+    }
+}
+
+/// A code people type: `n` characters in groups of four.
+fn code(st: &mut State, n: usize) -> String {
+    let r = st.random();
+    let mut out = String::new();
+    for (i, b) in r.iter().take(n).enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push('-');
+        }
+        out.push(CODE_CHARS[(*b & 31) as usize] as char);
+    }
+    out
+}
+
+/// A code as typed, normalised (case, dashes and spaces do not matter).
+fn norm_code(c: &str) -> String {
+    c.chars().filter(|c| c.is_ascii_alphanumeric()).map(|c| c.to_ascii_uppercase()).collect()
+}
+
+fn invite_valid(field: &str) -> bool {
+    field.split_once(':').and_then(|(_, u)| u.parse::<u64>().ok()).is_some_and(|until| now_wall() < until)
+}
+
+/// A new invite for `p` (replacing any other): the code, which is shown once.
+fn new_invite(st: &mut State, p: &mut Principal) -> String {
+    let c = code(st, 12);
+    p.invite = alloc::format!("{}:{}", token_hash(&norm_code(&c)), now_wall() + INVITE_MS);
+    let who = p.name.clone();
+    audit_line(st, "invite", &who, "invite issued (24 h)");
+    c
+}
+
+/// The person an invite code belongs to, while it is valid.
+fn invited<'a>(st: &'a State, c: &str) -> Option<&'a Principal> {
+    let h = token_hash(&norm_code(c));
+    st.principals.iter().find(|p| p.kind == "person" && invite_valid(&p.invite) && p.invite.split(':').next() == Some(h.as_str()))
+}
+
+/// How to use an invite: the code, and the link when the cluster has a name.
+fn invite_text(st: &State, name: &str, c: &str) -> String {
+    match st.cluster.as_ref().map(|k| k.name.clone()).filter(|n| !n.is_empty()) {
+        Some(n) => alloc::format!("invite for {name}: {c} (24 h, once)\nopen https://{n}/#invite={c} to enroll a passkey\n"),
+        None => alloc::format!("invite for {name}: {c} (24 h, once)\nenter it under \"I have an invite\" in the web interface (the cluster has no name yet: `cluster setup`)\n"),
+    }
 }
 
 fn key_login(raw: &[u8]) -> Result<(u64, String), String> {
@@ -1008,12 +1320,30 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                     if p.nodes != 0 {
                         x.push(alloc::format!("{} nodes", p.nodes));
                     }
-                    if p.token.is_empty() {
-                        x.push(String::from("no token: cannot log in"));
+                    if p.passkeys.is_empty() {
+                        x.push(String::from(if invite_valid(&p.invite) { "invited (no passkey yet)" } else { "no passkey: `user invite` them" }));
                     }
                     x.join(", ")
                 };
                 t.push_str(&alloc::format!("{:<4} {:<7} {:<14} {:<28} {extra}\n", p.id, p.kind, p.name, p.tags.join(",")));
+            }
+            Ok(t)
+        }
+        // For the web interface's Accounts pane: id, kind, name, tags, passkeys, state.
+        ["rows"] => {
+            let mut t = String::new();
+            for p in &st.principals {
+                let state = if p.kind == "group" {
+                    p.members.join(",")
+                } else if !p.passkeys.is_empty() {
+                    String::from("active")
+                } else if invite_valid(&p.invite) {
+                    String::from("invited")
+                } else {
+                    String::from("no passkey")
+                };
+                t.push_str(&alloc::format!("{}	{}	{}	{}	{}	{state}
+", p.id, p.kind, p.name, p.tags.join(","), p.passkeys.len()));
             }
             Ok(t)
         }
@@ -1037,13 +1367,17 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                 let group = rest.first() == Some(&"group");
                 let tags: Vec<String> = rest.iter().skip(group as usize).map(|t| t.to_string()).collect();
                 let mut p = Principal { id: st.next_id(), kind: String::from(if group { "group" } else { "person" }), name: name.to_string(), tags, ..Principal::default() };
+                let code = if group { None } else { Some(new_invite(&mut st, &mut p)) };
                 save(&mut p)?;
                 if !group {
                     let _ = local().mkdir(&alloc::format!("/home/{name}"));
                 }
                 let kind = p.kind.clone();
                 st.principals.push(p);
-                Ok(alloc::format!("{kind} {name} added{}\n", if group { "" } else { "; `user token` lets them log in, `store cat readme` welcomes them" }))
+                Ok(match code {
+                    None => alloc::format!("{kind} {name} added\n"),
+                    Some(c) => alloc::format!("{kind} {name} added\n{}", invite_text(&st, name, &c)),
+                })
             }
         }
         ["del", name] => {
@@ -1052,7 +1386,12 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                 return Err(String::from("admin stays (it is how the machine is recovered)"));
             }
             let p = st.principals.remove(i);
-            let _ = machine().delete(p.node);
+            // The record and every copy of it, or a copy would bring the account back.
+            let m = machine();
+            for id in m.find(&alloc::format!("principal:{name}")).unwrap_or_default() {
+                let _ = m.delete(id);
+            }
+            let _ = m.delete(p.node);
             let mut changed: Vec<Principal> = Vec::new();
             for g in st.principals.iter_mut().filter(|g| g.members.iter().any(|m| m == name)) {
                 g.members.retain(|m| m != name);
@@ -1064,24 +1403,16 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
             st.sessions.retain(|s| s.principal != p.id);
             Ok(alloc::format!("{name} removed (their sessions ended; what they made stays)\n"))
         }
-        ["token", name, secret] if *secret != "off" => {
-            if secret.len() < 8 {
-                return Err(String::from("a token needs at least 8 characters"));
+        ["invite", name] => {
+            let Some(mut p) = st.principals.iter().find(|p| p.name == *name && p.kind == "person").cloned() else { return Err(String::from("no such person")) };
+            let code = new_invite(&mut st, &mut p);
+            save(&mut p)?;
+            if let Some(q) = st.principals.iter_mut().find(|q| q.id == p.id) {
+                *q = p;
             }
-            let h = token_hash(secret);
-            let Some(p) = st.principals.iter_mut().find(|p| p.name == *name && p.kind == "person") else { return Err(String::from("no such person")) };
-            p.token = h;
-            let mut p = p.clone();
-            save(&mut p)?;
-            Ok(alloc::format!("{name} can log in with the token\n"))
+            Ok(invite_text(&st, name, &code))
         }
-        ["token", name, "off"] | ["untoken", name] => {
-            let Some(p) = st.principals.iter_mut().find(|p| p.name == *name) else { return Err(String::from("no such person")) };
-            p.token.clear();
-            let mut p = p.clone();
-            save(&mut p)?;
-            Ok(alloc::format!("{name} cannot log in until a token is set\n"))
-        }
+        ["token", ..] | ["untoken", ..] => Err(String::from("there are no tokens: people log in with passkeys (`user invite <name>` enrolls one)")),
         ["tag", name, changes @ ..] if !changes.is_empty() => {
             let Some(p) = st.principals.iter_mut().find(|p| p.name == *name) else { return Err(String::from("no such account")) };
             for c in changes {
@@ -1143,7 +1474,7 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
         }
         _ => Err(String::from(
             "usage: user list | sessions | add <name> [group] [tag...] | del <name> | token <name> <secret>|off\n\
-             \x20      | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs|store|nodes <n> | keys <name> | unkey <name> <n> | kick <name>",
+             \x20      | invite <name> | tag <name> +tag|-tag... | join|leave <name> <group> | limit <name> memory|procs|store|nodes <n> | keys <name> | unkey <name> <n> | kick <name>",
         )),
     };
     if r.is_ok() && !matches!(w.first(), Some(&"list") | Some(&"sessions")) {
@@ -1244,18 +1575,7 @@ fn first_boot(st: &mut State) {
         return;
     }
     let s = local();
-    let mut token = String::new();
-    if let Ok(Some(data)) = s.read_path(LEGACY_TOKEN) {
-        let t = String::from_utf8_lossy(&data).trim().to_lowercase();
-        if t.len() == 64 {
-            token = t;
-        }
-        if let Ok(id) = s.node(LEGACY_TOKEN) {
-            let _ = s.delete(id);
-        }
-    }
-    let had_token = !token.is_empty();
-    let mut admin = Principal { id: st.next_id(), kind: String::from("person"), name: String::from("admin"), tags: alloc::vec![String::from("role:admin")], token, ..Principal::default() };
+    let mut admin = Principal { id: st.next_id(), kind: String::from("person"), name: String::from("admin"), tags: alloc::vec![String::from("role:admin")], ..Principal::default() };
     if let Err(e) = save(&mut admin) {
         dprintln!("authd: cannot record admin ({e})");
         return;
@@ -1265,7 +1585,7 @@ fn first_boot(st: &mut State) {
     let mut admins = Principal { id: st.next_id(), kind: String::from("group"), name: String::from("admins"), tags: alloc::vec![String::from("role:admin")], members: alloc::vec![String::from("admin")], ..Principal::default() };
     let _ = save(&mut admins);
     st.principals.push(admins);
-    audit_line(st, "init", "system", &alloc::format!("accounts created: admin{}, admins", if had_token { " (with the web token)" } else { "" }));
+    audit_line(st, "init", "system", "accounts created: admin (enroll with `user invite admin` or the setup page), admins");
 }
 
 fn main(_arg: u64) {
@@ -1302,7 +1622,7 @@ fn main(_arg: u64) {
         let label = msg.label();
         let (w0, w1) = (msg.word(0), msg.word(1));
         let at = match label {
-            auth::CHECK | auth::KEY_REGISTER => 1,
+            auth::CHECK | auth::KEY_REGISTER | auth::KEY_CHALLENGE => 1,
             auth::NOTE | auth::AUDIT => 2,
             _ => 0,
         };
@@ -1312,12 +1632,9 @@ fn main(_arg: u64) {
             auth::LOGIN => {
                 let mut f = text.splitn(3, '\n');
                 let (name, token, how) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("web").trim());
-                // Only the login services may open sessions: they hold the machine's badge.
-                let r = if auth::is_machine(caller) { login(name, token, how) } else { Err(String::from("not a login service")) };
-                match r {
-                    Ok((badge, secret)) => ipc::Message::new(0).word(badge).bytes(secret.as_bytes()),
-                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
-                }
+                let _ = (token, how);
+                audit("deny", if name.is_empty() { "?" } else { name }, "login with a token (people log in with passkeys)");
+                ipc::Message::new(1).bytes(b"there are no tokens: log in with your passkey in the web interface (an admin's `user invite` enrolls one)")
             }
             auth::SESSION => {
                 let secret = text.trim();
@@ -1368,7 +1685,7 @@ fn main(_arg: u64) {
                     None => ipc::Message::new(1).bytes(b"no such session"),
                 }
             }
-            auth::KEY_CHALLENGE => match if auth::is_machine(caller) { key_challenge(w0) } else { Err(String::from("not a login service")) } {
+            auth::KEY_CHALLENGE => match if auth::is_machine(caller) { key_challenge(w0, text.trim()) } else { Err(String::from("not a login service")) } {
                 Ok((id, ch, name)) => {
                     let mut b = ch.to_vec();
                     b.extend_from_slice(name.as_bytes());
@@ -1377,7 +1694,7 @@ fn main(_arg: u64) {
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             auth::KEY_REGISTER => match if auth::is_machine(caller) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
-                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             auth::KEY_LOGIN => match if auth::is_machine(caller) { key_login(&scratch[..n]) } else { Err(String::from("not a login service")) } {
@@ -1430,12 +1747,12 @@ fn main(_arg: u64) {
                     None => ipc::Message::new(1).bytes(b"no such session"),
                 }
             }
-            auth::LOCKED => {
-                let mut st = lock_state();
-                refresh(&mut st);
-                let locked = st.principals.iter().any(|p| p.kind == "person" && !p.token.is_empty());
-                ipc::Message::new(0).word(locked as u64)
-            }
+            // Always: nothing is open to a browser without a passkey session.
+            auth::LOCKED => ipc::Message::new(0).word(1),
+            auth::CLUSTER => match cluster_op(caller, text.trim()) {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
             auth::NOTE => {
                 if auth::is_machine(caller) {
                     let name = resolve(w0).map(|(n, _)| n).unwrap_or_else(|| alloc::format!("#{}", auth::principal_of(w0)));
