@@ -1,0 +1,9 @@
+[package]
+name = "prism-esp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Files of fixed size on the PrismOS ESP (FAT16), read and written in place"
+
+[lib]
+test = true

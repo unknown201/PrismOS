@@ -37,7 +37,17 @@ use spin::Mutex;
 
 prism_rt::entry!(main);
 
-pub const NETD: CapSlot = slots::ARG1;
+/// netd: the network webd is on (its own; in setup mode, the web interface's network it
+/// took over to unlock a node, setup proposal S4).
+static NET: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(slots::ARG1 as u64);
+
+pub fn netd() -> CapSlot {
+    NET.load(core::sync::atomic::Ordering::Relaxed) as CapSlot
+}
+
+pub fn set_netd(c: CapSlot) {
+    NET.store(c as u64, core::sync::atomic::Ordering::Relaxed);
+}
 /// webd's own capabilities: the machine's (badge 0, with DERIVE for minting people's).
 pub const OWN_FABRIC: CapSlot = slots::ARG2;
 pub const OWN_PROCD: CapSlot = slots::ARG3;
@@ -371,14 +381,14 @@ impl Conn {
 
 fn subscribe(handle: u64, bits: u64, ntf: CapSlot) {
     if let Ok(c) = cap::copy(0, ntf, 0, Rights::SEND) {
-        let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(handle).word(bits).cap(c).call(NETD);
+        let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(handle).word(bits).cap(c).call(netd());
         let _ = cap::delete(c);
     }
 }
 
 fn listen(ntf: CapSlot, port: u64) -> u64 {
     loop {
-        if let Ok(r) = ipc::Message::new(net::TCP_LISTEN).word(port).word(8).call(NETD)
+        if let Ok(r) = ipc::Message::new(net::TCP_LISTEN).word(port).word(8).call(netd())
             && r.label() == 0
         {
             let h = r.word(0);
@@ -415,7 +425,7 @@ fn tls_config() -> (Option<alloc::sync::Arc<rustls::ServerConfig>>, [u8; 32]) {
 
 /// Accept everything waiting on a listener.
 fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerConfig>>, conns: &mut [Option<Conn>], ntf: CapSlot, now: u64) {
-    while let Ok(r) = ipc::Message::new(net::TCP_ACCEPT).word(listener).call(NETD) {
+    while let Ok(r) = ipc::Message::new(net::TCP_ACCEPT).word(listener).call(netd()) {
         if r.label() != 0 {
             break;
         }
@@ -425,7 +435,7 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
                 Ok(t) => Some(t),
                 Err(e) => {
                     dprintln!("webd: {e}");
-                    let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
+                    let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(netd());
                     continue;
                 }
             },
@@ -437,7 +447,7 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
                 conns[i] = Some(Conn::new(handle, now, tls));
             }
             None => {
-                let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(NETD);
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(netd());
             }
         }
     }
@@ -447,9 +457,11 @@ extern "C" fn net_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
     // Setup mode: the node's own address, plain HTTP, the setup page only.
     let setup = setup::active();
-    let port = if setup { setup::PORT } else { PORT };
+    // Setup mode: the node's own address (80), or for a locked node with passkey slots the
+    // web interface's network, with the cluster's certificate (S4).
+    let (mut port, setup_tls) = if setup { setup::prepare() } else { (PORT, None) };
     let mut listener = listen(ntf, port);
-    let (mut tls_cfg, mut tls_print) = if setup { (None, [0; 32]) } else { tls_config() };
+    let (mut tls_cfg, mut tls_print) = if setup { (setup_tls, [0; 32]) } else { tls_config() };
     let mut tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
     if setup {
         setup::banner();
@@ -494,9 +506,25 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         busy = false;
         let now = sys::uptime_ms();
 
+        // Unlocked by a passkey (S4): the interface's network goes back to the interface.
+        if setup && let Some(vif) = setup::release_due(now) {
+            for c in conns.iter_mut() {
+                if let Some(c) = c.take() {
+                    let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(netd());
+                }
+            }
+            for l in core::iter::once(listener).chain(tls_listener.take()) {
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(l).call(netd());
+            }
+            tls_cfg = None;
+            setup::release(vif);
+            port = setup::PORT;
+            listener = listen(ntf, port);
+        }
+
         // After a move to another node (W3) our listeners and connections are gone with the
         // old node's netd: listen again on the interface that came with us.
-        if bits & BIT_TIMER != 0 && !matches!(ipc::Message::new(net::TCP_INFO).word(listener).call(NETD), Ok(r) if r.label() == 0) {
+        if bits & BIT_TIMER != 0 && !matches!(ipc::Message::new(net::TCP_INFO).word(listener).call(netd()), Ok(r) if r.label() == 0) {
             dprintln!("webd: listeners gone (moved?); listening again");
             for c in conns.iter_mut() {
                 *c = None;
@@ -560,7 +588,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             } else {
                 // Receive everything waiting.
                 loop {
-                    let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(NETD) else {
+                    let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(netd()) else {
                         c.closed = true;
                         break;
                     };
@@ -656,7 +684,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             }
             flush(c, &mut busy);
             if c.closed || (c.close_after_flush && c.queued() == 0) {
-                let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(NETD);
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(netd());
                 abandon(c);
                 let orphans: Vec<Session> = {
                     let mut sh = SHARED.lock();
@@ -700,13 +728,13 @@ fn flush(c: &mut Conn, busy: &mut bool) {
             let n = n.min(FRAME_BYTES);
             // SAFETY: FRAME_PAGES writable pages mapped at va; n <= FRAME_BYTES.
             unsafe { core::ptr::copy_nonoverlapping(buf.as_ptr(), va as *mut u8, n) };
-            match ipc::Message::new(net::TCP_SEND_FRAME).word(c.handle).word(n as u64).word(0).cap(cap).call(NETD) {
+            match ipc::Message::new(net::TCP_SEND_FRAME).word(c.handle).word(n as u64).word(0).cap(cap).call(netd()) {
                 Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
                 _ => None,
             }
         } else {
             let n = n.min(900);
-            match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&buf[..n]).call(NETD) {
+            match ipc::Message::new(net::TCP_SEND).word(c.handle).bytes(&buf[..n]).call(netd()) {
                 Ok(r) if r.label() == 0 => Some(r.word(0) as usize),
                 _ => None,
             }
@@ -744,7 +772,7 @@ fn receive_tls(c: &mut Conn) -> bool {
         if let Some((cap, va)) = frame
             && c.upload.is_none()
         {
-            let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(FRAME_BYTES as u64).word(0).cap(cap).call(NETD) else {
+            let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(FRAME_BYTES as u64).word(0).cap(cap).call(netd()) else {
                 c.closed = true;
                 break;
             };
@@ -766,7 +794,7 @@ fn receive_tls(c: &mut Conn) -> bool {
             }
         } else {
             // The frame holds an upload in progress: small reads keep it intact.
-            let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(NETD) else {
+            let Ok(r) = ipc::Message::new(net::TCP_RECV).word(c.handle).call(netd()) else {
                 c.closed = true;
                 break;
             };
@@ -977,6 +1005,14 @@ fn passkey_options(c: &mut Conn, req: &http::Request, purpose: &str, invite: &st
             Some((caps, _)) if caps.badge != 0 => (caps.badge, ""),
             _ => return c.respond("401 Unauthorized", "log in first to add a passkey"),
         },
+        // A key slot (S4): an admin's passkey that will unlock nodes.
+        "slot" => match &c.who {
+            Some((caps, _)) if caps.badge != 0 => match prism_rt::auth::require(AUTHD, caps.badge, "admin", "key slot") {
+                Ok(()) => (caps.badge, ""),
+                Err(_) => return c.respond("403 Forbidden", "only admins' passkeys unlock nodes"),
+            },
+            _ => return c.respond("401 Unauthorized", "log in first"),
+        },
         "enroll" if !invite.is_empty() => (0, invite),
         "enroll" => return c.respond("400 Bad Request", "expected the invite code"),
         _ => (0, ""),
@@ -1087,6 +1123,43 @@ fn passkey_login(c: &mut Conn, req: &http::Request, body: &str) {
     }
 }
 
+/// A key slot for the logged-in admin's passkey (S4). Body lines (base64url): credential
+/// id, clientDataJSON, authenticatorData, signature (an answer to a `slot` challenge), the
+/// salt and the passkey's PRF output for it.
+fn passkey_slot(c: &mut Conn, req: &http::Request, body: &str) {
+    c.close_after_flush = true;
+    let badge = match &c.who {
+        Some((caps, _)) if caps.badge != 0 => caps.badge,
+        _ => return c.respond("401 Unauthorized", "log in first"),
+    };
+    let (rp, origin) = match site(c, req) {
+        Ok(s) => s,
+        Err(e) => return c.respond("400 Bad Request", &e),
+    };
+    let f: Vec<Vec<u8>> = body.lines().filter_map(http::unb64url).collect();
+    let [id, cdj, ad, sig, salt, prf] = f.as_slice() else { return c.respond("400 Bad Request", "expected the credential id, clientDataJSON, authenticatorData, signature, salt and PRF output") };
+    if id.len() > 255 || salt.len() != 32 || prf.len() != 32 {
+        return c.respond("400 Bad Request", "a 32-byte salt and PRF output, and a credential id under 256 bytes");
+    }
+    let mut b = alloc::format!("{rp}\0{origin}\0").into_bytes();
+    b.push(id.len() as u8);
+    b.extend_from_slice(id);
+    for part in [cdj, ad, sig] {
+        b.extend_from_slice(&(part.len() as u16).to_le_bytes());
+        b.extend_from_slice(part);
+    }
+    b.extend_from_slice(salt);
+    b.extend_from_slice(prf);
+    if b.len() > prism_abi::IPC_DATA_BYTES - 16 {
+        return c.respond("400 Bad Request", "the passkey's answer is too large");
+    }
+    match ipc::Message::new(auth::KEY_SLOT).word(badge).bytes(&b).call(AUTHD) {
+        Ok(r) if r.label() == 0 => c.respond("200 OK", &auth_text(&r, 0)),
+        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
+        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
+    }
+}
+
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
 fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
@@ -1145,6 +1218,10 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
         ("POST", "/passkey/login") => {
             let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
             passkey_login(c, req, &body);
+        }
+        ("POST", "/passkey/slot") => {
+            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
+            passkey_slot(c, req, &body);
         }
         ("POST", "/logout") => {
             if let Some((caps, _)) = &c.who
@@ -1223,7 +1300,8 @@ fn serve_static(c: &mut Conn, path: &str, files: &mut Vec<(String, Option<Vec<u8
     let path = if path == "/" { "/index.html" } else { path };
     let name = alloc::format!("ui{path}");
     let resp = match cached_file(files, &name) {
-        Some(b) => http::response("200 OK", http::content_type(path), b),
+        // Checked again on every load: an update must not leave a browser on old code.
+        Some(b) => http::response_with("200 OK", http::content_type(path), "Cache-Control: no-cache\r\n", b),
         None => http::response("404 Not Found", "text/plain", b"not found\n"),
     };
     c.tx.extend_from_slice(&resp);
@@ -1243,7 +1321,7 @@ fn receive_upload(c: &mut Conn) -> bool {
         if want == 0 {
             break;
         }
-        let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(want as u64).word(c.filled as u64).cap(cap).call(NETD) else {
+        let Ok(r) = ipc::Message::new(net::TCP_RECV_FRAME).word(c.handle).word(want as u64).word(c.filled as u64).cap(cap).call(netd()) else {
             c.closed = true;
             break;
         };

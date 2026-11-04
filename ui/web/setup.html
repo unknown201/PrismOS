@@ -36,6 +36,13 @@
   <h1>Prism<span>OS</span> setup</h1>
   <p class="muted">Sets up the node (on a new one: install, create or join a cluster, unlock), then gives the cluster its name and certificate, and an invite for the admin's passkey. Every step needs the setup code the console shows (a new node prints it at boot; on a running cluster, <code>cluster setup</code>, valid ten minutes).</p>
 
+  <section id="s-unlock" hidden>
+    <h2>Unlock this node</h2>
+    <p class="muted">Its store is encrypted and its host gave no key. An admin's passkey unlocks it (one that was given a key slot when it was added), or the join key below with the console's code.</p>
+    <div class="row"><button id="b-passkey">Unlock with a passkey</button></div>
+    <div class="out" id="o-unlock"></div>
+  </section>
+
   <section id="s-code">
     <h2>1. Setup code</h2>
     <div class="row"><input type="text" id="code" placeholder="the code from the console" autocomplete="off"><button id="b-code">Continue</button></div>
@@ -125,6 +132,34 @@ function step(path, body, out) {
     }));
 }
 const open = (id) => $(id).classList.remove("off");
+// A locked node with key slots (S4): unlock with an admin's passkey, whose PRF output for
+// the slot's salt opens the slot. No code: the passkey is the proof.
+const b64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const unb64u = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+let unlocking = null;
+fetch("/setup/unlock-options", { method: "POST", body: "\n" }).then((r) => (r.ok ? r.json() : null)).then((o) => {
+  if (o && o.slots && o.slots.length) { unlocking = o; $("s-unlock").hidden = false; }
+}).catch(() => {});
+$("b-passkey").onclick = () => {
+  const o = unlocking, out = $("o-unlock");
+  const say = (ok, t) => { out.className = "out " + (ok ? "ok" : "bad"); out.textContent = t; };
+  if (!window.PublicKeyCredential || !window.isSecureContext) return say(false, "passkeys work at https://" + o.rpId + "/ (this page is not there)");
+  out.className = "out"; out.textContent = "follow your browser...";
+  const byId = {};
+  for (const s of o.slots) byId[s.id] = { first: unb64u(s.salt) };
+  navigator.credentials.get({ publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)), rpId: o.rpId, userVerification: "preferred", timeout: 120000,
+      allowCredentials: o.slots.map((s) => ({ type: "public-key", id: unb64u(s.id) })),
+      extensions: { prf: { evalByCredential: byId } } } })
+    .then((c) => {
+      const x = c.getClientExtensionResults();
+      const prf = x.prf && x.prf.results && x.prf.results.first;
+      if (!prf) return Promise.reject("this passkey gave no PRF result (its provider does not offer PRF): use the join key");
+      return fetch("/setup/unlock-passkey", { method: "POST", body: b64u(c.rawId) + "\n" + b64u(prf) });
+    })
+    .then((r) => r.text().then((t) => say(r.ok, t.trim())))
+    .catch((e) => say(false, typeof e === "string" ? e : (e && e.name === "NotAllowedError" ? "cancelled" : (e && e.message) || "failed")));
+};
 const named = () => step("check", "", "o-code").then(() => { open("s-name"); open("s-cert"); terms(); });
 // A node in setup mode (no cluster secret yet) says where it stands; the cluster's own
 // interface does not know the step and goes straight to the name.

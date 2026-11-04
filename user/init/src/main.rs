@@ -204,6 +204,9 @@ fn main(_arg: u64) {
                 // As the console: the code it hands out stands for physical access.
                 Grant(auth_cap, slots::AUTH, Rights::SEND | Rights::GRANT),
                 Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+                // The unlock record on the ESP (setup proposal S4): key slots and the
+                // interface's certificate, for a passkey to unlock a locked node.
+                Grant(blk_esp, slots::AUTH + 1, Rights::SEND | Rights::GRANT),
             ]);
             setup_mode(svc_ep, fs_ep, blk_ep, &archive, rd, state)
         }
@@ -242,12 +245,17 @@ fn main(_arg: u64) {
         Err(e) => dprintln!("init: no store ({e}); services run from the ramdisk"),
     }
     // Accounts, sessions, policy and the audit trail live in the store.
+    // authd seals the cluster secret for passkey key slots (svc::SEAL, its own badge) and
+    // keeps the unlock record on the ESP (setup proposal S4).
+    let authd_svc = cap::mint(0, svc_ep, 0, Rights::SEND | Rights::GRANT, svc::AUTHD_BADGE).expect("authd svc cap");
     start_service(&archive, "authd", "", &[
         pool.clone(),
         // authd registers a copy with the fabric for other nodes' authd (DERIVE: see above).
         Grant(auth_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fs_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(authd_svc, slots::ARG3, Rights::SEND | Rights::GRANT),
+        Grant(blk_esp, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "pkgd", "", &[
         pool.clone(),
@@ -446,7 +454,8 @@ fn serve(ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let caller = msg.badge();
-        if msg.label() != svc::LIST && caller != 0 {
+        let sealing = msg.label() == svc::SEAL && caller == svc::AUTHD_BADGE;
+        if msg.label() != svc::LIST && caller != 0 && !sealing {
             // Only the services restart services (pkgd's updates); a person reboots a node
             // only as an admin.
             let ok = msg.label() == svc::REBOOT && prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc reboot").is_ok();
@@ -485,6 +494,17 @@ fn serve(ep: CapSlot) -> ! {
                     t.push_str(&alloc::format!("{} {} {}\n", s.name, s.state, s.generation));
                 }
                 ipc::Message::new(0).bytes(t.as_bytes())
+            }
+            svc::SEAL if sealing => {
+                let mut key = [0u8; 32];
+                let secret = SUP.lock().as_ref().unwrap().casd.as_ref().map(|c| c.1.clone()).unwrap_or_default();
+                if msg.bytes_at(0, &mut key) != 32 {
+                    ipc::Message::new(1).bytes(b"expected a 32-byte key")
+                } else if secret.is_empty() {
+                    ipc::Message::new(1).bytes(b"this node has no cluster secret (an unencrypted pool)")
+                } else {
+                    ipc::Message::new(0).bytes(&seal(&key, &secret))
+                }
             }
             svc::REBOOT => {
                 dprintln!("init: rebooting");
@@ -580,6 +600,17 @@ fn setup_mode(ep: CapSlot, fs_ep: CapSlot, blk_ep: CapSlot, archive: &prism_tar:
         }
         msg = reply.reply_recv(ep).expect("reply_recv");
     }
+}
+
+/// The cluster secret sealed for a key slot (prism_abi::unlock): ChaCha20-Poly1305 under
+/// `key` with a zero nonce (each key seals this one message), the tag after it.
+fn seal(key: &[u8; 32], secret: &[u8]) -> Vec<u8> {
+    use chacha20poly1305::aead::{AeadInPlace, KeyInit};
+    use chacha20poly1305::{ChaCha20Poly1305, Nonce};
+    let mut out = secret.to_vec();
+    let tag = ChaCha20Poly1305::new(key.into()).encrypt_in_place_detached(Nonce::from_slice(&[0; 12]), b"", &mut out).expect("seal");
+    out.extend_from_slice(&tag);
+    out
 }
 
 /// Gives fabricd the cluster secret (empty: none, traffic in the clear).

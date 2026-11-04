@@ -30,168 +30,47 @@ const FABRIC: CapSlot = slots::ARG4;
 const AUTHD: CapSlot = slots::ARG6;
 
 /// Kernel file on the ESP: a FAT16 volume written by xtask with `kernel-x86_64` padded to
-/// a fixed slot size, so an update overwrites the file's clusters in place.
+/// a fixed slot size, so an update overwrites the file's clusters in place (`prism-esp`).
 mod esp {
     use alloc::string::String;
-    use alloc::vec::Vec;
 
     use prism_abi::blk;
     use prism_rt::ipc;
 
     use super::BLK;
 
-    fn read(lba: u64) -> Result<[u8; 512], String> {
-        let r = ipc::Message::new(blk::READ).word(lba).word(blk::PART_ESP).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
-        if r.label() != 0 {
-            return Err(alloc::format!("esp read lba {lba} failed"));
-        }
-        let mut s = [0u8; 512];
-        if r.bytes_at(0, &mut s) != 512 {
-            return Err(String::from("short esp read"));
-        }
-        Ok(s)
-    }
+    /// The ESP through blkd (pkgd's capability reaches only that partition).
+    struct Esp;
 
-    fn write(lba: u64, data: &[u8; 512]) -> Result<(), String> {
-        let r = ipc::Message::new(blk::WRITE).word(lba).word(blk::PART_ESP).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
-        if r.label() != 0 {
-            return Err(alloc::format!("esp write lba {lba} failed"));
-        }
-        Ok(())
-    }
-
-    struct Fat {
-        sectors_per_cluster: u64,
-        fat_start: u64,
-        fat_sectors: u64,
-        root_start: u64,
-        root_sectors: u64,
-        data_start: u64,
-    }
-
-    fn bpb() -> Result<Fat, String> {
-        let b = read(0)?;
-        let bytes_per_sector = u16::from_le_bytes([b[11], b[12]]) as u64;
-        if bytes_per_sector != 512 {
-            return Err(alloc::format!("ESP sector size {bytes_per_sector}"));
-        }
-        let sectors_per_cluster = b[13] as u64;
-        let reserved = u16::from_le_bytes([b[14], b[15]]) as u64;
-        let fats = b[16] as u64;
-        let root_entries = u16::from_le_bytes([b[17], b[18]]) as u64;
-        let fat_sectors = u16::from_le_bytes([b[22], b[23]]) as u64;
-        if fat_sectors == 0 || root_entries == 0 {
-            return Err(String::from("ESP is not FAT12/16 (xtask formats it FAT16)"));
-        }
-        let root_sectors = (root_entries * 32).div_ceil(512);
-        let root_start = reserved + fats * fat_sectors;
-        Ok(Fat {
-            sectors_per_cluster,
-            fat_start: reserved,
-            fat_sectors,
-            root_start,
-            root_sectors,
-            data_start: root_start + root_sectors,
-        })
-    }
-
-    /// (first cluster, size) of `kernel-x86_64` in the root directory, matched by its long name.
-    fn find_kernel(f: &Fat) -> Result<(u32, u32), String> {
-        let mut lfn = String::new();
-        for s in 0..f.root_sectors {
-            let sec = read(f.root_start + s)?;
-            for e in sec.chunks(32) {
-                if e[0] == 0 {
-                    return Err(String::from("kernel-x86_64 not in the ESP root directory"));
-                }
-                if e[0] == 0xE5 {
-                    lfn.clear();
-                    continue;
-                }
-                if e[11] == 0x0F {
-                    // Long-name entry: 13 UCS-2 chars at 1..11, 14..26, 28..32; sequence in e[0].
-                    let mut part = String::new();
-                    for range in [1..11, 14..26, 28..32] {
-                        for c in e[range].chunks(2) {
-                            let u = u16::from_le_bytes([c[0], c[1]]);
-                            if u == 0 || u == 0xFFFF {
-                                break;
-                            }
-                            part.push(char::from_u32(u as u32).unwrap_or('?'));
-                        }
-                    }
-                    lfn = part + &lfn; // entries come last-part first
-                    continue;
-                }
-                let name = lfn.clone();
-                lfn.clear();
-                if name == "kernel-x86_64" {
-                    let cluster = u16::from_le_bytes([e[26], e[27]]) as u32 | ((u16::from_le_bytes([e[20], e[21]]) as u32) << 16);
-                    let size = u32::from_le_bytes([e[28], e[29], e[30], e[31]]);
-                    return Ok((cluster, size));
-                }
+    impl prism_esp::Sectors for Esp {
+        fn read(&mut self, lba: u64) -> Result<[u8; 512], String> {
+            let r = ipc::Message::new(blk::READ).word(lba).word(blk::PART_ESP).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+            if r.label() != 0 {
+                return Err(alloc::format!("esp read lba {lba} failed"));
             }
-        }
-        Err(String::from("kernel-x86_64 not in the ESP root directory"))
-    }
-
-    fn chain(f: &Fat, first: u32) -> Result<Vec<u32>, String> {
-        let mut out = Vec::new();
-        let mut c = first;
-        let mut cache: Option<(u64, [u8; 512])> = None;
-        while (2..0xFFF8).contains(&c) {
-            out.push(c);
-            let off = c as u64 * 2;
-            let lba = f.fat_start + off / 512;
-            let sec = match &cache {
-                Some((l, s)) if *l == lba => *s,
-                _ => {
-                    let s = read(lba)?;
-                    cache = Some((lba, s));
-                    s
-                }
-            };
-            let i = (off % 512) as usize;
-            c = u16::from_le_bytes([sec[i], sec[i + 1]]) as u32;
-            if out.len() > 65536 {
-                return Err(String::from("FAT chain loop"));
+            let mut s = [0u8; 512];
+            if r.bytes_at(0, &mut s) != 512 {
+                return Err(String::from("short esp read"));
             }
+            Ok(s)
         }
-        let _ = f.fat_sectors;
-        Ok(out)
+
+        fn write(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), String> {
+            let r = ipc::Message::new(blk::WRITE).word(lba).word(blk::PART_ESP).bytes(data).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+            if r.label() != 0 {
+                return Err(alloc::format!("esp write lba {lba} failed"));
+            }
+            Ok(())
+        }
     }
 
-    /// Overwrite the kernel file's clusters with `data` (zero padded). Fails when the file
-    /// is smaller than `data`: the slot size is fixed by xtask.
+    /// Overwrite the kernel file's clusters with `data` and one zeroed sector; the rest of
+    /// the slot keeps stale bytes, which the bootloader never reads (it follows the ELF
+    /// headers). Fails when the file is smaller than `data`: the slot size is fixed by xtask.
+    /// (slot bytes, sectors written).
     pub fn write_kernel(data: &[u8]) -> Result<(u32, usize), String> {
-        let f = bpb()?;
-        let (first, size) = find_kernel(&f)?;
-        if data.len() > size as usize {
-            return Err(alloc::format!("new kernel ({} bytes) exceeds the ESP slot ({size} bytes)", data.len()));
-        }
-        let clusters = chain(&f, first)?;
-        // Write the new bytes plus one zeroed sector; the rest of the slot keeps stale
-        // bytes, which the bootloader never reads (it follows the ELF headers).
-        let needed = data.len() + 512;
-        let mut written = 0usize;
-        let mut sec = [0u8; 512];
-        'clusters: for c in &clusters {
-            let lba0 = f.data_start + (*c as u64 - 2) * f.sectors_per_cluster;
-            for s in 0..f.sectors_per_cluster {
-                sec.fill(0);
-                let off = written;
-                if off < data.len() {
-                    let end = (off + 512).min(data.len());
-                    sec[..end - off].copy_from_slice(&data[off..end]);
-                }
-                write(lba0 + s, &sec)?;
-                written += 512;
-                if written >= needed || written >= size as usize {
-                    break 'clusters;
-                }
-            }
-        }
-        Ok((size, written / 512))
+        let fat = prism_esp::Fat::open(&mut Esp)?;
+        fat.write(&mut Esp, "kernel-x86_64", data, false).map_err(|e| if e.contains("do not fit") { alloc::format!("new kernel: {e}") } else { e })
     }
 }
 const BIT_TCP: u64 = 1 << 0;

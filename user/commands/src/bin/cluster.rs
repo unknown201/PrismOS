@@ -4,6 +4,8 @@
 //!   cluster setup          (at a console) a one-time code for the setup page, and its address
 //!   cluster name <name>    the name browsers and passkeys use (a DNS name, not an address)
 //!   cluster local          the interface's certificate from the cluster's own CA
+//!   cluster slots          the passkeys that unlock locked nodes (key slots, S4)
+//!   cluster unslot <n>     remove one (removing the passkey removes its slot too)
 //!
 //! The setup page takes the name and the certificate (your own, such as certbot's files, or
 //! a local one) and ends with an invite for admin's passkey. Everything but `cluster` alone

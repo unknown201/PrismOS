@@ -59,6 +59,7 @@ dependencies = [
  "blake3",
  "p256",
  "prism-abi",
+ "prism-esp",
  "prism-rt",
  "prism-store",
  "sha2",
@@ -701,6 +702,7 @@ dependencies = [
 name = "init"
 version = "0.1.0"
 dependencies = [
+ "chacha20poly1305",
  "prism-abi",
  "prism-elf",
  "prism-rt",
@@ -955,6 +957,7 @@ version = "0.1.0"
 dependencies = [
  "blake3",
  "prism-abi",
+ "prism-esp",
  "prism-rt",
  "prism-store",
  "prism-tar",
@@ -1049,6 +1052,10 @@ dependencies = [
 
 [[package]]
 name = "prism-elf"
+version = "0.1.0"
+
+[[package]]
+name = "prism-esp"
 version = "0.1.0"
 
 [[package]]
@@ -1624,9 +1631,11 @@ name = "webd"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "chacha20poly1305",
  "getrandom 0.2.17",
  "p256",
  "prism-abi",
+ "prism-esp",
  "prism-rt",
  "prism-store",
  "prism-tar",

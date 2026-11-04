@@ -17,7 +17,7 @@ use rustls::time_provider::TimeProvider;
 use rustls::unbuffered::{ConnectionState, EncodeError, EncryptError, UnbufferedStatus};
 use rustls::{ClientConfig, RootCertStore};
 
-use crate::NETD;
+use crate::netd;
 
 const TIMEOUT_MS: u64 = 30_000;
 
@@ -85,7 +85,7 @@ pub fn resolve(host: &str, ntf: CapSlot) -> Result<u32, String> {
     if let Some(ip) = ipv4(host) {
         return Ok(ip);
     }
-    let r = ipc::Message::new(net::DNS_QUERY).bytes(host.as_bytes()).call(NETD).map_err(|e| alloc::format!("netd: {e:?}"))?;
+    let r = ipc::Message::new(net::DNS_QUERY).bytes(host.as_bytes()).call(netd()).map_err(|e| alloc::format!("netd: {e:?}"))?;
     match r.label() {
         0 => {}
         2 => return Err(String::from("no DNS server is known (the network's DHCP gave none)")),
@@ -94,7 +94,7 @@ pub fn resolve(host: &str, ntf: CapSlot) -> Result<u32, String> {
     let id = r.word(0);
     let deadline = sys::uptime_ms() + 10_000;
     loop {
-        let r = ipc::Message::new(net::DNS_RESULT).word(id).call(NETD).map_err(|e| alloc::format!("netd: {e:?}"))?;
+        let r = ipc::Message::new(net::DNS_RESULT).word(id).call(netd()).map_err(|e| alloc::format!("netd: {e:?}"))?;
         match r.label() {
             0 if r.word(0) > 0 => return Ok(r.word(1) as u32),
             0 | 1 => return Err(alloc::format!("{host}: no such name")),
@@ -132,13 +132,13 @@ struct Tcp {
 
 impl Tcp {
     fn connect(ip: u32, port: u16, ntf: CapSlot) -> Result<Tcp, String> {
-        let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(NETD).map_err(|e| alloc::format!("netd: {e:?}"))?;
+        let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(netd()).map_err(|e| alloc::format!("netd: {e:?}"))?;
         if r.label() != 0 {
             return Err(alloc::format!("cannot connect to {}.{}.{}.{}:{port}", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255));
         }
         let h = r.word(0);
         if let Ok(c) = cap::copy(0, ntf, 0, Rights::SEND) {
-            let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(h).word(2).cap(c).call(NETD);
+            let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(h).word(2).cap(c).call(netd());
         }
         Ok(Tcp { h, ntf })
     }
@@ -150,7 +150,7 @@ impl Tcp {
             let t = Tcp::connect(ip, port, ntf)?;
             let deadline = sys::uptime_ms() + 5000;
             loop {
-                match ipc::Message::new(net::TCP_INFO).word(t.h).call(NETD) {
+                match ipc::Message::new(net::TCP_INFO).word(t.h).call(netd()) {
                     Ok(r) if r.label() == 0 && r.word(0) & net::READY_SEND != 0 => return Ok(t),
                     Ok(r) if r.label() == 0 && r.word(0) & net::READY_OPEN != 0 => {}
                     _ => break,
@@ -168,7 +168,7 @@ impl Tcp {
     /// Sends it all (waiting while the window is full).
     fn send(&self, mut data: &[u8], deadline: u64) -> Result<(), String> {
         while !data.is_empty() {
-            let r = ipc::Message::new(net::TCP_SEND).word(self.h).bytes(&data[..data.len().min(net::MAX_BYTES - 16)]).call(NETD).map_err(|e| alloc::format!("netd: {e:?}"))?;
+            let r = ipc::Message::new(net::TCP_SEND).word(self.h).bytes(&data[..data.len().min(net::MAX_BYTES - 16)]).call(netd()).map_err(|e| alloc::format!("netd: {e:?}"))?;
             if r.label() != 0 {
                 return Err(String::from("the connection broke while sending"));
             }
@@ -186,7 +186,7 @@ impl Tcp {
 
     /// The connection's state, for errors.
     fn info(&self) -> String {
-        match ipc::Message::new(net::TCP_INFO).word(self.h).call(NETD) {
+        match ipc::Message::new(net::TCP_INFO).word(self.h).call(netd()) {
             Ok(r) if r.label() == 0 => alloc::format!("ready bits {:#x}, local port {}, can send {}", r.word(0), r.word(2), r.word(6)),
             _ => String::from("no such connection"),
         }
@@ -194,7 +194,7 @@ impl Tcp {
 
     /// What has arrived (empty: nothing yet), and whether the peer finished.
     fn recv(&self) -> Result<(Vec<u8>, bool), String> {
-        let r = ipc::Message::new(net::TCP_RECV).word(self.h).call(NETD).map_err(|e| alloc::format!("netd: {e:?}"))?;
+        let r = ipc::Message::new(net::TCP_RECV).word(self.h).call(netd()).map_err(|e| alloc::format!("netd: {e:?}"))?;
         if r.label() != 0 {
             return Err(String::from("the connection broke"));
         }
@@ -207,7 +207,7 @@ impl Tcp {
 
 impl Drop for Tcp {
     fn drop(&mut self) {
-        let _ = ipc::Message::new(net::TCP_CLOSE).word(self.h).call(NETD);
+        let _ = ipc::Message::new(net::TCP_CLOSE).word(self.h).call(netd());
     }
 }
 

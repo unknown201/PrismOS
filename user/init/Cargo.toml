@@ -17,3 +17,4 @@ prism-store.workspace = true
 prism-tar.workspace = true
 prism-elf.workspace = true
 spin.workspace = true
+chacha20poly1305 = { version = "0.10", default-features = false }

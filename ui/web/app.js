@@ -51,6 +51,26 @@ const imports = {
       const fail = (e) => pass(8, login ? "auth\tbad\t" + e : "passkey\t" + e);
       if (!window.PublicKeyCredential) return fail("this browser offers no passkeys here (WebAuthn needs https or localhost)");
       const post = (url, body) => fetch(url, { method: "POST", body: body });
+      // An admin's new passkey also unlocks nodes when its provider offers PRF (setup
+      // proposal S4): a second touch evaluates PRF for a fresh salt, and authd keeps a key
+      // slot. Anyone else's options request is refused, and nothing is asked.
+      let made = null;
+      const slot = () => (made ? post("/passkey/options?purpose=slot", "") : Promise.resolve(null))
+        .then((r) => (r && r.ok ? r.json() : null))
+        .then((o) => {
+          if (!o) return null;
+          const salt = crypto.getRandomValues(new Uint8Array(32));
+          return navigator.credentials.get({ publicKey: { challenge: unb64(o.challenge), rpId: o.rpId, userVerification: "preferred", timeout: 120000,
+              allowCredentials: [{ type: "public-key", id: made }], extensions: { prf: { eval: { first: salt } } } } })
+            .then((c) => {
+              const x = c.getClientExtensionResults();
+              const prf = x.prf && x.prf.results && x.prf.results.first;
+              if (!prf) return "this passkey logs in but offers no PRF, so it cannot unlock nodes";
+              return post("/passkey/slot", [b64(c.rawId), b64(c.response.clientDataJSON), b64(c.response.authenticatorData), b64(c.response.signature), b64(salt), b64(prf)].join("\n"))
+                .then((r) => r.text()).then((t) => t.trim());
+            });
+        })
+        .catch(() => "no key slot (the passkey was not touched again)");
       post("/passkey/options?purpose=" + (enroll ? "enroll" : login ? "login" : "register"), enroll ? arg : "")
         .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(t.trim()))))
         .then((o) => login && !enroll
@@ -61,12 +81,19 @@ const imports = {
               user: { id: unb64(o.userId), name: o.userName, displayName: o.userName },
               pubKeyCredParams: [{ type: "public-key", alg: -7 }],
               authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
+              extensions: { prf: {} },
               attestation: "none", timeout: 120000 } })
-              .then((c) => post("/passkey/register", [label || "", b64(c.response.clientDataJSON), b64(c.response.attestationObject), enroll ? arg : ""].join("\n"))))
+              .then((c) => { made = c.rawId; return post("/passkey/register", [label || "", b64(c.response.clientDataJSON), b64(c.response.attestationObject), enroll ? arg : ""].join("\n")); }))
         .then((r) => {
           if (r.status >= 300) return r.text().then((t) => fail(t.trim()));
-          if (login) { pass(8, "auth\tok"); connect(); return null; }
-          return r.text().then((t) => pass(8, "passkey\t" + t.trim()));
+          if (login && !enroll) { pass(8, "auth\tok"); connect(); return null; }
+          return r.text().then((t) => {
+            if (!enroll) pass(8, "passkey\t" + t.trim());
+            return slot().then((s) => {
+              if (enroll) { pass(8, "auth\tok"); connect(); }
+              if (s) pass(8, "passkey\t" + s);
+            });
+          });
         })
         .catch((e) => fail(typeof e === "string" ? e : (e && e.name === "NotAllowedError" ? "cancelled" : (e && e.message) || "failed")));
     },

@@ -706,6 +706,13 @@ pub mod svc {
     /// The badge on the svc capability of setup mode's webd (a person's badges never have
     /// this principal).
     pub const SETUP_BADGE: u64 = 0xFFFF_FFF0_0000_0000;
+    /// A key slot (setup proposal S4): bytes = a 32-byte key (derived by authd from a
+    /// passkey's PRF output, [`crate::unlock::KEY_CONTEXT`]). Reply label 0 bytes = the
+    /// cluster secret sealed under it ([`crate::unlock`]); 1 = error (no secret: a node
+    /// without one). Only with [`AUTHD_BADGE`].
+    pub const SEAL: u64 = 5;
+    /// The badge on authd's svc capability.
+    pub const AUTHD_BADGE: u64 = 0xFFFF_FFF1_0000_0000;
     pub const ROLLBACK_MS: u64 = 5000;
 }
 
@@ -978,7 +985,7 @@ pub mod store {
     /// remove them, so a person cannot make a node the system would take for its own.
     pub const MACHINE_TAGS: &[&str] = &[
         "installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy",
-        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key", "acme-config",
+        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key", "acme-config", "key-slots",
     ];
     pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
 
@@ -1327,4 +1334,29 @@ pub mod auth {
     /// `setup-acme <code>` (webd got one from an ACME CA and renews it),
     /// `setup-finish <code>` (ends setup, answers an invite for admin). Reply bytes = text.
     pub const CLUSTER: u64 = 15;
+    /// A key slot for an admin's passkey (setup proposal S4): data[0] = the session; bytes
+    /// from data[1] = `rpId\0origin\0`, the credential id's length (u8), the id, the
+    /// clientDataJSON's length (u16 LE) and clientDataJSON, authenticatorData's (u16 LE) and
+    /// authenticatorData, the signature's (u16 LE) and the DER signature (an assertion to a
+    /// KEY_CHALLENGE for that session), then the 32-byte salt and the passkey's 32-byte PRF
+    /// output for it. Reply label 0: bytes = what was done.
+    pub const KEY_SLOT: u64 = 16;
+}
+
+/// The unlock record (setup proposal S4): what a node reads before it has the cluster
+/// secret, in the ESP file [`FILE`] (64 KiB, plaintext, written by authd, zero padded).
+/// Text lines: [`MAGIC`], then `site <cluster name>`, `mac <hex>` and `address <ipv4>` of
+/// the web interface's network, `cert <base64 PEM chain>` and `key <base64 PEM key>` (only
+/// while there are slots), and `slot <person> <credential id> <salt> <sealed>` (base64url)
+/// per passkey that unlocks.
+///
+/// A slot's key is `BLAKE3-derive_key(KEY_CONTEXT, PRF output for its salt)`; `sealed` is
+/// the cluster secret under ChaCha20-Poly1305 with that key and a zero nonce (each key
+/// seals one message: a new salt makes a new key).
+pub mod unlock {
+    pub const FILE: &str = "unlock";
+    pub const MAGIC: &str = "PrismOS unlock 1";
+    pub const KEY_CONTEXT: &str = "PrismOS unlock v1";
+    /// Slots kept at most.
+    pub const MAX_SLOTS: usize = 16;
 }

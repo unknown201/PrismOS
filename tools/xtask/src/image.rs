@@ -4,6 +4,7 @@
 //!   efi/boot/bootx64.efi   the rust-osdev `bootloader` UEFI stage
 //!   kernel-x86_64          PrismCore ELF
 //!   ramdisk                ustar archive of user programs
+//!   unlock                 64 KiB of zeros: the unlock record authd keeps (setup proposal S4)
 //! then `prism-meta` (META_MIB) and `prism-data` (the rest of a DISK_GIB disk): the CasFS
 //! pool's metadata and chunk partitions, which `casd` formats on first use. The ESP has a fixed size, so the
 //! two later partitions start at fixed sectors: the image file is DISK_GIB (sparse), and a
@@ -30,6 +31,17 @@ pub const META_MIB: u64 = 256;
 /// The kernel file on the ESP is padded to this size so a kernel package can be written
 /// into its clusters in place (stage 3c, single boot slot).
 pub const KERNEL_SLOT: u64 = 4 * 1024 * 1024;
+/// The unlock record's file on the ESP (`unlock`): what a locked node reads before it has
+/// its secret (the cluster's name, key slots, the interface's certificate), rewritten in
+/// place by authd.
+pub const UNLOCK_BYTES: u64 = 64 * 1024;
+
+/// A zero file of the unlock record's size, next to `near`.
+pub fn unlock_file(near: &Path) -> PathBuf {
+    let p = near.with_file_name("unlock.bin");
+    fs::write(&p, vec![0u8; UNLOCK_BYTES as usize]).expect("write unlock.bin");
+    p
+}
 
 pub fn ensure_uefi_bootloader(out: &Path) -> PathBuf {
     let root = out.join("bootloader");
@@ -98,10 +110,12 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
     assert!(k.len() as u64 <= KERNEL_SLOT, "kernel ({} bytes) exceeds the {KERNEL_SLOT}-byte slot", k.len());
     k.resize(KERNEL_SLOT as usize, 0);
     fs::write(&padded, &k).expect("write padded kernel");
+    let unlock = unlock_file(out_img);
     create_fat(
         &[
             ("efi/boot/bootx64.efi", efi_loader),
             ("kernel-x86_64", &padded),
+            ("unlock", &unlock),
             ("ramdisk", ramdisk),
         ],
         &fat_path,

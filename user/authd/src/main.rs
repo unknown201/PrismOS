@@ -55,6 +55,7 @@ use prism_store::{Cluster, Store};
 use spin::Mutex;
 
 mod cluster;
+mod keyslots;
 mod webauthn;
 
 prism_rt::entry!(main);
@@ -723,6 +724,8 @@ extern "C" fn access_thread(_: u64) -> ! {
     let mut sent_at = 0u64;
     let mut homes: Vec<String> = Vec::new();
     let mut replicated = false;
+    // The unlock record on the ESP (S4): what was last written, and when to look again.
+    let (mut unlock_last, mut unlock_every) = (None, 0u64);
     loop {
         let _ = ipc::timer_set(ntf, 2000, 1);
         let _ = ipc::wait(ntf);
@@ -772,6 +775,7 @@ extern "C" fn access_thread(_: u64) -> ! {
                 Err(e) => dprintln!("authd: the store did not take the access table ({e})"),
             }
         }
+        keyslots::sync(&mut unlock_last, &mut unlock_every);
         // Every person has a home on every node (empty until they keep something there).
         for name in people {
             if !homes.contains(&name) {
@@ -994,6 +998,15 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
         }
         ["setup"] => Err(String::from("a setup is opened at a console")),
         ["name", n] => set_name(&mut st, n),
+        // Passkeys that unlock nodes (S4).
+        ["slots"] => {
+            drop(st);
+            Ok(keyslots::list())
+        }
+        ["unslot", n] => {
+            drop(st);
+            keyslots::unslot(n)
+        }
         ["local"] => {
             let mut c = load_cluster().unwrap_or_default();
             if c.name.is_empty() {
@@ -1005,7 +1018,7 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
             st.cluster = Some(c);
             Ok(t)
         }
-        _ => Err(String::from("usage: cluster [status] | setup | name <name> | local")),
+        _ => Err(String::from("usage: cluster [status] | setup | name <name> | local | slots | unslot <n>")),
     }
 }
 
@@ -1283,6 +1296,8 @@ fn keys_op(st: &mut State, name: &str, remove: Option<&str>) -> Result<String, S
         let mut copy = p.clone();
         save(&mut copy)?;
         audit_line(st, "passkey", name, &alloc::format!("removed {}", k.label));
+        // Its key slot goes with it (S4).
+        keyslots::forget(name, Some(&k.id));
         return Ok(alloc::format!("passkey {} removed\n", k.label));
     }
     let mut t = String::new();
@@ -1390,6 +1405,7 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                 return Err(String::from("admin stays (it is how the machine is recovered)"));
             }
             let p = st.principals.remove(i);
+            keyslots::forget(name, None);
             // The record and every copy of it, or a copy would bring the account back.
             let m = machine();
             for id in m.find(&alloc::format!("principal:{name}")).unwrap_or_default() {
@@ -1626,7 +1642,7 @@ fn main(_arg: u64) {
         let label = msg.label();
         let (w0, w1) = (msg.word(0), msg.word(1));
         let at = match label {
-            auth::CHECK | auth::KEY_REGISTER | auth::KEY_CHALLENGE => 1,
+            auth::CHECK | auth::KEY_REGISTER | auth::KEY_CHALLENGE | auth::KEY_SLOT => 1,
             auth::NOTE | auth::AUDIT => 2,
             _ => 0,
         };
@@ -1699,6 +1715,10 @@ fn main(_arg: u64) {
             },
             auth::KEY_REGISTER => match if auth::is_machine(caller) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::KEY_SLOT => match if auth::is_machine(caller) { keyslots::key_slot(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             auth::KEY_LOGIN => match if auth::is_machine(caller) { key_login(&scratch[..n]) } else { Err(String::from("not a login service")) } {

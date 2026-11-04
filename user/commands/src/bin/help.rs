@@ -30,7 +30,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   pkg list|install <n>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
   svc list|reboot  supervised services; reboot this node\r\n\
   web  where the web interface is; people log in there with passkeys\r\n\
-  cluster [setup|name <name>|local]  the cluster's name and certificate; setup: a code for the setup page\r\n\
+  cluster [setup|name <name>|local|slots|unslot <n>]  name, certificate, setup code, passkey key slots\r\n\
   user [list|add|invite|keys|tag|join|limit|del|kick|sessions|audit]  accounts (changes: admins); invites enroll passkeys\r\n\
   policy [allow|deny <verb> <what> to <who> | rm <n>]  who may run which program and use which service\r\n\
   store cat readme  the welcome note (a store target may be tags naming one node)\r\n\
