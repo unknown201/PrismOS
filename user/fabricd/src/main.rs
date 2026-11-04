@@ -11,7 +11,8 @@
 //! With the cluster secret (`fabric::SET_KEY` from init) every datagram travels sealed
 //! (`seal.rs`: `PRSE` + ChaCha20-Poly1305); a keyed node drops datagrams in the clear and
 //! an unkeyed one drops sealed ones, so the two kinds never form one cluster. Nothing is
-//! sent until init has said which it is (or 5 s have passed: then in the clear).
+//! sent until init has said which it is: a node in setup mode stays silent until setup
+//! gives it the cluster's secret.
 //!
 //! Threads: the fabric loop (timers + datagrams), one proxy thread per remote
 //! (node, service) created on first lookup, a small pool of workers that execute inbound
@@ -38,8 +39,6 @@ prism_rt::entry!(main);
 mod seal;
 
 const NET: CapSlot = slots::ARG1;
-/// How long to wait for init's SET_KEY before talking in the clear.
-const KEY_WAIT_MS: u64 = 5000;
 /// Report datagrams dropped by the sealing at most this often.
 const DROP_REPORT_MS: u64 = 30_000;
 const BIT_TIMER: u64 = 1 << 0;
@@ -474,13 +473,9 @@ fn handle_datagram(st: &mut State, src_ip: u32, data: &[u8]) {
 fn on_tick(st: &mut State) {
     let now = sys::uptime_ms();
     {
-        let mut c = CRYPTO.lock();
+        let c = CRYPTO.lock();
         let mut info = CRYPTO_INFO.lock();
         match c.as_ref() {
-            None if now >= info.0 + KEY_WAIT_MS => {
-                dprintln!("fabric: no word from init about a cluster key; traffic in the clear");
-                *c = Some(None);
-            }
             Some(Some(s)) if s.dropped > info.1 && now >= info.2 + DROP_REPORT_MS => {
                 dprintln!("fabric: {} datagram(s) dropped so far (not sealed with this cluster's key, or replays)", s.dropped);
                 *info = (info.0, s.dropped, now);

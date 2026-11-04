@@ -10,8 +10,10 @@
 //! pool operation runs on the serving thread and nothing is locked.
 //!
 //! Encryption at rest: the first message is init's `UNLOCK` with the host-supplied secret
-//! (or none). Blank partitions are formatted encrypted when it carries one; an encrypted
-//! pool without the right secret stays locked, answering only `UNLOCK` (`store unlock`).
+//! (or none). Blank partitions are formatted encrypted when it carries one; without one
+//! nothing is written: casd waits (setup mode) like an encrypted pool without the right
+//! secret, or a disk without PrismOS partitions (until init installs them), answering only
+//! `UNLOCK` (setup's, or `store unlock`).
 //!
 //! Every request is answered for its caller, the principal in the capability's badge
 //! (`access`): people see their own nodes, what is shared with them and the machine's files,
@@ -91,14 +93,18 @@ fn main(_arg: u64) {
             }
             p
         }
-        Err(Open::Locked) => {
-            dprintln!("casd: the pool is encrypted and {}; locked until `store unlock <secret>`", if secret.is_some() { "the host's secret is wrong" } else { "no secret was supplied" });
-            let reply = if unlock.is_some() { Some(ipc::Message::new(EACCES).bytes(b"store locked")) } else { None };
-            locked(ep, msg, reply)
-        }
         Err(Open::Fatal(e)) => {
             dprintln!("casd: {e}; serving nothing");
-            serve_none(ep);
+            serve_none(ep, &e);
+        }
+        Err(why) => {
+            match why {
+                Open::Locked => dprintln!("casd: the pool is encrypted and {}; locked until it is unlocked (setup page, `store unlock`)", if secret.is_some() { "the host's secret is wrong" } else { "no secret was supplied" }),
+                Open::Blank => dprintln!("casd: blank partitions and no cluster secret: formatting nothing until setup gives one"),
+                _ => dprintln!("casd: no PrismOS partitions on the disk: waiting for an install"),
+            }
+            let reply = if unlock.is_some() { Some(why.reply()) } else { None };
+            locked(ep, msg, reply)
         }
     };
     pool.policy.dirty_bytes = 8 << 20;
@@ -434,8 +440,9 @@ fn secret_of(msg: &ipc::Reply) -> Vec<u8> {
     b
 }
 
-/// Serves only `UNLOCK` until a secret opens the pool. `reply` answers `msg` first when it
-/// was already handled.
+/// Serves only `UNLOCK` until a secret opens (or formats) the pool. `reply` answers `msg`
+/// first when it was already handled. An empty secret only asks again (after an install:
+/// partitions that were not there before).
 fn locked(ep: CapSlot, mut msg: ipc::Reply, reply: Option<ipc::Message<'static>>) -> ! {
     if let Some(r) = reply {
         msg = r.reply_recv(ep).expect("reply_recv");
@@ -443,17 +450,17 @@ fn locked(ep: CapSlot, mut msg: ipc::Reply, reply: Option<ipc::Message<'static>>
     loop {
         let r = if msg.label() == s::UNLOCK {
             let secret = secret_of(&msg);
-            match open_pool(Some(&secret)) {
+            match open_pool((!secret.is_empty()).then_some(secret.as_slice())) {
                 Ok(p) => {
                     dprintln!("casd: unlocked");
                     let next = ipc::Message::new(0).reply_recv(ep).expect("reply_recv");
                     serve_after_unlock(p, ep, next);
                 }
-                Err(Open::Locked) => ipc::Message::new(EACCES).bytes(b"wrong secret"),
-                Err(Open::Fatal(e)) => ipc::Message::new(EIO).bytes(e.as_bytes()),
+                Err(Open::Locked) if !secret.is_empty() => ipc::Message::new(EACCES).bytes(b"wrong secret"),
+                Err(why) => why.reply(),
             }
         } else {
-            ipc::Message::new(EACCES).bytes(b"store locked: the pool is encrypted (`store unlock <secret>`)")
+            ipc::Message::new(EACCES).bytes(b"store locked: the node is not set up, or its pool is encrypted (`store unlock <secret>`)")
         };
         msg = r.reply_recv(ep).expect("reply_recv");
     }
@@ -467,8 +474,24 @@ fn serve_after_unlock(mut pool: Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
 }
 
 enum Open {
+    /// Encrypted, and no secret or the wrong one.
     Locked,
+    /// Blank partitions and no secret to format them with.
+    Blank,
+    /// No PrismOS partitions on the disk (or no disk).
+    NoDisk,
     Fatal(String),
+}
+
+impl Open {
+    fn reply(self) -> ipc::Message<'static> {
+        match self {
+            Open::Locked => ipc::Message::new(EACCES).bytes(b"store locked"),
+            Open::Blank => ipc::Message::new(s::EBLANK).bytes(b"blank: waiting for a cluster secret"),
+            Open::NoDisk => ipc::Message::new(s::ENODISK).bytes(b"no PrismOS partitions on this disk"),
+            Open::Fatal(e) => ipc::Message::new(EIO).bytes(e.as_bytes()),
+        }
+    }
 }
 
 impl From<String> for Open {
@@ -510,7 +533,7 @@ fn open_pool(secret: Option<&[u8]>) -> Result<Pool, Open> {
     let r = ipc::Message::new(blk::INFO).call(BLK).map_err(|e| alloc::format!("blkd: {e:?}"))?;
     let (meta_sectors, data_sectors) = (r.word(0), r.word(3));
     if r.label() != 0 || meta_sectors == 0 || data_sectors == 0 {
-        return Err(Open::Fatal(String::from("no prism-meta/prism-data partitions")));
+        return Err(Open::NoDisk);
     }
     let dev = |part, sectors| BlkDev::open(BLK, part, sectors).map_err(String::from);
     let mounted = Pool::mount_with(Box::new(dev(blk::PART_META, meta_sectors)?), Box::new(dev(blk::PART_DATA, data_sectors)?), now_ms(), secret);
@@ -531,7 +554,9 @@ fn open_pool(secret: Option<&[u8]>) -> Result<Pool, Open> {
             if meta_used || &b[..8] == b"PRSMDAT1" {
                 return Err(Open::Fatal(alloc::format!("cannot mount the pool: {e}")));
             }
-            let encrypt = secret.map(|s| (s.to_vec(), random28()));
+            // Nothing is written before setup gives the node its secret.
+            let Some(secret) = secret else { return Err(Open::Blank) };
+            let encrypt = Some((secret.to_vec(), random28()));
             let opts = FormatOptions { pool_id: pool_id(), time: now_ms(), encrypt, ..FormatOptions::default() };
             let p = Pool::format(Box::new(m), Box::new(d), opts).map_err(|e| alloc::format!("format: {e}"))?;
             dprintln!(
@@ -564,10 +589,10 @@ fn pool_id() -> [u8; 16] {
     h.finalize().as_bytes()[..16].try_into().unwrap()
 }
 
-fn serve_none(ep: CapSlot) -> ! {
-    let _ = ipc::recv(ep).expect("recv");
+/// Answers everything with EIO (`why`), starting with the request already received.
+fn serve_none(ep: CapSlot, why: &str) -> ! {
     loop {
-        let _ = ipc::Message::new(EIO).bytes(b"no store").reply_recv(ep).expect("reply_recv");
+        let _ = ipc::Message::new(EIO).bytes(alloc::format!("no store: {why}").as_bytes()).reply_recv(ep).expect("reply_recv");
     }
 }
 

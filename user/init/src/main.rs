@@ -7,11 +7,20 @@
 //! serve the `svc` protocol (restart a service in place with a new binary, roll back when it
 //! dies inside the trial window, also in the store, restart a crashed service, reboot the
 //! node) and watch service exits.
+//!
+//! Setup mode (setup proposal S3, S6): a node without its cluster secret (no host file, a
+//! blank or locked pool, or a disk without PrismOS) starts only what setup needs: the
+//! console and shell, netd, fabricd (silent: it has no key), blkd and casd (waiting), and
+//! webd in setup mode on the node's own address. The setup page creates a cluster, joins
+//! one, unlocks the pool or installs PrismOS on the disk; once casd has the secret the boot
+//! goes on as with a host file.
 
 #![no_std]
 #![no_main]
 
 extern crate alloc;
+
+mod install;
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -19,7 +28,7 @@ use alloc::vec::Vec;
 use prism_abi::svc::ROLLBACK_MS;
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, auth, blk, fabric, slots, svc,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, auth, blk, fabric, slots, store, svc,
 };
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
@@ -35,6 +44,8 @@ struct Grant(CapSlot, CapSlot, Rights);
 
 struct Service {
     name: String,
+    /// Its arguments (`setup` for setup mode's webd).
+    args: String,
     process: CapSlot,
     grants: Vec<Grant>,
     /// The binary now running, and the one before it (for rollback) while on trial.
@@ -59,6 +70,8 @@ struct Supervisor {
 }
 
 static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
+/// casd's answer for an encrypted pool without the right secret (EACCES).
+const LOCKED: u64 = 13;
 const BIT_EXIT: u64 = 1 << 0;
 const BIT_TIMER: u64 = 1 << 1;
 
@@ -116,24 +129,23 @@ fn main(_arg: u64) {
     if !key.is_empty() {
         dprintln!("init: cluster secret from the host ({} bytes)", key.len());
     }
-    start_service(&archive, "console", &[
+    start_service(&archive, "console", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::FRAMEBUFFER, slots::FRAMEBUFFER, Rights::RW | Rights::MAP),
         Grant(console_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);
-    start_service(&archive, "netd", &[
+    start_service(&archive, "netd", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         // DERIVE: netd mints badged copies (outbound-only, one per workload interface).
         Grant(net_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
-    start_service(&archive, "fabricd", &[
+    start_service(&archive, "fabricd", "", &[
         pool.clone(),
         Grant(fabric_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
-    // fabricd says nothing on the network until it knows whether to seal.
-    SUP.lock().as_mut().unwrap().fabric = Some((fabric_ep, key.clone()));
-    send_fabric_key(fabric_ep, &key);
+    // fabricd says nothing on the network until it knows whether to seal: it learns once the
+    // store has opened with the secret (in setup mode, once setup gives one).
     // Publish the console in the cluster namespace: init owns the endpoint, so init names it.
     {
         // DERIVE: fabricd delivers each remote request with its caller's badge.
@@ -143,7 +155,7 @@ fn main(_arg: u64) {
             other => dprintln!("init: registering console failed: {:?}", other.map(|r| r.label())),
         }
     }
-    start_service(&archive, "blkd", &[
+    start_service(&archive, "blkd", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);
@@ -152,7 +164,7 @@ fn main(_arg: u64) {
     let blk_store = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_META, blk::PART_DATA])).expect("store blk cap");
     let blk_esp = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_ESP])).expect("esp blk cap");
     SUP.lock().as_mut().unwrap().casd = Some((fs_ep, key.clone()));
-    start_service(&archive, "casd", &[
+    start_service(&archive, "casd", "", &[
         pool.clone(),
         // casd's timer thread calls its own endpoint, so it needs SEND too.
         Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
@@ -162,10 +174,51 @@ fn main(_arg: u64) {
         // What the store refuses people goes to the audit trail.
         Grant(auth_ep, slots::ARG3, Rights::SEND),
     ]);
-    // casd's first message is the secret; it answers once its pool is mounted.
-    if let Err(e) = prism_store::Store(fs_ep).unlock(&key) {
-        dprintln!("init: the store stays locked ({e})");
+    // casd's first message is the secret; it answers once its pool is mounted, or says why
+    // not: blank partitions and no secret, an encrypted pool and no (right) secret, no
+    // PrismOS on the disk. Then the node is in setup mode until the setup page gives it one.
+    let key = match prism_store::Store(fs_ep).unlock(&key) {
+        Ok(()) => key,
+        Err(e) if matches!(e.errno, store::EBLANK | LOCKED | store::ENODISK) => {
+            let state = match e.errno {
+                store::EBLANK => State::Blank,
+                store::ENODISK => State::NoDisk,
+                _ => State::Locked,
+            };
+            dprintln!("init: setup mode ({}): open the setup page (the console shows its address and code)", state.text(blk_ep));
+            let own = ipc::endpoint_create().expect("setup webd endpoint");
+            let svc_cap = cap::mint(0, svc_ep, 0, Rights::SEND | Rights::GRANT, svc::SETUP_BADGE).expect("setup svc cap");
+            let auth_cap = cap::mint(0, auth_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("setup auth cap");
+            start_service(&archive, "webd", "setup", &[
+                pool.clone(),
+                Grant(own, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
+                // The node's own address (unbadged): the setup page is there, not on a workload's.
+                Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+                Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+                // Where the interface (the workload) ends up, for the page's last step.
+                Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
+                Grant(svc_cap, slots::ARG5, Rights::SEND | Rights::GRANT),
+                Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+                // The banner goes to the console (the screen and the serial line).
+                Grant(console_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
+                // As the console: the code it hands out stands for physical access.
+                Grant(auth_cap, slots::AUTH, Rights::SEND | Rights::GRANT),
+                Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+            ]);
+            setup_mode(svc_ep, fs_ep, blk_ep, &archive, rd, state)
+        }
+        Err(e) => {
+            dprintln!("init: the store stays closed ({e})");
+            key
+        }
+    };
+    {
+        let mut g = SUP.lock();
+        let s = g.as_mut().unwrap();
+        s.casd = Some((fs_ep, key.clone()));
+        s.fabric = Some((fabric_ep, key.clone()));
     }
+    send_fabric_key(fabric_ep, &key);
     match prism_store::Store(fs_ep).info() {
         Ok(_) => {
             SUP.lock().as_mut().unwrap().store = Some(fs_ep);
@@ -189,14 +242,14 @@ fn main(_arg: u64) {
         Err(e) => dprintln!("init: no store ({e}); services run from the ramdisk"),
     }
     // Accounts, sessions, policy and the audit trail live in the store.
-    start_service(&archive, "authd", &[
+    start_service(&archive, "authd", "", &[
         pool.clone(),
         // authd registers a copy with the fabric for other nodes' authd (DERIVE: see above).
         Grant(auth_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fs_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "pkgd", &[
+    start_service(&archive, "pkgd", "", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
@@ -209,7 +262,7 @@ fn main(_arg: u64) {
         // Installs, updates and removals are for admins.
         Grant(auth_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "gpud", &[
+    start_service(&archive, "gpud", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
@@ -217,7 +270,7 @@ fn main(_arg: u64) {
         // Firmware and CUDA kernels come from the store (a package may replace them).
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "linuxd", &[
+    start_service(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
@@ -226,7 +279,7 @@ fn main(_arg: u64) {
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
-    start_service(&archive, "procd", &[
+    start_service(&archive, "procd", "", &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on
@@ -249,7 +302,7 @@ fn main(_arg: u64) {
     // asked as `console`, until someone logs in with `login`.
     let as_console = |ep: CapSlot| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("console cap");
     let (sh_fabric, sh_procd, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(procd_ep), as_console(pkgd_ep), as_console(auth_ep));
-    start_service(&archive, "shell", &[
+    start_service(&archive, "shell", "", &[
         pool.clone(),
         Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
@@ -264,7 +317,7 @@ fn main(_arg: u64) {
 
 /// Load a core service (the store's installed version once the store is up, else the
 /// ramdisk's) and record it for supervision.
-fn start_service(archive: &prism_tar::Archive, name: &str, grants: &[Grant]) {
+fn start_service(archive: &prism_tar::Archive, name: &str, args: &str, grants: &[Grant]) {
     let rd = archive.find(name).map(|e| e.data);
     let store = SUP.lock().as_ref().unwrap().store;
     let (bytes, from) = match store {
@@ -273,13 +326,14 @@ fn start_service(archive: &prism_tar::Archive, name: &str, grants: &[Grant]) {
     }
     .unwrap_or_else(|| panic!("init: {name} neither in the store nor in the ramdisk"));
     let fb = SUP.lock().as_ref().unwrap().framebuffer;
-    let process = spawn(&bytes, name, &fb, grants).unwrap_or_else(|e| panic!("init: {name}: {e}"));
+    let process = spawn(&bytes, name, args, &fb, grants).unwrap_or_else(|e| panic!("init: {name}: {e}"));
     let exit_ntf = SUP.lock().as_ref().unwrap().exit_ntf;
     let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
     dprintln!("init: {name} started from the {from} (process cap {process})");
     let mut g = SUP.lock();
     g.as_mut().unwrap().services.push(Service {
         name: String::from(name),
+        args: String::from(args),
         process,
         grants: grants.to_vec(),
         current: bytes,
@@ -293,13 +347,13 @@ fn start_service(archive: &prism_tar::Archive, name: &str, grants: &[Grant]) {
 /// Replace a running service with `bytes`. The old binary is kept for rollback until the
 /// trial window passes; `trial` false means this is itself a rollback or crash restart.
 fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Result<String, String> {
-    let (old_process, grants, fb, exit_ntf) = {
+    let (old_process, grants, args, fb, exit_ntf) = {
         let g = SUP.lock();
         let s = g.as_ref().unwrap();
         let svc = s.services.iter().find(|x| x.name == name).ok_or_else(|| alloc::format!("{name}: not a supervised service"))?;
-        (svc.process, svc.grants.clone(), s.framebuffer, s.exit_ntf)
+        (svc.process, svc.grants.clone(), svc.args.clone(), s.framebuffer, s.exit_ntf)
     };
-    let process = spawn(&bytes, name, &fb, &grants)?;
+    let process = spawn(&bytes, name, &args, &fb, &grants)?;
     let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
     let _ = thread::process_destroy(old_process);
     let _ = cap::delete(old_process);
@@ -446,6 +500,88 @@ fn serve(ep: CapSlot) -> ! {
     }
 }
 
+/// Where a node without its secret stands (setup mode).
+#[derive(Clone, Copy, PartialEq)]
+enum State {
+    /// Blank store partitions: create a cluster or join one.
+    Blank,
+    /// An encrypted pool: unlock it with the cluster's key.
+    Locked,
+    /// No PrismOS partitions (live media): install on the disk first.
+    NoDisk,
+}
+
+impl State {
+    fn text(self, blk_ep: CapSlot) -> String {
+        match self {
+            State::Blank => String::from("blank"),
+            State::Locked => String::from("locked"),
+            State::NoDisk => alloc::format!("nodisk {}", install::disk_sectors(blk_ep)),
+        }
+    }
+}
+
+/// Serves `svc::SETUP` from setup mode's webd until casd has the secret (a new cluster's,
+/// a joined one's, the key of a locked pool), and returns it. Everything else waits for
+/// the boot to go on.
+fn setup_mode(ep: CapSlot, fs_ep: CapSlot, blk_ep: CapSlot, archive: &prism_tar::Archive, ramdisk: &[u8], mut state: State) -> Vec<u8> {
+    let mut scratch = [0u8; 256];
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        let mut done = None;
+        let reply = if msg.label() != svc::SETUP || msg.badge() != svc::SETUP_BADGE {
+            ipc::Message::new(1).bytes(b"the node is in setup mode")
+        } else {
+            let n = msg.bytes_at(0, &mut scratch);
+            let line = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
+            let (verb, arg) = line.split_once(' ').unwrap_or((line.as_str(), ""));
+            let arg = arg.trim().as_bytes().to_vec();
+            let r = match (verb, state) {
+                ("state", _) => Ok(state.text(blk_ep)),
+                ("create" | "join", State::Blank) | ("unlock", State::Locked) if arg.len() < 16 => Err(String::from("the key is too short")),
+                ("create" | "join", State::Blank) | ("unlock", State::Locked) => match prism_store::Store(fs_ep).unlock(&arg) {
+                    Ok(()) => {
+                        dprintln!(
+                            "init: {}; the boot goes on",
+                            match verb {
+                                "create" => "a new cluster's secret",
+                                "join" => "the cluster's secret (joining)",
+                                _ => "the pool is unlocked",
+                            }
+                        );
+                        done = Some(arg);
+                        Ok(String::from("ok\n"))
+                    }
+                    Err(e) if e.errno == LOCKED => Err(String::from("that is not this pool's key")),
+                    Err(e) => Err(e.msg),
+                },
+                ("install", State::NoDisk) => install::install(blk_ep, archive, ramdisk).and_then(|t| {
+                    dprintln!("init: {}", t.trim());
+                    // casd looks again: the new partitions are blank.
+                    match prism_store::Store(fs_ep).unlock(&[]) {
+                        Err(e) if e.errno == store::EBLANK => {
+                            state = State::Blank;
+                            Ok(t)
+                        }
+                        Err(e) => Err(alloc::format!("{t}but the store does not see them: {e}")),
+                        Ok(()) => Err(String::from("the store opened without a secret")),
+                    }
+                }),
+                (_, _) => Err(alloc::format!("not now: the node is {}", state.text(blk_ep))),
+            };
+            match r {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            }
+        };
+        if let Some(secret) = done {
+            let _ = reply.reply();
+            return secret;
+        }
+        msg = reply.reply_recv(ep).expect("reply_recv");
+    }
+}
+
 /// Gives fabricd the cluster secret (empty: none, traffic in the clear).
 fn send_fabric_key(ep: CapSlot, key: &[u8]) {
     match ipc::Message::new(fabric::SET_KEY).bytes(key).call(ep) {
@@ -487,7 +623,7 @@ fn fw_cfg_file(name: &str) -> Option<Vec<u8>> {
 }
 
 /// Load an ELF into a new process with the given grants, start its first thread.
-fn spawn(elf_bytes: &[u8], name: &str, fb: &FramebufferInfo, grants: &[Grant]) -> Result<CapSlot, String> {
+fn spawn(elf_bytes: &[u8], name: &str, args: &str, fb: &FramebufferInfo, grants: &[Grant]) -> Result<CapSlot, String> {
     let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{e:?}"))?;
     let pages = elf.page_count();
     let (image, image_va) = mem::alloc_mapped(pages).map_err(|e| alloc::format!("image frames: {e:?}"))?;
@@ -519,17 +655,18 @@ fn spawn(elf_bytes: &[u8], name: &str, fb: &FramebufferInfo, grants: &[Grant]) -
     mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages).map_err(|e| alloc::format!("map stack: {e:?}"))?;
 
     let (info_frame, info_va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("info page: {e:?}"))?;
-    let pi = ProgramInfo {
+    let mut pi = ProgramInfo {
         magic: PROGRAM_INFO_MAGIC,
         framebuffer: *fb,
         ramdisk_len: 0,
         ramdisk_frames: 0,
         memory_pool_frames: 0,
-        args_len: 0,
+        args_len: args.len().min(128) as u32,
         args: [0; 128],
         node_len: 0,
         node: [0; 32],
     };
+    pi.args[..args.len().min(128)].copy_from_slice(&args.as_bytes()[..args.len().min(128)]);
     // SAFETY: fresh writable page large enough for ProgramInfo.
     unsafe { (info_va as *mut ProgramInfo).write(pi) };
     let _ = mem::unmap_from(0, info_va, 1);

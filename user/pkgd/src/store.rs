@@ -164,7 +164,8 @@ pub fn seed_ramdisk(archive: &prism_tar::Archive, build: &str) -> Result<(usize,
     }
     let (mut n, mut bytes) = (0usize, 0u64);
     for en in archive.entries() {
-        if matches!(en.name, "build.txt" | "pkg.conf") || en.data.is_empty() || en.name.starts_with("etc/") {
+        // install/: the installer's template, used from the ramdisk by init only.
+        if matches!(en.name, "build.txt" | "pkg.conf") || en.data.is_empty() || en.name.starts_with("etc/") || en.name.starts_with("install/") {
             continue;
         }
         let kind = kinds.iter().find(|(k, _)| k == en.name).map(|(_, k)| k.as_str()).unwrap_or("program");

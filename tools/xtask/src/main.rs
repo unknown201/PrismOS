@@ -1,8 +1,15 @@
 //! PrismOS build driver.
 //!
 //!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
-//!   cargo xtask run   [--release] [--display] [--kvm]   build, then boot in QEMU
+//!   cargo xtask run   [--release] [--display] [--kvm] [--setup]   build, then boot in QEMU
+//!                     (with a development cluster key; --setup: without, so a blank disk
+//!                     comes up in setup mode)
 //!   cargo xtask test  [--release]      build, boot in QEMU, drive the shell over TCP serial
+//!   cargo xtask media [--release]      build, then the live media: out/media/prismos.iso,
+//!                     prismos-live.img (USB), pxe/ (TFTP)
+//!   cargo xtask live  [--boot iso|usb|pxe] [--keep] [--display]   build the media and boot
+//!                     one in QEMU with a blank disk (out/live-disk.img; --keep: the last one);
+//!                     pxe needs an iPXE binary (IPXE_EFI, or out/ipxe/*.efi)
 //!   cargo xtask deploy [--release] [--node piper|host|all] [--format]   build, flash the VM(s),
 //!                     restart (--format: wipe the store partitions, a new CasFS pool)
 //!   cargo xtask clippy                 clippy for every target
@@ -14,6 +21,7 @@
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
 
 mod image;
+mod media;
 mod publish;
 mod test;
 
@@ -54,6 +62,11 @@ struct Opts {
     node: Option<String>,
     /// `--break <service>`: publish that service built to fail at start (rollback test).
     break_service: Option<String>,
+    /// `run --setup`: no development key, so a node without one shows setup mode.
+    setup: bool,
+    /// `live --boot iso|usb|pxe` and `--keep` (the blank disk of the last run).
+    boot: Option<String>,
+    keep: bool,
     extra: Vec<String>,
 }
 
@@ -67,6 +80,9 @@ fn main() {
         format: false,
         node: None,
         break_service: None,
+        setup: false,
+        boot: None,
+        keep: false,
         extra: Vec::new(),
     };
     let mut args = args.peekable();
@@ -78,6 +94,9 @@ fn main() {
             "--format" => opts.format = true,
             "--node" => opts.node = args.next(),
             "--break" => opts.break_service = args.next(),
+            "--setup" => opts.setup = true,
+            "--boot" => opts.boot = args.next(),
+            "--keep" => opts.keep = true,
             other => opts.extra.push(other.to_string()),
         }
     }
@@ -93,6 +112,15 @@ fn main() {
         "run" => {
             build_all(&root, &out, &opts);
             run_qemu(&root, &out, &opts);
+        }
+        "media" => {
+            build_all(&root, &out, &opts);
+            media::build(&out.join("prism-core"), &out.join("initrd.tar"), &image::ensure_uefi_bootloader(&out), &out);
+        }
+        "live" => {
+            build_all(&root, &out, &opts);
+            media::build(&out.join("prism-core"), &out.join("initrd.tar"), &image::ensure_uefi_bootloader(&out), &out);
+            run_live(&out, &opts);
         }
         "deploy" => {
             build_all(&root, &out, &opts);
@@ -112,7 +140,7 @@ fn main() {
             build_all(&root, &out, &opts);
             let qemu = find_qemu();
             let (code, vars) = find_ovmf(&qemu, &out);
-            let ok = test::run(&qemu, &code, &vars, &out.join("prismos.img"));
+            let ok = test::run(&qemu, &code, &vars, &out.join("prismos.img"), &dev_key(&out));
             println!("xtask: test {}", if ok { "PASSED" } else { "FAILED" });
             if !ok {
                 std::process::exit(1);
@@ -153,7 +181,7 @@ fn main() {
             publish::publish(&root, &out, &build, &bins, &services, &kernel, PACKAGED_MANIFESTS, &NODES[0]);
         }
         _ => {
-            eprintln!("usage: cargo xtask [build|run|test|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--node piper|host|all] [--format]");
+            eprintln!("usage: cargo xtask [build|run|test|media|live|deploy|publish|linux|firmware|cuda|ui|cert|clippy] [--release] [--display] [--kvm] [--setup] [--boot iso|usb|pxe] [--node piper|host|all] [--format]");
             std::process::exit(2);
         }
     }
@@ -405,11 +433,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             }
         }
     }
+    // The installer (setup proposal S6): the ESP template a live boot writes to a disk.
+    let efi = image::ensure_uefi_bootloader(out);
+    let (head, layout) = media::installer_template(&kernel, &efi, out);
+    tar.add_file("install/esp-head", &head);
+    tar.add_file("install/esp-layout", layout.as_bytes());
     let initrd = out.join("initrd.tar");
     fs::write(&initrd, tar.finish()).expect("write initrd");
+    assert!(fs::metadata(&initrd).unwrap().len() <= media::RAMDISK_SLOT, "the ramdisk outgrew the installer's slot");
 
     let img = out.join("prismos.img");
-    let efi = image::ensure_uefi_bootloader(out);
     println!("xtask: building UEFI disk image {}", img.display());
     image::create_uefi_image(&kernel, &initrd, &efi, &img);
     let size = fs::metadata(&img).map(|m| m.len()).unwrap_or(0);
@@ -490,6 +523,11 @@ fn run_qemu(_root: &Path, out: &Path, opts: &Opts) {
         .args(["-serial", "stdio"])
         .args(["-device", "isa-debug-exit,iobase=0xf4,iosize=0x04"])
         .arg("-no-reboot");
+    // The cluster secret a host file gives a VM: a development one, so the image boots
+    // straight up (`--setup`: none, setup mode on a blank disk).
+    if !opts.setup {
+        c.arg("-fw_cfg").arg(format!("name=opt/prism/pool-key,file={}", dev_key(out).display()));
+    }
     if opts.kvm {
         c.args(["-accel", if cfg!(windows) { "whpx" } else { "kvm" }]);
     }
@@ -507,6 +545,96 @@ fn run_qemu(_root: &Path, out: &Path, opts: &Opts) {
         Some(code) if code != 0 => std::process::exit(code),
         _ => {}
     }
+}
+
+/// The development cluster key (`out/dev-pool.key`, made once): what a host file holds.
+pub fn dev_key(out: &Path) -> PathBuf {
+    let p = out.join("dev-pool.key");
+    if !p.is_file() {
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = blake3::Hasher::new();
+        let mut r = std::collections::hash_map::RandomState::new().build_hasher();
+        r.write_u128(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos());
+        h.update(&r.finish().to_le_bytes());
+        h.update(&std::process::id().to_le_bytes());
+        h.update(format!("{:?}", std::time::Instant::now()).as_bytes());
+        let hex: String = h.finalize().as_bytes().iter().map(|b| format!("{b:02x}")).collect();
+        fs::write(&p, format!("{hex}\n")).expect("write out/dev-pool.key");
+    }
+    p
+}
+
+/// Boot a live medium in QEMU with a blank disk (setup mode, *Install to this disk*): how a
+/// VM boots it (Proxmox: the ISO as ide2, `--boot order=virtio0;ide2`, see the setup
+/// proposal Section 11). The setup page is on the node's port 80, here localhost:8090.
+fn run_live(out: &Path, opts: &Opts) {
+    let qemu = find_qemu();
+    let (code, vars) = find_ovmf(&qemu, out);
+    let disk = out.join("live-disk.img");
+    if !opts.keep || !disk.is_file() {
+        let f = fs::File::create(&disk).expect("create out/live-disk.img");
+        f.set_len(8 * 1024 * 1024 * 1024).unwrap();
+    }
+    let media = out.join("media");
+    let boot = opts.boot.as_deref().unwrap_or("iso");
+    let mut c = Command::new(&qemu);
+    c.args(["-machine", "q35", "-m", "1024", "-smp", "2", "-cpu", if opts.kvm { "host" } else { "Nehalem" }])
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,readonly=on,file={}", code.display()))
+        .arg("-drive")
+        .arg(format!("if=pflash,format=raw,file={}", vars.display()))
+        .arg("-drive")
+        .arg(format!("format=raw,file={},if=none,id=disk0", disk.display()))
+        // The disk first: blank, the firmware moves on to the medium; installed, it boots.
+        .args(["-device", "virtio-blk-pci,drive=disk0,bootindex=1"]);
+    let mut netdev = String::from("user,id=net0,hostfwd=tcp::8090-:80");
+    match boot {
+        "iso" => {
+            c.arg("-drive").arg(format!("file={},media=cdrom,if=none,id=cd0", media.join("prismos.iso").display()));
+            c.args(["-device", "ide-cd,drive=cd0,bootindex=2"]);
+        }
+        "usb" => {
+            c.args(["-device", "qemu-xhci"]);
+            c.arg("-drive").arg(format!("format=raw,file={},if=none,id=stick", media.join("prismos-live.img").display()));
+            c.args(["-device", "usb-storage,drive=stick,bootindex=2"]);
+        }
+        "pxe" => {
+            // QEMU's OVMF has no PXE driver: iPXE, from a small FAT stick QEMU makes of a
+            // folder, is the network boot program, as on a LAN whose DHCP hands out ipxe.efi.
+            let ipxe = env::var("IPXE_EFI").map(PathBuf::from).ok().or_else(|| {
+                fs::read_dir(out.join("ipxe")).ok()?.flatten().map(|e| e.path()).find(|p| p.extension().is_some_and(|x| x == "efi"))
+            });
+            let Some(ipxe) = ipxe else {
+                eprintln!("xtask: --boot pxe needs iPXE: set IPXE_EFI to an ipxe.efi (Debian: the ipxe package's /usr/lib/ipxe/ipxe.efi) or put one in out/ipxe/");
+                std::process::exit(2);
+            };
+            let stick = out.join("ipxe-stick").join("EFI").join("BOOT");
+            fs::create_dir_all(&stick).unwrap();
+            fs::copy(&ipxe, stick.join("BOOTX64.EFI")).expect("copy iPXE");
+            c.args(["-device", "qemu-xhci"]);
+            c.arg("-drive").arg(format!("if=none,id=stick,driver=vvfat,dir={},rw=off", out.join("ipxe-stick").display()));
+            c.args(["-device", "usb-storage,drive=stick,bootindex=2"]);
+            netdev.push_str(&format!(",tftp={},bootfile=boot.ipxe", media.join("pxe").display()));
+        }
+        other => {
+            eprintln!("xtask: --boot iso|usb|pxe, not {other}");
+            std::process::exit(2);
+        }
+    }
+    c.arg("-netdev").arg(netdev);
+    c.args(["-device", "virtio-net-pci,netdev=net0"]);
+    c.args(["-serial", "stdio", "-no-reboot"]);
+    if opts.kvm {
+        c.args(["-accel", if cfg!(windows) { "whpx" } else { "kvm" }]);
+    }
+    if !opts.display {
+        c.args(["-display", "none"]);
+    }
+    for e in &opts.extra {
+        c.arg(e);
+    }
+    println!("xtask: {}", shell_words(&c));
+    let _ = c.status().expect("launch qemu");
 }
 
 fn shell_words(c: &Command) -> String {

@@ -17,10 +17,14 @@
 
 extern crate alloc;
 
+mod acme;
 mod certs;
 mod entropy;
 mod http;
+mod https;
+mod json;
 mod ops;
+mod setup;
 mod tls;
 
 use alloc::collections::VecDeque;
@@ -210,9 +214,14 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net
 
 fn main(_arg: u64) {
     let instance = sys::uptime_ms().max(1);
+    // Started by init for a node without its secret (setup mode), or by procd as the
+    // machine's interface.
+    setup::init();
     let ntf = ipc::notification_create().expect("webd notification");
     SHARED.lock().net_ntf = ntf;
     thread::spawn(net_thread, ntf as u64).expect("network thread");
+    // Certificates by ACME, and their renewal (setup proposal Section 10).
+    acme::init(!setup::active());
 
     let ep = slots::ARG0;
     let mut scratch = [0u8; console::MAX_BYTES];
@@ -436,12 +445,19 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
 
 extern "C" fn net_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
-    let mut listener = listen(ntf, PORT);
-    let (mut tls_cfg, mut tls_print) = tls_config();
+    // Setup mode: the node's own address, plain HTTP, the setup page only.
+    let setup = setup::active();
+    let port = if setup { setup::PORT } else { PORT };
+    let mut listener = listen(ntf, port);
+    let (mut tls_cfg, mut tls_print) = if setup { (None, [0; 32]) } else { tls_config() };
     let mut tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
-    SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
+    if setup {
+        setup::banner();
+    } else {
+        SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
+    }
     let mut looked = sys::uptime_ms();
-    if tls_listener.is_none() {
+    if tls_listener.is_none() && !setup {
         dprintln!("webd: no certificate (cargo xtask cert); HTTPS is off");
     }
     SHARED.lock().https = tls_listener.is_some();
@@ -485,7 +501,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             for c in conns.iter_mut() {
                 *c = None;
             }
-            listener = listen(ntf, PORT);
+            listener = listen(ntf, port);
             if tls_listener.is_some() {
                 tls_listener = Some(listen(ntf, TLS_PORT));
             }
@@ -493,7 +509,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
 
         // The cluster's name and certificate (S2): a new one is served from the next
         // connection on.
-        if now >= looked + 10_000 {
+        if !setup && now >= looked + 10_000 {
             looked = now;
             SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
             if let Some((cfg, print)) = certs::current()
@@ -516,7 +532,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         }
 
         // Programs that finished (procd signalled, or once a second).
-        if bits & (BIT_EXIT | BIT_TIMER) != 0 {
+        if !setup && bits & (BIT_EXIT | BIT_TIMER) != 0 {
             ops::check_exits();
         }
 
@@ -840,12 +856,36 @@ fn setup_step(c: &mut Conn, step: &str, body: &str) {
     c.close_after_flush = true;
     let (code, rest) = body.split_once('\n').unwrap_or((body, ""));
     let code = code.trim();
+    if let Some(r) = setup::step(step, code, rest) {
+        return match r {
+            Ok(t) => c.tx.extend_from_slice(&http::response("200 OK", "text/plain; charset=utf-8", t.as_bytes())),
+            Err(e) => c.respond(if e.contains("code") { "403 Forbidden" } else { "400 Bad Request" }, &e),
+        };
+    }
     let r = match step {
         "check" => cluster_call(&alloc::format!("setup-check {code}")),
         "name" => cluster_call(&alloc::format!("setup-name {code} {}", rest.trim())),
         "local" => cluster_call(&alloc::format!("setup-local {code}")),
-        "finish" => cluster_call(&alloc::format!("setup-finish {code}")).map(|invite| alloc::format!("{}\n{}", invite.trim(), SHARED.lock().cluster)),
+        "finish" => cluster_call(&alloc::format!("setup-finish {code}")).map(|invite| alloc::format!("{}\n{}\n{}", invite.trim(), SHARED.lock().cluster, setup::interface_address())),
         "own" => setup_own(code, rest),
+        "acme" => setup_acme(code, rest),
+        "acme-status" => cluster_call(&alloc::format!("setup-check {code}")).and_then(|_| {
+            let (text, new) = acme::status();
+            if new {
+                cluster_call(&alloc::format!("setup-acme {code}"))?;
+            }
+            Ok(text)
+        }),
+        "acme-terms" => cluster_call(&alloc::format!("setup-check {code}")).map(|_| {
+            let get = |k: &str| rest.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, v)| String::from(v.trim()))).unwrap_or_default();
+            let ca = http::unb64url(&get("ca")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+            acme::lookup_terms(&get("directory"), &ca);
+            String::from("looking")
+        }),
+        "acme-continue" => cluster_call(&alloc::format!("setup-check {code}")).map(|_| {
+            acme::go_on();
+            String::from("continuing")
+        }),
         _ => return c.respond("404 Not Found", "no such setup step"),
     };
     match r {
@@ -856,6 +896,42 @@ fn setup_step(c: &mut Conn, step: &str, body: &str) {
         }
         Err(e) => c.respond(if e.contains("code") || e.contains("setup") { "403 Forbidden" } else { "400 Bad Request" }, &e),
     }
+}
+
+/// A certificate by ACME (Section 10): the page's settings, `key = value` lines: the
+/// directory, a CA to trust for it (base64 PEM, for test CAs), the e-mail address, the DNS
+/// provider and its token, and `agree = 1` (the person agreed to the CA's terms).
+fn setup_acme(code: &str, rest: &str) -> Result<String, String> {
+    cluster_call(&alloc::format!("setup-check {code}"))?;
+    let name = certs::cluster_name().ok_or("name the cluster first")?;
+    let get = |k: &str| rest.lines().find_map(|l| l.split_once('=').filter(|(a, _)| a.trim() == k).map(|(_, v)| String::from(v.trim()))).unwrap_or_default();
+    if get("agree") != "1" {
+        return Err(String::from("agree to the CA's terms first"));
+    }
+    let directory = get("directory");
+    if !directory.starts_with("https://") {
+        return Err(String::from("the CA's directory is an https:// URL"));
+    }
+    let provider = get("provider");
+    match provider.as_str() {
+        "cloudflare" if get("token").is_empty() => return Err(String::from("Cloudflare needs an API token (Zone: DNS: Edit, Zone: Read)")),
+        "cloudflare" | "manual" | "challtestsrv" => {}
+        _ => return Err(String::from("choose how the DNS record is set")),
+    }
+    let ca = http::unb64url(&get("ca")).map(|b| String::from_utf8_lossy(&b).into_owned()).unwrap_or_default();
+    let mut s = acme::Settings::load().unwrap_or_default();
+    if s.directory != directory {
+        // Another CA: another account.
+        s.account.clear();
+    }
+    s.directory = directory.clone();
+    s.ca = ca;
+    s.email = get("email");
+    s.provider = provider;
+    s.token = get("token");
+    s.save()?;
+    acme::start()?;
+    Ok(alloc::format!("asking {directory} for a certificate for {name}\n"))
 }
 
 /// The owner's certificate: the chain and key as PEM (certbot's fullchain.pem and
@@ -1014,7 +1090,18 @@ fn passkey_login(c: &mut Conn, req: &http::Request, body: &str) {
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
 fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
-    c.who = who_is(req.cookie.as_deref());
+    // Setup mode serves the setup page and nothing else (no one can log in yet).
+    if setup::active() && !(path == "/setup" || path.starts_with("/setup/") || path == "/ca.crt") {
+        c.close_after_flush = true;
+        if path == "/" {
+            c.tx.extend_from_slice(&http::response_with("302 Found", "text/plain", "Location: /setup\r\n", b"/setup\n"));
+        } else {
+            c.respond("404 Not Found", "this node is in setup: open /setup");
+        }
+        return;
+    }
+    // No one logs in before setup (and authd has not started).
+    c.who = if setup::active() { None } else { who_is(req.cookie.as_deref()) };
     set_caller(&c.who);
     let authed = c.who.is_some();
     match (req.method.as_str(), path) {
@@ -1285,7 +1372,8 @@ fn pump_download(c: &mut Conn) {
 /// A file of the `ui` package (an installed package wins over the ramdisk), cached.
 fn cached_file<'a>(files: &'a mut Vec<(String, Option<Vec<u8>>)>, name: &str) -> Option<&'a [u8]> {
     if !files.iter().any(|(n, _)| n == name) {
-        let data = ops::package_file(name).or_else(|| ramdisk_file(name));
+        // In setup mode the store has nothing yet (and may not be open).
+        let data = if setup::active() { None } else { ops::package_file(name) }.or_else(|| ramdisk_file(name));
         files.push((String::from(name), data));
     }
     files.iter().find(|(n, _)| n == name).and_then(|(_, d)| d.as_deref())

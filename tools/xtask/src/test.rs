@@ -22,7 +22,7 @@ const CASES: &[Case] = &[
     Case { command: "fault", expect: "thread killed" },
 ];
 
-pub fn run(qemu: &Path, code: &Path, vars: &Path, img: &Path) -> bool {
+pub fn run(qemu: &Path, code: &Path, vars: &Path, img: &Path, key: &Path) -> bool {
     let mut c = Command::new(qemu);
     c.args(["-machine", "q35", "-m", "512", "-smp", "2", "-cpu", "Nehalem"])
         .arg("-drive")
@@ -34,6 +34,9 @@ pub fn run(qemu: &Path, code: &Path, vars: &Path, img: &Path) -> bool {
         .args(["-device", "virtio-blk-pci,drive=disk0"])
         .args(["-netdev", "user,id=net0"])
         .args(["-device", "virtio-net-pci,netdev=net0"])
+        // The development cluster key, as a VM's host file.
+        .arg("-fw_cfg")
+        .arg(format!("name=opt/prism/pool-key,file={}", key.display()))
         .arg("-serial")
         .arg(format!("tcp:127.0.0.1:{PORT},server,nowait"))
         .args(["-display", "none", "-no-reboot"])

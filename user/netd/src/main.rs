@@ -32,9 +32,9 @@ use prism_abi::{CapSlot, Rights, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
-use smoltcp::socket::{dhcpv4, tcp, udp};
+use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
 
 prism_rt::entry!(main);
@@ -173,6 +173,11 @@ struct Net {
     announce: u8,
     /// Its TCP connections and listeners; a handle is an index here.
     tcp: Vec<Option<TcpConn>>,
+    /// Name lookups (ACME, the CA's and the DNS provider's APIs): a DNS socket once DHCP
+    /// named servers, and the queries in flight by the id callers hold.
+    dns: Option<SocketHandle>,
+    dns_queries: Vec<(u64, dns::QueryHandle)>,
+    next_query: u64,
 }
 
 impl Net {
@@ -183,7 +188,57 @@ impl Net {
         let iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[] }, now());
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = dhcp.then(|| sockets.add(dhcpv4::Socket::new()));
-        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new() }
+        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
+    }
+
+    /// The DNS servers of this network (from its DHCP lease).
+    fn set_dns(&mut self, servers: &[Ipv4Address]) {
+        if servers.is_empty() {
+            return;
+        }
+        let addrs: Vec<IpAddress> = servers.iter().map(|s| IpAddress::Ipv4(*s)).collect();
+        match self.dns {
+            Some(h) => self.sockets.get_mut::<dns::Socket>(h).update_servers(&addrs),
+            None => self.dns = Some(self.sockets.add(dns::Socket::new(&addrs, (0..4).map(|_| None).collect::<Vec<_>>()))),
+        }
+    }
+
+    /// Starts looking `name` up: a query id, or Err(2) without a DNS server.
+    fn dns_query(&mut self, name: &str) -> Result<u64, u64> {
+        let h = self.dns.ok_or(2u64)?;
+        let Net { iface, sockets, dns_queries, next_query, .. } = self;
+        let sock = sockets.get_mut::<dns::Socket>(h);
+        // Four at a time: the oldest unanswered goes.
+        if dns_queries.len() >= 4 {
+            let (_, q) = dns_queries.remove(0);
+            sock.cancel_query(q);
+        }
+        let q = sock.start_query(iface.context(), name, DnsQueryType::A).map_err(|_| 1u64)?;
+        *next_query += 1;
+        dns_queries.push((*next_query, q));
+        Ok(*next_query)
+    }
+
+    /// A query's answer: Ok(addresses), Err(11) pending, Err(1) none.
+    fn dns_result(&mut self, id: u64) -> Result<Vec<u32>, u64> {
+        let h = self.dns.ok_or(1u64)?;
+        let i = self.dns_queries.iter().position(|(q, _)| *q == id).ok_or(1u64)?;
+        let q = self.dns_queries[i].1;
+        match self.sockets.get_mut::<dns::Socket>(h).get_query_result(q) {
+            Ok(addrs) => {
+                self.dns_queries.remove(i);
+                Ok(addrs.iter().filter_map(|a| match a {
+                    IpAddress::Ipv4(v) => Some(u32::from_be_bytes(v.octets())),
+                    #[allow(unreachable_patterns)]
+                    _ => None,
+                }).collect())
+            }
+            Err(dns::GetQueryResultError::Pending) => Err(11),
+            Err(_) => {
+                self.dns_queries.remove(i);
+                Err(1)
+            }
+        }
     }
 
     fn set_address(&mut self, addr: Ipv4Cidr, gateway: Option<Ipv4Address>) {
@@ -204,13 +259,14 @@ impl Net {
     fn lease(&mut self, who: &str) {
         if let Some(h) = self.dhcp {
             let ev = match self.sockets.get_mut::<dhcpv4::Socket>(h).poll() {
-                Some(dhcpv4::Event::Configured(c)) => Some(Some((c.address, c.router))),
+                Some(dhcpv4::Event::Configured(c)) => Some(Some((c.address, c.router, c.dns_servers.iter().copied().collect::<Vec<Ipv4Address>>()))),
                 Some(dhcpv4::Event::Deconfigured) => Some(None),
                 None => None,
             };
             match ev {
-                Some(Some((address, router))) => {
+                Some(Some((address, router, servers))) => {
                     self.set_address(address, router);
+                    self.set_dns(&servers);
                     dprintln!("netd: {who}: dhcp lease {address} via {router:?}");
                 }
                 Some(None) => dprintln!("netd: {who}: dhcp lease lost"),
@@ -1014,6 +1070,41 @@ fn serve(ep: CapSlot) -> ! {
                 match d {
                     Some(d) => ipc::Message::new(0).word(d.src_ip as u64).word(d.src_port as u64).bytes(&d.data),
                     None => ipc::Message::new(0).word(0).word(0).bytes(&[]),
+                }
+            }
+            net::DNS_QUERY => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let name = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
+                let r = {
+                    let mut st = STACK.lock();
+                    let Stack { node, vifs, .. } = &mut *st;
+                    match net_of(node, vifs, my_net) {
+                        Some(net) if !name.is_empty() => net.dns_query(&name),
+                        _ => Err(2),
+                    }
+                };
+                kick();
+                match r {
+                    Ok(id) => ipc::Message::new(0).word(id),
+                    Err(e) => ipc::Message::new(e),
+                }
+            }
+            net::DNS_RESULT => {
+                let id = msg.word(0);
+                let r = {
+                    let mut st = STACK.lock();
+                    let Stack { node, vifs, .. } = &mut *st;
+                    net_of(node, vifs, my_net).map_or(Err(1), |net| net.dns_result(id))
+                };
+                match r {
+                    Ok(addrs) => {
+                        let mut m = ipc::Message::new(0).word(addrs.len() as u64);
+                        for a in addrs.iter().take(8) {
+                            m = m.word(*a as u64);
+                        }
+                        m
+                    }
+                    Err(e) => ipc::Message::new(e),
                 }
             }
             net::TCP_CONNECT => {

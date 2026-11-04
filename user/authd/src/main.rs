@@ -899,6 +899,7 @@ fn cluster_status(st: &State) -> String {
     let mode = match c.mode.as_str() {
         "own" => "your own certificate",
         "local" => "the local CA's certificate (devices trust /ca.crt)",
+        "acme" => "an ACME CA's certificate (Let's Encrypt or yours), renewed by the cluster",
         _ => "the build's certificate (no cluster certificate yet)",
     };
     let setup = match &st.setup {
@@ -941,13 +942,16 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
                 Ok(cluster_status(&st))
             }
             ("name", [n]) => set_name(&mut st, n),
-            ("local" | "own", []) => {
+            ("local" | "own" | "acme", []) => {
                 let mut c = load_cluster().unwrap_or_default();
                 if c.name.is_empty() {
                     return Err(String::from("name the cluster first"));
                 }
                 let t = if step == "local" {
                     make_local(&mut st, &c.name.clone())?
+                } else if step == "acme" {
+                    audit_line(&mut st, "cluster", "system", &alloc::format!("ACME certificate for {}", c.name));
+                    String::from("the interface now serves the CA's certificate; the cluster renews it\n")
                 } else {
                     audit_line(&mut st, "cluster", "system", &alloc::format!("own certificate for {}", c.name));
                     String::from("the interface now serves your certificate\n")

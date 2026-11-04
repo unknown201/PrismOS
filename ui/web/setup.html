@@ -19,6 +19,8 @@
   .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin: 8px 0; }
   input, textarea { background: #0b0f14; color: var(--fg); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; font: inherit; }
   input[type=text] { min-width: 240px; flex: 1; }
+  select { background: #0b0f14; color: var(--fg); border: 1px solid var(--line); border-radius: 5px; padding: 6px 8px; font: inherit; }
+  hr { border: none; border-top: 1px solid var(--line); margin: 14px 0; }
   textarea { width: 100%; min-height: 110px; font: 12px ui-monospace, Consolas, monospace; }
   button { background: #1f2a38; color: var(--fg); border: 1px solid var(--line); border-radius: 5px; padding: 6px 12px; cursor: pointer; font: inherit; }
   button:hover { border-color: var(--accent); }
@@ -32,12 +34,38 @@
 <body>
 <main>
   <h1>Prism<span>OS</span> setup</h1>
-  <p class="muted">Gives the cluster its name and certificate, and an invite for the admin's passkey. Every step needs the setup code a console printed (<code>cluster setup</code>, valid ten minutes).</p>
+  <p class="muted">Sets up the node (on a new one: install, create or join a cluster, unlock), then gives the cluster its name and certificate, and an invite for the admin's passkey. Every step needs the setup code the console shows (a new node prints it at boot; on a running cluster, <code>cluster setup</code>, valid ten minutes).</p>
 
   <section id="s-code">
     <h2>1. Setup code</h2>
     <div class="row"><input type="text" id="code" placeholder="the code from the console" autocomplete="off"><button id="b-code">Continue</button></div>
     <div class="out" id="o-code"></div>
+  </section>
+
+  <section id="s-node" hidden>
+    <h2>This node</h2>
+    <p class="muted" id="node-state"></p>
+    <div id="n-install" hidden>
+      <p>This disk holds no PrismOS (<span id="disk-size"></span>). Installing writes a partition table, the boot partition and an empty store to it: <b>everything on the disk is lost</b>. The node keeps running from this boot medium; afterwards it boots from the disk.</p>
+      <div class="row"><button id="b-install">Install to this disk</button></div>
+    </div>
+    <div id="n-blank" hidden>
+      <p><b>A new cluster</b>: the node makes the cluster's key (its randomness and this browser's) and shows it once as the <b>join key</b>. Then the cluster gets its name, certificate and admin.</p>
+      <div class="row"><button id="b-create">Create a new cluster</button></div>
+      <p><b>Join a cluster</b>: paste the join key of the cluster this node belongs to (or a host file's key).</p>
+      <div class="row"><input type="text" id="join-key" placeholder="XXXX-XXXX-..." autocomplete="off"><button id="b-join">Join</button></div>
+    </div>
+    <div id="n-locked" hidden>
+      <p>This node's store is encrypted and the host gave no key. The cluster's join key unlocks it.</p>
+      <div class="row"><input type="text" id="unlock-key" placeholder="the join key" autocomplete="off"><button id="b-unlock">Unlock</button></div>
+    </div>
+    <div id="n-key" hidden>
+      <p><b>The join key</b>: it is the cluster's secret, shown only now. It unlocks this node after a reboot, joins other nodes, and is the way back if every admin passkey is lost. Write it down or keep it in a password manager.</p>
+      <div class="out ok" id="key"></div>
+      <label class="row"><input type="checkbox" id="saved"> I saved the join key</label>
+      <div class="row"><button id="b-saved">Continue</button></div>
+    </div>
+    <div class="out" id="o-node"></div>
   </section>
 
   <section id="s-name" class="off">
@@ -49,6 +77,23 @@
 
   <section id="s-cert" class="off">
     <h2>3. The certificate</h2>
+    <p><b>Let's Encrypt</b> (or another ACME CA): the cluster asks for the certificate and renews it before it expires. The CA checks a DNS TXT record, so the name must be in a DNS zone you control (the interface itself may stay on your LAN).</p>
+    <div class="row"><select id="ca">
+      <option value="https://acme-v02.api.letsencrypt.org/directory">Let's Encrypt</option>
+      <option value="https://acme-staging-v02.api.letsencrypt.org/directory">Let's Encrypt staging (test certificates, not trusted)</option>
+      <option value="other">another ACME CA</option>
+    </select><input type="text" id="dir" placeholder="its directory URL (https://...)" hidden></div>
+    <div class="row" id="ca-row" hidden><span class="muted">A CA certificate to trust for it (test CAs only):</span><input type="file" id="f-ca" accept=".pem,.crt"></div>
+    <div class="row"><input type="text" id="email" placeholder="e-mail for the CA's notices (optional)" autocomplete="email"></div>
+    <div class="row"><select id="dns">
+      <option value="cloudflare">The DNS is at Cloudflare (renews by itself)</option>
+      <option value="manual">I add the TXT record by hand (and again at each renewal)</option>
+      <option value="challtestsrv">Pebble's test DNS (challtestsrv)</option>
+    </select><input type="text" id="token" placeholder="Cloudflare API token (Zone: DNS: Edit, Zone: Read)" autocomplete="off"></div>
+    <label class="row"><input type="checkbox" id="agree"> I agree to the CA's terms: <a id="terms" href="https://letsencrypt.org/repository/" target="_blank" rel="noopener">the subscriber agreement</a></label>
+    <div class="row"><button id="b-acme">Get a certificate</button></div>
+    <div class="row" id="txt-row" hidden><span class="out" id="txt"></span><button id="b-continue">The record is there: continue</button></div>
+    <hr>
     <p><b>Your own</b>: certbot's <code>fullchain.pem</code> and <code>privkey.pem</code> (a wildcard such as <code>*.example.com</code>, or one for this name). Pick both files, or paste them below.</p>
     <div class="row"><input type="file" id="f-chain" accept=".pem,.crt,.cer"><input type="file" id="f-key" accept=".pem,.key"></div>
     <textarea id="pem" placeholder="-----BEGIN CERTIFICATE----- ... -----BEGIN PRIVATE KEY----- ..."></textarea>
@@ -80,23 +125,102 @@ function step(path, body, out) {
     }));
 }
 const open = (id) => $(id).classList.remove("off");
-$("b-code").onclick = () => step("check", "", "o-code").then(() => { open("s-name"); open("s-cert"); }).catch(() => {});
+const named = () => step("check", "", "o-code").then(() => { open("s-name"); open("s-cert"); terms(); });
+// A node in setup mode (no cluster secret yet) says where it stands; the cluster's own
+// interface does not know the step and goes straight to the name.
+function node() {
+  return fetch("/setup/node", { method: "POST", body: $("code").value.trim() + "\n" }).then((r) => r.text().then((t) => {
+    if (r.status === 404) return named();
+    $("o-code").className = "out " + (r.ok ? "ok" : "bad");
+    $("o-code").textContent = r.ok ? "code accepted" : t.trim();
+    if (!r.ok) return;
+    const state = (t.match(/^state: (\w+)(?: (\d+))?/m) || []);
+    $("s-node").hidden = false;
+    for (const id of ["n-install", "n-blank", "n-locked"]) $(id).hidden = true;
+    const say = { blank: "Its disk is ready and empty: create a cluster, or join one.", locked: "Its store is locked.", nodisk: "It runs from its boot medium.", ready: "It is set up." };
+    $("node-state").textContent = say[state[1]] || t.trim();
+    if (state[1] === "nodisk") {
+      $("disk-size").textContent = +state[2] ? (state[2] / 2097152).toFixed(1) + " GiB" : "no disk found";
+      $("n-install").hidden = !+state[2];
+    }
+    if (state[1] === "blank") $("n-blank").hidden = false;
+    if (state[1] === "locked") $("n-locked").hidden = false;
+  }));
+}
+$("b-code").onclick = () => node().catch(() => {});
+$("b-install").onclick = () => step("install", "", "o-node").then(node).catch(() => {});
+$("b-create").onclick = () => {
+  const r = crypto.getRandomValues(new Uint8Array(32));
+  step("create", Array.from(r, (b) => b.toString(16).padStart(2, "0")).join(""), "o-node").then((t) => {
+    const key = (t.match(/^key: (\S+)/m) || [])[1];
+    const code = (t.match(/^code: (\S+)/m) || [])[1];
+    $("n-blank").hidden = true;
+    $("n-key").hidden = false;
+    $("key").textContent = key;
+    $("o-node").textContent = code ? "" : t.replace(/^key: .*\n/m, "").replace(/^code: .*\n/m, "").trim();
+    $("b-saved").onclick = () => {
+      if (!$("saved").checked) { $("o-node").className = "out bad"; $("o-node").textContent = "save the join key first"; return; }
+      $("n-key").hidden = true;
+      $("o-node").className = "out ok";
+      $("o-node").textContent = "the node is a cluster of one; now its name and certificate";
+      if (code) { $("code").value = code; named().catch(() => {}); }
+    };
+  }).catch(() => {});
+};
+$("b-join").onclick = () => step("join", $("join-key").value.trim(), "o-node").then(() => { $("n-blank").hidden = true; }).catch(() => {});
+$("b-unlock").onclick = () => step("unlock", $("unlock-key").value.trim(), "o-node").then(() => { $("n-locked").hidden = true; }).catch(() => {});
 $("b-name").onclick = () => step("name", $("name").value.trim(), "o-name").catch(() => {});
 const read = (f) => (f ? f.text() : Promise.resolve(""));
 $("b-own").onclick = () => Promise.all([read($("f-chain").files[0]), read($("f-key").files[0])])
   .then(([chain, key]) => step("own", (chain + "\n" + key + "\n" + $("pem").value).trim(), "o-cert"))
   .then(() => { mode = "own"; open("s-finish"); }).catch(() => {});
 $("b-local").onclick = () => step("local", "", "o-cert").then(() => { mode = "local"; open("s-finish"); }).catch(() => {});
+const hints = { cloudflare: "Cloudflare API token (Zone: DNS: Edit, Zone: Read)", manual: "(nothing needed)", challtestsrv: "its management URL, http://host:8055" };
+$("dns").onchange = () => { $("token").placeholder = hints[$("dns").value]; };
+// The CA's own terms link, from its directory (fetched by the node).
+function terms() {
+  const dir = $("ca").value === "other" ? $("dir").value.trim() : $("ca").value;
+  if (!dir.startsWith("https://")) return;
+  read($("f-ca").files[0]).then((ca) => fetch("/setup/acme-terms", { method: "POST", body: $("code").value.trim() + "\ndirectory=" + dir + "\nca=" + (ca ? btoa(ca) : "") }))
+    .then(() => setTimeout(() => fetch("/setup/acme-status", { method: "POST", body: $("code").value.trim() + "\n" }).then((r) => r.text()).then((t) => {
+      const m = t.match(/^terms: (\S+)/m);
+      if (m) { $("terms").href = m[1]; $("terms").textContent = m[1]; }
+    }), 3000)).catch(() => {});
+}
+$("ca").onchange = () => { const other = $("ca").value === "other"; $("dir").hidden = !other; $("ca-row").hidden = !other; terms(); };
+$("dir").onchange = terms;
+let polling = null;
+function poll() {
+  fetch("/setup/acme-status", { method: "POST", body: $("code").value.trim() + "\n" }).then((r) => r.text()).then((t) => {
+    const out = $("o-cert");
+    const state = (t.match(/^state: (\w+)/m) || [])[1] || "";
+    const txt = t.match(/^txt: (\S+) (\S+)/m);
+    $("txt-row").hidden = !txt;
+    if (txt) $("txt").textContent = "TXT " + txt[1] + "  " + txt[2];
+    out.className = "out " + (state === "failed" ? "bad" : state === "done" ? "ok" : "");
+    out.textContent = t.replace(/^state: .*\n/, "").replace(/^txt: .*\n/m, "").trim();
+    if (state === "done") { clearInterval(polling); polling = null; mode = "acme"; open("s-finish"); }
+    if (state === "failed" || state === "idle") { clearInterval(polling); polling = null; }
+  }).catch(() => {});
+}
+$("b-acme").onclick = () => read($("f-ca").files[0]).then((ca) => {
+  const dir = $("ca").value === "other" ? $("dir").value.trim() : $("ca").value;
+  const body = ["directory=" + dir, "ca=" + (ca ? btoa(ca) : ""), "email=" + $("email").value.trim(), "provider=" + $("dns").value,
+    "token=" + $("token").value.trim(), "agree=" + ($("agree").checked ? "1" : "0")].join("\n");
+  return step("acme", body, "o-cert");
+}).then(() => { if (!polling) polling = setInterval(poll, 2000); }).catch(() => {});
+$("b-continue").onclick = () => fetch("/setup/acme-continue", { method: "POST", body: $("code").value.trim() + "\n" }).then(() => { $("txt-row").hidden = true; });
 $("b-finish").onclick = () => step("finish", "", "o-finish").then((t) => {
-  const [invite, name] = t.trim().split("\n");
+  const [invite, name, addr] = t.trim().split("\n");
   const link = "https://" + name + "/#invite=" + invite;
   const out = $("o-finish");
   out.className = "out ok";
   out.textContent = "";
   const lines = [
     "Setup done. Next:",
-    "1. Point " + name + " at this interface's address (" + location.hostname + ") in your DNS" + (name.endsWith(".local") ? " (or a hosts file)" : "") + ".",
+    "1. Point " + name + " at the interface's address (" + (addr || location.hostname) + ") in your DNS" + (name.endsWith(".local") ? " (or a hosts file)" : "") + ".",
   ];
+  if (mode === "acme") lines.push("The cluster renews the certificate by itself (Cloudflare) or asks you again (by hand).");
   if (mode === "local") lines.push("2. Trust the cluster's CA on each device: download https://" + name + "/ca.crt (or http://" + location.host + "/ca.crt now).");
   lines.push((mode === "local" ? "3" : "2") + ". Open the invite (once, within a day) and enroll the admin's passkey:");
   out.append(lines.join("\n") + "\n");

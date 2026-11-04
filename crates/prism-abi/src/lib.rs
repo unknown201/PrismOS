@@ -566,6 +566,13 @@ pub mod net {
     /// Request (badge 0): data[0] = the principal it is for (0 = the machine). Reply label 0:
     /// cap = an outbound-only endpoint.
     pub const OUTBOUND_CAP: u64 = 30;
+    /// Look a name up (an A record) with the DNS servers the caller's network got from DHCP:
+    /// bytes = the name. Reply label 0: data[0] = a query id; label 2: no DNS server known.
+    pub const DNS_QUERY: u64 = 37;
+    /// Request: data[0] = the query id. Reply label 0: data[0] = addresses, the IPv4
+    /// addresses from data[1]; label 11: not answered yet (ask again); label 1: no such name
+    /// (or no answer).
+    pub const DNS_RESULT: u64 = 38;
     /// Request (badge 0): data[0] = MAC (low 48 bits), data[1] = mode (VIF_DHCP or
     /// VIF_STATIC), data[2] = ipv4, data[3] = prefix length, data[4] = gateway (for DHCP,
     /// when non-zero: the address to answer at until the lease arrives), bytes from
@@ -688,6 +695,17 @@ pub mod svc {
     pub const LIST: u64 = 2;
     /// Reboot this node (after a kernel update). No reply.
     pub const REBOOT: u64 = 3;
+    /// The node's setup (setup proposal S3, S6), from the webd init starts in setup mode
+    /// while the node has no cluster secret: bytes = `state` (reply `blank`, `locked`,
+    /// `nodisk <sectors>` or `ready`), `create <key>`, `join <key>` (a blank pool is
+    /// formatted encrypted with the key), `unlock <key>` (an encrypted pool), `install` (a
+    /// partition table, the ESP and a blank pool on a disk without them). Accepted only
+    /// with [`SETUP_BADGE`] and only until the node is set up. Reply label 0 bytes = text;
+    /// 1 bytes = error.
+    pub const SETUP: u64 = 4;
+    /// The badge on the svc capability of setup mode's webd (a person's badges never have
+    /// this principal).
+    pub const SETUP_BADGE: u64 = 0xFFFF_FFF0_0000_0000;
     pub const ROLLBACK_MS: u64 = 5000;
 }
 
@@ -715,6 +733,8 @@ pub mod blk {
     /// Everything written before is on stable storage when the reply comes (virtio-blk
     /// FLUSH when the device offers it). Reply 0 ok.
     pub const FLUSH: u64 = 6;
+    /// Read the partition table again (after an install). Reply as [`INFO`].
+    pub const RESCAN: u64 = 7;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
@@ -724,6 +744,8 @@ pub mod blk {
     pub const PART_ESP: u64 = 1;
     /// The CasFS chunk partition (`prism-data`, `casd`).
     pub const PART_DATA: u64 = 2;
+    /// The whole disk, LBAs from its start (unbadged capabilities only: init's installer).
+    pub const PART_DISK: u64 = 3;
     /// Badge bit marking a partition-restricted capability; bit `p` allows partition `p`.
     pub const BADGE_PARTS: u64 = 1 << 63;
 
@@ -866,9 +888,13 @@ pub mod store {
     pub const SNAP_RESTORE: u64 = 5;
     /// The secret of an encrypted pool: bytes = the secret (empty = none). init sends it as
     /// casd's first message (from the host's fw_cfg `opt/prism/pool-key`); `store unlock`
-    /// sends it by hand. A blank pool is formatted encrypted when the first message carries
-    /// a secret. Reply 0 = serving; 13 = still locked (wrong secret).
+    /// sends it by hand. A blank pool is formatted encrypted when the message carries a
+    /// secret; without one casd formats nothing and waits (setup mode). Reply 0 = serving;
+    /// 13 = still locked (wrong secret); [`EBLANK`] = blank partitions, waiting for a
+    /// secret; [`ENODISK`] = no PrismOS partitions, waiting for an install.
     pub const UNLOCK: u64 = 34;
+    pub const EBLANK: u64 = 2;
+    pub const ENODISK: u64 = 19;
     /// The access table, from this node's `authd` (system only): data[0] = offset, data[1]
     /// = total bytes, bytes from data[2] = a piece of the text; the table takes effect when
     /// the last piece arrives. One line per person: `id\tname\tadmin(0|1)\tnames\tread\t
@@ -952,7 +978,7 @@ pub mod store {
     /// remove them, so a person cannot make a node the system would take for its own.
     pub const MACHINE_TAGS: &[&str] = &[
         "installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy",
-        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key",
+        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key", "acme-config",
     ];
     pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
 
@@ -1298,6 +1324,7 @@ pub mod auth {
     /// `local` (a local CA's certificate for the name); and from the setup page (webd), each
     /// with the console's code: `setup-check <code>`, `setup-name <code> <name>`,
     /// `setup-local <code>`, `setup-own <code>` (webd stored a checked certificate),
+    /// `setup-acme <code>` (webd got one from an ACME CA and renews it),
     /// `setup-finish <code>` (ends setup, answers an invite for admin). Reply bytes = text.
     pub const CLUSTER: u64 = 15;
 }

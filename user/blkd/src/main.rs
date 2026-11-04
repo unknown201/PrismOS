@@ -3,7 +3,9 @@
 //! Finds the PrismOS partitions in the boot disk's GPT (`boot`, `prism-meta`, `prism-data`)
 //! and serves them (`prism_abi::blk`). Clients never see the rest of the disk, and a
 //! capability badged with partitions (`blk::badge`) reaches only those: `casd` gets the
-//! metadata and data partitions, `pkgd` the ESP.
+//! metadata and data partitions, `pkgd` the ESP. init alone (unbadged) reaches the whole
+//! disk (`PART_DISK`), to install PrismOS on a blank one, and asks for the table again
+//! afterwards (`RESCAN`).
 
 #![no_std]
 #![no_main]
@@ -133,7 +135,38 @@ impl Disk {
             blk::PART_ESP => (self.esp_start, self.esp_sectors),
             blk::PART_DATA => (self.data_start, self.data_sectors),
             blk::PART_META => (self.meta_start, self.meta_sectors),
+            blk::PART_DISK => (0, self.capacity),
             _ => (0, 0),
+        }
+    }
+
+    /// Find the PrismOS partitions (again, after an install).
+    fn scan(&mut self) {
+        (self.meta_start, self.meta_sectors, self.esp_start, self.esp_sectors, self.data_start, self.data_sectors) = (0, 0, 0, 0, 0, 0);
+        if let Ok((start, sectors)) = self.find_partition("prism-data") {
+            self.data_start = start;
+            self.data_sectors = sectors;
+        }
+        if let Ok((start, sectors)) = self.find_partition("boot") {
+            self.esp_start = start;
+            self.esp_sectors = sectors;
+        }
+        match self.find_partition(META_NAME).or_else(|_| self.find_partition(META_OLD_NAME)) {
+            Ok((start, sectors)) => {
+                self.meta_start = start;
+                self.meta_sectors = sectors;
+                dprintln!(
+                    "blkd: virtio-blk at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
+                    self.t.dev.bus,
+                    self.t.dev.slot,
+                    self.t.dev.func,
+                    self.capacity / 2048,
+                    if self.flush { ", flush" } else { "" },
+                    sectors / 2048,
+                    self.data_sectors / 2048
+                );
+            }
+            Err(e) => dprintln!("blkd: disk {} MiB but {e}; no store", self.capacity / 2048),
         }
     }
 
@@ -210,31 +243,7 @@ fn main(_arg: u64) {
         data_start: 0,
         data_sectors: 0,
     };
-    if let Ok((start, sectors)) = disk.find_partition("prism-data") {
-        disk.data_start = start;
-        disk.data_sectors = sectors;
-    }
-    if let Ok((start, sectors)) = disk.find_partition("boot") {
-        disk.esp_start = start;
-        disk.esp_sectors = sectors;
-    }
-    match disk.find_partition(META_NAME).or_else(|_| disk.find_partition(META_OLD_NAME)) {
-        Ok((start, sectors)) => {
-            disk.meta_start = start;
-            disk.meta_sectors = sectors;
-            dprintln!(
-                "blkd: virtio-blk at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
-                disk.t.dev.bus,
-                disk.t.dev.slot,
-                disk.t.dev.func,
-                capacity / 2048,
-                if disk.flush { ", flush" } else { "" },
-                sectors / 2048,
-                disk.data_sectors / 2048
-            );
-        }
-        Err(e) => dprintln!("blkd: disk {} MiB but {e}; no store", capacity / 2048),
-    }
+    disk.scan();
     serve(&mut disk, slots::ARG0);
 }
 
@@ -242,7 +251,7 @@ fn serve_none(ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
-            blk::INFO => ipc::Message::new(0).word(0),
+            blk::INFO | blk::RESCAN => ipc::Message::new(0).word(0).word(0).word(0).word(0),
             _ => ipc::Message::new(1).bytes(b"no block device"),
         };
         msg = reply.reply_recv(ep).expect("reply_recv");
@@ -255,6 +264,10 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
     loop {
         let reply = match msg.label() {
             blk::INFO => ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors),
+            blk::RESCAN if msg.badge() == 0 => {
+                disk.scan();
+                ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors)
+            }
             blk::FLUSH => match disk.flush() {
                 Ok(()) => ipc::Message::new(0),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

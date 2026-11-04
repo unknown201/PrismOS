@@ -21,3 +21,8 @@ rustls = { version = "0.23", default-features = false, features = ["hashbrown", 
 rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc"] }
 rand_chacha = { version = "0.3", default-features = false }
 getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+# ACME (setup proposal Section 10): account keys and CSRs (ES256), and the roots the CA's and
+# the DNS provider's servers are checked against.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+webpki-roots = { version = "0.26", default-features = false }

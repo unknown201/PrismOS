@@ -105,6 +105,7 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
             ("ramdisk", ramdisk),
         ],
         &fat_path,
+        ESP_MIB * 1024 * 1024,
     );
     let meta_start = create_gpt(&fat_path, out_img);
     let _ = fs::remove_file(&fat_path);
@@ -129,11 +130,12 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
 /// The backup GPT: 32 sectors of partition entries and the header in the last sector.
 pub const TAIL_SECTORS: u64 = 33;
 
-fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
+/// A FAT16 volume of `size` bytes holding `files`, written in order (so each is one run of
+/// clusters on a fresh volume).
+pub fn create_fat(files: &[(&str, &Path)], fat_path: &Path, size: u64) {
     const MB: u64 = 1024 * 1024;
     let needed: u64 = files.iter().map(|(_, p)| fs::metadata(p).unwrap().len()).sum();
-    let size = ESP_MIB * MB;
-    assert!(needed + 2 * MB <= size, "ESP contents ({needed} bytes) exceed the {ESP_MIB} MiB partition");
+    assert!(needed + 2 * MB <= size, "ESP contents ({needed} bytes) exceed the {} MiB partition", size / MB);
 
     let fat_file = fs::OpenOptions::new()
         .read(true)
@@ -163,6 +165,30 @@ fn create_fat(files: &[(&str, &Path)], fat_path: &Path) {
         io::copy(&mut File::open(src).unwrap(), &mut f).expect("copy into FAT");
         f.flush().unwrap();
     }
+}
+
+/// A disk image with a GPT and one partition, the ESP `fat_image` (a live USB stick).
+pub fn create_esp_disk(fat_image: &Path, out: &Path) {
+    let esp_len = fs::metadata(fat_image).unwrap().len();
+    // 1 MiB before the ESP, 1 MiB after it for the backup table.
+    let disk_size = esp_len + 2 * 1024 * 1024;
+    let mut disk = fs::OpenOptions::new().create(true).truncate(true).read(true).write(true).open(out).unwrap();
+    disk.set_len(disk_size).unwrap();
+    let mbr = gpt::mbr::ProtectiveMBR::with_lb_size(u32::try_from((disk_size / 512) - 1).unwrap_or(0xFFFF_FFFF));
+    mbr.overwrite_lba0(&mut disk).expect("protective MBR");
+    let block = gpt::disk::LogicalBlockSize::Lb512;
+    let mut g = gpt::GptConfig::new()
+        .writable(true)
+        .initialized(false)
+        .logical_block_size(block)
+        .create_from_device(Box::new(&mut disk), None)
+        .expect("create GPT");
+    g.update_partitions(Default::default()).unwrap();
+    let id = g.add_partition("boot", esp_len, gpt::partition_types::EFI, 0, None).expect("add ESP");
+    let start = g.partitions().get(&id).unwrap().bytes_start(block).unwrap();
+    g.write().expect("write GPT");
+    disk.seek(io::SeekFrom::Start(start)).unwrap();
+    io::copy(&mut File::open(fat_image).unwrap(), &mut disk).expect("copy ESP");
 }
 
 /// Writes the partition table and the ESP; returns the byte offset of prism-meta.

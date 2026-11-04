@@ -200,8 +200,9 @@ data. The fabric key is derived from the secret; each sender boot has its own su
 random boot nonce), so the counter never repeats under one key, even across reboots.
 Receivers keep a 64-packet replay window per peer and refuse boots a peer has moved on
 from. A keyed node drops datagrams in the clear and an unkeyed node drops sealed ones, so
-only nodes holding the secret form one cluster, and fabricd sends nothing until it knows
-which it is (5 s without word from init: in the clear). It is a pre-shared key: no
+only nodes holding the secret form one cluster, and fabricd sends nothing until init says
+which it is (a node in setup mode stays silent until setup gives it the secret; a node with
+an unencrypted pool and no secret talks in the clear). It is a pre-shared key: no
 forward secrecy, and the key file reads recorded traffic. Captured on the piper host after
 the 2026-11-01 deploy: 30 of 30 fabric datagrams `PRSE`, no node names readable.
 
@@ -1022,8 +1023,9 @@ init hands it to casd at boot and blank partitions are formatted encrypted: chun
 inline objects and the intent log are ChaCha20-Poly1305/ChaCha20 under keys derived from
 a content key derived from the secret, the same on every node, so encrypted chunks can
 move between nodes as they are; chunk headers carry keyed ids. The disk alone reveals no
-content. Without the secret the store stays locked (services run from the boot image)
-until `store unlock <secret>`.
+content. Without the secret nothing is written: casd formats no blank partitions and keeps
+an encrypted pool locked, and the node is in setup mode (Section 5.9) until the setup page
+creates a cluster, joins one or unlocks the pool with the join key.
 
 **History.** Stage 4d (2026-10-31) introduced a per-node file system, `fsd`, with an inode
 format (`PRSMFS02`) on `prism-data`, and stage 3d moved `pkgd`'s object store onto it as
@@ -1285,8 +1287,52 @@ receiving service sees and the holder cannot change.
   invisible to people); webd serves the cluster's certificate from the store and swaps in a
   new one within ten seconds (the build's certificate, the same in every image, is only the
   stand-in before setup), and passkeys work only under the cluster's name. `cluster`,
-  `cluster name <name>` and `cluster local` do the same at a console. Fresh-node setup,
-  key slots, unlocking and joining (S3-S5) are not built yet.
+  `cluster name <name>` and `cluster local` do the same at a console.
+- **Certificates by ACME (setup proposal S2b).** The setup page's third choice: Let's
+  Encrypt, or another ACME CA (with a CA certificate to trust, for test CAs), issues the
+  certificate for the cluster's name. webd speaks RFC 8555 itself (`acme.rs`: ES256 JWS, the
+  account key in the machine record `acme-config`, orders, the DNS-01 challenge, a new P-256
+  key and CSR per certificate) over its own HTTPS client (`https.rs`: rustls TLS 1.3 with
+  the Mozilla roots; names resolved by netd's DNS client, `net::DNS_QUERY`/`DNS_RESULT`,
+  with the DHCP servers). The TXT record is set through Cloudflare's API (a token with
+  *Zone: DNS: Edit*) or by hand (the page shows it and waits), so the name must be in a
+  zone the owner controls while the interface stays on the LAN. The page shows the CA's
+  terms from its directory and the person agrees to them. webd renews twice a day once
+  fewer than 30 days are left (by hand: an audit line asks for it).
+- **Setup mode (setup proposal S3).** A node whose host gives no secret and whose pool is
+  blank or locked, or whose disk holds no PrismOS, starts only the console, netd, fabricd
+  (silent), blkd, casd (waiting: it formats nothing without a secret) and a webd that init
+  starts itself in setup mode: on the node's own address, port 80, the setup page only
+  (from the ramdisk; nothing that needs authd). The console shows `PrismOS setup: open
+  http://<address>/setup` and an eight-digit code (five tries, then a new code). The page
+  offers *Create a cluster* (a join key from the node's and the browser's randomness, 52
+  base32 characters in groups of four, shown once; casd formats the pool encrypted with
+  it, the boot goes on, and the page continues with the name, certificate and admin invite
+  through a code webd asks authd for as the console), *Join a cluster* (a pasted join
+  key), *Unlock* (an encrypted pool after a reboot: the join key, any case, dashes
+  optional) and *Install to this disk* (below). The join key is the cluster secret: a
+  host's fw_cfg file holding it boots the node straight up. init takes these steps only
+  from webd's badged `svc` capability (`svc::SETUP`, `svc::SETUP_BADGE`) and only until the
+  node has its secret. Development images get `out/dev-pool.key` from `cargo xtask
+  run|test` (`run --setup` leaves it out). Unlocking with a passkey (key slots, the PRF
+  extension) and joining by approval (S4, S5) are not built yet.
+- **Live media and installing (setup proposal S6).** `cargo xtask media` builds
+  `out/media/prismos.iso` (ISO 9660 with an El Torito UEFI image), `prismos-live.img` (a
+  GPT disk with only the ESP, for a USB stick) and `pxe/` (bootx64.efi, kernel-x86_64,
+  ramdisk, boot.ipxe). A live boot runs from memory: the firmware loads everything and
+  PrismOS never reads the medium again (blkd drives only virtio-blk). Every ramdisk carries
+  the installer's template (`install/esp-head`, `install/esp-layout`: the ESP as a disk
+  image has it, up to a 112 MiB ramdisk slot). *Install to this disk* has init write a GPT
+  sized to the disk (ESP 128 MiB, `prism-meta` 256 MiB, `prism-data` the rest), the
+  template, the running ramdisk into its slot (its directory entry and FAT chain trimmed)
+  and blank store partitions through blkd (`blk::PART_DISK`, unbadged capabilities only,
+  then `blk::RESCAN`); the node is then blank, continues with *Create* or *Join*, and boots
+  from the disk next time. Network boot: firmware with a PXE driver loads bootx64.efi and
+  the bootloader fetches the rest by TFTP; current OVMF builds (QEMU's, Proxmox's,
+  Debian's) have no PXE driver, so there DHCP hands out iPXE (`ipxe.efi`), which runs
+  boot.ipxe: it fetches the kernel and ramdisk and starts the bootloader, which reads them
+  from iPXE's file system. `cargo xtask live --boot iso|usb|pxe` boots one in QEMU with a
+  blank disk.
 - **Commands.** `user` (who am I), `user
   list|sessions|add|invite|keys|unkey|del|tag|join|leave|limit|kick|audit`; `policy [allow|deny
   ... | rm <n>]`; `cluster [setup|name|local]`; `web` (where the interface is). The console
@@ -1379,6 +1425,8 @@ near-term milestones.
 | **4c** | nginx | nginx 1.26.3 built static with musl (`linux/build.sh`, no PCRE/zlib/OpenSSL modules), packaged with its config and site as `nginx` (kind `linux`), `run nginx` serves `/www` on port 80 of the node it lands on. | **Done** 2026-10-31 on both VMs: `run nginx` on VM 124 (from the ramdisk) and on VM 126 (after `pkg install nginx` from the repository, 2.4 s) served `/` and `/index.html` with 200 and `/missing` with 404 to the workstation over the LAN in 12 to 25 ms per request, with nginx's notice and access logs on the node's console and both processes listed by `ps` from either node. First LAN attempt exposed an `accept` race (a socket handed out in SYN-RECEIVED read as closed); `netd` now accepts and reports only established connections |
 | **4d** | Shared file system | `fsd` on the `prism-data` partition, the `fs` shell command, `/data` in Linux processes; nginx logs to it and serves from it. Section 5.7. | **Done** 2026-10-31 on QEMU and both VMs: files written on the shell are served by nginx and the access log is readable on the shell, across a reboot. Replaced by CasFS (3e) |
 | **3f** | CasFS maintenance and encryption | Durable service updates and rollback (init boots from the store, `pkg rollback`), snapshots, the segment cleaner, unlink-while-open and `chmod` in linuxd, encryption at rest with a host-supplied key (fw_cfg). Proposal C4-C5. | **Done** 2026-11-01 in QEMU: an installed `linuxd` package ran from the store after a reboot and the boot image's copy after `pkg rollback`; a snapshot of 95 nodes restored a changed file; busybox read a file it had unlinked; an encrypted pool showed no plaintext on disk, refused a missing or wrong key and opened with `store unlock`. 28 host tests |
+| **3m** | Setup mode, the join key and live media (setup proposal S3, S6) | A node without its secret starts only what setup needs (casd formats nothing), init starts webd in setup mode on the node's address with a console code; *Create* (join key from node and browser randomness), *Join*, *Unlock* with the join key; `cargo xtask media`: ISO, USB image, PXE folder with an iPXE script; *Install to this disk* from the ramdisk's ESP template; a development key for `xtask run|test`; fabricd silent until init gives the key. | **Done** 2026-11-03 in QEMU: a blank disk without a key comes up in setup mode and formats nothing; *Create* gives the join key, formats the pool encrypted and continues to the name, a local certificate and the admin invite with the interface's address; after a reboot the node is locked until the join key unlocks it, and with the join key as its host file it boots straight up (20 checks); the ISO installs PrismOS on a disk without a partition table, creates a cluster, and the disk then boots alone and unlocks (11 checks); the USB image and PXE through iPXE boot into setup mode; both VMs (host files) boot as before |
+| **3l** | Certificates by ACME (setup proposal S2b) | netd's DNS client, webd's HTTPS client (rustls, Mozilla roots, wall clock), RFC 8555 with DNS-01 through Cloudflare or by hand, the CA's terms on the setup page, renewal under 30 days; Let's Encrypt or any ACME directory with a CA to trust. | **Done** 2026-11-03 in QEMU against a Pebble test CA in the package container (10 checks over two boots: Let's Encrypt's directory and terms reached through netd's DNS and the Mozilla roots, the terms required, Pebble's certificate issued through its test DNS server and verified under the name, renewed after a reboot with a 10-day certificate). Let's Encrypt staging did not answer from this network that day (production did); no real Let's Encrypt certificate requested yet |
 | **3k** | Passkey-only accounts and the cluster's name (setup proposal S1-S2) | Invites (`user add|invite`, the login pane, `#invite=` links), tokens removed, accounts and policy replicated; `cluster setup` codes and the setup page: the cluster's name, the owner's certificate (certbot PEM, checked) or a local CA (`/ca.crt`), webd serving and reloading the cluster's certificate, passkeys under the name; the Accounts pane; `cluster` command. `docs/proposals/2026-11-03-setup.md`. | **Done** 2026-11-03 in QEMU (29 checks over two boots: own ECDSA wildcard and RSA certificates served and verified under the name, a mismatched key and a certificate for another name refused, a local CA certificate verified by OpenSSL's strict checks, invites enrolling admin and alice in the browser, logins after a reboot) and on both VMs (token logins refused, account and policy records copied to the other node, the setup page reachable); the VMs await their name and certificate |
 | **3j** | Passkeys (user access U4) | WebAuthn ES256 registration and login checked by authd (`webauthn.rs`: CBOR, client data, site hash, user presence, P-256 signature, counters) against single-use challenges; webd carries the browser's messages (`/passkey/options|register|login`, the site from the Host header, names only); the web login pane and *Add passkey*; `user keys|unkey`. Section 5.9. | **Done** 2026-11-03 with a software authenticator in the browser pane: QEMU (two boots, five forged or replayed answers refused) and both VMs through a tunnel; a hardware authenticator not yet used |
 | **3i** | Quotas, limits and the audit trail (user access U3) | Per-person storage quotas (bytes, nodes) kept by casd for every change, `user limit ... store|nodes`, `store usage [all]`; open-handle and scan limits in casd; per-person socket limit in netd (principal in the endpoint badge); store refusals audited; `user audit [n] [words]`, audit rotation at 1 MiB, the web Audit pane and usage line. Section 5.9. | **Done** 2026-11-03: 17 QEMU checks over two boots; on both VMs quota refusal and its audit line, per-person network, usage on both nodes |
