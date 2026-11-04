@@ -1341,6 +1341,13 @@ pub mod auth {
     /// KEY_CHALLENGE for that session), then the 32-byte salt and the passkey's 32-byte PRF
     /// output for it. Reply label 0: bytes = what was done.
     pub const KEY_SLOT: u64 = 16;
+    /// A workload's own principal (gateway proposal G1), from procd: bytes = `name\0reads\0
+    /// writes\0folders` (the tags its manifest asks to read and to write, and the store
+    /// folders its mounts map, which it may see even when empty; comma separated). authd
+    /// makes the principal (`kind = service`) the first time and keeps its tags current.
+    /// Reply label 0: data[0] = its badge (principal, session 0); 1 = error (another kind of
+    /// principal has the name).
+    pub const SERVICE: u64 = 17;
 }
 
 /// The unlock record (setup proposal S4): what a node reads before it has the cluster

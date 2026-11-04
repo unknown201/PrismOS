@@ -15,6 +15,10 @@
 //! - **Read and write by people:** `shared` (every person), `share:<name>` (that person, or
 //!   that group's members), and the tags of `allow read|write tag:<t>` rules; `deny` rules
 //!   take any of that away again (not from the owner).
+//! - **Services** (workloads, gateway proposal G1) are principals in the table too, read as
+//!   people are but without `shared`: their own nodes, public and system files, the tag of
+//!   their own name, what their manifest asked for and what rules give them, and
+//!   `share:<name>`. Their place is `/var/<name>`, as a person's is `/home/<name>`.
 //! - **Invisible otherwise:** absent from FIND and LIST and ENOENT on every lookup, so
 //!   neither a node's aliases nor its id leak. A folder shows when it holds something the
 //!   caller may read (or leads to the caller's home).
@@ -79,6 +83,10 @@ pub struct Person {
     pub write_deny: Vec<String>,
     pub store_quota: Limit,
     pub nodes_quota: Limit,
+    /// A workload's principal rather than a person's.
+    pub service: bool,
+    /// A service's mapped folders (its manifest's mounts): shown even when empty.
+    pub folders: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -157,9 +165,9 @@ impl Access {
         }
     }
 
-    /// A person's home folder.
+    /// A person's home folder, or a service's own (`/var/<name>`).
     pub fn home(&self, c: Caller) -> Option<String> {
-        self.person(c).map(|p| alloc::format!("/home/{}", p.name))
+        self.person(c).map(|p| if p.service { alloc::format!("/var/{}", p.name) } else { alloc::format!("/home/{}", p.name) })
     }
 
     /// `~` at the start of a path is the caller's home (the root for the machine and guests).
@@ -187,14 +195,17 @@ impl Access {
         }
     }
 
-    /// Whether a folder lies on the way to the caller's home or inside it (always shown).
+    /// Whether a folder lies on the way to the caller's home or inside it, or (a service) is
+    /// one of the folders it maps or on the way to one (always shown; what they hold is
+    /// shown only as far as the caller may read it).
     pub fn toward_home(&self, c: Caller, path: &str) -> bool {
         let Some(h) = self.home(c) else { return false };
-        path == "/" || path == h || self.in_area(c, path) || h.strip_prefix(path).is_some_and(|r| r.starts_with('/'))
+        let toward = |f: &str| path == "/" || path == f || f.strip_prefix(path).is_some_and(|r| r.starts_with('/'));
+        toward(&h) || self.in_area(c, path) || self.person(c).is_some_and(|p| p.folders.iter().any(|f| toward(f)))
     }
 
     fn shared_with(p: &Person, t: &str) -> bool {
-        t == s::SHARED || t.strip_prefix(s::SHARE_PREFIX).is_some_and(|n| p.names.iter().any(|x| x == n))
+        (t == s::SHARED && !p.service) || t.strip_prefix(s::SHARE_PREFIX).is_some_and(|n| p.names.iter().any(|x| x == n))
     }
 
     pub fn can_read(&self, c: Caller, owner: u32, tags: &[String]) -> bool {
@@ -307,6 +318,8 @@ impl Access {
                 write_deny: list(f[7]),
                 store_quota: limit(f.get(8).copied(), 1 << 20),
                 nodes_quota: limit(f.get(9).copied(), 1),
+                service: f.get(10).is_some_and(|k| k.trim() == "s"),
+                folders: f.get(11).map(|v| list(v)).unwrap_or_default(),
             });
         }
         self.people = people;

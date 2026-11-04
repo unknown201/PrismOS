@@ -153,11 +153,12 @@ fn render(con: &Console, scene: &str, rest: &[&str]) {
     header[42..46].copy_from_slice(&2835u32.to_le_bytes());
     let t1 = prism_rt::sys::uptime_us();
     let ok = (|| -> Result<(), String> {
-        // The image is a node tagged `image bmp render`, filed under /www for nginx.
+        // The image is a node tagged `image bmp render www`, filed under /www: `www` is what
+        // nginx may read (it runs as its own service principal).
         let s = prism_store::Store(STORE);
         let id = match s.node(&path) {
             Ok(id) => id,
-            Err(_) => s.create(&["image", "bmp", "render"], Some(&path), true).map_err(|e| alloc::format!("{path}: {}", e.msg))?,
+            Err(_) => s.create(&["image", "bmp", "render", "www"], Some(&path), true).map_err(|e| alloc::format!("{path}: {}", e.msg))?,
         };
         let (h, _) = s.open(id, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC).map_err(|e| e.msg)?;
         let r = (|| {

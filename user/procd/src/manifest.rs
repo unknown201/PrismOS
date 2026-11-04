@@ -42,6 +42,13 @@ pub struct Manifest {
     /// Its own network (One-machine W2): `dhcp`, `static <ip>/<prefix> [via <gateway>]` or
     /// `shared:<workload>`; empty = none (it may only connect out, through the node).
     pub network: String,
+    /// A workload that acts for the machine (`machine = true`: webd), not as a service
+    /// principal of its own (gateway proposal G1).
+    pub machine: bool,
+    /// The tags a workload reads and writes besides its own name's (`reads = [...]`,
+    /// `writes = [...]`).
+    pub reads: Vec<String>,
+    pub writes: Vec<String>,
 }
 
 impl Manifest {
@@ -53,6 +60,9 @@ impl Manifest {
             singleton: false,
             autostart: false,
             network: String::new(),
+            machine: false,
+            reads: Vec::new(),
+            writes: Vec::new(),
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -75,6 +85,9 @@ impl Manifest {
             singleton: false,
             autostart: false,
             network: String::new(),
+            machine: false,
+            reads: Vec::new(),
+            writes: Vec::new(),
         };
         #[derive(PartialEq)]
         enum Section {
@@ -128,6 +141,9 @@ impl Manifest {
                     "singleton" => m.singleton = value == "true",
                     "autostart" => m.autostart = value == "true",
                     "network" => m.network = parse_string(value).unwrap_or_default(),
+                    "machine" => m.machine = value == "true",
+                    "reads" => m.reads = parse_array(value),
+                    "writes" => m.writes = parse_array(value),
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },

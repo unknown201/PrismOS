@@ -746,8 +746,33 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
 /// `vif`: its network interface (`name;mac;mode`), `hint`: a node it must run on (empty:
 /// any).
 fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Result<(u64, String), String> {
-    // Workloads are the machine's: they run as `system`.
-    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif, 0)
+    // A workload runs as its own service principal (gateway proposal G1): the store lets it
+    // reach its own files and the tags it asks for, nothing else. One that acts for the
+    // machine (`machine = true`: webd, the admin interface) runs as `system`.
+    let m = load_manifest(program, args)?;
+    let badge = if m.machine {
+        0
+    } else {
+        // The store folders its mounts map (`/www=/www`: /www; tag queries map none).
+        let folders: Vec<String> = m
+            .components
+            .iter()
+            .flat_map(|c| c.services.iter())
+            .filter_map(|s| s.strip_prefix("mount="))
+            .filter_map(|m| m.split_once('=').map(|(_, t)| t.split_whitespace().next().unwrap_or("")))
+            .filter(|t| t.starts_with('/'))
+            .map(|t| if t.len() > 1 { String::from(t.trim_end_matches('/')) } else { String::from(t) })
+            .collect();
+        let line = alloc::format!("{}\0{}\0{}\0{}", m.name, m.reads.join(","), m.writes.join(","), folders.join(","));
+        let r = ipc::Message::new(auth::SERVICE).bytes(line.as_bytes()).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+        if r.label() != 0 {
+            let mut b = [0u8; 200];
+            let n = r.bytes_at(0, &mut b);
+            return Err(String::from_utf8_lossy(&b[..n]).into_owned());
+        }
+        r.word(0)
+    };
+    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif, badge)
 }
 
 // --- networks (One-machine W2) ----------------------------------------------------------------

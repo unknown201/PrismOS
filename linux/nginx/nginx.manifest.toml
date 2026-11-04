@@ -8,6 +8,10 @@ abi = "linux"
 # running; `stop nginx` ends it.
 singleton = true
 network = "dhcp"
+# It runs as the service principal `nginx` (gateway proposal G1): the store shows it its own
+# files (tagged `nginx`, in /var/nginx), public and system files, and what is tagged `www`
+# (the site: `gpu render` images, anything a person tags `www`). Nothing else.
+reads = ["www"]
 
 [[component]]
 name = "nginx"

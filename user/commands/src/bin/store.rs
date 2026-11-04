@@ -18,7 +18,8 @@ use prism_store::{Cluster, Entry, NODE, hex};
 prism_rt::entry!(main);
 
 const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat <target>\r\n\
-\x20      | put <path> <text> | append <path> <text> | rm <target> | mkdir <path> | rmdir <path>\r\n\
+\x20      | put <path> <text> | append <path> <text>   (\\n in the text is a new line, \\t a tab)\r\n\
+\x20      | rm <target> | mkdir <path> | rmdir <path>\r\n\
 \x20      | tag <target> <tag>... | untag <target> <tag>... | attr <target> [key [value]]\r\n\
 \x20      | alias <target> <path> | unalias <path> | mv <from> <to>\r\n\
 \x20      | share <target> <who>... | unshare <target> <who>...\r\n\
@@ -219,6 +220,8 @@ fn cat(o: &mut Out, t: &str) -> Result<(), String> {
 
 fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> {
     let st = s();
+    // A line typed at a console cannot hold a new line: `\n` and `\t` stand for them.
+    let text = &text.replace("\\n", "\n").replace("\\t", "\t");
     if append && let Ok(id) = st.node(path) {
         st.write(NODE | id, u64::MAX, text.as_bytes()).map_err(|e| e.msg)?;
         let _ = write!(o, "appended {} bytes to {path}\r\n", text.len());

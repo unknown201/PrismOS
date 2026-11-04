@@ -88,6 +88,13 @@ struct Principal {
     store: u64,
     nodes: u64,
     passkeys: Vec<Passkey>,
+    /// A service (a workload, gateway proposal G1): the tags its manifest asks to read and
+    /// to write, besides its own name's.
+    reads: Vec<String>,
+    writes: Vec<String>,
+    /// The store folders its manifest maps (a mount's target): shown to it even when they
+    /// hold nothing it may read.
+    folders: Vec<String>,
     /// Its node in the store (a global id when it lives on another node).
     node: u64,
 }
@@ -404,6 +411,9 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
             "store" => p.store = v.parse().unwrap_or(0),
             "passkeys" => p.passkeys = v.split(';').filter_map(Passkey::parse).collect(),
             "nodes" => p.nodes = v.parse().unwrap_or(0),
+            "reads" => p.reads = list(v),
+            "writes" => p.writes = list(v),
+            "folders" => p.folders = list(v),
             _ => {}
         }
     }
@@ -411,8 +421,9 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
 }
 
 fn render(p: &Principal) -> String {
+    let service = if p.kind == "service" { alloc::format!("reads = {}\nwrites = {}\nfolders = {}\n", p.reads.join(","), p.writes.join(","), p.folders.join(",")) } else { String::new() };
     alloc::format!(
-        "id = {}\nkind = {}\nname = {}\ntags = {}\ninvite = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n",
+        "id = {}\nkind = {}\nname = {}\ntags = {}\ninvite = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n{service}",
         p.id,
         p.kind,
         p.name,
@@ -557,6 +568,12 @@ impl State {
     }
 
     fn effective_tags(&self, p: &Principal) -> Vec<String> {
+        // A service is not one of everyone: rules for people do not reach it.
+        if p.kind == "service" {
+            let mut tags: Vec<String> = alloc::vec![alloc::format!("svc:{}", p.name), String::from("role:service")];
+            tags.extend(p.tags.iter().cloned());
+            return tags;
+        }
         let mut tags: Vec<String> = alloc::vec![alloc::format!("user:{}", p.name), String::from("group:everyone")];
         tags.extend(p.tags.iter().cloned());
         for g in self.principals.iter().filter(|g| g.kind == "group" && g.members.contains(&p.name)) {
@@ -624,7 +641,11 @@ fn resolve(badge: u64) -> Option<Who> {
     let sid = auth::session_of(badge);
     let mut st = lock_state();
     if sid == 0 {
-        return None;
+        // A workload acts as its service principal with no session (procd minted its
+        // badge; nobody else can).
+        refresh(&mut st);
+        let p = st.by_id(auth::principal_of(badge)).filter(|p| p.kind == "service")?.clone();
+        return Some((p.name.clone(), st.effective_tags(&p)));
     }
     if auth::session_node(sid) != st.my_tag {
         drop(st);
@@ -669,16 +690,25 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
 
 // --- the access table (U2) -------------------------------------------------------------------
 
-/// One line per person for casd (`store::ACCESS`).
+/// One line per person and per service for casd (`store::ACCESS`). A service reads and
+/// writes what is tagged with its own name, what its manifest asked for, and what rules
+/// give it (the eleventh field marks it: `s`; the twelfth lists the folders it maps).
 fn access_text(st: &State) -> String {
     let mut out = String::new();
-    for p in st.principals.iter().filter(|p| p.kind == "person") {
+    for p in st.principals.iter().filter(|p| p.kind == "person" || p.kind == "service") {
         let tags = st.effective_tags(p);
-        let admin = tags.iter().any(|t| t == "role:admin");
+        let service = p.kind == "service";
+        let admin = !service && tags.iter().any(|t| t == "role:admin");
         let mut names = alloc::vec![p.name.clone()];
         names.extend(tags.iter().filter_map(|t| t.strip_prefix("group:")).map(String::from));
         // read, read-deny, write, write-deny
         let mut lists: [Vec<String>; 4] = Default::default();
+        if service {
+            lists[0].push(p.name.clone());
+            lists[2].push(p.name.clone());
+            lists[0].extend(p.reads.iter().filter(|t| **t != p.name).cloned());
+            lists[2].extend(p.writes.iter().filter(|t| **t != p.name).cloned());
+        }
         for r in st.rules.iter().filter(|r| r.who.iter().any(|w| covers(w, &tags))) {
             let i = match (r.verb.as_str(), r.allow) {
                 ("read", true) => 0,
@@ -700,7 +730,7 @@ fn access_text(st: &State) -> String {
         }
         let quota = |v: u64| if admin { String::from("u") } else { alloc::format!("{v}") };
         out.push_str(&alloc::format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
             p.id,
             p.name,
             admin as u8,
@@ -710,10 +740,53 @@ fn access_text(st: &State) -> String {
             lists[2].join(","),
             lists[3].join(","),
             quota(p.store),
-            quota(p.nodes)
+            quota(p.nodes),
+            if service { "s" } else { "p" },
+            p.folders.join(",")
         ));
     }
     out
+}
+
+/// procd's `SERVICE`: the principal a workload runs as, made the first time (G1).
+fn service_principal(name: &str, reads: &str, writes: &str, folders: &str) -> Result<u64, String> {
+    if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
+        return Err(alloc::format!("{name}: not a name for a service principal"));
+    }
+    let list = |v: &str| v.split(',').map(str::trim).filter(|t| !t.is_empty()).map(String::from).collect::<Vec<_>>();
+    let (reads, writes, folders) = (list(reads), list(writes), list(folders));
+    let mut st = lock_state();
+    st.loaded_at = 0;
+    refresh(&mut st);
+    if let Some(p) = st.by_name(name).cloned() {
+        if p.kind != "service" {
+            return Err(alloc::format!("{name} is a {} here, not a service: rename one of them", p.kind));
+        }
+        if p.reads != reads || p.writes != writes || p.folders != folders {
+            let mut q = p.clone();
+            q.reads = reads;
+            q.writes = writes;
+            q.folders = folders;
+            save(&mut q)?;
+            audit_line(&mut st, "service", name, &alloc::format!("reads {} writes {}", q.reads.join(","), q.writes.join(",")));
+            if let Some(x) = st.principals.iter_mut().find(|x| x.id == q.id) {
+                *x = q;
+            }
+        }
+        return Ok(auth::badge(p.id, 0));
+    }
+    let mut p = Principal { id: st.next_id(), kind: String::from("service"), name: String::from(name), reads, writes, folders, ..Principal::default() };
+    save(&mut p)?;
+    let with_own = |l: &[String]| core::iter::once(String::from(name)).chain(l.iter().cloned()).collect::<Vec<_>>().join(",");
+    audit_line(&mut st, "service", name, &alloc::format!("service principal made (reads {}, writes {})", with_own(&p.reads), with_own(&p.writes)));
+    let badge = auth::badge(p.id, 0);
+    st.principals.push(p);
+    // This node's store learns of it before the workload starts (the access thread would
+    // tell it within seconds, and its first requests would be a stranger's).
+    if let Err(e) = local().set_access(access_text(&st).as_bytes()) {
+        dprintln!("authd: the store did not take the access table ({e})");
+    }
+    Ok(badge)
 }
 
 /// Keeps this node's store told who is who (see the module text). Accounts and rules are
@@ -763,7 +836,13 @@ extern "C" fn access_thread(_: u64) -> ! {
         }
         let (text, people) = {
             let st = lock_state();
-            (access_text(&st), st.principals.iter().filter(|p| p.kind == "person").map(|p| p.name.clone()).collect::<Vec<_>>())
+            // People's homes, and each service's own folder (/var/<name>, G1).
+            let areas = st.principals.iter().filter_map(|p| match p.kind.as_str() {
+                "person" => Some(alloc::format!("/home/{}", p.name)),
+                "service" => Some(alloc::format!("/var/{}", p.name)),
+                _ => None,
+            });
+            (access_text(&st), areas.collect::<Vec<_>>())
         };
         let now = sys::uptime_ms();
         if text != last || now >= sent_at + 30_000 {
@@ -777,12 +856,9 @@ extern "C" fn access_thread(_: u64) -> ! {
         }
         keyslots::sync(&mut unlock_last, &mut unlock_every);
         // Every person has a home on every node (empty until they keep something there).
-        for name in people {
-            if !homes.contains(&name) {
-                let path = alloc::format!("/home/{name}");
-                if local().resolve(&path).is_ok() || local().mkdir(&path).is_ok() {
-                    homes.push(name);
-                }
+        for path in people {
+            if !homes.contains(&path) && (local().resolve(&path).is_ok() || local().mkdir(&path).is_ok()) {
+                homes.push(path);
             }
         }
     }
@@ -1339,7 +1415,12 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
                     if p.nodes != 0 {
                         x.push(alloc::format!("{} nodes", p.nodes));
                     }
-                    if p.passkeys.is_empty() {
+                    if p.kind == "service" {
+                        // A workload's principal: what its manifest asked to read and write.
+                        let own = core::iter::once(p.name.clone());
+                        x.push(alloc::format!("reads {}", own.clone().chain(p.reads.iter().cloned()).collect::<Vec<_>>().join(",")));
+                        x.push(alloc::format!("writes {}", own.chain(p.writes.iter().cloned()).collect::<Vec<_>>().join(",")));
+                    } else if p.passkeys.is_empty() {
                         x.push(String::from(if invite_valid(&p.invite) { "invited (no passkey yet)" } else { "no passkey: `user invite` them" }));
                     }
                     x.join(", ")
@@ -1717,6 +1798,14 @@ fn main(_arg: u64) {
                 Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
+            auth::SERVICE => {
+                let mut f = scratch[..n].split(|&b| b == 0).map(|x| String::from_utf8_lossy(x).into_owned());
+                let (name, reads, writes, folders) = (f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default());
+                match if auth::is_machine(caller) { service_principal(name.trim(), &reads, &writes, &folders) } else { Err(String::from("only the machine runs workloads")) } {
+                    Ok(b) => ipc::Message::new(0).word(b),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
             auth::KEY_SLOT => match if auth::is_machine(caller) { keyslots::key_slot(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

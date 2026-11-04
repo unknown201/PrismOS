@@ -5,6 +5,9 @@ name = "webd"
 kind = "service"
 singleton = true
 autostart = true
+# The admin interface acts for the machine (it mints the capabilities of the people who log
+# in), so it runs as `system`, not as a service principal of its own (gateway proposal G1).
+machine = true
 # Its own address (W2): a MAC of its own, DHCP; the same address wherever it runs.
 network = "dhcp"
 

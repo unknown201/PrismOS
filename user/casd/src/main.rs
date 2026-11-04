@@ -1002,7 +1002,7 @@ impl Server<'_> {
             s::CREATE => {
                 let (tags, alias) = pair(&q.text);
                 let tags: Vec<&str> = tags.split('\n').filter(|t| !t.is_empty()).collect();
-                let Some(owner) = self.acc.owner_for(self.c, OWNER) else { return fail(EACCES, "only people and the machine may create") };
+                let Some(owner) = self.acc.owner_for(self.c, OWNER) else { return fail(EACCES, "only the machine, people and services this store knows may create") };
                 if let Some(t) = tags.iter().find(|t| !self.acc.may_tag(self.c, t)) {
                     return fail(EACCES, &alloc::format!("the tag {t} is the machine's to set"));
                 }
