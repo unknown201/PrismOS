@@ -581,6 +581,12 @@ pub mod net {
     pub const VIF_UP: u64 = 31;
     pub const VIF_DHCP: u64 = 0;
     pub const VIF_STATIC: u64 = 1;
+    /// An interface on the cluster's internal network (gateway proposal G2): data[2] = the
+    /// workload's principal (its address is 100.64.<hi>.<lo>/16 and its MAC follow from it;
+    /// data[0], [3] and [4] are ignored); bytes = `name\0` and the principals it accepts
+    /// connections from (decimal, comma separated; none: any internal peer). Its frames
+    /// never reach the LAN: netd carries them to other nodes' netd, sealed.
+    pub const VIF_INTERNAL: u64 = 2;
     /// With a mode: the interface starts paused (VIF_PAUSE to start it): a workload
     /// arriving with connections gets its TCP table (VIF_IMPORT) before the interface
     /// answers anything, so no segment of theirs meets an empty table and a reset.
@@ -601,6 +607,15 @@ pub mod net {
     /// Its table replaces the interface's: the same handles, the connections carried on.
     /// Reply label 0: data[0] = connections restored.
     pub const VIF_IMPORT: u64 = 36;
+    /// Who is at the other end of a connection: data[0] = handle. Reply label 0: data[0] =
+    /// the peer's principal on the internal network (0: not an internal peer, or unknown),
+    /// data[1] = its IPv4 address, data[2] = its port.
+    pub const TCP_PEER: u64 = 39;
+    /// The cluster secret (badge 0, from init): the internal network's frames between nodes
+    /// are sealed with a key derived from it. Empty: they stay on their node.
+    pub const SET_KEY: u64 = 40;
+    /// UDP port of the internal network's tunnel between nodes' netd.
+    pub const INTERNAL_PORT: u16 = 7701;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with
@@ -1345,6 +1360,8 @@ pub mod auth {
     /// writes\0folders` (the tags its manifest asks to read and to write, and the store
     /// folders its mounts map, which it may see even when empty; comma separated). authd
     /// makes the principal (`kind = service`) the first time and keeps its tags current.
+    /// Bytes = the name alone: only its principal (made if missing, never changed), as procd
+    /// asks for the services an internal interface accepts.
     /// Reply label 0: data[0] = its badge (principal, session 0); 1 = error (another kind of
     /// principal has the name).
     pub const SERVICE: u64 = 17;

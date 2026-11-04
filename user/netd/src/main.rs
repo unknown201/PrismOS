@@ -19,6 +19,7 @@
 
 extern crate alloc;
 
+mod internal;
 mod virtio;
 use prism_virtio::pci;
 
@@ -300,6 +301,8 @@ struct Vif {
     paused: bool,
     net: Net,
     rx: VecDeque<Vec<u8>>,
+    /// On the cluster's internal network (G2): never on the LAN.
+    internal: Option<internal::Internal>,
 }
 
 struct Stack {
@@ -313,6 +316,9 @@ struct Stack {
     udp: Option<SocketHandle>,
     inbound: VecDeque<Datagram>,
     subscribers: Vec<(CapSlot, u64)>,
+    /// The internal network's tunnel to other nodes' netd (UDP INTERNAL_PORT on the node).
+    tunnel: Option<SocketHandle>,
+    int: Option<internal::Fabric>,
 }
 
 static STACK: Mutex<Stack> = Mutex::new(Stack {
@@ -325,6 +331,8 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
     udp: None,
     inbound: VecDeque::new(),
     subscribers: Vec::new(),
+    tunnel: None,
+    int: None,
 });
 static POLL_NTF: Mutex<CapSlot> = Mutex::new(0);
 
@@ -424,7 +432,7 @@ impl phy::Device for NicDevice<'_> {
                 let dst = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
                 let group = dst[0] & 1 != 0;
                 let mut theirs = false;
-                for v in self.vifs.iter_mut().filter(|v| !v.paused) {
+                for v in self.vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()) {
                     if group || v.net.mac == dst {
                         if v.rx.len() >= VIF_RX_QUEUE {
                             v.rx.pop_front();
@@ -526,7 +534,7 @@ fn deliver_looped(looped: &mut Vec<Vec<u8>>, node_mac: [u8; 6], node_rx: &mut Ve
         if (group && src != node_mac) || dst == node_mac {
             node_rx.push_back(f.clone());
         }
-        for v in vifs.iter_mut().filter(|v| !v.paused) {
+        for v in vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()) {
             if ((group && src != v.net.mac) || dst == v.net.mac) && v.rx.len() < VIF_RX_QUEUE {
                 v.rx.push_back(f.clone());
             }
@@ -554,11 +562,12 @@ fn announce(nic: &mut virtio::Nic, mac: [u8; 6], ip: Ipv4Address) {
 
 /// Returns when to poll again (ms), and whether frames are already waiting in a queue.
 fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
-    let Stack { nic, node, node_rx, vifs, udp, inbound, subscribers, .. } = st;
+    let Stack { nic, node, node_rx, vifs, udp, inbound, subscribers, tunnel, int, .. } = st;
     let (Some(nic), Some(node)) = (nic.as_mut(), node.as_mut()) else { return (None, false) };
+    let fab = int.get_or_insert_with(internal::Fabric::default);
     let ts = now();
     let mut local: Vec<[u8; 6]> = vec![node.mac];
-    local.extend(vifs.iter().filter(|v| !v.paused).map(|v| v.net.mac));
+    local.extend(vifs.iter().filter(|v| !v.paused && v.internal.is_none()).map(|v| v.net.mac));
     let mut looped: Vec<Vec<u8>> = Vec::new();
 
     // Every interface, then whatever they sent each other, until quiet.
@@ -570,20 +579,31 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
             node.iface.poll(ts, &mut dev, &mut node.sockets);
         }
         for v in vifs.iter_mut().filter(|v| !v.paused) {
-            let mut dev = QueueDevice { rx: &mut v.rx, nic, looped: &mut looped, local: &local };
-            v.net.iface.poll(ts, &mut dev, &mut v.net.sockets);
+            poll_vif(v, nic, &mut looped, &local, ts);
         }
+        // What internal interfaces sent, to the internal interfaces here and other nodes.
+        let routed = route_internal(vifs, node, *tunnel, fab);
         if round == 0 {
             node.lease("node");
             for v in vifs.iter_mut().filter(|v| !v.paused) {
                 v.net.lease(&v.name);
             }
         }
-        if !deliver_looped(&mut looped, node.mac, node_rx, vifs) {
+        if !deliver_looped(&mut looped, node.mac, node_rx, vifs) && !routed {
             break;
         }
     }
-    for net in core::iter::once(&mut *node).chain(vifs.iter_mut().filter(|v| !v.paused).map(|v| &mut v.net)) {
+    // An internal interface announces itself on the internal network, not on the LAN.
+    for v in vifs.iter_mut().filter(|v| !v.paused) {
+        if let Some(i) = v.internal.as_mut()
+            && v.net.announce > 0
+            && let Some(ip) = v.net.ip
+        {
+            v.net.announce -= 1;
+            i.out.push(internal::garp(v.net.mac, ip.address()));
+        }
+    }
+    for net in core::iter::once(&mut *node).chain(vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()).map(|v| &mut v.net)) {
         if net.announce > 0
             && let Some(ip) = net.ip
             && nic.tx_available()
@@ -617,6 +637,22 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
             inbound.pop_front();
         }
     }
+    // The internal network's frames from other nodes.
+    if let Some(h) = *tunnel {
+        let mut got: Vec<(u32, Vec<u8>)> = Vec::new();
+        let sock = node.sockets.get_mut::<udp::Socket>(h);
+        while let Ok((data, meta)) = sock.recv() {
+            let IpAddress::Ipv4(src) = meta.endpoint.addr;
+            got.push((u32::from_be_bytes(src.octets()), data.to_vec()));
+        }
+        for (from, d) in got {
+            if let Some((principal, frame)) = fab.open(from, &d) {
+                let src = [frame[6], frame[7], frame[8], frame[9], frame[10], frame[11]];
+                let mut targets = internal_targets(vifs);
+                internal::deliver(fab, &mut targets, src, principal, &frame);
+            }
+        }
+    }
     // TCP connections: notify owners on readiness changes, free fully closed sockets.
     for net in core::iter::once(&mut *node).chain(vifs.iter_mut().map(|v| &mut v.net)) {
         for i in 0..net.tcp.len() {
@@ -636,13 +672,79 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
     };
     min(node.iface.poll_delay(ts, &node.sockets).map(|d| d.total_millis().max(1)));
     for v in vifs.iter_mut().filter(|v| !v.paused) {
-        let mut dev = QueueDevice { rx: &mut v.rx, nic, looped: &mut looped, local: &local };
-        v.net.iface.poll(ts, &mut dev, &mut v.net.sockets);
+        poll_vif(v, nic, &mut looped, &local, ts);
         min(v.net.iface.poll_delay(ts, &v.net.sockets).map(|d| d.total_millis().max(1)));
     }
+    let routed = route_internal(vifs, node, *tunnel, fab);
+    // Sealed frames for other nodes go out now.
+    if routed || vifs.iter().any(|v| v.internal.is_some()) {
+        let mut dev = NicDevice { nic, node_rx, vifs, looped: &mut looped, local: &local };
+        node.iface.poll(ts, &mut dev, &mut node.sockets);
+    }
     let looped_more = deliver_looped(&mut looped, node.mac, node_rx, vifs);
-    let pending = looped_more || !node_rx.is_empty() || vifs.iter().any(|v| !v.paused && !v.rx.is_empty());
+    let pending = looped_more || routed || !node_rx.is_empty() || vifs.iter().any(|v| !v.paused && !v.rx.is_empty());
     (delay, pending)
+}
+
+/// One workload interface's poll: a LAN one through the NIC, an internal one through its
+/// queues (internal.rs).
+fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local: &[[u8; 6]], ts: Instant) {
+    let Vif { rx, net, internal, .. } = v;
+    match internal {
+        Some(i) => {
+            let mut dev = internal::Device { rx, out: &mut i.out };
+            net.iface.poll(ts, &mut dev, &mut net.sockets);
+        }
+        None => {
+            let mut dev = QueueDevice { rx, nic, looped, local };
+            net.iface.poll(ts, &mut dev, &mut net.sockets);
+        }
+    }
+}
+
+/// This node's internal interfaces, as `internal::deliver` takes them.
+fn internal_targets(vifs: &mut [Vif]) -> Vec<internal::Target<'_>> {
+    vifs.iter_mut()
+        .filter(|v| !v.paused)
+        .filter_map(|v| {
+            let Vif { name, net, internal, rx, .. } = v;
+            let ip = net.ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
+            internal.as_mut().map(|i| (name.as_str(), net.mac, ip, i, rx))
+        })
+        .collect()
+}
+
+/// Frames the internal interfaces sent: each checked to be its interface's own, stamped with
+/// its principal, given to the internal interfaces here it is for, and sealed to the other
+/// nodes unless it was for one here. Returns whether anything was routed.
+fn route_internal(vifs: &mut [Vif], node: &mut Net, tunnel: Option<SocketHandle>, fab: &mut internal::Fabric) -> bool {
+    let mut sent: Vec<(u32, [u8; 6], Vec<u8>)> = Vec::new();
+    for v in vifs.iter_mut().filter(|v| !v.paused) {
+        let ip = v.net.ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
+        let mac = v.net.mac;
+        if let Some(i) = v.internal.as_mut() {
+            for f in i.out.drain(..) {
+                if internal::own_frame(&f, mac, ip) {
+                    sent.push((i.principal, mac, f));
+                }
+            }
+        }
+    }
+    let any = !sent.is_empty();
+    for (principal, from, f) in sent {
+        let dst = &f[..6];
+        let here = dst[0] & 1 == 0 && vifs.iter().any(|v| v.internal.is_some() && !v.paused && v.net.mac == dst);
+        let mut targets = internal_targets(vifs);
+        internal::deliver(fab, &mut targets, from, principal, &f);
+        if !here
+            && let Some(h) = tunnel
+            && let Some((to, d)) = fab.seal(principal, &f)
+        {
+            let ep = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bits(to)), net::INTERNAL_PORT);
+            let _ = node.sockets.get_mut::<udp::Socket>(h).send_slice(&d, ep);
+        }
+    }
+    any
 }
 
 /// Readiness notifications and cleanup for one TCP entry.
@@ -746,6 +848,12 @@ fn main(_arg: u64) {
         let mut sock = udp::Socket::new(rx, tx);
         sock.bind(FABRIC_PORT).expect("bind fabric port");
         st.udp = Some(node.sockets.add(sock));
+        // The internal network's tunnel (G2).
+        let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 64 * 1536]);
+        let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 64 * 1536]);
+        let mut sock = udp::Socket::new(rx, tx);
+        sock.bind(net::INTERNAL_PORT).expect("bind internal port");
+        st.tunnel = Some(node.sockets.add(sock));
         st.nic = Some(nic);
         st.node = Some(node);
     }
@@ -975,6 +1083,23 @@ fn import_tcp(net: &mut Net, blob: &[u8]) -> Result<usize, &'static str> {
 fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32, name: &str) -> Result<u64, &'static str> {
     let paused = mode & net::VIF_PAUSED != 0;
     let mode = mode & !net::VIF_PAUSED;
+    // An internal interface: its MAC and address follow from its principal (`ip` here).
+    let (name, accept) = name.split_once('\0').unwrap_or((name, ""));
+    let internal = (mode == net::VIF_INTERNAL).then(|| {
+        if ip < prism_abi::auth::P_FIRST {
+            return Err("an internal interface belongs to a service principal");
+        }
+        let accept = accept.split(',').filter_map(|a| a.trim().parse::<u32>().ok()).collect();
+        Ok(internal::Internal::new(ip, accept))
+    });
+    let internal = match internal {
+        Some(r) => Some(r?),
+        None => None,
+    };
+    let mac = match &internal {
+        Some(i) => internal::mac(i.principal),
+        None => mac,
+    };
     if mac[0] & 1 != 0 || mac == [0; 6] {
         return Err("not a unicast MAC");
     }
@@ -990,6 +1115,12 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
     }
     let nic = st.nic.as_mut().ok_or("no link")?;
     let mut net = Net::new(nic, mac, mode == net::VIF_DHCP);
+    if let Some(i) = &internal {
+        net.set_address(Ipv4Cidr::new(internal::address(i.principal), 16), None);
+        if let Some(f) = st.int.as_mut() {
+            f.forget_mac(mac);
+        }
+    }
     if mode == net::VIF_DHCP && ip != 0 && (1..=32).contains(&prefix) {
         // The address it had on its previous node: answer at once, DHCP confirms it.
         let gateway = (gw != 0).then(|| Ipv4Address::from_bits(gw));
@@ -1004,8 +1135,9 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
     }
     let id = st.next_vif;
     st.next_vif += 1;
-    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new() });
-    dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    let kind = if internal.is_some() { " (internal)" } else { "" };
+    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), internal });
+    dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up{kind}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     Ok(id)
 }
 
@@ -1243,8 +1375,10 @@ fn serve(ep: CapSlot) -> ! {
                         }
                     } else {
                         let s = sockets.get_mut::<tcp::Socket>(c.handle);
-                        if s.is_open() && s.may_send() {
-                            // Let queued data and the FIN go out; freed when closed.
+                        if s.is_open() && !matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
+                            // Let queued data and the FIN go out, also after a shutdown (an
+                            // HTTP server's reply ends with one): until they are acknowledged
+                            // the socket must stay to resend them. Freed when closed.
                             s.close();
                             let mut c = c;
                             c.closing = true;
@@ -1333,6 +1467,37 @@ fn serve(ep: CapSlot) -> ! {
                     Ok((h, ip, port)) => ipc::Message::new(0).word(h).word(ip).word(port),
                     Err(e) => ipc::Message::new(e),
                 }
+            }
+            net::TCP_PEER => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, int, .. } = &mut *st;
+                let peer = match net_of(node, vifs, my_net) {
+                    Some(Net { tcp, sockets, .. }) if tcp.get(h).is_some_and(|c| c.is_some()) => {
+                        match sockets.get::<tcp::Socket>(tcp[h].as_ref().unwrap().handle).remote_endpoint() {
+                            Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => Some((u32::from_be_bytes(a.octets()), port)),
+                            _ => Some((0, 0)),
+                        }
+                    }
+                    _ => None,
+                };
+                // Only an internal interface's peers are vouched for.
+                let internal = my_net != NODE && vifs.iter().any(|v| v.id == my_net && v.internal.is_some());
+                match peer {
+                    Some((ip, port)) => {
+                        let p = if internal { int.as_ref().map_or(0, |f| f.principal_of(ip)) } else { 0 };
+                        ipc::Message::new(0).word(p as u64).word(ip as u64).word(port as u64)
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
+            net::SET_KEY if substrate => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let mut st = STACK.lock();
+                let f = st.int.get_or_insert_with(internal::Fabric::default);
+                f.set_key(&scratch[..n]);
+                dprintln!("netd: internal network {}", if f.keyed() { "sealed with the cluster key" } else { "on this node only (no key)" });
+                ipc::Message::new(0)
             }
             net::TCP_INFO => {
                 let h = msg.word(0) as usize;

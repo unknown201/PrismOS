@@ -472,7 +472,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     // Its network: its workload's own interface (`vif=` from the leader), else the node's
     // address for connecting out only.
     let vif = match services.iter().find_map(|s| s.strip_prefix("vif=")) {
-        Some(spec) => match vif_up(spec) {
+        Some(spec) => match vif_up(spec, auth::principal_of(badge)) {
             Ok(v) => Some(v),
             Err(e) => {
                 if owned {
@@ -772,7 +772,23 @@ fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Res
         }
         r.word(0)
     };
-    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif, badge)
+    // An internal interface takes connections only from the services its manifest accepts
+    // (their principals, made if they have not run yet).
+    let vif = match vif {
+        Some(v) if v.rsplit(';').next().is_some_and(|mode| mode.trim() == "internal") && !m.accept.is_empty() => {
+            let mut ids = Vec::new();
+            for a in &m.accept {
+                let r = ipc::Message::new(auth::SERVICE).bytes(a.as_bytes()).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+                if r.label() != 0 {
+                    return Err(alloc::format!("accept {a}: no such service"));
+                }
+                ids.push(alloc::format!("{}", auth::principal_of(r.word(0))));
+            }
+            Some(alloc::format!("{v} accept={}", ids.join(",")))
+        }
+        other => other.map(String::from),
+    };
+    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif.as_deref(), badge)
 }
 
 // --- networks (One-machine W2) ----------------------------------------------------------------
@@ -825,29 +841,39 @@ fn parse_network_mode(mode: &str) -> Result<(u64, u64, u64, u64), String> {
             };
             Ok((net::VIF_STATIC, ip, prefix, gw))
         }
-        _ => Err(alloc::format!("network: `{mode}` is not dhcp, static or shared:<workload>")),
+        _ => Err(alloc::format!("network: `{mode}` is not dhcp, static, internal or shared:<workload>")),
     }
 }
 
-/// Bring up a workload's interface on this node's netd: `name;mac;mode`.
-fn vif_up(spec: &str) -> Result<(u64, CapSlot), String> {
-    vif_up_at(spec, (0, 0, 0))
+/// Bring up a workload's interface on this node's netd: `name;mac;mode`, for the workload's
+/// principal (an internal interface is its principal's).
+fn vif_up(spec: &str, principal: u32) -> Result<(u64, CapSlot), String> {
+    vif_up_with(spec, (0, 0, 0), 0, principal)
 }
 
 /// `vif_up` with the address it had on the node it comes from (ip, prefix, gateway), for a
-/// DHCP interface: it answers there at once while the lease is renewed.
-fn vif_up_at(spec: &str, at: (u64, u64, u64)) -> Result<(u64, CapSlot), String> {
-    vif_up_with(spec, at, 0)
-}
-
-/// `vif_up_at` with extra mode flags (`net::VIF_PAUSED`).
-fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64) -> Result<(u64, CapSlot), String> {
+/// DHCP interface (it answers there at once while the lease is renewed), and extra mode
+/// flags (`net::VIF_PAUSED`).
+fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64, principal: u32) -> Result<(u64, CapSlot), String> {
     let mut f = spec.splitn(3, ';');
     let (name, mac, mode) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or("dhcp"));
     let mac = u64::from_str_radix(mac, 16).map_err(|_| alloc::format!("{name}: bad MAC {mac}"))?;
-    let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
-    let (ip, prefix, gw) = if kind == net::VIF_DHCP { at } else { (ip, prefix, gw) };
-    let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind | flags).word(ip).word(prefix).word(gw).bytes(name.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
+    // The internal network (G2): the principal's interface, and whom it accepts.
+    let (kind, ip, prefix, gw, label) = match mode.trim().strip_prefix("internal") {
+        Some(rest) => {
+            if principal < auth::P_FIRST {
+                return Err(alloc::format!("{name}: an internal interface is a service's (`machine = true` workloads have none)"));
+            }
+            let accept = rest.trim().strip_prefix("accept=").unwrap_or("");
+            (net::VIF_INTERNAL, principal as u64, 0, 0, alloc::format!("{name}\0{accept}"))
+        }
+        None => {
+            let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
+            let (ip, prefix, gw) = if kind == net::VIF_DHCP { at } else { (ip, prefix, gw) };
+            (kind, ip, prefix, gw, String::from(name))
+        }
+    };
+    let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind | flags).word(ip).word(prefix).word(gw).bytes(label.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
     match (r.label(), r.caps().first()) {
         (0, Some(&c)) => Ok((r.word(0), c)),
         _ => {
@@ -1366,7 +1392,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 // Its connections, at the handles it holds (W5), before the interface answers
                 // anything (a segment meeting an empty table would get a reset).
                 let carried = tr.net_len > 0;
-                let v = vif_up_with(spec, tr.address, if carried { net::VIF_PAUSED } else { 0 })?;
+                let v = vif_up_with(spec, tr.address, if carried { net::VIF_PAUSED } else { 0 }, auth::principal_of(badge_of(&tr.services)))?;
                 if carried {
                     if let Err(e) = import_connections(v.0, &tr) {
                         vif_down(v);

@@ -49,6 +49,9 @@ pub struct Manifest {
     /// `writes = [...]`).
     pub reads: Vec<String>,
     pub writes: Vec<String>,
+    /// On the internal network: the services whose connections it accepts (`accept =
+    /// ["gate"]`; none: any internal peer).
+    pub accept: Vec<String>,
 }
 
 impl Manifest {
@@ -63,6 +66,7 @@ impl Manifest {
             machine: false,
             reads: Vec::new(),
             writes: Vec::new(),
+            accept: Vec::new(),
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -88,6 +92,7 @@ impl Manifest {
             machine: false,
             reads: Vec::new(),
             writes: Vec::new(),
+            accept: Vec::new(),
         };
         #[derive(PartialEq)]
         enum Section {
@@ -144,6 +149,7 @@ impl Manifest {
                     "machine" => m.machine = value == "true",
                     "reads" => m.reads = parse_array(value),
                     "writes" => m.writes = parse_array(value),
+                    "accept" => m.accept = parse_array(value),
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },

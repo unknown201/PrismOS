@@ -749,7 +749,7 @@ fn access_text(st: &State) -> String {
 }
 
 /// procd's `SERVICE`: the principal a workload runs as, made the first time (G1).
-fn service_principal(name: &str, reads: &str, writes: &str, folders: &str) -> Result<u64, String> {
+fn service_principal(name: &str, reads: &str, writes: &str, folders: &str, update: bool) -> Result<u64, String> {
     if name.is_empty() || name.len() > 32 || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_') {
         return Err(alloc::format!("{name}: not a name for a service principal"));
     }
@@ -762,7 +762,7 @@ fn service_principal(name: &str, reads: &str, writes: &str, folders: &str) -> Re
         if p.kind != "service" {
             return Err(alloc::format!("{name} is a {} here, not a service: rename one of them", p.kind));
         }
-        if p.reads != reads || p.writes != writes || p.folders != folders {
+        if update && (p.reads != reads || p.writes != writes || p.folders != folders) {
             let mut q = p.clone();
             q.reads = reads;
             q.writes = writes;
@@ -1799,9 +1799,11 @@ fn main(_arg: u64) {
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             auth::SERVICE => {
+                // The name alone: a lookup (what an internal interface accepts), no update.
+                let update = scratch[..n].contains(&0);
                 let mut f = scratch[..n].split(|&b| b == 0).map(|x| String::from_utf8_lossy(x).into_owned());
                 let (name, reads, writes, folders) = (f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default(), f.next().unwrap_or_default());
-                match if auth::is_machine(caller) { service_principal(name.trim(), &reads, &writes, &folders) } else { Err(String::from("only the machine runs workloads")) } {
+                match if auth::is_machine(caller) { service_principal(name.trim(), &reads, &writes, &folders, update) } else { Err(String::from("only the machine runs workloads")) } {
                     Ok(b) => ipc::Message::new(0).word(b),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }

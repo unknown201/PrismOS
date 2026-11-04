@@ -67,6 +67,9 @@ struct Supervisor {
     /// fabricd's endpoint and the same secret: every new fabricd instance gets it first, so
     /// its datagrams are sealed with the cluster key.
     fabric: Option<(CapSlot, Vec<u8>)>,
+    /// netd's endpoint and the same secret: the internal network's frames between nodes
+    /// are sealed with it (gateway proposal G2).
+    net: Option<(CapSlot, Vec<u8>)>,
 }
 
 static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
@@ -99,6 +102,7 @@ fn main(_arg: u64) {
         store: None,
         casd: None,
         fabric: None,
+        net: None,
     });
     // Exits are watched from the start: a service that dies during boot is restarted.
     thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
@@ -220,8 +224,10 @@ fn main(_arg: u64) {
         let s = g.as_mut().unwrap();
         s.casd = Some((fs_ep, key.clone()));
         s.fabric = Some((fabric_ep, key.clone()));
+        s.net = Some((net_ep, key.clone()));
     }
     send_fabric_key(fabric_ep, &key);
+    send_net_key(net_ep, &key);
     match prism_store::Store(fs_ep).info() {
         Ok(_) => {
             SUP.lock().as_mut().unwrap().store = Some(fs_ep);
@@ -384,7 +390,7 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
     dprintln!("init: {name} restarted ({reason}), generation {generation}{}", if trial { ", on trial" } else { "" });
     // A new casd waits for the pool secret before it serves; a new fabricd stays silent
     // until it has the cluster key.
-    let (casd, fabric) = (s.casd.clone(), s.fabric.clone());
+    let (casd, fabric, netd) = (s.casd.clone(), s.fabric.clone(), s.net.clone());
     drop(g);
     if name == "casd"
         && let Some((ep, key)) = casd
@@ -396,6 +402,11 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
         && let Some((ep, key)) = fabric
     {
         send_fabric_key(ep, &key);
+    }
+    if name == "netd"
+        && let Some((ep, key)) = netd
+    {
+        send_net_key(ep, &key);
     }
     Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }))
 }
@@ -618,6 +629,15 @@ fn send_fabric_key(ep: CapSlot, key: &[u8]) {
     match ipc::Message::new(fabric::SET_KEY).bytes(key).call(ep) {
         Ok(r) if r.label() == 0 => {}
         other => dprintln!("init: fabricd refused the cluster key: {:?}", other.map(|r| r.label())),
+    }
+}
+
+/// Gives netd the cluster secret for the internal network's tunnel (empty: frames stay on
+/// their node).
+fn send_net_key(ep: CapSlot, key: &[u8]) {
+    match ipc::Message::new(prism_abi::net::SET_KEY).bytes(key).call(ep) {
+        Ok(r) if r.label() == 0 => {}
+        other => dprintln!("init: netd refused the cluster key: {:?}", other.map(|r| r.label())),
     }
 }
 
