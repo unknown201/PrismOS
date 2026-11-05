@@ -37,65 +37,10 @@ const imports = {
         if (r.status === 204) { pass(8, "auth\tok"); connect(); } else { r.text().then((t) => pass(8, "auth\tbad\t" + t.trim())); }
       }).catch(() => pass(8, "auth\tbad"));
     },
-    // Passkeys (WebAuthn), the only way people log in: "login", "add\t<label>" for the
-    // signed-in person, or "enroll\t<invite code>" for a new person's first passkey. webd only
-    // carries these messages; authd checks them. The module hears `auth\tok|bad\t<why>` after
-    // a login or an enrollment and `passkey\t<message>` after an addition.
+    // Ceremonies and key slots belong to the separate signin origin.
     js_passkey(ptr, len) {
-      const [what, arg] = str(ptr, len).split("\t");
-      const enroll = what === "enroll";
-      const login = what === "login" || enroll;
-      const label = enroll ? "" : arg;
-      const b64 = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
-      const unb64 = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
-      const fail = (e) => pass(8, login ? "auth\tbad\t" + e : "passkey\t" + e);
-      if (!window.PublicKeyCredential) return fail("this browser offers no passkeys here (WebAuthn needs https or localhost)");
-      const post = (url, body) => fetch(url, { method: "POST", body: body });
-      // An admin's new passkey also unlocks nodes when its provider offers PRF (setup
-      // proposal S4): a second touch evaluates PRF for a fresh salt, and authd keeps a key
-      // slot. Anyone else's options request is refused, and nothing is asked.
-      let made = null;
-      const slot = () => (made ? post("/passkey/options?purpose=slot", "") : Promise.resolve(null))
-        .then((r) => (r && r.ok ? r.json() : null))
-        .then((o) => {
-          if (!o) return null;
-          const salt = crypto.getRandomValues(new Uint8Array(32));
-          return navigator.credentials.get({ publicKey: { challenge: unb64(o.challenge), rpId: o.rpId, userVerification: "preferred", timeout: 120000,
-              allowCredentials: [{ type: "public-key", id: made }], extensions: { prf: { eval: { first: salt } } } } })
-            .then((c) => {
-              const x = c.getClientExtensionResults();
-              const prf = x.prf && x.prf.results && x.prf.results.first;
-              if (!prf) return "this passkey logs in but offers no PRF, so it cannot unlock nodes";
-              return post("/passkey/slot", [b64(c.rawId), b64(c.response.clientDataJSON), b64(c.response.authenticatorData), b64(c.response.signature), b64(salt), b64(prf)].join("\n"))
-                .then((r) => r.text()).then((t) => t.trim());
-            });
-        })
-        .catch(() => "no key slot (the passkey was not touched again)");
-      post("/passkey/options?purpose=" + (enroll ? "enroll" : login ? "login" : "register"), enroll ? arg : "")
-        .then((r) => (r.ok ? r.json() : r.text().then((t) => Promise.reject(t.trim()))))
-        .then((o) => login && !enroll
-          ? navigator.credentials.get({ publicKey: { challenge: unb64(o.challenge), rpId: o.rpId, userVerification: "preferred", timeout: 120000 } })
-              .then((c) => post("/passkey/login", [b64(c.rawId), b64(c.response.clientDataJSON), b64(c.response.authenticatorData), b64(c.response.signature)].join("\n")))
-          : navigator.credentials.create({ publicKey: {
-              challenge: unb64(o.challenge), rp: { id: o.rpId, name: "PrismOS" },
-              user: { id: unb64(o.userId), name: o.userName, displayName: o.userName },
-              pubKeyCredParams: [{ type: "public-key", alg: -7 }],
-              authenticatorSelection: { residentKey: "required", userVerification: "preferred" },
-              extensions: { prf: {} },
-              attestation: "none", timeout: 120000 } })
-              .then((c) => { made = c.rawId; return post("/passkey/register", [label || "", b64(c.response.clientDataJSON), b64(c.response.attestationObject), enroll ? arg : ""].join("\n")); }))
-        .then((r) => {
-          if (r.status >= 300) return r.text().then((t) => fail(t.trim()));
-          if (login && !enroll) { pass(8, "auth\tok"); connect(); return null; }
-          return r.text().then((t) => {
-            if (!enroll) pass(8, "passkey\t" + t.trim());
-            return slot().then((s) => {
-              if (enroll) { pass(8, "auth\tok"); connect(); }
-              if (s) pass(8, "passkey\t" + s);
-            });
-          });
-        })
-        .catch((e) => fail(typeof e === "string" ? e : (e && e.name === "NotAllowedError" ? "cancelled" : (e && e.message) || "failed")));
+      const what = str(ptr, len).split("\t")[0];
+      location.assign(what === "login" ? "/.prism/login" : "/.prism/account");
     },
     // Pick a file and PUT it to url + its name; progress and the result come back as events.
     js_upload(ptr, len) {

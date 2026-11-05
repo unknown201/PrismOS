@@ -1297,9 +1297,10 @@ pub mod auth {
     /// Request bytes = `name\ntoken\nhow` (how: `web`, `console`). Reply label 0: data[0] =
     /// session badge, bytes = the session secret (for a cookie); label 1: bytes = why not.
     pub const LOGIN: u64 = 1;
-    /// Request bytes = a session secret. Reply label 0: data[0] = badge, bytes = name.
+    /// Request bytes = a session secret. Scoped by caller: svc:gate = signin, machine = admin.
+    /// Reply label 0: data[0] = badge, bytes = name; other clients cannot replay a secret.
     pub const SESSION: u64 = 2;
-    /// Request data[0] = badge. Ends that session.
+    /// Request data[0] = badge. Ends an owned session and its descendants.
     pub const LOGOUT: u64 = 3;
     /// Request data[0] = badge, bytes = `verb what` (verbs `run`, `use`, `read`, `write`,
     /// `share`, `admin`). Reply label 0: bytes = the principal's name; label 1: bytes = why.
@@ -1328,7 +1329,7 @@ pub mod auth {
     /// Report a decision a service took on its own (pkgd, init, fabricd): data[0] = badge,
     /// data[1] = 1 allowed / 0 refused, bytes = `verb what`.
     pub const NOTE: u64 = 11;
-    /// Passkeys (U4), from the login services only (webd). A challenge: data[0] = the
+    /// Passkeys (U4), from the signin service only (svc:gate). A challenge: data[0] = the
     /// session that will register a passkey, or 0 for a login. Reply label 0: data[0] = the
     /// person's principal id (0 for a login), bytes = 32 challenge bytes, then their name.
     /// A challenge is good once, for two minutes.
@@ -1346,7 +1347,7 @@ pub mod auth {
     /// `local` (a local CA's certificate for the name); and from the setup page (webd), each
     /// with the console's code: `setup-check <code>`, `setup-name <code> <name>`,
     /// `setup-local <code>`, `setup-own <code>` (webd stored a checked certificate),
-    /// `setup-acme <code>` (webd got one from an ACME CA and renews it),
+    /// `setup-acme <code>` (the setup service got one; gate renews it),
     /// `setup-finish <code>` (ends setup, answers an invite for admin). Reply bytes = text.
     pub const CLUSTER: u64 = 15;
     /// A key slot for an admin's passkey (setup proposal S4): data[0] = the session; bytes
@@ -1367,6 +1368,11 @@ pub mod auth {
     pub const SERVICE: u64 = 17;
     /// Admin route management: bytes = list | add <route record> | remove <host> <path>.
     pub const ROUTE: u64 = 18;
+    /// Login service: NUL-separated signin secret, client, exact redirect, S256 challenge.
+    /// Returns a one-use code (60 seconds). Only svc:gate may issue grants.
+    pub const GRANT: u64 = 19;
+    /// Client: NUL-separated code, verifier, client, exact redirect. Returns badge + secret.
+    pub const REDEEM: u64 = 20;
 }
 
 /// The unlock record (setup proposal S4): what a node reads before it has the cluster

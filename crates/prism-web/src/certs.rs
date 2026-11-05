@@ -29,7 +29,18 @@ pub fn record(tag: &str) -> Option<u64> {
     let m = machine();
     let mut ids = m.find(&alloc::format!("{tag} -backup-copy")).unwrap_or_default();
     ids.extend(m.find(&alloc::format!("{tag} backup-copy")).unwrap_or_default());
-    ids.into_iter().find(|&id| m.stat(id).is_ok_and(|s| s.owner < prism_abi::auth::P_FIRST))
+    let gate = if matches!(tag, "web-cert" | "web-key" | "acme-config") { gate_owner() } else { None };
+    ids.into_iter().find(|&id| m.stat(id).is_ok_and(|s| s.owner < prism_abi::auth::P_FIRST || Some(s.owner) == gate))
+}
+
+/// Only the actual gate's capability/registered service id is a certificate authority.
+fn gate_owner() -> Option<u32> {
+    use prism_abi::{auth, slots};
+    use prism_rt::ipc;
+    let me = prism_rt::auth::whoami(slots::AUTH, 0)?;
+    if me.1 == "gate" { return Some(me.0); }
+    let r = ipc::Message::new(auth::SERVICE).bytes(b"gate").call(slots::AUTH).ok()?;
+    (r.label() == 0).then(|| auth::principal_of(r.word(0)))
 }
 
 pub fn read_record(tag: &str) -> Option<String> {

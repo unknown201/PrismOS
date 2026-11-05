@@ -98,6 +98,9 @@ impl Head {
         Ok(h)
     }
     pub fn forwarded(&self, start: &str, extra: &str, response: bool) -> Vec<u8> {
+        self.forwarded_client(start, extra, response, false)
+    }
+    pub fn forwarded_client(&self, start: &str, extra: &str, response: bool, admin: bool) -> Vec<u8> {
         let mut out = alloc::format!("{start}\r\n");
         let nominated: Vec<&str> = self.header("connection").unwrap_or("").split(',').map(str::trim).collect();
         for (k, v) in &self.headers {
@@ -111,14 +114,14 @@ impl Head {
             }
             if !response && k == "cookie" {
                 let cookies: Vec<&str> =
-                    v.split(';').map(str::trim).filter(|c| !c.starts_with("__Host-prism_") && !c.starts_with("__Secure-prism_gate=")).collect();
+                    v.split(';').map(str::trim).filter(|c| (!c.starts_with("__Host-prism_") || (admin && (c.starts_with("__Host-prism_admin=") || c.starts_with("__Host-prism_flow=")))) && !c.starts_with("__Secure-prism_gate=")).collect();
                 if !cookies.is_empty() {
                     out.push_str(&alloc::format!("cookie: {}\r\n", cookies.join("; ")));
                 }
                 continue;
             }
             // A backend cannot set gateway-owned authentication cookies.
-            if response && k == "set-cookie" && (v.starts_with("__Host-prism_") || v.starts_with("__Secure-prism_gate=")) {
+            if response && k == "set-cookie" && !(admin && (v.starts_with("__Host-prism_admin=") || v.starts_with("__Host-prism_flow="))) && (v.starts_with("__Host-prism_") || v.starts_with("__Secure-prism_gate=")) {
                 continue;
             }
             out.push_str(&alloc::format!("{k}: {v}\r\n"));
@@ -212,7 +215,7 @@ pub fn parse(bytes: &[u8], response: bool, head_request: bool) -> Result<Option<
             return Err("invalid header");
         }
         let k = k.to_ascii_lowercase();
-        if ["host", "content-length", "transfer-encoding", "connection", "upgrade", "expect"].contains(&k.as_str()) && headers.iter().any(|(old, _)| old == &k)
+        if ["host", "content-length", "transfer-encoding", "connection", "upgrade", "expect", "origin", "cookie"].contains(&k.as_str()) && headers.iter().any(|(old, _)| old == &k)
         {
             return Err("duplicate framing header");
         }
@@ -313,5 +316,17 @@ mod tests {
         let out = String::from_utf8(h.forwarded(&h.start, "", false)).unwrap();
         assert!(!out.contains("forged") && !out.contains("admin") && !out.contains("hidden") && !out.contains("secret"));
         assert!(out.contains("app=ok"));
+    }
+    #[test]
+    fn admin_cookies_are_not_application_cookies() {
+        let (h, _) = parse(b"GET / HTTP/1.1\r\nHost: admin.test\r\nCookie: __Host-prism_admin=admin; __Host-prism_flow=flow; __Host-prism_signin=signin\r\n\r\n", false, false).unwrap().unwrap();
+        let app = String::from_utf8(h.forwarded(&h.start, "", false)).unwrap();
+        let admin = String::from_utf8(h.forwarded_client(&h.start, "", false, true)).unwrap();
+        assert!(!app.contains("prism_"));
+        assert!(admin.contains("prism_admin=admin") && admin.contains("prism_flow=flow") && !admin.contains("signin"));
+        let (h, _) = parse(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nSet-Cookie: __Host-prism_admin=a\r\nSet-Cookie: __Host-prism_signin=s\r\n\r\n", true, false).unwrap().unwrap();
+        assert!(!String::from_utf8(h.forwarded(&h.start, "", true)).unwrap().contains("prism_"));
+        let admin = String::from_utf8(h.forwarded_client(&h.start, "", true, true)).unwrap();
+        assert!(admin.contains("prism_admin=a") && !admin.contains("prism_signin"));
     }
 }

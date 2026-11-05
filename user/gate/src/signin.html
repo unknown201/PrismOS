@@ -1,0 +1,11 @@
+<!doctype html>
+<html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>PrismOS sign in</title>
+<body><main><h1>PrismOS</h1><p id="status">Sign in with your passkey.</p>
+<button id="login">Sign in</button>
+<section><h2>Enroll a passkey</h2><label>Invite code <input id="invite" autocomplete="off"></label>
+<button id="enroll">Use invite</button></section>
+<section id="account" hidden><h2>Your account</h2><label>Passkey label <input id="label" maxlength="32"></label>
+<button id="add">Add passkey</button><button id="slot">Enable node unlock</button>
+<p><a id="admin">Open administration</a></p><button id="logout">Sign out everywhere</button></section>
+<pre id="message" role="status"></pre></main><script src="/signin.js"></script></body></html>

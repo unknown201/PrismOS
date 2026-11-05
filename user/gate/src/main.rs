@@ -1,4 +1,4 @@
-//! G3: confined TLS reverse proxy. Authentication routes fail closed until G4/G5.
+//! TLS gateway, signin origin and authenticated admin proxy.
 #![no_std]
 #![no_main]
 extern crate alloc;
@@ -14,6 +14,8 @@ use prism_web::{
     tls,
 };
 
+mod signin;
+mod setup;
 prism_rt::entry!(main);
 const LAN: CapSlot = slots::ARG1;
 const INTERNAL: CapSlot = slots::ARG7;
@@ -124,6 +126,7 @@ fn destination(name: &str) -> Option<u32> {
 struct Conn {
     h: u64,
     source: u32,
+    admin: bool,
     tls: Option<tls::Tls>,
     rx: Vec<u8>,
     tx: Vec<u8>,
@@ -150,6 +153,7 @@ impl Conn {
         Self {
             h,
             source,
+            admin: false,
             tls,
             rx: Vec::new(),
             tx: Vec::new(),
@@ -230,13 +234,24 @@ fn start(c: &mut Conn, h: Head, base: &str, routes: &[Route], key: &SigningKey, 
         return Err("certificate does not cover host");
     }
     let (method, target) = h.request();
-    let signin = alloc::format!("auth.{base}");
+    let signin = prism_web::login::signin(base);
     if host == signin && target == "/.well-known/jwks.json" && method == "GET" {
         c.tx.extend(http::response("200 OK", "application/json", assertion::jwks(key.verifying_key()).as_bytes()));
         c.closing = true;
         return Ok(());
     }
-    let Some(route) = routes.iter().filter(|r| r.matches(&host, target, base)).max_by_key(|r| r.path.len()) else {
+    if host == signin {
+        if !signin::allow(c.source) { c.reply("429 Too Many Requests", "signin rate limit"); return Ok(()); }
+        if !private(c.source) { c.reply("403 Forbidden", "cluster signin is LAN only"); return Ok(()); }
+        let Body::Length(n) = h.body else { return Err("signin requires Content-Length"); };
+        c.tx.extend(signin::handle(&h, &c.rx[..n as usize], base));
+        c.rx.drain(..n as usize);
+        c.closing = true;
+        return Ok(());
+    }
+    c.admin = host == prism_web::login::admin(base);
+    let admin = Route { host: "admin".into(), app: "admin".into(), path: "/".into(), workload: "webd".into(), port: 8080, auth: "prism".into(), allow: "prism:role:admin".into(), lan: true, strip: false, trust: String::new() };
+    let Some(route) = (if c.admin { Some(&admin) } else { routes.iter().filter(|r| r.matches(&host, target, base)).max_by_key(|r| r.path.len()) }) else {
         c.reply("404 Not Found", "no route\n");
         return Ok(());
     };
@@ -244,7 +259,7 @@ fn start(c: &mut Conn, h: Head, base: &str, routes: &[Route], key: &SigningKey, 
         c.reply("403 Forbidden", "LAN only\n");
         return Ok(());
     }
-    if route.auth != "public" {
+    if !c.admin && route.auth != "public" {
         c.reply("503 Service Unavailable", "route authentication is not available yet\n");
         return Ok(());
     }
@@ -276,7 +291,7 @@ fn start(c: &mut Conn, h: Head, base: &str, routes: &[Route], key: &SigningKey, 
     entropy::fill(&mut nonce);
     let token = assertion::sign(key, &alloc::format!("https://{signin}"), &audience, method, &url, now, &nonce);
     let extra = alloc::format!("X-Forwarded-For: {}\r\nX-Forwarded-Proto: https\r\nX-Forwarded-Host: {host}\r\nX-Prism-Assertion: {token}\r\n", ip(c.source));
-    c.send = h.forwarded(&alloc::format!("{method} {rewritten} HTTP/1.1"), &extra, false);
+    c.send = h.forwarded_client(&alloc::format!("{method} {rewritten} HTTP/1.1"), &extra, false, c.admin);
     c.method = method.into();
     c.request = h.body.clone();
     c.keep = !h.close;
@@ -311,11 +326,33 @@ fn pump(c: &mut Conn, base: &str, routes: &[Route], key: &SigningKey, names: &[S
         match proxy::parse(&c.rx, false, false) {
             Err(e) => c.reply("400 Bad Request", e),
             Ok(Some((h, n))) => {
+                if (c.tls.is_some() && h.host().ok().as_deref() == Some(prism_web::login::signin(base).as_str()))
+                    || (c.tls.is_none() && names.is_empty() && h.request().1.starts_with("/setup")) {
+                    match h.body {
+                        Body::Length(size) if size <= 16 * 1024 => {
+                            if c.rx.len() < n + size as usize {
+                                if now.saturating_sub(c.head_since) > HEAD_TIMEOUT { c.reply("408 Request Timeout", "signin body timeout"); }
+                                return Ok(active);
+                            }
+                        }
+                        _ => { c.reply("413 Content Too Large", "signin body must have a bounded Content-Length"); return Ok(true); }
+                    }
+                }
                 c.rx.drain(..n);
-                if c.tls.is_none() {
+                if c.tls.is_none() && names.is_empty() && h.request().1.starts_with("/setup") {
+                    let (method, path) = h.request();
+                    let host = h.header("host").unwrap_or("");
+                    let origin = alloc::format!("http://{host}");
+                    if !private(c.source) || (method != "GET" && h.header("origin") != Some(origin.as_str())) {
+                        c.reply("403 Forbidden", "setup requires the LAN origin");
+                    } else if let Body::Length(size) = h.body {
+                        c.tx.extend(setup::handle(method, path, &c.rx[..size as usize]));
+                        c.closing = true;
+                    }
+                } else if c.tls.is_none() {
                     // Only registered hostnames are eligible for a redirect.
                     let host = h.host().unwrap_or_default();
-                    if routes.iter().any(|r| r.hostname(base) == host) || host == alloc::format!("auth.{base}") {
+                    if routes.iter().any(|r| r.hostname(base) == host) || host == prism_web::login::signin(base) || host == prism_web::login::admin(base) {
                         let location = alloc::format!("Location: https://{host}{}\r\n", h.request().1);
                         c.tx.extend(http::response_with("308 Permanent Redirect", "text/plain", &location, b""));
                         c.closing = true;
@@ -385,7 +422,7 @@ fn pump(c: &mut Conn, base: &str, routes: &[Route], key: &SigningKey, names: &[S
                             c.response_started = true;
                             c.websocket = status == 101;
                         }
-                        c.tx.extend(response.forwarded(&response.start, "", true));
+                        c.tx.extend(response.forwarded_client(&response.start, "", true, c.admin));
                     }
                     _ if c.upstream_eof => {
                         c.reply("502 Bad Gateway", "backend closed before headers\n");
@@ -463,9 +500,8 @@ fn main(_: u64) {
     let (mut http_listener, mut https_listener) = (None, None);
     let mut refreshed = 0;
     let mut conns: Vec<Conn> = Vec::new();
-    // webd still owns certificate issuance during G3; the shared ACME engine is moved
-    // to the sign-in host with setup and account ceremonies in G4. No duplicate renewer.
-    dprintln!("gate: G3 proxy starting; protected routes fail closed");
+    prism_web::acme::init(true);
+    dprintln!("gate: proxy and signin starting; application authentication remains closed");
     loop {
         let now = sys::uptime_ms();
         if refreshed == 0 || now - refreshed >= 5000 {

@@ -4,8 +4,9 @@ kind = "service"
 singleton = true
 autostart = true
 network = "dhcp"
-# Not acme-config (the DNS provider's token): webd still issues and renews the certificate.
-reads = ["route", "cluster-config", "web-cert", "web-key"]
+# The gate owns renewal; setup provisions these records before normal operation.
+reads = ["cluster-ca", "route", "cluster-config", "web-cert", "web-key", "acme-config"]
+writes = ["web-cert", "web-key", "acme-config"]
 [[component]]
 name = "gate"
 binary = "gate"

@@ -256,7 +256,13 @@ impl Access {
 
     /// May the caller add or remove this tag (on a node it may share)?
     pub fn may_tag(&self, c: Caller, tag: &str) -> bool {
-        c.full() || (c.class == Class::Person && (!s::machine_tag(tag) || (tag == "backup" && self.people.iter().any(|p| p.id == c.principal && p.service))))
+        if c.full() { return true; }
+        if c.class != Class::Person { return false; }
+        if !s::machine_tag(tag) { return true; }
+        self.people.iter().any(|p| {
+            p.id == c.principal && p.service && (tag == "backup"
+                || (p.name == "gate" && ["web-cert", "web-key", "acme-config"].contains(&tag) && has(&p.write, tag)))
+        })
     }
 
     /// The owner recorded for a node this caller creates.

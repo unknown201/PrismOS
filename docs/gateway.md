@@ -1,13 +1,18 @@
-# Gateway G3
+# Gateway
 
 The `gate` workload terminates TLS on its own LAN address and forwards HTTP/1.1 to
 internal workloads. It runs as `svc:gate`, with a second, principal-bound internal
 interface. Neither network endpoint grants control of netd. `ps` shows its LAN address;
 point the cluster's DNS names at that address.
 
-G3 supplies routing and transport. Passkey sign-in, the admin relying-party flow, and
-authenticated application sessions are G4/G5. Until those steps land, webd retains its
-existing address, TLS, passkey ceremonies, setup/unlock handling, and ACME renewal thread.
+G4 adds `auth.<base>` for passkeys and `admin.<base>` for administration. Both names
+point at the gate. The admin route is built in, LAN-only, and requires a cluster admin.
+webd serves plain HTTP on its internal interface, admitting only the gate. It retains
+machine authority to mint the signed-in person's capabilities; its network identity is
+separately `svc:webd`. Normal webd no longer serves TLS or passkey ceremonies. The gate
+renews ACME certificates and serves console-code protected configuration at
+`https://auth.<base>/setup`. Before a certificate exists, LAN-only `/setup` on the gate
+is available over HTTP. The boot-time setup server also provisions the first certificate.
 The implementation of TLS, HTTP/WebSockets, certificates, ACME, JSON and entropy now lives
 in `crates/prism-web`, shared by both services. ACME requests and CSRs include the base
 name and its wildcard. Imported certificates must cover both too. An existing base-only
@@ -52,9 +57,9 @@ while its original's node is out of reach (`prism_store::Cluster::records`), so 
 route stays removed. `route remove` deletes the copies too; a route whose node is out of
 reach cannot be removed until that node is back (its copy would return with it).
 
-The default is `auth = prism`, `expose = lan`. **Every non-public route returns 503 until
-authentication is implemented**; an empty allow-list never makes it public. `auth` and
-`admin` hosts are reserved for G4. External/node targets, app-owned sessions, manifest
+The default is `auth = prism`, `expose = lan`. **Every non-public application route returns 503 until
+G5**; an empty allow-list never makes it public. `auth` and
+`admin` hosts are reserved for the built-in first-party origins. External/node targets, app-owned sessions, manifest
 route creation, provider lists, and the `.local` naming scheme are later work.
 
 For paths within one application:
@@ -90,6 +95,8 @@ while its node is away the gate signs with casd's copy of it rather than a new k
 
 Client-supplied `Forwarded`, `X-Forwarded-*` and `X-Prism-*` headers are removed. Gateway
 session cookies are removed on requests, and backends cannot set reserved gateway cookies.
+Only the built-in admin backend receives/sets `__Host-prism_admin` and `__Host-prism_flow`;
+no backend receives or sets the signin cookie.
 The gateway supplies the observed source, HTTPS scheme and matched host. TLS SNI must
 match HTTP Host. Unknown hosts do not get an open redirect through port 80.
 
@@ -134,3 +141,44 @@ signing-key persistence, and route removal. It runs one node: route copies need 
 (removal and re-adding with a copy on the other node were checked by hand in a two-node
 QEMU). Logs go to `out/g3-acceptance.log`, `out/g3-serial.log` and `out/g3-qemu.log`.
 It does not flash or publish to the Proxmox VMs.
+
+## Sign-in and administration (G4)
+
+Open `https://admin.<base>/`. webd creates a two-minute flow and redirects to the signin
+leaf with state and an S256 PKCE challenge. Passkey enrollment, login, addition and PRF
+key-slot creation run on that leaf. An invite from `user invite alice` opens it directly.
+After login, authd grants a single-use 60-second code for the exact registered admin
+callback. webd redeems it with its verifier, creates the host-only admin cookie, and mints
+the person's capabilities. The signin secret cannot authenticate to webd, nor vice versa.
+All cookies use Secure, HttpOnly, Path=/, SameSite=Lax and the `__Host-` prefix.
+
+webd checks netd's attested `svc:gate` peer and the pinned ES256 assertion, including
+issuer, audience, method, URL, expiry and replay. POST/PUT/DELETE/PATCH and WebSocket
+upgrades additionally require the exact admin Origin; absent Origin is refused.
+
+Admin logout ends that child session. **Sign out everywhere** on the signin page ends
+the parent and its children. `user kick alice` changes the account's persisted session
+generation, revoking it on every node. webd rechecks HTTP requests, WebSockets and
+transfers every ten seconds; account changes additionally depend on the five-second
+authd account refresh. Codes and sessions stay at their issuer; another node's webd
+forwards redemption and session checks there over the authenticated fabric. If that node
+is unavailable, the session fails closed and the user must sign in again.
+
+For domain clusters, old base-domain passkeys need a fresh invite and enrollment for
+`auth.<base>`. Existing base-domain PRF slots are excluded from new unlock records.
+S4 records now name the signin leaf and the gate's MAC/address; a locked node takes over
+that LAN interface and accepts unlock PRF only over TLS on the signin origin. `.local`
+origin helpers retain `<cluster>.local` for signin and use `<cluster>-admin.local` for
+admin; certificate expansion and mDNS remain G7.
+
+Build then run `python tools/test_gateway_login.py` for an isolated QEMU acceptance test.
+It uses a software ES256 authenticator, validates the gate's local CA, and tests invite
+enrollment, adding a passkey, PRF slot creation, admin WebSocket commands, state/code replay,
+PKCE, redirect validation, client isolation, Origin enforcement, logout, WebSocket revocation
+and direct LAN refusal. This is a one-node software-authenticator test; physical passkey
+interaction, a locked-node reboot and cross-node redemption are not exercised by it.
+No production VM is changed.
+
+Signin is LAN-only in G4, with a 120-request/minute limit per source and authd's account
+failure backoff. Pending flows/codes and stored sessions are bounded. Application sign-in
+and internet-facing cluster-account policy remain G5.

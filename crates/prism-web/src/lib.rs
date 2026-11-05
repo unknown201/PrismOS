@@ -5,6 +5,7 @@ pub mod json;
 pub mod route;
 pub mod proxy;
 pub mod assertion;
+pub mod login;
 #[cfg(feature = "runtime")]
 pub mod tls;
 #[cfg(feature = "runtime")]

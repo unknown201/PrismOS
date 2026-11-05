@@ -4,10 +4,9 @@
 //! service's endpoint, so their output streams back to the tab that started them, and the
 //! tables of the interface are answered straight from `procd`, `fabricd`, `pkgd`, `init` and
 //! `fsd`. Files and store objects stream in and out through frames (`PUT`/`GET /file`,
-//! `/object`). People log in with an account (`POST /login` with a name and a token; authd
-//! issues a session and its secret becomes the cookie); everything a browser then asks for
-//! runs with capabilities minted with that person's badge, so procd, pkgd and the store see
-//! who it is, not webd. While no account has a token the interface is open, as the machine.
+//! `/object`). The gate terminates TLS and performs passkey ceremonies. webd accepts only
+//! gate-attested, signed internal requests and redeems PKCE-bound authorization codes for
+//! admin-scoped sessions. Every browser operation uses capabilities minted for that person.
 //! The browser does the rendering; this service only relays.
 //!
 //! Two threads: the main thread is the console every web-started program writes to (its
@@ -22,6 +21,7 @@ use prism_web::certs;
 use prism_web::entropy;
 use prism_web::http;
 mod ops;
+mod relying;
 mod setup;
 use prism_web::tls;
 
@@ -104,25 +104,8 @@ fn set_caller(who: &Option<(Caps, String)>) {
 
 /// Signed-in browsers: (session secret, their capabilities, name, last confirmed ms).
 static PEOPLE: Mutex<Vec<(String, Caps, String, u64)>> = Mutex::new(Vec::new());
-/// Whether any account has a token (then every request needs a session), and when asked.
-static LOCKED: Mutex<(bool, u64)> = Mutex::new((false, 0));
-/// How long a session is trusted before authd is asked again (a `user kick` or a logout
-/// elsewhere takes effect within this).
+/// Session revocation takes effect within this interval.
 const RECHECK_MS: u64 = 10_000;
-
-fn locked() -> bool {
-    let now = sys::uptime_ms();
-    {
-        let l = LOCKED.lock();
-        if l.1 != 0 && now < l.1 + 3000 {
-            return l.0;
-        }
-    }
-    // When authd cannot answer, err on the side of a login.
-    let v = ipc::Message::new(auth::LOCKED).call(AUTHD).map(|r| r.word(0) != 0).unwrap_or(true);
-    *LOCKED.lock() = (v, now);
-    v
-}
 
 fn mint_caps(badge: u64) -> Option<Caps> {
     let m = |src: CapSlot| cap::mint(0, src, 0, Rights::SEND | Rights::GRANT, badge).ok();
@@ -138,9 +121,6 @@ fn drop_caps(c: Caps) {
 /// Who a request with this cookie is: Some((caps, name)) when it may come in (the machine
 /// itself while no account has a token), None when it must log in.
 fn who_is(cookie: Option<&str>) -> Option<(Caps, String)> {
-    if !locked() {
-        return Some((MACHINE, String::new()));
-    }
     let secret = cookie.filter(|c| !c.is_empty())?;
     let now = sys::uptime_ms();
     if let Some((_, caps, name, at)) = PEOPLE.lock().iter().find(|(s, _, _, _)| s == secret)
@@ -231,7 +211,7 @@ fn main(_arg: u64) {
     SHARED.lock().net_ntf = ntf;
     thread::spawn(net_thread, ntf as u64).expect("network thread");
     // Certificates by ACME, and their renewal (setup proposal Section 10).
-    acme::init(!setup::active());
+    if setup::active() { acme::init(false); }
 
     let ep = slots::ARG0;
     let mut scratch = [0u8; console::MAX_BYTES];
@@ -330,6 +310,7 @@ enum Upload {
 }
 
 struct Conn {
+    secret: Option<String>,
     handle: u64,
     /// Application bytes in and out (decrypted when the connection is TLS).
     rx: Vec<u8>,
@@ -354,7 +335,7 @@ struct Conn {
 
 impl Conn {
     fn new(handle: u64, now: u64, tls: Option<tls::Tls>) -> Conn {
-        Conn { handle, rx: Vec::new(), tx: Vec::new(), wire: Vec::new(), tls, ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None, who: None }
+        Conn { secret: None, handle, rx: Vec::new(), tx: Vec::new(), wire: Vec::new(), tls, ws: false, close_after_flush: false, closed: false, since: now, frame: None, filled: 0, download: None, upload: None, who: None }
     }
 
     /// Bytes queued for the socket, whichever buffer holds them.
@@ -402,27 +383,6 @@ fn listen(ntf: CapSlot, port: u64) -> u64 {
     }
 }
 
-/// The TLS configuration: the cluster's certificate (S2) when one is stored, else the
-/// build's (the ramdisk's `etc/web.*`, the same in every image: a stand-in until setup).
-/// Also its fingerprint (zeros for the build's).
-fn tls_config() -> (Option<alloc::sync::Arc<rustls::ServerConfig>>, [u8; 32]) {
-    if let Some((cfg, print)) = certs::current() {
-        return (Some(cfg), print);
-    }
-    let built = (|| {
-        let cert = ramdisk_file("etc/web.crt")?;
-        let key = ramdisk_file("etc/web.key")?;
-        match tls::config(alloc::vec![cert], rustls::pki_types::PrivateKeyDer::Pkcs8(key.into())) {
-            Ok(c) => Some(c),
-            Err(e) => {
-                dprintln!("webd: no TLS: {e}");
-                None
-            }
-        }
-    })();
-    (built, [0; 32])
-}
-
 /// Accept everything waiting on a listener.
 fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerConfig>>, conns: &mut [Option<Conn>], ntf: CapSlot, now: u64) {
     while let Ok(r) = ipc::Message::new(net::TCP_ACCEPT).word(listener).call(netd()) {
@@ -430,6 +390,10 @@ fn accept_all(listener: u64, tls_cfg: Option<&alloc::sync::Arc<rustls::ServerCon
             break;
         }
         let handle = r.word(0);
+        if !setup::active() && !relying::peer(handle) {
+            let _ = ipc::Message::new(net::TCP_CLOSE).word(handle).call(netd());
+            continue;
+        }
         let tls = match tls_cfg {
             Some(cfg) => match tls::Tls::new(cfg) {
                 Ok(t) => Some(t),
@@ -461,7 +425,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
     // web interface's network, with the cluster's certificate (S4).
     let (mut port, setup_tls) = if setup { setup::prepare() } else { (PORT, None) };
     let mut listener = listen(ntf, port);
-    let (mut tls_cfg, mut tls_print) = if setup { (setup_tls, [0; 32]) } else { tls_config() };
+    let mut tls_cfg = setup_tls;
     let mut tls_listener = tls_cfg.as_ref().map(|_| listen(ntf, TLS_PORT));
     if setup {
         setup::banner();
@@ -469,10 +433,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
     }
     let mut looked = sys::uptime_ms();
-    if tls_listener.is_none() && !setup {
-        dprintln!("webd: no certificate (cargo xtask cert); HTTPS is off");
-    }
-    SHARED.lock().https = tls_listener.is_some();
+    SHARED.lock().https = !setup || tls_listener.is_some();
     let mut conns: Vec<Option<Conn>> = (0..MAX_CONNS).map(|_| None).collect();
     let mut files: Vec<(String, Option<Vec<u8>>)> = Vec::new();
     let mut buf = [0u8; net::MAX_BYTES];
@@ -540,17 +501,6 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         if !setup && now >= looked + 10_000 {
             looked = now;
             SHARED.lock().cluster = certs::cluster_name().unwrap_or_default();
-            if let Some((cfg, print)) = certs::current()
-                && print != tls_print
-            {
-                dprintln!("webd: serving the cluster's certificate");
-                tls_cfg = Some(cfg);
-                tls_print = print;
-                if tls_listener.is_none() {
-                    tls_listener = Some(listen(ntf, TLS_PORT));
-                    SHARED.lock().https = true;
-                }
-            }
         }
 
         // New connections.
@@ -566,7 +516,15 @@ extern "C" fn net_thread(ntf: u64) -> ! {
 
         for (i, slot) in conns.iter_mut().enumerate() {
             let Some(c) = slot.as_mut() else { continue };
-            // Everything done for this connection is done as its person.
+            // Long-lived sockets and transfers observe revocation too.
+            if !setup && (c.ws || c.upload.is_some() || c.download.is_some()) {
+                c.who = who_is(c.secret.as_deref());
+                if c.who.is_none() {
+                    release_connection(c, i);
+                    *slot = None;
+                    continue;
+                }
+            }
             set_caller(&c.who);
             let mut finished = false;
             if c.tls.is_some() {
@@ -684,24 +642,30 @@ extern "C" fn net_thread(ntf: u64) -> ! {
             }
             flush(c, &mut busy);
             if c.closed || (c.close_after_flush && c.queued() == 0) {
-                let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(netd());
-                abandon(c);
-                let orphans: Vec<Session> = {
-                    let mut sh = SHARED.lock();
-                    let (mine, keep): (Vec<Session>, Vec<Session>) = sh.sessions.drain(..).partition(|s| s.conn == i);
-                    sh.sessions = keep;
-                    mine
-                };
-                for s in orphans {
-                    ops::release(s);
-                }
-                if let Some((cap, va)) = c.frame.take() {
-                    let _ = mem::unmap_from(0, va, FRAME_PAGES);
-                    let _ = cap::delete(cap);
-                }
+                release_connection(c, i);
                 *slot = None;
             }
         }
+    }
+}
+
+/// Release resources even after authd revoked (and who_is dropped) the user's caps.
+fn release_connection(c: &mut Conn, i: usize) {
+    set_caller(&None);
+    let _ = ipc::Message::new(net::TCP_CLOSE).word(c.handle).call(netd());
+    abandon(c);
+    let orphans: Vec<Session> = {
+        let mut sh = SHARED.lock();
+        let (mine, keep): (Vec<Session>, Vec<Session>) = sh.sessions.drain(..).partition(|s| s.conn == i);
+        sh.sessions = keep;
+        mine
+    };
+    for s in orphans {
+        ops::release(s);
+    }
+    if let Some((cap, va)) = c.frame.take() {
+        let _ = mem::unmap_from(0, va, FRAME_PAGES);
+        let _ = cap::delete(cap);
     }
 }
 
@@ -826,29 +790,6 @@ fn receive_tls(c: &mut Conn) -> bool {
         }
     }
     finished
-}
-
-// --- passkeys (U4): webd carries the browser's WebAuthn messages; authd checks them ---------
-
-/// The site (WebAuthn rpId) and origin of a request, from its Host header. WebAuthn takes
-/// names, not addresses: a browser that came by IP address is told to use a name.
-fn site(c: &Conn, req: &http::Request) -> Result<(String, String), String> {
-    let host = req.host.clone().unwrap_or_default();
-    let name = if host.starts_with('[') { host.split(']').next().unwrap_or("").trim_start_matches('[') } else { host.split(':').next().unwrap_or("") };
-    let name = name.to_ascii_lowercase();
-    let scheme = if c.tls.is_some() { "https" } else { "http" };
-    let cluster = SHARED.lock().cluster.clone();
-    // Passkeys are made for the cluster's name (the browser may be on it or a name under it).
-    if !cluster.is_empty() {
-        if name != cluster && !name.ends_with(&alloc::format!(".{cluster}")) {
-            return Err(alloc::format!("passkeys work at https://{cluster}/ (the cluster's name), not {host}"));
-        }
-        return Ok((cluster, alloc::format!("{scheme}://{host}")));
-    }
-    if name.is_empty() || name.contains(':') || name.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
-        return Err(alloc::format!("passkeys need a name, not an address, and this cluster has none yet: run `cluster setup` at a console (not {host})"));
-    }
-    Ok((name, alloc::format!("{scheme}://{host}")))
 }
 
 /// A `cluster` request to authd: Ok(text) or Err(why).
@@ -992,177 +933,12 @@ fn auth_text(r: &ipc::Reply, at: usize) -> String {
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
-/// `{"challenge", "rpId", "userId", "userName"}` for `navigator.credentials`: a login's, or
-/// (`register`) the signed-in person's for a new passkey.
-fn passkey_options(c: &mut Conn, req: &http::Request, purpose: &str, invite: &str) {
-    c.close_after_flush = true;
-    let (rp, _) = match site(c, req) {
-        Ok(s) => s,
-        Err(e) => return c.respond("400 Bad Request", &e),
-    };
-    let (badge, invite) = match purpose {
-        "register" => match &c.who {
-            Some((caps, _)) if caps.badge != 0 => (caps.badge, ""),
-            _ => return c.respond("401 Unauthorized", "log in first to add a passkey"),
-        },
-        // A key slot (S4): an admin's passkey that will unlock nodes.
-        "slot" => match &c.who {
-            Some((caps, _)) if caps.badge != 0 => match prism_rt::auth::require(AUTHD, caps.badge, "admin", "key slot") {
-                Ok(()) => (caps.badge, ""),
-                Err(_) => return c.respond("403 Forbidden", "only admins' passkeys unlock nodes"),
-            },
-            _ => return c.respond("401 Unauthorized", "log in first"),
-        },
-        "enroll" if !invite.is_empty() => (0, invite),
-        "enroll" => return c.respond("400 Bad Request", "expected the invite code"),
-        _ => (0, ""),
-    };
-    match ipc::Message::new(auth::KEY_CHALLENGE).word(badge).bytes(invite.as_bytes()).call(AUTHD) {
-        Ok(r) if r.label() == 0 => {
-            let id = r.word(0);
-            let mut b = [0u8; 160];
-            let n = r.bytes_at(1, &mut b);
-            if n < 32 {
-                return c.respond("503 Service Unavailable", "authd gave no challenge");
-            }
-            let name = String::from_utf8_lossy(&b[32..n]).into_owned();
-            let json = alloc::format!(
-                "{{\"challenge\":\"{}\",\"rpId\":\"{rp}\",\"userId\":\"{}\",\"userName\":\"{}\"}}",
-                http::b64url(&b[..32]),
-                http::b64url(&id.to_be_bytes()),
-                name.replace('"', "")
-            );
-            c.tx.extend_from_slice(&http::response("200 OK", "application/json", json.as_bytes()));
-        }
-        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
-        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
-    }
-}
-
-/// Body lines: label, clientDataJSON, attestationObject (base64url).
-/// Body lines: label, clientDataJSON, attestationObject (base64url), and for a first
-/// passkey the invite code (the person is then logged in).
-fn passkey_register(c: &mut Conn, req: &http::Request, body: &str) {
-    c.close_after_flush = true;
-    let mut lines = body.lines();
-    let label = lines.next().unwrap_or("").trim().replace('\0', "");
-    let (Some(cdj), Some(att)) = (lines.next().and_then(http::unb64url), lines.next().and_then(http::unb64url)) else {
-        return c.respond("400 Bad Request", "expected a label, clientDataJSON and attestationObject");
-    };
-    let invite = lines.next().unwrap_or("").trim().replace('\0', "");
-    let badge = match &c.who {
-        Some((caps, _)) if caps.badge != 0 => caps.badge,
-        _ if !invite.is_empty() => 0,
-        _ => return c.respond("401 Unauthorized", "log in first to add a passkey"),
-    };
-    let invite = if badge != 0 { String::new() } else { invite };
-    let (rp, origin) = match site(c, req) {
-        Ok(s) => s,
-        Err(e) => return c.respond("400 Bad Request", &e),
-    };
-    let mut b = alloc::format!("{rp}\0{origin}\0{label}\0{invite}\0").into_bytes();
-    b.extend_from_slice(&(cdj.len() as u16).to_le_bytes());
-    b.extend_from_slice(&cdj);
-    b.extend_from_slice(&att);
-    if b.len() > prism_abi::IPC_DATA_BYTES - 16 {
-        return c.respond("400 Bad Request", "the passkey's registration is too large (ask for attestation \"none\")");
-    }
-    match ipc::Message::new(auth::KEY_REGISTER).word(badge).bytes(&b).call(AUTHD) {
-        Ok(r) if r.label() == 0 => {
-            let session = r.word(0);
-            let t = auth_text(&r, 1);
-            let (secret, text) = t.split_once('\n').unwrap_or(("", t.as_str()));
-            if session != 0 && !secret.is_empty() {
-                // Enrolled from an invite: logged in.
-                let secure = if c.tls.is_some() { "; Secure" } else { "" };
-                let head = alloc::format!("Set-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\n");
-                c.tx.extend_from_slice(&http::response_with("200 OK", "text/plain", &head, text.as_bytes()));
-            } else {
-                c.tx.extend_from_slice(&http::response("200 OK", "text/plain", text.as_bytes()));
-            }
-        }
-        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
-        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
-    }
-}
-
-/// Body lines: credential id, clientDataJSON, authenticatorData, signature (base64url).
-fn passkey_login(c: &mut Conn, req: &http::Request, body: &str) {
-    c.close_after_flush = true;
-    let (rp, origin) = match site(c, req) {
-        Ok(s) => s,
-        Err(e) => return c.respond("400 Bad Request", &e),
-    };
-    let f: Vec<Vec<u8>> = body.lines().filter_map(http::unb64url).collect();
-    let [id, cdj, ad, sig] = f.as_slice() else { return c.respond("400 Bad Request", "expected the credential id, clientDataJSON, authenticatorData and signature") };
-    if id.len() > 255 {
-        return c.respond("400 Bad Request", "credential id too long");
-    }
-    let mut b = alloc::format!("{rp}\0{origin}\0web\0").into_bytes();
-    b.push(id.len() as u8);
-    b.extend_from_slice(id);
-    b.extend_from_slice(&(cdj.len() as u16).to_le_bytes());
-    b.extend_from_slice(cdj);
-    b.extend_from_slice(&(ad.len() as u16).to_le_bytes());
-    b.extend_from_slice(ad);
-    b.extend_from_slice(sig);
-    if b.len() > prism_abi::IPC_DATA_BYTES - 8 {
-        return c.respond("400 Bad Request", "the passkey's answer is too large");
-    }
-    match ipc::Message::new(auth::KEY_LOGIN).bytes(&b).call(AUTHD) {
-        Ok(r) if r.label() == 0 => {
-            let mut s = [0u8; 80];
-            let n = r.bytes_at(1, &mut s);
-            let secret = String::from_utf8_lossy(&s[..n]).into_owned();
-            let secure = if c.tls.is_some() { "; Secure" } else { "" };
-            let head = alloc::format!("HTTP/1.1 204 No Content\r\nSet-Cookie: prism={secret}; Path=/; HttpOnly; SameSite=Strict; Max-Age=2592000{secure}\r\nConnection: close\r\n\r\n");
-            c.tx.extend_from_slice(head.as_bytes());
-        }
-        Ok(r) => c.respond("401 Unauthorized", &auth_text(&r, 0)),
-        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
-    }
-}
-
-/// A key slot for the logged-in admin's passkey (S4). Body lines (base64url): credential
-/// id, clientDataJSON, authenticatorData, signature (an answer to a `slot` challenge), the
-/// salt and the passkey's PRF output for it.
-fn passkey_slot(c: &mut Conn, req: &http::Request, body: &str) {
-    c.close_after_flush = true;
-    let badge = match &c.who {
-        Some((caps, _)) if caps.badge != 0 => caps.badge,
-        _ => return c.respond("401 Unauthorized", "log in first"),
-    };
-    let (rp, origin) = match site(c, req) {
-        Ok(s) => s,
-        Err(e) => return c.respond("400 Bad Request", &e),
-    };
-    let f: Vec<Vec<u8>> = body.lines().filter_map(http::unb64url).collect();
-    let [id, cdj, ad, sig, salt, prf] = f.as_slice() else { return c.respond("400 Bad Request", "expected the credential id, clientDataJSON, authenticatorData, signature, salt and PRF output") };
-    if id.len() > 255 || salt.len() != 32 || prf.len() != 32 {
-        return c.respond("400 Bad Request", "a 32-byte salt and PRF output, and a credential id under 256 bytes");
-    }
-    let mut b = alloc::format!("{rp}\0{origin}\0").into_bytes();
-    b.push(id.len() as u8);
-    b.extend_from_slice(id);
-    for part in [cdj, ad, sig] {
-        b.extend_from_slice(&(part.len() as u16).to_le_bytes());
-        b.extend_from_slice(part);
-    }
-    b.extend_from_slice(salt);
-    b.extend_from_slice(prf);
-    if b.len() > prism_abi::IPC_DATA_BYTES - 16 {
-        return c.respond("400 Bad Request", "the passkey's answer is too large");
-    }
-    match ipc::Message::new(auth::KEY_SLOT).word(badge).bytes(&b).call(AUTHD) {
-        Ok(r) if r.label() == 0 => c.respond("200 OK", &auth_text(&r, 0)),
-        Ok(r) => c.respond("400 Bad Request", &auth_text(&r, 0)),
-        Err(_) => c.respond("503 Service Unavailable", "authd is not answering"),
-    }
-}
-
 /// Answer a request head. Uploads and downloads set up the transfer; the loop streams.
 fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &mut Vec<(String, Option<Vec<u8>>)>) {
     let (path, query) = req.path.split_once('?').unwrap_or((req.path.as_str(), ""));
+    if setup::active() && !setup::request_allowed(c.tls.as_ref(), req) {
+        c.respond("403 Forbidden", "unlock requires the signin origin"); c.close_after_flush = true; return;
+    }
     // Setup mode serves the setup page and nothing else (no one can log in yet).
     if setup::active() && !(path == "/setup" || path.starts_with("/setup/") || path == "/ca.crt") {
         c.close_after_flush = true;
@@ -1173,10 +949,30 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
         }
         return;
     }
+    if !setup::active() {
+        if !relying::verify(c.handle, req) {
+            c.respond("403 Forbidden", "gate assertion or admin Origin refused"); c.close_after_flush = true; return;
+        }
+        if req.method == "GET" && path == "/.prism/callback" { relying::callback(c, req, query); return; }
+        if req.method == "GET" && path == "/.prism/login" { relying::begin(c); return; }
+        if req.method == "GET" && matches!(path, "/.prism/account" | "/setup") {
+            let base = SHARED.lock().cluster.clone();
+            let suffix = if path == "/setup" { "setup" } else { "" };
+            let head = alloc::format!("Location: https://{}/{suffix}\r\n", prism_web::login::signin(&base));
+            c.tx.extend(http::response_with("302 Found", "text/plain", &head, b"")); c.close_after_flush = true; return;
+        }
+    }
+    if !setup::active() && path.starts_with("/setup/") { c.respond("404 Not Found", "setup is on the signin host"); return; }
     // No one logs in before setup (and authd has not started).
+    c.secret = req.cookie.clone();
     c.who = if setup::active() { None } else { who_is(req.cookie.as_deref()) };
     set_caller(&c.who);
     let authed = c.who.is_some();
+    if !setup::active() && !authed && path != "/auth" {
+        if req.method == "GET" && path == "/" { relying::begin(c); }
+        else { c.respond("401 Unauthorized", "log in at /.prism/login"); c.close_after_flush = true; }
+        return;
+    }
     match (req.method.as_str(), path) {
         ("GET", "/auth") => {
             let state = if authed { "ok" } else { "locked" };
@@ -1191,10 +987,6 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
             let name = String::from(body.trim().split('\n').next().unwrap_or("").trim());
             let _ = ipc::Message::new(auth::LOGIN).bytes(alloc::format!("{name}\n\nweb").as_bytes()).call(AUTHD);
             c.respond("410 Gone", "there are no tokens: log in with your passkey (an invite from an admin enrolls one)");
-        }
-        ("POST", "/passkey/options") => {
-            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            passkey_options(c, req, &http::query(query, "purpose"), body.trim());
         }
         ("GET", "/setup") => serve_static(c, "/setup.html", files),
         ("GET", "/ca.crt") => {
@@ -1211,18 +1003,6 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
             let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
             setup_step(c, &p[7..], &body);
         }
-        ("POST", "/passkey/register") => {
-            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            passkey_register(c, req, &body);
-        }
-        ("POST", "/passkey/login") => {
-            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            passkey_login(c, req, &body);
-        }
-        ("POST", "/passkey/slot") => {
-            let body = String::from_utf8_lossy(&c.rx[body_start..]).into_owned();
-            passkey_slot(c, req, &body);
-        }
         ("POST", "/logout") => {
             if let Some((caps, _)) = &c.who
                 && caps.badge != 0
@@ -1234,7 +1014,7 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
                 }
             }
             c.who = None;
-            c.tx.extend_from_slice(b"HTTP/1.1 204 No Content\r\nSet-Cookie: prism=; Path=/; HttpOnly; Max-Age=0\r\nConnection: close\r\n\r\n");
+            c.tx.extend(http::response_with("204 No Content", "text/plain", &prism_web::login::set_cookie("admin", "", 0), b""));
             c.close_after_flush = true;
         }
         _ if !authed => {

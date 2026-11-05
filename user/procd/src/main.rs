@@ -882,9 +882,14 @@ fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64, principal: u32) -> R
     // The internal network (G2): the principal's interface, and whom it accepts.
     let (kind, ip, prefix, gw, label) = match mode.trim().strip_prefix("internal") {
         Some(rest) => {
-            if principal < auth::P_FIRST {
-                return Err(alloc::format!("{name}: an internal interface is a service's (`machine = true` workloads have none)"));
-            }
+            // Machine workloads retain their authority, but have a separate attested
+            // service identity on the internal network. Only procd can create this VIF.
+            let principal = if principal < auth::P_FIRST {
+                let spec = alloc::format!("{name}\0\0\0");
+                let r = ipc::Message::new(auth::SERVICE).bytes(spec.as_bytes()).call(AUTHD).map_err(|_| "network principal unavailable")?;
+                if r.label() != 0 { return Err("network principal refused".into()); }
+                auth::principal_of(r.word(0))
+            } else { principal };
             let accept = rest.trim().strip_prefix("accept=").unwrap_or("");
             (net::VIF_INTERNAL, principal as u64, 0, 0, alloc::format!("{name}\0{accept}"))
         }

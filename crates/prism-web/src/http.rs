@@ -15,6 +15,9 @@ pub struct Request {
     pub cookie: Option<String>,
     /// The `Host` header: the name (and port) the browser used.
     pub host: Option<String>,
+    pub origin: Option<String>,
+    pub assertion: Option<String>,
+    pub flow: Option<String>,
 }
 
 impl Request {
@@ -74,6 +77,7 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
     let mut content_length = None;
     let mut cookie = None;
     let mut host = None;
+    let (mut origin, mut assertion, mut flow) = (None, None, None);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -83,17 +87,25 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
             ws_key = Some(v);
         } else if k.eq_ignore_ascii_case("host") {
             host = Some(String::from(v));
+        } else if k.eq_ignore_ascii_case("origin") {
+            if origin.is_some() { return None; }
+            origin = Some(String::from(v));
+        } else if k.eq_ignore_ascii_case("x-prism-assertion") {
+            if assertion.is_some() { return None; }
+            assertion = Some(String::from(v));
         } else if k.eq_ignore_ascii_case("content-length") {
             content_length = v.parse().ok();
         } else if k.eq_ignore_ascii_case("cookie") {
+            if let Some(v) = crate::login::cookie(v, "__Host-prism_flow") { flow = Some(String::from(v)); }
             for part in v.split(';') {
-                if let Some(val) = part.trim().strip_prefix("prism=") {
+                if let Some(val) = part.trim().strip_prefix("__Host-prism_admin=") {
+                    if cookie.is_some() { return None; }
                     cookie = Some(val.trim());
                 }
             }
         }
     }
-    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from), host }, end))
+    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from), host, origin, assertion, flow }, end))
 }
 
 /// The value of `key` in a query string, percent-decoded.

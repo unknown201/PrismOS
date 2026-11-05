@@ -55,6 +55,7 @@ use prism_store::{Cluster, Store};
 use spin::Mutex;
 
 mod cluster;
+mod sessions;
 mod routes;
 mod keyslots;
 mod webauthn;
@@ -75,6 +76,7 @@ const REMOTE_TTL_MS: u64 = 10_000;
 
 #[derive(Clone, Debug, Default)]
 struct Principal {
+    generation: u64,
     id: u32,
     kind: String,
     name: String,
@@ -134,6 +136,9 @@ struct Rule {
 
 #[derive(Clone, Debug)]
 struct Session {
+    generation: u64,
+    client: String,
+    parent: u64,
     badge: u64,
     principal: u32,
     secret: String,
@@ -401,6 +406,7 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
         match k.trim() {
+            "generation" => p.generation = v.parse().unwrap_or(0),
             "id" => p.id = v.parse().ok()?,
             "kind" => p.kind = v.to_string(),
             "name" => p.name = v.to_string(),
@@ -424,7 +430,8 @@ fn parse_principal(text: &str, node: u64) -> Option<Principal> {
 fn render(p: &Principal) -> String {
     let service = if p.kind == "service" { alloc::format!("reads = {}\nwrites = {}\nfolders = {}\n", p.reads.join(","), p.writes.join(","), p.folders.join(",")) } else { String::new() };
     alloc::format!(
-        "id = {}\nkind = {}\nname = {}\ntags = {}\ninvite = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n{service}",
+        "generation = {}\nid = {}\nkind = {}\nname = {}\ntags = {}\ninvite = {}\nmembers = {}\nmemory = {}\nprocs = {}\nstore = {}\nnodes = {}\npasskeys = {}\n{service}",
+        p.generation,
         p.id,
         p.kind,
         p.name,
@@ -652,11 +659,12 @@ fn resolve(badge: u64) -> Option<Who> {
         drop(st);
         return confirm_remote(badge);
     }
-    if !st.sessions.iter().any(|s| s.badge == badge) {
+    if !sessions::live(&st, badge) {
         return None;
     }
     refresh(&mut st);
     let p = st.by_id(auth::principal_of(badge))?.clone();
+    if !st.sessions.iter().any(|s| s.badge == badge && s.generation == p.generation) { return None; }
     Some((p.name.clone(), st.effective_tags(&p)))
 }
 
@@ -880,7 +888,12 @@ fn record(tag: &str) -> u64 {
     let m = machine();
     let mut ids = m.find(&alloc::format!("{tag} -backup-copy")).unwrap_or_default();
     ids.extend(m.find(&alloc::format!("{tag} backup-copy")).unwrap_or_default());
-    ids.into_iter().find(|&id| machine_owned(&m, id)).unwrap_or(0)
+    let gate = if matches!(tag, "web-cert" | "web-key" | "acme-config") {
+        m.find("principal:gate -backup-copy").unwrap_or_default().into_iter().filter(|id| machine_owned(&m, *id))
+            .find_map(|id| parse_principal(&String::from_utf8_lossy(&m.read_all(id).ok()?), id))
+            .filter(|p| p.kind == "service").map(|p| p.id)
+    } else { None };
+    ids.into_iter().find(|&id| m.stat(id).is_ok_and(|s| s.owner < auth::P_FIRST || Some(s.owner) == gate)).unwrap_or(0)
 }
 
 /// Rewrites a machine record (its node, or a new one here with `tags`).
@@ -950,8 +963,8 @@ fn make_local(st: &mut State, name: &str) -> Result<String, String> {
     write_record(&mut cert_node, &["web-cert", "backup"], chain.as_bytes())?;
     audit_line(st, "cluster", "system", &alloc::format!("local certificate for {name}{}", if made { " (a new cluster CA)" } else { "" }));
     Ok(alloc::format!(
-        "the interface's certificate for {name} and *.{name} is the local CA's{}: devices trust it once by installing https://{name}/ca.crt\n",
-        if made { " (a new CA)" } else { "" }
+        "the interface's certificate for {name} and *.{name} is the local CA's{}: devices trust it once by installing https://{}/ca.crt\n",
+        if made { " (a new CA)" } else { "" }, prism_web::login::signin(name)
     ))
 }
 
@@ -966,7 +979,7 @@ fn set_name(st: &mut State, name: &str) -> Result<String, String> {
     save_cluster(&mut c)?;
     st.cluster = Some(c.clone());
     audit_line(st, "cluster", "system", &alloc::format!("name {name}"));
-    let mut t = alloc::format!("the cluster is {name}: passkeys are made for it; point it at the web interface's address in your DNS\n");
+    let mut t = alloc::format!("the cluster is {name}: point {} and {} at the gate's address; passkeys belong to the signin host\n", prism_web::login::signin(&name), prism_web::login::admin(&name));
     if changed && c.mode == "local" {
         t.push_str(&make_local(st, &name)?);
     } else if changed && c.mode == "own" {
@@ -1012,8 +1025,8 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
     let machine_caller = auth::is_machine(caller);
     // From the setup page (webd), with a console's code.
     if let Some(step) = w.first().and_then(|s| s.strip_prefix("setup-")) {
-        if !machine_caller {
-            return Err(String::from("not a login service"));
+        if !machine_caller && !sessions::gate(caller) {
+            return Err(String::from("not a setup service"));
         }
         let mut st = lock_state();
         check_setup(&mut st, w.get(1).copied().unwrap_or(""))?;
@@ -1107,9 +1120,13 @@ fn open_session(st: &mut State, p: &Principal, how: &str) -> (u64, String) {
     let sid = ((st.my_tag as u32) << 16) | (st.next_session & 0xffff);
     st.next_session = st.next_session.wrapping_add(1).max(1);
     let badge = auth::badge(p.id, sid);
-    let secret = st.secret();
-    st.sessions.retain(|s| s.badge != badge);
-    st.sessions.push(Session { badge, principal: p.id, secret: secret.clone(), started: now, how: how.into() });
+    let secret = { let random = st.secret(); alloc::format!("{:04x}.{random}", st.my_tag) };
+    st.sessions.retain(|s| s.badge != badge && s.parent != badge && now < s.started + 30 * 86400 * 1000);
+    if st.sessions.len() >= 4096 {
+        let oldest = st.sessions[0].badge;
+        st.sessions.retain(|s| s.badge != oldest && s.parent != oldest);
+    }
+    st.sessions.push(Session { generation: p.generation, client: "signin".into(), parent: 0, badge, principal: p.id, secret: secret.clone(), started: now, how: how.into() });
     audit_line(st, "login", &p.name, &alloc::format!("{how} session {:#x}", sid));
     (badge, secret)
 }
@@ -1200,6 +1217,7 @@ fn clean_label(s: &str, n: usize) -> String {
 /// is then logged in: (session badge or 0, its secret, what was added).
 fn key_register(badge: u64, raw: &[u8]) -> Result<(u64, String, String), String> {
     let (h, rest) = head(raw, 4).ok_or("malformed registration")?;
+    sessions::site(&h[0], &h[1])?;
     let (cdj, att) = piece(rest, true).ok_or("malformed registration")?;
     let c = webauthn::client(cdj)?;
     let by_invite = badge == 0 && !h[3].trim().is_empty();
@@ -1300,13 +1318,14 @@ fn invited<'a>(st: &'a State, c: &str) -> Option<&'a Principal> {
 /// How to use an invite: the code, and the link when the cluster has a name.
 fn invite_text(st: &State, name: &str, c: &str) -> String {
     match st.cluster.as_ref().map(|k| k.name.clone()).filter(|n| !n.is_empty()) {
-        Some(n) => alloc::format!("invite for {name}: {c} (24 h, once)\nopen https://{n}/#invite={c} to enroll a passkey\n"),
+        Some(n) => alloc::format!("invite for {name}: {c} (24 h, once)\nopen https://{}/#invite={c} to enroll a passkey\n", prism_web::login::signin(&n)),
         None => alloc::format!("invite for {name}: {c} (24 h, once)\nenter it under \"I have an invite\" in the web interface (the cluster has no name yet: `cluster setup`)\n"),
     }
 }
 
 fn key_login(raw: &[u8]) -> Result<(u64, String), String> {
     let (h, rest) = head(raw, 3).ok_or("malformed login")?;
+    sessions::site(&h[0], &h[1])?;
     let (id, rest) = piece(rest, false).ok_or("malformed login")?;
     let (cdj, rest) = piece(rest, true).ok_or("malformed login")?;
     let (ad, sig) = piece(rest, true).ok_or("malformed login")?;
@@ -1569,7 +1588,11 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
         ["keys", name] => keys_op(&mut st, name, None),
         ["unkey", name, n] => keys_op(&mut st, name, Some(n)),
         ["kick", name] => {
-            let Some(id) = st.by_name(name).map(|p| p.id) else { return Err(String::from("no such account")) };
+            let Some(mut p) = st.by_name(name).cloned() else { return Err(String::from("no such account")) };
+            let id = p.id;
+            p.generation = p.generation.wrapping_add(1);
+            save(&mut p)?;
+            if let Some(q) = st.principals.iter_mut().find(|q| q.id == id) { *q = p; }
             let before = st.sessions.len();
             st.sessions.retain(|s| s.principal != id);
             Ok(alloc::format!("{} session(s) ended\n", before - st.sessions.len()))
@@ -1730,7 +1753,7 @@ fn main(_arg: u64) {
         };
         let n = if msg.len() > at { msg.bytes_at(at, &mut scratch) } else { 0 };
         let text = String::from_utf8_lossy(&scratch[..n]).into_owned();
-        let reply = match label {
+        let reply = if let Some(r) = sessions::remote(caller, label, &text, w0) { r } else { match label {
             auth::LOGIN => {
                 let mut f = text.splitn(3, '\n');
                 let (name, token, how) = (f.next().unwrap_or("").trim(), f.next().unwrap_or("").trim(), f.next().unwrap_or("web").trim());
@@ -1738,37 +1761,30 @@ fn main(_arg: u64) {
                 audit("deny", if name.is_empty() { "?" } else { name }, "login with a token (people log in with passkeys)");
                 ipc::Message::new(1).bytes(b"there are no tokens: log in with your passkey in the web interface (an admin's `user invite` enrolls one)")
             }
-            auth::SESSION => {
-                let secret = text.trim();
-                let st = lock_state();
-                let found = (!secret.is_empty() && auth::is_machine(caller))
-                    .then(|| st.sessions.iter().find(|s| s.secret == secret).map(|s| (s.badge, st.by_id(s.principal).map(|p| p.name.clone()).unwrap_or_default())))
-                    .flatten();
-                match found {
-                    Some((badge, name)) => ipc::Message::new(0).word(badge).bytes(name.as_bytes()),
-                    None => ipc::Message::new(1).bytes(b"no such session"),
-                }
-            }
+            auth::GRANT => match sessions::grant(caller, &scratch[..n]) {
+                Ok(code) => ipc::Message::new(0).bytes(code.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::REDEEM => match sessions::redeem(caller, &scratch[..n]) {
+                Ok((badge, secret)) => ipc::Message::new(0).word(badge).bytes(secret.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::SESSION => match sessions::lookup(caller, text.trim()) {
+                Ok((badge, name)) => ipc::Message::new(0).word(badge).bytes(name.as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
             auth::LOGOUT => {
-                // A session may end itself; the machine may end any.
-                let badge = w0;
-                if auth::is_machine(caller) || caller == badge {
-                    let name = resolve(badge).map(|(n, _)| n).unwrap_or_default();
-                    let mut st = lock_state();
-                    let before = st.sessions.len();
-                    st.sessions.retain(|s| s.badge != badge);
-                    if st.sessions.len() < before {
-                        audit_line(&mut st, "logout", &name, &alloc::format!("session {:#x}", auth::session_of(badge)));
-                    }
+                if caller == w0 || sessions::owns(caller, w0) {
+                    let name = resolve(w0).map(|(n, _)| n).unwrap_or_default();
+                    sessions::end(w0);
+                    audit("logout", &name, "browser session and descendants ended");
                     ipc::Message::new(0)
-                } else {
-                    ipc::Message::new(1).bytes(b"not your session")
-                }
+                } else { ipc::Message::new(1).bytes(b"not your session") }
             }
             auth::CHECK => {
                 let (verb, what) = text.trim().split_once(' ').unwrap_or((text.trim(), ""));
                 // Only the services ask about someone else's badge.
-                let badge = if auth::is_machine(caller) { w0 } else { caller };
+                let badge = if auth::is_machine(caller) || (sessions::gate(caller) && sessions::owns(caller, w0)) { w0 } else { caller };
                 let r = decide(badge, verb, what);
                 match &r {
                     Ok(name) if matches!(verb, "run" | "use" | "admin") && auth::principal_of(badge) != auth::P_SYSTEM => audit(verb, name, what),
@@ -1787,7 +1803,7 @@ fn main(_arg: u64) {
                     None => ipc::Message::new(1).bytes(b"no such session"),
                 }
             }
-            auth::KEY_CHALLENGE => match if auth::is_machine(caller) { key_challenge(w0, text.trim()) } else { Err(String::from("not a login service")) } {
+            auth::KEY_CHALLENGE => match if sessions::gate(caller) && (w0 == 0 || sessions::owns(caller, w0)) { key_challenge(w0, text.trim()) } else { Err(String::from("not a login service")) } {
                 Ok((id, ch, name)) => {
                     let mut b = ch.to_vec();
                     b.extend_from_slice(name.as_bytes());
@@ -1795,7 +1811,7 @@ fn main(_arg: u64) {
                 }
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
-            auth::KEY_REGISTER => match if auth::is_machine(caller) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
+            auth::KEY_REGISTER => match if sessions::gate(caller) && (w0 == 0 || sessions::owns(caller, w0)) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
@@ -1820,11 +1836,11 @@ fn main(_arg: u64) {
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
-            auth::KEY_SLOT => match if auth::is_machine(caller) { keyslots::key_slot(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
+            auth::KEY_SLOT => match if sessions::gate(caller) && sessions::owns(caller, w0) { keyslots::key_slot(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
-            auth::KEY_LOGIN => match if auth::is_machine(caller) { key_login(&scratch[..n]) } else { Err(String::from("not a login service")) } {
+            auth::KEY_LOGIN => match if sessions::gate(caller) { key_login(&scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok((badge, secret)) => ipc::Message::new(0).word(badge).bytes(secret.as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
@@ -1891,7 +1907,7 @@ fn main(_arg: u64) {
                 dprintln!("authd: unknown request {other}");
                 ipc::Message::new(u64::MAX)
             }
-        };
+        }};
         msg = reply.reply_recv(ep).expect("reply_recv");
     }
 }

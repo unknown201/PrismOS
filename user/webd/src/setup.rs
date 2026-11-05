@@ -239,7 +239,7 @@ pub fn interface_address() -> String {
             let text = String::from_utf8_lossy(&b[..n]).into_owned();
             let found = text.lines().find_map(|l| {
                 let f: Vec<&str> = l.split('\t').collect();
-                (f.first() == Some(&"webd") && f.get(5).is_some_and(|a| !a.is_empty())).then(|| String::from(f[5].split('/').next().unwrap_or("")))
+                (f.first() == Some(&"gate") && f.get(5).is_some_and(|a| !a.is_empty())).then(|| String::from(f[5].split('/').next().unwrap_or("")))
             });
             if let Some(a) = found {
                 return a;
@@ -349,7 +349,7 @@ pub fn prepare() -> (u64, Option<Arc<rustls::ServerConfig>>) {
         *UNLOCK.lock() = Some(r);
         return (PORT, None);
     }
-    match ipc::Message::new(net::VIF_UP).word(r.mac).word(net::VIF_DHCP).word(0).word(0).word(0).bytes(b"webd").call(slots::ARG1) {
+    match ipc::Message::new(net::VIF_UP).word(r.mac).word(net::VIF_DHCP).word(0).word(0).word(0).bytes(b"gate").call(slots::ARG1) {
         Ok(m) if m.label() == 0 && !m.caps().is_empty() => {
             VIF.store(m.word(0), Ordering::Relaxed);
             set_netd(m.caps()[0]);
@@ -488,4 +488,15 @@ fn authd_code() -> Result<String, String> {
         }
         Err(e) => Err(alloc::format!("authd: {e:?}")),
     }
+}
+
+/// PRF output is accepted only on the TLS signin leaf during an unlock takeover.
+pub fn request_allowed(tls: Option<&tls::Tls>, req: &crate::http::Request) -> bool {
+    let record = UNLOCK.lock();
+    let Some(r) = record.as_ref() else { return !req.path.starts_with("/setup/unlock-"); };
+    if let Some(tls) = tls {
+        let origin = alloc::format!("https://{}", r.site);
+        req.host.as_deref() == Some(r.site.as_str()) && tls.server_name().as_deref() == Some(r.site.as_str())
+            && (req.method == "GET" || req.origin.as_deref() == Some(origin.as_str()))
+    } else { !req.path.starts_with("/setup/unlock-") }
 }

@@ -96,13 +96,11 @@ def main():
         for host, guest in [(HTTPS, 443), (HTTP, 80)]:
             result = qcommand('human-monitor-command', {'command-line': f'hostfwd_add net0 tcp:127.0.0.1:{host}-{gateway}:{guest}'})
             assert not result, result
-        # Fetch the local CA from existing setup/webd via its read-only endpoint, and
-        # validate the gateway chain and each hostname with Python/OpenSSL below.
-        web = re.search(r'webd\s+.*?(10\.0\.2\.\d+)', listing)
-        assert web, listing
-        qcommand('human-monitor-command', {'command-line': f'hostfwd_add net0 tcp:127.0.0.1:18081-{web[1]}:8080'})
-        con = http.client.HTTPConnection('127.0.0.1',18081,timeout=15)
-        con.request('GET','/ca.crt'); response = con.getresponse(); ca = response.read(); con.close()
+        # Bootstrap the test CA from the signin leaf, then verify every test connection.
+        raw = socket.create_connection(('127.0.0.1', HTTPS), 15)
+        sock = ssl._create_unverified_context().wrap_socket(raw, server_hostname='auth.gateway.test')
+        sock.sendall(b'GET /ca.crt HTTP/1.1\r\nHost: auth.gateway.test\r\n\r\n')
+        response = http.client.HTTPResponse(sock); response.begin(); ca = response.read(); sock.close()
         assert response.status == 200, (response.status, ca)
         context = ssl.create_default_context(cadata=ca.decode())
         def tls(host):

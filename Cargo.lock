@@ -553,6 +553,7 @@ dependencies = [
  "prism-store",
  "prism-web",
  "rustls",
+ "spin 0.10.1",
 ]
 
 [[package]]

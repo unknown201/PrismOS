@@ -77,6 +77,7 @@ static DIRTY: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::n
 /// the PRF output for `salt`.
 pub fn key_slot(badge: u64, raw: &[u8]) -> Result<String, String> {
     let (h, rest) = head(raw, 2).ok_or("malformed slot request")?;
+    crate::sessions::site(&h[0], &h[1])?;
     let (id, rest) = piece(rest, false).ok_or("malformed slot request")?;
     let (cdj, rest) = piece(rest, true).ok_or("malformed slot request")?;
     let (ad, rest) = piece(rest, true).ok_or("malformed slot request")?;
@@ -195,9 +196,9 @@ impl prism_esp::Sectors for Esp {
 /// What a locked node needs, as the record's text.
 fn record_text() -> String {
     let m = machine();
-    let site = crate::load_cluster().map(|c| c.name).unwrap_or_default();
+    let site = crate::load_cluster().map(|c| prism_web::login::signin(&c.name)).unwrap_or_default();
     // The web interface's network: a locked node takes it over to answer at the name.
-    let wl = m.find("workload:webd -backup-copy").unwrap_or_default().into_iter().chain(m.find("workload:webd backup-copy").unwrap_or_default()).find(|&id| crate::machine_owned(&m, id)).unwrap_or(0);
+    let wl = m.find("workload:gate -backup-copy").unwrap_or_default().into_iter().chain(m.find("workload:gate backup-copy").unwrap_or_default()).find(|&id| crate::machine_owned(&m, id)).unwrap_or(0);
     let attr = |k: &str| if wl == 0 { String::new() } else { m.get_attr(wl, k).ok().flatten().map(|v| String::from_utf8_lossy(&v).into_owned()).unwrap_or_default() };
     let (slots, _) = load();
     let mut t = alloc::format!("{}\nsite {site}\nmac {}\naddress {}\n", unlock::MAGIC, attr("mac"), attr("address").split('/').next().unwrap_or(""));
@@ -210,8 +211,12 @@ fn record_text() -> String {
             t.push_str(&alloc::format!("cert {}\nkey {}\n", b64url(&cert), b64url(&key)));
         }
     }
+    let mut st = lock_state();
+    refresh(&mut st);
     for s in &slots {
-        t.push_str(&s.render());
+        if st.principals.iter().any(|p| p.name == s.person && st.effective_tags(p).iter().any(|t| t == "role:admin") && p.passkeys.iter().any(|k| k.id == s.id && k.rp == site)) {
+            t.push_str(&s.render());
+        }
     }
     t
 }

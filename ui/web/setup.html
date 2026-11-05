@@ -247,16 +247,17 @@ $("b-acme").onclick = () => read($("f-ca").files[0]).then((ca) => {
 $("b-continue").onclick = () => fetch("/setup/acme-continue", { method: "POST", body: $("code").value.trim() + "\n" }).then(() => { $("txt-row").hidden = true; });
 $("b-finish").onclick = () => step("finish", "", "o-finish").then((t) => {
   const [invite, name, addr] = t.trim().split("\n");
-  const link = "https://" + name + "/#invite=" + invite;
+  const signin = name.endsWith(".local") ? name : "auth." + name;
+  const link = "https://" + signin + "/#invite=" + invite;
   const out = $("o-finish");
   out.className = "out ok";
   out.textContent = "";
   const lines = [
     "Setup done. Next:",
-    "1. Point " + name + " at the interface's address (" + (addr || location.hostname) + ") in your DNS" + (name.endsWith(".local") ? " (or a hosts file)" : "") + ".",
+    "1. Point " + signin + " and " + (name.endsWith(".local") ? name.slice(0,-6)+"-admin.local" : "admin."+name) + " at the gate's address (" + (addr || location.hostname) + ") in your DNS" + (name.endsWith(".local") ? " (or a hosts file)" : "") + ".",
   ];
   if (mode === "acme") lines.push("The cluster renews the certificate by itself (Cloudflare) or asks you again (by hand).");
-  if (mode === "local") lines.push("2. Trust the cluster's CA on each device: download https://" + name + "/ca.crt (or http://" + location.host + "/ca.crt now).");
+  if (mode === "local") lines.push("2. Trust the cluster's CA on each device: download https://" + signin + "/ca.crt (or http://" + location.host + "/ca.crt now).");
   lines.push((mode === "local" ? "3" : "2") + ". Open the invite (once, within a day) and enroll the admin's passkey:");
   out.append(lines.join("\n") + "\n");
   const a = document.createElement("a");
