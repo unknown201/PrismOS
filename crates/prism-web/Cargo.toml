@@ -1,0 +1,28 @@
+[package]
+name = "prism-web"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+runtime = ["dep:prism-rt", "dep:prism-store"]
+
+[dependencies]
+prism-rt = { workspace = true, optional = true }
+prism-abi.workspace = true
+prism-store = { workspace = true, optional = true }
+prism-tar.workspace = true
+spin.workspace = true
+blake3 = { version = "1", default-features = false }
+rustls = { version = "0.23", default-features = false, features = ["hashbrown", "custom-provider"] }
+rustls-rustcrypto = { version = "0.0.2-alpha", default-features = false, features = ["alloc"] }
+rand_chacha = { version = "0.3", default-features = false }
+getrandom = { version = "0.2", default-features = false, features = ["custom"] }
+# ACME (setup proposal Section 10): account keys and CSRs (ES256), and the roots the CA's and
+# the DNS provider's servers are checked against.
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+sha2 = { version = "0.10", default-features = false }
+chacha20poly1305 = { version = "0.10", default-features = false }
+prism-esp.workspace = true
+webpki-roots = { version = "0.26", default-features = false }

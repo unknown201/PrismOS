@@ -62,6 +62,7 @@ dependencies = [
  "prism-esp",
  "prism-rt",
  "prism-store",
+ "prism-web",
  "sha2",
  "spin 0.10.1",
 ]
@@ -540,6 +541,18 @@ dependencies = [
  "futures-task",
  "pin-project-lite",
  "slab",
+]
+
+[[package]]
+name = "gate"
+version = "0.1.0"
+dependencies = [
+ "p256",
+ "prism-abi",
+ "prism-rt",
+ "prism-store",
+ "prism-web",
+ "rustls",
 ]
 
 [[package]]
@@ -1103,6 +1116,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-web"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "chacha20poly1305",
+ "getrandom 0.2.17",
+ "p256",
+ "prism-abi",
+ "prism-esp",
+ "prism-rt",
+ "prism-store",
+ "prism-tar",
+ "rand_chacha",
+ "rustls",
+ "rustls-rustcrypto",
+ "sha2",
+ "spin 0.10.1",
+ "webpki-roots 0.26.11",
+]
+
+[[package]]
 name = "proc-macro2"
 version = "1.0.107"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1641,6 +1675,7 @@ dependencies = [
  "prism-rt",
  "prism-store",
  "prism-tar",
+ "prism-web",
  "rand_chacha",
  "rustls",
  "rustls-rustcrypto",

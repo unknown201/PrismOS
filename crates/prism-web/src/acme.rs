@@ -278,7 +278,7 @@ fn renew_if_due(ntf: CapSlot) {
 /// Into the audit trail (webd holds the machine's authd capability).
 fn note(ok: bool, text: &str) {
     dprintln!("webd: {text}");
-    let _ = ipc::Message::new(prism_abi::auth::NOTE).word(0).word(ok as u64).bytes(text.as_bytes()).call(crate::AUTHD);
+    let _ = ipc::Message::new(prism_abi::auth::NOTE).word(0).word(ok as u64).bytes(text.as_bytes()).call(prism_abi::slots::AUTH);
 }
 
 fn issue_and_store(s: &mut Settings, ntf: CapSlot) -> Result<String, String> {
@@ -433,7 +433,7 @@ fn issue(s: &mut Settings, name: &str, ntf: CapSlot) -> Result<(String, String),
 
     // The order.
     let url = c.url("newOrder")?;
-    let (order, r) = c.post_json(&url, Some(&alloc::format!("{{\"identifiers\":[{{\"type\":\"dns\",\"value\":{}}}]}}", esc(name))))?;
+    let (order, r) = c.post_json(&url, Some(&alloc::format!("{{\"identifiers\":[{{\"type\":\"dns\",\"value\":{}}},{{\"type\":\"dns\",\"value\":{}}}]}}", esc(name), esc(&alloc::format!("*.{name}")))))?;
     let order_url = String::from(r.header("Location").ok_or("the CA gave no order URL")?);
     let finalize = String::from(order.s("finalize").ok_or("the order has no finalize URL")?);
     log(alloc::format!("order for {name}"));
@@ -618,7 +618,7 @@ fn csr(name: &str, key: &SigningKey) -> Vec<u8> {
     let point = key.verifying_key().to_encoded_point(false);
     let subject = seq(&[&tlv(0x31, &seq(&[&tlv(0x06, OID_CN), &tlv(0x0c, name.as_bytes())]))]);
     let spki = seq(&[&seq(&[&tlv(0x06, OID_EC_PUBLIC_KEY), &tlv(0x06, OID_P256)]), &bits(point.as_bytes())]);
-    let san = seq(&[&tlv(0x82, name.as_bytes())]);
+    let san = seq(&[&tlv(0x82, name.as_bytes()), &tlv(0x82, alloc::format!("*.{name}").as_bytes())]);
     let exts = seq(&[&seq(&[&tlv(0x06, OID_SAN), &tlv(0x04, &san)])]);
     let attr = seq(&[&tlv(0x06, OID_EXTENSION_REQUEST), &tlv(0x31, &exts)]);
     let info = seq(&[&tlv(0x02, &[0]), &subject, &spki, &tlv(0xa0, &attr)]);

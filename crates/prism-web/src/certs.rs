@@ -18,10 +18,10 @@ use prism_store::Cluster;
 use rustls::pki_types::{PrivateKeyDer, PrivatePkcs1KeyDer, PrivatePkcs8KeyDer, PrivateSec1KeyDer};
 
 use crate::http::unb64url;
-use crate::{OWN_FABRIC, OWN_STORE};
+
 
 fn machine() -> Cluster {
-    Cluster::new(OWN_STORE, OWN_FABRIC)
+    Cluster::new(crate::context::store(), crate::context::fabric())
 }
 
 /// A machine record by tag: the original, else a copy standing in for it.

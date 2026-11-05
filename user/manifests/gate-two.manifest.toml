@@ -1,0 +1,12 @@
+# G3 diagnostic backend. Explicitly started, never autostarted.
+[program]
+name = "gate-two"
+kind = "service"
+singleton = true
+network = "internal"
+accept = ["gate"]
+reads = ["gate-signing-public", "cluster-config"]
+[[component]]
+name = "probe"
+binary = "gate-probe"
+services = ["net", "fabric", "store"]

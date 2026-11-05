@@ -50,7 +50,7 @@ const AUTHD: CapSlot = slots::FIRST_FREE + 1;
 const MACHINE_SERVICES: [&str; 5] = ["gpu", "svc", "ramdisk", "endpoint", "login"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 11] = ["net", "fabric", "procd", "pkgd", "svc", "store", "gpu", "auth", "endpoint", "ramdisk", "login"];
+const GATED: [&str; 12] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "auth", "endpoint", "ramdisk", "login"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -237,6 +237,7 @@ struct Proc {
     quiet: bool,
     /// Its workload's network interface in netd (id, endpoint), brought down when it ends.
     vif: Option<(u64, CapSlot)>,
+    internal_vif: Option<(u64, CapSlot)>,
     /// The services it was started with (granted again where it moves).
     services: Vec<String>,
     /// Placement history sampling: (uptime ms, CPU ms) at the last sample.
@@ -488,11 +489,31 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(badge),
         None => 0,
     };
+    // A dual-homed workload receives a separate, principal-bound internal endpoint.
+    // Until migration can carry both TCP tables, restart it on failover instead of live moving.
+    let internal_vif = if services.iter().any(|s| s == "net-internal") {
+        if is_linux || services.iter().any(|s| s == "gpu") {
+            if let Some(v) = vif { vif_down(v); }
+            if owned { let _ = cap::delete(con); }
+            return Err("net-internal needs a native component and the free ARG7 slot".into());
+        }
+        match vif_up(&alloc::format!("{binary}-internal;0;internal"), auth::principal_of(badge)) {
+            Ok(v) => Some(v),
+            Err(e) => {
+                if let Some(v) = vif { vif_down(v); }
+                if owned { let _ = cap::delete(con); }
+                return Err(e);
+            }
+        }
+    } else { None };
     let mut made = Vec::new();
     let res = if is_linux {
         spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge)
     } else {
-        let grants = service_grants(services, con, net, pool, &mut made);
+        let mut grants = service_grants(services, con, net, pool, &mut made);
+        if let Some((_, c)) = internal_vif {
+            grants.push(loader::Grant(c, slots::ARG7, Rights::SEND | Rights::GRANT));
+        }
         loader::spawn(
         &elf_bytes,
         &loader::SpawnSpec {
@@ -515,9 +536,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     let cap = match res {
         Ok(c) => c,
         Err(e) => {
-            if let Some(v) = vif {
-                vif_down(v);
-            }
+            if let Some(v) = vif { vif_down(v); }
+            if let Some(v) = internal_vif { vif_down(v); }
             return Err(e);
         }
     };
@@ -534,13 +554,14 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
         watchers: Vec::new(),
-        movable,
+        movable: movable && internal_vif.is_none(),
         priority,
         console_ref: String::from(console_ref),
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
         votes: 0,
         quiet,
         vif,
+        internal_vif,
         address: String::new(),
         services: services.to_vec(),
         sample: (0, 0),
@@ -891,6 +912,7 @@ fn vif_down((id, c): (u64, CapSlot)) {
 
 /// A process ended or left: its interface goes (netd keeps it while others share it).
 fn release_vif(p: &mut Proc) {
+    if let Some(v) = p.internal_vif.take() { vif_down(v); }
     if let Some(v) = p.vif.take() {
         vif_down(v);
     }
@@ -1495,6 +1517,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             votes: 0,
             quiet: false,
             vif,
+            internal_vif: None,
             address: String::new(),
             services: tr.services.clone(),
             sample: (0, 0),
@@ -1561,6 +1584,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
     let (cap, label, reason, console_ref, priority, movable, history, my_node, services, vif) = {
         let t = TABLE.lock();
         let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
+        if p.internal_vif.is_some() { return Err("dual-network workloads restart on failover; live migration is not supported".into()); }
         (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone(), p.services.clone(), p.vif)
     };
     // The meta travels in one proxied request: keep the newest history.

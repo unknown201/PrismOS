@@ -264,6 +264,37 @@ impl Cluster {
         Ok(out)
     }
 
+    /// Records by tag query, on every node: each original, and a backup copy only while the
+    /// node of its original is out of reach (then it stands in, once per original). casd
+    /// never deletes a copy with its original, so a copy whose original's node is up is
+    /// left over from a deleted record and must not bring it back.
+    pub fn records(&self, query: &str) -> R<Vec<u64>> {
+        let mut out = self.find(&alloc::format!("{query} -backup-copy"))?;
+        let mut up: Vec<u16> = self.peers().iter().map(|p| p.0).collect();
+        up.push(self.me().0);
+        let mut origins: Vec<String> = Vec::new();
+        for id in self.find(&alloc::format!("{query} backup-copy"))? {
+            let Ok(st) = self.stat(id) else { continue };
+            let Some(origin) = st.tag_value("backup-of") else { continue };
+            let node = origin.split('.').next().and_then(|t| u16::from_str_radix(t, 16).ok());
+            if node.is_none_or(|t| up.contains(&t)) || origins.iter().any(|o| o == origin) {
+                continue;
+            }
+            origins.push(String::from(origin));
+            out.push(id);
+        }
+        Ok(out)
+    }
+
+    /// The backup copies of a node (by its id from this client), on every node.
+    pub fn copies_of(&self, id: u64) -> R<Vec<u64>> {
+        let (tag, local) = match split(id) {
+            (Some(t), l) => (t, l),
+            (None, l) => (self.me().0, l),
+        };
+        self.find(&alloc::format!("backup-copy backup-of:{tag:04x}.{local}"))
+    }
+
     /// A folder as the union of every node's folder at that path (this node's entries win a
     /// name clash).
     pub fn list(&self, path: &str) -> R<Vec<ListEntry>> {

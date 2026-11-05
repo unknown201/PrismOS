@@ -55,6 +55,7 @@ use prism_store::{Cluster, Store};
 use spin::Mutex;
 
 mod cluster;
+mod routes;
 mod keyslots;
 mod webauthn;
 
@@ -1796,6 +1797,17 @@ fn main(_arg: u64) {
             },
             auth::KEY_REGISTER => match if auth::is_machine(caller) { key_register(w0, &scratch[..n]) } else { Err(String::from("not a login service")) } {
                 Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
+            auth::ROUTE => match decide(caller, "admin", "routes").and_then(|name| {
+                let result = routes::command(text.trim());
+                // The whole request (an `add` carries the route's fields on its own lines).
+                let what: alloc::vec::Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+                let what: String = what.join("; ").chars().take(240).collect();
+                audit(if result.is_ok() { "route" } else { "deny" }, &name, &alloc::format!("route {what}"));
+                result
+            }) {
+                Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             auth::SERVICE => {

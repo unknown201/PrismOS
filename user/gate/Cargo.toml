@@ -1,0 +1,23 @@
+[package]
+name = "gate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+[[bin]]
+name = "gate"
+path = "src/main.rs"
+test = false
+bench = false
+[dependencies]
+prism-abi.workspace = true
+prism-rt.workspace = true
+prism-store.workspace = true
+prism-web = { workspace = true, features = ["runtime"] }
+p256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
+rustls = { version = "0.23", default-features = false, features = ["hashbrown", "custom-provider"] }
+
+[[bin]]
+name = "gate-probe"
+path = "src/probe.rs"
+test = false
+bench = false

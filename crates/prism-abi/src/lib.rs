@@ -1000,7 +1000,7 @@ pub mod store {
     /// remove them, so a person cannot make a node the system would take for its own.
     pub const MACHINE_TAGS: &[&str] = &[
         "installed", "ramdisk", "archive", "principal", "policy", "audit", "audit-archive", "workload", "placement-history", "backup", "backup-copy",
-        "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key", "acme-config", "key-slots",
+        "route", "cluster-config", "cluster-ca", "cluster-ca-key", "web-cert", "web-key", "acme-config", "key-slots",
     ];
     pub const MACHINE_TAG_PREFIXES: &[&str] = &["origin:", "version:", "principal:", "audit:", "workload:", "history-of:", "backup-of:", "backup-alias:"];
 
@@ -1365,6 +1365,8 @@ pub mod auth {
     /// Reply label 0: data[0] = its badge (principal, session 0); 1 = error (another kind of
     /// principal has the name).
     pub const SERVICE: u64 = 17;
+    /// Admin route management: bytes = list | add <route record> | remove <host> <path>.
+    pub const ROUTE: u64 = 18;
 }
 
 /// The unlock record (setup proposal S4): what a node reads before it has the cluster

@@ -2,6 +2,8 @@
 resolver = "2"
 members = [
     "kernel",
+    "crates/prism-web",
+    "user/gate",
     "crates/prism-abi",
     "crates/prism-tar",
     "crates/prism-elf",
@@ -41,6 +43,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+prism-web = { path = "crates/prism-web" }
 prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
 prism-elf = { path = "crates/prism-elf" }

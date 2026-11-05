@@ -17,15 +17,13 @@
 
 extern crate alloc;
 
-mod acme;
-mod certs;
-mod entropy;
-mod http;
-mod https;
-mod json;
+use prism_web::acme;
+use prism_web::certs;
+use prism_web::entropy;
+use prism_web::http;
 mod ops;
 mod setup;
-mod tls;
+use prism_web::tls;
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -47,6 +45,7 @@ pub fn netd() -> CapSlot {
 
 pub fn set_netd(c: CapSlot) {
     NET.store(c as u64, core::sync::atomic::Ordering::Relaxed);
+    prism_web::init(c, OWN_STORE, OWN_FABRIC);
 }
 /// webd's own capabilities: the machine's (badge 0, with DERIVE for minting people's).
 pub const OWN_FABRIC: CapSlot = slots::ARG2;
@@ -223,6 +222,7 @@ pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net
 // --- the console side: programs talk to us like they talk to the console service --------------
 
 fn main(_arg: u64) {
+    prism_web::init(netd(), OWN_STORE, OWN_FABRIC);
     let instance = sys::uptime_ms().max(1);
     // Started by init for a node without its secret (setup mode), or by procd as the
     // machine's interface.
@@ -971,8 +971,8 @@ fn setup_own(code: &str, pem: &str) -> Result<String, String> {
     certs::key_matches(&chain[0], &key)?;
     tls::config(chain.clone(), key.clone_key()).map_err(|e| alloc::format!("the key and the certificate do not belong together ({e})"))?;
     let (names, not_after) = certs::cert_info(&chain[0]).ok_or("the certificate could not be read")?;
-    if !certs::covers(&names, &name) {
-        return Err(alloc::format!("the certificate is for {}, not {name}", names.join(", ")));
+    if !certs::covers(&names, &name) || !certs::covers(&names, &alloc::format!("*.{name}")) {
+        return Err(alloc::format!("the certificate must cover {name} and *.{name}; it is for {}", names.join(", ")));
     }
     let now = sys::wall_ms() / 1000;
     if now > 0 && not_after <= now {

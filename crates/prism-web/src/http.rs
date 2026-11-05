@@ -333,3 +333,5 @@ pub fn base64(data: &[u8]) -> String {
     }
     s
 }
+
+impl Default for Sha1 { fn default() -> Self { Self::new() } }

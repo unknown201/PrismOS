@@ -29,6 +29,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
   pkg list|install <n>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
   svc list|reboot  supervised services; reboot this node\r\n\
+  route list|add|remove  gateway routes (admin only)\r\n\
   web  where the web interface is; people log in there with passkeys\r\n\
   cluster [setup|name <name>|local|slots|unslot <n>]  name, certificate, setup code, passkey key slots\r\n\
   user [list|add|invite|keys|tag|join|limit|del|kick|sessions|audit]  accounts (changes: admins); invites enroll passkeys\r\n\

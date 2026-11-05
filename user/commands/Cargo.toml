@@ -207,3 +207,9 @@ name = "cluster"
 path = "src/bin/cluster.rs"
 test = false
 bench = false
+
+[[bin]]
+name = "route"
+path = "src/bin/route.rs"
+test = false
+bench = false

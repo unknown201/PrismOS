@@ -47,6 +47,7 @@ const RECORD: usize = 16 * 1024;
 
 pub struct Tls {
     conn: UnbufferedServerConnection,
+    sni: Arc<spin::Mutex<Option<String>>>,
     /// Encrypted bytes from the socket, not yet consumed.
     incoming: Vec<u8>,
     pub peer_closed: bool,
@@ -56,8 +57,13 @@ pub struct Tls {
 
 impl Tls {
     pub fn new(cfg: &Arc<ServerConfig>) -> Result<Tls, String> {
-        Ok(Tls { conn: UnbufferedServerConnection::new(cfg.clone()).map_err(|e| alloc::format!("tls: {e}"))?, incoming: Vec::new(), peer_closed: false, want_close: false, closed: false })
+        let sni = Arc::new(spin::Mutex::new(None));
+        let mut config = (**cfg).clone();
+        config.cert_resolver = Arc::new(CaptureName { inner: config.cert_resolver.clone(), name: sni.clone() });
+        Ok(Tls { conn: UnbufferedServerConnection::new(Arc::new(config)).map_err(|e| alloc::format!("tls: {e}"))?, sni, incoming: Vec::new(), peer_closed: false, want_close: false, closed: false })
     }
+
+    pub fn server_name(&self) -> Option<String> { self.sni.lock().clone() }
 
     /// Bytes that arrived from the socket.
     pub fn feed(&mut self, data: &[u8]) {
@@ -153,5 +159,19 @@ impl Tls {
                 return Ok(());
             }
         }
+    }
+}
+
+// rustls's unbuffered server does not expose SNI after the handshake. Capture the
+// name in its certificate resolver, separately for each connection (never globally).
+#[derive(Debug)]
+struct CaptureName {
+    inner: Arc<dyn rustls::server::ResolvesServerCert>,
+    name: Arc<spin::Mutex<Option<String>>>,
+}
+impl rustls::server::ResolvesServerCert for CaptureName {
+    fn resolve(&self, hello: rustls::server::ClientHello<'_>) -> Option<Arc<rustls::sign::CertifiedKey>> {
+        *self.name.lock() = hello.server_name().map(String::from);
+        self.inner.resolve(hello)
     }
 }

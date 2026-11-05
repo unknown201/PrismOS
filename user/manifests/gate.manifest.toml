@@ -1,0 +1,13 @@
+[program]
+name = "gate"
+kind = "service"
+singleton = true
+autostart = true
+network = "dhcp"
+# Not acme-config (the DNS provider's token): webd still issues and renews the certificate.
+reads = ["route", "cluster-config", "web-cert", "web-key"]
+[[component]]
+name = "gate"
+binary = "gate"
+services = ["net", "net-internal", "fabric", "procd", "store", "auth"]
+movable = false
