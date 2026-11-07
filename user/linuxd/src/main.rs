@@ -321,7 +321,7 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
     }
     let status = if exit_signal != 0 { exit_signal } else { (exit_code & 0xff) << 8 };
     let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.lock().pid == ppid)) else {
-        state::bury(cell);
+        state::bury(cell, slot);
         return;
     };
     let pcell = st.at(ps).unwrap();
@@ -342,7 +342,7 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
         };
         signal::send(&mut p, None, signal::SIGCHLD, info)
     };
-    state::bury(cell);
+    state::bury(cell, slot);
     if let signal::Outcome::Terminate(sig) = outcome {
         terminate(st, ps, sig);
     }

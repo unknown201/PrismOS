@@ -87,20 +87,27 @@ impl State {
 
 // --- the graveyard ---------------------------------------------------------------------------
 
-/// Tasks taken out of the table, to be torn down once the write lock is let go.
-static GRAVEYARD: spin::Mutex<Vec<Arc<TaskCell>>> = spin::Mutex::new(Vec::new());
+/// Tasks taken out of the table, with their slots, to be torn down once the write lock
+/// is let go. The slot stays reserved until then: its mirror of the task's memory is
+/// still mapped, and a fork reusing the slot found it so (`fork mirror: AlreadyMapped`).
+static GRAVEYARD: spin::Mutex<Vec<(Arc<TaskCell>, usize)>> = spin::Mutex::new(Vec::new());
 
-/// Hand a task that left the table to the graveyard (the caller holds the write lock).
-pub fn bury(cell: Arc<TaskCell>) {
-    GRAVEYARD.lock().push(cell);
+/// Hand a task that left `slot` to the graveyard (the caller holds the write lock).
+pub fn bury(cell: Arc<TaskCell>, slot: usize) {
+    RESERVED[slot].store(true, Ordering::Release);
+    GRAVEYARD.lock().push((cell, slot));
 }
 
-/// Tear down what the graveyard holds (with no table lock held).
+/// Tear down what the graveyard holds (with no table lock held); each slot is free again
+/// once its task's memory is unmapped.
 fn bury_the_dead() {
     loop {
         let next = GRAVEYARD.lock().pop();
         match next {
-            Some(cell) => crate::teardown(cell),
+            Some((cell, slot)) => {
+                crate::teardown(cell);
+                release_slot(slot);
+            }
             None => return,
         }
     }
