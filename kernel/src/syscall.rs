@@ -161,13 +161,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(0)
         }
         Syscall::SerialWrite => {
+            // Queued for the UART (serial.rs); a program's bytes stop at the ring's
+            // high-water mark. Returns how many were taken.
             let bytes = user_slice(a, b)?;
-            crate::arch::x86_64::serial::with_port(|p| {
-                for &byte in bytes {
-                    p.send_raw(byte);
-                }
-            });
-            ok(0)
+            ok(crate::arch::x86_64::serial::write(bytes, true) as u64)
         }
         Syscall::Yield => {
             sched::yield_current();

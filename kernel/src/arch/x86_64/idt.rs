@@ -110,6 +110,7 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
         0..=31 => handle_exception(frame),
         VECTOR_TIMER => {
             apic::on_timer_tick();
+            super::serial::drain();
             crate::sched::on_tick();
             crate::timer::on_tick();
             if crate::cpu::current() == 0 {

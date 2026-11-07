@@ -13,5 +13,6 @@ fn panic(info: &PanicInfo) -> ! {
         crate::kprintln!("at {}:{}:{}", loc.file(), loc.line(), loc.column());
     }
     crate::kprintln!("{}", info.message());
+    crate::arch::x86_64::serial::flush_sync();
     crate::arch::x86_64::halt_loop();
 }

@@ -94,7 +94,8 @@ fn idle_loop() -> ! {
         // Interrupts are enabled in the idle frame's rflags; hlt wakes on the next one.
         // Until every free frame has been touched once, an idle CPU warms frames instead
         // of halting (`frame::warm_some`).
-        if !crate::mm::frame::warm_some() {
+        // ... and pushes queued serial output to the UART.
+        if !crate::mm::frame::warm_some() && !crate::arch::x86_64::serial::drain() {
             x86_64::instructions::hlt();
         }
     }
