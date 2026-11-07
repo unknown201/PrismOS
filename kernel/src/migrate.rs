@@ -145,7 +145,7 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
     let space = p.space.lock();
     let maps: Vec<_> = space
         .mappings
-        .iter()
+        .values()
         .filter(|m| !is_private_range(m.vaddr))
         .map(|m| (m.vaddr, m.count, m.frame.clone(), m.offset))
         .collect();

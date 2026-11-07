@@ -417,7 +417,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 // Variant: the kernel pid (what foreign-ABI badges carry).
                 return ok(target.pid);
             }
-            let pages: u64 = target.space.lock().mappings.iter().map(|m| m.count).sum();
+            let pages: u64 = target.space.lock().mappings.values().map(|m| m.count).sum();
             f.rdx = pages;
             ok(target.live_threads.load(core::sync::atomic::Ordering::Relaxed) as u64)
         }

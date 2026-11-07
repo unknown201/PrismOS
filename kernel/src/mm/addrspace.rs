@@ -1,6 +1,7 @@
 //! User address spaces. Each `Process` owns one; the kernel half (entries 256..512 of the
 //! level-4 table) is shared with the boot page tables so the kernel is mapped everywhere.
 
+use alloc::collections::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 
@@ -43,7 +44,11 @@ pub struct Mapping {
 
 pub struct AddressSpace {
     l4: PhysAddr,
-    pub mappings: Vec<Mapping>,
+    /// Mapping records by start address (they never overlap). An unmap touches only the
+    /// records it covers: rebuilding a list of every record per call walked tens of
+    /// thousands of them for linuxd's mirror, with interrupts off, and churned the
+    /// kernel heap with the copies (piper, 2026-11-07).
+    pub mappings: BTreeMap<u64, Mapping>,
     /// Mappings removed without a TLB shootdown (`MemUnmap` with its lazy flag): their
     /// frames stay alive, so a stale TLB entry on another CPU reaches memory nobody else
     /// has yet. One shootdown frees a batch of them, and any map over their addresses
@@ -85,7 +90,7 @@ impl AddressSpace {
         }
         Some(AddressSpace {
             l4: l4_phys,
-            mappings: Vec::new(),
+            mappings: BTreeMap::new(),
             deferred: Vec::new(),
             deferred_pages: 0,
         })
@@ -244,7 +249,7 @@ impl AddressSpace {
                 Err(MapToError::FrameAllocationFailed) => return Err(MapError::OutOfMemory),
             }
         }
-        self.mappings.push(Mapping {
+        self.mappings.insert(vaddr, Mapping {
             vaddr,
             count,
             offset,
@@ -278,17 +283,22 @@ impl AddressSpace {
         // Split partially unmapped records too. Leaving the original spanning record
         // retained frames forever after mprotect/partial munmap followed by exit.
         // Removed records stay alive in `gone` through the caller's TLB shootdown.
-        let mut gone = Vec::new();
-        let mut kept = Vec::new();
-        for m in self.mappings.drain(..) {
-            if m.vaddr + m.count * 4096 <= vaddr || m.vaddr >= end { kept.push(m); continue; }
+        // The records reaching into [vaddr, end): those starting below `end`, walked
+        // downwards until one ends at or before `vaddr` (records never overlap, so every
+        // earlier one ends earlier still).
+        let touched: Vec<u64> = self.mappings.range(..end).rev()
+            .take_while(|(_, m)| m.vaddr + m.count * 4096 > vaddr)
+            .map(|(k, _)| *k)
+            .collect();
+        let mut gone = Vec::with_capacity(touched.len());
+        for k in touched {
+            let m = self.mappings.remove(&k).expect("a record just seen");
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
-                kept.push(Mapping { vaddr: span.start, count: span.pages, offset: span.offset, frame: m.frame.clone() });
+                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, frame: m.frame.clone() });
             }
             gone.push(m);
         }
-        self.mappings = kept;
         Ok(gone)
     }
 
