@@ -203,6 +203,17 @@ pub fn pending_deadlines() -> Vec<(u64, u64)> {
     core::mem::take(&mut *DEADLINES.lock())
 }
 
+/// Tasks the event thread could not attend (their cells were busy): back on the list,
+/// to be tried again on its next wake.
+pub fn requeue(kpids: &[u64]) {
+    let mut p = PENDING.lock();
+    for &k in kpids {
+        if !p.contains(&k) {
+            p.push(k);
+        }
+    }
+}
+
 /// The event thread sleeps until `deadline` (or a kick).
 pub fn arm(deadline: u64) {
     ARMED.store(deadline, Ordering::Relaxed);

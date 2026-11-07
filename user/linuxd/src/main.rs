@@ -948,6 +948,10 @@ fn check_timers(t: &mut Task, now: u64, next: &mut u64) -> Option<u64> {
 }
 
 static LAST_SUMMARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Event thread passes in the summary period: full (count, total us, max us), then named.
+static PASSES: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
+static ATTEND_MAX: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static ATTEND_MAX_TASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 /// Can any of task `t`'s parked threads go on? Resume those that can; `next` collects
 /// the earliest deadline among the rest.
@@ -1033,22 +1037,24 @@ fn waited_on(t: &Task, ti: usize) -> String {
 
 /// One task's turn with the event thread: its timers, its parked threads, and (on a full
 /// pass) whether its kernel process is still there. Returns the task's next deadline.
-fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, ended: &mut Vec<(usize, u64, u64)>, dead: &mut Vec<(usize, u64)>) -> u64 {
+/// One task's turn with the event thread: its next deadline, or None when its cell was
+/// busy (a handler has it and rechecks it when done; the event thread tries again soon).
+fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, ended: &mut Vec<(usize, u64, u64)>, dead: &mut Vec<(usize, u64)>) -> Option<u64> {
     let mut next = u64::MAX;
-    let mut t = cell.lock();
+    let mut t = cell.try_lock()?;
     // On its way to another node: nothing here wakes it.
     if t.exporting {
-        return next;
+        return Some(next);
     }
     if full && thread::process_info(t.process).map(|(threads, _)| threads == 0).unwrap_or(true) {
         dead.push((slot, cell.kpid));
-        return next;
+        return Some(next);
     }
     wake::enter(cell.kpid);
     if let Some(sig) = check_timers(&mut t, now, &mut next) {
         ended.push((slot, cell.kpid, sig));
         wake::leave();
-        return next;
+        return Some(next);
     }
     let mut rounds = 0;
     loop {
@@ -1069,7 +1075,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         }).unwrap_or_default();
         dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), last, recent.join(","));
     }
-    next
+    Some(next)
 }
 
 extern "C" fn event_thread(ntf: u64) -> ! {
@@ -1094,6 +1100,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         let mut ended: Vec<(usize, u64, u64)> = Vec::new();
         let mut dead: Vec<(usize, u64)> = Vec::new();
         let mut any_task = false;
+        let mut busy: Vec<u64> = Vec::new();
+        let pass_started = sys::now_us();
         {
             let st = read_state();
             if full {
@@ -1108,7 +1116,18 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 if !wanted {
                     continue;
                 }
-                let next = attend(cell, slot, now, full, summary, &mut ended, &mut dead);
+                let attend_started = sys::now_us();
+                let Some(next) = attend(cell, slot, now, full, summary, &mut ended, &mut dead) else {
+                    // A handler has the task: it rechecks it when done; try again soon all
+                    // the same (its wake-up may have come after that handler looked).
+                    busy.push(k);
+                    continue;
+                };
+                let took = sys::now_us().saturating_sub(attend_started);
+                if took > ATTEND_MAX.load(Ordering::Relaxed) {
+                    ATTEND_MAX.store(took, Ordering::Relaxed);
+                    ATTEND_MAX_TASK.store(k, Ordering::Relaxed);
+                }
                 if next == u64::MAX {
                     deadlines.remove(&k);
                 } else {
@@ -1116,10 +1135,21 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 }
             }
         }
+        {
+            let took = sys::now_us().saturating_sub(pass_started);
+            let i = if full { 0 } else { 3 };
+            PASSES[i].fetch_add(1, Ordering::Relaxed);
+            PASSES[i + 1].fetch_add(took, Ordering::Relaxed);
+            PASSES[i + 2].fetch_max(took, Ordering::Relaxed);
+        }
         if summary {
             LAST_SUMMARY.store(now, Ordering::Relaxed);
             let s: Vec<u64> = wake::STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             dprintln!("linuxd: wake-ups in 120 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
+            let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
+            dprintln!("linuxd: event thread in 120 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {})",
+                p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed));
             let store = prism_store::take_latency_report();
             if !store.is_empty() {
                 dprintln!("linuxd: store calls in 120 s: {store}");
@@ -1150,6 +1180,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         let mut next = deadlines.values().copied().min().unwrap_or(u64::MAX);
         if any_task {
             next = next.min(full_at);
+        }
+        if !busy.is_empty() {
+            wake::requeue(&busy);
+            next = next.min(sys::now_us() + 1_000);
         }
         wake::arm(next);
         if next != u64::MAX {

@@ -220,6 +220,12 @@ impl TaskCell {
         TaskGuard(self)
     }
 
+    /// The task if its lock is free right now, else None (the event thread never waits
+    /// behind a handler: that handler rechecks the task when it is done).
+    pub fn try_lock(&self) -> Option<TaskGuard<'_>> {
+        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok().then_some(TaskGuard(self))
+    }
+
     /// Is the task's lock held right now (for diagnostics)?
     pub fn is_busy(&self) -> bool {
         self.busy.load(Ordering::Relaxed)
