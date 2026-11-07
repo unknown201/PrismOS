@@ -283,11 +283,13 @@ impl Mm {
     /// (PROT_NONE; `internal` lifts that for linuxd's own accesses).
     pub fn populate(&mut self, addr: u64, internal: bool) -> Result<bool, i64> {
         let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end) else { return Ok(false) };
-        if self.vmas[i].frame.is_some() {
-            return Ok(true);
-        }
+        // PROT_NONE is no touch for the program, populated or not: a fault there is a
+        // fault (answering "run again" would re-fault for ever).
         if self.vmas[i].prot == 0 && !internal {
             return Ok(false);
+        }
+        if self.vmas[i].frame.is_some() {
+            return Ok(true);
         }
         let (vstart, vend) = (self.vmas[i].start, self.vmas[i].end);
         // A smaller chunk when a run of that size is not to be had (fragmented memory).

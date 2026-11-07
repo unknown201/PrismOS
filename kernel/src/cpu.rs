@@ -205,6 +205,18 @@ pub fn post(cpu: u32, msg: Msg) {
     }
 }
 
+/// CPUs whose inbox holds messages not drained yet, as a bit mask (diagnostics: a
+/// message sitting in the inbox of a halted CPU is a lost kick).
+pub fn pending_mask() -> u64 {
+    let mut mask = 0;
+    for c in 0..count().min(64) {
+        if !inbox(c).is_empty() {
+            mask |= 1 << c;
+        }
+    }
+    mask
+}
+
 /// Run `f` on the CPU that owns `t` (now, if that is this one).
 pub fn on_thread(t: &Arc<Thread>, f: impl FnOnce(&Arc<Thread>) + Send + 'static) {
     let owner = t.owner();

@@ -729,6 +729,12 @@ fn serve(ep: CapSlot) -> ! {
                             // One line per task: name pid ppid kernel-pid threads fds pages syscalls.
                             text.push_str(&alloc::format!("{} {} {} {} {} {} {} {}\n", t.name.rsplit('/').next().unwrap_or("?"), t.pid, t.ppid, t.kpid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
                         }
+                        // A serve thread in one request for over a second is news (a hung
+                        // store read, a lock it waits for): say so with every listing.
+                        let slow = wake::where_are_we_over(sys::now_us(), 1_000_000);
+                        if !slow.is_empty() {
+                            dprintln!("linuxd: slow threads: {slow}");
+                        }
                     }
                     None => {
                         dprintln!("linuxd: the task table is held; {}", wake::where_are_we(sys::now_us()).replace('\n', "; "));

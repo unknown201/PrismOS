@@ -143,6 +143,10 @@ pub enum Syscall {
     /// Wake futex waiters of a word in a process: (process, address, max). For the
     /// supervisor of foreign threads, whose futex waits the kernel holds.
     FutexWake = 81,
+    /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
+    /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
+    /// not yet drained (r9).
+    KernelStats = 82,
 
     // IPC
     /// () -> Endpoint cap
@@ -229,6 +233,7 @@ impl Syscall {
             79 => MemFlush,
             80 => MemStats,
             81 => FutexWake,
+            82 => KernelStats,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

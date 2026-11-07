@@ -50,6 +50,11 @@ static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
 /// Waits parked here, wake-ups delivered, timeouts (diagnostics).
 pub static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
+/// Threads parked in a futex wait right now (usize::MAX when the list is busy).
+pub fn waiting() -> usize {
+    WAITERS.try_lock().map_or(usize::MAX, |w| w.len())
+}
+
 /// A word's identity: a private futex is (process, address); a shared one is the
 /// physical address, which processes mapping the same memory agree on.
 fn key_for(t: &Arc<Thread>, addr: u64, private: bool) -> Option<(u64, u64)> {

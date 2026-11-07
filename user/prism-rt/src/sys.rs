@@ -203,6 +203,18 @@ pub fn lock_stats() -> (u64, u64, u64, u64, u64) {
     (ret.max(0) as u64, taken, stolen, zeroed, zeroing_us)
 }
 
+/// Kernel counters: (futex waits, wakes, timeouts, threads parked in a futex wait now,
+/// mask of CPUs with undrained inbox messages).
+pub fn kernel_stats() -> (u64, u64, u64, u64, u64) {
+    let ret: i64;
+    let (wakes, timeouts, parked, pending): (u64, u64, u64, u64);
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::KernelStats as u64 as i64 => ret,
+             out("rcx") _, out("r11") _, out("rdx") wakes, out("rsi") timeouts, out("r8") parked, out("r9") pending, options(nostack));
+    }
+    (ret.max(0) as u64, wakes, timeouts, parked, pending)
+}
+
 /// Physical memory: (free frames, total frames, frames holding page tables).
 pub fn mem_stats() -> (u64, u64, u64) {
     let ret: i64;

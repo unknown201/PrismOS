@@ -199,6 +199,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.r9 = crate::obj::ZEROING_US.load(core::sync::atomic::Ordering::Relaxed);
             ok(waited)
         }
+        Syscall::KernelStats => {
+            let s = &crate::futex::STATS;
+            f.rdx = s[1].load(core::sync::atomic::Ordering::Relaxed);
+            f.rsi = s[2].load(core::sync::atomic::Ordering::Relaxed);
+            f.r8 = crate::futex::waiting() as u64;
+            f.r9 = crate::cpu::pending_mask();
+            ok(s[0].load(core::sync::atomic::Ordering::Relaxed))
+        }
         Syscall::MemStats => {
             // (free frames, rdx = total frames, rsi = frames holding page tables).
             let (free, total) = crate::mm::frame::stats();

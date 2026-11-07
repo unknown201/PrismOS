@@ -90,6 +90,21 @@ pub fn where_are_we(now: u64) -> alloc::string::String {
     s
 }
 
+/// `where_are_we` for threads in a request for over `min_us` (empty when none).
+pub fn where_are_we_over(now: u64, min_us: u64) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for i in 0..MAX_THREADS {
+        let k = CURRENT[i].load(Ordering::Relaxed);
+        let since = SINCE[i].load(Ordering::Relaxed);
+        if k != 0 && now.saturating_sub(since) >= min_us {
+            let nr = DOING[i].load(Ordering::Relaxed);
+            let what = if nr == u64::MAX { "a request" } else { crate::linux::name(nr) };
+            let _ = core::fmt::Write::write_fmt(&mut s, format_args!("linuxd thread {i}: task {} in {what} ({}) for {} ms; ", if k == u64::MAX { alloc::string::String::from("(event thread)") } else { alloc::format!("{k}") }, phase_of(i), now.saturating_sub(since) / 1000));
+        }
+    }
+    s
+}
+
 pub fn leave() {
     let i = me();
     CURRENT[i].store(0, Ordering::Relaxed);
