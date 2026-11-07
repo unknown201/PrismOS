@@ -1520,6 +1520,12 @@ fn serve(ep: CapSlot) -> ! {
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
                     let source = IpListenEndpoint { addr: (ip == 0x7f00_0001).then_some(IpAddress::Ipv4(Ipv4Address::LOCALHOST)), port: local };
                     sock.connect(net.iface.context(), (Ipv4Address::from_bits(ip), port), source).map_err(|_| 1u64)?;
+                    // A peer that never answers the SYN (a camera on an unreachable VLAN)
+                    // fails the connect after a while instead of leaving the caller in
+                    // SYN-SENT for ever: Frigate's probe of such a camera hung its whole
+                    // start-up. Once established the timeout only applies to data in
+                    // flight, so an idle connection is left alone.
+                    sock.set_timeout(Some(smoltcp::time::Duration::from_secs(30)));
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;

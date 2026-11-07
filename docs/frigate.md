@@ -445,3 +445,14 @@ This version is a bounded porting baseline, not a claim that it is the latest re
 The upstream [entry point](https://github.com/blakeblackshear/frigate/blob/v0.16.2/frigate/__main__.py)
 provides `python -m frigate --validate-config` as an early application acceptance check.
 Passing this check alone is insufficient to claim a working NVR.
+
+## Start-up on piper and unreachable cameras (2026-11-06, late)
+
+With the S5/S6 kernel the node no longer stalls, leaks or hangs under Frigate, and its
+camera processors start seconds apart. What kept the API from coming up was netd: a
+TCP connect to a host that never answers (the three Amcrest cameras on the VLAN piper
+cannot reach) stayed in SYN-SENT for ever, so Frigate's probe of such a camera (an
+ffprobe child whose output the main thread reads) never returned and the start-up loop
+never reached the remaining cameras. netd now gives every connect a 30 s timeout (the
+timeout applies to data in flight only once a connection is up, so idle connections are
+untouched); the probe then fails like it does on Linux and Frigate moves on.
