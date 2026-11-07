@@ -79,11 +79,39 @@ struct TcpConn {
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
     owner: u32,
+    /// Diagnostics for a traced port: when the connection became acceptable (uptime ms)
+    /// and how far its life has been reported (1 acceptable, 2 accepted, 3 read, 4 written).
+    trace_ms: u64,
+    trace_stage: u8,
 }
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0 }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0 }
+    }
+}
+
+/// A person at the socket limit: said once a minute (what a service that stops
+/// connecting looks like from here).
+fn limit_hit(person: u32, used: usize) {
+    static LAST: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    let now = sys::uptime_ms();
+    if now.saturating_sub(LAST.load(core::sync::atomic::Ordering::Relaxed)) > 60_000 {
+        LAST.store(now, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("netd: person {person} is at the socket limit ({used} of {})", net::SOCKETS_PER_PERSON);
+    }
+}
+
+/// Report the next stage of a traced connection's life, once, with the time since it
+/// became acceptable.
+fn trace_stage(net: u64, h: usize, stage: u8, what: &str) {
+    let mut st = STACK.lock();
+    let Stack { node, vifs, .. } = &mut *st;
+    let Some(Net { tcp, .. }) = net_of(node, vifs, net) else { return };
+    let Some(Some(c)) = tcp.get_mut(h) else { return };
+    if c.trace_ms != 0 && c.trace_stage < stage {
+        c.trace_stage = stage;
+        dprintln!("netd: trace {h}: {what} after {} ms", sys::uptime_ms().saturating_sub(c.trace_ms));
     }
 }
 
@@ -819,6 +847,17 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
             let _ = ipc::signal(ntf, bits);
         }
     }
+    // A traced listener's backlog socket: remember when it became acceptable.
+    if let Some(l) = c.listener_of
+        && c.trace_ms == 0
+        && acceptable(sockets.get::<tcp::Socket>(c.handle))
+        && tcp.get(l).and_then(|x| x.as_ref()).and_then(|x| x.listening_port).is_some_and(|p| TRACE_PORTS.contains(&p))
+    {
+        let c = tcp[i].as_mut().unwrap();
+        c.trace_ms = sys::uptime_ms().max(1);
+        c.trace_stage = 1;
+    }
+    let c = tcp[i].as_ref().unwrap();
     // Backlog sockets wake their listener's subscriber, not their own.
     if let Some(l) = c.listener_of
         && now.2
@@ -1546,6 +1585,7 @@ fn serve(ep: CapSlot) -> ! {
                 let used = if person >= 16 { sockets_of(&st, person) } else { 0 };
                 let result = (|| {
                     if used >= net::SOCKETS_PER_PERSON {
+                        limit_hit(person, used);
                         return Err(net::E_LIMIT);
                     }
                     let Stack { node, vifs, next_port, .. } = &mut *st;
@@ -1579,6 +1619,7 @@ fn serve(ep: CapSlot) -> ! {
             }
             net::TCP_SEND => {
                 let h = msg.word(0) as usize;
+                trace_stage(my_net, h, 4, "first send");
                 let n = msg.bytes_at(1, &mut scratch);
                 let queued = with_conn_mut(my_net, h, |s| s.send_slice(&scratch[..n]).unwrap_or(0));
                 kick();
@@ -1589,6 +1630,7 @@ fn serve(ep: CapSlot) -> ! {
             }
             net::TCP_RECV => {
                 let h = msg.word(0) as usize;
+                trace_stage(my_net, h, 3, "first recv");
                 // Never take more than the caller keeps: what it drops would be lost.
                 let want = if msg.len() >= 2 && msg.word(1) != 0 { (msg.word(1) as usize).min(net::MAX_BYTES) } else { net::MAX_BYTES };
                 let got = with_conn_mut(my_net, h, |s| {
@@ -1774,10 +1816,17 @@ fn serve(ep: CapSlot) -> ! {
                         .position(|k| k.as_ref().is_some_and(|k| k.listener_of == Some(lidx) && acceptable(sockets.get::<tcp::Socket>(k.handle))));
                     if TRACE_PORTS.contains(&port) {
                         let states: Vec<String> = tcp.iter().flatten().filter(|k| k.listener_of == Some(lidx)).map(|k| alloc::format!("{:?}", sockets.get::<tcp::Socket>(k.handle).state())).collect();
-                        dprintln!("netd: accept on :{port} -> {:?}; backlog {}", ready, states.join(","));
+                        let entries = tcp.iter().flatten().count();
+                        let closing = tcp.iter().flatten().filter(|k| k.closing).count();
+                        let half = tcp.iter().flatten().filter(|k| k.listener_of.is_none() && k.listening_port.is_none() && matches!(sockets.get::<tcp::Socket>(k.handle).state(), tcp::State::CloseWait)).count();
+                        dprintln!("netd: accept on :{port} -> {:?}; backlog {}; table {entries} entries, {closing} closing, {half} close-wait", ready, states.join(","));
                     }
                     let ready = ready.ok_or(2u64)?;
                     let c = tcp[ready].as_mut().unwrap();
+                    if c.trace_ms != 0 && c.trace_stage < 2 {
+                        c.trace_stage = 2;
+                        dprintln!("netd: trace {ready}: accepted on :{port} after {} ms", sys::uptime_ms().saturating_sub(c.trace_ms));
+                    }
                     c.listener_of = None;
                     c.last = (false, false, true);
                     let s = sockets.get::<tcp::Socket>(c.handle);
