@@ -232,7 +232,9 @@ pub fn interrupt(t: &Arc<Thread>) -> bool {
 pub fn on_tick() {
     let now = uptime_us();
     let expired: Vec<Arc<Thread>> = {
-        let mut w = WAITERS.lock();
+        // Interrupt context: never spin on the lock (the interrupted code on this CPU
+        // may hold it); the next tick looks again.
+        let Some(mut w) = WAITERS.try_lock() else { return };
         if w.iter().all(|x| x.deadline.is_none_or(|d| d > now) && x.thread.state() == ThreadState::BlockedFutex) {
             return;
         }
