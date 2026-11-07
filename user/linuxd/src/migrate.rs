@@ -144,8 +144,8 @@ fn group(st: &State, kpid: u64) -> Option<Vec<usize>> {
     let root = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid))?;
     let mut g = alloc::vec![root];
     loop {
-        let pids: Vec<u32> = g.iter().map(|&s| st.tasks[s].as_ref().unwrap().pid).collect();
-        let more: Vec<usize> = (0..st.tasks.len()).filter(|s| !g.contains(s) && st.tasks[*s].as_ref().is_some_and(|t| pids.contains(&t.ppid))).collect();
+        let pids: Vec<u32> = g.iter().map(|&s| st.at(s).unwrap().lock().pid).collect();
+        let more: Vec<usize> = (0..st.tasks.len()).filter(|s| !g.contains(s) && st.at(*s).is_some_and(|c| pids.contains(&c.lock().ppid))).collect();
         if more.is_empty() {
             return Some(g);
         }
@@ -302,7 +302,8 @@ fn siginfo_in(r: &mut R) -> Result<(u64, SigInfo), String> {
 pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
     let g = group(st, kpid).ok_or("not a Linux program of this node")?;
     for &s in &g {
-        let t = st.tasks[s].as_ref().unwrap();
+        let cell = st.at(s).unwrap();
+        let t = cell.lock();
         if t.exporting {
             return Err(String::from("already moving"));
         }
@@ -333,7 +334,8 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
     let mut pipes: Vec<usize> = Vec::new();
     let mut exes: Vec<Arc<crate::bytes::Bytes>> = Vec::new();
     for &s in &g {
-        let t = st.tasks[s].as_ref().unwrap();
+        let cell = st.at(s).unwrap();
+        let t = cell.lock();
         for f in t.fds.iter().flatten() {
             match f.kind {
                 FdKind::Local(p, _) if !pairs.contains(&p) => pairs.push(p),
@@ -397,7 +399,8 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
     }
 
     for &s in &g {
-        let t = st.tasks[s].as_mut().unwrap();
+        let cell = st.at(s).unwrap();
+        let mut t = cell.lock();
         w.u64(t.pid as u64);
         w.u64(t.ppid as u64);
         w.u64(t.pgid as u64);
@@ -541,9 +544,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
             w.u64(th.altstack.2 as u64);
         }
     }
-    let pids: Vec<u32> = g.iter().map(|&s| st.tasks[s].as_ref().unwrap().pid).collect();
+    let pids: Vec<u32> = g.iter().map(|&s| st.at(s).unwrap().lock().pid).collect();
     for &s in &g {
-        st.tasks[s].as_mut().unwrap().exporting = true;
+        st.at(s).unwrap().lock().exporting = true;
     }
     HELD.lock().push((kpid, pids));
     Ok(w.out)
@@ -554,14 +557,15 @@ pub fn export_end(st: &mut State, kpid: u64, commit: bool) -> bool {
     let Some(i) = HELD.lock().iter().position(|(k, _)| *k == kpid) else { return false };
     let (_, pids) = HELD.lock().remove(i);
     for pid in pids {
-        let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid == pid)) else { continue };
+        let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|c| c.lock().pid == pid)) else { continue };
         if commit {
             // It lives on elsewhere: no exit, no SIGCHLD (its parent moved with it).
-            let mut t = st.tasks[slot].take().unwrap();
+            let cell = st.tasks[slot].take().unwrap();
+            let mut t = cell.lock();
             let _ = thread::process_destroy(t.process);
             t.release();
         } else {
-            st.tasks[slot].as_mut().unwrap().exporting = false;
+            st.at(slot).unwrap().lock().exporting = false;
         }
     }
     crate::kick();
@@ -621,7 +625,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
         let pipe_of = |p: usize| pipe_map.iter().find(|(o, _)| *o == p).map(|(_, n)| *n).ok_or_else(|| String::from("blob names an unknown pipe"));
         for _ in 0..n_tasks {
             let pid = r.u64()? as u32;
-            if st.tasks.iter().flatten().any(|t| t.pid == pid) {
+            if st.tasks.iter().flatten().any(|c| c.lock().pid == pid) {
                 return Err(alloc::format!("Linux pid {pid} is taken on this node"));
             }
             let slot = st.free_slot_now().ok_or("too many Linux processes")?;
@@ -826,7 +830,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 });
                 t.sockets.push(sock);
             }
-            st.tasks[slot] = Some(TaskCell::new(t));
+            st.tasks[slot] = Some(alloc::sync::Arc::new(TaskCell::new(t)));
             crate::state::note_pid(pid + 1);
         }
         Ok(())
@@ -834,7 +838,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
     if let Err(e) = result {
         // Undo what was built.
         for (slot, caps) in built {
-            if let Some(mut t) = st.tasks[slot].take() {
+            if let Some(cell) = st.tasks[slot].take() {
+                let mut t = cell.lock();
                 let _ = thread::process_destroy(t.process);
                 t.release();
             } else if let Some(&p) = caps.first() {
@@ -854,7 +859,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
     // Start them all; each thread enters its syscall again.
     let mut root: Option<(u32, CapSlot)> = None;
     for (slot, _) in &built {
-        let t = st.tasks[*slot].as_ref().unwrap();
+        let cell = st.at(*slot).unwrap();
+        let t = cell.lock();
         if root.is_none() {
             root = Some((t.pid, t.process));
         }

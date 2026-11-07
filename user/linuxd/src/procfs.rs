@@ -27,11 +27,15 @@ fn escaped_mount(path: &str) -> String {
 }
 
 pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
-    let owner = prism_abi::auth::principal_of(st.tasks[viewer].as_ref().unwrap().owner);
-    let pid = st.tasks[viewer].as_ref().unwrap().pid;
+    let (owner, pid) = {
+        let c = st.at(viewer).unwrap();
+        let t = c.lock();
+        (prism_abi::auth::principal_of(t.owner), t.pid)
+    };
     let snapshots: Vec<_> = st.tasks.iter().flatten()
-        .filter(|t| !t.exited && prism_abi::auth::principal_of(t.owner) == owner)
-        .map(|t| {
+        .filter(|c| { let t = c.lock(); !t.exited && prism_abi::auth::principal_of(t.owner) == owner })
+        .map(|c| {
+            let t = c.lock();
             let mut comm = String::from(t.name.rsplit('/').next().unwrap_or(&t.name));
             while comm.len() > 15 { comm.pop(); }
             comm = comm.replace(['\n', '\r'], "?");
@@ -78,7 +82,9 @@ pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
             cmdline.push('\0');
             (t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline)
         }).collect();
-    let vfs = &mut st.tasks[viewer].as_mut().unwrap().vfs;
+    let vcell = st.at(viewer).unwrap();
+    let mut viewer_task = vcell.lock();
+    let vfs = &mut viewer_task.vfs;
     let Ok(root) = vfs.lookup("/proc") else { return };
     // Remove dead processes and any numeric entries supplied by a package rootfs.
     vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().is_err()

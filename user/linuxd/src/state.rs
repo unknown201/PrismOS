@@ -1,11 +1,18 @@
 //! The task table and its locking.
 //!
-//! The table is a reader-writer lock. A syscall, interrupt or fault handler takes it for
-//! reading and then its one task's own lock, so the handlers of different processes run
-//! in parallel, each on the CPU that made the call. Work that reaches across tasks (fork,
-//! kill, wait, exit, `/proc`, moving a program) takes it for writing and then owns every
-//! task outright. A writer waiting makes new readers stand back, so a fork never starves
-//! behind a stream of syscalls.
+//! The table is a reader-writer lock over reference-counted task cells. A syscall,
+//! interrupt or fault handler takes it for reading just long enough to find its task's
+//! cell, then holds the cell's own lock for the work, so the handlers of different
+//! processes run in parallel and a slow one (a store read, an exec) delays nobody else.
+//! Work that reaches across tasks (fork's insertion, kill, wait, exit, `/proc`, moving a
+//! program) takes the table for writing, and locks each cell it touches: a cell is
+//! reachable through its `Arc` by a handler that let go of the table, so the write lock
+//! alone owns the table, not the tasks. A writer waiting makes new readers stand back,
+//! so a fork never starves behind a stream of syscalls; what readers hold is short now.
+//!
+//! A task that ends is taken out of the table under the write lock and buried once the
+//! lock is let go (`WriteGuard`'s drop): destroying its kernel process, unmapping it and
+//! closing its descriptors is the slow part, and it held the whole table for seconds.
 //!
 //! A contender spins briefly (a hold by another CPU's syscall is short) and then parks
 //! on a notification of its own until the holder lets go. It never spins or yields for
@@ -13,6 +20,7 @@
 //! again at once and every Linux thread on its CPU stands still until the lock is free;
 //! a parked one leaves the CPU to them.
 
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
@@ -25,7 +33,7 @@ use prism_rt::ipc;
 use crate::task::Task;
 
 pub struct State {
-    pub tasks: Vec<Option<TaskCell>>,
+    pub tasks: Vec<Option<Arc<TaskCell>>>,
 }
 
 /// Next Linux pid/tid (one namespace, as on Linux).
@@ -66,9 +74,35 @@ impl State {
         self.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid))
     }
 
-    /// The task with kernel pid `kpid`.
-    pub fn cell(&self, kpid: u64) -> Option<&TaskCell> {
-        self.tasks.iter().flatten().find(|t| t.kpid == kpid)
+    /// The task with kernel pid `kpid` (its cell, to lock after letting the table go).
+    pub fn cell(&self, kpid: u64) -> Option<Arc<TaskCell>> {
+        self.tasks.iter().flatten().find(|t| t.kpid == kpid).cloned()
+    }
+
+    /// The cell in `slot`, if any.
+    pub fn at(&self, slot: usize) -> Option<Arc<TaskCell>> {
+        self.tasks.get(slot).and_then(|c| c.clone())
+    }
+}
+
+// --- the graveyard ---------------------------------------------------------------------------
+
+/// Tasks taken out of the table, to be torn down once the write lock is let go.
+static GRAVEYARD: spin::Mutex<Vec<Arc<TaskCell>>> = spin::Mutex::new(Vec::new());
+
+/// Hand a task that left the table to the graveyard (the caller holds the write lock).
+pub fn bury(cell: Arc<TaskCell>) {
+    GRAVEYARD.lock().push(cell);
+}
+
+/// Tear down what the graveyard holds (with no table lock held).
+fn bury_the_dead() {
+    loop {
+        let next = GRAVEYARD.lock().pop();
+        match next {
+            Some(cell) => crate::teardown(cell),
+            None => return,
+        }
     }
 }
 
@@ -154,8 +188,8 @@ fn acquire(waiters: &Waiters, mut try_lock: impl FnMut() -> bool) {
 
 // --- tasks ---------------------------------------------------------------------------------
 
-/// A task in the table. Through the table's write lock it is a plain `Task` (`Deref`, the
-/// writer owns them all); under the read lock it is reached through `lock()` only.
+/// A task in the table, reached through `lock()` only: by a handler that found it under
+/// the table's read lock and let the table go, or by a writer owning the table.
 pub struct TaskCell {
     /// The kernel pid, fixed for the task's life (readable without its lock).
     pub kpid: u64,
@@ -164,8 +198,7 @@ pub struct TaskCell {
     task: UnsafeCell<Task>,
 }
 
-// SAFETY: the task inside is reached either with the table's write lock held (one
-// writer, no readers) or through `lock()`, which admits one holder at a time.
+// SAFETY: the task inside is reached through `lock()`, which admits one holder at a time.
 unsafe impl Sync for TaskCell {}
 unsafe impl Send for TaskCell {}
 
@@ -174,7 +207,7 @@ impl TaskCell {
         TaskCell { kpid: task.kpid, busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
     }
 
-    /// The task, for a holder of the table's read lock.
+    /// The task, for its one holder at a time.
     pub fn lock(&self) -> TaskGuard<'_> {
         acquire(&self.waiters, || self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok());
         TaskGuard(self)
@@ -186,17 +219,11 @@ impl TaskCell {
     }
 }
 
-impl Deref for TaskCell {
-    type Target = Task;
-    fn deref(&self) -> &Task {
-        // SAFETY: see `Sync` above; the caller holds the table's write lock.
-        unsafe { &*self.task.get() }
-    }
-}
-
-impl DerefMut for TaskCell {
-    fn deref_mut(&mut self) -> &mut Task {
-        self.task.get_mut()
+impl TaskCell {
+    /// The task itself, for a cell nobody else refers to any more (a program leaving the
+    /// node).
+    pub fn into_task(self: Arc<Self>) -> Result<Task, Arc<Self>> {
+        Arc::try_unwrap(self).map(|c| c.task.into_inner())
     }
 }
 
@@ -267,6 +294,8 @@ impl Drop for WriteGuard {
         // SAFETY: as for `ReadGuard`.
         unsafe { ManuallyDrop::drop(&mut self.0) };
         STATE_WAITERS.wake_all();
+        // Tasks this writer ended are torn down now, with the table free.
+        bury_the_dead();
     }
 }
 

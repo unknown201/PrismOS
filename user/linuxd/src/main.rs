@@ -217,7 +217,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         fds.push(Some(Fd { kind: FdKind::Console, flags: 0, pos: 0 }));
     }
     let cwd = vfs.lookup("/").unwrap_or(vfs::ROOT);
-    st.tasks[slot] = Some(TaskCell::new(Task {
+    st.tasks[slot] = Some(alloc::sync::Arc::new(TaskCell::new(Task {
         argv,
         started_us: sys::now_us(),
         kpid,
@@ -254,7 +254,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         zombies: Vec::new(),
         exe: Arc::new(elf.into()),
         owner,
-    }));
+    })));
     drop(st);
     thread::start(tcap).map_err(|e| alloc::format!("start: {e:?}"))?;
     if trace {
@@ -266,8 +266,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
 /// Tasks whose process died behind our back (killed through `procd`) are released.
 fn reclaim_dead(st: &mut State) {
     for slot in 0..st.tasks.len() {
-        let dead = match &st.tasks[slot] {
-            Some(t) => thread::process_info(t.process).map(|(threads, _)| threads == 0).unwrap_or(true),
+        let dead = match st.at(slot) {
+            Some(c) => thread::process_info(c.lock().process).map(|(threads, _)| threads == 0).unwrap_or(true),
             None => false,
         };
         if dead {
@@ -279,11 +279,12 @@ fn reclaim_dead(st: &mut State) {
 /// End a task with signal `sig` (its default action, or SIGKILL): destroy the kernel process
 /// and account for it.
 pub fn terminate(st: &mut State, slot: usize, sig: u64) {
-    if let Some(t) = st.tasks[slot].as_mut() {
-        t.exited = true;
-        t.exit_signal = sig as i32;
-        wake::phase("terminate: destroying the process");
-        let _ = thread::process_destroy(t.process);
+    if let Some(cell) = st.at(slot) {
+        {
+            let mut t = cell.lock();
+            t.exited = true;
+            t.exit_signal = sig as i32;
+        }
         finish(st, slot, "signalled");
     }
 }
@@ -293,59 +294,72 @@ pub fn terminate(st: &mut State, slot: usize, sig: u64) {
 /// shell). Its parent gets the wait status and SIGCHLD; its children are orphaned, or taken
 /// down with it when it was killed from outside, so `kill nginx` ends the workers too.
 pub fn finish(st: &mut State, slot: usize, how: &str) {
-    let Some(mut t) = st.tasks[slot].take() else { return };
-    if how == "killed" && t.exit_signal == 0 {
-        t.exit_signal = signal::SIGKILL as i32;
-    }
-    if t.trace || how != "exited" {
-        dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
-    }
+    let Some(cell) = st.tasks[slot].take() else { return };
+    let (pid, ppid, pgid, exit_code, exit_signal) = {
+        let mut t = cell.lock();
+        if how == "killed" && t.exit_signal == 0 {
+            t.exit_signal = signal::SIGKILL as i32;
+        }
+        t.exited = true;
+        if t.trace || how != "exited" {
+            dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
+        }
+        (t.pid, t.ppid, t.pgid, t.exit_code, t.exit_signal)
+    };
     wake::report(sys::now_us());
-    // Take the kernel process down whatever ended it: other threads still alive die,
-    // and its capabilities and page tables go now rather than when procd lets go of
-    // the process object (a node that starts and stops ffmpeg all day leaked a few MiB
-    // of page tables per process otherwise).
-    wake::phase("finish: destroying the process");
-    let _ = thread::process_destroy(t.process);
-    // procd keeps the root process capability for history. Release its foreign
-    // mappings before dropping our capability, instead of pinning them until that
-    // history disappears. Other threads have already been killed above.
-    wake::phase("finish: unmapping");
-    t.mm.clear();
-    wake::phase("finish: writing shared files back");
-    filemap::collect();
-    wake::phase("finish: releasing descriptors");
-    t.release();
+    // Its kernel process, memory and descriptors go once the table is free (`teardown`,
+    // from the graveyard): that is the slow part, and it held every other process's
+    // syscalls for seconds.
     wake::phase("finish: children and parent");
-    let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.tasks[i].as_ref().is_some_and(|c| c.ppid == t.pid)).collect();
+    let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.at(i).is_some_and(|c| c.lock().ppid == pid)).collect();
     for cs in child_slots {
-        let c = st.tasks[cs].as_mut().unwrap();
         if how == "killed" {
-            let _ = thread::process_destroy(c.process);
             finish(st, cs, "killed");
-        } else {
-            c.ppid = 1;
+        } else if let Some(c) = st.at(cs) {
+            c.lock().ppid = 1;
         }
     }
-    let status = if t.exit_signal != 0 { t.exit_signal } else { (t.exit_code & 0xff) << 8 };
-    let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.pid == t.ppid)) else { return };
-    let p = st.tasks[ps].as_mut().unwrap();
-    p.children.retain(|&(c, _)| c != t.pid);
-    // A parent that ignores SIGCHLD (or asks for SA_NOCLDWAIT) does not collect children.
-    let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
-    if reaps {
-        p.zombies.push((t.pid, t.pgid, status));
-        wake::kick_task(p.kpid);
-    }
-    let info = SigInfo {
-        code: if t.exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
-        pid: t.pid,
-        status: if t.exit_signal != 0 { t.exit_signal } else { t.exit_code & 0xff },
-        addr: 0,
+    let status = if exit_signal != 0 { exit_signal } else { (exit_code & 0xff) << 8 };
+    let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.lock().pid == ppid)) else {
+        state::bury(cell);
+        return;
     };
-    if let signal::Outcome::Terminate(sig) = signal::send(p, None, signal::SIGCHLD, info) {
+    let pcell = st.at(ps).unwrap();
+    let outcome = {
+        let mut p = pcell.lock();
+        p.children.retain(|&(c, _)| c != pid);
+        // A parent that ignores SIGCHLD (or asks for SA_NOCLDWAIT) does not collect children.
+        let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(&p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
+        if reaps {
+            p.zombies.push((pid, pgid, status));
+            wake::kick_task(p.kpid);
+        }
+        let info = SigInfo {
+            code: if exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
+            pid,
+            status: if exit_signal != 0 { exit_signal } else { exit_code & 0xff },
+            addr: 0,
+        };
+        signal::send(&mut p, None, signal::SIGCHLD, info)
+    };
+    state::bury(cell);
+    if let signal::Outcome::Terminate(sig) = outcome {
         terminate(st, ps, sig);
     }
+}
+
+/// A task that left the table: its kernel process, memory and descriptors go now (with
+/// no table lock held; a handler still in flight for it finishes first).
+pub fn teardown(cell: alloc::sync::Arc<TaskCell>) {
+    let mut t = cell.lock();
+    wake::phase("teardown: destroying the process");
+    let _ = thread::process_destroy(t.process);
+    wake::phase("teardown: unmapping");
+    t.mm.clear();
+    wake::phase("teardown: writing shared files back");
+    filemap::collect();
+    wake::phase("teardown: releasing descriptors");
+    t.release();
 }
 
 // --- the supervisor loop ----------------------------------------------------------------------
@@ -413,18 +427,28 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
             dprintln!("linuxd: syscall from unknown process {kpid}; killed");
             return ipc::Message::new(REPLY_KILL);
         };
-        let t = st.tasks[slot].as_mut().unwrap();
-        let Some(ti) = t.thread_by_index(index) else {
-            dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
-            return ipc::Message::new(REPLY_KILL);
+        let cell = st.at(slot).unwrap();
+        let ti = {
+            let mut t = cell.lock();
+            let Some(ti) = t.thread_by_index(index) else {
+                dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
+                return ipc::Message::new(REPLY_KILL);
+            };
+            t.threads[ti].in_syscall = true;
+            remote::act_as(t.owner);
+            ti
         };
-        t.threads[ti].in_syscall = true;
-        remote::act_as(t.owner);
+        // No task lock across the dispatch: a kill may end other tasks, which locks
+        // their cells, and this one's own cell if it is among them.
         let act = process::dispatch(&mut st, slot, ti, &mut regs);
         // The task may be gone (a signal sent to itself ended it).
-        let Some(t) = st.tasks[slot].as_mut() else { return ipc::Message::new(REPLY_KILL) };
-        let (act, ended) = settle(t, index, &mut regs, act);
-        after_settle(t);
+        let Some(cell) = st.at(slot) else { return ipc::Message::new(REPLY_KILL) };
+        let (act, ended) = {
+            let mut t = cell.lock();
+            let r = settle(&mut t, index, &mut regs, act);
+            after_settle(&mut t);
+            r
+        };
         if let Some(how) = ended {
             finish(&mut st, slot, how);
         }
@@ -437,6 +461,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
             dprintln!("linuxd: syscall from unknown process {kpid}; killed");
             return ipc::Message::new(REPLY_KILL);
         };
+        drop(st);
         let mut t = cell.lock();
         procfs::requested(&mut t, nr, regs.args())
     };
@@ -448,9 +473,16 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     }
     let (reply, ended) = {
         wake::phase("waiting to read the table");
-        let st = read_state();
+        // The table is held just long enough to find the task (and reserve a fork's
+        // slot); the handler runs under the task's own lock, so a slow syscall of one
+        // process (a store read, an exec) delays no other.
+        let is_fork = process::is_fork(nr, regs.args()[0]);
+        let (cell, reserved) = {
+            let st = read_state();
+            let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+            (cell, if is_fork { st.free_slot() } else { None })
+        };
         wake::phase("waiting for the task");
-        let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
         let mut t = cell.lock();
         wake::phase("handling");
         if net::resolv_requested(&mut t, nr, regs.args()) {
@@ -458,11 +490,14 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         }
         let Some(ti) = t.thread_by_index(index) else {
             dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
+            if let Some(slot) = reserved {
+                state::release_slot(slot);
+            }
             return ipc::Message::new(REPLY_KILL);
         };
         t.threads[ti].in_syscall = true;
         remote::act_as(t.owner);
-        let act = if process::is_fork(nr, regs.args()[0]) { process::fork(&st, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
+        let act = if is_fork { process::fork(reserved, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
         let (act, ended) = settle(&mut t, index, &mut regs, act);
         after_settle(&mut t);
         (reply_for(&act, &regs), ended)
@@ -571,6 +606,7 @@ fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
     let (reply, ended) = {
         let st = read_state();
         let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+        drop(st);
         let mut t = cell.lock();
         let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
         remote::act_as(t.owner);
@@ -590,6 +626,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     let mut regs = Regs::from_msg(msg);
     let st = read_state();
     let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+    drop(st);
     let mut t = cell.lock();
     remote::act_as(t.owner);
     // A write to a copy-on-write page (error code bit 1): give it a frame of its own
@@ -646,7 +683,6 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     t.exit_code = 128 + sig as i32;
     t.exit_signal = sig as i32;
     drop(t);
-    drop(st);
     finish_by_kpid(kpid, "faulted");
     ipc::Message::new(REPLY_KILL)
 }

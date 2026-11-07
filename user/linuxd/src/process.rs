@@ -54,11 +54,21 @@ fn ret(r: Result<i64, i64>) -> Action {
 pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Action {
     let nr = regs.nr();
     let a = regs.args();
-    st.tasks[slot].as_mut().unwrap().syscalls += 1;
+    st.at(slot).unwrap().lock().syscalls += 1;
+    // Each arm locks the caller's cell for as long as it needs it, never across a call
+    // that may lock other cells (a kill's targets include the caller itself).
     let act = match nr {
         SYS_CLONE if a[0] & CLONE_VM != 0 && a[0] & CLONE_THREAD != 0 => ret(clone_thread(st, slot, ti, regs, a)),
-        SYS_EXECVE => execve(st.tasks[slot].as_mut().unwrap(), ti, regs, a),
-        SYS_WAIT4 => wait4(st.tasks[slot].as_mut().unwrap(), a),
+        SYS_EXECVE => {
+            let cell = st.at(slot).unwrap();
+            let mut t = cell.lock();
+            execve(&mut t, ti, regs, a)
+        }
+        SYS_WAIT4 => {
+            let cell = st.at(slot).unwrap();
+            let mut t = cell.lock();
+            wait4(&mut t, a)
+        }
         SYS_KILL => kill(st, slot, ti, a[0] as i32 as i64, a[1]),
         SYS_TGKILL => tgkill(st, slot, ti, a[0] as i32 as i64, a[1] as i32 as i64, a[2]),
         SYS_TKILL => tgkill(st, slot, ti, -1, a[0] as i32 as i64, a[1]),
@@ -66,7 +76,8 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
         SYS_GETPGID => ret(getpgid(st, slot, a[0] as i32 as i64)),
         _ => Action::Ret(-ENOSYS),
     };
-    let Some(t) = st.tasks[slot].as_mut() else { return act };
+    let Some(cell) = st.at(slot) else { return act };
+    let t = cell.lock();
     if t.trace && (!matches!(act, Action::Park(_)) || t.threads.get(ti).is_some_and(|th| th.wait.is_none())) {
         let v = match &act {
             Action::Ret(v) => alloc::format!("{v}"),
@@ -106,7 +117,9 @@ pub fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
 
 fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]) -> Result<i64, i64> {
     let (flags, stack, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
-    let t = st.tasks[slot].as_mut().unwrap();
+    let cell = st.at(slot).unwrap();
+    let mut guard = cell.lock();
+    let t = &mut *guard;
     if stack == 0 || !t.mm.check(stack - 8, 8) {
         return Err(EINVAL);
     }
@@ -114,7 +127,6 @@ fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]
         return Err(EAGAIN);
     }
     let tid = crate::state::next_pid();
-    let t = st.tasks[slot].as_mut().unwrap();
     let (tcap, index) = new_thread(t.process, regs.0[R_RIP], stack, t.priority)?;
     // The child returns from the syscall like the parent, on its own stack, with 0 in rax.
     let mut child = *regs;
@@ -167,8 +179,8 @@ pub fn is_fork(nr: u64, flags: u64) -> bool {
 /// fork/vfork/clone: the child is built here, under the parent's lock alone (the page
 /// tables of a large parent take a while; the table stays free for everyone else), and
 /// `insert_children` puts it in the table and starts it once the parent's lock is gone.
-pub fn fork(st: &State, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
-    let Some(new_slot) = st.free_slot() else { return Action::Ret(-EAGAIN) };
+pub fn fork(reserved: Option<usize>, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
+    let Some(new_slot) = reserved else { return Action::Ret(-EAGAIN) };
     let pid = crate::state::next_pid();
     crate::wake::phase("fork: creating the process");
     let process = match thread::process_create(ProcFlags::FOREIGN_ABI) {
@@ -210,7 +222,7 @@ pub fn insert_children() {
         crate::wake::phase("fork: waiting for the table");
         let mut st = crate::write_state();
         for c in pending {
-            st.tasks[c.slot] = Some(TaskCell::new(c.task));
+            st.tasks[c.slot] = Some(alloc::sync::Arc::new(TaskCell::new(c.task)));
             crate::state::release_slot(c.slot);
             starts.push(c.tcap);
         }
@@ -328,11 +340,16 @@ pub fn wait4(t: &mut Task, a: [u64; 6]) -> Action {
 /// Send `sig` to the task in `target` from the caller in `slot` (thread `ti`). The caller's
 /// own process ending is reported through `Action::Kill` so its reply ends the thread.
 fn signal_task(st: &mut State, slot: usize, ti: usize, target: usize, thread: Option<usize>, sig: u64, info: SigInfo) -> Option<Action> {
-    let tt = st.tasks[target].as_mut()?;
-    match signal::send(tt, thread, sig, info) {
+    let cell = st.at(target)?;
+    let outcome = {
+        let mut tt = cell.lock();
+        signal::send(&mut tt, thread, sig, info)
+    };
+    match outcome {
         signal::Outcome::Done => None,
         signal::Outcome::Terminate(sig) => {
             if target == slot {
+                let mut tt = cell.lock();
                 tt.exited = true;
                 tt.exit_signal = sig as i32;
                 let _ = ti;
@@ -351,15 +368,21 @@ fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
     if sig >= NSIG as u64 {
         return Action::Ret(-EINVAL);
     }
-    let me = st.tasks[slot].as_ref().unwrap();
-    let (my_pid, my_pgid) = (me.pid, me.pgid);
+    let (my_pid, my_pgid) = {
+        let me = st.at(slot).unwrap();
+        let me = me.lock();
+        (me.pid, me.pgid)
+    };
     let targets: Vec<usize> = (0..st.tasks.len())
         .filter(|&i| {
-            st.tasks[i].as_ref().is_some_and(|t| match pid {
-                p if p > 0 => t.pid as i64 == p,
-                0 => t.pgid == my_pgid,
-                -1 => t.pid != my_pid,
-                p => t.pgid as i64 == -p,
+            st.at(i).is_some_and(|c| {
+                let t = c.lock();
+                match pid {
+                    p if p > 0 => t.pid as i64 == p,
+                    0 => t.pgid == my_pgid,
+                    -1 => t.pid != my_pid,
+                    p => t.pgid as i64 == -p,
+                }
             })
         })
         .collect();
@@ -385,9 +408,10 @@ fn tgkill(st: &mut State, slot: usize, ti: usize, tgid: i64, tid: i64, sig: u64)
     if sig >= NSIG as u64 || tid <= 0 {
         return Action::Ret(-EINVAL);
     }
-    let my_pid = st.tasks[slot].as_ref().unwrap().pid;
+    let my_pid = st.at(slot).unwrap().lock().pid;
     let Some((target, th)) = (0..st.tasks.len()).find_map(|i| {
-        let t = st.tasks[i].as_ref()?;
+        let c = st.at(i)?;
+        let t = c.lock();
         if tgid > 0 && t.pid as i64 != tgid {
             return None;
         }
@@ -408,42 +432,50 @@ fn setpgid(st: &mut State, slot: usize, pid: i64, pgid: i64) -> Result<i64, i64>
     if pgid < 0 {
         return Err(EINVAL);
     }
-    let my_pid = st.tasks[slot].as_ref().unwrap().pid;
+    let my_pid = st.at(slot).unwrap().lock().pid;
     let pid = if pid == 0 { my_pid as i64 } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
-    let target = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.pid as i64 == pid)).ok_or(ESRCH)?;
-    let tt = st.tasks[target].as_ref().unwrap();
+    let target = st.tasks.iter().position(|t| t.as_ref().is_some_and(|c| c.lock().pid as i64 == pid)).ok_or(ESRCH)?;
+    let (tt_pid, tt_ppid, sid) = {
+        let c = st.at(target).unwrap();
+        let tt = c.lock();
+        (tt.pid, tt.ppid, tt.sid)
+    };
     // Only ourselves or a child of ours (one that has not called exec is the POSIX rule; we
     // do not track that).
-    if tt.pid != my_pid && tt.ppid != my_pid {
+    if tt_pid != my_pid && tt_ppid != my_pid {
         return Err(ESRCH);
     }
-    if tt.pid == tt.sid {
+    if tt_pid == sid {
         return Err(EPERM); // a session leader
     }
-    let sid = tt.sid;
     // The group must exist in this session (or be a new one named after the process).
-    if pgid != pid && !st.tasks.iter().flatten().any(|t| t.pgid as i64 == pgid && t.sid == sid) {
+    if pgid != pid && !st.tasks.iter().flatten().any(|c| { let t = c.lock(); t.pgid as i64 == pgid && t.sid == sid }) {
         return Err(EPERM);
     }
     let (tpid, ppid) = {
-        let tt = st.tasks[target].as_mut().unwrap();
+        let c = st.at(target).unwrap();
+        let mut tt = c.lock();
         tt.pgid = pgid as u32;
         (tt.pid, tt.ppid)
     };
-    if let Some(p) = st.tasks.iter_mut().flatten().find(|p| p.pid == ppid)
-        && let Some(c) = p.children.iter_mut().find(|c| c.0 == tpid)
-    {
-        c.1 = pgid as u32;
+    if let Some(pc) = st.tasks.iter().flatten().find(|c| c.lock().pid == ppid) {
+        let mut p = pc.lock();
+        if let Some(c) = p.children.iter_mut().find(|c| c.0 == tpid) {
+            c.1 = pgid as u32;
+        }
     }
     Ok(0)
 }
 
 fn getpgid(st: &State, slot: usize, pid: i64) -> Result<i64, i64> {
     if pid == 0 {
-        return Ok(st.tasks[slot].as_ref().unwrap().pgid as i64);
+        return Ok(st.at(slot).unwrap().lock().pgid as i64);
     }
-    st.tasks.iter().flatten().find(|t| t.pid as i64 == pid).map(|t| t.pgid as i64).ok_or(ESRCH)
+    st.tasks.iter().flatten().find_map(|c| {
+        let t = c.lock();
+        (t.pid as i64 == pid).then_some(t.pgid as i64)
+    }).ok_or(ESRCH)
 }
 
 // --- execve -------------------------------------------------------------------------------------
