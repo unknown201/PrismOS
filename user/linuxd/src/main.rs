@@ -1111,6 +1111,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             LAST_SUMMARY.store(now, Ordering::Relaxed);
             let s: Vec<u64> = wake::STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             dprintln!("linuxd: wake-ups in 120 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
+            let store = prism_store::take_latency_report();
+            if !store.is_empty() {
+                dprintln!("linuxd: store calls in 120 s: {store}");
+            }
         }
         if !ended.is_empty() || !dead.is_empty() {
             wake::enter(u64::MAX);

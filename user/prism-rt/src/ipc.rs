@@ -36,6 +36,11 @@ pub struct Message<'a> {
 }
 
 impl Message<'_> {
+    /// The label this message carries (its request kind).
+    pub fn label(&self) -> u64 {
+        self.buf.label
+    }
+
     pub fn new(label: u64) -> Self {
         let buf = ipc_buffer();
         buf.label = label;

@@ -182,9 +182,69 @@ fn with_kept<T>(len: usize, f: impl FnOnce(&mut Frame) -> R<T>) -> R<T> {
     }
 }
 
+// --- latency accounting (diagnostics) ------------------------------------------------------
+
+const LABELS: usize = 32;
+/// Per request label: calls, microseconds in total, the longest, and calls over 100 ms.
+static CALLS: [[core::sync::atomic::AtomicU64; 4]; LABELS] = [const { [const { core::sync::atomic::AtomicU64::new(0) }; 4] }; LABELS];
+
+fn label_name(label: u64) -> &'static str {
+    match label {
+        s::RESOLVE => "resolve",
+        s::STAT => "stat",
+        s::CREATE => "create",
+        s::OPEN => "open",
+        s::READ => "read",
+        s::WRITE => "write",
+        s::READ_FRAME => "read-frame",
+        s::WRITE_FRAME => "write-frame",
+        s::TRUNCATE => "truncate",
+        s::FSYNC => "fsync",
+        s::CLOSE => "close",
+        s::FIND => "find",
+        s::LIST => "list",
+        _ => "other",
+    }
+}
+
+/// The calls made since the last take, as one line ("open 120 in 3 ms avg, 220 ms max,
+/// 2 slow; ..."), or an empty string when there were none.
+pub fn take_latency_report() -> String {
+    use core::sync::atomic::Ordering::Relaxed;
+    let mut out = String::new();
+    for (label, c) in CALLS.iter().enumerate() {
+        let n = c[0].swap(0, Relaxed);
+        let total = c[1].swap(0, Relaxed);
+        let max = c[2].swap(0, Relaxed);
+        let slow = c[3].swap(0, Relaxed);
+        if n == 0 {
+            continue;
+        }
+        if !out.is_empty() {
+            out.push_str("; ");
+        }
+        out.push_str(&alloc::format!("{} {} in {} ms avg, {} ms max, {} slow", label_name(label as u64), n, total / n / 1000, max / 1000, slow));
+    }
+    out
+}
+
 impl Store {
     fn call(&self, m: ipc::Message<'static>) -> R<ipc::Reply> {
-        let r = m.call(self.0).map_err(|e| Error { errno: 5, msg: alloc::format!("casd: {e:?}") })?;
+        let label = m.label() as usize;
+        let started = prism_rt::sys::uptime_us();
+        let r = m.call(self.0).map_err(|e| Error { errno: 5, msg: alloc::format!("casd: {e:?}") });
+        let took = prism_rt::sys::uptime_us().saturating_sub(started);
+        if label < LABELS {
+            use core::sync::atomic::Ordering::Relaxed;
+            let c = &CALLS[label];
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(took, Relaxed);
+            c[2].fetch_max(took, Relaxed);
+            if took > 100_000 {
+                c[3].fetch_add(1, Relaxed);
+            }
+        }
+        let r = r?;
         if r.label() != 0 {
             return Err(err(&r));
         }
