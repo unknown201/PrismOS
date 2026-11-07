@@ -633,7 +633,7 @@ pub fn top(con: &Console) {
         cpu += 1;
     }
     let (waited, taken, stolen) = sys::lock_stats();
-    let _ = write!(o, "locks: {waited} of {taken} acquisitions waited; {stolen} thread(s) stolen by idle CPUs\r\n");
+    let _ = write!(o, "locks: {waited} of {taken} acquisitions waited; {} thread(s) stolen by idle CPUs; {} message(s) followed a moving thread\r\n", stolen & 0xffff_ffff, stolen >> 32);
     let (free, total, tables) = sys::mem_stats();
     let _ = write!(o, "frames: {} MiB free of {} MiB; page tables {} MiB\r\n", free * 4 / 1024, total * 4 / 1024, tables * 4 / 1024);
     drop(o);

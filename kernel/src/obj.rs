@@ -446,6 +446,10 @@ pub struct Thread {
     pub interrupt_pending: core::sync::atomic::AtomicBool,
     /// `CpuPin`: stays on its home CPU (never stolen or rehomed).
     pub pinned: core::sync::atomic::AtomicBool,
+    /// Uptime (us) when an idle CPU last took this thread (`give_work`): a thread is
+    /// not stolen again within a few ms, or two idle CPUs pass it back and forth with
+    /// every message for it chasing it in IPIs.
+    pub stolen_at: core::sync::atomic::AtomicU64,
     /// x87/SSE state while the thread is switched out (`fxsave64` image).
     pub fpu: FpuArea,
 }

@@ -191,7 +191,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         Syscall::LockStats => {
             let (waited, taken) = crate::cpu::lock_stats();
             f.rdx = taken;
-            f.rsi = sched::STOLEN.load(core::sync::atomic::Ordering::Relaxed);
+            f.rsi = sched::STOLEN.load(core::sync::atomic::Ordering::Relaxed) | (crate::cpu::FORWARDED.load(core::sync::atomic::Ordering::Relaxed) << 32);
             ok(waited)
         }
         Syscall::MemStats => {
@@ -800,6 +800,7 @@ pub fn create_thread(
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
+        stolen_at: core::sync::atomic::AtomicU64::new(0),
         fpu: crate::obj::FpuArea::initial(),
     });
     process.threads.lock().push(Arc::downgrade(&t));

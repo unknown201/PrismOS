@@ -142,6 +142,7 @@ fn make_idle() {
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
+        stolen_at: core::sync::atomic::AtomicU64::new(0),
         fpu: crate::obj::FpuArea::initial(),
     });
     IDLE[crate::cpu::current() as usize].call_once(|| idle.clone());
@@ -386,6 +387,9 @@ static STEAL_ASKED: [core::sync::atomic::AtomicBool; MAX_CPUS] =
     [const { core::sync::atomic::AtomicBool::new(false) }; MAX_CPUS];
 /// Threads handed to idle CPUs (diagnostics).
 pub static STOLEN: AtomicU64 = AtomicU64::new(0);
+/// A stolen thread stays where it landed for this long before another idle CPU may
+/// take it.
+const STEAL_HOLD_US: u64 = 4_000;
 
 /// An idle CPU `thief` asked for work: give it the most urgent ready thread waiting here.
 pub fn give_work(thief: u32) {
@@ -394,7 +398,8 @@ pub fn give_work(thief: u32) {
         let mut found = None;
         for q in sched.queues.iter_mut().rev() {
             // Pinned threads stay; stale entries are skipped here and dropped by `pick_next`.
-            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed)) {
+            let now = crate::arch::x86_64::tsc::uptime_us();
+            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && now.saturating_sub(t.stolen_at.load(Ordering::Relaxed)) >= STEAL_HOLD_US) {
                 found = q.remove(i);
                 break;
             }
@@ -405,6 +410,7 @@ pub fn give_work(thief: u32) {
     STEAL_ASKED[thief as usize].store(false, Ordering::Relaxed);
     if let Some(t) = taken {
         STOLEN.fetch_add(1, Ordering::Relaxed);
+        t.stolen_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
         // A foreign (Linux) thread needs no particular CPU: its supervisor is served on
         // every one. The thief's CPU becomes its home, so its next wake-up keeps it there
         // and the machine stays balanced; a native thread goes back to its objects.

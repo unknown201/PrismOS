@@ -169,6 +169,9 @@ pub enum Msg {
 }
 
 static INBOX: [Once<Inbox<Msg>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
+/// Messages that had to follow a thread to another CPU (diagnostics: a storm of these
+/// is a thread bouncing between CPUs).
+pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
 
 fn inbox(cpu: u32) -> &'static Inbox<Msg> {
     INBOX[cpu as usize].get().expect("inboxes not set up")
@@ -221,6 +224,7 @@ fn handle(msg: Msg) {
                 f(&t);
             } else {
                 // It moved while the message travelled: follow it.
+                FORWARDED.fetch_add(1, Ordering::Relaxed);
                 post(t.owner(), Msg::OnThread(t, f));
             }
         }
