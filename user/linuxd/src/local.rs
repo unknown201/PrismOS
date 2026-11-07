@@ -109,6 +109,15 @@ pub fn retain(p: usize, end: usize) {
 
 /// A descriptor to this end went away. The last one closes the end; a pair with both ends
 /// closed is freed.
+/// What waits to be read at `end` of pair `p` (messages, bytes) and whether its peer end
+/// is still open: a diagnostic for a reader parked on it.
+pub fn queued(p: usize, end: usize) -> Option<(usize, usize, bool)> {
+    let pairs = PAIRS.lock();
+    let pair = pairs.get(p)?.as_ref()?;
+    let e = &pair.ends[end];
+    Some((e.queue.len(), e.queue.iter().map(|m| m.data.len()).sum(), pair.ends[1 - end].open))
+}
+
 pub fn release(p: usize, end: usize) {
     let mut pairs = PAIRS.lock();
     let Some(Some(pair)) = pairs.get_mut(p) else { return };

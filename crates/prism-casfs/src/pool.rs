@@ -38,10 +38,11 @@ const INLINE_ATTRS: usize = 256;
 const HISTORY_DEFAULT: u64 = 32;
 const HISTORY_BYTES: u64 = 1 << 30;
 const LIST_RUN: usize = 80;
-/// Decrypted chunks kept (most recent first). More than one: a read that crosses a chunk
-/// boundary, or two files read in turn, would otherwise decrypt the same chunks again and
-/// again.
-const CHUNK_CACHE: usize = 4;
+/// Decrypted chunks kept (most recent first), up to this many bytes. A read of a chunk
+/// not held here is a block-device round trip and a decryption on the pool's one serving
+/// thread; with a Linux node's processes all reading the same configuration, database
+/// and log files, four chunks (the old limit) missed almost every time.
+const CHUNK_CACHE_BYTES: usize = 64 << 20;
 pub const ROOT_FOLDER: u64 = 1;
 /// Tags whose holder together with `installed` is unique (proposal Section 5.2).
 pub const UNIQUE_KINDS: [&str; 8] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:", "doc:"];
@@ -883,7 +884,11 @@ impl Pool {
         }
         let r = self.get_chunk(c)?;
         let b = Rc::new(self.chunk_content(&r)?);
-        self.chunk_cache.truncate(CHUNK_CACHE - 1);
+        // Least recently used chunks go until the new one fits the byte budget.
+        let mut held: usize = self.chunk_cache.iter().map(|(_, v)| v.len()).sum();
+        while held + b.len() > CHUNK_CACHE_BYTES && !self.chunk_cache.is_empty() {
+            held -= self.chunk_cache.pop().map(|(_, v)| v.len()).unwrap_or(0);
+        }
         self.chunk_cache.insert(0, (c, b.clone()));
         Ok(b)
     }

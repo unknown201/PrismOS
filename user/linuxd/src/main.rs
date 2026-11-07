@@ -987,10 +987,19 @@ fn waited_on(t: &Task, ti: usize) -> String {
     let kind = |fd: u64| -> String {
         match t.fd(fd) {
             Ok(f) => match &f.kind {
-                FdKind::Pipe(p, e) => alloc::format!("pipe {p}/{e}"),
-                FdKind::Local(p, e) => alloc::format!("socketpair {p}/{e}"),
+                FdKind::Pipe(p, e) => match pipe::queued(*p) {
+                    Some((bytes, writers)) => alloc::format!("pipe {p}/{e} ({bytes} B queued, {writers} writer(s))"),
+                    None => alloc::format!("pipe {p}/{e} (gone)"),
+                },
+                FdKind::Local(p, e) => match local::queued(*p, *e) {
+                    Some((msgs, bytes, peer)) => alloc::format!("socketpair {p}/{e} ({msgs} msg(s) {bytes} B queued, peer {})", if peer { "open" } else { "closed" }),
+                    None => alloc::format!("socketpair {p}/{e} (gone)"),
+                },
                 FdKind::Socket(_) => String::from("socket"),
-                FdKind::Unix(_) => String::from("unix socket"),
+                FdKind::Unix(s) => match s.queued() {
+                    Some((msgs, bytes, peer)) => alloc::format!("unix socket ({msgs} msg(s) {bytes} B queued, peer {})", if peer { "open" } else { "closed" }),
+                    None => String::from("unix socket (not connected)"),
+                },
                 FdKind::Console => String::from("console"),
                 FdKind::Remote(ino, _) => alloc::format!("file {ino}"),
                 FdKind::Node(_) => String::from("node"),

@@ -62,6 +62,13 @@ pub fn pipe2(t: &mut Task, out: u64, flags: u32) -> Result<i64, i64> {
     Ok(0)
 }
 
+/// Bytes waiting in pipe `p` and its writer count (a diagnostic for a parked reader).
+pub fn queued(p: usize) -> Option<(usize, u32)> {
+    let pipes = PIPES.lock();
+    let pipe = pipes.get(p)?.as_ref()?;
+    Some((pipe.buf.len(), pipe.refs[1]))
+}
+
 /// Another descriptor (dup, fork) refers to this end.
 pub fn retain(p: usize, end: usize) {
     if let Some(Some(pipe)) = PIPES.lock().get_mut(p) {

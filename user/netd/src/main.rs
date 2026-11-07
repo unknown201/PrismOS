@@ -793,6 +793,10 @@ fn route_internal(vifs: &mut [Vif], node: &mut Net, tunnel: Option<SocketHandle>
     any
 }
 
+/// A listening port whose readiness edges and accepts are traced on the console (a
+/// diagnostic for a server that stops answering).
+const TRACE_PORT: u16 = 5000;
+
 /// Readiness notifications and cleanup for one TCP entry.
 fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>) {
     let Some(c) = &tcp[i] else { return };
@@ -806,6 +810,11 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     let c = tcp[i].as_mut().unwrap();
     if now != c.last {
         c.last = now;
+        if let Some(port) = c.listening_port
+            && port == TRACE_PORT
+        {
+            dprintln!("netd: listener :{port} pending {} subscriber {}", now.0, c.subscriber.is_some());
+        }
         if let Some((ntf, bits)) = c.subscriber {
             let _ = ipc::signal(ntf, bits);
         }
@@ -1762,8 +1771,12 @@ fn serve(ep: CapSlot) -> ! {
                     let port = tcp.get(lidx).and_then(|c| c.as_ref()).and_then(|l| l.listening_port).ok_or(1u64)?;
                     let ready = tcp
                         .iter()
-                        .position(|k| k.as_ref().is_some_and(|k| k.listener_of == Some(lidx) && acceptable(sockets.get::<tcp::Socket>(k.handle))))
-                        .ok_or(2u64)?;
+                        .position(|k| k.as_ref().is_some_and(|k| k.listener_of == Some(lidx) && acceptable(sockets.get::<tcp::Socket>(k.handle))));
+                    if port == TRACE_PORT {
+                        let states: Vec<String> = tcp.iter().flatten().filter(|k| k.listener_of == Some(lidx)).map(|k| alloc::format!("{:?}", sockets.get::<tcp::Socket>(k.handle).state())).collect();
+                        dprintln!("netd: accept on :{port} -> {:?}; backlog {}", ready, states.join(","));
+                    }
+                    let ready = ready.ok_or(2u64)?;
                     let c = tcp[ready].as_mut().unwrap();
                     c.listener_of = None;
                     c.last = (false, false, true);

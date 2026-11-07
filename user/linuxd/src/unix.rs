@@ -73,6 +73,15 @@ pub struct Socket {
 }
 
 impl Socket {
+    /// For a connected socket: (messages, bytes) waiting to be read and whether the peer
+    /// is open (a diagnostic for a parked reader).
+    pub fn queued(&self) -> Option<(usize, usize, bool)> {
+        match &self.state.lock().phase {
+            Phase::Connected { end, .. } => local::queued(end.0.0, end.0.1),
+            _ => None,
+        }
+    }
+
     fn new(owner: u32, pid: u32, nonblocking: bool) -> Self {
         Self {
             id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
