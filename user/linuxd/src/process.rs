@@ -468,6 +468,20 @@ fn read_strv(t: &mut Task, mut at: u64) -> Result<Vec<String>, i64> {
 
 /// The bytes of an executable: the process's own image, a file of its root file system or a
 /// file on the shared file system.
+/// The page cache of an executable held in the in-memory file system (None for a file
+/// read from a store): its image maps from these frames copy-on-write.
+fn file_backing(t: &mut Task, path: &str) -> Option<Arc<crate::mm::SharedFrame>> {
+    if path == "/proc/self/exe" || t.vfs.mount_rel(t.cwd, path).is_some() {
+        return None;
+    }
+    let (_, _, node) = t.vfs.resolve(t.cwd, path, true).ok()?;
+    let node = node?;
+    if !matches!(t.vfs.nodes[node].kind, crate::vfs::Kind::File) {
+        return None;
+    }
+    t.vfs.nodes[node].read_mapping().ok()
+}
+
 fn read_file(t: &Task, path: &str) -> Result<Arc<crate::bytes::Bytes>, i64> {
     if path == "/proc/self/exe" {
         return Ok(t.exe.clone());
@@ -509,6 +523,7 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
     let argv = read_strv(t, a[1])?;
     let envp = read_strv(t, a[2])?;
     let image = read_file(t, &path)?;
+    let backing = file_backing(t, &path);
     let elf = prism_elf::linux::Image::parse(&image).map_err(|_| ENOEXEC)?;
     let interpreter = elf.interpreter.map(|path| read_file(t, path)).transpose()?;
     let prepared = loader::Prepared::new(&image, interpreter.as_deref().map(|v| v.as_slice())).map_err(|_| ENOEXEC)?;
@@ -531,7 +546,7 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
     crate::filemap::collect();
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);
-    let loaded = loader::load(&mut t.mm, &prepared, &argv, &envp, &random).map_err(|e| {
+    let loaded = loader::load(&mut t.mm, &prepared, backing.as_ref(), &argv, &envp, &random).map_err(|e| {
         dprintln!("linuxd: {}: execve {path}: {e}", t.name);
         -1
     })?;

@@ -393,6 +393,21 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     if prot == 0 && flags & MAP_ANONYMOUS != 0 && flags & MAP_PRIVATE != 0 {
         return t.mm.reserve_anon(at, len).map(|v| v as i64);
     }
+    // A private mapping of a file held in memory (an executable's libraries, mapped by
+    // ld.so): the file's page cache, copy-on-write, instead of a zeroed copy per process.
+    if flags & MAP_ANONYMOUS == 0 && off.is_multiple_of(4096)
+        && let Ok(f) = t.fd(fd as u64)
+        && let FdKind::Node(n) = f.kind
+        && matches!(t.vfs.nodes[n].kind, Kind::File)
+        && let Ok(backing) = t.vfs.nodes[n].read_mapping()
+    {
+        let rounded = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+        if off.checked_add(rounded).is_some_and(|end| end <= backing.len) {
+            let start = t.mm.shared_range(at, rounded)?;
+            t.mm.map_private_file(start, &backing, off, rounded, prot)?;
+            return Ok(start as i64);
+        }
+    }
     // Private anonymous memory is populated on first touch; shared memory, a populated
     // mapping and a file's private copy get their frames now.
     const MAP_POPULATE: u32 = 0x8000;

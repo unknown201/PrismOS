@@ -169,6 +169,9 @@ pub enum Msg {
 }
 
 static INBOX: [Once<Inbox<Msg>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
+/// Coalesce kicks per target CPU (an A/B switch while piper's Frigate start-up is
+/// slower than before it existed).
+const COALESCE_KICKS: bool = false;
 /// Set while a CPU owes a look at its inbox for a kick already sent.
 static KICKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Messages that had to follow a thread to another CPU (diagnostics: a storm of these
@@ -197,7 +200,7 @@ pub fn post(cpu: u32, msg: Msg) {
     // One interrupt per batch: a CPU that has not yet drained what it was kicked for is
     // not kicked again (a burst of wake-ups for one CPU was an interrupt storm there,
     // and the IPI vector outranks the timer and the devices).
-    if !KICKED[cpu as usize].swap(true, Ordering::AcqRel) {
+    if !COALESCE_KICKS || !KICKED[cpu as usize].swap(true, Ordering::AcqRel) {
         kick(cpu);
     }
 }

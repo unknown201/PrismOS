@@ -407,6 +407,25 @@ impl Mm {
         Ok(())
     }
 
+    /// A private file mapping straight from the file's page cache (`backing`): the frames
+    /// are shared with every other mapper and copy-on-write, so a write by the program (a
+    /// fault) or by linuxd (an output buffer) copies the chunk, as after a fork. An
+    /// executable's image and libraries cost no copy and no zeroing per process this way.
+    pub fn map_private_file(&mut self, start: u64, backing: &SharedFrame, offset: u64, len: u64, prot: u32) -> Result<(), i64> {
+        if !start.is_multiple_of(PAGE_SIZE) || !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE) || len == 0
+            || offset.checked_add(len).is_none_or(|end| end > backing.len)
+            || start.checked_add(len).is_none_or(|end| end > USER_LIMIT) || self.overlaps(start, start + len) { return Err(EINVAL); }
+        let pages = len / PAGE_SIZE;
+        mem::map_into(0, backing.frame.0, self.mirror + start, Rights::RW, offset / PAGE_SIZE, pages).map_err(|_| ENOMEM)?;
+        if prot != 0 && mem::map_into(self.process, backing.frame.0, start, rights_for(prot & !PROT_WRITE), offset / PAGE_SIZE, pages).is_err() {
+            let _ = mem::unmap_from(0, self.mirror + start, pages);
+            return Err(ENOMEM);
+        }
+        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true });
+        Ok(())
+    }
+
     pub fn map_readonly_file(&mut self, start: u64, backing: &SharedFrame, offset: u64, len: u64, prot: u32) -> Result<(), i64> {
         if prot & PROT_WRITE != 0 { return Err(EACCES); }
         self.map_shared(start, backing, offset, len, prot)?;

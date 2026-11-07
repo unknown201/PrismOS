@@ -92,7 +92,11 @@ static SCHED: PerCpuSlot<Scheduler> = PerCpuSlot::new(
 fn idle_loop() -> ! {
     loop {
         // Interrupts are enabled in the idle frame's rflags; hlt wakes on the next one.
-        x86_64::instructions::hlt();
+        // Until every free frame has been touched once, an idle CPU warms frames instead
+        // of halting (`frame::warm_some`).
+        if !crate::mm::frame::warm_some() {
+            x86_64::instructions::hlt();
+        }
     }
 }
 

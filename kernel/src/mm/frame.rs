@@ -64,6 +64,54 @@ fn frames() -> &'static Frames {
     ALLOC.get().expect("frame allocator not initialised")
 }
 
+// --- warming -----------------------------------------------------------------------------
+//
+// In a VM the first write to a guest page is a hypervisor fault, and on a loaded host it
+// costs tens of microseconds to hundreds of milliseconds (the host reclaims memory for
+// it). Paid inside MemAlloc, with interrupts off, that stalled every CPU waiting on a
+// shootdown (piper, 2026-11-07: 15 ms per MiB zeroed). Idle CPUs pay it up front instead:
+// each free frame is claimed, written once and freed, a batch at a time between halts.
+
+static WARM_ENABLED: AtomicBool = AtomicBool::new(false);
+static WARM_NEXT: AtomicUsize = AtomicUsize::new(0);
+static WARM_DONE: AtomicBool = AtomicBool::new(false);
+/// Frames warmed so far (diagnostics).
+pub static WARMED: AtomicUsize = AtomicUsize::new(0);
+const WARM_BATCH: usize = 64;
+
+/// Let idle CPUs start warming free frames (once memory pools are carved out at boot).
+pub fn start_warming() {
+    WARM_ENABLED.store(true, Ordering::Release);
+}
+
+/// From an idle CPU, interrupts enabled: touch the next batch of free frames. False when
+/// nothing is left to warm (the CPU may halt).
+pub fn warm_some() -> bool {
+    if !WARM_ENABLED.load(Ordering::Acquire) || WARM_DONE.load(Ordering::Relaxed) {
+        return false;
+    }
+    let f = frames();
+    let n = f.free.frames();
+    let start = WARM_NEXT.fetch_add(WARM_BATCH, Ordering::Relaxed);
+    if start >= n {
+        if !WARM_DONE.swap(true, Ordering::Relaxed) {
+            crate::kprintln!("frames: {} MiB warmed by idle CPUs", WARMED.load(Ordering::Relaxed) / 256);
+        }
+        return false;
+    }
+    for i in start..(start + WARM_BATCH).min(n) {
+        if f.ram[i / 64] & (1 << (i % 64)) == 0 || !f.free.claim(i) {
+            continue;
+        }
+        // SAFETY: a free frame this CPU just claimed, through the physical window; one
+        // write per page is what makes the host back it. Free frames hold no data.
+        unsafe { core::ptr::write_volatile(crate::mm::paging::phys_to_virt(PhysAddr::new(i as u64 * FRAME_SIZE)).as_mut_ptr::<u64>(), 0) };
+        f.free.free(i);
+        WARMED.fetch_add(1, Ordering::Relaxed);
+    }
+    true
+}
+
 pub fn init(info: &BootInfo) {
     let max_end = info
         .regions

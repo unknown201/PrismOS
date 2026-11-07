@@ -73,6 +73,7 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     kprintln!("smp: {cpus} CPU(s) online");
 
     let _root = root::create(&info);
+    mm::frame::start_warming();
     kprintln!("kernel: entering scheduler");
     // From here on the framebuffer belongs to the console service.
     console::fb::set_enabled(false);

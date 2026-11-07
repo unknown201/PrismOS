@@ -207,7 +207,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let slot = st.free_slot_now().ok_or("too many Linux processes")?;
     let pid = state::next_pid();
     let mut m = mm::Mm::new(slot, process);
-    let loaded = loader::load(&mut m, &prepared, &argv, &envp, &random)?;
+    let loaded = loader::load(&mut m, &prepared, None, &argv, &envp, &random)?;
     let priority = priority.clamp(1, 11);
     attach_supervisors(process);
     let (tcap, index) = process::new_thread(process, loaded.entry, loaded.rsp, priority).map_err(|e| alloc::format!("thread: errno {e}"))?;

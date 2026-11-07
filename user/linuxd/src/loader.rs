@@ -7,8 +7,10 @@ use alloc::vec::Vec;
 use prism_abi::PAGE_SIZE;
 use prism_elf::linux::Image;
 
+use alloc::sync::Arc;
+
 use crate::linux::*;
-use crate::mm::{self, Mm};
+use crate::mm::{self, Mm, SharedFrame};
 
 pub struct Loaded {
     pub entry: u64,
@@ -67,16 +69,61 @@ impl<'a> Prepared<'a> {
     }
 }
 
-fn map_image(m: &mut Mm, elf: &Image<'_>, bias: u64) -> Result<u64, String> {
+fn map_image(m: &mut Mm, elf: &Image<'_>, bias: u64, backing: Option<&SharedFrame>) -> Result<u64, String> {
     let base = elf.start + bias;
     let size = elf.size();
-    m.map_anon(Some(base), size, PROT_READ | PROT_WRITE)
-        .map_err(|e| alloc::format!("image: errno {e}"))?;
-    let image = m
-        .output_slice(base, size)
-        .map_err(|e| alloc::format!("image slice: errno {e}"))?;
-    elf.populate(image)
-        .map_err(|e| alloc::format!("populate: {e:?}"))?;
+    match backing {
+        // The file's page cache, copy-on-write, for the file-backed part of every
+        // segment; bss and the gaps between segments are anonymous and populated on
+        // touch. An 80 MB ffmpeg image is neither copied nor zeroed per exec this way.
+        Some(backing) => {
+            m.map_lazy(Some(base), size, PROT_READ | PROT_WRITE)
+                .map_err(|e| alloc::format!("image: errno {e}"))?;
+            let mut segments: Vec<&prism_elf::Segment> = elf.segments.iter().collect();
+            segments.sort_by_key(|s| s.vaddr);
+            let mut covered = base;
+            for s in segments {
+                if s.filesz == 0 {
+                    continue;
+                }
+                let (mut start, mut offset) = (mm::page_down(s.vaddr + bias), mm::page_down(s.offset));
+                if (s.vaddr + bias) % PAGE_SIZE != s.offset % PAGE_SIZE {
+                    return Err(String::from("segment offset and address disagree modulo the page"));
+                }
+                // The page shared with the previous segment is mapped already (same file page).
+                if start < covered {
+                    offset += covered - start;
+                    start = covered;
+                }
+                let file_end = s.vaddr + bias + s.filesz;
+                let end = mm::page_up(file_end);
+                if start < end {
+                    if offset + (end - start) > backing.len {
+                        return Err(String::from("segment beyond the file"));
+                    }
+                    m.unmap(start, end - start);
+                    m.map_private_file(start, backing, offset, end - start, PROT_READ | PROT_WRITE)
+                        .map_err(|e| alloc::format!("image segment: errno {e}"))?;
+                }
+                // What the last file page holds beyond filesz must read as zero (bss).
+                if file_end < end && file_end < s.vaddr + bias + s.memsz {
+                    m.output_slice(file_end, end - file_end)
+                        .map_err(|e| alloc::format!("bss tail: errno {e}"))?
+                        .fill(0);
+                }
+                covered = end.max(covered);
+            }
+        }
+        None => {
+            m.map_anon(Some(base), size, PROT_READ | PROT_WRITE)
+                .map_err(|e| alloc::format!("image: errno {e}"))?;
+            let image = m
+                .output_slice(base, size)
+                .map_err(|e| alloc::format!("image slice: errno {e}"))?;
+            elf.populate(image)
+                .map_err(|e| alloc::format!("populate: {e:?}"))?;
+        }
+    }
     let pages = size / PAGE_SIZE;
     let mut run_start = 0;
     let mut run_perm = elf.page_perms(0);
@@ -107,14 +154,15 @@ fn map_image(m: &mut Mm, elf: &Image<'_>, bias: u64) -> Result<u64, String> {
 pub fn load(
     m: &mut Mm,
     prepared: &Prepared<'_>,
+    backing: Option<&Arc<SharedFrame>>,
     argv: &[String],
     envp: &[String],
     random: &[u8; 16],
 ) -> Result<Loaded, String> {
     let elf = &prepared.image;
-    let app_entry = map_image(m, elf, prepared.bias)?;
+    let app_entry = map_image(m, elf, prepared.bias, backing.map(|b| b.as_ref()))?;
     let entry = if let Some(i) = &prepared.interpreter {
-        map_image(m, i, INTERP_BIAS)?
+        map_image(m, i, INTERP_BIAS, None)?
     } else {
         app_entry
     };
