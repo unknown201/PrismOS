@@ -1,0 +1,12 @@
+[program]
+name = "shm-owner-a"
+abi = "linux"
+singleton = true
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+args = "-S -B /shm-isolation.py a"
+rootfs = "python-probe-rootfs.tar"
+movable = false

@@ -85,14 +85,28 @@ fn owner_cpu(cur: &Arc<Thread>, n: Syscall, f: &TrapFrame) -> Option<u32> {
             .or_else(|| caps().endpoint(a as u32, Rights::RECV).ok().map(|(ep, _)| ep.senders.owner())),
         Syscall::Reply => replying(),
         Syscall::NtfWait => caps().notification(a as u32, Rights::RECV).ok().map(|(n, _)| n.waiters.owner()),
-        Syscall::ThreadStart | Syscall::ThreadSetPriority | Syscall::ForeignResume => {
+        // `ForeignResume` reaches a thread on another CPU through its inbox instead.
+        Syscall::ThreadStart | Syscall::ThreadSetPriority => {
             caps().thread(a as u32, Rights::CONTROL).ok().map(|(t, _)| t.owner())
         }
-        Syscall::ProcFreeze | Syscall::ProcResume | Syscall::ProcExport | Syscall::ProcDestroy => {
+        // Freeze and destroy act on each CPU's threads in turn (their arms move on when
+        // threads remain elsewhere); resume and export find every thread on CPU 0.
+        Syscall::ProcResume | Syscall::ProcExport => {
             let target = target_process(cur, a).ok()?;
-            crate::migrate::owner_cpu(&target, n == Syscall::ProcFreeze)
+            crate::migrate::owner_cpu(&target, false)
         }
         _ => None,
+    }
+}
+
+/// After a shootdown: free the page tables that the unmapped `gone` ranges left empty.
+fn prune_after(target: &Arc<Process>, gone: &[crate::mm::addrspace::Mapping]) {
+    if gone.is_empty() {
+        return;
+    }
+    let mut space = target.space.lock();
+    for m in gone {
+        space.prune_tables(m.vaddr, m.vaddr + m.count * 4096);
     }
 }
 
@@ -144,6 +158,15 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             crate::kprint!("{s}");
             ok(0)
         }
+        Syscall::SerialWrite => {
+            let bytes = user_slice(a, b)?;
+            crate::arch::x86_64::serial::with_port(|p| {
+                for &byte in bytes {
+                    p.send_raw(byte);
+                }
+            });
+            ok(0)
+        }
         Syscall::Yield => {
             sched::yield_current();
             ok(0)
@@ -170,6 +193,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.rdx = taken;
             f.rsi = sched::STOLEN.load(core::sync::atomic::Ordering::Relaxed);
             ok(waited)
+        }
+        Syscall::MemStats => {
+            // (free frames, rdx = total frames, rsi = frames holding page tables).
+            let (free, total) = crate::mm::frame::stats();
+            f.rdx = total as u64;
+            f.rsi = crate::mm::frame::TABLE_FRAMES.load(core::sync::atomic::Ordering::Relaxed) as u64;
+            ok(free as u64)
         }
         Syscall::ProcGetStats => {
             let target = target_process(cur, a)?;
@@ -240,17 +270,82 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 (fr, cap.clone())
             };
             let rights = Rights::from_bits_truncate(d as u32) & cap.rights & Rights::RWX;
+            // Addresses unmapped lazily are flushed everywhere before they mean something
+            // new.
+            let stale = {
+                let mut space = target.space.lock();
+                if space.deferred_overlaps(c, g) {
+                    space.deferred_pages = 0;
+                    Some((core::mem::take(&mut space.deferred), space.l4()))
+                } else {
+                    None
+                }
+            };
+            if let Some((gone, l4)) = stale {
+                crate::cpu::shootdown(l4.as_u64());
+                prune_after(&target, &gone);
+                drop(gone);
+            }
             target.space.lock().map(c, &frame, e, g, rights)?;
             ok(0)
         }
         Syscall::MemUnmap => {
             let target = target_process(cur, a)?;
+            // d & 1: lazy. The pages leave the tables now, but the TLB shootdown that lets
+            // their frames be reused is left for a batch (linuxd's mirror of a process's
+            // memory is unmapped this way: its CPUs never touch the addresses again, and a
+            // shootdown per munmap or per exit was a round of IPIs to every CPU).
+            let lazy = d & 1 != 0;
             let (gone, l4) = {
                 let mut space = target.space.lock();
-                (space.unmap(b, c)?, space.l4())
+                let gone = space.unmap(b, c)?;
+                if lazy {
+                    space.deferred_pages += gone.iter().map(|m| m.count).sum::<u64>();
+                    space.deferred.extend(gone);
+                    if space.deferred.len() < crate::mm::addrspace::DEFERRED_BATCH && space.deferred_pages < crate::mm::addrspace::DEFERRED_PAGES {
+                        return ok(0);
+                    }
+                    space.deferred_pages = 0;
+                    (core::mem::take(&mut space.deferred), space.l4())
+                } else {
+                    let mut gone = gone;
+                    gone.append(&mut space.deferred);
+                    space.deferred_pages = 0;
+                    (gone, space.l4())
+                }
             };
-            // Other CPUs drop the pages from their TLBs before the frames can be reused.
+            // Other CPUs drop the pages from their TLBs before the frames can be reused,
+            // and tables left empty go too.
             crate::cpu::shootdown(l4.as_u64());
+            prune_after(&target, &gone);
+            drop(gone);
+            ok(0)
+        }
+        Syscall::MemProtect => {
+            let target = target_process(cur, a)?;
+            let rights = Rights::from_bits_truncate(d as u32) & Rights::RWX;
+            let l4 = {
+                let mut space = target.space.lock();
+                space.protect(b, c, rights)?;
+                space.l4()
+            };
+            // Other CPUs may still have the old access cached until a shootdown; a lazy
+            // call leaves that to `MemFlush` (one for a whole fork instead of one per
+            // mapping).
+            if e & 1 == 0 {
+                crate::cpu::shootdown(l4.as_u64());
+            }
+            ok(0)
+        }
+        Syscall::MemFlush => {
+            let target = target_process(cur, a)?;
+            let (gone, l4) = {
+                let mut space = target.space.lock();
+                space.deferred_pages = 0;
+                (core::mem::take(&mut space.deferred), space.l4())
+            };
+            crate::cpu::shootdown(l4.as_u64());
+            prune_after(&target, &gone);
             drop(gone);
             ok(0)
         }
@@ -278,16 +373,26 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 return Err(Error::InvalidArgument); // use ThreadExit from within
             }
             target.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
+            // Kill the threads this CPU owns, then go where the rest are and do the same
+            // (killing first, moving second: a process spread over two CPUs would otherwise
+            // send the caller back and forth between them for ever). A thread that moves
+            // meanwhile dies where it arrives (`queue_here`).
+            let me = crate::cpu::current();
             let threads: alloc::vec::Vec<Arc<Thread>> =
-                target.threads.lock().iter().filter_map(|w| w.upgrade()).collect();
-            // `owner_cpu` brought us to the CPU owning them (all of them, or every one
-            // still alive: the others were killed where they were on earlier rounds).
+                target.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.owner() == me).collect();
             for t in &threads {
                 sched::kill_thread(t);
             }
+            if let Some(cpu) = crate::migrate::owner_cpu(&target, false) {
+                rerun_on(f, cpu);
+                return Ok(Outcome::Blocked);
+            }
             target.parked.lock().clear();
-            // Release everything the process referenced (proxies, frames, endpoints).
+            // Release everything the process referenced (proxies, frames, endpoints),
+            // and its page tables: no thread of it runs any more, and no CPU has its
+            // table loaded (an idle CPU runs on the kernel's).
             *target.caps.lock() = crate::cap::CapTable::new();
+            target.space.lock().release_tables();
             ok(threads.len() as u64)
         }
         Syscall::ProcSetExitNotification => {
@@ -311,7 +416,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if Arc::ptr_eq(&target, &proc_) {
                 return Err(Error::InvalidArgument);
             }
-            ok(crate::migrate::freeze(&target)?)
+            let frozen = crate::migrate::freeze(&target)?;
+            // This CPU's threads are frozen (and handed to CPU 0): on to the next CPU
+            // that still owns some.
+            if let Some(cpu) = crate::migrate::owner_cpu(&target, true) {
+                rerun_on(f, cpu);
+                return Ok(Outcome::Blocked);
+            }
+            ok(frozen)
         }
         Syscall::ProcResume => {
             let target = target_process(cur, a)?;
@@ -352,6 +464,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::PoolInfo => {
             let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
+            f.rdx = pool.limit as u64;
             ok(pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64)
         }
         Syscall::PoolSplit => {
@@ -375,6 +488,33 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let target = target_process(cur, a)?;
             let (ep, _) = proc_.caps.lock().endpoint(b as u32, Rights::SEND)?;
             *target.supervisor.lock() = Some(ep);
+            ok(0)
+        }
+        Syscall::ProcSetSupervisorOn => {
+            let target = target_process(cur, a)?;
+            let (ep, _) = proc_.caps.lock().endpoint(b as u32, Rights::SEND)?;
+            let cpu = c as usize;
+            if cpu >= crate::cpu::count() as usize {
+                return Err(Error::InvalidArgument);
+            }
+            let mut per = target.supervisors.lock();
+            if per.len() <= cpu {
+                per.resize(cpu + 1, None);
+            }
+            per[cpu] = Some(ep);
+            ok(0)
+        }
+        Syscall::CpuPin => {
+            let cpu = a as u32;
+            if cpu >= crate::cpu::count() {
+                return Err(Error::InvalidArgument);
+            }
+            cur.pinned.store(true, core::sync::atomic::Ordering::Relaxed);
+            cur.home.store(cpu, core::sync::atomic::Ordering::Relaxed);
+            if cpu != crate::cpu::current() {
+                // The result is already in the frame; the thread continues on `cpu`.
+                sched::move_current(cpu);
+            }
             ok(0)
         }
         Syscall::ThreadCreate => {
@@ -650,6 +790,7 @@ pub fn create_thread(
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        pinned: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
     process.threads.lock().push(Arc::downgrade(&t));

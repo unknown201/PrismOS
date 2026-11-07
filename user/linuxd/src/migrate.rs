@@ -24,9 +24,10 @@ use spin::Mutex;
 use crate::signal::SigInfo;
 use crate::task::{Fd, FdKind, LThread, Regs, Task, Timer, Wait};
 use crate::vfs::{Dev, Kind, Node, Vfs};
-use crate::{State, local, mm, net, pipe, process, remote, sys};
+use crate::{State, TaskCell, local, mm, net, pipe, process, remote, sys};
 
-const MAGIC: u64 = 0x314b_5341_5458_4e4c; // "LNXTASK1"
+// Version 2 preserves grow-down VMA attributes in the region protection word.
+const MAGIC: u64 = 0x334b_5341_5458_4e4c; // "LNXTASK3": stack, socket, timer clock and process metadata
 /// The `syscall` instruction's length: a parked thread starts again on it.
 const SYSCALL_LEN: u64 = 2;
 
@@ -88,6 +89,7 @@ impl W {
         self.u64(t.deadline.map(|d| d.saturating_sub(now)).unwrap_or(u64::MAX));
         self.u64(t.interval);
         self.u64(t.expirations);
+        self.u64(t.realtime as u64);
     }
 }
 
@@ -133,7 +135,7 @@ impl R<'_> {
     }
     fn timer(&mut self, now: u64) -> Result<Timer, String> {
         let left = self.u64()?;
-        Ok(Timer { deadline: (left != u64::MAX).then(|| now + left), interval: self.u64()?, expirations: self.u64()? })
+        Ok(Timer { deadline: (left != u64::MAX).then(|| now + left), interval: self.u64()?, expirations: self.u64()?, realtime: self.u64()? != 0 })
     }
 }
 
@@ -153,6 +155,8 @@ fn group(st: &State, kpid: u64) -> Option<Vec<usize>> {
 
 fn fd_kind(w: &mut W, k: &FdKind) {
     match k {
+        FdKind::Shm(_) => unreachable!("shared-memory descriptors are refused before export"),
+        FdKind::Unix(_) => unreachable!("named Unix sockets are refused before export"),
         FdKind::Console => w.u64(0),
         FdKind::Node(i) => {
             w.u64(1);
@@ -258,12 +262,12 @@ fn vfs_in(r: &mut R) -> Result<Vfs, String> {
             }),
         };
         let mode = r.u64()? as u32;
-        let data = r.data()?.to_vec();
+        let data = Arc::new(r.data()?.to_vec().into());
         let mut children = Vec::new();
         for _ in 0..r.n()? {
             children.push((r.str()?, r.n()?));
         }
-        nodes.push(Node { kind, mode, data, children });
+        nodes.push(Node { kind, mode, data, readonly_mapping: None, children });
     }
     let mut mounts = Vec::new();
     for _ in 0..r.n()? {
@@ -302,6 +306,23 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         if t.exporting {
             return Err(String::from("already moving"));
         }
+        if t.gpu.is_some() { return Err(String::from("GPU buffer authority cannot move between nodes yet")); }
+        if crate::sys::has_file_locks(t.pid) || t.threads.iter().any(|th| matches!(th.wait, Some(crate::task::Wait::FileLock { .. }))) {
+            return Err(String::from("file-lock workloads cannot move between nodes yet"));
+        }
+        if t.fds.iter().flatten().any(|f| matches!(f.kind, FdKind::Unix(_))) || crate::unix::has_names(prism_abi::auth::principal_of(t.owner)) {
+            return Err(String::from("named Unix sockets cannot move between nodes yet"));
+        }
+        if t.mm.has_reservations() {
+            return Err(String::from("unbacked memory reservations cannot move between nodes yet"));
+        }
+        if t.mm.has_cow() {
+            return Err(String::from("copy-on-write memory shared with a forked relative cannot move between nodes yet"));
+        }
+        if t.mm.has_shared() || t.fds.iter().flatten().any(|f| matches!(f.kind, FdKind::Shm(_)))
+            || crate::shm::has_names(prism_abi::auth::principal_of(t.owner)) {
+            return Err(String::from("shared-memory workloads cannot move between nodes yet"));
+        }
         if t.threads.iter().any(|th| th.wait.is_none()) {
             return Err(String::from("busy (a thread is running)"));
         }
@@ -310,7 +331,7 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
     // Shared objects first: socket pairs (and the pairs passed through them), pipes, images.
     let mut pairs: Vec<usize> = Vec::new();
     let mut pipes: Vec<usize> = Vec::new();
-    let mut exes: Vec<Arc<Vec<u8>>> = Vec::new();
+    let mut exes: Vec<Arc<crate::bytes::Bytes>> = Vec::new();
     for &s in &g {
         let t = st.tasks[s].as_ref().unwrap();
         for f in t.fds.iter().flatten() {
@@ -382,6 +403,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         w.u64(t.pgid as u64);
         w.u64(t.sid as u64);
         w.str(&t.name);
+        w.u64(t.argv.len() as u64);
+        for arg in &t.argv { w.str(arg); }
+        w.u64(now.saturating_sub(t.started_us));
         w.u64(t.owner);
         w.u64(t.umask as u64);
         w.u64(t.cwd as u64);
@@ -432,7 +456,7 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
             w.u64(*prot as u64);
             let mut at = *start;
             while at < *end {
-                let page = t.mm.slice(at, PAGE_SIZE).map_err(|e| alloc::format!("page {at:#x}: errno {e}"))?;
+                let page = t.mm.mapping_bytes(at, PAGE_SIZE).map_err(|e| alloc::format!("page {at:#x}: errno {e}"))?;
                 if page.iter().all(|&b| b == 0) {
                     w.u64(0);
                 } else {
@@ -464,7 +488,7 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
                     w.u64(1);
                     w.u64(kind as u64);
                     w.u64(h);
-                    w.u64(port as u64);
+                    w.u64(port);
                     w.u64(refs as u64);
                 }
             }
@@ -571,9 +595,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
     for _ in 0..r.n()? {
         pipe_states.push((r.n()?, r.bytes()?, [r.u64()? as u32, r.u64()? as u32]));
     }
-    let mut exes: Vec<Arc<Vec<u8>>> = Vec::new();
+    let mut exes: Vec<Arc<crate::bytes::Bytes>> = Vec::new();
     for _ in 0..r.n()? {
-        exes.push(Arc::new(r.data()?.to_vec()));
+        exes.push(Arc::new(r.data()?.to_vec().into()));
     }
 
     let now = sys::now_us();
@@ -594,9 +618,12 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             if st.tasks.iter().flatten().any(|t| t.pid == pid) {
                 return Err(alloc::format!("Linux pid {pid} is taken on this node"));
             }
-            let slot = st.tasks.iter().position(|t| t.is_none()).ok_or("too many Linux processes")?;
+            let slot = st.free_slot_now().ok_or("too many Linux processes")?;
             let (ppid, pgid, sid) = (r.u64()? as u32, r.u64()? as u32, r.u64()? as u32);
             let name = r.str()?;
+            let mut argv = Vec::new();
+            for _ in 0..r.n()? { argv.push(r.str()?); }
+            let started_us = now.saturating_sub(r.u64()?);
             let owner = r.u64()?;
             // Its files reopen as their owner.
             remote::act_as(owner);
@@ -632,6 +659,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             built.push((slot, alloc::vec![process]));
             let _ = thread::process_set_name(process, &name);
             thread::process_set_supervisor(process, slots::ARG0).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+            crate::attach_supervisors(process);
             let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
             let mut m = mm::Mm::new(slot, process);
             let layout = (r.u64()?, r.u64()?, r.u64()?);
@@ -648,7 +676,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                         if src.len() != PAGE_SIZE as usize {
                             return Err(String::from("blob page of the wrong size"));
                         }
-                        m.slice(at, PAGE_SIZE).map_err(|e| alloc::format!("page {at:#x}: errno {e}"))?.copy_from_slice(src);
+                        m.mapping_slice(at, PAGE_SIZE).map_err(|e| alloc::format!("page {at:#x}: errno {e}"))?.copy_from_slice(src);
                     }
                     at += PAGE_SIZE;
                 }
@@ -685,9 +713,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 };
                 fds.push(Some(Fd { kind, flags: r.u64()? as u32, pos: r.u64()? }));
             }
-            let mut socks: Vec<Option<(u8, u64, u16, u32)>> = Vec::new();
+            let mut socks: Vec<Option<(u8, u64, u64, u32)>> = Vec::new();
             for _ in 0..r.n()? {
-                socks.push(if r.u64()? == 0 { None } else { Some((r.u64()? as u8, r.u64()?, r.u64()? as u16, r.u64()? as u32)) });
+                socks.push(if r.u64()? == 0 { None } else { Some((r.u64()? as u8, r.u64()?, r.u64()?, r.u64()? as u32)) });
             }
             let mut epolls = Vec::new();
             for _ in 0..r.n()? {
@@ -727,6 +755,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             let console = cap::copy(0, console, 0, Rights::SEND).map_err(|e| alloc::format!("console: {e:?}"))?;
             let net = if net_ep != 0 { cap::copy(0, net_ep, 0, Rights::SEND | Rights::GRANT).unwrap_or(0) } else { 0 };
             let mut t = Task {
+                argv,
+                started_us,
                 kpid,
                 pid,
                 ppid,
@@ -737,6 +767,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 process,
                 console,
                 net,
+                gpu: None,
                 mm: m,
                 vfs,
                 fds,
@@ -789,8 +820,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 });
                 t.sockets.push(sock);
             }
-            st.tasks[slot] = Some(t);
-            st.next_pid = st.next_pid.max(pid + 1);
+            st.tasks[slot] = Some(TaskCell::new(t));
+            crate::state::note_pid(pid + 1);
         }
         Ok(())
     })();

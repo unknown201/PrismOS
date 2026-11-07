@@ -9,6 +9,7 @@
 #![no_std]
 
 extern crate alloc;
+pub mod gpu_buffer_test;
 
 pub mod llm;
 
@@ -633,6 +634,8 @@ pub fn top(con: &Console) {
     }
     let (waited, taken, stolen) = sys::lock_stats();
     let _ = write!(o, "locks: {waited} of {taken} acquisitions waited; {stolen} thread(s) stolen by idle CPUs\r\n");
+    let (free, total, tables) = sys::mem_stats();
+    let _ = write!(o, "frames: {} MiB free of {} MiB; page tables {} MiB\r\n", free * 4 / 1024, total * 4 / 1024, tables * 4 / 1024);
     drop(o);
     // Processes, every node, sorted by CPU time.
     let mut rows: Vec<(u64, String, String, String)> = Vec::new();

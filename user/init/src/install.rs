@@ -1,4 +1,6 @@
-//! Installing PrismOS on a disk without it, from live media (setup proposal S6, Section 11).
+//! Preparing the PrismOS disk image for live setup (setup proposal S6, Section 11).
+//! Init first stages blkd in RAM: this builds the partition layout and OS there. Finish
+//! commits the RAM image, including the configured store, to the physical target.
 //!
 //! A live boot (ISO, USB stick, PXE) runs from memory; the disk blkd drives (virtio-blk) is
 //! blank or holds something else. The setup page's *Install to this disk* comes here: a GPT

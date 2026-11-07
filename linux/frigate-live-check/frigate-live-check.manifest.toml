@@ -1,0 +1,17 @@
+# Live camera fixture: the seeded operator configuration against real cameras on the LAN.
+# Never part of the default boot or publisher.
+[program]
+name = "frigate-live-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-live-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py live"
+mounts = ["/config=/var/frigate-live-check/config tags=frigate-live-check", "/media/frigate=/var/frigate-live-check/media tags=frigate-live-check", "/tmp/cache=/var/frigate-live-check/cache tags=frigate-live-check"]
+movable = false

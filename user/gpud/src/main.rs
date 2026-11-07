@@ -12,14 +12,19 @@
 extern crate alloc;
 
 mod chan;
+mod address;
+mod broker;
+mod broker_ipc;
 mod compute;
 mod cubin;
 mod dma;
 mod falcon;
 mod fw;
 mod gsp;
+mod handles;
 mod mmu;
 mod render;
+mod residency;
 mod rm;
 mod rom;
 
@@ -255,9 +260,14 @@ fn advertise_gpu() {
 }
 
 fn serve_none(ep: CapSlot, why: &str) -> ! {
-    let _ = ipc::recv(ep).expect("recv");
+    let mut msg = ipc::recv(ep).expect("recv");
+    let mut buffers = broker_ipc::Service::default();
     loop {
-        let _ = ipc::Message::new(1).bytes(why.as_bytes()).reply_recv(ep).expect("reply_recv");
+        buffers.reap();
+        let (reply, handed) = if broker_ipc::Service::handles(&msg) { buffers.dispatch(None, ep, &msg) }
+                             else { (ipc::Message::new(1).bytes(why.as_bytes()), None) };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+        if let Some(c) = handed { let _ = cap::delete(c); }
     }
 }
 
@@ -289,7 +299,15 @@ fn ensure_channel(g: &mut Gpu) {
 
 fn serve(mut g: Gpu, ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
+    let mut buffers = broker_ipc::Service::default();
     loop {
+        buffers.reap();
+        if broker_ipc::Service::handles(&msg) {
+            let (reply, handed) = buffers.dispatch(Some(&mut g), ep, &msg);
+            msg = reply.reply_recv(ep).expect("reply_recv");
+            if let Some(c) = handed { let _ = cap::delete(c); }
+            continue;
+        }
         let reply = match msg.label() {
             gpu::INFO => {
                 let text = alloc::format!(
@@ -344,20 +362,26 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                         gpu::MEM_ALLOC => rm.vram_mapped(gsp, w0).map(|(va, _)| ipc::Message::new(0).word(va)),
                         gpu::MEM_MAP => cap0.ok_or(String::from("no frame")).and_then(|c| rm.map_frame(gsp, c)).map(|(va, len)| ipc::Message::new(0).word(va).word(len)),
                         gpu::MEM_UPLOAD | gpu::MEM_DOWNLOAD => {
+                            let healthy_before = rm.healthy();
                             let r = cap0.ok_or(String::from("no frame")).and_then(|c| {
                                 let (pa, pages) = mem::frame_info(c).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
                                 let off = if label == gpu::MEM_UPLOAD { w2 } else { 0 };
-                                if pages * 4096 < w1 + off {
+                                if w1.checked_add(off).is_none_or(|end| end > pages.saturating_mul(4096)) {
                                     return Err(String::from("frame smaller than the transfer"));
                                 }
                                 if label == gpu::MEM_UPLOAD {
-                                    rm.copy(gsp, chan::Addr::Phys(pa + off), chan::Addr::Virt(w0), w1)
+                                    let host = pa.checked_add(off).ok_or("transfer physical address overflow")?;
+                                    rm.copy(gsp, chan::Addr::Phys(host), chan::Addr::Virt(w0), w1)
                                 } else {
                                     rm.copy(gsp, chan::Addr::Virt(w0), chan::Addr::Phys(pa), w1)
                                 }
                             });
                             if let Some(c) = cap0 {
-                                let _ = cap::delete(c);
+                                if healthy_before && !rm.healthy() {
+                                    rm.quarantine_caps.push(c);
+                                } else {
+                                    let _ = cap::delete(c);
+                                }
                             }
                             r.map(|us| ipc::Message::new(0).word(us))
                         }

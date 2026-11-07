@@ -141,6 +141,7 @@ fn make_idle() {
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        pinned: core::sync::atomic::AtomicBool::new(false),
         fpu: crate::obj::FpuArea::initial(),
     });
     IDLE[crate::cpu::current() as usize].call_once(|| idle.clone());
@@ -160,7 +161,7 @@ pub static REHOMED: AtomicU64 = AtomicU64::new(0);
 pub fn move_current(to: u32) {
     let mut sched = SCHED.borrow();
     let cur = sched.current.clone().expect("move with no current thread");
-    if cur.home.load(Ordering::Relaxed) != to {
+    if cur.home.load(Ordering::Relaxed) != to && !cur.pinned.load(Ordering::Relaxed) {
         let now = crate::arch::x86_64::tsc::uptime_us();
         let mut v = cur.visits.borrow();
         if v.0 != to || now.saturating_sub(v.2) > VISIT_WINDOW_US {
@@ -252,6 +253,12 @@ pub fn make_ready(t: &Arc<Thread>) {
 /// Make a thread this CPU owns ready here, wherever its home is (it moved or was stolen
 /// to run here).
 pub fn queue_here(t: &Arc<Thread>) {
+    // Its process is being destroyed: it dies here instead of running on (a destroyer
+    // visiting the CPUs in turn would otherwise chase a thread that keeps moving).
+    if t.process.as_ref().is_some_and(|p| p.destroyed.load(Ordering::Relaxed)) && t.state() != ThreadState::Dead {
+        kill_thread(t);
+        return;
+    }
     let prio = {
         let mut s = t.sched.borrow();
         if matches!(t.state(), ThreadState::Dead) {
@@ -385,12 +392,11 @@ pub fn give_work(thief: u32) {
     let taken = {
         let mut sched = SCHED.borrow();
         let mut found = None;
-        'scan: for q in sched.queues.iter_mut().rev() {
-            while let Some(t) = q.pop_front() {
-                if t.state() == ThreadState::Ready {
-                    found = Some(t);
-                    break 'scan;
-                }
+        for q in sched.queues.iter_mut().rev() {
+            // Pinned threads stay; stale entries are skipped here and dropped by `pick_next`.
+            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed)) {
+                found = q.remove(i);
+                break;
             }
         }
         publish_queued(&sched);
@@ -399,6 +405,12 @@ pub fn give_work(thief: u32) {
     STEAL_ASKED[thief as usize].store(false, Ordering::Relaxed);
     if let Some(t) = taken {
         STOLEN.fetch_add(1, Ordering::Relaxed);
+        // A foreign (Linux) thread needs no particular CPU: its supervisor is served on
+        // every one. The thief's CPU becomes its home, so its next wake-up keeps it there
+        // and the machine stays balanced; a native thread goes back to its objects.
+        if t.is_foreign() {
+            t.home.store(thief, Ordering::Relaxed);
+        }
         t.hand_over(thief);
         crate::cpu::post(thief, crate::cpu::Msg::Arrive(t));
     }

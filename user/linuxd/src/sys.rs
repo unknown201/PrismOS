@@ -22,6 +22,21 @@ pub fn now_us() -> u64 {
     sys::uptime_us()
 }
 
+/// Match native services' machine clock. Only a missing RTC uses the development
+/// epoch. A fixed offset also keeps realtime absolute waits on the uptime clock.
+pub fn realtime_epoch_us() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static EPOCH: AtomicU64 = AtomicU64::new(0);
+    let value = EPOCH.load(Ordering::Relaxed);
+    if value != 0 { return value; }
+    let wall = sys::wall_ms();
+    let epoch = if wall == 0 { EPOCH_BASE_S * 1_000_000 } else { (wall * 1000).saturating_sub(now_us()) };
+    match EPOCH.compare_exchange(0, epoch, Ordering::Relaxed, Ordering::Relaxed) {
+        Ok(_) => epoch,
+        Err(old) => old,
+    }
+}
+
 /// Write to the PrismOS console in protocol-sized chunks.
 pub fn console_write(con: prism_abi::CapSlot, data: &[u8]) {
     for chunk in data.chunks(console::MAX_BYTES) {
@@ -40,7 +55,13 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
     let nr = regs.nr();
     let a = [regs.arg(0), regs.arg(1), regs.arg(2), regs.arg(3), regs.arg(4), regs.arg(5)];
     t.syscalls += 1;
+    {
+        let th = &mut t.threads[ti];
+        th.recent[(th.recent_n % 8) as usize] = nr as u16;
+        th.recent_n = th.recent_n.wrapping_add(1);
+    }
     let act = match nr {
+        prism_abi::linux::gpu_buffer::SYSCALL => ret(crate::gpu::syscall(t, a)),
         SYS_EXIT => {
             if t.threads.len() <= 1 {
                 t.exited = true;
@@ -75,7 +96,8 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         }
         SYS_MPROTECT => ret(t.mm.protect(a[0], a[1], a[2] as u32).map(|_| 0)),
         SYS_MREMAP => ret(Err(ENOMEM)),
-        SYS_MADVISE | SYS_MSYNC => ret(Ok(0)),
+        SYS_MADVISE => ret(Ok(0)),
+        SYS_MSYNC => ret(crate::filemap::sync(&t.mm, a[0], a[1], a[2])),
         SYS_GETPID => ret(Ok(t.pid as i64)),
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
         SYS_GETPPID => ret(Ok(t.ppid as i64)),
@@ -109,16 +131,38 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_RT_SIGTIMEDWAIT => sigtimedwait(t, ti, a),
         SYS_SIGALTSTACK => ret(signal::sigaltstack(t, ti, a[0], a[1])),
         SYS_PRCTL => ret(Ok(0)),
+        SYS_SCHED_GETPARAM => ret(if sched_target(t, a[0]) { t.mm.write_u32(a[1], 0).map(|_| 0) } else { Err(ESRCH) }),
+        SYS_SCHED_GETSCHEDULER => ret(if sched_target(t, a[0]) { Ok(0) } else { Err(ESRCH) }),
+        SYS_SCHED_SETPARAM | SYS_SCHED_SETSCHEDULER => ret((|| {
+            if !sched_target(t, a[0]) { return Err(ESRCH); }
+            if nr == SYS_SCHED_SETSCHEDULER && a[1] != 0 { return Err(EPERM); }
+            let pointer = if nr == SYS_SCHED_SETPARAM { a[1] } else { a[2] };
+            let priority = i32::from_le_bytes(t.mm.slice(pointer, 4)?.try_into().unwrap());
+            if priority != 0 { return Err(EINVAL); }
+            // Normal Linux scheduling maps to the workload's manifest priority;
+            // applications cannot promote themselves into a real-time class.
+            Ok(0)
+        })()),
+        SYS_SCHED_GET_PRIORITY_MAX | SYS_SCHED_GET_PRIORITY_MIN => ret(match a[0] {
+            0 | 3 | 5 => Ok(0),
+            1 | 2 => Ok(if nr == SYS_SCHED_GET_PRIORITY_MIN { 1 } else { 99 }),
+            _ => Err(EINVAL),
+        }),
         SYS_SCHED_GETAFFINITY => ret(if a[1] >= 8 {
-            // One CPU in the mask (musl counts the bits for sysconf(_SC_NPROCESSORS_ONLN)).
-            t.mm.slice(a[2], 8).map(|s| {
+            // Every CPU of the node in the mask (glibc/musl count the bits for
+            // sysconf(_SC_NPROCESSORS_ONLN); thread pools size themselves by it).
+            let cpus = cpu_count();
+            t.mm.output_slice(a[2], 8).map(|s| {
                 s.fill(0);
-                s[0] = 1;
+                let mask: u64 = if cpus >= 64 { u64::MAX } else { (1u64 << cpus) - 1 };
+                s.copy_from_slice(&mask.to_le_bytes());
                 8
             })
         } else {
             Err(EINVAL)
         }),
+        // Pinning is the scheduler's business here: the request is accepted and ignored.
+        SYS_SCHED_SETAFFINITY => ret(if a[1] == 0 { Err(EINVAL) } else { t.mm.slice(a[2], a[1].min(8)).map(|_| 0) }),
         SYS_PAUSE => Action::Park(Wait::Suspend { old_mask: t.threads[ti].sigmask }),
         SYS_RT_SIGSUSPEND => match t.mm.read_u64(a[0]) {
             Ok(mask) => {
@@ -133,7 +177,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_GETRLIMIT => ret(write_rlimit(t, a[0], a[1])),
         SYS_SETRLIMIT => ret(Ok(0)),
         SYS_PRLIMIT64 => ret(if a[3] != 0 { write_rlimit(t, a[1], a[3]) } else { Ok(0) }),
-        SYS_GETRUSAGE => ret(t.mm.slice(a[1], 144).map(|s| {
+        SYS_GETRUSAGE => ret(t.mm.output_slice(a[1], 144).map(|s| {
             s.fill(0);
             0
         })),
@@ -143,7 +187,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_CLOCK_GETRES => ret(write_timespec(t, a[1], 0, 1000)),
         SYS_GETTIMEOFDAY => ret(gettimeofday(t, a[0])),
         SYS_TIME => {
-            let s = (EPOCH_BASE_S + now_us() / 1_000_000) as i64;
+            let s = ((realtime_epoch_us() + now_us()) / 1_000_000) as i64;
             if a[0] != 0 {
                 let _ = t.mm.write_u64(a[0], s as u64);
             }
@@ -156,13 +200,15 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_CLOCK_NANOSLEEP => match read_timespec(t, a[2]) {
             Ok(us) => {
                 // TIMER_ABSTIME = 1
-                let deadline = if a[1] & 1 != 0 { us.saturating_sub(EPOCH_BASE_S * 1_000_000 * (a[0] == CLOCK_REALTIME) as u64) } else { now_us() + us };
+                let deadline = if a[1] & 1 != 0 { us.saturating_sub(if a[0] == CLOCK_REALTIME { realtime_epoch_us() } else { 0 }) } else { now_us() + us };
                 Action::Park(Wait::Sleep(deadline))
             }
             Err(e) => ret(Err(e)),
         },
         SYS_GETRANDOM => ret(getrandom(t, a[0], a[1])),
         SYS_FUTEX => futex(t, ti, a),
+        SYS_EXECVE => crate::process::execve(t, ti, regs, a),
+        SYS_WAIT4 => crate::process::wait4(t, a),
 
         // --- files
         SYS_READ => read(t, ti, a[0], a[1], a[2]),
@@ -184,6 +230,25 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_CREAT => ret(openat(t, AT_FDCWD as u64, a[0], O_WRONLY | O_CREAT | O_TRUNC, a[1] as u32)),
         SYS_OPENAT => ret(openat(t, a[0], a[1], a[2] as u32, a[3] as u32)),
         SYS_CLOSE => ret(close(t, a[0])),
+        // close_range(first, last, flags): CLOSE_RANGE_CLOEXEC (4) marks instead of closing;
+        // CLOSE_RANGE_UNSHARE (2) is implied (descriptor tables are per process here).
+        SYS_CLOSE_RANGE => ret((|| {
+            let (first, last, flags) = (a[0], a[1], a[2]);
+            if first > last || flags & !6 != 0 {
+                return Err(EINVAL);
+            }
+            let end = last.min(t.fds.len().saturating_sub(1) as u64);
+            for fd in first..=end {
+                if t.fds.get(fd as usize).is_some_and(|f| f.is_some()) {
+                    if flags & 4 != 0 {
+                        if let Some(f) = t.fds[fd as usize].as_mut() { f.flags |= O_CLOEXEC; }
+                    } else {
+                        let _ = close(t, fd);
+                    }
+                }
+            }
+            Ok(0)
+        })()),
         SYS_LSEEK => ret(lseek(t, a[0], a[1] as i64, a[2] as u32)),
         SYS_FSTAT => ret(fstat(t, a[0], a[1])),
         SYS_STAT => ret(stat_path(t, AT_FDCWD as u64, a[0], a[1], true)),
@@ -202,24 +267,29 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_RMDIR => ret(unlinkat(t, AT_FDCWD as u64, a[0], AT_REMOVEDIR)),
         SYS_UNLINK => ret(unlinkat(t, AT_FDCWD as u64, a[0], 0)),
         SYS_UNLINKAT => ret(unlinkat(t, a[0], a[1], a[2] as u32)),
+        SYS_LINK => ret(linkat(t, AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1], 0)),
+        SYS_LINKAT => ret(linkat(t, a[0], a[1], a[2], a[3], a[4])),
+        SYS_SYMLINK => ret(symlink(t, a[0], AT_FDCWD as u64, a[1])),
+        SYS_SYMLINKAT => ret(symlink(t, a[0], a[1], a[2])),
         SYS_RENAME => ret(renameat(t, AT_FDCWD as u64, a[0], AT_FDCWD as u64, a[1])),
         SYS_RENAMEAT => ret(renameat(t, a[0], a[1], a[2], a[3])),
         SYS_CHMOD => ret(chmod(t, a[0], a[1] as u32)),
         SYS_FCHMOD => ret(fchmod(t, a[0], a[1] as u32)),
-        SYS_CHOWN | SYS_FCHOWN | SYS_FSYNC | SYS_FDATASYNC | SYS_FLOCK => ret(Ok(0)),
+        SYS_FSYNC | SYS_FDATASYNC => ret(t.fd(a[0]).and_then(|f| match f.kind {
+            FdKind::Remote(ino, _) if crate::share::is_share_ino(ino) => crate::share::flush(ino).map(|_| 0),
+            FdKind::Remote(ino, _) => crate::filemap::flush_inode(ino).map(|_| 0),
+            _ => Ok(0),
+        })),
+        SYS_CHOWN | SYS_FCHOWN | SYS_FLOCK => ret(Ok(0)),
         SYS_TRUNCATE | SYS_FTRUNCATE => ret(truncate(t, nr == SYS_FTRUNCATE, a[0], a[1])),
         SYS_GETDENTS64 => ret(getdents64(t, a[0], a[1], a[2])),
+        SYS_FCNTL if matches!(a[1], 5..=7) => record_lock(t, a[0], a[1], a[2]),
         SYS_FCNTL => ret(fcntl(t, a[0], a[1] as u32, a[2])),
         SYS_DUP => ret(dup(t, a[0], None, 0)),
         SYS_DUP2 => ret(dup(t, a[0], Some(a[1]), 0)),
         SYS_DUP3 => ret(dup(t, a[0], Some(a[1]), a[2] as u32)),
         SYS_IOCTL => ret(ioctl(t, a[0], a[1], a[2])),
-        SYS_STATFS | SYS_FSTATFS => ret(t.mm.slice(a[1], 120).map(|s| {
-            s.fill(0);
-            s[..8].copy_from_slice(&0x0187_6543u64.to_le_bytes()); // f_type
-            s[8..16].copy_from_slice(&4096u64.to_le_bytes()); // f_bsize
-            0
-        })),
+        SYS_STATFS | SYS_FSTATFS => ret(statfs(t, nr == SYS_FSTATFS, a[0], a[1])),
         SYS_SENDFILE => ret(sendfile(t, a)),
         SYS_PIPE => ret(crate::pipe::pipe2(t, a[0], 0)),
         SYS_PIPE2 => ret(crate::pipe::pipe2(t, a[0], a[1] as u32)),
@@ -228,7 +298,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_SOCKET | SYS_BIND | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG
         | SYS_RECVMSG | SYS_SHUTDOWN | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SOCKETPAIR
         | SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 | SYS_EPOLL_CTL | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_POLL | SYS_PPOLL
-        | SYS_SELECT | SYS_PSELECT6 => crate::net::syscall(t, ti, nr, a, regs),
+        | SYS_SELECT | SYS_PSELECT6 | SYS_SENDMMSG | SYS_RECVMMSG => crate::net::syscall(t, ti, nr, a, regs),
         SYS_EVENTFD2 | SYS_EVENTFD => ret(eventfd(t, a[0], if nr == SYS_EVENTFD2 { a[1] as u32 } else { 0 })),
 
         // --- timers (clone/fork/execve/wait4/kill live in process.rs)
@@ -239,18 +309,25 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         }
         SYS_ALARM => {
             let left = t.itimer.deadline.map(|d| d.saturating_sub(now_us()).div_ceil(1_000_000)).unwrap_or(0);
-            t.itimer = Timer { deadline: if a[0] > 0 { Some(now_us() + a[0] * 1_000_000) } else { None }, interval: 0, expirations: 0 };
-            crate::kick();
+            t.itimer = Timer { deadline: if a[0] > 0 { Some(now_us() + a[0] * 1_000_000) } else { None }, interval: 0, expirations: 0, realtime: false };
+            if let Some(d) = t.itimer.deadline { crate::wake::note_deadline(t.kpid, d); }
             ret(Ok(left as i64))
         }
         SYS_TIMERFD_CREATE => ret(timerfd_create(t, a[0], a[1] as u32)),
         SYS_TIMERFD_SETTIME => ret(timerfd_settime(t, a)),
         SYS_TIMERFD_GETTIME => ret(timerfd_gettime(t, a[0], a[1])),
+        // glibc probes clone3 for each pthread, then falls back to clone on ENOSYS.
+        SYS_CLONE3 => ret(Err(ENOSYS)),
+        // libnuma/ONNX Runtime probe NUMA policy once; no NUMA here.
+        SYS_MBIND => ret(Err(ENOSYS)),
+        // Go's os.Process probes pidfd_open and waitid(P_PID, WNOWAIT) and falls back to wait4.
+        SYS_PIDFD_OPEN | SYS_WAITID => ret(Err(ENOSYS)),
         _ => {
             prism_rt::dprintln!("linuxd: {}: unsupported syscall {nr} ({})", t.name, name(nr));
             ret(Err(ENOSYS))
         }
     };
+    if matches!(nr, SYS_MMAP | SYS_MUNMAP) { crate::filemap::collect(); }
     if t.trace && !matches!(act, Action::Park(_)) || t.trace && t.threads[ti].wait.is_none() {
         let v = match &act {
             Action::Ret(v) => alloc::format!("{v}"),
@@ -258,7 +335,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             Action::Kill => String::from("kill"),
             Action::Park(w) => alloc::format!("park {w:?}"),
         };
-        prism_rt::dprintln!("linuxd: {}[{}] {}({:#x}, {:#x}, {:#x}) = {v}", t.name, t.threads[ti].tid, name(nr), a[0], a[1], a[2]);
+        prism_rt::dprintln!("linuxd: {} {}[{}] {}({:#x}, {:#x}, {:#x}) = {v}", now_us(), t.name, t.threads[ti].tid, name(nr), a[0], a[1], a[2]);
     }
     act
 }
@@ -272,13 +349,50 @@ fn eventfd(t: &mut Task, initial: u64, flags: u32) -> R {
 
 // --- memory ---------------------------------------------------------------------------------
 
+fn sched_target(t: &Task, pid: u64) -> bool {
+    pid as i32 == 0 || t.threads.iter().any(|th| th.tid as u64 == pid)
+}
+
 fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     let (addr, len, prot, flags, fd, off) = (a[0], a[1], a[2] as u32, a[3] as u32, a[4] as i64, a[5]);
+    if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 { return Err(EINVAL); }
     if len == 0 {
         return Err(EINVAL);
     }
+    if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_SHARED && flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE {
+        return Err(EINVAL);
+    }
+    if flags & MAP_ANONYMOUS == 0 {
+        let f = t.fd(fd as u64)?;
+        if let FdKind::Shm(object) = &f.kind {
+            if f.flags & O_ACCMODE == O_WRONLY || (flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && f.flags & O_ACCMODE != O_RDWR) { return Err(EACCES); }
+            let object = object.clone();
+            return object.map(&mut t.mm, if flags & MAP_FIXED != 0 { Some(addr) } else { None }, len, off, prot, flags & MAP_SHARED != 0).map(|v| v as i64);
+        }
+        if flags & MAP_SHARED != 0 {
+            if let FdKind::Remote(ino, _) = f.kind {
+                if f.flags & O_ACCMODE == O_WRONLY || prot & PROT_WRITE != 0 && f.flags & O_ACCMODE != O_RDWR { return Err(EACCES); }
+                let writable = f.flags & O_ACCMODE == O_RDWR;
+                return crate::filemap::map(&mut t.mm, ino, writable,
+                    if flags & MAP_FIXED != 0 { Some(addr) } else { None }, off, len, prot).map(|v| v as i64);
+            }
+            if prot & PROT_WRITE != 0 { return Err(ENOSYS); }
+            if f.flags & O_ACCMODE == O_WRONLY { return Err(EACCES); }
+            let node = match f.kind { FdKind::Node(n) if matches!(t.vfs.nodes[n].kind, Kind::File) => n, _ => return Err(ENOSYS) };
+            if !off.is_multiple_of(4096) { return Err(EINVAL); }
+            let rounded = len.checked_add(4095).ok_or(EINVAL)? & !4095;
+            let backing = t.vfs.nodes[node].read_mapping()?;
+            if off.checked_add(rounded).is_none_or(|end| end > backing.len) { return Err(EINVAL); }
+            let start = t.mm.shared_range(if flags & MAP_FIXED != 0 { Some(addr) } else { None }, rounded)?;
+            t.mm.map_readonly_file(start, &backing, off, rounded, prot)?;
+            return Ok(start as i64);
+        }
+    }
     let fixed = flags & MAP_FIXED != 0;
     let at = if fixed { Some(addr) } else { None };
+    if prot == 0 && flags & MAP_ANONYMOUS != 0 && flags & MAP_PRIVATE != 0 {
+        return t.mm.reserve_anon(at, len).map(|v| v as i64);
+    }
     let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) {
         // Honour the hint when free.
         match t.mm.map_anon(Some(addr), len, prot) {
@@ -300,9 +414,10 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
         let data = &t.vfs.nodes[node].data;
         let from = (off as usize).min(data.len());
         let n = (data.len() - from).min(len as usize);
-        let dst = t.mm.slice(start, n as u64)?;
+        let dst = t.mm.mapping_slice(start, n as u64)?;
         dst.copy_from_slice(&data[from..from + n]);
     }
+    if flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0 { t.mm.mark_shared(start, len); }
     Ok(start as i64)
 }
 
@@ -315,7 +430,7 @@ fn put_str(dst: &mut [u8], s: &str) {
 }
 
 fn uname(t: &mut Task, addr: u64) -> R {
-    let s = t.mm.slice(addr, 65 * 6)?;
+    let s = t.mm.output_slice(addr, 65 * 6)?;
     put_str(&mut s[0..65], "Linux");
     put_str(&mut s[65..130], "prism");
     put_str(&mut s[130..195], "6.1.0-prism");
@@ -332,7 +447,7 @@ fn sigaction(t: &mut Task, a: [u64; 6]) -> R {
     }
     if a[2] != 0 {
         let old = t.sigactions[sig];
-        let s = t.mm.slice(a[2], 32)?;
+        let s = t.mm.output_slice(a[2], 32)?;
         for (i, w) in old.iter().enumerate() {
             s[i * 8..i * 8 + 8].copy_from_slice(&w.to_le_bytes());
         }
@@ -374,6 +489,11 @@ fn sigtimedwait(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
 
 // --- interval timers ------------------------------------------------------------------------
 
+/// A `struct timeval *` that may be NULL (select's "wait forever").
+pub fn read_timeval_opt(t: &Task, addr: u64) -> Result<Option<u64>, i64> {
+    if addr == 0 { Ok(None) } else { read_timeval(t, addr).map(Some) }
+}
+
 fn read_timeval(t: &Task, addr: u64) -> Result<u64, i64> {
     let sec = t.mm.read_u64(addr)?;
     let usec = t.mm.read_u64(addr + 8)?;
@@ -405,8 +525,8 @@ fn setitimer(t: &mut Task, which: u64, new: u64, old: u64) -> R {
     if new != 0 {
         let interval = read_timeval(t, new)?;
         let value = read_timeval(t, new + 16)?;
-        t.itimer = Timer { deadline: if value > 0 { Some(now_us() + value) } else { None }, interval, expirations: 0 };
-        crate::kick();
+        t.itimer = Timer { deadline: if value > 0 { Some(now_us() + value) } else { None }, interval, expirations: 0, realtime: false };
+        if let Some(d) = t.itimer.deadline { crate::wake::note_deadline(t.kpid, d); }
     }
     write_itimerval(t, old, &prev)
 }
@@ -416,7 +536,7 @@ fn timerfd_create(t: &mut Task, clock: u64, flags: u32) -> R {
         return Err(EINVAL);
     }
     let i = t.timerfds.len();
-    t.timerfds.push(Timer::default());
+    t.timerfds.push(Timer { realtime: clock == CLOCK_REALTIME, ..Timer::default() });
     Ok(t.alloc_fd(FdKind::TimerFd(i), flags & (O_NONBLOCK | O_CLOEXEC))? as i64)
 }
 
@@ -449,13 +569,12 @@ fn timerfd_settime(t: &mut Task, a: [u64; 6]) -> R {
     let deadline = if value == 0 {
         None
     } else if a[1] & 1 != 0 {
-        // Absolute: realtime instants are converted through the fixed epoch base.
-        Some(if value > EPOCH_BASE_S * 1_000_000 { value - EPOCH_BASE_S * 1_000_000 } else { value })
+        Some(if prev.realtime { value.saturating_sub(realtime_epoch_us()) } else { value })
     } else {
         Some(now_us() + value)
     };
-    t.timerfds[i] = Timer { deadline, interval, expirations: 0 };
-    crate::kick();
+    t.timerfds[i] = Timer { deadline, interval, expirations: 0, realtime: prev.realtime };
+    if let Some(d) = deadline { crate::wake::note_deadline(t.kpid, d); }
     write_itimerspec(t, a[3], &prev)
 }
 
@@ -467,7 +586,7 @@ fn timerfd_gettime(t: &mut Task, fd: u64, cur: u64) -> R {
 
 fn write_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
     let (cur, max): (u64, u64) = match res {
-        3 => (crate::mm::STACK_SIZE, crate::mm::STACK_SIZE), // RLIMIT_STACK
+        3 => (crate::mm::STACK_LIMIT, crate::mm::STACK_SIZE), // RLIMIT_STACK (soft, hard)
         7 => (1024, 1024),                                  // RLIMIT_NOFILE
         _ => (u64::MAX, u64::MAX),
     };
@@ -477,14 +596,41 @@ fn write_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
 }
 
 fn sysinfo(t: &mut Task, addr: u64) -> R {
-    let s = t.mm.slice(addr, 112)?;
+    let s = t.mm.output_slice(addr, 112)?;
     s.fill(0);
-    let (total, free) = (1u64 << 30, 512u64 << 20);
+    let (free, total) = prism_rt::mem::pool_info().map_err(|_| EIO)?;
+    let (total, free) = (total * 4096, free * 4096);
     s[0..8].copy_from_slice(&((now_us() / 1_000_000) as i64).to_le_bytes());
     s[32..40].copy_from_slice(&total.to_le_bytes());
     s[40..48].copy_from_slice(&free.to_le_bytes());
     s[72..74].copy_from_slice(&1u16.to_le_bytes()); // procs
     s[96..100].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    Ok(0)
+}
+
+fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
+    let mounted = if by_fd {
+        matches!(t.fd(what)?.kind, FdKind::Remote(..) | FdKind::RemoteDir(_))
+    } else {
+        let path = t.mm.cstr(what)?;
+        if let Some(rel) = remote_path(t, AT_FDCWD as u64, &path)? {
+            remote::stat(&rel)?;
+            true
+        } else {
+            t.vfs.resolve(t.cwd, &path, true)?.2.ok_or(ENOENT)?;
+            false
+        }
+    };
+    let (total, free) = if mounted { remote::filesystem_bytes()? } else {
+        let (free, total) = prism_rt::mem::pool_info().map_err(|_| EIO)?;
+        (total * 4096, free * 4096)
+    };
+    let out = t.mm.output_slice(output, 120)?;
+    out.fill(0);
+    for (offset, value) in [(0, if mounted { 0x7072_6973u64 } else { 0x0102_1994 }),
+        (8, 4096), (16, total / 4096), (24, free / 4096), (32, free / 4096), (64, 255), (72, 4096)] {
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
     Ok(0)
 }
 
@@ -510,21 +656,17 @@ pub fn read_timespec(t: &Task, addr: u64) -> Result<u64, i64> {
 }
 
 fn clock_gettime(t: &mut Task, clock: u64, addr: u64) -> R {
-    let us = now_us();
-    let (sec, nsec) = match clock {
-        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => (EPOCH_BASE_S + us / 1_000_000, (us % 1_000_000) * 1000),
-        _ => (us / 1_000_000, (us % 1_000_000) * 1000),
-    };
-    write_timespec(t, addr, sec, nsec)
+    let us = now_us() + if matches!(clock, CLOCK_REALTIME | CLOCK_REALTIME_COARSE) { realtime_epoch_us() } else { 0 };
+    write_timespec(t, addr, us / 1_000_000, (us % 1_000_000) * 1000)
 }
 
 fn gettimeofday(t: &mut Task, addr: u64) -> R {
-    let us = now_us();
-    write_timespec(t, addr, EPOCH_BASE_S + us / 1_000_000, us % 1_000_000)
+    let us = realtime_epoch_us() + now_us();
+    write_timespec(t, addr, us / 1_000_000, us % 1_000_000)
 }
 
 fn getrandom(t: &mut Task, addr: u64, len: u64) -> R {
-    let s = t.mm.slice(addr, len)?;
+    let s = t.mm.output_slice(addr, len)?;
     fill_random(s);
     Ok(len as i64)
 }
@@ -548,8 +690,13 @@ pub fn fill_random(s: &mut [u8]) {
 
 fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
     let (addr, op, val) = (a[0], a[1] as u32 & FUTEX_CMD_MASK, a[2] as u32);
+    if !addr.is_multiple_of(4) { return Action::Ret(-EINVAL); }
+    if !t.mm.check(addr, 4) { return Action::Ret(-EFAULT); }
+    let bitset = if op == 9 || op == 10 { a[5] as u32 } else { u32::MAX };
+    if bitset == 0 { return Action::Ret(-EINVAL); }
+    let private = a[1] & 0x80 != 0;
     match op {
-        FUTEX_WAIT => {
+        FUTEX_WAIT | 9 => {
             let cur = match t.mm.slice(addr, 4) {
                 Ok(s) => u32::from_le_bytes(s[..4].try_into().unwrap()),
                 Err(e) => return Action::Ret(-e),
@@ -558,30 +705,54 @@ fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
                 return Action::Ret(-EAGAIN);
             }
             let deadline = match read_timespec(t, a[3]) {
-                Ok(0) => None,
-                Ok(us) => Some(now_us() + us),
+                Ok(_) if a[3] == 0 => None,
+                Ok(us) if op == 9 => Some(us.saturating_sub(if a[1] & 0x100 != 0 { realtime_epoch_us() } else { 0 })),
+                Ok(us) => Some(now_us().saturating_add(us)),
                 Err(e) => return Action::Ret(-e),
             };
-            let _ = ti;
+            if deadline.is_some_and(|d| d <= now_us()) { return Action::Ret(-ETIMEDOUT); }
+            let tid = t.threads[ti].tid;
+            let key = futex_key(t, addr, private);
+            let mut waits = FUTEXES.lock();
+            waits.retain(|w| w.tid != tid);
+            waits.push(FutexWait { tid, kpid: t.kpid, key, bitset, woken: false });
             Action::Park(Wait::Futex { addr, deadline })
         }
-        FUTEX_WAKE => Action::Ret(futex_wake(t, addr, val) as i64),
+        FUTEX_WAKE | 10 => Action::Ret(futex_wake_mask(t, addr, val, bitset, private) as i64),
         _ => Action::Ret(-ENOSYS),
     }
 }
 
 /// Wake up to `max` threads parked in FUTEX_WAIT on `addr`; returns how many.
 pub fn futex_wake(t: &mut Task, addr: u64, max: u32) -> u32 {
+    futex_wake_mask(t, addr, max, u32::MAX, false)
+}
+
+struct FutexWait { tid: u32, kpid: u64, key: (bool, u64, u64), bitset: u32, woken: bool }
+static FUTEXES: spin::Mutex<Vec<FutexWait>> = spin::Mutex::new(Vec::new());
+
+fn futex_key(t: &Task, addr: u64, private: bool) -> (bool, u64, u64) {
+    if !private && let Some((frame, offset)) = t.mm.futex_key(addr) { return (true, frame, offset); }
+    (false, t.kpid, addr)
+}
+
+pub fn futex_cancel(tid: u32) { FUTEXES.lock().retain(|w| w.tid != tid); }
+pub fn futex_ready(tid: u32) -> bool { FUTEXES.lock().iter().any(|w| w.tid == tid && w.woken) }
+
+fn futex_wake_mask(t: &Task, addr: u64, max: u32, bitset: u32, private: bool) -> u32 {
+    let key = futex_key(t, addr, private);
     let mut n = 0;
-    for th in t.threads.iter_mut() {
-        if matches!(th.wait, Some(Wait::Futex { addr: w, .. }) if w == addr) && n < max {
-            th.wait = Some(Wait::Sleep(0)); // wakes with 0 at the next event pass
+    let mut woken: Vec<u64> = Vec::new();
+    for w in FUTEXES.lock().iter_mut() {
+        if !w.woken && w.key == key && w.bitset & bitset != 0 && n < max {
+            w.woken = true;
             n += 1;
+            if !woken.contains(&w.kpid) {
+                woken.push(w.kpid);
+            }
         }
     }
-    if n > 0 {
-        crate::kick();
-    }
+    crate::wake::kick_tasks(woken);
     n
 }
 
@@ -589,6 +760,7 @@ pub fn futex_wake(t: &mut Task, addr: u64, max: u32) -> u32 {
 
 fn fd_node_read(t: &Task, kind: &FdKind, pos: u64, out: &mut [u8]) -> Result<usize, i64> {
     match kind {
+        FdKind::Shm(object) => Ok(object.read(pos, out)),
         FdKind::Node(n) => match &t.vfs.nodes[*n].kind {
             Kind::File => {
                 let data = &t.vfs.nodes[*n].data;
@@ -622,6 +794,8 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
     };
     let kind = f.kind.clone();
     let pos = f.pos;
+    let flags = f.flags;
+    if matches!(kind, FdKind::Shm(_)) && flags & O_ACCMODE == O_WRONLY { return Action::Ret(-EBADF); }
     match kind {
         FdKind::Console => {
             if len == 0 {
@@ -635,7 +809,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
                         Action::Ret(data.len() as i64)
                     }
                     _ => {
-                        if f.flags & O_NONBLOCK != 0 {
+                        if flags & O_NONBLOCK != 0 {
                             return Action::Ret(-EAGAIN);
                         }
                         Action::Park(Wait::Stdin { buf, len })
@@ -645,9 +819,9 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
                 Action::Ret(-EFAULT)
             }
         }
-        FdKind::Socket(_) => crate::net::read(t, _ti, fd, buf, len),
+        FdKind::Socket(_) | FdKind::Unix(_) => crate::net::read(t, _ti, fd, buf, len),
         FdKind::Local(p, e) => {
-            let out = match t.mm.slice(buf, len) {
+            let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
                 Err(e) => return Action::Ret(-e),
             };
@@ -659,7 +833,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
                     Action::Ret(n as i64)
                 }
                 Ok(None) => {
-                    if f.flags & O_NONBLOCK != 0 {
+                    if flags & O_NONBLOCK != 0 {
                         Action::Ret(-EAGAIN)
                     } else {
                         Action::Park(Wait::Socket { deadline: None })
@@ -672,14 +846,14 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             if end != 0 {
                 return Action::Ret(-EBADF);
             }
-            let out = match t.mm.slice(buf, len) {
+            let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
                 Err(e) => return Action::Ret(-e),
             };
             match crate::pipe::read(p, out) {
                 Ok(Some(n)) => Action::Ret(n as i64),
                 Ok(None) => {
-                    if f.flags & O_NONBLOCK != 0 {
+                    if flags & O_NONBLOCK != 0 {
                         Action::Ret(-EAGAIN)
                     } else {
                         Action::Park(Wait::Socket { deadline: None })
@@ -702,7 +876,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         }
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
         FdKind::Remote(ino, _) => {
-            let out = match t.mm.slice(buf, len) {
+            let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
                 Err(e) => return Action::Ret(-e),
             };
@@ -730,7 +904,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             Action::Ret(8)
         }
         _ => {
-            let out = match t.mm.slice(buf, len) {
+            let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
                 Err(e) => return Action::Ret(-e),
             };
@@ -757,9 +931,10 @@ pub fn console_read(con: prism_abi::CapSlot, max: usize) -> Option<Vec<u8>> {
 
 fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     let f = t.fd(fd)?;
+    if matches!(f.kind, FdKind::Shm(_)) && f.flags & O_ACCMODE == O_WRONLY { return Err(EBADF); }
     let kind = f.kind.clone();
     let pos = at.unwrap_or(f.pos);
-    let out = t.mm.slice(buf, len)?;
+    let out = t.mm.output_slice(buf, len)?;
     let k = match kind {
         FdKind::Remote(ino, _) => remote::read(ino, pos, out)?,
         _ => fd_node_read(t, &kind, pos, out)?,
@@ -778,17 +953,26 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             console_write(t.console, data);
             Ok(data.len() as i64)
         }
+        FdKind::Shm(object) => {
+            if flags & O_ACCMODE == O_RDONLY { return Err(EBADF); }
+            let (n, end) = object.write(at.unwrap_or(pos), data, flags & O_APPEND != 0)?;
+            if at.is_none() { t.fd_mut(fd)?.pos = end; }
+            Ok(n as i64)
+        }
         FdKind::Node(n) => match &t.vfs.nodes[n].kind {
             Kind::File => {
                 if flags & O_ACCMODE == O_RDONLY {
                     return Err(EBADF);
                 }
                 let node = &mut t.vfs.nodes[n];
+                if data.is_empty() { return Ok(0); }
+                node.writable()?;
                 let p = if flags & O_APPEND != 0 { node.data.len() } else { at.unwrap_or(pos) as usize };
-                if node.data.len() < p + data.len() {
-                    node.data.resize(p + data.len(), 0);
+                let bytes = alloc::sync::Arc::make_mut(&mut node.data);
+                if bytes.len() < p + data.len() {
+                    bytes.resize(p + data.len(), 0);
                 }
-                node.data[p..p + data.len()].copy_from_slice(data);
+                bytes[p..p + data.len()].copy_from_slice(data);
                 if at.is_none() {
                     t.fd_mut(fd)?.pos = (p + data.len()) as u64;
                 }
@@ -802,7 +986,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             Kind::Dir => Err(EISDIR),
             Kind::Symlink(_) => Err(EINVAL),
         },
-        FdKind::Socket(_) => crate::net::write(t, fd, data),
+        FdKind::Socket(_) | FdKind::Unix(_) => crate::net::write(t, fd, data),
         FdKind::Local(p, e) => crate::local::write(p, e, data, Vec::new()),
         FdKind::Remote(ino, _) => {
             if flags & O_ACCMODE == O_RDONLY {
@@ -822,6 +1006,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
                 return Err(EINVAL);
             }
             t.eventfds[e] = t.eventfds[e].saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
+            crate::wake::kick_task(t.kpid);
             Ok(8)
         }
         _ => Err(EBADF),
@@ -837,6 +1022,16 @@ fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
     };
     let (kind, nonblock) = (f.kind.clone(), f.flags & O_NONBLOCK != 0);
     let r = match kind {
+        FdKind::Unix(_) => match crate::net::write(t, fd, data) {
+            Err(EAGAIN) if !crate::unix::nonblocking(t, fd) => return Action::Park(Wait::Socket { deadline: None }),
+            r => r,
+        },
+        // A socketpair end blocks like a named Unix socket: multiprocessing's Connection
+        // loops on short writes but treats EAGAIN as an error.
+        FdKind::Local(..) => match crate::net::write(t, fd, data) {
+            Err(EAGAIN) if !nonblock => return Action::Park(Wait::Socket { deadline: None }),
+            r => r,
+        },
         FdKind::Pipe(p, end) => {
             if end != 1 {
                 return Action::Ret(-EBADF);
@@ -849,7 +1044,11 @@ fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
         }
         _ => node_write(t, fd, data, None),
     };
-    if r == Err(EPIPE) {
+    socket_result(t, ti, r, 0)
+}
+
+pub fn socket_result(t: &mut Task, ti: usize, r: R, flags: u64) -> Action {
+    if r == Err(EPIPE) && flags & 0x4000 == 0 { // MSG_NOSIGNAL
         let info = signal::SigInfo { code: signal::SI_KERNEL, ..Default::default() };
         if let signal::Outcome::Terminate(sig) = signal::send(t, Some(ti), signal::SIGPIPE, info) {
             t.exited = true;
@@ -905,8 +1104,31 @@ fn readv(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
     }
 }
 
-fn dir_of(t: &Task, dirfd: u64) -> Result<usize, i64> {
-    if dirfd as i64 == AT_FDCWD {
+/// symlink(2)/symlinkat(2) in the private file view (store mounts have no symlinks).
+fn symlink(t: &mut Task, target: u64, dirfd: u64, linkpath: u64) -> R {
+    let target = t.mm.cstr(target)?;
+    let path = t.mm.cstr(linkpath)?;
+    if target.is_empty() || path.is_empty() {
+        return Err(ENOENT);
+    }
+    if remote_path(t, dirfd, &path)?.is_some() || shm_name(t, dirfd, &path)?.is_some() {
+        return Err(EPERM);
+    }
+    let base = dir_of(t, dirfd, &path)?;
+    let (parent, name, node) = t.vfs.resolve(base, &path, false)?;
+    if node.is_some() {
+        return Err(EEXIST);
+    }
+    t.vfs.create(parent, &name, Kind::Symlink(target), 0o777)?;
+    Ok(0)
+}
+
+fn dir_of(t: &Task, dirfd: u64, path: &str) -> Result<usize, i64> {
+    if path.starts_with('/') {
+        return Ok(crate::vfs::ROOT);
+    }
+    // Linux int arguments may arrive zero-extended (glibc) or sign-extended (musl).
+    if dirfd as i32 as i64 == AT_FDCWD {
         return Ok(t.cwd);
     }
     match t.fd(dirfd)?.kind {
@@ -915,15 +1137,32 @@ fn dir_of(t: &Task, dirfd: u64) -> Result<usize, i64> {
     }
 }
 
+fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+    if !path.starts_with('/') && t.fd(dirfd).is_ok_and(|f| matches!(f.kind, FdKind::RemoteDir(_))) { return Ok(None); }
+    let base = dir_of(t, dirfd, path)?;
+    let absolute = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", t.vfs.path_of(base), path) };
+    Ok(Some(crate::unix::normalize(&absolute)))
+}
+
+fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+    let Some(path) = local_path(t, dirfd, path)? else { return Ok(None) };
+    Ok(crate::shm::name(&path)?.map(String::from))
+}
+
+fn unix_inode(t: &Task, dirfd: u64, path: &str) -> Result<Option<(u64, u32)>, i64> {
+    Ok(local_path(t, dirfd, path)?.and_then(|p| crate::unix::stat(prism_abi::auth::principal_of(t.owner), &p)))
+}
+
 /// A path on the shared file system, when `path` relative to `dirfd` is under the mount.
 fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
-    if dirfd as i64 != AT_FDCWD
+    // Absolute *at paths ignore dirfd, including invalid descriptors.
+    if path.starts_with('/') {
+        return Ok(t.vfs.mount_rel(crate::vfs::ROOT, path));
+    }
+    if dirfd as i32 as i64 != AT_FDCWD
         && let Ok(f) = t.fd(dirfd)
         && let FdKind::RemoteDir(dir) = &f.kind
     {
-        if path.starts_with('/') {
-            return Ok(t.vfs.mount_rel(t.cwd, path));
-        }
         // Relative to a directory already on the shared file system.
         let mut parts: Vec<&str> = dir.split('/').filter(|s| !s.is_empty()).collect();
         for p in path.split('/') {
@@ -937,7 +1176,7 @@ fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> 
         }
         return Ok(Some(alloc::format!("/{}", parts.join("/"))));
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, path)?;
     Ok(t.vfs.mount_rel(base, path))
 }
 
@@ -964,6 +1203,9 @@ fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
     if flags & O_EXCL != 0 {
         oflags |= remote::OPEN_EXCL;
     }
+    if flags & O_ACCMODE != O_RDONLY {
+        oflags |= remote::OPEN_WRITE;
+    }
     // Files Linux programs make are tagged as theirs (CasFS proposal Section 9).
     let mut tags = alloc::vec![String::from("linux"), alloc::format!("linux:{}", t.name)];
     tags.extend(t.vfs.tags_for(rel));
@@ -974,10 +1216,16 @@ fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
 
 fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
+    if let Some(name) = shm_name(t, dirfd, &path)? {
+        if flags & O_DIRECTORY != 0 { return Err(ENOTDIR); }
+        let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, flags, mode & !t.umask)?;
+        return Ok(t.alloc_fd(FdKind::Shm(object), flags)? as i64);
+    }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         return open_remote(t, &rel, flags);
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     let (parent, name, node) = t.vfs.resolve(base, &path, true)?;
     let node = match node {
         Some(n) => {
@@ -988,6 +1236,10 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
         }
         None => {
             if flags & O_CREAT == 0 {
+                if path.starts_with("/proc/") {
+                    // A process view that psutil expected (diagnostic for the /proc model).
+                    prism_rt::dprintln!("linuxd: {}: {} missing under /proc", t.name, path);
+                }
                 return Err(ENOENT);
             }
             t.vfs.create(parent, &name, Kind::File, mode & !t.umask & 0o777)?
@@ -1005,7 +1257,8 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
         return Ok(fd as i64);
     }
     if flags & O_TRUNC != 0 && matches!(t.vfs.nodes[node].kind, Kind::File) {
-        t.vfs.nodes[node].data.clear();
+        t.vfs.nodes[node].writable()?;
+        t.vfs.nodes[node].data = alloc::sync::Arc::new(Vec::new().into());
     }
     let fd = t.alloc_fd(FdKind::Node(node), flags)?;
     Ok(fd as i64)
@@ -1013,6 +1266,7 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
 
 pub fn close(t: &mut Task, fd: u64) -> R {
     let f = t.fds.get_mut(fd as usize).and_then(|f| f.take()).ok_or(EBADF)?;
+    if let Some(file) = lock_identity(t.pid, &f.kind) { FILE_LOCKS.lock().close(t.pid, file); }
     match f.kind {
         FdKind::Socket(s) => crate::net::close_socket(t, s),
         FdKind::Local(p, e) => crate::local::release(p, e),
@@ -1027,6 +1281,7 @@ pub fn close(t: &mut Task, fd: u64) -> R {
 fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
     let f = t.fd(fd)?;
     let size = match &f.kind {
+        FdKind::Shm(object) => object.len() as i64,
         FdKind::Node(n) => t.vfs.nodes[*n].data.len() as i64,
         FdKind::Dir(n) => t.vfs.nodes[*n].children.len() as i64,
         FdKind::Remote(ino, _) => remote::fstat(*ino)?.size as i64,
@@ -1048,7 +1303,7 @@ fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
 }
 
 fn write_stat(t: &mut Task, addr: u64, mode: u32, size: u64, ino: u64) -> R {
-    let s = t.mm.slice(addr, 144)?;
+    let s = t.mm.output_slice(addr, 144)?;
     s.fill(0);
     s[0..8].copy_from_slice(&1u64.to_le_bytes()); // st_dev
     s[8..16].copy_from_slice(&ino.to_le_bytes());
@@ -1058,7 +1313,7 @@ fn write_stat(t: &mut Task, addr: u64, mode: u32, size: u64, ino: u64) -> R {
     s[48..56].copy_from_slice(&size.to_le_bytes());
     s[56..64].copy_from_slice(&4096u64.to_le_bytes());
     s[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
-    let now = EPOCH_BASE_S + now_us() / 1_000_000;
+    let now = (realtime_epoch_us() + now_us()) / 1_000_000;
     for o in [72, 88, 104] {
         s[o..o + 8].copy_from_slice(&now.to_le_bytes());
     }
@@ -1079,6 +1334,7 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
     let kind = t.fd(fd)?.kind.clone();
     match kind {
         FdKind::Console => write_stat(t, addr, S_IFCHR | 0o620, 0, 1),
+        FdKind::Shm(object) => write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino),
         FdKind::Node(n) | FdKind::Dir(n) => stat_node(t, n, addr),
         FdKind::Remote(ino, _) => {
             let s = remote::fstat(ino)?;
@@ -1088,6 +1344,7 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
             let s = remote::stat(&p)?;
             write_remote_stat(t, addr, &s)
         }
+        FdKind::Unix(socket) => write_stat(t, addr, S_IFSOCK | 0o777, 0, socket.id),
         FdKind::Socket(_) | FdKind::Local(..) => write_stat(t, addr, S_IFSOCK | 0o777, 0, 1),
         _ => write_stat(t, addr, S_IFIFO | 0o600, 0, 1),
     }
@@ -1116,7 +1373,7 @@ fn write_remote_stat(t: &mut Task, addr: u64, s: &remote::Stat) -> R {
     let mode = if s.is_dir { S_IFDIR | 0o755 } else if s.mode != 0 { S_IFREG | (s.mode & 0o7777) } else { S_IFREG | 0o644 };
     write_stat(t, addr, mode, if s.is_dir { 4096 } else { s.size }, 0x1_0000 + s.ino)?;
     // mtime from the file system rather than "now".
-    let b = t.mm.slice(addr, 144)?;
+    let b = t.mm.output_slice(addr, 144)?;
     for o in [72, 88, 104] {
         b[o..o + 8].copy_from_slice(&s.mtime.to_le_bytes());
     }
@@ -1125,11 +1382,16 @@ fn write_remote_stat(t: &mut Task, addr: u64, s: &remote::Stat) -> R {
 
 fn stat_path(t: &mut Task, dirfd: u64, path: u64, addr: u64, follow: bool) -> R {
     let path = t.mm.cstr(path)?;
+    if let Some((ino, mode)) = unix_inode(t, dirfd, &path)? { return write_stat(t, addr, S_IFSOCK | mode, 0, ino); }
+    if let Some(name) = shm_name(t, dirfd, &path)? {
+        let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
+        return write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino);
+    }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         let s = remote::stat(&rel)?;
         return write_remote_stat(t, addr, &s);
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     let node = t.vfs.resolve(base, &path, follow)?.2.ok_or(ENOENT)?;
     stat_node(t, node, addr)
 }
@@ -1148,6 +1410,8 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
     let path = t.mm.cstr(a[1])?;
     let (mode, size, ino) = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         match t.fd(a[0])?.kind.clone() {
+            FdKind::Shm(object) => (S_IFREG | object.mode, object.len(), object.ino),
+            FdKind::Unix(socket) => (S_IFSOCK | 0o777, 0, socket.id),
             FdKind::Node(n) | FdKind::Dir(n) => (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2),
             FdKind::Console => (S_IFCHR | 0o620, 0, 1),
             FdKind::Remote(ino, _) => {
@@ -1160,15 +1424,20 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
             }
             _ => (S_IFSOCK | 0o777, 0, 1),
         }
+    } else if let Some((ino, mode)) = unix_inode(t, a[0], &path)? {
+        (S_IFSOCK | mode, 0, ino)
+    } else if let Some(name) = shm_name(t, a[0], &path)? {
+        let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
+        (S_IFREG | object.mode, object.len(), object.ino)
     } else if let Some(rel) = remote_path(t, a[0], &path)? {
         let s = remote::stat(&rel)?;
         (if s.is_dir { S_IFDIR | 0o755 } else { S_IFREG | 0o644 }, if s.is_dir { 4096 } else { s.size }, 0x1_0000 + s.ino)
     } else {
-        let base = dir_of(t, a[0])?;
+        let base = dir_of(t, a[0], &path)?;
         let n = t.vfs.resolve(base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?.2.ok_or(ENOENT)?;
         (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2)
     };
-    let s = t.mm.slice(a[4], 256)?;
+    let s = t.mm.output_slice(a[4], 256)?;
     s.fill(0);
     s[0..4].copy_from_slice(&0x7ffu32.to_le_bytes()); // stx_mask
     s[4..8].copy_from_slice(&4096u32.to_le_bytes()); // blksize
@@ -1181,24 +1450,23 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
 
 fn access(t: &mut Task, dirfd: u64, path: u64) -> R {
     let path = t.mm.cstr(path)?;
+    if unix_inode(t, dirfd, &path)?.is_some() { return Ok(0); }
+    if let Some(name) = shm_name(t, dirfd, &path)? {
+        let _ = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
+        return Ok(0);
+    }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         remote::stat(&rel)?;
         return Ok(0);
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     t.vfs.resolve(base, &path, true)?.2.ok_or(ENOENT)?;
     Ok(0)
 }
 
 fn readlink(t: &mut Task, dirfd: u64, path: u64, buf: u64, len: u64) -> R {
     let path = t.mm.cstr(path)?;
-    if path == "/proc/self/exe" {
-        let name = alloc::format!("/bin/{}", t.name);
-        let n = name.len().min(len as usize);
-        t.mm.write_bytes(buf, &name.as_bytes()[..n])?;
-        return Ok(n as i64);
-    }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     let node = t.vfs.resolve(base, &path, false)?.2.ok_or(ENOENT)?;
     match &t.vfs.nodes[node].kind {
         Kind::Symlink(target) => {
@@ -1246,11 +1514,12 @@ fn chdir(t: &mut Task, path: u64) -> R {
 
 fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if unix_inode(t, dirfd, &path)?.is_some() { return Err(EEXIST); }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         remote::mkdir(&rel)?;
         return Ok(0);
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     let (parent, name, node) = t.vfs.resolve(base, &path, true)?;
     if node.is_some() {
         return Err(EEXIST);
@@ -1261,11 +1530,21 @@ fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
 
 fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
     let path = t.mm.cstr(path)?;
+    if unix_inode(t, dirfd, &path)?.is_some() {
+        if flags & AT_REMOVEDIR != 0 { return Err(ENOTDIR); }
+        if let Some(path) = local_path(t, dirfd, &path)? { crate::unix::unlink(prism_abi::auth::principal_of(t.owner), &path); }
+        return Ok(0);
+    }
+    if let Some(name) = shm_name(t, dirfd, &path)? {
+        if flags & AT_REMOVEDIR != 0 { return Err(ENOTDIR); }
+        crate::shm::unlink(prism_abi::auth::principal_of(t.owner), &name)?;
+        return Ok(0);
+    }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         remote::unlink(&rel, flags & AT_REMOVEDIR != 0)?;
         return Ok(0);
     }
-    let base = dir_of(t, dirfd)?;
+    let base = dir_of(t, dirfd, &path)?;
     let (parent, name, _) = t.vfs.resolve(base, &path, false)?;
     t.vfs.unlink(parent, &name, flags & AT_REMOVEDIR != 0)?;
     Ok(0)
@@ -1273,6 +1552,12 @@ fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
 
 fn renameat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64) -> R {
     let (from, to) = (t.mm.cstr(from)?, t.mm.cstr(to)?);
+    if unix_inode(t, fromfd, &from)?.is_some() || unix_inode(t, tofd, &to)?.is_some() { return Err(EOPNOTSUPP); }
+    match (shm_name(t, fromfd, &from)?, shm_name(t, tofd, &to)?) {
+        (Some(f), Some(d)) => { crate::shm::rename(prism_abi::auth::principal_of(t.owner), &f, &d)?; return Ok(0); }
+        (Some(_), None) | (None, Some(_)) => return Err(EXDEV),
+        (None, None) => {}
+    }
     match (remote_path(t, fromfd, &from)?, remote_path(t, tofd, &to)?) {
         (Some(f), Some(d)) => {
             remote::rename(&f, &d)?;
@@ -1281,14 +1566,37 @@ fn renameat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64) -> R {
         (None, None) => {}
         _ => return Err(EXDEV),
     }
-    let (fb, tb) = (dir_of(t, fromfd)?, dir_of(t, tofd)?);
+    let (fb, tb) = (dir_of(t, fromfd, &from)?, dir_of(t, tofd, &to)?);
     let (fp, fname, _) = t.vfs.resolve(fb, &from, false)?;
     let (tp, tname, _) = t.vfs.resolve(tb, &to, false)?;
     t.vfs.rename(fp, &fname, tp, &tname)?;
     Ok(0)
 }
 
+fn linkat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64, flags: u64) -> R {
+    if flags != 0 { return Err(EINVAL); }
+    let (from, to) = (t.mm.cstr(from)?, t.mm.cstr(to)?);
+    match (shm_name(t, fromfd, &from)?, shm_name(t, tofd, &to)?) {
+        (Some(f), Some(d)) => { crate::shm::link(prism_abi::auth::principal_of(t.owner), &f, &d)?; Ok(0) }
+        (Some(_), None) | (None, Some(_)) => Err(EXDEV),
+        (None, None) => Err(ENOSYS),
+    }
+}
+
 fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
+    if (len as i64) < 0 { return Err(EINVAL); }
+    if by_fd && let FdKind::Shm(object) = &t.fd(what)?.kind {
+        if t.fd(what)?.flags & O_ACCMODE != O_RDWR { return Err(EBADF); }
+        object.resize(len)?;
+        return Ok(0);
+    }
+    if !by_fd {
+        let path = t.mm.cstr(what)?;
+        if let Some(name) = shm_name(t, AT_FDCWD as u64, &path)? {
+            crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, O_RDWR, 0)?.resize(len)?;
+            return Ok(0);
+        }
+    }
     let node = if by_fd {
         match t.fd(what)?.kind {
             FdKind::Node(n) => n,
@@ -1309,7 +1617,9 @@ fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
     };
     match t.vfs.nodes[node].kind {
         Kind::File => {
-            t.vfs.nodes[node].data.resize(len as usize, 0);
+            if t.vfs.nodes[node].data.len() as u64 == len { return Ok(0); }
+            t.vfs.nodes[node].writable()?;
+            alloc::sync::Arc::make_mut(&mut t.vfs.nodes[node].data).resize(len as usize, 0);
             Ok(0)
         }
         _ => Err(EINVAL),
@@ -1323,10 +1633,16 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     let entries: Vec<(String, u8, u64)> = match &f.kind {
         FdKind::Dir(dir) => {
             let mut v = alloc::vec![(String::from("."), DT_DIR, *dir as u64 + 2), (String::from(".."), DT_DIR, 1)];
+            v.extend(crate::unix::listing(prism_abi::auth::principal_of(t.owner), &t.vfs.path_of(*dir)).into_iter().map(|(name, ino)| (name, 12, ino)));
+            if t.vfs.path_of(*dir) == "/dev/shm" {
+                v.extend(crate::shm::listing(prism_abi::auth::principal_of(t.owner)).into_iter().map(|(name, ino)| (name, DT_REG, ino)));
+                v
+            } else {
             for (name, idx) in &t.vfs.nodes[*dir].children {
                 v.push((name.clone(), t.vfs.nodes[*idx].dtype(), *idx as u64 + 2));
             }
             v
+            }
         }
         FdKind::RemoteDir(p) => {
             let mut v = alloc::vec![(String::from("."), DT_DIR, 0x1_0000), (String::from(".."), DT_DIR, 1)];
@@ -1337,7 +1653,7 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         }
         _ => return Err(ENOTDIR),
     };
-    let out = t.mm.slice(buf, len)?;
+    let out = t.mm.output_slice(buf, len)?;
     let mut written = 0usize;
     while pos < entries.len() {
         let (name, dtype, ino) = &entries[pos];
@@ -1362,17 +1678,84 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     Ok(written as i64)
 }
 
+static FILE_LOCKS: spin::Mutex<crate::file_locks::Table> = spin::Mutex::new(crate::file_locks::Table::new());
+
+fn lock_identity(pid: u32, kind: &FdKind) -> Option<crate::file_locks::File> {
+    use crate::file_locks::File;
+    match kind {
+        FdKind::Remote(ino, _) => Some(File::Store(*ino)),
+        FdKind::Node(node) => Some(File::Private(pid, *node)),
+        FdKind::Shm(object) => Some(File::Shm(object.ino)),
+        _ => None,
+    }
+}
+
+pub fn release_file_locks(pid: u32) { FILE_LOCKS.lock().exit(pid); }
+pub fn has_file_locks(pid: u32) -> bool { FILE_LOCKS.lock().holds(pid) }
+
+pub fn retry_file_lock(file: crate::file_locks::File, lock: crate::file_locks::Lock) -> Option<i64> {
+    match FILE_LOCKS.lock().set(file, lock, false) {
+        Ok(()) => Some(0),
+        Err(crate::file_locks::Error::Conflict) => None,
+        Err(crate::file_locks::Error::Full) => Some(-37), // ENOLCK
+        Err(crate::file_locks::Error::Invalid) => Some(-EINVAL),
+    }
+}
+
+fn record_lock(t: &mut Task, fd: u64, cmd: u64, arg: u64) -> Action {
+    use crate::file_locks::{Error, Lock, Range};
+    let prepare = || -> Result<_, i64> {
+        let f = t.fd(fd)?;
+        let file = lock_identity(t.pid, &f.kind).ok_or(EBADF)?;
+        let data = t.mm.slice(arg, 32)?;
+        let kind = i16::from_le_bytes(data[0..2].try_into().unwrap());
+        let whence = i16::from_le_bytes(data[2..4].try_into().unwrap());
+        let start = i64::from_le_bytes(data[8..16].try_into().unwrap());
+        let length = i64::from_le_bytes(data[16..24].try_into().unwrap());
+        if !(0..=2).contains(&kind) || (cmd == 5 && kind == 2) { return Err(EINVAL); }
+        if cmd != 5 && ((kind == 0 && f.flags & O_ACCMODE == O_WRONLY) || (kind == 1 && f.flags & O_ACCMODE == O_RDONLY)) { return Err(EBADF); }
+        let base = match whence {
+            0 => 0,
+            1 => f.pos,
+            2 => match &f.kind {
+                FdKind::Remote(ino, _) => remote::fstat(*ino)?.size,
+                FdKind::Node(n) => t.vfs.nodes[*n].data.len() as u64,
+                FdKind::Shm(object) => object.len(),
+                _ => return Err(EBADF),
+            },
+            _ => return Err(EINVAL),
+        };
+        let range = Range::from_offsets(base, start, length).map_err(|_| EINVAL)?;
+        Ok((file, Lock { owner: t.pid, range, write: kind == 1 }, kind == 2, f.kind.clone()))
+    };
+    let (file, lock, unlock, backing) = match prepare() { Ok(v) => v, Err(e) => return Action::Ret(-e) };
+    if cmd == 5 {
+        let conflict = FILE_LOCKS.lock().conflict(file, lock);
+        let out = match t.mm.output_slice(arg, 32) { Ok(v) => v, Err(e) => return Action::Ret(-e) };
+        if let Some(conflict) = conflict {
+            out.fill(0);
+            out[0..2].copy_from_slice(&(if conflict.write { 1i16 } else { 0i16 }).to_le_bytes());
+            out[8..16].copy_from_slice(&(conflict.range.start as i64).to_le_bytes());
+            out[16..24].copy_from_slice(&conflict.range.end.map(|end| (end - conflict.range.start) as i64).unwrap_or(0).to_le_bytes());
+            out[24..28].copy_from_slice(&(conflict.owner as i32).to_le_bytes());
+        } else { out[0..2].copy_from_slice(&2i16.to_le_bytes()); }
+        return Action::Ret(0);
+    }
+    let result = FILE_LOCKS.lock().set(file, lock, unlock);
+    match result {
+        Ok(()) => Action::Ret(0),
+        Err(Error::Conflict) if cmd == 7 => Action::Park(Wait::FileLock { file, lock, _file: backing }),
+        Err(Error::Conflict) => Action::Ret(-EAGAIN),
+        Err(Error::Full) => Action::Ret(-37),
+        Err(Error::Invalid) => Action::Ret(-EINVAL),
+    }
+}
+
 fn fcntl(t: &mut Task, fd: u64, cmd: u32, arg: u64) -> R {
     match cmd {
-        F_DUPFD => dup(t, fd, None, 0).map(|v| v.max(arg as i64)),
+        F_DUPFD => dup_min(t, fd, arg, 0),
         F_DUPFD_CLOEXEC => {
-            let min = arg as usize;
-            while t.fds.len() < min {
-                t.fds.push(None);
-            }
-            // Find a free slot at or above min.
-            let slot = (min..).find(|&i| t.fds.get(i).is_none_or(|f| f.is_none())).unwrap();
-            dup(t, fd, Some(slot as u64), O_CLOEXEC)
+            dup_min(t, fd, arg, O_CLOEXEC)
         }
         F_GETFD => Ok((t.fd(fd)?.flags & O_CLOEXEC != 0) as i64),
         F_SETFD => {
@@ -1384,8 +1767,13 @@ fn fcntl(t: &mut Task, fd: u64, cmd: u32, arg: u64) -> R {
             }
             Ok(0)
         }
-        F_GETFL => Ok((t.fd(fd)?.flags & !O_CLOEXEC) as i64),
+        F_GETFL => {
+            let f = t.fd(fd)?;
+            let fl = if let FdKind::Unix(socket) = &f.kind { (f.flags & !O_NONBLOCK) | if socket.nonblocking() { O_NONBLOCK } else { 0 } } else { f.flags };
+            Ok((fl & !O_CLOEXEC) as i64)
+        }
         F_SETFL => {
+            if let FdKind::Unix(socket) = &t.fd(fd)?.kind { socket.set_nonblocking(arg as u32 & O_NONBLOCK != 0); }
             let f = t.fd_mut(fd)?;
             f.flags = (f.flags & (O_ACCMODE | O_CLOEXEC)) | (arg as u32 & (O_NONBLOCK | O_APPEND));
             Ok(0)
@@ -1394,8 +1782,18 @@ fn fcntl(t: &mut Task, fd: u64, cmd: u32, arg: u64) -> R {
     }
 }
 
+fn dup_min(t: &mut Task, fd: u64, min: u64, flags: u32) -> R {
+    if min >= 1024 { return Err(EINVAL); }
+    let slot = (min as usize..1024).find(|&i| t.fds.get(i).is_none_or(|f| f.is_none())).ok_or(EMFILE)?;
+    dup(t, fd, Some(slot as u64), flags)
+}
+
 fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
     let f = t.fd(fd)?;
+    if let Some(n) = to {
+        if n >= 1024 { return Err(EBADF); }
+        if n == fd { return Ok(n as i64); }
+    }
     let (kind, fl) = (f.kind.clone(), f.flags & !O_CLOEXEC);
     match kind {
         FdKind::Socket(s) => crate::net::socket_dup(t, s),
@@ -1422,35 +1820,62 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
     }
 }
 
+/// The node's online CPUs (at least one).
+pub fn cpu_count() -> u64 {
+    let mut n = 0;
+    while n < 256 && prism_rt::sys::cpu_info(n as u32).is_some() {
+        n += 1;
+    }
+    n.max(1)
+}
+
 fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
     let f = t.fd(fd)?;
     let kind = f.kind.clone();
     match (kind, req) {
         (FdKind::Console, TIOCGWINSZ) => {
-            let s = t.mm.slice(arg, 8)?;
+            let s = t.mm.output_slice(arg, 8)?;
             s[0..2].copy_from_slice(&25u16.to_le_bytes());
             s[2..4].copy_from_slice(&80u16.to_le_bytes());
             s[4..8].fill(0);
             Ok(0)
         }
         (FdKind::Console, TCGETS) => {
-            let s = t.mm.slice(arg, 60)?;
+            // TCGETS uses the kernel's 36-byte termios (NCCS=19), not libc's
+            // larger struct. Writing 60 bytes corrupts glibc tcgetattr's stack.
+            let s = t.mm.output_slice(arg, 36)?;
             s.fill(0);
             s[12..16].copy_from_slice(&0x8a3bu32.to_le_bytes()); // c_lflag: ICANON|ECHO|ISIG...
             Ok(0)
         }
-        (FdKind::Socket(_) | FdKind::Local(..) | FdKind::Pipe(..), FIOASYNC) => Ok(0),
+        (FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::Pipe(..), FIOASYNC) => Ok(0),
         (FdKind::Pipe(p, _), FIONREAD) => {
             t.mm.write_u32(arg, crate::pipe::readable(p) as u32)?;
             Ok(0)
         }
-        (FdKind::Socket(_) | FdKind::Local(..) | FdKind::Pipe(..), FIONBIO) => {
-            let on = t.mm.read_u64(arg)? as u32 != 0;
+        (FdKind::Unix(socket), FIONBIO) => {
+            let on = u32::from_le_bytes(t.mm.slice(arg, 4)?.try_into().unwrap()) != 0;
+            socket.set_nonblocking(on);
+            Ok(0)
+        }
+        // Any other descriptor (sockets, pairs, pipes, eventfds, timerfds, files): the
+        // flag lives on the descriptor, as fcntl(F_SETFL) sets it.
+        (_, FIONBIO) => {
+            let on = u32::from_le_bytes(t.mm.slice(arg, 4)?.try_into().unwrap()) != 0;
             let f = t.fd_mut(fd)?;
             if on {
                 f.flags |= O_NONBLOCK;
             } else {
                 f.flags &= !O_NONBLOCK;
+            }
+            Ok(0)
+        }
+        (_, FIOCLEX) | (_, FIONCLEX) => {
+            let f = t.fd_mut(fd)?;
+            if req == FIOCLEX {
+                f.flags |= O_CLOEXEC;
+            } else {
+                f.flags &= !O_CLOEXEC;
             }
             Ok(0)
         }
@@ -1460,6 +1885,11 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
             Ok(0)
         }
         (FdKind::Local(p, e), FIONREAD) => {
+            t.mm.write_u32(arg, crate::local::readable(p, e) as u32)?;
+            Ok(0)
+        }
+        (FdKind::Unix(socket), FIONREAD) => {
+            let (p, e) = socket.end()?;
             t.mm.write_u32(arg, crate::local::readable(p, e) as u32)?;
             Ok(0)
         }

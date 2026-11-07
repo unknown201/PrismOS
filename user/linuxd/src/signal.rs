@@ -82,7 +82,7 @@ const UNBLOCKABLE: u64 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
 // --- the trampoline page ---------------------------------------------------------------------
 
 /// Mapped read-only and executable into every Linux process.
-pub const TRAMPOLINE: u64 = 0x03FF_F100_0000;
+pub const TRAMPOLINE: u64 = 0x00FF_F100_0000;
 /// Handler entry: `fxsave64 [r10]; jmp r8` (r10 = fpstate area, r8 = the handler).
 const ENTRY: [u8; 7] = [0x49, 0x0F, 0xAE, 0x02, 0x41, 0xFF, 0xE0];
 /// Handler return (`pretcode`): `mov rcx, [rsp+224]; fxrstor64 [rcx]; mov eax, 15; syscall`
@@ -244,12 +244,14 @@ fn poke(t: &mut Task, ti: usize) -> Outcome {
     match deliver(t, ti, &mut regs, interrupted) {
         Delivered::Terminate(sig) => Outcome::Terminate(sig),
         Delivered::Frame => {
+            crate::sys::futex_cancel(t.threads[ti].tid);
             t.threads[ti].wait = None;
             crate::resume_regs(t.threads[ti].cap, &regs);
             Outcome::Done
         }
         Delivered::None => {
             if completed.is_some() {
+                crate::sys::futex_cancel(t.threads[ti].tid);
                 t.threads[ti].wait = None;
                 crate::resume_regs(t.threads[ti].cap, &regs);
             }
@@ -361,8 +363,8 @@ fn fill_siginfo(b: &mut [u8], sig: u64, info: &SigInfo) {
     }
 }
 
-pub fn write_siginfo(t: &Task, addr: u64, sig: u64, info: &SigInfo) -> Result<(), i64> {
-    fill_siginfo(t.mm.slice(addr, 128)?, sig, info);
+pub fn write_siginfo(t: &mut Task, addr: u64, sig: u64, info: &SigInfo) -> Result<(), i64> {
+    fill_siginfo(t.mm.output_slice(addr, 128)?, sig, info);
     Ok(())
 }
 
@@ -389,7 +391,7 @@ fn push_frame(t: &mut Task, ti: usize, regs: &mut Regs, sig: u64, info: &SigInfo
     let sp = if use_alt { alt_sp + alt_size } else { rsp.wrapping_sub(128) };
     let fpstate = sp.wrapping_sub(512) & !63;
     let frame = (fpstate.wrapping_sub(FRAME_SIZE) & !15).wrapping_sub(8);
-    let b = t.mm.slice(frame, fpstate + 512 - frame)?;
+    let b = t.mm.output_slice(frame, fpstate + 512 - frame)?;
     b.fill(0);
     put(b, 0, TRAMPOLINE + RETURN_OFF); // pretcode
     // ucontext: uc_flags = 0, uc_link = 0, uc_stack, uc_mcontext, uc_sigmask.
@@ -464,7 +466,7 @@ pub fn sigprocmask(t: &mut Task, ti: usize, how: u64, set: u64, old: u64) -> Res
 pub fn sigaltstack(t: &mut Task, ti: usize, ss: u64, old: u64) -> Result<i64, i64> {
     let (sp, size, disabled) = t.threads[ti].altstack;
     if old != 0 {
-        let b = t.mm.slice(old, 24)?;
+        let b = t.mm.output_slice(old, 24)?;
         put(b, 0, sp);
         let rsp = t.threads[ti].regs.0[R_RSP];
         let on = size != 0 && rsp > sp && rsp <= sp + size;

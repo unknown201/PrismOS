@@ -1,0 +1,14 @@
+[program]
+name = "loopback-check-a"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /loopback.py a"
+movable = false

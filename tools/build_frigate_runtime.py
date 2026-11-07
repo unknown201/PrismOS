@@ -1,0 +1,284 @@
+"""Read the pinned public upstream OCI payload locally; never run Docker or s6.
+
+The image is a source of Linux runtime artifacts, not PrismOS's process/container
+model. Downloads and generated files stay under out/frigate-runtime/.
+"""
+import argparse
+import hashlib
+import json
+from pathlib import Path, PurePosixPath
+import posixpath
+import re
+import tarfile
+import urllib.request
+import io
+import struct
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out/frigate-runtime'
+IMAGE = 'blakeblackshear/frigate'
+MANIFEST = 'sha256:15c228509693de209d54bc334c492d46bb8dc854c45988ce1966ed137aeb7124'
+
+
+class Registry:
+    def __init__(self):
+        self.token = None
+
+    def fetch(self, digest, kind='blobs'):
+        if not re.fullmatch(r'sha256:[0-9a-f]{64}', digest):
+            raise ValueError('invalid OCI digest')
+        destination = OUT / 'blobs' / digest.split(':')[1]
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        if destination.exists():
+            with destination.open('rb') as source:
+                if hashlib.file_digest(source, 'sha256').hexdigest() == digest.split(':')[1]:
+                    return destination
+            raise ValueError(f'corrupt cached OCI blob: {destination}')
+        if self.token is None:
+            with urllib.request.urlopen(f'https://ghcr.io/token?service=ghcr.io&scope=repository:{IMAGE}:pull', timeout=30) as response:
+                self.token = json.load(response)['token']
+        request = urllib.request.Request(f'https://ghcr.io/v2/{IMAGE}/{kind}/{digest}', headers={
+            'Authorization': 'Bearer ' + self.token,
+            'Accept': 'application/vnd.oci.image.manifest.v1+json',
+        })
+        print('Downloading public OCI', digest, flush=True)
+        temporary = destination.with_suffix('.part')
+        checksum, total, reported = hashlib.sha256(), 0, 0
+        with urllib.request.urlopen(request, timeout=60) as response, temporary.open('wb') as output:
+            while chunk := response.read(4 << 20):
+                output.write(chunk)
+                checksum.update(chunk)
+                total += len(chunk)
+                if total - reported >= 64 << 20:
+                    print(f'  {total >> 20} MiB', flush=True)
+                    reported = total
+        if checksum.hexdigest() != digest.split(':')[1]:
+            raise ValueError(f'OCI checksum mismatch: {digest}')
+        temporary.replace(destination)
+        return destination
+
+
+def canonical(name):
+    parts = PurePosixPath(name).parts
+    if '..' in parts or name.startswith('/'):
+        raise ValueError(f'unsafe OCI member: {name}')
+    return posixpath.normpath(name.removeprefix('./'))
+
+
+def index_layers(registry, manifest):
+    index = {}
+    for layer in manifest['layers']:
+        source = registry.fetch(layer['digest'])
+        print('Indexing', layer['digest'], flush=True)
+        entries = []
+        with tarfile.open(source, mode='r|gz') as archive:
+            for member in archive:
+                name = canonical(member.name)
+                if name == '.':
+                    continue
+                entries.append((name, member))
+        # OCI whiteouts remove the previous layer, never this layer's new entries.
+        for name, member in entries:
+            parent, leaf = posixpath.split(name)
+            if leaf == '.wh..wh..opq':
+                for previous in list(index):
+                    if previous.startswith(parent + '/'):
+                        del index[previous]
+            elif leaf.startswith('.wh.'):
+                target = posixpath.join(parent, leaf[4:])
+                for previous in list(index):
+                    if previous == target or previous.startswith(target + '/'):
+                        del index[previous]
+        for name, member in entries:
+            if posixpath.basename(name).startswith('.wh.'):
+                continue
+            index[name] = dict(layer=layer['digest'], size=member.size, mode=member.mode,
+                type='file' if member.isfile() else 'symlink' if member.issym() else
+                'hardlink' if member.islnk() else 'dir' if member.isdir() else 'special',
+                target=member.linkname)
+    return index
+
+
+def extract_content(registry, manifest, index):
+    """Use digest-named host files, avoiding Linux path/symlink semantics on Windows."""
+    objects = OUT / 'content'
+    objects.mkdir(exist_ok=True)
+    for layer in manifest['layers']:
+        print('Reading runtime layer', layer['digest'], flush=True)
+        with tarfile.open(registry.fetch(layer['digest']), mode='r|gz') as archive:
+            for member in archive:
+                name = canonical(member.name)
+                entry = index.get(name)
+                if not member.isfile() or entry is None or entry['layer'] != layer['digest']:
+                    continue
+                data = archive.extractfile(member).read()
+                digest = hashlib.sha256(data).hexdigest()
+                target = objects / digest
+                if not target.exists():
+                    target.write_bytes(data)
+                entry['content'] = digest
+
+
+def resolve(index, name, seen=()):
+    name = posixpath.normpath(name.lstrip('/'))
+    if name == '..' or name.startswith('../') or name in seen or len(seen) >= 32:
+        raise ValueError(f'unsafe or cyclic runtime link: {name}')
+    entry = index.get(name)
+    if entry and entry['type'] == 'file':
+        return name
+    # Resolve directory aliases as well as file aliases (Debian /lib -> /usr/lib).
+    parts = name.split('/')
+    for length in range(len(parts), 0, -1):
+        parent = '/'.join(parts[:length])
+        link = index.get(parent)
+        if link is None or link['type'] not in ('symlink', 'hardlink'):
+            continue
+        target = link['target']
+        if link['type'] == 'symlink' and not target.startswith('/'):
+            target = posixpath.join(posixpath.dirname(parent), target)
+        target = posixpath.join(target, *parts[length:])
+        return resolve(index, target, (*seen, name))
+    raise KeyError(name)
+
+
+def elf_dependencies(data):
+    if not data.startswith(b'\x7fELF\x02\x01'):
+        return []
+    phoff = struct.unpack_from('<Q', data, 32)[0]
+    entsize, count = struct.unpack_from('<HH', data, 54)
+    segments = [struct.unpack_from('<IIQQQQQQ', data, phoff + n * entsize) for n in range(count)]
+    dynamic = next((p for p in segments if p[0] == 2), None)
+    if dynamic is None:
+        return []
+    tags = []
+    for offset in range(dynamic[2], dynamic[2] + dynamic[5], 16):
+        tag, value = struct.unpack_from('<QQ', data, offset)
+        if tag == 0: break
+        tags.append((tag, value))
+    strings = next((v for t, v in tags if t == 5), None)
+    if strings is None: return []
+    load = next(p for p in segments if p[0] == 1 and p[3] <= strings < p[3] + p[5])
+    base = load[2] + strings - load[3]
+    return [data[base + value:data.index(b'\0', base + value)].decode() for tag, value in tags if tag == 1]
+
+
+def assemble(index):
+    selected = {}
+    def add(name):
+        name = name.lstrip('/')
+        actual = resolve(index, name)
+        selected[name] = actual
+        selected[actual] = actual
+    prefixes = ('opt/frigate/', 'usr/lib/python3.11/', 'usr/local/lib/python3.11/',
+        'usr/lib/ffmpeg/7.0/', 'usr/local/go2rtc/', 'usr/local/nginx/',
+        'usr/local/ffmpeg/', 'usr/share/zoneinfo/', 'etc/nginx/', 'labelmap/')
+    for name, entry in index.items():
+        if entry['type'] not in ('file', 'symlink', 'hardlink'): continue
+        parts = name.split('/')
+        if '__pycache__' in parts or any(p in ('tests', 'test', 'testing') for p in parts): continue
+        # Frigate is a web service; upstream does not install the X11 dependencies
+        # of OpenCV's optional desktop-window plugin either.
+        if '/cv2/qt/plugins/' in name or posixpath.basename(name).startswith('libQt5XcbQpa-'): continue
+        if name.startswith(prefixes) or (name.startswith('usr/share/doc/') and name.endswith('/copyright')):
+            try: add(name)
+            except KeyError: pass  # Directory symlinks and documentation-only aliases.
+    for name in ('usr/bin/python3.11', 'usr/bin/python3', 'bin/sh', 'usr/bin/env',
+                 'lib64/ld-linux-x86-64.so.2', 'etc/nsswitch.conf', 'etc/passwd', 'etc/group',
+                 'etc/os-release', 'etc/ssl/certs/ca-certificates.crt', 'etc/ssl/openssl.cnf',
+                 # OpenSSL's compiled-in default CA file and directory (symlinks into /etc/ssl).
+                 'usr/lib/ssl/cert.pem', 'usr/lib/ssl/certs/ca-certificates.crt', 'cpu_model.tflite',
+                 'labelmap.txt', 'audio-labelmap.txt', 'cpu_audio_model.tflite'):
+        add(name)
+    # procd's package names also need valid executable paths for CPython helpers.
+    for alias in ('bin/frigate', 'bin/frigate-check'):
+        selected[alias] = resolve(index, 'usr/bin/python3.11')
+    checked = set()
+    while pending := set(selected.values()) - checked:
+        for actual in sorted(pending):
+            checked.add(actual)
+            data = (OUT / 'content' / index[actual]['content']).read_bytes()
+            for needed in elf_dependencies(data):
+                if '/' in needed:
+                    add(needed)
+                    continue
+                candidates = [posixpath.join(posixpath.dirname(actual), needed),
+                    'lib/x86_64-linux-gnu/' + needed, 'usr/lib/x86_64-linux-gnu/' + needed,
+                    'usr/local/lib/' + needed]
+                candidate = next((c for c in candidates if c in index), None)
+                if candidate is None:
+                    candidate = next((n for n in index if n.endswith('/' + needed)), None)
+                if candidate is None:
+                    raise ValueError(f'missing ELF dependency {needed} for {actual}')
+                add(candidate)
+    # Materialize system-library directory aliases for the stock dynamic loader.
+    for name in list(selected):
+        if name.startswith('usr/lib/x86_64-linux-gnu/'):
+            add(name.removeprefix('usr/'))
+    return selected
+
+
+def write_rootfs(index, selected, seed=None):
+    target = OUT / 'runtime-rootfs.tar'
+    with tarfile.open(target, 'w', format=tarfile.GNU_FORMAT) as archive:
+        for name, actual in sorted(selected.items()):
+            source = OUT / 'content' / index[actual]['content']
+            member = tarfile.TarInfo(name)
+            member.mode = index[actual]['mode']
+            member.size = source.stat().st_size
+            with source.open('rb') as data:
+                archive.addfile(member, data)
+        extra = [('prism-frigate.py', ROOT / 'linux/frigate/runtime/launch.py'),
+                 ('file-locks.py', ROOT / 'tools/fixtures/python-file-locks.py'),
+                 ('filemap.py', ROOT / 'tools/fixtures/python-filemap.py'),
+                 ('app-probe.py', ROOT / 'tools/fixtures/frigate-app.py'),
+                 ('net-check.py', ROOT / 'tools/fixtures/net-check.py'),
+                 ('rtsp-check.py', ROOT / 'tools/fixtures/rtsp-check.py'),
+                 # The PrismOS GPU detector plugin and its qualification check (docs/frigate-gpu.md).
+                 ('opt/frigate/frigate/prism_gpu.py', ROOT / 'linux/frigate/runtime/prism_gpu.py'),
+                 ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', ROOT / 'linux/frigate/runtime/prism_nvidia.py'),
+                 ('opt/probe/qualify_gpu.py', ROOT / 'linux/frigate/qualify_gpu.py')]
+        if seed is not None:
+            # A development seed: the launcher copies opt/prism/seed/config into an empty /config.
+            for path in sorted(p for p in seed.rglob('*') if p.is_file()):
+                extra.append(('opt/prism/seed/' + path.relative_to(seed).as_posix(), path))
+        for name, source in extra:
+            data = source.read_bytes()
+            member = tarfile.TarInfo(name)
+            member.mode, member.size = 0o644, len(data)
+            archive.addfile(member, io.BytesIO(data))
+    (OUT / 'python').write_bytes((OUT / 'content' / index[resolve(index, 'usr/bin/python3.11')]['content']).read_bytes())
+    (OUT / 'selected.json').write_text(json.dumps(selected, indent=2) + '\n')
+    print(f'Assembled full native runtime: {target.stat().st_size >> 20} MiB, {len(selected)} files.', flush=True)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--assemble', action='store_true')
+    parser.add_argument('--seed', help='directory whose files are added under /opt/prism/seed (development only)')
+    options = parser.parse_args()
+    OUT.mkdir(parents=True, exist_ok=True)
+    registry = Registry()
+    manifest = json.loads(registry.fetch(MANIFEST, 'manifests').read_bytes())
+    config = json.loads(registry.fetch(manifest['config']['digest']).read_bytes())
+    index_path = OUT / 'index.json'
+    index = json.loads(index_path.read_text()) if index_path.exists() else index_layers(registry, manifest)
+    if options.assemble:
+        if any(e['type'] == 'file' and 'content' not in e for e in index.values()):
+            extract_content(registry, manifest, index)
+        index_path.write_text(json.dumps(index, indent=2) + '\n')
+        write_rootfs(index, assemble(index), Path(options.seed) if options.seed else None)
+    (OUT / 'image.json').write_text(json.dumps(dict(image=IMAGE, manifest=MANIFEST,
+        config=config, layers=manifest['layers']), indent=2) + '\n')
+    (OUT / 'index.json').write_text(json.dumps(index, indent=2) + '\n')
+    totals = {}
+    for name, entry in index.items():
+        if entry['type'] == 'file':
+            group = '/'.join(name.split('/')[:3])
+            totals[group] = totals.get(group, 0) + entry['size']
+    for group, size in sorted(totals.items(), key=lambda item: -item[1])[:25]:
+        print(f'{size >> 20:5} MiB {group}')
+    print('Indexed complete upstream runtime locally.', flush=True)
+
+
+if __name__ == '__main__':
+    main()

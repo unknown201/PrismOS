@@ -68,12 +68,10 @@ fn serial_init() {
     outb(COM1 + 1, 0x01); // receive-data-available interrupt
 }
 
+/// Through the kernel, whose serial lock keeps a WRITE in one piece: the kernel log and
+/// services on other CPUs write to the same port, and lines used to interleave mid-word.
 fn serial_write(bytes: &[u8]) {
-    for &b in bytes {
-        // Wait for the transmitter holding register to empty.
-        while inb(COM1 + 5) & 0x20 == 0 {}
-        outb(COM1, b);
-    }
+    prism_rt::sys::serial_write(bytes);
 }
 
 fn serial_drain(out: &mut VecDeque<u8>) -> bool {

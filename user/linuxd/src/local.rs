@@ -35,18 +35,32 @@ struct Msg {
 struct End {
     refs: u32,
     open: bool,
+    read_closed: bool,
+    write_closed: bool,
+    send_limit: usize,
+    recv_limit: usize,
     /// Messages to be read by this end.
     queue: VecDeque<Msg>,
 }
 
 struct Pair {
     ends: [End; 2],
+    /// Tasks parked on (or polling) either end.
+    waiters: crate::wake::Waiters,
 }
 
 static PAIRS: Mutex<Vec<Option<Pair>>> = Mutex::new(Vec::new());
 
 fn new_end() -> End {
-    End { refs: 1, open: true, queue: VecDeque::new() }
+    End { refs: 1, open: true, read_closed: false, write_closed: false,
+        send_limit: 1 << 20, recv_limit: 1 << 20, queue: VecDeque::new() }
+}
+
+pub fn new_pair() -> usize {
+    let mut pairs = PAIRS.lock();
+    let p = pairs.iter().position(|p| p.is_none()).unwrap_or_else(|| { pairs.push(None); pairs.len() - 1 });
+    pairs[p] = Some(Pair { ends: [new_end(), new_end()], waiters: crate::wake::Waiters::new() });
+    p
 }
 
 pub fn socketpair(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
@@ -60,15 +74,7 @@ pub fn socketpair(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     if !t.mm.check(out, 8) {
         return Err(EFAULT);
     }
-    let p = {
-        let mut pairs = PAIRS.lock();
-        let p = pairs.iter().position(|p| p.is_none()).unwrap_or_else(|| {
-            pairs.push(None);
-            pairs.len() - 1
-        });
-        pairs[p] = Some(Pair { ends: [new_end(), new_end()] });
-        p
-    };
+    let p = new_pair();
     let mut flags = 0;
     if ty & SOCK_NONBLOCK != 0 {
         flags |= O_NONBLOCK;
@@ -76,7 +82,10 @@ pub fn socketpair(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     if ty & SOCK_CLOEXEC != 0 {
         flags |= O_CLOEXEC;
     }
-    let fd0 = t.alloc_fd(FdKind::Local(p, 0), flags)?;
+    let fd0 = match t.alloc_fd(FdKind::Local(p, 0), flags) {
+        Ok(fd) => fd,
+        Err(e) => { release(p, 0); release(p, 1); return Err(e); }
+    };
     let fd1 = match t.alloc_fd(FdKind::Local(p, 1), flags) {
         Ok(fd) => fd,
         Err(e) => {
@@ -105,73 +114,127 @@ pub fn release(p: usize, end: usize) {
     let Some(Some(pair)) = pairs.get_mut(p) else { return };
     let e = &mut pair.ends[end];
     e.refs = e.refs.saturating_sub(1);
+    let mut discarded = Vec::new();
     if e.refs == 0 {
         e.open = false;
-        e.queue.clear();
+        e.read_closed = true;
+        e.write_closed = true;
+        for message in e.queue.drain(..) { discarded.extend(message.fds); }
         // Pass on descriptors still queued for the peer? They were references we hold.
+        let w = pair.waiters.wake();
         if !pair.ends[1 - end].open {
-            let fds: Vec<EndRef> = pair.ends.iter().flat_map(|e| e.queue.iter().flat_map(|m| m.fds.iter().copied())).collect();
             pairs[p] = None;
-            drop(pairs);
-            for (fp, fe) in fds {
-                release(fp, fe);
-            }
         }
-        crate::kick();
+        drop(pairs);
+        crate::wake::kick_tasks(w);
+        for (fp, fe) in discarded { release(fp, fe); }
+        return;
     }
+    drop(pairs);
+    for (fp, fe) in discarded { release(fp, fe); }
 }
 
 /// Queue `data` (and passed ends) for the peer of `end`.
 pub fn write(p: usize, end: usize, data: &[u8], fds: Vec<EndRef>) -> Result<i64, i64> {
     let mut pairs = PAIRS.lock();
     let pair = pairs.get_mut(p).and_then(|p| p.as_mut()).ok_or(EBADF)?;
+    let send_limit = pair.ends[end].send_limit;
+    let closed = pair.ends[end].write_closed;
     let peer = &mut pair.ends[1 - end];
-    if !peer.open {
-        return Err(EPIPE);
+    let credit = send_limit.min(peer.recv_limit).saturating_sub(peer.queue.iter().map(|m| m.data.len()).sum::<usize>());
+    let n = data.len().min(credit);
+    if closed || !peer.open || peer.read_closed || data.is_empty() || n == 0 {
+        let result = if closed || !peer.open || peer.read_closed { Err(EPIPE) } else if data.is_empty() { Ok(0) } else { Err(EAGAIN) };
+        if matches!(result, Err(EAGAIN)) {
+            pair.waiters.register();
+        }
+        drop(pairs);
+        for (fp, fe) in fds { release(fp, fe); }
+        return result;
     }
-    if peer.queue.iter().map(|m| m.data.len()).sum::<usize>() > 1 << 20 {
-        return Err(EAGAIN);
-    }
-    peer.queue.push_back(Msg { data: data.to_vec(), fds });
+    peer.queue.push_back(Msg { data: data[..n].to_vec(), fds });
+    let w = pair.waiters.wake();
     drop(pairs);
-    crate::kick();
-    Ok(data.len() as i64)
+    crate::wake::kick_tasks(w);
+    Ok(n as i64)
 }
 
 /// Take bytes from the head message (passed ends come with its first byte). `Ok(None)`
 /// means nothing is queued yet; 0 bytes means the peer closed.
 pub fn read(p: usize, end: usize, out: &mut [u8]) -> Result<Option<(usize, Vec<EndRef>)>, i64> {
+    read_flags(p, end, out, false)
+}
+
+pub fn read_flags(p: usize, end: usize, out: &mut [u8], peek: bool) -> Result<Option<(usize, Vec<EndRef>)>, i64> {
     let mut pairs = PAIRS.lock();
     let pair = pairs.get_mut(p).and_then(|p| p.as_mut()).ok_or(EBADF)?;
+    let finished = !pair.ends[1 - end].open || pair.ends[1 - end].write_closed;
     let me = &mut pair.ends[end];
+    if out.is_empty() || me.read_closed { return Ok(Some((0, Vec::new()))); }
     let Some(m) = me.queue.front_mut() else {
-        return Ok(if pair.ends[1 - end].open { None } else { Some((0, Vec::new())) });
+        if finished {
+            return Ok(Some((0, Vec::new())));
+        }
+        pair.waiters.register();
+        return Ok(None);
     };
     let n = m.data.len().min(out.len());
     out[..n].copy_from_slice(&m.data[..n]);
+    // Peek leaves ancillary descriptors queued; named socket recvmsg rejects peeking
+    // with control data until duplicated ancillary delivery is supported.
+    if peek { return Ok(Some((n, Vec::new()))); }
     let fds = core::mem::take(&mut m.fds);
     if n == m.data.len() {
         me.queue.pop_front();
     } else {
         m.data.drain(..n);
     }
+    let w = pair.waiters.wake();
+    drop(pairs);
+    crate::wake::kick_tasks(w);
     Ok(Some((n, fds)))
 }
 
 /// poll(2) readiness of an end.
 pub fn ready(p: usize, end: usize) -> u32 {
-    let pairs = PAIRS.lock();
-    let Some(Some(pair)) = pairs.get(p) else { return EPOLLIN | EPOLLRDHUP };
+    let mut pairs = PAIRS.lock();
+    let Some(Some(pair)) = pairs.get_mut(p) else { return EPOLLIN | EPOLLRDHUP };
+    pair.waiters.register();
     let mut r = 0;
-    if !pair.ends[end].queue.is_empty() {
+    if !pair.ends[end].queue.is_empty() || pair.ends[end].read_closed {
         r |= EPOLLIN;
     }
-    if pair.ends[1 - end].open {
-        r |= EPOLLOUT;
-    } else {
+    let me = &pair.ends[end];
+    let peer = &pair.ends[1 - end];
+    if peer.open && !peer.read_closed && !me.write_closed
+        && peer.queue.iter().map(|m| m.data.len()).sum::<usize>() < me.send_limit.min(peer.recv_limit) { r |= EPOLLOUT; }
+    if !peer.open || peer.write_closed {
         r |= EPOLLIN | EPOLLRDHUP;
     }
+    if !peer.open || (me.read_closed && me.write_closed) { r |= 0x10; }
     r
+}
+
+pub fn set_buffers(p: usize, end: usize, send: usize, recv: usize) {
+    let w = if let Some(Some(pair)) = PAIRS.lock().get_mut(p) { pair.ends[end].send_limit = send; pair.ends[end].recv_limit = recv; pair.waiters.wake() } else { Vec::new() };
+    crate::wake::kick_tasks(w);
+}
+
+pub fn shutdown(p: usize, end: usize, how: u64) -> Result<i64, i64> {
+    if how > 2 { return Err(EINVAL); }
+    let mut pairs = PAIRS.lock();
+    let me = &mut pairs.get_mut(p).and_then(|p| p.as_mut()).ok_or(EBADF)?.ends[end];
+    let mut discarded = Vec::new();
+    if how == 0 || how == 2 {
+        me.read_closed = true;
+        for message in me.queue.drain(..) { discarded.extend(message.fds); }
+    }
+    if how == 1 || how == 2 { me.write_closed = true; }
+    let w = pairs.get_mut(p).and_then(|p| p.as_mut()).map(|p| p.waiters.wake()).unwrap_or_default();
+    drop(pairs);
+    for (fp, fe) in discarded { release(fp, fe); }
+    crate::wake::kick_tasks(w);
+    Ok(0)
 }
 
 /// Queued bytes (FIONREAD).
@@ -211,6 +274,26 @@ pub fn fds_from_cmsg(t: &Task, control: u64, controllen: u64) -> Vec<EndRef> {
         at += len.next_multiple_of(8);
     }
     out
+}
+
+/// Named sockets fail explicitly for unsupported descriptor kinds or control messages.
+pub fn validate_cmsg(t: &Task, control: u64, len: u64) -> Result<(), i64> {
+    let bytes = t.mm.slice(control, len)?;
+    let mut at = 0;
+    while at + 16 <= bytes.len() {
+        let len = u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap()) as usize;
+        if len < 16 || len > bytes.len() - at || !(len - 16).is_multiple_of(4) { return Err(EINVAL); }
+        let level = u32::from_le_bytes(bytes[at + 8..at + 12].try_into().unwrap());
+        let ty = u32::from_le_bytes(bytes[at + 12..at + 16].try_into().unwrap());
+        if level != SOL_SOCKET || ty != SCM_RIGHTS { return Err(EOPNOTSUPP); }
+        for raw in bytes[at + 16..at + len].as_chunks::<4>().0 {
+            let fd = i32::from_le_bytes(*raw);
+            if fd < 0 { return Err(EBADF); }
+            if !matches!(t.fd(fd as u64)?.kind, FdKind::Local(..)) { return Err(EOPNOTSUPP); }
+        }
+        at += len.next_multiple_of(8);
+    }
+    Ok(())
 }
 
 /// Install passed ends as new descriptors and describe them in the control buffer; returns
@@ -253,6 +336,7 @@ pub type PairState = [EndState; 2];
 pub fn snapshot(p: usize) -> Option<PairState> {
     let pairs = PAIRS.lock();
     let pair = pairs.get(p)?.as_ref()?;
+    if pair.ends.iter().any(|e| (e.open && (e.read_closed || e.write_closed)) || e.send_limit != 1 << 20 || e.recv_limit != 1 << 20) { return None; }
     let end = |e: &End| (e.refs, e.open, e.queue.iter().map(|m| (m.data.clone(), m.fds.clone())).collect());
     Some([end(&pair.ends[0]), end(&pair.ends[1])])
 }
@@ -270,7 +354,7 @@ pub fn restore_all(states: Vec<(usize, PairState)>) -> Vec<(usize, usize)> {
                 pairs.len() - 1
             }
         };
-        pairs[i] = Some(Pair { ends: [new_end(), new_end()] });
+        pairs[i] = Some(Pair { ends: [new_end(), new_end()], waiters: crate::wake::Waiters::new() });
         map.push((*old, i));
     }
     let renumber = |e: EndRef| (map.iter().find(|(o, _)| *o == e.0).map(|(_, n)| *n).unwrap_or(usize::MAX), e.1);
@@ -280,6 +364,8 @@ pub fn restore_all(states: Vec<(usize, PairState)>) -> Vec<(usize, usize)> {
             let e = &mut pair.ends[k];
             e.refs = refs;
             e.open = open;
+            e.read_closed = !open;
+            e.write_closed = !open;
             e.queue = msgs.into_iter().map(|(data, fds)| Msg { data, fds: fds.into_iter().map(renumber).filter(|f| f.0 != usize::MAX).collect() }).collect();
         }
     }

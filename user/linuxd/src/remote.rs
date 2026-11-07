@@ -19,26 +19,30 @@ use alloc::collections::BTreeMap;
 use alloc::string::String;
 use alloc::vec::Vec;
 
-use core::sync::atomic::{AtomicU64, Ordering};
+
 
 use prism_abi::{CapSlot, Rights, slots, store as abi};
 use prism_rt::{cap, dprintln};
 use prism_store::{Cluster, Entry, NODE};
 use spin::Mutex;
 
-use crate::linux::{EEXIST, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
+use crate::linux::{EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
+use crate::share;
 
 const STORE: CapSlot = slots::ARG2;
 const FABRIC: CapSlot = slots::ARG3;
 /// No capability: every call through it fails (a person never falls back to the machine's).
 const REFUSED: CapSlot = CapSlot::MAX;
 
-/// Whom store calls act for: the badge of the program being served (0 = the machine). Set
-/// with the state lock held, before a task's syscall is handled.
-static OWNER: AtomicU64 = AtomicU64::new(0);
-
+/// Whom store calls act for: the badge of the program being served (0 = the machine).
+/// Per thread (each serve thread sets it before handling a task's syscall), kept in the
+/// thread block's `local` word.
 pub fn act_as(badge: u64) {
-    OWNER.store(badge, Ordering::Relaxed);
+    prism_rt::thread_block().local = badge;
+}
+
+fn owner() -> u64 {
+    prism_rt::thread_block().local
 }
 
 /// Store and fabric capabilities badged as each owner, minted on first use.
@@ -84,6 +88,8 @@ fn store_of(badge: u64) -> Cluster {
 pub const OPEN_CREATE: u64 = 1;
 pub const OPEN_TRUNC: u64 = 2;
 pub const OPEN_EXCL: u64 = 4;
+/// The caller means to write (shares open for writing only when asked).
+pub const OPEN_WRITE: u64 = 8;
 
 /// Inode numbers of folders and query directories carry this bit.
 const DIR_INO: u64 = prism_store::FOLDER;
@@ -100,6 +106,9 @@ pub struct Stat {
 /// Per (owner, node): (store handle, fds holding it). A handle is used only by the owner
 /// that opened it (casd's rule), so each owner pins on its own.
 static PINS: Mutex<BTreeMap<(u64, u64), (u64, u32)>> = Mutex::new(BTreeMap::new());
+// Native delete makes a node read-only through surviving handles. Linux unlink
+// must retain writable files until the last fd *and* mapping closes instead.
+static ORPHANS: Mutex<BTreeMap<u64, u64>> = Mutex::new(BTreeMap::new());
 
 /// One fd's hold on a node (see the module text): (owner, node). Cloning (dup, fork) and
 /// dropping (close, exit) keep the count.
@@ -108,10 +117,14 @@ pub struct Pin(u64, u64);
 
 impl Pin {
     pub fn new(ino: u64) -> Pin {
-        let owner = OWNER.load(Ordering::Relaxed);
+        let owner = owner();
         let mut pins = PINS.lock();
         match pins.get_mut(&(owner, ino)) {
             Some(p) => p.1 += 1,
+            None if share::is_share_ino(ino) => {
+                // The share service holds the open; nothing to pin here.
+                pins.insert((owner, ino), (0, 1));
+            }
             None => {
                 // Writable when the owner may change it, else for reading.
                 let st = store_of(owner);
@@ -142,9 +155,14 @@ impl Drop for Pin {
                 let h = p.0;
                 pins.remove(&key);
                 drop(pins);
+                if share::is_share_ino(key.1) {
+                    share::close(key.1);
+                    return;
+                }
                 if h != 0 {
                     let _ = store_of(key.0).close(h);
                 }
+                if let Err(error) = reap_orphan(key.1) { dprintln!("linuxd: orphan cleanup failed: errno {error}"); }
             }
         }
     }
@@ -152,7 +170,7 @@ impl Drop for Pin {
 
 /// The word to address a node with: its pinned handle when an fd holds one.
 fn addr(ino: u64) -> u64 {
-    match PINS.lock().get(&(OWNER.load(Ordering::Relaxed), ino)) {
+    match PINS.lock().get(&(owner(), ino)) {
         Some(&(h, _)) if h != 0 => h,
         _ => NODE | ino,
     }
@@ -161,7 +179,7 @@ fn addr(ino: u64) -> u64 {
 /// The machine's store as the current owner sees it: this node's casd first, the others
 /// through the fabric.
 fn s() -> Cluster {
-    store_of(OWNER.load(Ordering::Relaxed))
+    store_of(owner())
 }
 
 fn errno(e: prism_store::Error) -> i64 {
@@ -211,6 +229,9 @@ fn blake3_lite(b: &[u8]) -> u64 {
 }
 
 pub fn stat(path: &str) -> Result<Stat, i64> {
+    if share::is_share(path) {
+        return share::stat(path);
+    }
     if let Some((q, name)) = query(path) {
         return Ok(match name {
             None => Stat { is_dir: true, size: 0, ino: dir_ino(path), mtime: 0, mode: 0 },
@@ -228,6 +249,9 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
 }
 
 pub fn fstat(ino: u64) -> Result<Stat, i64> {
+    if share::is_share_ino(ino) {
+        return share::fstat(ino);
+    }
     if ino & DIR_INO != 0 {
         return Ok(Stat { is_dir: true, size: 0, ino, mtime: 0, mode: 0 });
     }
@@ -242,7 +266,30 @@ pub fn fstat(ino: u64) -> Result<Stat, i64> {
 
 /// `chmod`: the permission bits as the `posix.mode` attribute (octal).
 pub fn chmod(ino: u64, mode: u32) -> Result<(), i64> {
+    if share::is_share_ino(ino) {
+        return Ok(()); // the server's attributes are its own
+    }
     s().set_attr(ino, "posix.mode", alloc::format!("{:o}", mode & 0o7777).as_bytes()).map_err(errno)
+}
+
+/// A descriptor's visible alias in this task's mount namespace. Never use the
+/// ambient caller when describing a different supervised process.
+pub fn descriptor_path(owner: u64, ino: u64, mounts: &[(String, String)]) -> Option<String> {
+    let stat = store_of(owner).stat(ino).ok()?;
+    for alias in stat.aliases {
+        for (linux, target) in mounts {
+            let target = target.split_whitespace().next()?.trim_end_matches('/');
+            if alias == target || alias.strip_prefix(target).is_some_and(|rest| rest.starts_with('/')) {
+                return Some(alloc::format!("{}{}", linux.trim_end_matches('/'), &alias[target.len()..]));
+            }
+        }
+    }
+    None
+}
+
+pub fn filesystem_bytes() -> Result<(u64, u64), i64> {
+    let info = s().info().map_err(errno)?;
+    Ok((info[4].saturating_mul(info[5]), info[4].saturating_sub(info[3]).saturating_mul(info[5])))
 }
 
 fn parent(path: &str) -> &str {
@@ -261,6 +308,14 @@ fn need_folder(path: &str) -> Result<(), i64> {
 
 /// Opens (creating with `tags` when OPEN_CREATE). Returns (inode, size).
 pub fn open(path: &str, flags: u64, tags: &[String]) -> Result<(u64, u64), i64> {
+    if share::is_share(path) {
+        let mut f = 0;
+        if flags & OPEN_CREATE != 0 { f |= prism_abi::share::OPEN_CREATE; }
+        if flags & OPEN_TRUNC != 0 { f |= prism_abi::share::OPEN_TRUNC; }
+        if flags & OPEN_EXCL != 0 { f |= prism_abi::share::OPEN_EXCL; }
+        if flags & OPEN_WRITE != 0 { f |= prism_abi::share::OPEN_WRITE; }
+        return share::open(path, f);
+    }
     if let Some((q, name)) = query(path) {
         if flags & (OPEN_CREATE | OPEN_TRUNC) != 0 {
             return Err(EROFS);
@@ -275,7 +330,7 @@ pub fn open(path: &str, flags: u64, tags: &[String]) -> Result<(u64, u64), i64> 
             Entry::Node(_) if flags & OPEN_EXCL != 0 => Err(EEXIST),
             Entry::Node(n) => {
                 if flags & OPEN_TRUNC != 0 {
-                    st.truncate(NODE | n, 0).map_err(errno)?;
+                    truncate(n, 0)?;
                     return Ok((n, 0));
                 }
                 Ok((n, r.size))
@@ -292,28 +347,73 @@ pub fn open(path: &str, flags: u64, tags: &[String]) -> Result<(u64, u64), i64> 
 }
 
 pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
-    s().read(addr(ino), off, out).map_err(errno)
+    if share::is_share_ino(ino) {
+        return share::read(ino, off, out);
+    }
+    let count = s().read(addr(ino), off, out).map_err(errno)?;
+    crate::filemap::overlay_read(ino, off, &mut out[..count]);
+    Ok(count)
 }
 
 /// Fills `frame` from its start with up to `len` bytes at `off`; returns the bytes read.
 pub fn read_frame(ino: u64, off: u64, len: usize, frame: CapSlot) -> Result<usize, i64> {
+    if share::is_share_ino(ino) {
+        return Err(EINVAL);
+    }
+    crate::filemap::flush_inode(ino)?;
     s().read_frame(addr(ino), off, len, frame, 0).map_err(errno)
 }
 
 /// `off` = u64::MAX appends. Returns bytes written.
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    if share::is_share_ino(ino) {
+        let position = if off == u64::MAX { share::fstat(ino)?.size } else { off };
+        return share::write(ino, position, data);
+    }
+    let position = if off == u64::MAX { fstat(ino)?.size } else { off };
     s().write(addr(ino), off, data).map_err(errno)?;
+    crate::filemap::overlay_write(ino, position, data);
     Ok(data.len())
 }
 
 pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
+    if share::is_share_ino(ino) {
+        return share::truncate(ino, size);
+    }
+    crate::filemap::before_truncate(ino, size)?;
     s().truncate(addr(ino), size).map_err(errno)
+}
+
+/// A mapping retains an independently authorized store handle, even after the
+/// Linux fd is closed/unlinked. Writeback uses that handle's original principal.
+pub struct MappedFile { owner: u64, handle: u64, pub writable: bool, _pin: Pin }
+impl MappedFile {
+    pub fn open(ino: u64, writable: bool) -> Result<Self, i64> {
+        let owner = owner();
+        let (handle, _) = store_of(owner).open(ino, if writable { abi::OPEN_WRITE } else { 0 }).map_err(errno)?;
+        Ok(Self { owner, handle, writable, _pin: Pin::new(ino) })
+    }
+    pub fn size(&self) -> Result<u64, i64> {
+        store_of(self.owner).stat(abi::HANDLE | self.handle).map(|s| s.size).map_err(errno)
+    }
+    pub fn read(&self, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+        store_of(self.owner).read(self.handle, offset, out).map_err(errno)
+    }
+    pub fn write(&self, offset: u64, data: &[u8]) -> Result<(), i64> {
+        store_of(self.owner).write(self.handle, offset, data).map(|_| ()).map_err(errno)
+    }
+}
+impl Drop for MappedFile {
+    fn drop(&mut self) { let _ = store_of(self.owner).close(self.handle); }
 }
 
 /// Make a folder of the store and the ones above it (explicit folders, kept when empty):
 /// a manifest's mount of a folder that does not exist yet (`/data=/var/nginx`) works the
 /// first time.
 pub fn ensure_folder(path: &str) {
+    if share::is_share(path) {
+        return;
+    }
     let mut acc = String::new();
     for part in path.split('/').filter(|p| !p.is_empty()) {
         acc.push('/');
@@ -325,6 +425,9 @@ pub fn ensure_folder(path: &str) {
 }
 
 pub fn mkdir(path: &str) -> Result<(), i64> {
+    if share::is_share(path) {
+        return share::mkdir(path);
+    }
     if query(path).is_some() {
         return Err(EROFS);
     }
@@ -340,12 +443,30 @@ fn drop_orphan(n: u64) -> Result<(), i64> {
     let st = s();
     let stat = st.stat(n).map_err(errno)?;
     if stat.aliases.is_empty() && stat.has("linux") {
-        st.delete(n).map_err(errno)?;
+        ORPHANS.lock().insert(n, owner());
+        reap_orphan(n)?;
     }
     Ok(())
 }
 
+fn reap_orphan(ino: u64) -> Result<(), i64> {
+    if PINS.lock().keys().any(|(_, node)| *node == ino) { return Ok(()); }
+    let Some(owner) = ORPHANS.lock().get(&ino).copied() else { return Ok(()) };
+    let store = store_of(owner);
+    match store.stat(ino) {
+        Ok(stat) if stat.aliases.is_empty() && stat.has("linux") => { store.delete(ino).map_err(errno)?; }
+        Ok(_) => {}
+        Err(error) if error.not_found() => {}
+        Err(error) => return Err(errno(error)),
+    }
+    ORPHANS.lock().remove(&ino);
+    Ok(())
+}
+
 pub fn unlink(path: &str, rmdir: bool) -> Result<(), i64> {
+    if share::is_share(path) {
+        return share::unlink(path, rmdir);
+    }
     if query(path).is_some() {
         return Err(EROFS);
     }
@@ -362,6 +483,9 @@ pub fn unlink(path: &str, rmdir: bool) -> Result<(), i64> {
 }
 
 pub fn rename(from: &str, to: &str) -> Result<(), i64> {
+    if share::is_share(from) || share::is_share(to) {
+        return share::rename(from, to);
+    }
     if query(from).is_some() || query(to).is_some() {
         return Err(EROFS);
     }
@@ -382,6 +506,9 @@ pub fn rename(from: &str, to: &str) -> Result<(), i64> {
 
 /// Every entry of a directory: (is_dir, size, name).
 pub fn readdir(path: &str) -> Result<Vec<(bool, u64, String)>, i64> {
+    if share::is_share(path) {
+        return share::readdir(path);
+    }
     if let Some((q, name)) = query(path) {
         if name.is_some() {
             return Err(ENOTDIR);

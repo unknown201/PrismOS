@@ -62,6 +62,24 @@ pub fn unmap_from(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
     check(syscall3(Syscall::MemUnmap, process as u64, vaddr, count)).map(|_| ())
 }
 
+/// Take access away from `count` mapped pages at `vaddr` in `process` (0: this one),
+/// keeping only `rights`. With `lazy`, other CPUs keep the old access until `flush`.
+pub fn protect(process: CapSlot, vaddr: u64, count: u64, rights: Rights, lazy: bool) -> Result<()> {
+    check(syscall5(Syscall::MemProtect, process as u64, vaddr, count, rights.bits() as u64, lazy as u64)).map(|_| ())
+}
+
+/// Make every lazy `protect` and `unmap_lazy` of `process` take effect on every CPU.
+pub fn flush(process: CapSlot) -> Result<()> {
+    check(syscall1(Syscall::MemFlush, process as u64)).map(|_| ())
+}
+
+/// Unmap without waiting for other CPUs to drop the pages from their TLBs: for a range
+/// this process will not touch again before it is mapped anew (the kernel flushes before
+/// that). The frames are released in batches.
+pub fn unmap_lazy(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
+    check(syscall4(Syscall::MemUnmap, process as u64, vaddr, count, 1)).map(|_| ())
+}
+
 /// (physical address, frame count) of a Frame/DeviceMemory capability.
 pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     let (r, count) = syscall1_2(Syscall::MemInfo, frame as u64);
@@ -71,6 +89,13 @@ pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
 /// Frames still available in this process's memory pool.
 pub fn pool_remaining() -> Result<u64> {
     check(syscall1(Syscall::PoolInfo, slots::MEMORY_POOL as u64))
+}
+
+/// (remaining pages, original budget pages). Older callers still use PoolInfo's
+/// first return word; the second word lets personalities report a real budget.
+pub fn pool_info() -> Result<(u64, u64)> {
+    let (remaining, limit) = syscall1_2(Syscall::PoolInfo, slots::MEMORY_POOL as u64);
+    check(remaining).map(|remaining| (remaining, limit))
 }
 
 /// Wrap an MMIO range (e.g. a PCI BAR) as a DeviceMemory capability. Needs IRQ_CONTROL.
@@ -113,8 +138,10 @@ pub mod heap {
 
     /// Start of the heap range (below the stacks and IPC pages, above program images).
     const HEAP_BASE: u64 = 0x0000_2000_0000_0000;
-    /// Maximum heap per process.
-    const HEAP_MAX: u64 = 256 << 20;
+    /// Maximum heap per process (a reservation of address space; frames come as it
+    /// grows). linuxd holds the file systems and images of every Linux process on the
+    /// node, so this is generous.
+    const HEAP_MAX: u64 = 2 << 30;
     const CHUNK: u64 = 256 << 10;
 
     struct State {
@@ -137,10 +164,24 @@ pub mod heap {
             return false;
         }
         let pages = want / PAGE_SIZE;
-        let Ok(frame) = super::alloc_frames(pages) else { return false };
         let va = HEAP_BASE + st.mapped;
-        if super::map_into(0, frame, va, Rights::RW, 0, pages).is_err() {
-            return false;
+        // The heap needs the chunk contiguous in its own address space only: when one
+        // physical run of that size is not to be had (free memory fragments as processes
+        // come and go), map it from smaller runs, down to single frames.
+        let mut done = 0u64;
+        let mut run = pages;
+        while done < pages {
+            let n = (pages - done).min(run);
+            match super::alloc_frames(n) {
+                Ok(frame) => {
+                    if super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n).is_err() {
+                        return false;
+                    }
+                    done += n;
+                }
+                Err(_) if run > 1 => run /= 2,
+                Err(_) => return false,
+            }
         }
         if st.mapped == 0 {
             // SAFETY: the range [va, va + want) was just mapped writable for us.

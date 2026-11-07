@@ -931,7 +931,7 @@ impl Server<'_> {
             s::SETATTR | s::DELATTR | s::RESTORE => self.writable(w0),
             s::GETATTR | s::ATTRS | s::HISTORY | s::DIGEST | s::VERIFY => self.see(w0),
             s::DELETE => self.shareable(w0),
-            s::CHUNKS | s::CHUNK_READ | s::SYNC_NEED | s::SYNC_CHUNK | s::SYNC_CHUNK_END | s::SYNC_LIST | s::SYNC_SET | s::TICK => self.machine_only(),
+            s::CHUNKS | s::CHUNK_READ | s::SYNC_NEED | s::SYNC_CHUNK | s::SYNC_CHUNK_END | s::SYNC_LIST | s::SYNC_SET | s::TICK | s::DURABLE => self.machine_only(),
             s::CLEAN | s::SNAPSHOT => self.admin_only(),
             s::FIND | s::LIST => self.may_scan(),
             _ => Ok(()),
@@ -1071,6 +1071,7 @@ impl Server<'_> {
                 self.settle(id, owner, old);
                 Ok(Out::default())
             }
+            s::DURABLE => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {

@@ -1,0 +1,12 @@
+# Development runtime probe, not the Frigate application.
+[program]
+name = "python-probe"
+abi = "linux"
+
+[[component]]
+name = "python-probe"
+binary = "python-probe"
+args = "-S -B /probe.py"
+rootfs = "python-probe-rootfs.tar"
+movable = false
+trace = false

@@ -51,6 +51,8 @@ pub enum Wait {
     Poll { deadline: Option<u64> },
     /// wait4: re-run when a child exits.
     Child,
+    /// A blocking POSIX record lock, with the original file kept alive.
+    FileLock { file: crate::file_locks::File, lock: crate::file_locks::Lock, _file: FdKind },
     /// pause / rt_sigsuspend: until a signal is delivered (`old_mask` is restored then).
     Suspend { old_mask: u64 },
     /// rt_sigtimedwait: until one of `set` is pending (written to `info` when non-zero).
@@ -77,12 +79,24 @@ pub struct LThread {
     /// Thread-directed signals not yet taken.
     pub pending: Vec<(u64, SigInfo)>,
     pub altstack: AltStack,
+    /// When the current wait began and when it was last reported as long (diagnostics).
+    pub parked_at: u64,
+    pub reported_at: u64,
+    /// The wait ends with a readiness change netd reports (it is on a socket, or a poll).
+    pub on_net: bool,
+    /// The last eight syscall numbers (newest last), for the two-minute summary.
+    pub recent: [u16; 8],
+    pub recent_n: u32,
 }
 
 impl LThread {
     pub fn new(index: u32, tid: u32, cap: CapSlot, sigmask: u64) -> LThread {
-        LThread { index, tid, cap, clear_child_tid: 0, wait: None, regs: Regs::default(), in_syscall: false, sigmask, pending: Vec::new(), altstack: (0, 0, true) }
+        LThread { index, tid, cap, clear_child_tid: 0, wait: None, regs: Regs::default(), in_syscall: false, sigmask, pending: Vec::new(), altstack: (0, 0, true), parked_at: 0, reported_at: 0, on_net: false, recent: [0; 8], recent_n: 0 }
     }
+}
+
+impl Drop for LThread {
+    fn drop(&mut self) { crate::sys::futex_cancel(self.tid); }
 }
 
 /// How a syscall ends.
@@ -107,10 +121,14 @@ pub enum FdKind {
     Console,
     /// A file system node.
     Node(usize),
+    /// A named POSIX shared-memory object, confined to its principal's namespace.
+    Shm(Arc<crate::shm::Object>),
     /// A directory node (pos = next child index).
     Dir(usize),
     /// A socket handled by the network layer (index into `Task::sockets`).
     Socket(usize),
+    /// A named AF_UNIX socket; dup and fork share its open socket description.
+    Unix(Arc<crate::unix::Socket>),
     Epoll(usize),
     /// eventfd(2): a counter (index into `Task::eventfds`).
     EventFd(usize),
@@ -129,6 +147,7 @@ pub enum FdKind {
 /// An interval timer: when it next fires (uptime, microseconds) and its period (0 = once).
 #[derive(Clone, Copy, Default)]
 pub struct Timer {
+    pub realtime: bool,
     pub deadline: Option<u64>,
     pub interval: u64,
     /// timerfd: expirations not yet read.
@@ -141,6 +160,8 @@ pub type Child = (u32, u32);
 pub type Zombie = (u32, u32, i32);
 
 pub struct Task {
+    pub argv: Vec<String>,
+    pub started_us: u64,
     pub kpid: u64,
     pub pid: u32,
     /// Linux parent pid: 1 for programs started by `procd` and for orphans.
@@ -153,6 +174,8 @@ pub struct Task {
     /// The program's network (`netd` endpoint): its workload's own interface, or 0 for the
     /// node's address, outbound only (`net::netd_of`). Children inherit it.
     pub net: CapSlot,
+    /// A manifest-authorized GPU permit, bound lazily per process. Never a guest cap.
+    pub gpu: Option<crate::gpu::Access>,
     pub mm: Mm,
     pub vfs: Vfs,
     pub fds: Vec<Option<Fd>>,
@@ -183,7 +206,7 @@ pub struct Task {
     pub children: Vec<Child>,
     pub zombies: Vec<Zombie>,
     /// The executable image (`/proc/self/exe`; shared with forked children).
-    pub exe: Arc<Vec<u8>>,
+    pub exe: Arc<crate::bytes::Bytes>,
     /// The badge of the person (or the machine, 0) the program acts for in the store.
     pub owner: u64,
 }
@@ -222,6 +245,8 @@ impl Task {
 
     /// Release every capability we hold for this task.
     pub fn release(&mut self) {
+        crate::sys::release_file_locks(self.pid);
+        self.gpu = None;
         for t in &self.threads {
             let _ = cap::delete(t.cap);
         }

@@ -36,6 +36,12 @@ pub fn process_set_supervisor(process: CapSlot, endpoint: CapSlot) -> Result<()>
     check(syscall2(Syscall::ProcSetSupervisor, process as u64, endpoint as u64)).map(|_| ())
 }
 
+/// The supervisor for `process`'s threads while they run on CPU `cpu` (an endpoint that
+/// CPU owns keeps their syscalls on it); `process_set_supervisor` sets the fallback.
+pub fn process_set_supervisor_on(process: CapSlot, endpoint: CapSlot, cpu: u32) -> Result<()> {
+    check(syscall3(Syscall::ProcSetSupervisorOn, process as u64, endpoint as u64, cpu as u64)).map(|_| ())
+}
+
 /// The kernel's pid of `process` (foreign-ABI supervisor badges carry it).
 pub fn process_kernel_pid(process: CapSlot) -> Result<u64> {
     check(syscall2(Syscall::ProcGetInfo, process as u64, 1))

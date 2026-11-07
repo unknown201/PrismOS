@@ -7,28 +7,42 @@
 use alloc::string::String;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use prism_abi::{CapSlot, PAGE_SIZE, Rights};
 use prism_rt::{cap, mem};
 
 use crate::linux::*;
 
-pub const SLOT_SIZE: u64 = 0x0400_0000_0000;
+pub const SLOT_SIZE: u64 = 0x0100_0000_0000;
 /// Each task's memory is mirrored into linuxd at `MIRROR_BASE + slot * SLOT_SIZE`: above
 /// linuxd's own mappings (`mem::reserve_va` from 16 TiB, the heap at 32 TiB) and below the
 /// program-info and IPC pages near 128 TiB. (The mirrors used to start at 16 TiB, where
 /// frames linuxd maps for itself could land on slot 0's pages.)
 pub const MIRROR_BASE: u64 = 0x2100_0000_0000;
-pub const MAX_TASKS: usize = 23;
+pub const MAX_TASKS: usize = 64;
+/// The largest physically contiguous run an anonymous mapping asks for (pages): 2 MiB.
+const ANON_CHUNK: u64 = 512;
 const _: () = assert!(MIRROR_BASE + MAX_TASKS as u64 * SLOT_SIZE <= prism_abi::INIT_STACK_TOP - (1 << 30));
 /// Foreign addresses must stay below this.
 pub const USER_LIMIT: u64 = SLOT_SIZE;
-pub const STACK_TOP: u64 = 0x03FF_F000_0000;
-pub const STACK_SIZE: u64 = 2 << 20;
+pub const STACK_TOP: u64 = 0x00FF_F000_0000;
+/// The main thread's stack, backed eagerly (no growth on fault yet): Linux's default
+/// 8 MiB, so deep recursion in Python/YAML/pydantic does not fault where Linux would not.
+pub const STACK_SIZE: u64 = 8 << 20;
+/// What RLIMIT_STACK reports. glibc makes it the default thread stack size, and thread
+/// stacks are eagerly backed here too, so it stays below the main stack.
+pub const STACK_LIMIT: u64 = 2 << 20;
 /// Anonymous mappings grow down from here.
-pub const MMAP_TOP: u64 = 0x03FF_0000_0000;
+pub const MMAP_TOP: u64 = 0x00FF_0000_0000;
 
-struct FrameRef(CapSlot);
+#[derive(Debug)]
+struct FrameRef(CapSlot, u64);
+
+static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
+impl FrameRef {
+    fn new(cap: CapSlot) -> Self { Self(cap, NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)) }
+}
 
 impl Drop for FrameRef {
     fn drop(&mut self) {
@@ -40,9 +54,73 @@ pub struct Vma {
     pub start: u64,
     pub end: u64,
     pub prot: u32,
-    frame: Arc<FrameRef>,
+    frame: Option<Arc<FrameRef>>,
     /// Page offset into the frame object where this VMA begins.
     frame_off: u64,
+    shared: bool,
+    may_write: bool,
+    grows_down: bool,
+    /// Copy-on-write: the frame is (or was) shared with another address space after
+    /// `fork`, so the process maps it without write access whatever `prot` says. The
+    /// first write, by the process (a fault) or by linuxd (an output buffer), copies
+    /// this VMA's chunk into a frame of its own.
+    cow: bool,
+}
+
+/// Copy-on-write granularity: a write copies this much of a shared VMA, not all of it.
+const COW_CHUNK: u64 = 512 << 10;
+
+/// What the process maps a VMA with: never writable while it is copy-on-write.
+fn map_rights(v: &Vma) -> Rights {
+    rights_for(if v.cow { v.prot & !PROT_WRITE } else { v.prot })
+}
+
+/// Stable backing for a shared-memory extent. The object has a local mapping for
+/// read/write syscalls; process VMAs retain the frame even after unlink/close.
+#[derive(Debug)]
+pub struct SharedFrame {
+    frame: Arc<FrameRef>,
+    va: u64,
+    pub len: u64,
+}
+
+impl SharedFrame {
+    pub fn new(len: u64) -> Result<Self, i64> {
+        let len = len.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
+        if len == 0 { return Err(EINVAL); }
+        let frame = mem::alloc_frames(len / PAGE_SIZE).map_err(|_| ENOMEM)?;
+        let frame = Arc::new(FrameRef::new(frame));
+        let va = mem::reserve_va(len / PAGE_SIZE);
+        mem::map_into(0, frame.0, va, Rights::RW, 0, len / PAGE_SIZE).map_err(|_| ENOMEM)?;
+        // SAFETY: the newly allocated extent is mapped writable for its whole length.
+        unsafe { core::ptr::write_bytes(va as *mut u8, 0, len as usize); }
+        Ok(Self { frame, va, len })
+    }
+
+    pub fn mapped(&self) -> bool { Arc::strong_count(&self.frame) > 1 }
+    pub fn id(&self) -> u64 { self.frame.1 }
+
+    pub fn read(&self, offset: u64, out: &mut [u8]) {
+        assert!(offset <= self.len && out.len() as u64 <= self.len - offset);
+        // SAFETY: the backing's own mapping lives for self's lifetime.
+        unsafe { core::ptr::copy_nonoverlapping((self.va + offset) as *const u8, out.as_mut_ptr(), out.len()); }
+    }
+
+    pub fn write(&self, offset: u64, data: &[u8]) {
+        assert!(offset <= self.len && data.len() as u64 <= self.len - offset);
+        // SAFETY: the backing's own mapping lives for self's lifetime.
+        unsafe { core::ptr::copy_nonoverlapping(data.as_ptr(), (self.va + offset) as *mut u8, data.len()); }
+    }
+
+    pub fn zero(&self, offset: u64, len: u64) {
+        assert!(offset <= self.len && len <= self.len - offset);
+        // SAFETY: checked against the live writable extent above.
+        unsafe { core::ptr::write_bytes((self.va + offset) as *mut u8, 0, len as usize); }
+    }
+}
+
+impl Drop for SharedFrame {
+    fn drop(&mut self) { let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE); }
 }
 
 pub struct Mm {
@@ -55,7 +133,7 @@ pub struct Mm {
 }
 
 fn rights_for(prot: u32) -> Rights {
-    let mut r = Rights::READ; // PROT_NONE pages stay readable; good enough for guards
+    let mut r = Rights::READ;
     if prot & PROT_WRITE != 0 {
         r |= Rights::WRITE;
     }
@@ -108,6 +186,9 @@ impl Mm {
 
     /// Map fresh zeroed memory at `addr` (or a free place when `addr` is None).
     pub fn map_anon(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
+        let grows_down = prot & PROT_GROWSDOWN != 0;
+        let prot = prot & !PROT_GROWSDOWN;
         let len = page_up(len);
         if len == 0 {
             return Err(EINVAL);
@@ -122,20 +203,107 @@ impl Mm {
             }
             None => self.find_free(0, len).ok_or(ENOMEM)?,
         };
+        // Physical memory comes in runs of at most ANON_CHUNK pages, one VMA each: a
+        // single run for a whole mapping (an 80 MB ffmpeg image, a 30 MB frame buffer)
+        // is not to be had once memory has fragmented, and finding one scans the
+        // frame bitmap end to end.
+        let mut done = 0u64;
+        let mut chunk = ANON_CHUNK;
+        while done < len {
+            // Smaller runs when a big one is not to be had (free memory fragments as
+            // processes come and go); the size found is kept for the next piece.
+            let (frame, pages) = loop {
+                let pages = ((len - done) / PAGE_SIZE).min(chunk);
+                match mem::alloc_frames(pages) {
+                    Ok(f) => break (f, pages),
+                    Err(_) if chunk > 1 => chunk /= 2,
+                    Err(_) => {
+                        self.unmap(start, done);
+                        prism_rt::dprintln!("linuxd: out of memory mapping {} pages ({} done), pool {:?}", len / PAGE_SIZE, done / PAGE_SIZE, mem::pool_remaining());
+                        return Err(ENOMEM);
+                    }
+                }
+            };
+            let piece = pages * PAGE_SIZE;
+            let at = start + done;
+            let fr = Arc::new(FrameRef::new(frame));
+            if mem::map_into(0, frame, self.mirror + at, Rights::RW, 0, pages).is_err() {
+                self.unmap(start, done);
+                return Err(ENOMEM);
+            }
+            // SAFETY: pages writable pages were just mapped at mirror + at.
+            unsafe { core::ptr::write_bytes((self.mirror + at) as *mut u8, 0, piece as usize) };
+            if prot != 0 && let Err(e) = mem::map_into(self.process, frame, at, rights_for(prot), 0, pages) {
+                let _ = mem::unmap_from(0, self.mirror + at, pages);
+                prism_rt::dprintln!("linuxd: map into process failed: {e:?}");
+                self.unmap(start, done);
+                return Err(ENOMEM);
+            }
+            let i = self.vmas.iter().position(|v| v.start > at).unwrap_or(self.vmas.len());
+            self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false });
+            done += piece;
+        }
+        Ok(start)
+    }
+
+    pub fn mark_shared(&mut self, start: u64, len: u64) {
+        for v in self.vmas.iter_mut().filter(|v| v.start >= start && v.end <= start + page_up(len)) { v.shared = true; }
+    }
+
+    pub fn has_shared(&self) -> bool { self.vmas.iter().any(|v| v.shared) }
+
+    pub fn has_reservations(&self) -> bool { self.vmas.iter().any(|v| v.frame.is_none()) }
+    pub fn shared_ids(&self, address: u64, length: u64) -> Vec<u64> {
+        let end = address.saturating_add(length);
+        self.vmas.iter().filter(|v| v.shared && v.start < end && v.end > address)
+            .filter_map(|v| v.frame.as_ref().map(|f| f.1)).collect()
+    }
+
+    /// A private PROT_NONE reservation consumes address space, not physical pages.
+    pub fn reserve_anon(&mut self, addr: Option<u64>, len: u64) -> Result<u64, i64> {
+        let start = self.shared_range(addr, len)?;
+        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false });
+        Ok(start)
+    }
+
+    pub fn futex_key(&self, addr: u64) -> Option<(u64, u64)> {
+        self.vmas.iter().find(|v| v.shared && addr >= v.start && addr.checked_add(4).is_some_and(|end| end <= v.end))
+            .and_then(|v| v.frame.as_ref().map(|f| (f.1, v.frame_off * PAGE_SIZE + addr - v.start)))
+    }
+
+    /// Reserve a range without allocating private frames; the caller populates it
+    /// with shared extents while the task table is locked.
+    pub fn shared_range(&mut self, addr: Option<u64>, len: u64) -> Result<u64, i64> {
+        let len = len.checked_add(PAGE_SIZE - 1).ok_or(EINVAL)? & !(PAGE_SIZE - 1);
+        if len == 0 { return Err(EINVAL); }
+        match addr {
+            Some(a) if a.is_multiple_of(PAGE_SIZE) && a.checked_add(len).is_some_and(|end| end <= USER_LIMIT) => { self.unmap(a, len); Ok(a) }
+            Some(_) => Err(EINVAL),
+            None => self.find_free(0, len).ok_or(ENOMEM),
+        }
+    }
+
+    pub fn map_shared(&mut self, start: u64, backing: &SharedFrame, offset: u64, len: u64, prot: u32) -> Result<(), i64> {
+        if !start.is_multiple_of(PAGE_SIZE) || !offset.is_multiple_of(PAGE_SIZE) || !len.is_multiple_of(PAGE_SIZE)
+            || offset.checked_add(len).is_none_or(|end| end > backing.len)
+            || start.checked_add(len).is_none_or(|end| end > USER_LIMIT) || self.overlaps(start, start + len) { return Err(EINVAL); }
         let pages = len / PAGE_SIZE;
-        let frame = mem::alloc_frames(pages).map_err(|_| ENOMEM)?;
-        let fr = Arc::new(FrameRef(frame));
-        mem::map_into(0, frame, self.mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
-        // SAFETY: pages writable pages were just mapped at mirror + start.
-        unsafe { core::ptr::write_bytes((self.mirror + start) as *mut u8, 0, len as usize) };
-        if let Err(e) = mem::map_into(self.process, frame, start, rights_for(prot), 0, pages) {
+        mem::map_into(0, backing.frame.0, self.mirror + start, Rights::RW, offset / PAGE_SIZE, pages).map_err(|_| ENOMEM)?;
+        if prot != 0 && mem::map_into(self.process, backing.frame.0, start, rights_for(prot), offset / PAGE_SIZE, pages).is_err() {
             let _ = mem::unmap_from(0, self.mirror + start, pages);
-            prism_rt::dprintln!("linuxd: map into process failed: {e:?}");
             return Err(ENOMEM);
         }
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: fr, frame_off: 0 });
-        Ok(start)
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false });
+        Ok(())
+    }
+
+    pub fn map_readonly_file(&mut self, start: u64, backing: &SharedFrame, offset: u64, len: u64, prot: u32) -> Result<(), i64> {
+        if prot & PROT_WRITE != 0 { return Err(EACCES); }
+        self.map_shared(start, backing, offset, len, prot)?;
+        for v in self.vmas.iter_mut().filter(|v| v.start >= start && v.end <= start + len) { v.may_write = false; }
+        Ok(())
     }
 
     /// Split VMAs so that `addr` is a boundary.
@@ -148,6 +316,10 @@ impl Mm {
                 prot: v.prot,
                 frame: v.frame.clone(),
                 frame_off: v.frame_off + (addr - v.start) / PAGE_SIZE,
+                shared: v.shared,
+                may_write: v.may_write,
+                grows_down: v.grows_down,
+                cow: v.cow,
             };
             v.end = addr;
             self.vmas.insert(i + 1, tail);
@@ -163,8 +335,11 @@ impl Mm {
             let v = &self.vmas[i];
             if v.start >= start && v.end <= end {
                 let pages = (v.end - v.start) / PAGE_SIZE;
-                let _ = mem::unmap_from(self.process, v.start, pages);
-                let _ = mem::unmap_from(0, self.mirror + v.start, pages);
+                if v.frame.is_some() {
+                    if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+                    // The mirror is ours alone and never read once the range is gone.
+                    let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
+                }
                 self.vmas.remove(i);
             } else {
                 i += 1;
@@ -173,7 +348,25 @@ impl Mm {
     }
 
     pub fn protect(&mut self, addr: u64, len: u64, prot: u32) -> Result<(), i64> {
-        let (start, end) = (page_down(addr), page_up(addr + len));
+        if !addr.is_multiple_of(PAGE_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
+        if len == 0 { return Ok(()); }
+        let end = page_up(addr.checked_add(len).filter(|end| *end <= USER_LIMIT).ok_or(ENOMEM)?);
+        let start = if prot & PROT_GROWSDOWN != 0 {
+            let v = self.vmas.iter().find(|v| v.start <= addr && addr < v.end).ok_or(ENOMEM)?;
+            if !v.grows_down { return Err(EINVAL); }
+            v.start
+        } else { addr };
+        let prot = prot & !PROT_GROWSDOWN;
+        // Reservations count as mapped ranges here, even before they have backing.
+        let mut covered = start;
+        for v in &self.vmas {
+            if v.end <= covered { continue; }
+            if v.start > covered { break; }
+            covered = v.end;
+            if covered >= end { break; }
+        }
+        if covered < end { return Err(ENOMEM); }
+        if prot & PROT_WRITE != 0 && self.vmas.iter().any(|v| v.start < end && v.end > start && !v.may_write) { return Err(EACCES); }
         self.split_at(start);
         self.split_at(end);
         for v in self.vmas.iter_mut().filter(|v| v.start >= start && v.end <= end) {
@@ -181,8 +374,26 @@ impl Mm {
                 continue;
             }
             let pages = (v.end - v.start) / PAGE_SIZE;
-            let _ = mem::unmap_from(self.process, v.start, pages);
-            mem::map_into(self.process, v.frame.0, v.start, rights_for(prot), v.frame_off, pages).map_err(|_| ENOMEM)?;
+            if v.frame.is_none() {
+                let frame = Arc::new(FrameRef::new(mem::alloc_frames(pages).map_err(|_| ENOMEM)?));
+                mem::map_into(0, frame.0, self.mirror + v.start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+                // SAFETY: the complete newly allocated extent is writable in the mirror.
+                unsafe { core::ptr::write_bytes((self.mirror + v.start) as *mut u8, 0, (pages * PAGE_SIZE) as usize); }
+                if mem::map_into(self.process, frame.0, v.start, rights_for(prot), 0, pages).is_err() {
+                    let _ = mem::unmap_from(0, self.mirror + v.start, pages);
+                    return Err(ENOMEM);
+                }
+                v.frame = Some(frame);
+                v.frame_off = 0;
+            } else if let Some(frame) = &v.frame {
+                if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+                let rights = rights_for(if v.cow { prot & !PROT_WRITE } else { prot });
+                if prot != 0 && mem::map_into(self.process, frame.0, v.start, rights, v.frame_off, pages).is_err() {
+                    // Leave a consistent inaccessible VMA if remapping fails.
+                    v.prot = 0;
+                    return Err(ENOMEM);
+                }
+            }
             v.prot = prot;
         }
         Ok(())
@@ -190,6 +401,10 @@ impl Mm {
 
     /// Is [addr, addr+len) entirely mapped?
     pub fn check(&self, addr: u64, len: u64) -> bool {
+        self.check_range(addr, len, false)
+    }
+
+    fn check_range(&self, addr: u64, len: u64, internal: bool) -> bool {
         if len == 0 {
             return addr < USER_LIMIT;
         }
@@ -202,7 +417,7 @@ impl Mm {
             if v.end <= at {
                 continue;
             }
-            if v.start > at {
+            if v.start > at || v.frame.is_none() || (!internal && v.prot == 0) {
                 return false;
             }
             at = v.end;
@@ -214,12 +429,37 @@ impl Mm {
     }
 
     /// A user range as a slice in the mirror.
-    pub fn slice(&self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+    pub fn slice(&self, addr: u64, len: u64) -> Result<&'static [u8], i64> {
         if !self.check(addr, len) {
             return Err(EFAULT);
         }
         // SAFETY: the whole range is mapped in the mirror (checked above); the foreign
         // process shares the memory, which is the point.
+        Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
+    }
+
+    /// A guest syscall destination must be writable, not merely present. Writing through
+    /// the mirror into a copy-on-write chunk would reach the other sharers, so those
+    /// chunks are copied first.
+    pub fn output_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+        if !self.check(addr, len) || self.vmas.iter().any(|v| v.start < addr + len && v.end > addr && v.prot & PROT_WRITE == 0) { return Err(EFAULT); }
+        self.break_cow_range(addr, len)?;
+        // SAFETY: coverage and write permission were checked across the whole range.
+        Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
+    }
+
+    /// Read backed pages internally, including pages protected from the guest.
+    pub fn mapping_bytes(&self, addr: u64, len: u64) -> Result<&'static [u8], i64> {
+        if !self.check_range(addr, len, true) { return Err(EFAULT); }
+        // SAFETY: every byte has live backing mapped in this task's mirror.
+        Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
+    }
+
+    /// Access backed pages internally, including pages protected from the guest.
+    pub fn mapping_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
+        if !self.check_range(addr, len, true) { return Err(EFAULT); }
+        self.break_cow_range(addr, len)?;
+        // SAFETY: every byte has live backing mapped in this task's mirror.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
     }
 
@@ -228,19 +468,106 @@ impl Mm {
         Ok(u64::from_le_bytes(s[..8].try_into().unwrap()))
     }
 
-    pub fn write_u64(&self, addr: u64, v: u64) -> Result<(), i64> {
-        self.slice(addr, 8)?.copy_from_slice(&v.to_le_bytes());
+    pub fn write_u64(&mut self, addr: u64, v: u64) -> Result<(), i64> {
+        self.output_slice(addr, 8)?.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
 
-    pub fn write_u32(&self, addr: u64, v: u32) -> Result<(), i64> {
-        self.slice(addr, 4)?.copy_from_slice(&v.to_le_bytes());
+    pub fn write_u32(&mut self, addr: u64, v: u32) -> Result<(), i64> {
+        self.output_slice(addr, 4)?.copy_from_slice(&v.to_le_bytes());
         Ok(())
     }
 
-    pub fn write_bytes(&self, addr: u64, b: &[u8]) -> Result<(), i64> {
-        self.slice(addr, b.len() as u64)?.copy_from_slice(b);
+    pub fn write_bytes(&mut self, addr: u64, b: &[u8]) -> Result<(), i64> {
+        self.output_slice(addr, b.len() as u64)?.copy_from_slice(b);
         Ok(())
+    }
+
+    /// Does the current mapping allow this access? True after another thread's fault or
+    /// fork remapped the page between a thread's fault and its handling: the instruction
+    /// just runs again.
+    pub fn permits(&self, addr: u64, write: bool) -> bool {
+        self.vmas.iter().any(|v| v.start <= addr && addr < v.end && v.frame.is_some() && v.prot & PROT_READ != 0
+            && (!write || (v.prot & PROT_WRITE != 0 && !v.cow)))
+    }
+
+    /// Any copy-on-write VMA left (its frames are shared with another address space)?
+    pub fn has_cow(&self) -> bool { self.vmas.iter().any(|v| v.cow) }
+
+    /// Give every copy-on-write chunk in [addr, addr+len) a frame of its own.
+    fn break_cow_range(&mut self, addr: u64, len: u64) -> Result<(), i64> {
+        let end = page_up(addr.saturating_add(len.max(1)));
+        if !self.vmas.iter().any(|v| v.cow && v.start < end && v.end > addr) { return Ok(()); }
+        let mut at = page_down(addr);
+        while at < end {
+            match self.vmas.iter().find(|v| v.start <= at && at < v.end) {
+                Some(v) if v.cow => {
+                    let chunk_end = ((at / COW_CHUNK + 1) * COW_CHUNK).min(v.end);
+                    self.break_cow(at)?;
+                    at = chunk_end;
+                }
+                Some(v) => at = v.end,
+                None => return Err(EFAULT),
+            }
+        }
+        Ok(())
+    }
+
+    /// A write to copy-on-write `addr` (a fault, or linuxd about to write there): the chunk
+    /// around it gets a frame of its own, or write access back when nobody else holds the
+    /// frame any more. Ok(false): the address is not copy-on-write.
+    pub fn break_cow(&mut self, addr: u64) -> Result<bool, i64> {
+        let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end && v.cow) else { return Ok(false) };
+        let (vstart, vend) = (self.vmas[i].start, self.vmas[i].end);
+        // The last holder needs no copy; otherwise the chunk's frame comes first, and a
+        // smaller chunk when a run of that size is not to be had (fragmented memory).
+        let last = self.vmas[i].frame.as_ref().is_some_and(|f| Arc::strong_count(f) == 1);
+        let mut chunk = COW_CHUNK;
+        let (start, end, frame) = loop {
+            let start = vstart.max(addr / chunk * chunk);
+            let end = vend.min((addr / chunk + 1) * chunk);
+            if last {
+                break (start, end, None);
+            }
+            match mem::alloc_frames((end - start) / PAGE_SIZE) {
+                Ok(f) => break (start, end, Some(f)),
+                Err(_) if chunk > PAGE_SIZE => chunk /= 2,
+                Err(_) => return Err(ENOMEM),
+            }
+        };
+        self.split_at(start);
+        self.split_at(end);
+        let i = self.vmas.iter().position(|v| v.start == start && v.end == end).ok_or(EFAULT)?;
+        let (mirror, process) = (self.mirror, self.process);
+        let v = &mut self.vmas[i];
+        let pages = (end - start) / PAGE_SIZE;
+        let old = v.frame.clone().ok_or(EFAULT)?;
+        let Some(frame) = frame else {
+            // The last holder: no copy, just the write access the VMA's protection grants.
+            if v.prot != 0 {
+                let _ = mem::unmap_from(process, start, pages);
+                mem::map_into(process, old.0, start, rights_for(v.prot), v.frame_off, pages).map_err(|_| ENOMEM)?;
+            }
+            v.cow = false;
+            return Ok(true);
+        };
+        let fr = Arc::new(FrameRef::new(frame));
+        let tmp = mem::reserve_va(pages);
+        mem::map_into(0, frame, tmp, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+        // SAFETY: the shared chunk is mapped read-write in the mirror and the fresh frame at
+        // tmp for `pages` pages; the ranges do not overlap.
+        unsafe { core::ptr::copy_nonoverlapping((mirror + start) as *const u8, tmp as *mut u8, (end - start) as usize) };
+        let _ = mem::unmap_from(0, tmp, pages);
+        let _ = mem::unmap_from(0, mirror + start, pages);
+        mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+        if v.prot != 0 {
+            let _ = mem::unmap_from(process, start, pages);
+            mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
+        }
+        v.frame = Some(fr);
+        v.frame_off = 0;
+        v.cow = false;
+        Ok(true)
     }
 
     /// A NUL-terminated user string (at most 4096 bytes).
@@ -285,22 +612,55 @@ impl Mm {
 
     /// A copy of this address space for a forked child in `slot`/`process`: every mapping
     /// gets fresh frames holding the same bytes, with the same protection.
-    pub fn fork(&self, slot: usize, process: CapSlot) -> Result<Mm, i64> {
+    pub fn fork(&mut self, slot: usize, process: CapSlot) -> Result<Mm, i64> {
+        let (vma_count, mapped) = (self.vmas.len(), self.mapped_pages());
+        let failure = |stage: &str, v: &Vma, error: prism_abi::Error| {
+            prism_rt::dprintln!("linuxd: fork {stage}: {error:?}, region {:#x}..{:#x}, prot {}, {vma_count} VMAs, {mapped} mapped pages, pool {:?}", v.start, v.end, v.prot, mem::pool_remaining());
+            ENOMEM
+        };
         let mut m = Mm::new(slot, process);
         m.brk_start = self.brk_start;
         m.brk = self.brk;
         m.mmap_cursor = self.mmap_cursor;
-        for v in &self.vmas {
+        let parent = self.process;
+        // Writable private mappings lose write access in place; one TLB shootdown at the
+        // end covers them all (one per mapping made fork 30 ms for a Python process).
+        let mut downgraded = false;
+        for v in self.vmas.iter_mut() {
             let len = v.end - v.start;
             let pages = len / PAGE_SIZE;
-            let frame = mem::alloc_frames(pages).map_err(|_| ENOMEM)?;
-            let fr = Arc::new(FrameRef(frame));
-            mem::map_into(0, frame, m.mirror + v.start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
-            // SAFETY: both ranges are mapped in our mirrors (the parent's for the life of
-            // this call, the child's just now) and do not overlap.
-            unsafe { core::ptr::copy_nonoverlapping((self.mirror + v.start) as *const u8, (m.mirror + v.start) as *mut u8, len as usize) };
-            mem::map_into(process, frame, v.start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
-            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: fr, frame_off: 0 });
+            let Some(parent_frame) = v.frame.clone() else {
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: 0, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false });
+                continue;
+            };
+            if v.shared {
+                mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("shared mirror", v, e))?;
+                if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot), v.frame_off, pages) {
+                    let _ = mem::unmap_from(0, m.mirror + v.start, pages);
+                    return Err(failure("shared child", v, e));
+                }
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false });
+                continue;
+            }
+            // Private memory is shared copy-on-write: both sides map the parent's frame
+            // without write access; the first write to a chunk copies it (`break_cow`).
+            // Python's multiprocessing forks a large process many times; copying every
+            // page up front ran a Frigate node out of memory.
+            if !v.cow && v.prot & PROT_WRITE != 0 {
+                mem::protect(parent, v.start, pages, rights_for(v.prot & !PROT_WRITE), true).map_err(|e| failure("parent read-only", v, e))?;
+                downgraded = true;
+            }
+            v.cow = true;
+            mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e))?;
+            if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages) {
+                let _ = mem::unmap_from(0, m.mirror + v.start, pages);
+                return Err(failure("child", v, e));
+            }
+            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true });
+        }
+        if downgraded {
+            crate::wake::phase("fork: flushing the parent's TLBs");
+            let _ = mem::flush(parent);
         }
         Ok(m)
     }
@@ -308,10 +668,13 @@ impl Mm {
     /// Drop every mapping (`execve`).
     pub fn clear(&mut self) {
         for v in self.vmas.drain(..) {
+            if v.frame.is_none() { continue; }
             let pages = (v.end - v.start) / PAGE_SIZE;
-            let _ = mem::unmap_from(self.process, v.start, pages);
-            let _ = mem::unmap_from(0, self.mirror + v.start, pages);
+            if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+            let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
         }
+        // One shootdown for the whole mirror, and its frames go back now.
+        let _ = mem::flush(0);
         self.brk_start = 0;
         self.brk = 0;
         self.mmap_cursor = MMAP_TOP;
@@ -319,7 +682,7 @@ impl Mm {
 
     /// Its mappings as (start, end, prot), for a move to another node.
     pub fn regions(&self) -> Vec<(u64, u64, u32)> {
-        self.vmas.iter().map(|v| (v.start, v.end, v.prot)).collect()
+        self.vmas.iter().map(|v| (v.start, v.end, v.prot | if v.grows_down { PROT_GROWSDOWN } else { 0 })).collect()
     }
 
     /// (brk start, brk, mmap cursor).
@@ -333,8 +696,15 @@ impl Mm {
         self.mmap_cursor = mmap_cursor;
     }
 
+    /// Pages whose frames belong to this address space alone (not shared, not copy-on-write
+    /// with a relative): the process's own memory cost.
+    pub fn private_pages(&self) -> u64 {
+        self.vmas.iter().filter(|v| !v.shared && !v.cow && v.frame.as_ref().is_some_and(|f| Arc::strong_count(f) == 1))
+            .map(|v| (v.end - v.start) / PAGE_SIZE).sum()
+    }
+
     pub fn mapped_pages(&self) -> u64 {
-        self.vmas.iter().map(|v| (v.end - v.start) / PAGE_SIZE).sum()
+        self.vmas.iter().filter(|v| v.frame.is_some()).map(|v| (v.end - v.start) / PAGE_SIZE).sum()
     }
 }
 
@@ -342,8 +712,10 @@ impl Drop for Mm {
     fn drop(&mut self) {
         // The foreign process is gone or going; release our mirror and the frames.
         for v in &self.vmas {
-            let _ = mem::unmap_from(0, self.mirror + v.start, (v.end - v.start) / PAGE_SIZE);
+            if v.frame.is_none() { continue; }
+            let _ = mem::unmap_lazy(0, self.mirror + v.start, (v.end - v.start) / PAGE_SIZE);
         }
+        let _ = mem::flush(0);
         self.vmas.clear();
     }
 }

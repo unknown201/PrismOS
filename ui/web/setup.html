@@ -53,8 +53,9 @@
     <h2>This node</h2>
     <p class="muted" id="node-state"></p>
     <div id="n-install" hidden>
-      <p>This disk holds no PrismOS (<span id="disk-size"></span>). Installing writes a partition table, the boot partition and an empty store to it: <b>everything on the disk is lost</b>. The node keeps running from this boot medium; afterwards it boots from the disk.</p>
-      <div class="row"><button id="b-install">Install to this disk</button></div>
+      <p>Target disk: <span id="disk-size"></span> (the virtio disk). Setup keeps the configuration in memory. Installation replaces the disk with an EFI boot partition, a 256 MiB metadata partition and a data partition using the remaining space.</p>
+      <label><input type="checkbox" id="erase"> Erase this disk and install PrismOS. All existing data on it will be lost.</label>
+      <div class="row"><button id="b-install">Partition, format and install</button></div>
     </div>
     <div id="n-blank" hidden>
       <p><b>A new cluster</b>: the node makes the cluster's key (its randomness and this browser's) and shows it once as the <b>join key</b>. Then the cluster gets its name, certificate and admin.</p>
@@ -160,6 +161,7 @@ $("b-passkey").onclick = () => {
     .then((r) => r.text().then((t) => say(r.ok, t.trim())))
     .catch((e) => say(false, typeof e === "string" ? e : (e && e.name === "NotAllowedError" ? "cancelled" : (e && e.message) || "failed")));
 };
+let liveSetup = false;
 const named = () => step("check", "", "o-code").then(() => { open("s-name"); open("s-cert"); terms(); });
 // A node in setup mode (no cluster secret yet) says where it stands; the cluster's own
 // interface does not know the step and goes straight to the name.
@@ -174,16 +176,22 @@ function node() {
     for (const id of ["n-install", "n-blank", "n-locked"]) $(id).hidden = true;
     const say = { blank: "Its disk is ready and empty: create a cluster, or join one.", locked: "Its store is locked.", nodisk: "It runs from its boot medium.", ready: "It is set up." };
     $("node-state").textContent = say[state[1]] || t.trim();
-    if (state[1] === "nodisk") {
+    if (state[1] === "live" || state[1] === "nodisk") {
+      liveSetup = state[1] === "live";
+      $("node-state").textContent = "Live setup: configuration stays in memory until you install it to disk.";
       $("disk-size").textContent = +state[2] ? (state[2] / 2097152).toFixed(1) + " GiB" : "no disk found";
-      $("n-install").hidden = !+state[2];
+      $("n-install").hidden = false;
+      $("b-install").hidden = true;
     }
-    if (state[1] === "blank") $("n-blank").hidden = false;
+    if (state[1] === "blank" || state[1] === "live") $("n-blank").hidden = false;
     if (state[1] === "locked") $("n-locked").hidden = false;
   }));
 }
 $("b-code").onclick = () => node().catch(() => {});
-$("b-install").onclick = () => step("install", "", "o-node").then(node).catch(() => {});
+$("b-install").onclick = () => {
+  if (!$("erase").checked) { $("o-node").textContent = "Confirm erasing the target disk first."; return; }
+  step("install", "erase", "o-node").then(() => { liveSetup = false; $("n-install").hidden = true; }).catch(() => {});
+};
 $("b-create").onclick = () => {
   const r = crypto.getRandomValues(new Uint8Array(32));
   step("create", Array.from(r, (b) => b.toString(16).padStart(2, "0")).join(""), "o-node").then((t) => {
@@ -202,7 +210,7 @@ $("b-create").onclick = () => {
     };
   }).catch(() => {});
 };
-$("b-join").onclick = () => step("join", $("join-key").value.trim(), "o-node").then(() => { $("n-blank").hidden = true; }).catch(() => {});
+$("b-join").onclick = () => step("join", $("join-key").value.trim(), "o-node").then(() => { $("n-blank").hidden = true; if (liveSetup) $("b-install").hidden = false; }).catch(() => {});
 $("b-unlock").onclick = () => step("unlock", $("unlock-key").value.trim(), "o-node").then(() => { $("n-locked").hidden = true; }).catch(() => {});
 $("b-name").onclick = () => step("name", $("name").value.trim(), "o-name").catch(() => {});
 const read = (f) => (f ? f.text() : Promise.resolve(""));
@@ -245,7 +253,10 @@ $("b-acme").onclick = () => read($("f-ca").files[0]).then((ca) => {
   return step("acme", body, "o-cert");
 }).then(() => { if (!polling) polling = setInterval(poll, 2000); }).catch(() => {});
 $("b-continue").onclick = () => fetch("/setup/acme-continue", { method: "POST", body: $("code").value.trim() + "\n" }).then(() => { $("txt-row").hidden = true; });
-$("b-finish").onclick = () => step("finish", "", "o-finish").then((t) => {
+$("b-finish").onclick = () => {
+  if (liveSetup && !$("erase").checked) { $("o-finish").textContent = "Confirm erasing the target disk in This node before finishing."; return; }
+  $("b-finish").disabled = true;
+  step("finish", liveSetup ? "erase" : "", "o-finish").then((t) => {
   const [invite, name, addr] = t.trim().split("\n");
   const signin = name.endsWith(".local") ? name : "auth." + name;
   const link = "https://" + signin + "/#invite=" + invite;
@@ -253,7 +264,7 @@ $("b-finish").onclick = () => step("finish", "", "o-finish").then((t) => {
   out.className = "out ok";
   out.textContent = "";
   const lines = [
-    "Setup done. Next:",
+    liveSetup ? "Installed with your configuration. Remove the ISO before rebooting." : "Setup done. Next:",
     "1. Point " + signin + " and " + (name.endsWith(".local") ? name.slice(0,-6)+"-admin.local" : "admin."+name) + " at the gate's address (" + (addr || location.hostname) + ") in your DNS" + (name.endsWith(".local") ? " (or a hosts file)" : "") + ".",
   ];
   if (mode === "acme") lines.push("The cluster renews the certificate by itself (Cloudflare) or asks you again (by hand).");
@@ -264,7 +275,8 @@ $("b-finish").onclick = () => step("finish", "", "o-finish").then((t) => {
   a.href = link;
   a.textContent = link;
   out.append(a);
-}).catch(() => {});
+}).catch(() => {}).finally(() => { $("b-finish").disabled = false; });
+};
 </script>
 </body>
 </html>

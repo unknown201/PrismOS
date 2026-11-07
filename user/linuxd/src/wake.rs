@@ -1,0 +1,234 @@
+//! Targeted wake-ups.
+//!
+//! A parked Linux thread waits for one thing: a pipe or socket pair, a futex word, a child,
+//! a signal, the network, or a deadline. Whoever changes that thing names the task to look
+//! at again (`kick_task`), and the event thread looks at those tasks only. A change made
+//! by the task being handled (a thread waking a sibling through a futex or a pipe) is
+//! looked at before its syscall is answered, on the CPU that made it, without the event
+//! thread at all (`take_self`). A pass over every task once a second is the safety net for
+//! a wake-up nobody named, and the moment processes killed from outside are noticed.
+//!
+//! The previous design re-ran every parked syscall of every process on every kick, so a
+//! byte through a pipe cost a pass over hundreds of threads, most of them network polls
+//! that ask `netd`; with Frigate's four hundred threads the event thread never caught up
+//! and the serve threads spent their time yielding to it.
+
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use spin::Mutex;
+
+const MAX_THREADS: usize = prism_abi::MAX_THREADS_PER_PROCESS as usize;
+
+/// The task each of our threads is handling (by thread index), 0 for none, and since when.
+static CURRENT: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+static SINCE: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+/// The syscall each thread handles (for the same diagnostics).
+static DOING: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+
+pub fn doing(nr: u64) {
+    DOING[me()].store(nr, Ordering::Relaxed);
+}
+
+/// A step within a long request (for the same diagnostics): a static string's address.
+static PHASE: [core::sync::atomic::AtomicUsize; MAX_THREADS] = [const { core::sync::atomic::AtomicUsize::new(0) }; MAX_THREADS];
+
+pub fn phase(step: &'static str) {
+    PHASE[me()].store(step as *const str as *const u8 as usize | (step.len() << 48), Ordering::Relaxed);
+}
+
+fn phase_of(i: usize) -> &'static str {
+    let v = PHASE[i].load(Ordering::Relaxed);
+    if v == 0 {
+        return "";
+    }
+    let (ptr, len) = ((v & ((1 << 48) - 1)) as *const u8, v >> 48);
+    // SAFETY: stored by `phase` from a static string's pointer and length.
+    unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
+}
+/// Set when the task a thread handles was kicked by that thread's own work.
+static SELF_KICK: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
+/// Tasks named for the event thread.
+static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Every task (a kick without a target).
+static ALL: AtomicBool = AtomicBool::new(false);
+/// Deadlines noted since the event thread last looked, and the one it is armed for.
+static DEADLINES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+static ARMED: AtomicU64 = AtomicU64::new(u64::MAX);
+/// Tasks with a thread parked on the network.
+static NET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// Counts for the periodic summary: self kicks, named kicks, kicks of every task, full
+/// passes, network passes.
+pub static STATS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+fn me() -> usize {
+    (prism_rt::thread_block().thread_index as usize).min(MAX_THREADS - 1)
+}
+
+/// This thread now handles task `kpid`.
+pub fn enter(kpid: u64) {
+    let i = me();
+    CURRENT[i].store(kpid, Ordering::Relaxed);
+    SINCE[i].store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
+    DOING[i].store(u64::MAX, Ordering::Relaxed);
+    PHASE[i].store(0, Ordering::Relaxed);
+    SELF_KICK[i].store(false, Ordering::Relaxed);
+}
+
+/// One line per thread of ours that is handling a task: "thread i: task K for N ms".
+pub fn where_are_we(now: u64) -> alloc::string::String {
+    let mut s = alloc::string::String::new();
+    for i in 0..MAX_THREADS {
+        let k = CURRENT[i].load(Ordering::Relaxed);
+        if k != 0 {
+            let nr = DOING[i].load(Ordering::Relaxed);
+            let what = if nr == u64::MAX { "a request" } else { crate::linux::name(nr) };
+            let _ = core::fmt::Write::write_fmt(&mut s, format_args!("linuxd thread {i}: task {} in {what} ({}) for {} ms\n", if k == u64::MAX { alloc::string::String::from("(event thread)") } else { alloc::format!("{k}") }, phase_of(i), now.saturating_sub(SINCE[i].load(Ordering::Relaxed)) / 1000));
+        }
+    }
+    s
+}
+
+pub fn leave() {
+    let i = me();
+    CURRENT[i].store(0, Ordering::Relaxed);
+    SELF_KICK[i].store(false, Ordering::Relaxed);
+}
+
+/// The task this thread handles (0 outside a request).
+pub fn current() -> u64 {
+    CURRENT[me()].load(Ordering::Relaxed)
+}
+
+fn signal() {
+    let _ = prism_rt::ipc::signal(crate::event_ntf(), crate::BIT_KICK);
+}
+
+/// Something task `kpid` may be waiting for changed.
+pub fn kick_task(kpid: u64) {
+    if kpid == 0 {
+        return;
+    }
+    if kpid == current() {
+        STATS[0].fetch_add(1, Ordering::Relaxed);
+        SELF_KICK[me()].store(true, Ordering::Relaxed);
+        return;
+    }
+    STATS[1].fetch_add(1, Ordering::Relaxed);
+    {
+        let mut p = PENDING.lock();
+        if !p.contains(&kpid) {
+            p.push(kpid);
+        }
+    }
+    signal();
+}
+
+pub fn kick_tasks(list: Vec<u64>) {
+    for k in list {
+        kick_task(k);
+    }
+}
+
+/// Something changed that any task may be waiting for.
+pub fn kick_all() {
+    STATS[2].fetch_add(1, Ordering::Relaxed);
+    ALL.store(true, Ordering::Release);
+    signal();
+}
+
+/// Was the task this thread handles kicked by its own work? (Cleared.)
+pub fn take_self() -> bool {
+    SELF_KICK[me()].swap(false, Ordering::Relaxed)
+}
+
+/// Task `kpid` has a wait that ends at `deadline` (microseconds of uptime).
+pub fn note_deadline(kpid: u64, deadline: u64) {
+    if deadline == u64::MAX {
+        return;
+    }
+    DEADLINES.lock().push((kpid, deadline));
+    if deadline < ARMED.load(Ordering::Relaxed) {
+        signal();
+    }
+}
+
+/// Task `kpid` has a thread parked on the network: a readiness change there wakes it.
+pub fn net_wait(kpid: u64) {
+    let mut n = NET.lock();
+    if !n.contains(&kpid) {
+        n.push(kpid);
+    }
+}
+
+/// What the event thread should look at after a wake-up with `bits`.
+pub struct Due {
+    pub all: bool,
+    pub tasks: Vec<u64>,
+    pub deadlines: Vec<(u64, u64)>,
+}
+
+pub fn take(bits: u64) -> Due {
+    let mut tasks = core::mem::take(&mut *PENDING.lock());
+    if bits & crate::BIT_NET != 0 {
+        STATS[4].fetch_add(1, Ordering::Relaxed);
+        for k in core::mem::take(&mut *NET.lock()) {
+            if !tasks.contains(&k) {
+                tasks.push(k);
+            }
+        }
+    }
+    Due { all: ALL.swap(false, Ordering::AcqRel), tasks, deadlines: core::mem::take(&mut *DEADLINES.lock()) }
+}
+
+/// Deadlines noted since the last `take` (merged before the event thread arms its timer,
+/// so one noted during its pass is not slept through).
+pub fn pending_deadlines() -> Vec<(u64, u64)> {
+    core::mem::take(&mut *DEADLINES.lock())
+}
+
+/// The event thread sleeps until `deadline` (or a kick).
+pub fn arm(deadline: u64) {
+    ARMED.store(deadline, Ordering::Relaxed);
+}
+
+/// The tasks waiting on one object (a pipe, a socket pair): registered by the task being
+/// handled when it finds nothing to do, woken by whoever changes the object.
+#[derive(Default)]
+pub struct Waiters(Vec<u64>);
+
+impl Waiters {
+    pub const fn new() -> Waiters {
+        Waiters(Vec::new())
+    }
+
+    /// The task being handled will park on (or poll) this object.
+    pub fn register(&mut self) {
+        let k = current();
+        if k != 0 && !self.0.contains(&k) {
+            self.0.push(k);
+        }
+    }
+
+    /// The object changed: the tasks to kick (after the object's lock is dropped).
+    pub fn wake(&mut self) -> Vec<u64> {
+        core::mem::take(&mut self.0)
+    }
+}
+
+static LAST_REPORT: AtomicU64 = AtomicU64::new(0);
+
+/// One line of counters (at most every five seconds) when a process ends: how the
+/// wake-ups of a workload were served.
+pub fn report(now: u64) {
+    let last = LAST_REPORT.load(Ordering::Relaxed);
+    if now.saturating_sub(last) < 5_000_000 {
+        return;
+    }
+    LAST_REPORT.store(now, Ordering::Relaxed);
+    let s: Vec<u64> = STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+    if s.iter().any(|&x| x != 0) {
+        prism_rt::dprintln!("linuxd: wake-ups: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
+    }
+}

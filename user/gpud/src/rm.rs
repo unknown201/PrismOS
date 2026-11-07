@@ -26,16 +26,7 @@ pub const TURING_DMA_COPY_A: u32 = 0xc5b5;
 pub const NV2080_ENGINE_TYPE_COPY0: u32 = 9;
 
 // Handles (nouveau's choices; the RM only needs them unique per client).
-pub const H_CLIENT: u32 = 0xc1d0_0000;
-pub const H_DEVICE: u32 = 0xde1d_0000;
-pub const H_SUBDEVICE: u32 = 0x5d1d_0000;
-pub const H_VASPACE: u32 = 0x90f1_0000;
-pub const H_THREED: u32 = 0x9700_0000;
-pub const H_COMPUTE: u32 = 0x5c00_0000;
-pub const H_CE: u32 = 0xce00_0000;
-pub fn h_chan(chid: u32) -> u32 {
-    0xf1f0_0000 | chid
-}
+pub use crate::handles::{H_CLIENT, H_DEVICE, H_SUBDEVICE, H_VASPACE, H_THREED, H_COMPUTE, H_CE, h_chan};
 
 // Controls.
 pub const NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
@@ -113,7 +104,10 @@ impl Gsp {
         put32(&mut p, 8, h_object);
         self.cmdq_push(FN_FREE, &p, false)?;
         let r = self.poll(FN_FREE, 10_000_000)?;
-        let status = if r.len() >= 16 { get32(&r, 12) } else { 0 };
+        if r.len() < 16 {
+            return Err(alloc::format!("FREE {h_object:#x}: short acknowledgement"));
+        }
+        let status = get32(&r, 12);
         if status != 0 {
             return Err(alloc::format!("FREE {h_object:#x}: status {status:#x}"));
         }

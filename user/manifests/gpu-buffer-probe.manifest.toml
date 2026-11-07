@@ -1,0 +1,6 @@
+[program]
+name = "gpu-buffer-probe"
+kind = "command"
+services = ["gpu"]
+# The broker exists on CPU-only nodes too, where allocation must report ENODEV.
+# This probe does not require or advertise GPU hardware/driver compatibility.

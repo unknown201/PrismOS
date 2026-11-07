@@ -1,0 +1,14 @@
+# Diagnostic: RTSP over the personality's TCP, raw and through FFmpeg (own DHCP interface).
+[program]
+name = "rtsp-check"
+abi = "linux"
+singleton = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "rtsp-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /rtsp-check.py"
+movable = false

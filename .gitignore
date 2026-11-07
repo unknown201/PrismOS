@@ -8,3 +8,4 @@ vm/ca/
 # The CasFS cluster secret (the hosts pass it to every node through fw_cfg).
 vm/keys/
 vm/cert-sans.txt
+__pycache__/

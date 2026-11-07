@@ -52,6 +52,18 @@ impl Dma {
         self.as_mut()[off..off + 8].copy_from_slice(&v.to_le_bytes());
     }
 
+    pub fn read_u64(&self, off: usize) -> u64 {
+        assert!(off.is_multiple_of(8) && off <= self.len.saturating_sub(8));
+        // SAFETY: aligned volatile access to device-shared memory inside the frame.
+        unsafe { core::ptr::read_volatile((self.va + off as u64) as *const u64) }
+    }
+
+    pub fn write_u64_volatile(&self, off: usize, v: u64) {
+        assert!(off.is_multiple_of(8) && off <= self.len.saturating_sub(8));
+        // SAFETY: as above; page-table entries must be published as whole words.
+        unsafe { core::ptr::write_volatile((self.va + off as u64) as *mut u64, v) }
+    }
+
     pub fn read_u32(&self, off: usize) -> u32 {
         // SAFETY: a volatile read of device-shared memory inside the mapping.
         unsafe { core::ptr::read_volatile((self.va + off as u64) as *const u32) }

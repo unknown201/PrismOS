@@ -1,0 +1,9 @@
+[program]
+name = "loader-linux"
+abi = "linux"
+
+[[component]]
+name = "loader-linux"
+binary = "loader-linux"
+rootfs = "loader-linux-rootfs.tar"
+movable = false

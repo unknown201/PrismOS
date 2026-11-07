@@ -3,9 +3,11 @@
 //! shared file system as a follow-up).
 
 use alloc::string::{String, ToString};
+use alloc::sync::Arc;
 use alloc::vec::Vec;
 
 use crate::linux::*;
+use crate::bytes::{ArchiveBytes, Bytes};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Dev {
@@ -28,7 +30,9 @@ pub enum Kind {
 pub struct Node {
     pub kind: Kind,
     pub mode: u32,
-    pub data: Vec<u8>,
+    pub data: Arc<Bytes>,
+    /// Stable read-only MAP_SHARED backing; file mutations are refused while mapped.
+    pub readonly_mapping: Option<Arc<crate::mm::SharedFrame>>,
     pub children: Vec<(String, usize)>,
 }
 
@@ -43,9 +47,28 @@ pub struct Vfs {
 
 pub const ROOT: usize = 0;
 
+struct RootfsFile { path: String, mode: u32, data: Arc<Bytes> }
+type RootfsCache = Option<([u8; 32], Vec<RootfsFile>)>;
+static ROOTFS_CACHE: spin::Mutex<RootfsCache> = spin::Mutex::new(None);
+
 impl Node {
     fn new(kind: Kind, mode: u32) -> Node {
-        Node { kind, mode, data: Vec::new(), children: Vec::new() }
+        Node { kind, mode, data: Arc::new(Vec::new().into()), readonly_mapping: None, children: Vec::new() }
+    }
+
+    pub fn writable(&mut self) -> Result<(), i64> {
+        if self.readonly_mapping.as_ref().is_some_and(|frame| frame.mapped()) { return Err(EBUSY); }
+        self.readonly_mapping = None;
+        Ok(())
+    }
+
+    pub fn read_mapping(&mut self) -> Result<Arc<crate::mm::SharedFrame>, i64> {
+        if let Some(frame) = &self.readonly_mapping { return Ok(frame.clone()); }
+        if self.data.is_empty() { return Err(EINVAL); }
+        let frame = Arc::new(crate::mm::SharedFrame::new(self.data.len() as u64)?);
+        frame.write(0, &self.data);
+        self.readonly_mapping = Some(frame.clone());
+        Ok(frame)
     }
 
     pub fn is_dir(&self) -> bool {
@@ -73,6 +96,12 @@ impl Node {
 }
 
 impl Vfs {
+    pub fn set_exe_path(&mut self, path: &str) {
+        if let Ok((_, _, Some(node))) = self.resolve(ROOT, "/proc/self/exe", false) {
+            self.nodes[node].kind = Kind::Symlink(String::from(path));
+        }
+    }
+
     pub fn new() -> Vfs {
         Vfs::with_mounts(&[])
     }
@@ -92,7 +121,8 @@ impl Vfs {
                 .iter()
                 .map(|(l, f)| {
                     let mut words = f.split_whitespace();
-                    let target = alloc::format!("/{}", words.next().unwrap_or("").trim_matches('/'));
+                    let raw = words.next().unwrap_or("");
+                    let target = if raw.starts_with(crate::share::PREFIX) { String::from(raw.trim_end_matches('/')) } else { alloc::format!("/{}", raw.trim_matches('/')) };
                     for w in words {
                         if let Some(t) = w.strip_prefix("tags=") {
                             tags.push((target.clone(), t.split('+').filter(|t| !t.is_empty()).map(String::from).collect()));
@@ -105,6 +135,25 @@ impl Vfs {
         let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts, mount_tags: tags };
         for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
             let _ = v.mkdir_p(d);
+        }
+        let _ = v.mkdir_p("/dev/shm");
+        // CPU topology for hwloc/TBB/OpenVINO (they abort discovery without it): every
+        // CPU in one package, one thread per core.
+        let cpus = crate::sys::cpu_count();
+        let list = if cpus == 1 { String::from("0") } else { alloc::format!("0-{}", cpus - 1) };
+        for name in ["online", "possible", "present"] {
+            v.put_file(&alloc::format!("/sys/devices/system/cpu/{name}"), alloc::format!("{list}\n").as_bytes());
+        }
+        v.put_file("/sys/devices/system/cpu/kernel_max", b"255\n");
+        v.put_file("/sys/devices/system/cpu/offline", b"\n");
+        for cpu in 0..cpus {
+            let base = alloc::format!("/sys/devices/system/cpu/cpu{cpu}");
+            v.put_file(&alloc::format!("{base}/online"), b"1\n");
+            v.put_file(&alloc::format!("{base}/topology/core_id"), alloc::format!("{cpu}\n").as_bytes());
+            v.put_file(&alloc::format!("{base}/topology/physical_package_id"), b"0\n");
+            v.put_file(&alloc::format!("{base}/topology/thread_siblings_list"), alloc::format!("{cpu}\n").as_bytes());
+            v.put_file(&alloc::format!("{base}/topology/core_siblings_list"), alloc::format!("{list}\n").as_bytes());
+            v.put_file(&alloc::format!("{base}/topology/package_cpus_list"), alloc::format!("{list}\n").as_bytes());
         }
         let mount_points: Vec<String> = v.mounts.iter().map(|(l, _)| l.clone()).collect();
         for m in &mount_points {
@@ -119,7 +168,12 @@ impl Vfs {
         v.put_file("/etc/hostname", b"prism\n");
         v.put_file("/etc/hosts", b"127.0.0.1 localhost\n");
         v.put_file("/etc/resolv.conf", b"nameserver 10.20.25.1\n");
-        v.put_file("/etc/localtime", b"TZif2");
+        // Wall time is UTC unless the rootfs or the launcher points this elsewhere (a
+        // malformed placeholder here crashed tzlocal in every Frigate camera process).
+        v.put_file("/etc/localtime", b"");
+        if let Ok((_, _, Some(node))) = v.resolve(ROOT, "/etc/localtime", false) {
+            v.nodes[node].kind = Kind::Symlink(String::from("/usr/share/zoneinfo/UTC"));
+        }
         v.put_file("/proc/self/exe", b"");
         v.put_file("/proc/cpuinfo", b"processor\t: 0\nvendor_id\t: PrismOS\nmodel name\t: virtual\n");
         v.put_file("/proc/meminfo", b"MemTotal:        1048576 kB\nMemFree:          524288 kB\n");
@@ -131,39 +185,48 @@ impl Vfs {
     }
 
     /// Seed from a ustar archive (directories implied by file paths).
-    pub fn load_tar(&mut self, tar: &[u8]) -> usize {
-        let mut n = 0;
-        for e in prism_tar::Archive::new(tar).entries() {
-            let name = e.name.trim_start_matches("./").trim_start_matches('/');
-            if name.is_empty() {
-                continue;
+    pub fn load_tar(&mut self, tar: Arc<ArchiveBytes>) -> usize {
+        // Cache only immutable package bytes. Every task has its own nodes/mounts;
+        // writes detach that task's bytes, never another principal's.
+        let digest = *blake3::hash(&tar).as_bytes();
+        let mut cache = ROOTFS_CACHE.lock();
+        if cache.as_ref().is_none_or(|(old, _)| *old != digest) {
+            let mut files = Vec::new();
+            for e in prism_tar::Archive::new(&tar).entries() {
+                let name = e.name.trim_start_matches("./").trim_start_matches('/');
+                if !name.is_empty() && !name.ends_with('/') {
+                    let start = e.data.as_ptr() as usize - tar.as_ptr() as usize;
+                    files.push(RootfsFile { path: alloc::format!("/{name}"), mode: e.mode & 0o777, data: Arc::new(Bytes::archive(tar.clone(), start, e.data.len())) });
+                }
             }
-            if name.ends_with('/') {
-                let _ = self.mkdir_p(&alloc::format!("/{}", name.trim_end_matches('/')));
-            } else {
-                self.put_file(&alloc::format!("/{name}"), e.data);
-                n += 1;
-            }
+            *cache = Some((digest, files));
         }
-        n
+        let files = &cache.as_ref().unwrap().1;
+        for file in files { self.put_shared(&file.path, file.data.clone(), file.mode); }
+        files.len()
     }
 
-    fn put_file(&mut self, path: &str, data: &[u8]) {
+    pub(crate) fn put_file(&mut self, path: &str, data: &[u8]) {
+        self.put_shared(path, Arc::new(data.to_vec().into()), 0o644);
+    }
+
+    fn put_shared(&mut self, path: &str, data: Arc<Bytes>, mode: u32) {
         let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
         let parent = if dir.is_empty() { ROOT } else { self.mkdir_p(dir).unwrap_or(ROOT) };
         match self.child(parent, name) {
             Some(i) => {
                 self.nodes[i].kind = Kind::File;
-                self.nodes[i].data = data.to_vec();
+                self.nodes[i].data = data;
+                self.nodes[i].mode = mode;
             }
             None => {
-                let i = self.create(parent, name, Kind::File, 0o644).unwrap_or(ROOT);
-                self.nodes[i].data = data.to_vec();
+                let i = self.create(parent, name, Kind::File, mode).unwrap_or(ROOT);
+                self.nodes[i].data = data;
             }
         }
     }
 
-    fn mkdir_p(&mut self, path: &str) -> Result<usize, i64> {
+    pub(crate) fn mkdir_p(&mut self, path: &str) -> Result<usize, i64> {
         let mut cur = ROOT;
         for part in path.split('/').filter(|p| !p.is_empty()) {
             cur = match self.child(cur, part) {
@@ -331,13 +394,9 @@ impl Vfs {
                 return true;
             }
             for (name, child) in &v.nodes[cur].children {
-                if v.nodes[*child].is_dir() {
-                    acc.push(name.clone());
-                    if walk(v, *child, target, acc) {
-                        return true;
-                    }
-                    acc.pop();
-                }
+                acc.push(name.clone());
+                if *child == target || v.nodes[*child].is_dir() && walk(v, *child, target, acc) { return true; }
+                acc.pop();
             }
             false
         }

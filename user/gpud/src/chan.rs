@@ -21,8 +21,10 @@
 #![allow(dead_code)] // the channel state and VRAM helpers are what stage G4 launches kernels with
 
 use alloc::string::String;
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
+use core::mem::ManuallyDrop;
 
 use prism_rt::sys;
 
@@ -31,6 +33,7 @@ use crate::dma::{Dma, put32, put64};
 use crate::gsp::Gsp;
 use crate::mmu::{RM_RESERVED_SIZE, RM_RESERVED_START, Vmm};
 use crate::rm::*;
+pub use crate::address::Vram;
 
 /// BAR0 window onto VRAM: 1 MiB at PRAMIN, base in the window register.
 const NV_PBUS_BAR0_WINDOW: u32 = 0x1700;
@@ -59,28 +62,6 @@ fn align_up(v: u64, a: u64) -> u64 {
 /// Fermi+ method header: incrementing, `count` data words for `mthd` on subchannel `subc`.
 pub(crate) fn mthd(subc: u32, mthd: u32, count: u32) -> u32 {
     (1 << 29) | (count << 16) | (subc << 13) | (mthd >> 2)
-}
-
-/// Bump allocator over the usable frame buffer.
-pub struct Vram {
-    next: u64,
-    end: u64,
-    pub base: u64,
-}
-
-impl Vram {
-    pub fn alloc(&mut self, size: u64, align: u64) -> Result<u64, String> {
-        let a = align_up(self.next, align.max(4096));
-        if a + size > self.end {
-            return Err(alloc::format!("VRAM exhausted: {size:#x} bytes wanted at {a:#x}, region ends {:#x}", self.end));
-        }
-        self.next = a + size;
-        Ok(a)
-    }
-
-    pub fn used(&self) -> u64 {
-        self.next - self.base
-    }
 }
 
 /// Zero `len` bytes of VRAM at `pa` through the PRAMIN window.
@@ -208,7 +189,9 @@ impl Channel {
     /// VA space, instance block, USERD, GPFIFO, the channel object, bind and schedule.
     fn new(g: &mut Gsp, vram: &mut Vram, h_vaspace: u32, chid: u32, mthdbuf_size: u32) -> Result<Channel, String> {
         let bar0 = g.bar0;
-        let mut vmm = Vmm::new()?;
+        // Once RM sees a directory or channel it may retain its DMA addresses even
+        // if an RPC fails. Pin construction state until a successful handoff/free.
+        let mut vmm = ManuallyDrop::new(Vmm::new()?);
         g.rm_alloc(H_CLIENT, H_DEVICE, h_vaspace, FERMI_VASPACE_A, &[0u8; 48])?;
         let levels = vmm.rm_levels()?;
         let mut c = vec![0u8; 184];
@@ -227,10 +210,10 @@ impl Channel {
 
         let inst_pa = vram.alloc(0x1000, 0x1000)?;
         vram_zero(&bar0, inst_pa, 0x1000)?;
-        let userd = Dma::alloc(4096)?;
-        let mthdbuf = Dma::alloc(mthdbuf_size.max(1) as usize)?;
-        let gpfifo = Dma::alloc(4096)?;
-        let gpfifo_va = vmm.alloc_va(4096, 4096);
+        let userd = ManuallyDrop::new(Dma::alloc(4096)?);
+        let mthdbuf = ManuallyDrop::new(Dma::alloc(mthdbuf_size.max(1) as usize)?);
+        let gpfifo = ManuallyDrop::new(Dma::alloc(4096)?);
+        let gpfifo_va = vmm.alloc_va(4096, 4096)?;
         vmm.map(gpfifo_va, gpfifo.pa, 4096, false, false, false)?;
         vmm.flush(&bar0)?;
 
@@ -257,7 +240,9 @@ impl Channel {
         g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_BIND, &NV2080_ENGINE_TYPE_GRAPHICS.to_le_bytes())?;
         g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &[1, 0])?;
         g.note(alloc::format!("channel {chid} ({h:#x}): VA space {h_vaspace:#x} (root PD {:#x}), instance block VRAM {inst_pa:#x}, USERD {:#x}, GPFIFO {:#x} at VA {gpfifo_va:#x}, bound to GR and scheduled", vmm.root_pa(), userd.pa, gpfifo.pa));
-        Ok(Channel { chid, h, h_vaspace, vmm, inst_pa, userd, gpfifo, gpfifo_va, _mthdbuf: mthdbuf, gp_put: 0 })
+        Ok(Channel { chid, h, h_vaspace, vmm: ManuallyDrop::into_inner(vmm), inst_pa,
+            userd: ManuallyDrop::into_inner(userd), gpfifo: ManuallyDrop::into_inner(gpfifo),
+            gpfifo_va, _mthdbuf: ManuallyDrop::into_inner(mthdbuf), gp_put: 0 })
     }
 
     /// Allocate, map and promote the GR context buffers for this channel
@@ -299,7 +284,7 @@ impl Channel {
             p[e + 31] = nonmapped as u8;
             let mut va = 0;
             if !nonmapped {
-                va = self.vmm.alloc_va(size, b.align);
+                va = self.vmm.alloc_va(size, b.align)?;
                 self.vmm.map(va, pa, size, true, b.ro, true)?;
                 put64(&mut p, e + 8, va);
             }
@@ -352,8 +337,11 @@ pub struct Rm {
     /// QMD pages (buffer, VA).
     pub fence: u32,
     pub compute_ready: bool,
-    pub root: Option<(Dma, u64)>,
-    pub qmd: Option<(Dma, u64)>,
+    pub root: Option<(Rc<Dma>, u64)>,
+    pub qmd: Option<(Rc<Dma>, u64)>,
+    pub dma_residency: crate::residency::Residency<Dma>,
+    /// Physical transfer frames whose DMA completion became uncertain.
+    pub quarantine_caps: Vec<prism_abi::CapSlot>,
     /// Kernels loaded so far (code in VRAM), with their `<cubin>:<function>` keys.
     pub kernels: Vec<crate::compute::Kernel>,
     pub kernel_keys: Vec<String>,
@@ -393,22 +381,23 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
 
     // VRAM from the largest unreserved region.
     let region = g.info.regions.iter().filter(|r| r.2 == 0).max_by_key(|r| r.1 - r.0).copied().ok_or("no usable FB region")?;
-    let base = align_up(region.0, 1 << 21);
-    let mut vram = Vram { next: base, end: region.1 + 1, base };
-    g.note(alloc::format!("VRAM allocator over {base:#x}..{:#x}", region.1 + 1));
+    let base = crate::address::align_up(region.0, 1 << 21)?;
+    let end = region.1.checked_add(1).ok_or("usable VRAM region overflow")? & !0xfff;
+    let mut vram = Vram::new(base, end)?;
+    g.note(alloc::format!("VRAM allocator over {base:#x}..{end:#x}"));
 
     // Golden context: a throwaway channel with the 3D class makes the RM build it.
-    let mut golden = Channel::new(g, &mut vram, H_VASPACE, 0, mthdbuf_size)?;
+    let mut golden = ManuallyDrop::new(Channel::new(g, &mut vram, H_VASPACE, 0, mthdbuf_size)?);
     golden.promote(g, &mut ctx, &mut vram, true)?;
     g.rm_alloc(H_CLIENT, golden.h, H_THREED, TURING_A, &[])?;
     g.note(String::from("golden context built (TURING_A on channel 0)"));
     g.rm_free(H_CLIENT, H_THREED)?;
     g.rm_free(H_CLIENT, golden.h)?;
     g.rm_free(H_CLIENT, golden.h_vaspace)?;
-    drop(golden);
+    drop(ManuallyDrop::into_inner(golden));
 
     // The compute channel.
-    let mut chan = Channel::new(g, &mut vram, H_VASPACE + 1, 1, mthdbuf_size)?;
+    let mut chan = ManuallyDrop::new(Channel::new(g, &mut vram, H_VASPACE + 1, 1, mthdbuf_size)?);
     chan.promote(g, &mut ctx, &mut vram, false)?;
     g.rm_alloc(H_CLIENT, chan.h, H_COMPUTE, TURING_COMPUTE_A, &[])?;
     // A copy engine on the same channel (CE0 shares the GR runlist): uploads and downloads.
@@ -422,25 +411,104 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
 
     // Pushbuffer (64 KiB: a whole forward pass of launches) and semaphores in system
     // memory, mapped into the channel's VA space.
-    let push = Dma::alloc(65536)?;
-    let push_va = chan.vmm.alloc_va(push.len as u64, 4096);
+    let push = ManuallyDrop::new(Dma::alloc(65536)?);
+    let push_va = chan.vmm.alloc_va(push.len as u64, 4096)?;
     chan.vmm.map(push_va, push.pa, push.len as u64, false, false, false)?;
-    let sem = Dma::alloc(4096)?;
-    let sem_va = chan.vmm.alloc_va(4096, 4096);
+    let sem = ManuallyDrop::new(Dma::alloc(4096)?);
+    let sem_va = chan.vmm.alloc_va(4096, 4096)?;
     chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
     chan.vmm.flush(&bar0)?;
 
-    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan, token, push, push_va, sem, sem_va, log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
-    rm.semaphore_test(g)?;
+    let mut rm = Rm { engines, gr_runlist, vram, ctx, chan: ManuallyDrop::into_inner(chan), token,
+        push: ManuallyDrop::into_inner(push), push_va, sem: ManuallyDrop::into_inner(sem), sem_va,
+        log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, dma_residency: Default::default(), quarantine_caps: Vec::new(), kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
+    if let Err(e) = rm.semaphore_test(g) {
+        // The scheduled channel may still access its pushbuffer, semaphores and tables.
+        core::mem::forget(rm);
+        return Err(e);
+    }
     g.note(alloc::format!("G3 up after {} ms; VRAM used {:#x}, {} page tables", (sys::uptime_us() - t0) / 1000, rm.vram.used(), rm.chan.vmm.tables()));
     rm.log = g.log[log_start..].into();
     Ok(rm)
 }
 
 impl Rm {
+    /// Independent VA/GR/channel state for one retained broker lane. These channels
+    /// run only driver-generated copies; this does not authorize user kernels.
+    pub fn private_context(&mut self, g: &mut Gsp, space: u32) -> Result<Self, String> {
+        self.check()?;
+        let identity = crate::handles::Private::for_space(space).ok_or("invalid GPU address-space slot")?;
+        let mut vram = self.vram.clone();
+        let mut ctx = ctx_bufs(&g.ctx_info()?);
+        let mthdbuf_size = g.mthdbuf_size()?;
+        let mut chan = ManuallyDrop::new(Channel::new(g, &mut vram, identity.vaspace, identity.chid, mthdbuf_size)?);
+        // Allocate private copies of every GR buffer, including those shared between
+        // the native golden and compute channels. No writable GR state crosses lanes.
+        chan.promote(g, &mut ctx, &mut vram, true)?;
+        g.rm_alloc(H_CLIENT, chan.h, identity.compute, TURING_COMPUTE_A, &[])?;
+        let mut ce = [0u8; 8];
+        put32(&mut ce, 0, 1);
+        put32(&mut ce, 4, NV2080_ENGINE_TYPE_COPY0);
+        g.rm_alloc(H_CLIENT, chan.h, identity.copy, TURING_DMA_COPY_A, &ce)?;
+        let reply = g.rm_ctrl(H_CLIENT, chan.h, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0u8; 4])?;
+        let token = u32::from_le_bytes(reply.get(..4).ok_or("short GPU submit-token reply")?.try_into().unwrap());
+        let push = ManuallyDrop::new(Dma::alloc(65536)?);
+        let push_va = chan.vmm.alloc_va(push.len as u64, 4096)?;
+        chan.vmm.map(push_va, push.pa, push.len as u64, false, false, false)?;
+        let sem = ManuallyDrop::new(Dma::alloc(4096)?);
+        let sem_va = chan.vmm.alloc_va(4096, 4096)?;
+        chan.vmm.map(sem_va, sem.pa, 4096, false, false, false)?;
+        chan.vmm.flush(&g.bar0)?;
+        let mut context = Rm { engines: Vec::new(), gr_runlist: self.gr_runlist, vram, ctx,
+            chan: ManuallyDrop::into_inner(chan), token, push: ManuallyDrop::into_inner(push), push_va,
+            sem: ManuallyDrop::into_inner(sem), sem_va, log: String::new(), fence: 0, compute_ready: false,
+            root: None, qmd: None, dma_residency: Default::default(), quarantine_caps: Vec::new(),
+            kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
+        if let Err(e) = context.semaphore_test(g) { core::mem::forget(context); return Err(e); }
+        Ok(context)
+    }
+
+    pub fn healthy(&self) -> bool {
+        self.dma_residency.healthy() && self.chan.vmm.healthy()
+    }
+
+    pub fn check(&self) -> Result<(), String> {
+        if self.healthy() { Ok(()) } else { Err(String::from("GPU channel requires device recovery")) }
+    }
+
+    pub fn next_fence(&mut self) -> Result<u32, String> {
+        self.check()?;
+        let Some(next) = self.fence.checked_add(1) else {
+            self.dma_residency.poison();
+            return Err(String::from("GPU completion fence exhausted; device recovery required"));
+        };
+        self.fence = next;
+        Ok(next)
+    }
+
+    /// All channel submissions currently wait synchronously. A previous timeout
+    /// poisons residency, so only a completed channel can retire unreferenced frames.
+    pub fn reap_dma(&mut self, g: &mut Gsp) -> Result<(), String> {
+        self.check()?;
+        let vmm = &mut self.chan.vmm;
+        self.dma_residency.collect(|address, bytes| vmm.revoke(address, bytes, &g.bar0))?;
+        Ok(())
+    }
+
+    pub fn map_dma(&mut self, g: &mut Gsp, bytes: usize) -> Result<(Rc<Dma>, u64), String> {
+        self.reap_dma(g)?;
+        let data = Rc::new(Dma::alloc(bytes)?);
+        let va = self.chan.vmm.alloc_va(data.len as u64, 4096)?;
+        self.chan.vmm.map(va, data.pa, data.len as u64, false, false, false)?;
+        self.dma_residency.hold(data.clone(), va, data.len as u64);
+        self.chan.vmm.flush(&g.bar0)?;
+        Ok((data, va))
+    }
+
     /// A kernel by cubin and function name, loaded from the ramdisk's `cuda/<cubin>.cubin`
     /// on first use.
     pub fn kernel(&mut self, g: &mut Gsp, cubin: &str, name: &str) -> Result<usize, String> {
+        self.check()?;
         let key = alloc::format!("{cubin}:{name}");
         if let Some(i) = self.kernel_keys.iter().position(|k| *k == key) {
             return Ok(i);
@@ -456,9 +524,10 @@ impl Rm {
 
     /// VRAM mapped into the channel's VA space: (VA, physical address).
     pub fn vram_mapped(&mut self, g: &mut Gsp, bytes: u64) -> Result<(u64, u64), String> {
-        let size = (bytes + 0xFFF) & !0xFFF;
+        self.reap_dma(g)?;
+        let size = crate::address::page_bytes(bytes)?;
         let pa = self.vram.alloc(size, 4096)?;
-        let va = self.chan.vmm.alloc_va(size, 4096);
+        let va = self.chan.vmm.alloc_va(size, 4096)?;
         self.chan.vmm.map(va, pa, size, true, false, false)?;
         self.chan.vmm.flush(&g.bar0)?;
         Ok((va, pa))
@@ -466,17 +535,24 @@ impl Rm {
 
     /// A client's frame mapped into the channel's VA space; the cap is kept.
     pub fn map_frame(&mut self, g: &mut Gsp, cap: prism_abi::CapSlot) -> Result<(u64, u64), String> {
+        self.reap_dma(g)?;
         let (pa, pages) = prism_rt::mem::frame_info(cap).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
         let len = pages * 4096;
-        let va = self.chan.vmm.alloc_va(len, 4096);
+        let va = self.chan.vmm.alloc_va(len, 4096)?;
         self.chan.vmm.map(va, pa, len, false, false, false)?;
-        self.chan.vmm.flush(&g.bar0)?;
         self.mapped.push((cap, va, len));
+        self.chan.vmm.flush(&g.bar0)?;
         Ok((va, len))
     }
 
     /// Spin until the semaphore word at `off` reads `want`, handling GSP events meanwhile.
     pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
+        let result = self.wait_sem_inner(g, off, want, timeout_us, what);
+        if result.is_err() { self.dma_residency.poison(); }
+        result
+    }
+
+    fn wait_sem_inner(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
         let t0 = sys::uptime_us();
         loop {
             if self.sem.read_u32(off) == want {

@@ -47,10 +47,10 @@ const GPUD: CapSlot = slots::FIRST_FREE;
 const AUTHD: CapSlot = slots::FIRST_FREE + 1;
 
 /// Services closed by default (authd): without them a program cannot do its job.
-const MACHINE_SERVICES: [&str; 5] = ["gpu", "svc", "ramdisk", "endpoint", "login"];
+const MACHINE_SERVICES: [&str; 6] = ["gpu", "gpu-buffer", "svc", "ramdisk", "endpoint", "login"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 12] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "auth", "endpoint", "ramdisk", "login"];
+const GATED: [&str; 13] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "auth", "endpoint", "ramdisk", "login"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -449,6 +449,9 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool, console: Option<CapSlot>) -> Result<u64, String> {
+    if services.iter().any(|s| s == "gpu-buffer") && !services.iter().any(|s| s == "linux") {
+        return Err(String::from("gpu-buffer currently requires a Linux workload"));
+    }
     let node = TABLE.lock().node.clone();
     // A console handed over as a capability (the web interface) beats the name lookup.
     let (con, owned) = match console {
@@ -623,22 +626,52 @@ fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
     Ok(frame)
 }
 
+/// Package rootfs archives can exceed the process heap. Fill their transfer frame
+/// directly from the store instead of staging a second complete copy in a Vec.
+struct FileFrame { cap: CapSlot, len: usize }
+impl Drop for FileFrame {
+    fn drop(&mut self) { let _ = cap::delete(self.cap); }
+}
+
+fn file_frame(name: &str) -> Result<FileFrame, String> {
+    let store = prism_store::Store(STORE);
+    let (prefix, rest, _) = prism_store::identity(name);
+    match store.installed(&alloc::format!("{prefix}{rest}")) {
+        Ok(Some(id)) => {
+            let size = store.resolve(&alloc::format!("#{id}")).map_err(|e| alloc::format!("{name}: {e}"))?.size;
+            let len = usize::try_from(size).map_err(|_| alloc::format!("{name}: too large"))?;
+            let cap = mem::alloc_frames(size.div_ceil(4096).max(1)).map_err(|e| alloc::format!("{name}: frame: {e:?}"))?;
+            let frame = FileFrame { cap, len };
+            let mut at = 0;
+            while at < len {
+                let want = (len - at).min(32 << 20);
+                let n = store.read_frame(prism_abi::store::NODE | id, at as u64, want, cap, at).map_err(|e| alloc::format!("{name}: {e}"))?;
+                if n == 0 || n > want { return Err(alloc::format!("{name}: short or invalid store read at {at}")); }
+                at += n;
+            }
+            Ok(frame)
+        }
+        Ok(None) => {
+            let entry = archive().find(name).ok_or_else(|| alloc::format!("{name}: rootfs not found"))?;
+            Ok(FileFrame { cap: frame_with(entry.data)?, len: entry.data.len() })
+        }
+        Err(e) => Err(alloc::format!("{name}: {e}")),
+    }
+}
+
 /// Start a Linux program (spec Section 4.2): create the FOREIGN_ABI process, make `linuxd`
 /// its supervisor and hand it the ELF, the root file system and the console. We keep the
 /// process capability, so exit tracking, `ps` and `kill` work as for native programs.
 /// A Linux program under linuxd, acting in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64) -> Result<CapSlot, String> {
+    let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(file_frame).transpose()?;
     let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, binary);
     thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
     let elf_frame = frame_with(elf)?;
-    let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).and_then(|f| file_bytes(f).map(|(d, _)| d));
-    let rootfs_frame = match &rootfs {
-        Some(d) => Some(frame_with(d)?),
-        None => None,
-    };
     let trace = services.iter().any(|s| s == "trace");
+    let gpu_buffer = services.iter().any(|s| s == "gpu-buffer");
     // argv: the program name, then the manifest/command-line words.
     let mut argv: Vec<&str> = alloc::vec![binary];
     argv.extend(args.split_whitespace());
@@ -670,25 +703,24 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     }
     let mut m = ipc::Message::new(prism_abi::linux::EXEC)
         .word(elf.len() as u64)
-        .word(rootfs.as_ref().map(|d| d.len()).unwrap_or(0) as u64)
+        .word(rootfs.as_ref().map(|d| d.len).unwrap_or(0) as u64)
         .word(priority.min(11))
-        .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
+        .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | (if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
+            | (if gpu_buffer { prism_abi::linux::EXEC_GPU_BUFFER } else { 0 }))
         .word(badge)
         .bytes(blob.as_bytes())
         .cap(process)
         .cap(con)
         .cap(elf_frame);
-    if let Some(f) = rootfs_frame {
-        m = m.cap(f);
+    if let Some(f) = &rootfs {
+        m = m.cap(f.cap);
     }
     if net != 0 {
         m = m.cap(net);
     }
+    if gpu_buffer { m = m.cap(GPUD); }
     let r = m.call(LINUXD);
     let _ = cap::delete(elf_frame);
-    if let Some(f) = rootfs_frame {
-        let _ = cap::delete(f);
-    }
     let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;
     if r.label() != 0 {
         let mut b = [0u8; 256];

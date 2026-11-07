@@ -1,0 +1,11 @@
+# Diagnostic: run the runtime's FFmpeg once with its stderr on the console (python -c, no spaces).
+[program]
+name = "ffmpeg-check"
+abi = "linux"
+network = "dhcp"
+
+[[component]]
+name = "ffmpeg-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-c __import__('subprocess').run(['/usr/lib/ffmpeg/7.0/bin/ffmpeg','-hide_banner','-version'])"

@@ -20,6 +20,7 @@
 extern crate alloc;
 
 mod internal;
+mod loopback;
 mod virtio;
 use prism_virtio::pci;
 
@@ -35,7 +36,7 @@ use smoltcp::iface::{Config, Interface, SocketHandle, SocketSet};
 use smoltcp::phy::{self, DeviceCapabilities, Medium};
 use smoltcp::socket::{dhcpv4, dns, tcp, udp};
 use smoltcp::time::Instant;
-use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, Ipv4Address, Ipv4Cidr};
+use smoltcp::wire::{DnsQueryType, EthernetAddress, HardwareAddress, IpAddress, IpCidr, IpEndpoint, IpListenEndpoint, Ipv4Address, Ipv4Cidr};
 use spin::Mutex;
 
 prism_rt::entry!(main);
@@ -73,6 +74,7 @@ struct TcpConn {
     listener_of: Option<usize>,
     /// A listener entry: the port, its backlog sockets live in `tcp` with `listener_of`.
     listening_port: Option<u16>,
+    listening_ip: u32,
     /// Closed gracefully; freed once the socket is no longer open.
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
@@ -81,14 +83,33 @@ struct TcpConn {
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, closing: false, owner: 0 }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0 }
     }
+}
+
+/// A UDP socket owned by some service (Linux `SOCK_DGRAM`). A handle is an index in its
+/// network's `udp` table: a space of its own, apart from the TCP handles.
+struct UdpConn {
+    handle: SocketHandle,
+    subscriber: Option<(CapSlot, u64)>,
+    /// Last receive readiness reported, to signal only when a datagram arrives on an empty
+    /// socket.
+    last: bool,
+    port: u16,
+    owner: u32,
+}
+
+fn new_udp_socket() -> udp::Socket<'static> {
+    // 64 datagrams in, 32 out: a WebRTC burst or a DNS answer never waits on one read.
+    let rx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 64], vec![0u8; 64 * 1536]);
+    let tx = udp::PacketBuffer::new(vec![udp::PacketMetadata::EMPTY; 32], vec![0u8; 32 * 1536]);
+    udp::Socket::new(rx, tx)
 }
 
 /// Sockets a person holds on every network of this node (closing ones still hold buffers).
 fn sockets_of(st: &Stack, person: u32) -> usize {
-    let count = |tcp: &Vec<Option<TcpConn>>| tcp.iter().flatten().filter(|c| c.owner == person).count();
-    st.node.as_ref().map_or(0, |n| count(&n.tcp)) + st.vifs.iter().map(|v| count(&v.net.tcp)).sum::<usize>()
+    let count = |n: &Net| n.tcp.iter().flatten().filter(|c| c.owner == person).count() + n.udp.iter().flatten().filter(|c| c.owner == person).count();
+    st.node.as_ref().map_or(0, count) + st.vifs.iter().map(|v| count(&v.net)).sum::<usize>()
 }
 
 fn new_tcp_socket(rx_kib: usize, tx_kib: usize) -> tcp::Socket<'static> {
@@ -113,7 +134,9 @@ fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, conn: TcpConn) -> usize {
 /// Add one listening socket for listener `lidx` on `port`.
 fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<TcpConn>>, lidx: usize, port: u16) -> bool {
     let mut sock = new_tcp_socket(16, 16);
-    if sock.listen(port).is_err() {
+    let ip = tcp[lidx].as_ref().unwrap().listening_ip;
+    let endpoint = IpListenEndpoint { addr: (ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(ip))), port };
+    if sock.listen(endpoint).is_err() {
         return false;
     }
     let handle = sockets.add(sock);
@@ -174,6 +197,10 @@ struct Net {
     announce: u8,
     /// Its TCP connections and listeners; a handle is an index here.
     tcp: Vec<Option<TcpConn>>,
+    /// Its UDP sockets; a handle is an index here (a space apart from `tcp`).
+    udp: Vec<Option<UdpConn>>,
+    /// The DNS servers its DHCP lease named (the first is told to callers of INFO).
+    dns_servers: Vec<Ipv4Address>,
     /// Name lookups (ACME, the CA's and the DNS provider's APIs): a DNS socket once DHCP
     /// named servers, and the queries in flight by the id callers hold.
     dns: Option<SocketHandle>,
@@ -186,10 +213,11 @@ impl Net {
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = sys::uptime_ms() ^ u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
         let mut looped = Vec::new();
-        let iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[] }, now());
+        let mut iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[] }, now());
+        iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8))); });
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = dhcp.then(|| sockets.add(dhcpv4::Socket::new()));
-        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
+        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), udp: Vec::new(), dns_servers: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
     }
 
     /// The DNS servers of this network (from its DHCP lease).
@@ -197,6 +225,7 @@ impl Net {
         if servers.is_empty() {
             return;
         }
+        self.dns_servers = servers.to_vec();
         let addrs: Vec<IpAddress> = servers.iter().map(|s| IpAddress::Ipv4(*s)).collect();
         match self.dns {
             Some(h) => self.sockets.get_mut::<dns::Socket>(h).update_servers(&addrs),
@@ -246,6 +275,7 @@ impl Net {
         self.iface.update_ip_addrs(|a| {
             a.clear();
             let _ = a.push(IpCidr::Ipv4(addr));
+            let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8)));
         });
         if let Some(r) = gateway {
             let _ = self.iface.routes_mut().add_default_ipv4_route(r);
@@ -287,7 +317,8 @@ impl Net {
         let ip = self.ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
         let prefix = self.ip.map(|c| c.prefix_len() as u64).unwrap_or(0);
         let gw = self.gateway.map(|g| u32::from_be_bytes(g.octets())).unwrap_or(0);
-        ipc::Message::new(0).word(mac_word(m)).word(ip as u64).word(prefix).word(gw as u64).word(1)
+        let dns = self.dns_servers.first().map(|d| u32::from_be_bytes(d.octets())).unwrap_or(0);
+        ipc::Message::new(0).word(mac_word(m)).word(ip as u64).word(prefix).word(gw as u64).word(1).word(dns as u64)
     }
 }
 
@@ -428,6 +459,10 @@ impl phy::Device for NicDevice<'_> {
         loop {
             let (id, frame) = self.nic.rx_pop()?;
             let len = frame.len();
+            if loopback::contains_localhost(frame) {
+                self.nic.rx_done(id);
+                continue;
+            }
             if !self.vifs.is_empty() && len >= 14 {
                 let dst = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
                 let group = dst[0] & 1 != 0;
@@ -511,6 +546,11 @@ impl phy::TxToken for TxToken<'_> {
         let (looped, local) = (self.looped, self.local);
         let mut frame = vec![0u8; len];
         let out = f(&mut frame);
+        match loopback::outbound(&mut frame) {
+            loopback::Route::Reflect => { looped.push(frame); return out; }
+            loopback::Route::Drop => return out,
+            loopback::Route::Wire => {}
+        }
         let group = len >= 14 && frame[0] & 1 != 0;
         let for_us = len >= 14 && local.iter().any(|m| m[..] == frame[..6]);
         // A frame for another interface of this node goes to it here, not on the wire (it
@@ -658,6 +698,7 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
         for i in 0..net.tcp.len() {
             continue_tcp(i, &mut net.tcp, &mut net.sockets);
         }
+        continue_udp(&mut net.udp, &mut net.sockets);
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
     let mut delay: Option<u64> = None;
@@ -694,6 +735,11 @@ fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local
         Some(i) => {
             let mut dev = internal::Device { rx, out: &mut i.out };
             net.iface.poll(ts, &mut dev, &mut net.sockets);
+            i.out.retain_mut(|frame| match loopback::outbound(frame) {
+                loopback::Route::Reflect => { rx.push_back(frame.clone()); false }
+                loopback::Route::Drop => false,
+                loopback::Route::Wire => true,
+            });
         }
         None => {
             let mut dev = QueueDevice { rx, nic, looped, local };
@@ -786,6 +832,19 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     }
 }
 
+/// UDP sockets: wake an owner when a datagram arrives on an empty socket.
+fn continue_udp(udp: &mut [Option<UdpConn>], sockets: &mut SocketSet<'static>) {
+    for c in udp.iter_mut().flatten() {
+        let now = sockets.get::<udp::Socket>(c.handle).can_recv();
+        if now != c.last {
+            c.last = now;
+            if now && let Some((ntf, bits)) = c.subscriber {
+                let _ = ipc::signal(ntf, bits);
+            }
+        }
+    }
+}
+
 extern "C" fn poll_thread(_arg: u64) -> ! {
     let ntf = *POLL_NTF.lock();
     // When the armed timer fires (uptime ms), if one is armed.
@@ -872,7 +931,21 @@ fn with_conn<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) ->
     Some(f(sockets.get_mut::<tcp::Socket>(c.handle)))
 }
 
-const TCP_BLOB: u64 = 0x5443_5053_4e41_5031; // "TCPSNAP1"
+/// Run `f` on UDP socket `h` of network `net` (None: no such socket).
+fn with_udp<R>(net: u64, h: usize, f: impl FnOnce(&mut udp::Socket<'static>) -> R) -> Option<R> {
+    let mut st = STACK.lock();
+    let Stack { node, vifs, .. } = &mut *st;
+    let Net { udp, sockets, .. } = net_of(node, vifs, net)?;
+    let c = udp.get(h)?.as_ref()?;
+    Some(f(sockets.get_mut::<udp::Socket>(c.handle)))
+}
+
+/// Map a caller's frame for a UDP transfer: (va, pages), unmapped by the caller.
+fn map_caller_frame(frame: Option<CapSlot>, rights: Rights) -> Option<(u64, u64)> {
+    frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, rights).ok().map(|va| (va, pages))))
+}
+
+const TCP_BLOB: u64 = 0x5443_5053_4e41_5032; // "TCPSNAP2": bound listener address
 
 fn state_code(s: tcp::State) -> u64 {
     use tcp::State::*;
@@ -929,6 +1002,7 @@ fn export_tcp(net: &Net) -> Vec<u8> {
         };
         put(&mut b, 1);
         put(&mut b, c.listening_port.map(|p| p as u64 + 1).unwrap_or(0));
+        put(&mut b, c.listening_ip as u64);
         put(&mut b, c.listener_of.map(|l| l as u64 + 1).unwrap_or(0));
         put(&mut b, c.closing as u64);
         if c.listening_port.is_some() {
@@ -1004,12 +1078,14 @@ fn import_tcp(net: &mut Net, blob: &[u8]) -> Result<usize, &'static str> {
             continue;
         }
         let listening = r.u()?;
+        let listening_ip = r.u()? as u32;
         let listener_of = r.u()?;
         let closing = r.u()? != 0;
         if listening != 0 {
             let handle = net.sockets.add(new_tcp_socket(1, 1));
             let mut c = TcpConn::new(handle);
             c.listening_port = Some((listening - 1) as u16);
+            c.listening_ip = listening_ip;
             table.push(Some(c));
             continue;
         }
@@ -1154,6 +1230,11 @@ fn vif_down(st: &mut Stack, id: u64) {
             let _ = cap::delete(ntf);
         }
     }
+    for c in v.net.udp.iter().flatten() {
+        if let Some((ntf, _)) = c.subscriber {
+            let _ = cap::delete(ntf);
+        }
+    }
     dprintln!("netd: {}: interface down", v.name);
 }
 
@@ -1239,6 +1320,186 @@ fn serve(ep: CapSlot) -> ! {
                     Err(e) => ipc::Message::new(e),
                 }
             }
+            net::UDP_OPEN => {
+                let (port, bind_ip) = (msg.word(0) as u16, msg.word(1) as u32);
+                let mut st = STACK.lock();
+                let used = if person >= 16 { sockets_of(&st, person) } else { 0 };
+                let result = (|| {
+                    if used >= net::SOCKETS_PER_PERSON {
+                        return Err(net::E_LIMIT);
+                    }
+                    // A chosen port is a place to be reached at: not on an outbound-only network.
+                    if port != 0 && !may_listen {
+                        return Err(3u64);
+                    }
+                    let Stack { node, vifs, next_port, .. } = &mut *st;
+                    let net = net_of(node, vifs, my_net).ok_or(2u64)?;
+                    let port = if port != 0 {
+                        port
+                    } else {
+                        let mut p = *next_port;
+                        for _ in 0..2000 {
+                            *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
+                            if !net.udp.iter().flatten().any(|c| c.port == p) {
+                                break;
+                            }
+                            p = *next_port;
+                        }
+                        p
+                    };
+                    if net.udp.iter().flatten().any(|c| c.port == port) {
+                        return Err(1);
+                    }
+                    let mut sock = new_udp_socket();
+                    let addr = (bind_ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(bind_ip)));
+                    sock.bind(IpListenEndpoint { addr, port }).map_err(|_| 1u64)?;
+                    let handle = net.sockets.add(sock);
+                    let conn = UdpConn { handle, subscriber: None, last: false, port, owner: person };
+                    let h = match net.udp.iter().position(|c| c.is_none()) {
+                        Some(i) => {
+                            net.udp[i] = Some(conn);
+                            i
+                        }
+                        None => {
+                            net.udp.push(Some(conn));
+                            net.udp.len() - 1
+                        }
+                    };
+                    Ok((h as u64, port))
+                })();
+                drop(st);
+                kick();
+                match result {
+                    Ok((h, p)) => ipc::Message::new(0).word(h).word(p as u64),
+                    Err(e) => ipc::Message::new(e),
+                }
+            }
+            net::UDP_SENDTO => {
+                let (h, ip, port) = (msg.word(0) as usize, msg.word(1) as u32, msg.word(2) as u16);
+                let (len, off) = (msg.word(3) as usize, msg.word(4) as usize);
+                let frame = msg.caps().first().copied();
+                let reply = match map_caller_frame(frame, Rights::READ) {
+                    Some((va, pages)) if len <= net::UDP_MAX_BYTES && off + len <= (pages * 4096) as usize => {
+                        // SAFETY: pages read-only pages mapped at va until unmapped below.
+                        let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
+                        let to = IpEndpoint::new(IpAddress::Ipv4(Ipv4Address::from_bits(ip)), port);
+                        let r = with_udp(my_net, h, |s| s.send_slice(data, to));
+                        let _ = mem::unmap_from(0, va, pages);
+                        kick();
+                        match r {
+                            Some(Ok(())) => ipc::Message::new(0).word(len as u64),
+                            Some(Err(_)) => ipc::Message::new(2),
+                            None => ipc::Message::new(1),
+                        }
+                    }
+                    Some((va, pages)) => {
+                        let _ = mem::unmap_from(0, va, pages);
+                        ipc::Message::new(1)
+                    }
+                    None => ipc::Message::new(1),
+                };
+                if let Some(f) = frame {
+                    let _ = cap::delete(f);
+                }
+                reply
+            }
+            net::UDP_RECVFROM => {
+                let (h, max, off) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2) as usize);
+                let frame = msg.caps().first().copied();
+                let reply = match map_caller_frame(frame, Rights::RW) {
+                    Some((va, pages)) if off < (pages * 4096) as usize => {
+                        let room = ((pages * 4096) as usize - off).min(max);
+                        // SAFETY: pages writable pages mapped at va until unmapped below.
+                        let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, room) };
+                        let r = with_udp(my_net, h, |s| match s.recv() {
+                            Ok((data, meta)) => {
+                                let n = data.len().min(buf.len());
+                                buf[..n].copy_from_slice(&data[..n]);
+                                let IpAddress::Ipv4(a) = meta.endpoint.addr;
+                                Some((u32::from_be_bytes(a.octets()), meta.endpoint.port, n))
+                            }
+                            Err(_) => None,
+                        });
+                        let _ = mem::unmap_from(0, va, pages);
+                        kick();
+                        match r {
+                            Some(Some((ip, port, n))) => ipc::Message::new(0).word(ip as u64).word(port as u64).word(n as u64),
+                            Some(None) => ipc::Message::new(2),
+                            None => ipc::Message::new(1),
+                        }
+                    }
+                    Some((va, pages)) => {
+                        let _ = mem::unmap_from(0, va, pages);
+                        ipc::Message::new(1)
+                    }
+                    None => ipc::Message::new(1),
+                };
+                if let Some(f) = frame {
+                    let _ = cap::delete(f);
+                }
+                reply
+            }
+            net::UDP_INFO => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net) {
+                    Some(Net { udp, sockets, ip, .. }) if udp.get(h).is_some_and(|c| c.is_some()) => {
+                        let c = udp[h].as_ref().unwrap();
+                        let s = sockets.get_mut::<udp::Socket>(c.handle);
+                        let mut bits = net::READY_OPEN;
+                        if s.can_recv() {
+                            bits |= net::READY_RECV;
+                        }
+                        if s.can_send() {
+                            bits |= net::READY_SEND;
+                        }
+                        let waiting = s.peek().map(|(d, _)| d.len()).unwrap_or(0);
+                        let local_ip = ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
+                        ipc::Message::new(0).word(bits).word(local_ip as u64).word(c.port as u64).word(waiting as u64)
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            net::UDP_CLOSE => {
+                let h = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                if let Some(Net { udp, sockets, .. }) = net_of(node, vifs, my_net)
+                    && let Some(c) = udp.get_mut(h).and_then(|c| c.take())
+                {
+                    if let Some((ntf, _)) = c.subscriber {
+                        let _ = cap::delete(ntf);
+                    }
+                    sockets.remove(c.handle);
+                }
+                drop(st);
+                kick();
+                ipc::Message::new(0)
+            }
+            net::UDP_SUBSCRIBE => {
+                let h = msg.word(0) as usize;
+                let bits = msg.word(1);
+                match msg.caps().first() {
+                    Some(&cap) => {
+                        let mut st = STACK.lock();
+                        let Stack { node, vifs, .. } = &mut *st;
+                        match net_of(node, vifs, my_net).and_then(|n| n.udp.get_mut(h)).and_then(|c| c.as_mut()) {
+                            Some(c) => {
+                                if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
+                                    let _ = cap::delete(old);
+                                }
+                                ipc::Message::new(0)
+                            }
+                            None => {
+                                let _ = cap::delete(cap);
+                                ipc::Message::new(1)
+                            }
+                        }
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
             net::TCP_CONNECT => {
                 let ip = msg.word(0) as u32;
                 let port = msg.word(1) as u16;
@@ -1250,13 +1511,15 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     let Stack { node, vifs, next_port, .. } = &mut *st;
                     let net = net_of(node, vifs, my_net).ok_or(2u64)?;
-                    if net.ip.is_none() {
+                    if net.ip.is_none() && ip != 0x7f00_0001 {
                         return Err(2);
                     }
+                    if ip >> 24 == 127 && ip != 0x7f00_0001 { return Err(1); }
                     let mut sock = new_tcp_socket(128, 8);
                     let local = *next_port;
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
-                    sock.connect(net.iface.context(), (Ipv4Address::from_bits(ip), port), local).map_err(|_| 1u64)?;
+                    let source = IpListenEndpoint { addr: (ip == 0x7f00_0001).then_some(IpAddress::Ipv4(Ipv4Address::LOCALHOST)), port: local };
+                    sock.connect(net.iface.context(), (Ipv4Address::from_bits(ip), port), source).map_err(|_| 1u64)?;
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;
@@ -1403,22 +1666,41 @@ fn serve(ep: CapSlot) -> ! {
             net::TCP_LISTEN if !may_listen => ipc::Message::new(3),
             net::TCP_LISTEN => {
                 let port = msg.word(0) as u16;
+                let bind_ip = if msg.len() >= 3 { msg.word(2) as u32 } else { 0 };
                 let backlog = (msg.word(1) as usize).clamp(1, 8);
                 let mut st = STACK.lock();
                 let result = (|| {
-                    let Stack { node, vifs, .. } = &mut *st;
-                    let Net { tcp, sockets, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
+                    let Stack { node, vifs, next_port, .. } = &mut *st;
+                    let Net { tcp, sockets, iface, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
+                    if bind_ip != 0 && !iface.has_ip_addr(Ipv4Address::from_bits(bind_ip)) { return Err(1); }
                     // No address yet is fine (a workload's DHCP lease follows its start).
-                    if port == 0 || (my_net == NODE && port == FABRIC_PORT) {
+                    if my_net == NODE && port == FABRIC_PORT {
                         return Err(1);
                     }
-                    if tcp.iter().flatten().any(|c| c.listening_port == Some(port)) {
+                    let taken = |tcp: &Vec<Option<TcpConn>>, p: u16| tcp.iter().flatten().any(|c| c.listening_port == Some(p) && (c.listening_ip == 0 || bind_ip == 0 || c.listening_ip == bind_ip));
+                    // Port 0: an ephemeral port of the listener's own (paho-mqtt's socketpair
+                    // emulation listens on 127.0.0.1:0 and asks getsockname for the port).
+                    let port = if port != 0 {
+                        port
+                    } else {
+                        let mut p = *next_port;
+                        for _ in 0..2000 {
+                            *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
+                            if !taken(tcp, p) {
+                                break;
+                            }
+                            p = *next_port;
+                        }
+                        p
+                    };
+                    if taken(tcp, port) {
                         return Err(1);
                     }
                     // The listener entry has a placeholder socket of its own (never used).
                     let handle = sockets.add(new_tcp_socket(1, 1));
                     let mut l = TcpConn::new(handle);
                     l.listening_port = Some(port);
+                    l.listening_ip = bind_ip;
                     l.last = (false, false, true);
                     let lidx = tcp_insert(tcp, l);
                     for _ in 0..backlog {
@@ -1505,10 +1787,13 @@ fn serve(ep: CapSlot) -> ! {
                 let Stack { node, vifs, .. } = &mut *st;
                 match net_of(node, vifs, my_net) {
                     Some(Net { tcp, sockets, ip, .. }) if tcp.get(h).is_some_and(|c| c.is_some()) => {
-                        let local_ip = ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
+                        let default_ip = ip.map(|c| u32::from_be_bytes(c.address().octets())).unwrap_or(0);
                         let bits = readiness(sockets, tcp, h);
                         let c = tcp[h].as_ref().unwrap();
                         let s = sockets.get::<tcp::Socket>(c.handle);
+                        let local_ip = if c.listening_port.is_some() { c.listening_ip } else {
+                            s.local_endpoint().map(|e| { let IpAddress::Ipv4(a) = e.addr; u32::from_be_bytes(a.octets()) }).unwrap_or(default_ip)
+                        };
                         let lport = c.listening_port.or_else(|| s.local_endpoint().map(|e| e.port)).unwrap_or(0);
                         let (rip, rport) = match s.remote_endpoint() {
                             Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),

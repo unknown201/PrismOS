@@ -12,6 +12,7 @@
 use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
+use alloc::rc::Rc;
 
 use prism_rt::sys;
 
@@ -76,8 +77,7 @@ impl Launch {
 
 /// The compute class sits on subchannel 1 (SET_OBJECT in `chan.rs`).
 const SUBC: u32 = 1;
-const SHARED_WINDOW: u64 = 0xFE << 24;
-const LOCAL_WINDOW: u64 = 0xFF << 24;
+use crate::mmu::{SHARED_WINDOW, LOCAL_WINDOW};
 /// Turing's two shared-memory carveouts, in the QMD's encoding (KiB / 4 + 1).
 const SMEM_CONFIG_32K: u64 = 32 / 4 + 1;
 const SMEM_CONFIG_64K: u64 = 64 / 4 + 1;
@@ -112,8 +112,8 @@ impl Rm {
     /// Push `words` on the channel followed by a compute report semaphore, and wait for it.
     /// Returns the time from doorbell to semaphore in microseconds.
     pub(crate) fn run_push(&mut self, g: &mut Gsp, words: &[u32], what: &str) -> Result<u64, String> {
-        self.fence += 1;
-        let fence = self.fence;
+        self.reap_dma(g)?;
+        let fence = self.next_fence()?;
         let sem = self.sem_va + 0x30;
         let mut pb = words.to_vec();
         // WAIT_FOR_IDLE: the report semaphore alone runs ahead of the grids (seen on the
@@ -136,6 +136,7 @@ impl Rm {
 
     /// Once per channel: the compute class's memory windows, caches invalidated.
     pub fn compute_init(&mut self, g: &mut Gsp) -> Result<(), String> {
+        self.check()?;
         if self.compute_ready {
             return Ok(());
         }
@@ -158,13 +159,8 @@ impl Rm {
         let us = self.run_push(g, &words, "compute init")?;
         if self.root.is_none() {
             // Arenas: SLOTS constant-bank-0 pages and SLOTS 256-byte QMDs.
-            let root = Dma::alloc(SLOTS * 4096)?;
-            let root_va = self.chan.vmm.alloc_va(root.len as u64, 4096);
-            self.chan.vmm.map(root_va, root.pa, root.len as u64, false, false, false)?;
-            let qmd = Dma::alloc(SLOTS * 256)?;
-            let qmd_va = self.chan.vmm.alloc_va(qmd.len as u64, 4096);
-            self.chan.vmm.map(qmd_va, qmd.pa, qmd.len as u64, false, false, false)?;
-            self.chan.vmm.flush(&g.bar0)?;
+            let (root, root_va) = self.map_dma(g, SLOTS * 4096)?;
+            let (qmd, qmd_va) = self.map_dma(g, SLOTS * 256)?;
             self.root = Some((root, root_va));
             self.qmd = Some((qmd, qmd_va));
         }
@@ -175,11 +171,12 @@ impl Rm {
 
     /// Put a kernel's code in VRAM and map it.
     pub fn load_kernel(&mut self, g: &mut Gsp, f: &cubin::Function) -> Result<Kernel, String> {
+        self.reap_dma(g)?;
         let bar0 = g.bar0;
-        let size = (f.code.len() as u64 + 0xFFF) & !0xFFF;
+        let size = crate::address::page_bytes(f.code.len() as u64)?;
         let pa = self.vram.alloc(size, 4096)?;
         vram_write(&bar0, pa, &f.code)?;
-        let va = self.chan.vmm.alloc_va(size, 4096);
+        let va = self.chan.vmm.alloc_va(size, 4096)?;
         self.chan.vmm.map(va, pa, size, true, false, false)?;
         self.chan.vmm.flush(&bar0)?;
         g.note(alloc::format!("kernel {}: {} bytes of SASS at VRAM {pa:#x}, VA {va:#x}; {} registers, {} barrier(s), params {} bytes at {:#x}", f.name, f.code.len() - f.func_offset, f.regs, f.barriers, f.params_size, f.params_offset));
@@ -261,13 +258,21 @@ impl Rm {
     /// Copy `len` bytes with the copy engine (either side virtual in the channel's VA
     /// space, or a physical system-memory address). Returns the time in µs.
     pub fn copy(&mut self, g: &mut Gsp, src: Addr, dst: Addr, len: u64) -> Result<u64, String> {
+        crate::address::dma_address(src.addr(), len)?;
+        crate::address::dma_address(dst.addr(), len)?;
+        // Bound command construction before allocating its Vec, even for a malformed
+        // privileged request. Each chunk uses ten words, plus at most eight overhead.
+        if len.div_ceil(CE_CHUNK) > (self.push.len / 4).saturating_sub(8) as u64 / 10 {
+            return Err(String::from("GPU transfer exceeds the pushbuffer capacity"));
+        }
         self.compute_init(g)?;
+        self.reap_dma(g)?;
         if len == 0 {
             return Ok(0);
         }
-        self.fence += 1;
-        let fence = self.fence;
+        let fence = self.next_fence()?;
         let sem = self.sem_va + 0x40;
+        let [sem_upper, sem_lower] = crate::address::dma_address(sem, 4)?;
         let mut words = Vec::new();
         let mut flags = 2 | (1 << 2) | (1 << 7) | (1 << 8); // NON_PIPELINED, FLUSH, PITCH src and dst
         let (mut s, mut d) = (src.addr(), dst.addr());
@@ -283,10 +288,14 @@ impl Rm {
         while rem > 0 {
             let n = rem.min(CE_CHUNK);
             let last = n == rem;
-            words.extend([mthd(CE_SUBC, 0x0400, 4), (s >> 32) as u32 & 0xFF, s as u32, (d >> 32) as u32 & 0xFF, d as u32]);
+            // NVC5B5 OFFSET_{IN,OUT}_UPPER and SET_SEMAPHORE_A are 17 bits:
+            // https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/dma-copy/clc5b5.h
+            let [src_upper, src_lower] = crate::address::dma_address(s, n)?;
+            let [dst_upper, dst_lower] = crate::address::dma_address(d, n)?;
+            words.extend([mthd(CE_SUBC, 0x0400, 4), src_upper, src_lower, dst_upper, dst_lower]);
             words.extend([mthd(CE_SUBC, 0x0418, 2), n as u32, 1]); // LINE_LENGTH_IN, LINE_COUNT
             if last {
-                words.extend([mthd(CE_SUBC, 0x0240, 3), (sem >> 32) as u32 & 0xFF, sem as u32, fence]);
+                words.extend([mthd(CE_SUBC, 0x0240, 3), sem_upper, sem_lower, fence]);
             }
             words.extend([mthd(CE_SUBC, 0x0300, 1), flags | if last { 1 << 3 } else { 0 }]); // LAUNCH_DMA (+ RELEASE_ONE_WORD_SEMAPHORE)
             s += n;
@@ -355,10 +364,7 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     let fill_i = rm.kernel(g, "hello", "fill")?;
     let n: u32 = 4096;
     let mul: u32 = 3;
-    let out = Dma::alloc(n as usize * 4)?;
-    let out_va = rm.chan.vmm.alloc_va(out.len as u64, 4096);
-    rm.chan.vmm.map(out_va, out.pa, out.len as u64, false, false, false)?;
-    rm.chan.vmm.flush(&g.bar0)?;
+    let (out, out_va) = rm.map_dma(g, n as usize * 4)?;
     let block = 256;
     let us = rm.launch_list(g, &[Launch::new(fill_i, [n.div_ceil(block), 1, 1], [block, 1, 1], &[&out_va.to_le_bytes(), &n.to_le_bytes(), &mul.to_le_bytes()])])?;
     let o = out.as_slice();
@@ -388,15 +394,9 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
     // vadd(a, b, c, n) on floats.
     let vadd_i = rm.kernel(g, "hello", "vadd")?;
     let m: u32 = 1024;
-    let bufs: Vec<(Dma, u64)> = (0..3)
-        .map(|_| -> Result<(Dma, u64), String> {
-            let d = Dma::alloc(m as usize * 4)?;
-            let va = rm.chan.vmm.alloc_va(d.len as u64, 4096);
-            rm.chan.vmm.map(va, d.pa, d.len as u64, false, false, false)?;
-            Ok((d, va))
-        })
+    let bufs: Vec<(Rc<Dma>, u64)> = (0..3)
+        .map(|_| rm.map_dma(g, m as usize * 4))
         .collect::<Result<_, _>>()?;
-    rm.chan.vmm.flush(&g.bar0)?;
     for i in 0..m as usize {
         bufs[0].0.write_u32(i * 4, (i as f32 * 0.5).to_bits());
         bufs[1].0.write_u32(i * 4, (1000.0 - i as f32).to_bits());
@@ -417,8 +417,8 @@ pub fn demo(g: &mut Gsp, rm: &mut Rm) -> Result<String, String> {
         return Err(String::from("vadd produced wrong values"));
     }
     // Copy engine round trip: 64 MiB system memory -> VRAM -> system memory.
-    let src = Dma::alloc(64 << 20)?;
-    let dst = Dma::alloc(64 << 20)?;
+    let (src, _) = rm.map_dma(g, 64 << 20)?;
+    let (dst, _) = rm.map_dma(g, 64 << 20)?;
     for i in (0..src.len).step_by(4096) {
         src.write_u32(i, (i as u32).wrapping_mul(2654435761));
     }

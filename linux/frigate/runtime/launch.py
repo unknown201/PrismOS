@@ -1,0 +1,331 @@
+"""PrismOS supervisor for the unmodified upstream Frigate runtime.
+
+The Docker image starts go2rtc, nginx and Frigate under s6; PrismOS has no s6 and no
+shell tooling (tempio, jq, openssl), so this process does what those run scripts do:
+prepare the environment, render nginx's generated includes, write go2rtc's config and
+keep the three programs running. It exits with Frigate's status when Frigate ends, so
+procd's workload supervision decides about a restart.
+
+Files under /opt/prism/seed/config are copied into an empty /config on first start
+(development images carry the operator's configuration and model there).
+"""
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+
+CONFIG_DIR = '/config'
+SEED_DIR = '/opt/prism/seed'
+ENV_FILE = CONFIG_DIR + '/prism.env'
+GO2RTC_CONFIG = '/dev/shm/go2rtc.yaml'
+NGINX = '/usr/local/nginx/sbin/nginx'
+NGINX_CONF = '/usr/local/nginx/conf'
+GO2RTC = '/usr/local/go2rtc/bin/go2rtc'
+PYTHON = sys.executable or '/usr/bin/python3.11'
+CERT_DIR = '/etc/letsencrypt/live/frigate'
+
+
+def log(message):
+    print(f'[prism-frigate] {message}', flush=True)
+
+
+def load_env_file():
+    """KEY=VALUE lines; only FRIGATE_* names are exported (RTSP passwords and the like)."""
+    try:
+        with open(ENV_FILE, encoding='utf-8') as source:
+            lines = source.read().splitlines()
+    except FileNotFoundError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith('#') or '=' not in line:
+            continue
+        key, value = line.split('=', 1)
+        key = key.strip()
+        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key == 'TZ':
+            os.environ[key] = value.strip().strip('"').strip("'")
+    zone = os.environ.get('TZ', '')
+    zone_file = f'/usr/share/zoneinfo/{zone}'
+    if re.fullmatch(r'[A-Za-z0-9_+\-]+(/[A-Za-z0-9_+\-]+)*', zone) and os.path.isfile(zone_file):
+        # The children inherit this file view: every process reads the same local zone.
+        try:
+            if os.path.islink('/etc/localtime') or os.path.exists('/etc/localtime'):
+                os.remove('/etc/localtime')
+            os.symlink(zone_file, '/etc/localtime')
+        except OSError as error:
+            log(f'cannot point /etc/localtime at {zone}: {error}')
+
+
+def seed_config():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    present = [n for n in ('config.yml', 'config.yaml', 'config.json') if os.path.isfile(os.path.join(CONFIG_DIR, n))]
+    seed = os.path.join(SEED_DIR, 'config')
+    if present or not os.path.isdir(seed):
+        return
+    log(f'seeding an empty {CONFIG_DIR} from {seed}')
+    for root, _dirs, files in os.walk(seed):
+        relative = os.path.relpath(root, seed)
+        target = CONFIG_DIR if relative == '.' else os.path.join(CONFIG_DIR, relative)
+        os.makedirs(target, exist_ok=True)
+        for name in files:
+            destination = os.path.join(target, name)
+            if not os.path.exists(destination):
+                shutil.copyfile(os.path.join(root, name), destination)
+
+
+def prepare_environment():
+    os.environ.setdefault('PATH', '/usr/local/go2rtc/bin:/usr/local/nginx/sbin:/usr/local/bin:/usr/bin:/bin')
+    os.environ.setdefault('DEFAULT_FFMPEG_VERSION', '7.0')
+    os.environ.setdefault('INCLUDED_FFMPEG_VERSIONS', '7.0')
+    os.environ.setdefault('OPENCV_FFMPEG_LOGLEVEL', '8')
+    os.environ.setdefault('TOKENIZERS_PARALLELISM', 'false')
+    os.environ.setdefault('TRANSFORMERS_NO_ADVISORY_WARNINGS', '1')
+    os.environ.setdefault('HAILORT_LOGGER_PATH', 'NONE')
+    os.environ.setdefault('PYTHONDONTWRITEBYTECODE', '1')
+    os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
+    os.environ.setdefault('OMP_NUM_THREADS', '1')
+    load_env_file()
+    if 'LIBAVFORMAT_VERSION_MAJOR' not in os.environ:
+        os.environ['LIBAVFORMAT_VERSION_MAJOR'] = libavformat_major()
+    # /dev/shm holds flat named objects on PrismOS (no directories), so nginx's proxy
+    # cache lives under /tmp instead (see render_nginx). The other directories are in
+    # this process's file view, which the children inherit through fork and exec.
+    for directory in ('/tmp/nginx_cache', '/usr/local/nginx/logs', '/tmp/cache', '/media/frigate',
+                      '/etc/letsencrypt/www', CERT_DIR, '/var/run'):
+        os.makedirs(directory, exist_ok=True)
+
+
+def libavformat_major():
+    """What the s6 scripts grep out of `ffmpeg -version` (ffmpeg 7.0 ships libavformat 61)."""
+    ffmpeg = f'/usr/lib/ffmpeg/{os.environ["DEFAULT_FFMPEG_VERSION"]}/bin/ffmpeg'
+    try:
+        output = subprocess.run([ffmpeg, '-version'], capture_output=True, text=True, timeout=60).stdout
+        match = re.search(r'libavformat\W+(\d+)', output)
+        if match:
+            return match.group(1)
+    except (OSError, subprocess.SubprocessError) as error:
+        log(f'ffmpeg version probe failed: {error}')
+    return '61'
+
+
+def frigate_config():
+    """The raw configuration mapping, as the nginx/go2rtc helpers read it (may be empty)."""
+    sys.path.insert(0, '/opt/frigate')
+    try:
+        from frigate.util.config import find_config_file
+    finally:
+        sys.path.remove('/opt/frigate')
+    path = find_config_file()
+    try:
+        with open(path, encoding='utf-8') as source:
+            text = source.read()
+    except FileNotFoundError:
+        return {}
+    if path.endswith('.json'):
+        return json.loads(text) or {}
+    from ruamel.yaml import YAML
+    return YAML().load(text) or {}
+
+
+def render_nginx(config):
+    cpus = min(max(os.cpu_count() or 1, 1), 4)
+    conf = os.path.join(NGINX_CONF, 'nginx.conf')
+    with open(conf, encoding='utf-8') as source:
+        text = source.read()
+    text = re.sub(r'worker_processes \w+;', f'worker_processes {cpus};', text)
+    text = text.replace('proxy_cache_path /dev/shm/nginx_cache ', 'proxy_cache_path /tmp/nginx_cache ')
+    # No Linux AIO (io_setup) here; nginx would log an emergency per worker and fall back anyway.
+    text = text.replace('\n        aio on;\n', '\n        aio off;\n')
+    with open(conf, 'w', encoding='utf-8') as target:
+        target.write(text)
+
+    base_path = os.environ.get('FRIGATE_BASE_PATH', '')
+    base = ''
+    if base_path:
+        base = (f'location = {base_path} {{\n    return 302 {base_path}/;\n}}\n\n'
+                f'location ^~ {base_path}/ {{\n    rewrite ^{base_path}/(.*) /$1 break;\n'
+                '    proxy_pass $scheme://127.0.0.1:8971;\n    proxy_http_version 1.1;\n'
+                '    proxy_set_header Upgrade $http_upgrade;\n    proxy_set_header Connection "upgrade";\n'
+                f'    proxy_set_header Host $host;\n    proxy_set_header X-Ingress-Path {base_path};\n'
+                '    access_log off;\n}\n')
+    with open(os.path.join(NGINX_CONF, 'base_path.conf'), 'w', encoding='utf-8') as target:
+        target.write(base)
+
+    tls = config.get('tls', {'enabled': True}) if isinstance(config, dict) else {'enabled': True}
+    certs = all(os.path.isfile(os.path.join(CERT_DIR, n)) for n in ('fullchain.pem', 'privkey.pem'))
+    listen = '# intended for internal traffic, not protected by auth\nlisten 5000;\n\n'
+    if tls.get('enabled', True) and certs:
+        listen += ('# intended for external traffic, protected by auth\nlisten 8971 ssl;\n\n'
+                   f'ssl_certificate {CERT_DIR}/fullchain.pem;\nssl_certificate_key {CERT_DIR}/privkey.pem;\n'
+                   'ssl_session_timeout 1d;\nssl_session_cache shared:MozSSL:10m;\nssl_session_tickets off;\n'
+                   'ssl_protocols TLSv1.3;\nssl_prefer_server_ciphers off;\n'
+                   'add_header Strict-Transport-Security "max-age=63072000" always;\n'
+                   'location /.well-known/acme-challenge/ {\n    default_type "text/plain";\n    root /etc/letsencrypt/www;\n}\n')
+    else:
+        if tls.get('enabled', True):
+            # No openssl in this runtime to make the self-signed default; the cluster
+            # gateway terminates TLS in front of the workload instead.
+            log('no TLS certificate under ' + CERT_DIR + '; port 8971 serves plain HTTP')
+        listen += '# intended for external traffic, protected by auth\nlisten 8971;\n'
+    with open(os.path.join(NGINX_CONF, 'listen.conf'), 'w', encoding='utf-8') as target:
+        target.write(listen)
+
+
+LOG_DIR = CONFIG_DIR + '/logs'
+# Lines echoed to the console per window: the console is the serial line, and every
+# Frigate process blocks on its next log line once that line is saturated.
+ECHO_LIMIT, ECHO_WINDOW = 20, 10.0
+ECHO_MARKERS = ('ERROR', 'Traceback', 'Error', 'CRITICAL', 'FATAL', 'emerg', 'panic')
+
+
+class Pump(threading.Thread):
+    """Copy a child's output to its log file on the store; echo errors, rate-limited."""
+    echoed, window_start = 0, 0.0
+    lock = threading.Lock()
+
+    def __init__(self, name, pipe):
+        super().__init__(name=f'pump:{name}', daemon=True)
+        self.child_name, self.pipe = name, pipe
+
+    def run(self):
+        os.makedirs(LOG_DIR, exist_ok=True)
+        try:
+            target = open(os.path.join(LOG_DIR, f'{self.child_name}.log'), 'ab', buffering=0)
+        except OSError as error:
+            log(f'{self.child_name}: no log file ({error}); output stays on the console')
+            target = None
+        for raw in self.pipe:
+            if target is not None:
+                try:
+                    target.write(raw)
+                except OSError:
+                    pass
+            line = raw.decode(errors='replace').rstrip()
+            if target is None or any(marker in line for marker in ECHO_MARKERS):
+                self.echo(line)
+        if target is not None:
+            target.close()
+
+    @classmethod
+    def echo(cls, line):
+        now = time.monotonic()
+        with cls.lock:
+            if now - cls.window_start > ECHO_WINDOW:
+                cls.window_start, cls.echoed = now, 0
+            cls.echoed += 1
+            if cls.echoed > ECHO_LIMIT:
+                return
+        print(line, flush=True)
+
+
+class Child:
+    def __init__(self, name, command, cwd=None, restart=True):
+        self.name, self.command, self.cwd, self.restart = name, command, cwd, restart
+        self.process = None
+        self.started = 0.0
+        self.failures = 0
+
+    def start(self):
+        self.started = time.monotonic()
+        self.process = subprocess.Popen(self.command, cwd=self.cwd, stdin=subprocess.DEVNULL,
+                                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+        Pump(self.name, self.process.stdout).start()
+        log(f'{self.name} started (pid {self.process.pid}); log {LOG_DIR}/{self.name}.log')
+
+    def poll(self):
+        return None if self.process is None else self.process.poll()
+
+    def stop(self, sig=signal.SIGTERM):
+        if self.process is not None and self.process.poll() is None:
+            try:
+                self.process.send_signal(sig)
+            except OSError:
+                pass
+
+
+def run_go2rtc_config():
+    if os.path.exists(GO2RTC_CONFIG):
+        os.unlink(GO2RTC_CONFIG)
+    result = subprocess.run([PYTHON, '/usr/local/go2rtc/create_config.py'], cwd='/opt/frigate')
+    if result.returncode != 0:
+        log(f'go2rtc configuration failed ({result.returncode}); go2rtc runs with an empty config')
+        with open(GO2RTC_CONFIG, 'w', encoding='utf-8') as target:
+            target.write('api:\n  origin: "*"\nlog:\n  format: text\n')
+
+
+def main():
+    # The seed may carry /config/prism.env: it must be in place before the environment is read.
+    seed_config()
+    prepare_environment()
+    config = {}
+    try:
+        config = frigate_config()
+    except Exception as error:  # a broken config is Frigate's to report
+        log(f'configuration not readable here ({error!r}); Frigate validates it')
+    try:
+        render_nginx(config)
+    except OSError as error:
+        log(f'nginx configuration failed: {error}')
+    go2rtc_binary = GO2RTC
+    if os.access(os.path.join(CONFIG_DIR, 'go2rtc'), os.X_OK):
+        go2rtc_binary = os.path.join(CONFIG_DIR, 'go2rtc')
+        log(f'using the go2rtc binary from {go2rtc_binary}')
+    run_go2rtc_config()
+
+    children = [
+        Child('go2rtc', [go2rtc_binary, f'-config={GO2RTC_CONFIG}']),
+        Child('nginx', [NGINX]),
+        Child('frigate', [PYTHON, '-u', '-m', 'frigate'], cwd='/opt/frigate', restart=False),
+    ]
+    stopping = {'flag': False}
+
+    def on_signal(signum, _frame):
+        stopping['flag'] = True
+        log(f'signal {signum}: stopping Frigate')
+        children[2].stop(signal.SIGTERM)
+
+    signal.signal(signal.SIGTERM, on_signal)
+    signal.signal(signal.SIGINT, on_signal)
+    for child in children:
+        child.start()
+        time.sleep(0.5)
+
+    status = 0
+    while True:
+        time.sleep(1)
+        frigate = children[2]
+        code = frigate.poll()
+        if code is not None:
+            status = code
+            log(f'frigate ended with status {code}')
+            break
+        for child in children[:2]:
+            code = child.poll()
+            if code is None or stopping['flag']:
+                continue
+            uptime = time.monotonic() - child.started
+            child.failures = 0 if uptime > 60 else child.failures + 1
+            delay = min(5 * (child.failures + 1), 30)
+            log(f'{child.name} ended with status {code} after {uptime:.0f}s; restarting in {delay}s')
+            time.sleep(delay)
+            if child.name == 'go2rtc':
+                run_go2rtc_config()
+            child.start()
+
+    for child in children[:2]:
+        child.stop(signal.SIGTERM)
+    deadline = time.monotonic() + 15
+    for child in children[:2]:
+        while child.poll() is None and time.monotonic() < deadline:
+            time.sleep(0.2)
+        child.stop(signal.SIGKILL)
+    sys.exit(status if status >= 0 else 128 - status)
+
+
+if __name__ == '__main__':
+    main()

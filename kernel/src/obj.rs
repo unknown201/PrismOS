@@ -107,6 +107,7 @@ impl Drop for FrameObj {
 /// they were charged to when their last capability goes.
 pub struct MemoryPool {
     pub remaining: AtomicUsize,
+    pub limit: usize,
     parent: Option<Arc<MemoryPool>>,
 }
 
@@ -114,6 +115,7 @@ impl MemoryPool {
     pub fn new(frames: usize) -> Arc<Self> {
         Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
+            limit: frames,
             parent: None,
         })
     }
@@ -122,6 +124,7 @@ impl MemoryPool {
     pub fn split(self: &Arc<Self>, frames: usize) -> Arc<Self> {
         Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
+            limit: frames,
             parent: Some(self.clone()),
         })
     }
@@ -248,6 +251,9 @@ pub struct Process {
     pub threads: Mutex<Vec<Weak<Thread>>>,
     pub next_thread_index: AtomicU32,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
+    /// The supervisor used instead while a thread runs on each CPU (index = CPU), so a
+    /// syscall can be served on the CPU it was made on. `supervisor` covers the rest.
+    pub supervisors: Mutex<Vec<Option<Arc<Endpoint>>>>,
     /// Threads created and not yet dead.
     pub live_threads: AtomicU32,
     /// CPU cycles of threads that already died (live threads keep their own count).
@@ -273,6 +279,7 @@ impl Process {
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             supervisor: Mutex::new(None),
+            supervisors: Mutex::new(Vec::new()),
             live_threads: AtomicU32::new(0),
             cpu_cycles_dead: AtomicU64::new(0),
             ipc_ops: AtomicU64::new(0),
@@ -434,6 +441,8 @@ pub struct Thread {
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
+    /// `CpuPin`: stays on its home CPU (never stolen or rehomed).
+    pub pinned: core::sync::atomic::AtomicBool,
     /// x87/SSE state while the thread is switched out (`fxsave64` image).
     pub fpu: FpuArea,
 }

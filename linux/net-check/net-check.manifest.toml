@@ -1,0 +1,14 @@
+# Diagnostic: the Linux personality's networking as Frigate's clients use it (own DHCP interface).
+[program]
+name = "net-check"
+abi = "linux"
+singleton = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "net-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /net-check.py"
+movable = false

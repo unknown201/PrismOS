@@ -6,7 +6,7 @@
 //! `store.rs`), where `procd`, `gpud` and `webd` find what is installed by tag. The boot
 //! image's files are seeded into the store the same way at boot.
 //!
-//! Index format (one package per line): `name version kind file size blake3hex`.
+//! Index format: `name version kind file size blake3hex [optional]`.
 
 #![no_std]
 #![no_main]
@@ -73,6 +73,7 @@ mod esp {
         fat.write(&mut Esp, "kernel-x86_64", data, false).map_err(|e| if e.contains("do not fit") { alloc::format!("new kernel: {e}") } else { e })
     }
 }
+mod updates;
 const BIT_TCP: u64 = 1 << 0;
 const BIT_TIMEOUT: u64 = 1 << 1;
 const FETCH_TIMEOUT_MS: u64 = 15_000;
@@ -86,6 +87,8 @@ struct IndexEntry {
     file: String,
     size: u64,
     digest: String,
+    /// Available for explicit install; never pulled in by a machine-wide update.
+    optional: bool,
 }
 
 struct Installed {
@@ -286,6 +289,16 @@ fn refresh_index() -> Result<Vec<IndexEntry>, String> {
             file: f[3].into(),
             size: f[4].parse().unwrap_or(0),
             digest: f[5].into(),
+            optional: match f.get(6) {
+                Some(&"optional") => true,
+                None => false,
+                Some(other) => {
+                    // An index this package manager does not understand: say so rather
+                    // than treating the row as an ordinary package.
+                    dprintln!("pkgd: index row {} has an unknown field {other:?}; treated as not optional", f[0]);
+                    false
+                }
+            },
         });
     }
     STATE.lock().index = entries.clone();
@@ -478,7 +491,7 @@ extern "C" fn self_restart_thread(_: u64) -> ! {
     }
 }
 
-/// Bring every package the repository offers to its repository version: installed ones
+/// Bring installed and non-optional boot packages to their repository versions:
 /// whose digest changed, and the ramdisk's own programs, services, manifests and kernel,
 /// which count as installed at the ramdisk's build (`build.txt`). After `cargo xtask
 /// publish`, `pkg update @all` is how the nodes move on without a flash.
@@ -491,10 +504,7 @@ fn update_all() -> Result<String, String> {
     let total = entries.len();
     let stale: Vec<IndexEntry> = entries
         .into_iter()
-        .filter(|e| match installed.iter().find(|(n, _)| *n == e.name) {
-            Some((_, digest)) => *digest != e.digest,
-            None => !build.is_empty() && !e.version.ends_with(&alloc::format!("-{build}")),
-        })
+        .filter(|e| updates::needed(e.optional, installed.iter().find(|(n, _)| *n == e.name).map(|(_, d)| d.as_str()), &e.digest, &e.version, &build))
         .collect();
     let current = total - stale.len();
     // Fetch everything first, while the network is untouched: restarting netd (a service

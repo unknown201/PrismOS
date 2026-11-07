@@ -1,0 +1,186 @@
+# The cloud store: reaching the host's shares from PrismOS workloads
+
+Status: draft, revision 1, 2026-11-05, for Josh's review (Section 7 lists the decisions).
+Written against the V6 specification (Sections 4.2 and 5.5), the Frigate port
+(`docs/frigate.md`), the one-machine proposal (workload mounts, W2) and the gateway
+proposal (service principals, G1/G2).
+
+## 1. What exists today
+
+The Proxmox node `host` (10.20.25.5) owns the "cloud store": a ZFS pool `cloud-store`
+(two 24 TB members, 47 TB usable, 2.9 TB used) and an LVM volume group of the same name
+with ext4 thin volumes (`nvr` 1 TB, `photos` 870 GB, `backup` 350 GB, `faa` 200 GB on
+the NVMe and SATA members). Everything the containers use lives in the ZFS dataset
+`cloud-store/skydrive`:
+
+| Path on `host` | Served as | Used by |
+| --- | --- | --- |
+| `/cloud-store/skydrive` | Samba share `skydrive` (SMB 3.1.1, `guest ok`, `valid users = root`) | Windows `Z:`, every machine on the LAN |
+| `/cloud-store/skydrive/config` | virtiofs mapping `config` of VM 150 (docker) | `/mnt/config`: Frigate's `/config`, jellyseerr, photoprism, chrome |
+| `/cloud-store/skydrive/nvr` | virtiofs mapping `nvr` of VM 150 | `/mnt/nvr`: Frigate's `/media/frigate` (recordings until 2026-10-31) |
+| `/cloud-store/skydrive/{photos,backup,faa,code,torrent,images}` | the share | photoprism, backups, the FAA data, code |
+
+The docker VM's compose files mount the share's directories with CIFS 3.0 (the older
+`mount-drive.sh`) or virtiofs (the current VM configuration). The containers read and
+write those directories directly; the file names and layout are the applications' own.
+
+Josh's requirement (2026-11-05): keep that arrangement when the containers move to
+PrismOS: either compatibility with the drive partitions, or an SMB2/3 translation layer.
+**Until further notice nothing on the cloud store is modified by PrismOS.**
+
+## 2. What "compatibility with the partition" would mean
+
+The data sits on ZFS. A ZFS reader (even read-only) is a large, long project and the pool
+cannot be handed to a VM while the host keeps serving it. The ext4 thin volumes are
+readable with a modest driver, but they hold the older `/mnt/nvr` and `/mnt/photos`
+trees, not the `skydrive` tree the containers use, and they too would have to leave the
+host's control. So partition-level access buys little and costs the host its storage.
+
+What the containers actually consume is **a directory tree on the host**, reached through
+a file protocol. Two protocols already serve that tree, and both can be spoken by a
+PrismOS service:
+
+- **SMB2/3** from any node on the LAN, through `netd`, to the share the host already
+  exports. Nothing changes on the host. Windows reaches the same tree the same way.
+- **virtio-fs** (FUSE over a virtio queue) from a VM on `host` only, through a Proxmox
+  directory mapping (`nvr` and `config` exist already). Fast (shared memory, no network
+  stack), but the mapping is per VM and per node, and piper cannot use it.
+
+## 3. Proposal: a share service with the store's file interface
+
+A new service, `sharefsd`, mounts remote directory trees and serves them to Linux
+workloads and to the native tools through a narrow file interface. Workloads see a share
+as an ordinary mount in their manifest:
+
+```toml
+mounts = ["/media/frigate=share:skydrive/nvr", "/mnt/photos=share:skydrive/photos ro"]
+```
+
+`share:<name>/<path>` names a configured share and a directory inside it. Shares are
+cluster configuration records in the store (machine tags, `backup`): server, share name,
+protocol, credentials (a secret record, machine-owned, never shown), and the default
+mode. The default and the only implemented mode in the first stage is **read-only**; a
+`rw` mount is refused until Section 5's write stage is built and Josh lifts the freeze.
+
+### 3.1 The interface
+
+`prism_abi::share` is deliberately small and path-based (the share is someone else's
+tree; the store's node/tag model does not apply to it): `OPEN(path, flags) -> handle`,
+`READ(handle, offset, len, frame)`, `STAT(path|handle)`, `READDIR(handle, cursor)`,
+`CLOSE(handle)`, and, in the write stage, `WRITE`, `TRUNCATE`, `MKDIR`, `UNLINK`,
+`RENAME`, `SETATTR`. Bulk data moves through frames, as `net::TCP_RECV_FRAME` and
+`store::READ_FRAME` do today. Every request carries the caller's badge; `sharefsd`
+decides by the same access table casd uses (service principal `svc:frigate` may read
+`skydrive/nvr` because its manifest mounts it and the policy allows
+`use share:skydrive/nvr`).
+
+linuxd gets a third mount kind beside its rootfs and store mounts: `FdKind::Share`,
+with `read`, `pread`, `fstat`, `getdents`, `mmap` (private, read-only; shared mappings
+copy through the same cache as mounted store files), `access`, `readlink` (none: shares
+are followed on the server) and, later, the write calls. `/proc/<pid>/mounts` lists the
+mount as `share <path> cifs ro 0 0` so Frigate's `psutil.disk_partitions` works.
+
+### 3.2 Back ends
+
+**SMB2/3 client (stage R1).** Dialects 2.1 and 3.0.2 (3.1.1 when negotiation
+contexts are added), over `netd` TCP to port 445: NEGOTIATE, SESSION_SETUP (anonymous or
+NTLMv2 with a stored credential; the host's `map to guest = bad user` makes an unknown
+user a guest), TREE_CONNECT, CREATE, READ, QUERY_DIRECTORY, QUERY_INFO, CLOSE, with
+credit accounting and 1 MiB reads. Signing is implemented (HMAC-SHA256 for 2.1, AES-CMAC
+for 3.x) and used when the server requires it; encryption (AES-128-GCM) is stage R3. The
+share's directory listing and attributes are cached for one second per directory, so a
+Frigate recordings scan does not round-trip per file. Reconnect with the same session on
+a lost connection; open handles are reopened by path (durable handles are stage R3).
+
+**virtio-fs client (stage R4, optional).** A FUSE protocol client over a virtio device
+(`prism-virtio`), for VMs on `host`: `FUSE_INIT`, `LOOKUP`, `GETATTR`, `OPEN`, `READ`,
+`READDIRPLUS`, `RELEASE`. It serves the same interface, so a manifest does not change
+when the workload lands on a node with a mapping; procd prefers that node when the
+share's record names it (`fast_on = ["prism-5fb6"]`).
+
+## 4. How Frigate uses it
+
+Frigate's configuration, SQLite database and model cache are hot, small and lock-heavy;
+upstream advises against network storage for `/config`, and SQLite over SMB is unsafe.
+So `/config` stays on the node's own store (`/var/frigate/config`), seeded once from
+`skydrive/config/frigate` (configuration and model, never the database). Recordings,
+clips and exports (`/media/frigate`) are the large, sequential, append-only data: they
+belong on the cloud store, exactly as `/mnt/nvr` does today.
+
+Until the write freeze ends, Frigate records to the node's store and the cloud store is
+mounted read-only at `/media/frigate/archive`, so the old recordings are visible in the
+Frigate UI (its recordings browser walks the directory tree) without a byte written to
+the share. When writing is allowed, `/media/frigate=share:skydrive/nvr rw` replaces
+that, and the node-local directory becomes the cache only.
+
+## 5. Stages
+
+| Stage | Delivers | Verification |
+| --- | --- | --- |
+| R1 | `sharefsd` with the SMB2 read-only client; `share add|ls|rm`; linuxd `FdKind::Share` read path; manifests `share:` mounts; `/proc` mount lines | QEMU: a Samba container in the build container (127) serving a fixture tree; host tests for the SMB2 message codec and the directory cache. LAN: `ls -R` of `skydrive/nvr/recordings` from a workload, Frigate's recordings browser showing the archive |
+| R2 | Write path (`WRITE`, `SET_INFO`, `CREATE` with delete-on-close, `RENAME`), `rw` mounts gated by policy and by the share record's `writable = true` | Frigate recording to the share for an hour; recordings play back from the UI; nothing else on the share changed (a before/after tree hash) |
+| R3 | SMB 3.1.1 negotiation contexts, encryption, durable handles, credential records with rotation | signed and sealed sessions against the host's Samba |
+| R4 | virtio-fs back end and `fast_on` placement | the docker VM's mappings reused by VM 126 |
+
+R1 is the only stage needed for "do not modify the files"; R2 waits for Josh's word.
+
+## 6. What this does not do
+
+- No ZFS or ext4 driver; the host keeps its disks and its Samba/virtiofs exports.
+- No SMB server: PrismOS does not re-export the cloud store (Windows keeps `Z:`).
+- No change to how the store (casd) works; shares are not nodes, carry no tags and are
+  not replicated or backed up by PrismOS.
+
+## 7. Decisions for Josh
+
+1. SMB2/3 first (works from both nodes, no host changes), virtio-fs as the later fast
+   path: agreed?
+2. Credentials: connect as guest (the share allows it) or add a dedicated Samba user for
+   PrismOS so the host's audit shows who read what? A user is recommended.
+3. Frigate's layout under PrismOS: `/config` on the node, recordings on the share once R2
+   is allowed (Section 4): agreed?
+4. The read-only archive mount at `/media/frigate/archive` in the meantime: wanted, or
+   skip until R2?
+
+## 8. Status (2026-11-06)
+
+Josh's decisions: an SMB2/3 client that reads anywhere and writes only inside one
+scratch directory of the share (`prismos-scratch/`), virtio-fs later.
+
+Built (uncommitted on master):
+
+- `crates/prism-smb`: the SMB2/3 client codec and session state, sans I/O (NEGOTIATE
+  2.0.2–3.0.2, SESSION_SETUP with raw NTLMSSP, TREE_CONNECT, CREATE, CLOSE, READ, WRITE,
+  FLUSH, QUERY_DIRECTORY, SET_INFO for truncate, delete-on-close and rename, ECHO, LOGOFF),
+  credits and multi-credit reads, interim `STATUS_PENDING` replies. `ntlm.rs` has MD4,
+  MD5, HMAC-MD5 and NTLMv2 responses, checked against the [MS-NLMP] 4.2.4 vectors.
+  Unsigned and unencrypted (stage R3). Host tests: `cargo test -p prism-smb`.
+- `user/sharefsd`: the share service. One TCP connection per (server, share) through
+  `netd`, remade after a transport error; anonymous first, then an unknown user the
+  server may map to guest, or `user:password@` from the mount spec. Directory listings
+  cached for a second. Every write path (open for writing, create, truncate, unlink,
+  mkdir, rename) is refused with `EROFS` outside `prismos-scratch/`.
+- `prism_abi::share`: the service protocol (inline reads and writes up to a message,
+  frames for bulk).
+- `linuxd`: a mount whose target is `share://[user[:password]@]server/share[/path]` is
+  routed by `remote` to the share service (`user/linuxd/src/share.rs`): open, read,
+  pread, write, stat, fstat, getdents, mkdir, unlink, rmdir, rename, truncate, fsync.
+  `/proc/<pid>/mounts` lists it as `cifs`. `mmap` of share files is not supported yet.
+- `linux/share-check`: a Python fixture (`tools/fixtures/python-share.py`) that lists the
+  share, reads a file, checks that a write outside the scratch directory is refused, and
+  writes, reads back, truncates, renames and deletes inside it;
+  `python tools/test_linux_loader.py --python --share --only share` runs it in QEMU
+  against the real cloud store (`\10.20.25.5\skydrive`).
+
+Verified against the host's Samba (4.22, `map to guest = Bad User`): the connection,
+NEGOTIATE (3.0.2), the anonymous SESSION_SETUP and TREE_CONNECT behave exactly as
+Samba's own `smbclient -N` does: the session is accepted and the tree connect is refused
+with `ACCESS_DENIED`, because `[skydrive]` has `valid users = root`. Reading and the
+scratch writes therefore wait for a credential (`share://root:...@10.20.25.5/skydrive`
+would work but puts the password in a manifest; a Samba user for PrismOS, or a store
+secret record read by `sharefsd`, is the right shape) or for `valid users` to admit the
+guest account. Nothing on the share was modified.
+
+Open after this: credential records (never in manifests), signing/encryption (R3),
+`mmap` of share files, a Samba fixture in the build container for CI, Frigate's
+`/media/frigate/archive` read-only mount once the share answers.

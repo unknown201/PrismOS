@@ -1,6 +1,7 @@
 //! Memory management: physical frame allocator and kernel heap.
 
 pub mod addrspace;
+mod mapping;
 pub mod frame;
 pub mod heap;
 pub mod paging;
@@ -25,6 +26,6 @@ pub fn init(info: &mut BootInfo) {
         "mm: {} MiB free of {} MiB usable, heap {} KiB",
         free * 4 / 1024,
         total * 4 / 1024,
-        heap::HEAP_SIZE / 1024
+        heap::size() / 1024
     );
 }

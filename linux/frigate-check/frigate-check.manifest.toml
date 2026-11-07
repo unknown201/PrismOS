@@ -1,0 +1,16 @@
+# Full application compatibility fixture; not the GPU-qualified shipping package.
+[program]
+name = "frigate-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py"
+mounts = ["/config=/var/frigate-check/config tags=frigate-check", "/media/frigate=/var/frigate-check/media tags=frigate-check", "/tmp/cache=/var/frigate-check/cache tags=frigate-check"]
+movable = false

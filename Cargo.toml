@@ -12,6 +12,7 @@ members = [
     "crates/prism-casfs",
     "crates/prism-esp",
     "crates/prism-lockfree",
+    "crates/prism-smb",
     "user/prism-rt",
     "user/prism-store",
     "user/init",
@@ -26,6 +27,7 @@ members = [
     "user/blkd",
     "user/commands",
     "user/linuxd",
+    "user/sharefsd",
     "user/casd",
     "user/webd",
     "user/authd",
@@ -46,6 +48,7 @@ license = "MIT OR Apache-2.0"
 prism-web = { path = "crates/prism-web" }
 prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
+prism-smb = { path = "crates/prism-smb" }
 prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
 prism-virtio = { path = "crates/prism-virtio" }
@@ -55,7 +58,7 @@ prism-rt = { path = "user/prism-rt" }
 prism-store = { path = "user/prism-store" }
 bootloader_api = "0.11.17"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
-spin = { version = "0.10", default-features = false, features = ["spin_mutex", "once", "lazy"] }
+spin = { version = "0.10", default-features = false, features = ["spin_mutex", "rwlock", "once", "lazy"] }
 bitflags = "2"
 seq-macro = "0.3"
 pc-keyboard = "0.9"

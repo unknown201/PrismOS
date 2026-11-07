@@ -1,10 +1,11 @@
-//! Load a static Linux x86_64 ELF into a foreign process and build its initial stack
+//! Load a Linux x86_64 ELF and its optional interpreter, then build its initial stack
 //! (argc/argv/envp/auxv, as the Linux kernel would).
 
 use alloc::string::String;
 use alloc::vec::Vec;
 
 use prism_abi::PAGE_SIZE;
+use prism_elf::linux::Image;
 
 use crate::linux::*;
 use crate::mm::{self, Mm};
@@ -14,77 +15,131 @@ pub struct Loaded {
     pub rsp: u64,
 }
 
-fn u16_at(b: &[u8], o: usize) -> u16 {
-    u16::from_le_bytes([b[o], b[o + 1]])
-}
-fn u64_at(b: &[u8], o: usize) -> u64 {
-    u64::from_le_bytes(b[o..o + 8].try_into().unwrap())
+const PIE_BIAS: u64 = 0x4000_0000;
+// The ELF interpreter sits at 256 GiB in the 1 TiB process slot, clear of the PIE base
+// and of the stack and mmap area at the top.
+const INTERP_BIAS: u64 = 0x0040_0000_0000;
+
+/// Validate both images before execve discards the old address space.
+pub struct Prepared<'a> {
+    image: Image<'a>,
+    interpreter: Option<Image<'a>>,
+    bias: u64,
 }
 
-pub fn load(m: &mut Mm, elf_bytes: &[u8], argv: &[String], envp: &[String], random: &[u8; 16]) -> Result<Loaded, String> {
-    let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("not a loadable ELF: {e:?}"))?;
-    if elf.pie {
-        return Err(String::from("static-pie binaries are not supported yet; link with -static -no-pie"));
+impl<'a> Prepared<'a> {
+    pub fn new(bytes: &'a [u8], interpreter: Option<&'a [u8]>) -> Result<Self, String> {
+        let image = Image::parse(bytes).map_err(|e| alloc::format!("not a loadable ELF: {e:?}"))?;
+        if image.pie && image.interpreter.is_none() {
+            return Err(String::from(
+                "static-pie binaries are not supported yet; link with -static -no-pie",
+            ));
+        }
+        let bias = if image.pie { PIE_BIAS } else { 0 };
+        image
+            .end
+            .checked_add(bias)
+            .filter(|&v| v < INTERP_BIAS)
+            .ok_or("image too high")?;
+        let interpreter = match (image.interpreter, interpreter) {
+            (Some(path), Some(bytes)) => {
+                let i =
+                    Image::parse(bytes).map_err(|e| alloc::format!("interpreter {path}: {e:?}"))?;
+                if !i.pie
+                    || i.interpreter.is_some()
+                    || i.end
+                        .checked_add(INTERP_BIAS)
+                        .is_none_or(|end| end >= mm::MMAP_TOP / 2)
+                {
+                    return Err(String::from("unsupported ELF interpreter"));
+                }
+                Some(i)
+            }
+            (Some(path), None) => return Err(alloc::format!("missing ELF interpreter {path}")),
+            (None, Some(_)) => return Err(String::from("unexpected ELF interpreter")),
+            (None, None) => None,
+        };
+        Ok(Self {
+            image,
+            interpreter,
+            bias,
+        })
     }
-    if elf.image_end > mm::MMAP_TOP / 2 {
-        return Err(String::from("image too high"));
-    }
-    let size = elf.image_size();
-    m.map_anon(Some(elf.image_start), size, PROT_READ | PROT_WRITE).map_err(|e| alloc::format!("image: errno {e}"))?;
-    let image = m.slice(elf.image_start, size).map_err(|e| alloc::format!("image slice: errno {e}"))?;
-    let entry = elf.populate(image, elf.image_start).map_err(|e| alloc::format!("populate: {e:?}"))?;
-    // Apply segment permissions page run by page run.
-    let pages = elf.page_count();
-    let mut run_start = 0u64;
+}
+
+fn map_image(m: &mut Mm, elf: &Image<'_>, bias: u64) -> Result<u64, String> {
+    let base = elf.start + bias;
+    let size = elf.size();
+    m.map_anon(Some(base), size, PROT_READ | PROT_WRITE)
+        .map_err(|e| alloc::format!("image: errno {e}"))?;
+    let image = m
+        .output_slice(base, size)
+        .map_err(|e| alloc::format!("image slice: errno {e}"))?;
+    elf.populate(image)
+        .map_err(|e| alloc::format!("populate: {e:?}"))?;
+    let pages = size / PAGE_SIZE;
+    let mut run_start = 0;
     let mut run_perm = elf.page_perms(0);
     for p in 1..=pages {
-        let perm = if p < pages { elf.page_perms(p) } else { (false, false, false) };
+        let perm = if p < pages {
+            elf.page_perms(p)
+        } else {
+            (false, false, false)
+        };
         if p == pages || perm != run_perm {
             let (r, w, x) = run_perm;
-            let mut prot = 0;
-            if r {
-                prot |= PROT_READ;
-            }
-            if w {
-                prot |= PROT_WRITE;
-            }
-            if x {
-                prot |= PROT_EXEC;
-            }
-            m.protect(elf.image_start + run_start * PAGE_SIZE, (p - run_start) * PAGE_SIZE, prot)
-                .map_err(|e| alloc::format!("protect: errno {e}"))?;
+            let prot = (if r { PROT_READ } else { 0 })
+                | (if w { PROT_WRITE } else { 0 })
+                | (if x { PROT_EXEC } else { 0 });
+            m.protect(
+                base + run_start * PAGE_SIZE,
+                (p - run_start) * PAGE_SIZE,
+                prot,
+            )
+            .map_err(|e| alloc::format!("protect: errno {e}"))?;
             run_start = p;
             run_perm = perm;
         }
     }
-    m.brk_start = elf.image_end;
-    m.brk = elf.image_end;
+    Ok(elf.entry + bias)
+}
 
-    // Program header table address, for AT_PHDR.
-    let phoff = u64_at(elf_bytes, 32);
-    let phentsize = u16_at(elf_bytes, 54) as u64;
-    let phnum = u16_at(elf_bytes, 56) as u64;
-    let phdr = elf
-        .segments
-        .iter()
-        .find(|s| s.offset <= phoff && phoff < s.offset + s.filesz)
-        .map(|s| s.vaddr + (phoff - s.offset))
-        .ok_or_else(|| String::from("program headers not in a loaded segment"))?;
+pub fn load(
+    m: &mut Mm,
+    prepared: &Prepared<'_>,
+    argv: &[String],
+    envp: &[String],
+    random: &[u8; 16],
+) -> Result<Loaded, String> {
+    let elf = &prepared.image;
+    let app_entry = map_image(m, elf, prepared.bias)?;
+    let entry = if let Some(i) = &prepared.interpreter {
+        map_image(m, i, INTERP_BIAS)?
+    } else {
+        app_entry
+    };
+    m.brk_start = elf.end + prepared.bias;
+    m.brk = m.brk_start;
 
     // The signal trampoline (signal.rs) and the stack.
     crate::signal::map_trampoline(m).map_err(|e| alloc::format!("trampoline: errno {e}"))?;
     let stack_base = mm::STACK_TOP - mm::STACK_SIZE;
-    m.map_anon(Some(stack_base), mm::STACK_SIZE, PROT_READ | PROT_WRITE).map_err(|e| alloc::format!("stack: errno {e}"))?;
+    m.map_anon(Some(stack_base), mm::STACK_SIZE, PROT_READ | PROT_WRITE | PROT_GROWSDOWN)
+        .map_err(|e| alloc::format!("stack: errno {e}"))?;
 
     // Strings go at the top, pointers below them.
     let mut sp = mm::STACK_TOP;
-    let push_bytes = |m: &Mm, sp: &mut u64, b: &[u8]| -> u64 {
+    let push_bytes = |m: &mut Mm, sp: &mut u64, b: &[u8]| -> u64 {
         *sp -= b.len() as u64;
         let _ = m.write_bytes(*sp, b);
         *sp
     };
-    let execfn = push_bytes(m, &mut sp, argv.first().map(|s| s.as_bytes()).unwrap_or(b"prog"));
     let _ = push_bytes(m, &mut sp, &[0]);
+    let execfn = push_bytes(
+        m,
+        &mut sp,
+        argv.first().map(|s| s.as_bytes()).unwrap_or(b"prog"),
+    );
     let mut env_ptrs = Vec::new();
     for e in envp.iter().rev() {
         let _ = push_bytes(m, &mut sp, &[0]);
@@ -101,13 +156,20 @@ pub fn load(m: &mut Mm, elf_bytes: &[u8], argv: &[String], envp: &[String], rand
     let random_at = push_bytes(m, &mut sp, random);
 
     let auxv: [(u64, u64); 15] = [
-        (AT_PHDR, phdr),
-        (AT_PHENT, phentsize),
-        (AT_PHNUM, phnum),
+        (AT_PHDR, elf.phdr + prepared.bias),
+        (AT_PHENT, elf.phentsize),
+        (AT_PHNUM, elf.phnum),
         (AT_PAGESZ, PAGE_SIZE),
-        (AT_BASE, 0),
+        (
+            AT_BASE,
+            if prepared.interpreter.is_some() {
+                INTERP_BIAS
+            } else {
+                0
+            },
+        ),
         (AT_FLAGS, 0),
-        (AT_ENTRY, entry),
+        (AT_ENTRY, app_entry),
         (AT_UID, 0),
         (AT_EUID, 0),
         (AT_GID, 0),
@@ -135,7 +197,8 @@ pub fn load(m: &mut Mm, elf_bytes: &[u8], argv: &[String], envp: &[String], rand
     sp -= (words.len() as u64) * 8;
     sp &= !0xF;
     for (i, w) in words.iter().enumerate() {
-        m.write_u64(sp + i as u64 * 8, *w).map_err(|e| alloc::format!("stack write: errno {e}"))?;
+        m.write_u64(sp + i as u64 * 8, *w)
+            .map_err(|e| alloc::format!("stack write: errno {e}"))?;
     }
     Ok(Loaded { entry, rsp: sp })
 }

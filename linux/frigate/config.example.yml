@@ -1,0 +1,21 @@
+# Copy into /var/frigate/config/config.yml after installing a qualified native build.
+# GPU profile target: requires qualified NVIDIA Linux interfaces and an ONNX model.
+# The current native compute driver does not provide these interfaces yet.
+mqtt:
+  enabled: false
+cameras: {}
+ffmpeg:
+  hwaccel_args: preset-nvidia
+detectors:
+  gpu:
+    type: prism_nvidia
+    device: 0
+model:
+  path: /config/model_cache/yolov9-s-320.onnx
+  model_type: yolo-generic
+  input_tensor: nchw
+  input_pixel_format: rgb
+  input_dtype: float
+  labelmap_path: /labelmap/coco-80.txt
+  width: 320
+  height: 320

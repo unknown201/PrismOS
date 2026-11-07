@@ -119,6 +119,12 @@ pub fn debug_log(s: &str) {
     syscall2(Syscall::DebugLog, s.as_ptr() as u64, s.len() as u64);
 }
 
+/// Raw bytes to the serial console, in one piece (the kernel's serial lock keeps them
+/// apart from its own log lines and other CPUs' writes).
+pub fn serial_write(bytes: &[u8]) {
+    syscall2(Syscall::SerialWrite, bytes.as_ptr() as u64, bytes.len() as u64);
+}
+
 pub fn yield_now() {
     syscall0(Syscall::Yield);
 }
@@ -154,6 +160,21 @@ pub fn sys_info() -> (u64, u64) {
     (ret.max(0) as u64, runq)
 }
 
+/// Move this thread to CPU `cpu` and keep it there (never stolen or rehomed). Objects it
+/// creates afterwards belong to that CPU.
+pub fn cpu_pin(cpu: u32) -> Result<()> {
+    check(syscall1(Syscall::CpuPin, cpu as u64)).map(|_| ())
+}
+
+/// The node's online CPUs (at least one).
+pub fn cpu_count() -> u32 {
+    let mut n = 0;
+    while n < 256 && cpu_info(n).is_some() {
+        n += 1;
+    }
+    n.max(1)
+}
+
 /// (idle microseconds since boot, waiting threads, busy percent over the last second) of
 /// CPU `cpu` of this node; None past the last CPU.
 pub fn cpu_info(cpu: u32) -> Option<(u64, u64, u64)> {
@@ -177,6 +198,18 @@ pub fn lock_stats() -> (u64, u64, u64) {
              out("rcx") _, out("r11") _, out("rdx") taken, out("rsi") stolen, options(nostack));
     }
     (ret.max(0) as u64, taken, stolen)
+}
+
+/// Physical memory: (free frames, total frames, frames holding page tables).
+pub fn mem_stats() -> (u64, u64, u64) {
+    let ret: i64;
+    let total: u64;
+    let tables: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") Syscall::MemStats as u64 as i64 => ret,
+             out("rcx") _, out("r11") _, out("rdx") total, out("rsi") tables, options(nostack));
+    }
+    (ret.max(0) as u64, total, tables)
 }
 
 pub fn check(raw: i64) -> Result<u64> {

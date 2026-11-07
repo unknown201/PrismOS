@@ -193,8 +193,12 @@ pub fn step(step: &str, code: &str, rest: &str) -> Option<Result<String, String>
         "unlock-options" => unlock_options(),
         "unlock-passkey" => unlock_passkey(code, rest),
         // Where the node stands: `blank`, `locked`, `nodisk <sectors>` (or `ready`).
-        "node" => check(code).and_then(|_| init_call("state")).map(|s| alloc::format!("state: {}\n", s.trim())),
-        "install" => check(code).and_then(|_| init_call("install")),
+        "node" => check_current(code).and_then(|_| init_call("state")).map(|s| alloc::format!("state: {}\n", s.trim())),
+        "install" => check_current(code).and_then(|_| {
+            if rest.trim() != "erase" { return Err("confirm erasing the target disk first".into()); }
+            init_call("install")
+        }),
+        "finish" if init_call("state").is_ok_and(|s| s.starts_with("live ")) || FINISH.lock().is_some() => finish_install(code, rest),
         "create" => check(code).and_then(|_| {
             let browser = rest.trim().as_bytes();
             if browser.len() < 32 {
@@ -499,4 +503,36 @@ pub fn request_allowed(tls: Option<&tls::Tls>, req: &crate::http::Request) -> bo
         req.host.as_deref() == Some(r.site.as_str()) && tls.server_name().as_deref() == Some(r.site.as_str())
             && (req.method == "GET" || req.origin.as_deref() == Some(origin.as_str()))
     } else { !req.path.starts_with("/setup/unlock-") }
+}
+
+// Retry a failed disk copy without consuming a second invite or losing setup's code.
+static FINISH: Mutex<Option<(String, String)>> = Mutex::new(None);
+fn check_current(code: &str) -> Result<(), String> {
+    if !SETUP.lock().done { return check(code); }
+    if code == SETUP.lock().code { return check(code); }
+    match ipc::Message::new(prism_abi::auth::CLUSTER).bytes(alloc::format!("setup-check {code}").as_bytes()).call(AUTHD) {
+        Ok(r) if r.label() == 0 => Ok(()),
+        _ => Err("wrong or expired setup code".into()),
+    }
+}
+fn finish_install(code: &str, rest: &str) -> Result<String, String> {
+    if rest.trim() != "erase" { return Err("confirm erasing the target disk first".into()); }
+    let cached = FINISH.lock().clone();
+    let invite = match cached {
+        Some((c, invite)) if c == code => invite,
+        Some(_) => return Err("wrong setup code".into()),
+        None => {
+            check_current(code)?;
+            let state = init_call("state")?;
+            if state.trim() == "live 0" { return Err("no target disk: attach a writable virtio disk before booting setup".into()); }
+            let r = ipc::Message::new(prism_abi::auth::CLUSTER).bytes(alloc::format!("setup-finish {code}").as_bytes()).call(AUTHD).map_err(|_| "authd unavailable")?;
+            let mut b=[0;400]; let n=r.bytes_at(0,&mut b);
+            let invite=String::from_utf8_lossy(&b[..n]).trim().into();
+            if r.label()!=0 { return Err(invite); }
+            *FINISH.lock()=Some((code.into(),invite.clone()));
+            invite
+        }
+    };
+    let status = if init_call("state")?.trim() == "ready" { String::from("already installed") } else { init_call("install")? };
+    Ok(alloc::format!("{invite}\n{}\n{}\n{status}", prism_web::certs::cluster_name().unwrap_or_default(),interface_address()))
 }

@@ -1,0 +1,130 @@
+//! Minimal process discovery for the caller's authd principal. This is a view of
+//! supervised Linux processes, never the machine's native services or other users.
+use alloc::string::String;
+use alloc::vec::Vec;
+use crate::{State, linux::*, task::{FdKind, Task}, vfs::{Kind, ROOT}};
+
+fn in_proc(path: &str) -> bool { path == "/proc" || path.starts_with("/proc/") }
+
+pub fn requested(t: &Task, nr: u64, a: [u64; 6]) -> Option<bool> {
+    let describe = |path: &str| in_proc(path).then(|| path.split('/').any(|part| matches!(part, "fd" | "fdinfo")));
+    let (dir, pointer) = match nr {
+        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_READLINK | SYS_CHDIR => (AT_FDCWD as u64, a[0]),
+        SYS_OPENAT | SYS_NEWFSTATAT | SYS_READLINKAT | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_STATX => (a[0], a[1]),
+        SYS_GETDENTS | SYS_GETDENTS64 => return match t.fd(a[0]).map(|f| &f.kind) { Ok(FdKind::Dir(n)) => describe(&t.vfs.path_of(*n)), _ => None },
+        _ => return None,
+    };
+    let Ok(path) = t.mm.cstr(pointer) else { return None };
+    if path.starts_with('/') { return describe(&crate::unix::normalize(&path)); }
+    let base = if dir as i32 as i64 == AT_FDCWD { t.cwd }
+        else if let Ok(FdKind::Dir(node)) = t.fd(dir).map(|f| &f.kind) { *node }
+        else { return None };
+    describe(&crate::unix::normalize(&alloc::format!("{}/{}", t.vfs.path_of(base), path)))
+}
+
+fn escaped_mount(path: &str) -> String {
+    path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
+}
+
+pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
+    let owner = prism_abi::auth::principal_of(st.tasks[viewer].as_ref().unwrap().owner);
+    let pid = st.tasks[viewer].as_ref().unwrap().pid;
+    let snapshots: Vec<_> = st.tasks.iter().flatten()
+        .filter(|t| !t.exited && prism_abi::auth::principal_of(t.owner) == owner)
+        .map(|t| {
+            let mut comm = String::from(t.name.rsplit('/').next().unwrap_or(&t.name));
+            while comm.len() > 15 { comm.pop(); }
+            comm = comm.replace(['\n', '\r'], "?");
+            let exe = t.vfs.resolve(ROOT, "/proc/self/exe", false).ok().and_then(|(_, _, n)| n)
+                .and_then(|n| if let Kind::Symlink(path) = &t.vfs.nodes[n].kind { Some(path.clone()) } else { None });
+            let resident = t.mm.mapped_pages();
+            let virtual_pages: u64 = t.mm.regions().iter().map(|(start, end, _)| (end - start) / 4096).sum();
+            // Linux fields 3..52. Native accounting combines user/kernel runtime,
+            // reported as utime here. Process birth ticks are not yet available.
+            let mut fields = alloc::vec![String::from("0"); 50];
+            fields[0] = String::from(if t.threads.iter().all(|th| th.wait.is_some()) { "S" } else { "R" });
+            for (field, value) in [(4, t.ppid as u64), (5, t.pgid as u64), (6, t.sid as u64),
+                (18, t.priority), (20, t.threads.len() as u64), (23, virtual_pages * 4096), (24, resident)] {
+                fields[field - 3] = alloc::format!("{value}");
+            }
+            fields[14 - 3] = alloc::format!("{}", prism_rt::thread::process_stats(t.process).map(|s| s.0 / 10_000).unwrap_or(0));
+            fields[22 - 3] = alloc::format!("{}", t.started_us / 10_000);
+            let stat = alloc::format!("{} ({}) {}\n", t.pid, comm, fields.join(" "));
+            let status = alloc::format!("Name:\t{comm}\nState:\t{}\nTgid:\t{}\nPid:\t{}\nPPid:\t{}\nUid:\t0\t0\t0\t0\nGid:\t0\t0\t0\t0\nThreads:\t{}\nVmSize:\t{} kB\nVmRSS:\t{} kB\n", fields[0], t.pid, t.pid, t.ppid, t.threads.len(), virtual_pages * 4, resident * 4);
+            let mut mounts = String::from("prism-rootfs / tmpfs rw 0 0\nproc /proc proc ro 0 0\ntmpfs /dev/shm tmpfs rw 0 0\n");
+            for (path, target) in &t.vfs.mounts {
+                if let Some(remote) = target.strip_prefix(crate::share::PREFIX) {
+                    mounts.push_str(&alloc::format!("//{} {} cifs rw 0 0\n", escaped_mount(remote), escaped_mount(path)));
+                } else {
+                    mounts.push_str(&alloc::format!("casfs {} casfs rw 0 0\n", escaped_mount(path)));
+                }
+            }
+            let fds: Vec<_> = if want_fds { t.fds.iter().enumerate().filter_map(|(fd, file)| {
+                let file = file.as_ref()?;
+                let path = match &file.kind {
+                    FdKind::Node(node) | FdKind::Dir(node) => t.vfs.path_of(*node),
+                    FdKind::Remote(ino, _) => crate::remote::descriptor_path(t.owner, *ino, &t.vfs.mounts).unwrap_or_else(|| alloc::format!("store:[{ino}]")),
+                    FdKind::Console => String::from("/dev/console"),
+                    FdKind::RemoteDir(path) => alloc::format!("store-dir:[{path}]"),
+                    FdKind::Socket(socket) => alloc::format!("socket:[{socket}]"),
+                    FdKind::Unix(socket) => alloc::format!("socket:[{}]", socket.id),
+                    FdKind::Shm(object) => alloc::format!("shm:[{}]", object.ino),
+                    FdKind::Pipe(pipe, _) => alloc::format!("pipe:[{pipe}]"),
+                    _ => String::from("anon_inode:[prism]"),
+                };
+                Some((fd, path, alloc::format!("pos:\t{}\nflags:\t{:o}\n", file.pos, file.flags)))
+            }).collect() } else { Vec::new() };
+            let mut cmdline = t.argv.join("\0");
+            cmdline.push('\0');
+            (t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline)
+        }).collect();
+    let vfs = &mut st.tasks[viewer].as_mut().unwrap().vfs;
+    let Ok(root) = vfs.lookup("/proc") else { return };
+    // Remove dead processes and any numeric entries supplied by a package rootfs.
+    vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().is_err()
+        || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0)));
+    let uptime = crate::sys::now_us();
+    let (mut busy_sum, mut idle_sum, mut cpus) = (0, 0, String::new());
+    let mut cpuinfo = String::new();
+    for cpu in 0..256 {
+        let Some((idle, _, _)) = prism_rt::sys::cpu_info(cpu) else { break };
+        let idle = idle.min(uptime) / 10_000;
+        let busy = uptime / 10_000 - idle;
+        busy_sum += busy;
+        idle_sum += idle;
+        cpus.push_str(&alloc::format!("cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 0 0\n"));
+        cpuinfo.push_str(&alloc::format!("processor\t: {cpu}\nvendor_id\t: PrismOS\nmodel name\t: virtual\n\n"));
+    }
+    vfs.put_file("/proc/stat", alloc::format!("cpu {busy_sum} 0 0 {idle_sum} 0 0 0 0 0 0\n{cpus}btime {}\n", crate::sys::realtime_epoch_us() / 1_000_000).as_bytes());
+    vfs.put_file("/proc/cpuinfo", cpuinfo.as_bytes());
+    vfs.put_file("/proc/uptime", alloc::format!("{}.{:02} {}.{:02}\n", uptime / 1_000_000, uptime % 1_000_000 / 10_000,
+        idle_sum / 100, idle_sum % 100).as_bytes());
+    if let Ok((free, total)) = prism_rt::mem::pool_info() {
+        vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t0 kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4).as_bytes());
+    }
+    vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");
+    for (process, comm, exe, stat, status, statm, mounts, fds, cmdline) in snapshots {
+        for base in [alloc::format!("/proc/{process}"), String::from("/proc/self")] {
+            if base == "/proc/self" && process != pid { continue; }
+            for (name, bytes) in [("stat", stat.as_bytes()), ("status", status.as_bytes()), ("statm", statm.as_bytes()), ("comm", comm.as_bytes()), ("mounts", mounts.as_bytes()), ("cmdline", cmdline.as_bytes())] {
+                vfs.put_file(&alloc::format!("{base}/{name}"), bytes);
+            }
+            for directory in ["fd", "fdinfo"] {
+                if let Ok(node) = vfs.mkdir_p(&alloc::format!("{base}/{directory}")) && want_fds {
+                    vfs.nodes[node].children.retain(|(name, _)| fds.iter().any(|(fd, _, _)| name == &alloc::format!("{fd}")));
+                }
+            }
+            for (fd, target, info) in &fds {
+                let path = alloc::format!("{base}/fd/{fd}");
+                vfs.put_file(&path, b"");
+                if let Ok((_, _, Some(node))) = vfs.resolve(ROOT, &path, false) { vfs.nodes[node].kind = Kind::Symlink(target.clone()); }
+                vfs.put_file(&alloc::format!("{base}/fdinfo/{fd}"), info.as_bytes());
+            }
+            if let Some(exe) = &exe {
+                let path = alloc::format!("{base}/exe");
+                vfs.put_file(&path, b"");
+                if let Ok((_, _, Some(node))) = vfs.resolve(ROOT, &path, false) { vfs.nodes[node].kind = Kind::Symlink(exe.clone()); }
+            }
+        }
+    }
+}

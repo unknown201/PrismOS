@@ -12,7 +12,7 @@
 
 extern crate alloc;
 
-use alloc::string::String;
+use alloc::{string::String, collections::BTreeMap, boxed::Box};
 
 use prism_abi::{CapSlot, Rights, blk, slots};
 use prism_rt::{cap, dprintln, ipc, mem};
@@ -34,12 +34,14 @@ const F_FLUSH: u64 = 1 << 9;
 const MAX_SECTORS: usize = blk::MAX_FRAME_SECTORS;
 
 struct Disk {
-    t: Transport,
-    q: Virtqueue,
+    t: Option<Transport>,
+    q: Option<Virtqueue>,
     /// Request area: header (16) at 0, status (1) at 16, data from 512.
-    req: DmaBuf,
+    req: Option<DmaBuf>,
     ntf: CapSlot,
     capacity: u64,
+    physical: u64,
+    staged: Option<BTreeMap<u64, Box<[u8; 4096]>>>,
     /// The device offers VIRTIO_BLK_F_FLUSH.
     flush: bool,
     meta_start: u64,
@@ -52,6 +54,25 @@ struct Disk {
 
 impl Disk {
     fn io(&mut self, write: bool, lba: u64, data: &mut [u8]) -> Result<(), String> {
+        if lba.checked_add((data.len()/512) as u64).is_none_or(|end| end > self.capacity) { return Err("beyond capacity".into()); }
+        if let Some(blocks) = &mut self.staged {
+            for (i, sector) in data.as_chunks_mut::<512>().0.iter_mut().enumerate() {
+                let at = lba + i as u64;
+                let (block, off) = (at / 8, (at % 8) as usize * 512);
+                if write {
+                    if !blocks.contains_key(&block) && blocks.len() >= 131072 { return Err("live setup RAM disk is full (512 MiB)".into()); }
+                    blocks.entry(block).or_insert_with(|| Box::new([0;4096]))[off..off+512].copy_from_slice(sector);
+                } else if let Some(b) = blocks.get(&block) { sector.copy_from_slice(&b[off..off+512]); }
+                else { sector.fill(0); }
+            }
+            return Ok(());
+        }
+        self.physical_io(write, lba, data)
+    }
+    fn physical_io(&mut self, write: bool, lba: u64, data: &mut [u8]) -> Result<(), String> {
+        let req = self.req.as_ref().ok_or("no writable target disk (attach a virtio disk)")?;
+        let q = self.q.as_mut().ok_or("no target disk")?;
+        let t = self.t.as_ref().ok_or("no target disk")?;
         let sectors = data.len() / SECTOR;
         if sectors == 0 || sectors > MAX_SECTORS || !data.len().is_multiple_of(SECTOR) {
             return Err(String::from("bad length"));
@@ -59,7 +80,7 @@ impl Disk {
         if lba + sectors as u64 > self.capacity {
             return Err(String::from("beyond capacity"));
         }
-        let area = self.req.as_slice();
+        let area = req.as_slice();
         area[0..4].copy_from_slice(&(if write { REQ_OUT } else { REQ_IN }).to_le_bytes());
         area[4..8].fill(0);
         area[8..16].copy_from_slice(&lba.to_le_bytes());
@@ -68,23 +89,23 @@ impl Disk {
             area[512..512 + data.len()].copy_from_slice(data);
         }
         let chain = [
-            Buf { pa: self.req.pa, len: 16, device_writes: false },
-            Buf { pa: self.req.pa + 512, len: data.len() as u32, device_writes: !write },
-            Buf { pa: self.req.pa + 16, len: 1, device_writes: true },
+            Buf { pa: req.pa, len: 16, device_writes: false },
+            Buf { pa: req.pa + 512, len: data.len() as u32, device_writes: !write },
+            Buf { pa: req.pa + 16, len: 1, device_writes: true },
         ];
-        let head = self.q.submit(&chain).ok_or("queue full")?;
-        self.q.kick();
+        let head = q.submit(&chain).ok_or("queue full")?;
+        q.kick();
         loop {
             let _ = ipc::wait(self.ntf);
-            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, self.t.irq_cap as u64);
-            while let Some((h, _)) = self.q.pop_used() {
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
+            while let Some((h, _)) = q.pop_used() {
                 if h == head {
-                    let status = self.req.as_slice()[16];
+                    let status = req.as_slice()[16];
                     if status != 0 {
                         return Err(alloc::format!("device status {status}"));
                     }
                     if !write {
-                        data.copy_from_slice(&self.req.as_slice()[512..512 + data.len()]);
+                        data.copy_from_slice(&req.as_slice()[512..512 + data.len()]);
                     }
                     return Ok(());
                 }
@@ -94,25 +115,32 @@ impl Disk {
 
     /// Waits until the device has everything written so far on stable storage.
     fn flush(&mut self) -> Result<(), String> {
+        if self.staged.is_some() { return Ok(()); }
+        self.physical_flush()
+    }
+    fn physical_flush(&mut self) -> Result<(), String> {
+        let req = self.req.as_ref().ok_or("no target disk")?;
+        let q = self.q.as_mut().ok_or("no target disk")?;
+        let t = self.t.as_ref().ok_or("no target disk")?;
         if !self.flush {
             return Ok(());
         }
-        let area = self.req.as_slice();
+        let area = req.as_slice();
         area[0..4].copy_from_slice(&REQ_FLUSH.to_le_bytes());
         area[4..16].fill(0);
         area[16] = 0xFF;
         let chain = [
-            Buf { pa: self.req.pa, len: 16, device_writes: false },
-            Buf { pa: self.req.pa + 16, len: 1, device_writes: true },
+            Buf { pa: req.pa, len: 16, device_writes: false },
+            Buf { pa: req.pa + 16, len: 1, device_writes: true },
         ];
-        let head = self.q.submit(&chain).ok_or("queue full")?;
-        self.q.kick();
+        let head = q.submit(&chain).ok_or("queue full")?;
+        q.kick();
         loop {
             let _ = ipc::wait(self.ntf);
-            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, self.t.irq_cap as u64);
-            while let Some((h, _)) = self.q.pop_used() {
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
+            while let Some((h, _)) = q.pop_used() {
                 if h == head {
-                    let status = self.req.as_slice()[16];
+                    let status = req.as_slice()[16];
                     return if status == 0 { Ok(()) } else { Err(alloc::format!("flush status {status}")) };
                 }
             }
@@ -157,9 +185,9 @@ impl Disk {
                 self.meta_sectors = sectors;
                 dprintln!(
                     "blkd: virtio-blk at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
-                    self.t.dev.bus,
-                    self.t.dev.slot,
-                    self.t.dev.func,
+                    self.t.as_ref().map_or(0, |t| t.dev.bus),
+                    self.t.as_ref().map_or(0, |t| t.dev.slot),
+                    self.t.as_ref().map_or(0, |t| t.dev.func),
                     self.capacity / 2048,
                     if self.flush { ", flush" } else { "" },
                     sectors / 2048,
@@ -230,11 +258,13 @@ fn main(_arg: u64) {
     t.driver_ok();
     let req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer");
     let mut disk = Disk {
-        t,
-        q,
-        req,
+        t: Some(t),
+        q: Some(q),
+        req: Some(req),
         ntf,
         capacity,
+        physical: capacity,
+        staged: None,
         flush: features & F_FLUSH != 0,
         meta_start: 0,
         meta_sectors: 0,
@@ -248,14 +278,9 @@ fn main(_arg: u64) {
 }
 
 fn serve_none(ep: CapSlot) -> ! {
-    let mut msg = ipc::recv(ep).expect("recv");
-    loop {
-        let reply = match msg.label() {
-            blk::INFO | blk::RESCAN => ipc::Message::new(0).word(0).word(0).word(0).word(0),
-            _ => ipc::Message::new(1).bytes(b"no block device"),
-        };
-        msg = reply.reply_recv(ep).expect("reply_recv");
-    }
+    let mut disk = Disk { t:None, q:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
+        meta_start:0, meta_sectors:0, esp_start:0, esp_sectors:0, data_start:0, data_sectors:0 };
+    serve(&mut disk, ep);
 }
 
 fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
@@ -263,7 +288,39 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let reply = match msg.label() {
-            blk::INFO => ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors),
+            blk::STAGE if msg.badge() == 0 => {
+                if disk.staged.is_some() || disk.meta_sectors != 0 { ipc::Message::new(1).bytes(b"a store is already active") }
+                else {
+                    disk.capacity = if disk.physical < 2 * 1024 * 2048 { 8 * 1024 * 2048 } else { disk.physical };
+                    disk.staged = Some(BTreeMap::new());
+                    disk.esp_sectors = 0;
+                    disk.data_sectors = 0;
+                    ipc::Message::new(0)
+                }
+            }
+            blk::INSTALL if msg.badge() == 0 => {
+                let result = (|| -> Result<(), String> {
+                    if disk.physical == 0 { return Err("no target disk: attach a writable virtio disk before booting setup".into()); }
+                    if disk.capacity > disk.physical { return Err("the target disk is too small; installation needs at least 2 GiB".into()); }
+                    let mut blocks = disk.staged.take().ok_or("this is already an installed disk")?;
+                    // Keep the RAM image on any error so setup can retry. GPT is activated last.
+                    let result = (|| {
+                        for (&at, bytes) in blocks.iter_mut().filter(|(at,_)| **at >= 256) {
+                            let n = ((disk.capacity - at*8).min(8) * 512) as usize;
+                            disk.physical_io(true, at*8, &mut bytes[..n])?;
+                        }
+                        disk.physical_flush()?;
+                        for (&at, bytes) in blocks.iter_mut().filter(|(at,_)| **at < 256) {
+                            disk.physical_io(true, at*8, &mut bytes[..])?;
+                        }
+                        disk.physical_flush()
+                    })();
+                    if result.is_err() { disk.staged = Some(blocks); }
+                    result
+                })();
+                match result { Ok(()) => ipc::Message::new(0), Err(e) => ipc::Message::new(1).bytes(e.as_bytes()) }
+            }
+            blk::INFO => ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors).word(disk.physical).word(disk.staged.is_some() as u64),
             blk::RESCAN if msg.badge() == 0 => {
                 disk.scan();
                 ipc::Message::new(0).word(disk.meta_sectors).word(disk.capacity).word(disk.esp_sectors).word(disk.data_sectors)

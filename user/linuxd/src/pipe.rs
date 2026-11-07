@@ -23,6 +23,8 @@ struct Pipe {
     buf: VecDeque<u8>,
     /// Descriptors referring to the read and write ends.
     refs: [u32; 2],
+    /// Tasks parked on (or polling) this pipe.
+    waiters: crate::wake::Waiters,
 }
 
 static PIPES: Mutex<Vec<Option<Pipe>>> = Mutex::new(Vec::new());
@@ -41,7 +43,7 @@ pub fn pipe2(t: &mut Task, out: u64, flags: u32) -> Result<i64, i64> {
             pipes.push(None);
             pipes.len() - 1
         });
-        pipes[p] = Some(Pipe { buf: VecDeque::new(), refs: [1, 1] });
+        pipes[p] = Some(Pipe { buf: VecDeque::new(), refs: [1, 1], waiters: crate::wake::Waiters::new() });
         p
     };
     let fl = flags & (O_NONBLOCK | O_CLOEXEC);
@@ -73,11 +75,12 @@ pub fn release(p: usize, end: usize) {
     let mut pipes = PIPES.lock();
     let Some(Some(pipe)) = pipes.get_mut(p) else { return };
     pipe.refs[end] = pipe.refs[end].saturating_sub(1);
+    let w = pipe.waiters.wake();
     if pipe.refs == [0, 0] {
         pipes[p] = None;
     }
     drop(pipes);
-    crate::kick();
+    crate::wake::kick_tasks(w);
 }
 
 /// Append as much of `data` as fits. `Ok(None)`: the pipe is full (the caller parks or
@@ -91,12 +94,14 @@ pub fn write(p: usize, data: &[u8]) -> Result<Option<usize>, i64> {
     let room = CAPACITY.saturating_sub(pipe.buf.len());
     // Writes of up to PIPE_BUF (4096) bytes are atomic: wait for room for all of it.
     if room == 0 || (data.len() <= 4096 && room < data.len()) {
+        pipe.waiters.register();
         return Ok(None);
     }
     let n = data.len().min(room);
     pipe.buf.extend(&data[..n]);
+    let w = pipe.waiters.wake();
     drop(pipes);
-    crate::kick();
+    crate::wake::kick_tasks(w);
     Ok(Some(n))
 }
 
@@ -105,21 +110,27 @@ pub fn read(p: usize, out: &mut [u8]) -> Result<Option<usize>, i64> {
     let mut pipes = PIPES.lock();
     let pipe = pipes.get_mut(p).and_then(|p| p.as_mut()).ok_or(EBADF)?;
     if pipe.buf.is_empty() {
-        return Ok(if pipe.refs[1] == 0 { Some(0) } else { None });
+        if pipe.refs[1] == 0 {
+            return Ok(Some(0));
+        }
+        pipe.waiters.register();
+        return Ok(None);
     }
     let n = pipe.buf.len().min(out.len());
     for (i, b) in pipe.buf.drain(..n).enumerate() {
         out[i] = b;
     }
+    let w = pipe.waiters.wake();
     drop(pipes);
-    crate::kick();
+    crate::wake::kick_tasks(w);
     Ok(Some(n))
 }
 
 /// poll(2) readiness of an end.
 pub fn ready(p: usize, end: usize) -> u32 {
-    let pipes = PIPES.lock();
-    let Some(Some(pipe)) = pipes.get(p) else { return EPOLLERR | EPOLLHUP };
+    let mut pipes = PIPES.lock();
+    let Some(Some(pipe)) = pipes.get_mut(p) else { return EPOLLERR | EPOLLHUP };
+    pipe.waiters.register();
     if end == 0 {
         let mut r = 0;
         if !pipe.buf.is_empty() {
@@ -159,7 +170,7 @@ pub fn snapshot(p: usize) -> Option<PipeState> {
 
 pub fn restore(buf: Vec<u8>, refs: [u32; 2]) -> usize {
     let mut pipes = PIPES.lock();
-    let pipe = Pipe { buf: buf.into_iter().collect(), refs };
+    let pipe = Pipe { buf: buf.into_iter().collect(), refs, waiters: crate::wake::Waiters::new() };
     match pipes.iter().position(|p| p.is_none()) {
         Some(i) => {
             pipes[i] = Some(pipe);

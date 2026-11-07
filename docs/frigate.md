@@ -1,0 +1,447 @@
+# Native Frigate port
+
+Status: runtime port in progress, 2026-11-06. **The full Frigate NVR is not runnable yet.**
+With the operator's real configuration (five cameras) the whole service tree starts on a
+2-core/12 GiB VM: go2rtc, nginx, the application, recording/review/output, the ONNX CPU
+detector and every camera processor; the first capture process starts and FFmpeg opens
+RTSP streams (verified by hand); then the main process stops making progress before the
+second capture process (a Python-level wait it does not leave; see the findings below).
+No camera has streamed through the UI yet and no recording has been made.
+The manifest is a port target, not a working Frigate distribution. No Frigate binary or
+rootfs is supplied or published by this change. No remote build or deployment is needed
+for the local loader tests below.
+
+## Package and identity
+
+`linux/frigate/frigate.manifest.toml` declares an optional Linux-personality workload,
+with one supervised instance, no autostart and no machine authority. `run_workload`
+obtains the existing service principal `svc:frigate`; no interactive user account or
+Linux root privilege grants access to the machine's store. Its private persistent mounts:
+
+| Application path | Store path | Purpose |
+| --- | --- | --- |
+| `/config` | `/var/frigate/config` | Camera credentials, configuration, database |
+| `/media/frigate` | `/var/frigate/media` | Recordings, snapshots and exports |
+| `/tmp/cache` | `/var/frigate/cache` | Recording segments shared between FFmpeg and the recording manager |
+
+All three mounts tag created files `frigate`. No other read/write tags are requested.
+The cache mount is necessary because each Linux process's unmounted rootfs is private;
+FFmpeg and the recording manager must see the same newly created segment files.
+The workload has its own DHCP address. Migration is disabled until shared-memory and
+stream state can be preserved. The GPU profile requires `linux-nvdec`, `linux-nvenc` and
+`linux-onnx-cuda`; the native `gpu` feature alone does not satisfy these requirements.
+The current driver advertises none of these Linux capabilities. Raw gpud register/device
+authority is not granted to the service account. The scoped Linux buffer bridge now
+exists and requires an explicit `service:gpu-buffer` policy grant to `svc:frigate`;
+CUDA compute and NVIDIA video interfaces remain required. See [GPU support](frigate-gpu.md).
+
+The `optional = true` program metadata has two effects:
+
+- `xtask build` excludes its binary, rootfs and manifest even if artifacts exist locally.
+- The publisher marks its repository index row with a seventh `optional` field. Updated
+  `pkgd` skips uninstalled optional packages during `pkg update` and `pkg update @all`;
+  after an explicit install their updates work normally. Removing the package keeps it
+  out of subsequent updates.
+
+Update pkgd on older nodes **before** advertising optional packages: old package managers
+ignore the seventh index field. Publishing requires both `out/linux/frigate` and
+`out/linux/frigate-rootfs.tar`; the manifest alone is not published. This presence check
+does not certify compatibility: a maintainer must complete the runtime gates below.
+
+Once a native build passes all gates, the intended operator flow is `pkg install frigate`,
+write `/var/frigate/config/config.yml` (see `linux/frigate/config.example.yml`), `run frigate`,
+and `stop frigate`. These are not working installation instructions yet.
+
+## Runtime work in this change
+
+`prism-elf::linux::Image` parses ELF64 x86-64 load segments and PT_INTERP separately from
+the native static-PIE loader. linuxd maps a dynamic application's interpreter from its
+rootfs, starts at the interpreter entry point and passes AT_BASE, AT_ENTRY and the
+application's program-header table in auxv. execve validates and resolves both images
+before discarding the old process image. The ELF interpreter handles relocations and
+shared-library loading; linuxd does not resolve ELF symbols itself. Static non-PIE Linux
+programs retain their loading path. Interpreterless static PIE remains unsupported.
+
+Host tests cover malformed/truncated/overflowing ELF metadata, interpreter paths, BSS,
+optional boot artifacts, package update selection and the actual service manifest.
+The local snapshot QEMU tests pass for static musl, dynamic PIE/execve and unmodified
+CPython 3.11 with a native OpenSSL extension, fork/wait and execve. Bringing up glibc also
+fixed *at path handling for zero-extended AT_FDCWD and absolute paths, the kernel TCGETS
+structure size (36 bytes) and the AT_EXECFN string terminator. The generated ELF probe
+checks both path cases and a canary immediately beyond the terminal structure.
+It also reserves 2 GiB in the 1 GiB guest, commits one page, removes/restores access,
+checks that syscall access to a guard page returns `EFAULT`, verifies retained bytes,
+and unmaps the reservation, both before and after execve.
+
+Local tests, using only the existing Rust toolchain and QEMU:
+
+```powershell
+cargo test -p prism-elf -p xtask
+python tools/build_linux_loader_probe.py
+cargo xtask build
+python tools/test_linux_loader.py
+```
+
+The generated relocation-free interpreter checks the auxiliary vector and jumps into a
+PIE that execs itself. This verifies initial entry and execve, not libc relocation or
+Frigate. The test also runs the existing static-musl hello binary and checks that
+Frigate is absent from the initrd. QEMU uses a snapshot and localhost serial sockets.
+
+For the real CPython/glibc probe (downloads runtime files into `out/`, with SHA-256 pins;
+installs nothing on the development host and executes no Debian maintainer scripts):
+
+```powershell
+python tools/build_python_probe.py
+cargo xtask build
+python tools/test_linux_loader.py --python
+```
+
+The Python probe imports CPython's unmodified `_hashlib` extension and computes a known
+SHA-256 result through OpenSSL. It also tests libc fork/wait and execve. This qualifies a
+real dlopen dependency chain, rather than only the relocation-free interpreter fixture.
+It does not require or upload to the project's build container.
+
+### Shared memory and multiprocessing
+
+linuxd now maps shared backing frames into each participating process. Anonymous
+`MAP_SHARED` mappings survive fork without being copied; `MAP_PRIVATE` mappings still
+copy. `/dev/shm` names are scoped by authd principal, so two service accounts can use the
+same name without sharing data. Open descriptors and mappings retain backing after
+unlink, and recreating the name creates a distinct zeroed object. File reads/writes,
+fstat/stat, directory listings, hard links, rename, unlink, growth and mapping offsets
+use the same backing. glibc's `sem_open` publication through a temporary hard link works.
+
+Futex waits now support bitsets, absolute monotonic/realtime deadlines and cross-process
+wakeups keyed by the shared frame and byte offset. Private futexes remain process-local.
+Signal interruption, thread exit and process cleanup remove wait registrations. Shared
+memory workloads are refused by the migration exporter until shared state can travel
+between nodes without becoming independent copies.
+
+The local Python checks exercise real `multiprocessing.SharedMemory`, its resource
+tracker, threads, process locks/events, queues and subprocess pipes. Separate supervised
+service workloads verify private shared-memory namespaces. Rootfs permission bits and
+the executable symlink survive loading/exec, so Python can find its helper executable.
+Immutable rootfs file contents are cached by BLAKE3 digest and shared with copy-on-write
+between tasks; private file writes are checked across fork and service-account boundaries.
+Files borrow read-only ranges of the received archive frame, which remains alive through
+their references. A write detaches that file into owned bytes. procd fills rootfs transfer
+frames directly from the store in bounded chunks, without allocating an archive-sized
+heap buffer. Missing/unreadable declared rootfs files fail launch explicitly. This avoids
+copying the complete dependency tree into service heaps or for every process.
+
+Limits: truncating a currently mapped object returns `EBUSY`; invalidating those pages
+and delivering `SIGBUS` is not implemented. A mapping extending past the rounded file
+size is rejected. Writable shared mappings of private rootfs files remain unsupported;
+mounted store files now support the shared backing described below. Named POSIX
+shared-memory objects are node-local and transient; recording
+and configuration persistence still uses the workload's store mounts.
+
+### Unix sockets and Frigate IPC
+
+Named Unix stream sockets now support pathname and abstract addresses, bind/listen,
+connect/accept, peer credentials, vectored I/O, polling/epoll, bounded buffers and
+half-close. Descriptor duplication and fork share socket state, including nonblocking
+mode. Names are scoped by service principal, including filesystem queries/unlink, so
+unrelated accounts cannot connect to another workload's IPC endpoint. Pathname sockets
+remain until unlink; abstract names disappear when the final socket reference closes.
+Descriptor passing currently supports local socketpair endpoints, not arbitrary files;
+named sockets and their namespaces cannot migrate between nodes.
+
+The Python suite exercises these operations, actual PyZMQ 26.2.1/libzmq multipart IPC
+across exec'd processes, and the upstream Frigate v0.16.2 `InterProcessCommunicator` and
+`InterProcessRequestor` classes. Those hash-pinned, unmodified source files and their MIT
+license are downloaded into the probe only. The Frigate check exercises JSON dispatch,
+the reader thread, multiprocessing event and orderly shutdown. Three additional starts
+reuse the same endpoint without rebooting the 1 GiB guest, after the service-account
+isolation checks. These checks do not load the whole application or run a camera.
+
+glibc's private anonymous `PROT_NONE` reservations consume address space without
+allocating backing frames. `mprotect` commits just the enabled ranges and preserves
+bytes when access is temporarily removed. Shared/file mappings retain their backing
+while protected. Exit releases both foreign and mirror mappings even when procd retains
+the process history; partial unmaps split the kernel's mapping records. Unbacked
+reservations currently prevent process migration rather than being flattened on export.
+
+### Native image and configuration dependencies
+
+The larger development probe adds SHA-256-pinned Linux wheels listed in
+`tools/fixtures/frigate-native-wheels.json`, libffi, and Frigate's source archive. Wheel
+license/metadata files and the application license are retained. It executes NumPy
+1.26.4 matrix multiplication and inversion (OpenBLAS/LAPACK), OpenCV 4.11 color conversion
+and PNG round trips, and Pydantic 2.10/YAML validation. The unmodified Frigate
+`create_mask` utility runs against those native extensions.
+Its actual `FrigateConfig` models also validate a configuration with no cameras or
+detectors, generate a JSON schema and reject unknown fields. This calls the models
+directly; `python -m frigate --validate-config` also imports the entire application and
+remains a separate gate. Missing optional detector runtimes are logged by upstream.
+
+Build and run it locally:
+
+```powershell
+python tools/build_python_probe.py
+python tools/build_python_probe.py --native
+cargo xtask build
+cargo xtask probe-boot
+python tools/test_linux_loader.py --native
+```
+
+The extended rootfs is approximately 272 MiB and stays under `out/native-python/`, outside
+the normal boot artifacts. `probe-boot` creates a separate FAT boot volume under
+`out/native-probe/`; the test attaches both disks as disposable QEMU snapshots with 4 GiB
+RAM. The normal 128 MiB ESP/112 MiB installer ramdisk slot remains unchanged. This is a
+development acceptance fixture, not an installable Frigate package. The source archive
+omits `frigate/version.py`, so the builder generates it as upstream's Makefile does,
+using `0.16.2-prismos-probe`, and includes upstream label maps.
+
+The CPU inference check uses Frigate's unmodified `CpuTfl` class, the exact TFLite 2.17.1
+wheel named by upstream's requirements, and its default quantized MobileDet CPU model.
+Two blank 320x320 RGB frames pass through allocation, XNNPACK and inference; returned
+detection arrays are checked for shape, finite values and valid confidence ranges. Run
+the complete suite with `python tools/test_linux_loader.py --inference`. This proves CPU
+inference, not camera accuracy, throughput, FFmpeg or a working NVR. The model's
+redistribution/license inventory remains part of the release qualification.
+
+TFLite requires read-only `MAP_SHARED` file mappings. In-memory/rootfs files now have
+stable shared frames for that case, retained across fork and after descriptor close or
+unlink. These mappings cannot become writable through `mprotect`. File writes/truncation
+return `EBUSY` while a read-only shared mapping is active; after the last mapping is
+released, normal private file writes resume. Extending beyond the rounded file size is
+rejected, rather than attempting unimplemented `SIGBUS` behavior. Syscall output buffers
+now require writable VMAs, so `read` and metadata syscalls cannot modify protected pages
+through linuxd's mirror. The native fixture checks permissions, fork lifetime and writes
+after unmap.
+
+## Complete upstream runtime bring-up
+
+`tools/build_frigate_runtime.py --assemble` downloads and verifies the pinned public
+amd64 v0.16.2 OCI artifacts as a source of runtime files. It neither runs a container
+nor uploads project sources. Linux paths and links are resolved into digest-named
+local content objects; selected files are assembled into a separate development
+rootfs containing the real application, Python extensions, FFmpeg 7, go2rtc, nginx,
+web assets and label maps. GNU long archive names are supported by `prism-tar`.
+This development payload is about 1.7 GiB and is not published as a package.
+
+```powershell
+python -B tools/build_frigate_runtime.py --assemble
+cargo xtask build
+cargo xtask probe-boot --frigate
+python tools/test_linux_loader.py --frigate --only frigate-check
+python tools/test_linux_loader.py --serve --only frigate-serve-check
+```
+
+These tests use a separate boot volume, disposable disk snapshots and 16 GiB of guest
+RAM. They use a generated configuration without cameras or credentials, under separate
+service principals and private store mounts. The complete upstream configuration
+validation has passed. Full service startup is being tested independently; configuration
+validation does not qualify recording, web access or GPU operation.
+
+The upstream ONNX Runtime library requests an executable stack. linuxd now implements
+`mprotect(PROT_GROWSDOWN)` for its explicitly marked initial stack, including pages below
+the requested address. Other VMAs reject this flag. The dynamic ELF regression executes
+code on a lower stack page before and after exec. The Linux migration format is
+`LNXTASK3` (including bound socket addresses, timer clocks and process metadata), so nodes must agree on this version
+before moving Linux processes. netd's TCP snapshot format is now `TCPSNAP2`.
+
+The real application exposed capability-slot exhaustion during its logging-manager
+fork: more than 2,200 VMAs could not fit twice into the former 4,096-slot personality
+table. Tables now grow lazily to a bounded 65,536 slots, with a reusable free-slot cursor
+instead of scanning from slot one for every allocation. Tests cover 60,000 live slots,
+sparse explicit insertion, exhaustion, reuse and object release.
+
+POSIX record locks now implement `F_GETLK`, `F_SETLK` and `F_SETLKW`, including signed
+byte ranges, read/write conflicts, partial unlocks and cleanup on close or process exit.
+Mounted files use their store inode as identity. Blocking waits retain the original
+file and can be interrupted by signals. Held or pending locks prevent process migration.
+Host range tests and an actual CPython/glibc test cover contention between processes,
+lock-owner reporting, blocking wakeup and release on close. The service fixture also
+runs this check on its persistent `/config` mount before starting Frigate.
+
+The account-scoped `/proc` view exposes live supervised Linux PIDs, executable links,
+names, launch arguments, parent/group/session IDs, start ticks, thread counts and mapped-memory sizes. It refreshes for
+absolute and relative proc lookups and directory enumeration, removing exited PIDs.
+Other principals and native machine services are excluded. This fixes upstream psutil
+process discovery. Per-process runtime and per-CPU idle accounting come from the native
+kernel APIs; combined user/kernel busy time is reported in the user-time column rather
+than inventing a split. Memory counters report the native pool budget and remaining
+pages. Descriptor links/flags/positions and mount listings support psutil open-file and
+disk-partition discovery. Launch arguments do not yet follow in-place setproctitle
+rewrites. Regression checks cover fork/exit, links, relative lookups and service-principal
+isolation.
+
+Linux realtime now uses the machine RTC with a stable uptime offset; the development
+epoch is only a fallback when the RTC is unavailable. Realtime futex/nanosleep deadlines
+use the same offset, and timerfds retain their chosen clock, including already-expired
+absolute deadlines. A local fixture compares wall time to the host and checks absolute
+realtime and monotonic timers. Mounted filesystem capacity/free space comes from casd's
+segment accounting; temporary filesystem capacity comes from the memory budget.
+
+netd now keeps `127.0.0.1` TCP traffic inside its originating virtual interface. Local
+ARP discovery is answered internally; packets containing localhost addresses are
+rejected at physical and internal-tunnel ingress and never sent to the NIC or tunnel.
+TCP listeners retain their bound address instead of silently listening on every address.
+Two real DHCP workloads can bind the same localhost port and exchange traffic
+independently; an outsider cannot connect to either. Byte-level tests also verify
+reflection, ingress classification and dropping packets between localhost and LAN IPs.
+
+Mounted-file `MAP_SHARED` now shares stable backing by store inode across Linux
+processes. Mapping creation checks the current caller's store authority, and each file
+retains an independently authorized handle for its lifetime. A read-only fd cannot gain
+write access through `mprotect`. Linux fd reads/writes and mappings share bytes;
+`msync`, `fsync` and final unmap/exit write back through the retained original principal.
+The cache uses 64 KiB extents and a bounded 128 MiB budget. Truncation while mapped
+returns `EBUSY`; failed final writeback retains data and authority for retry. Coherence
+with writes made directly through other native store clients is not implemented, so
+simultaneous native writers remain a release limitation.
+
+`python tools/build_python_probe.py --sqlite` adds the verified SQLite library from the
+cached upstream image to the small Python fixture. After `cargo xtask build`, run
+`python tools/test_linux_loader.py --sqlite --only sqlite-check` for WAL connections
+across threads/processes and a final integrity check on an isolated persistent mount.
+This reproduces the actual `SQLITE_IOERR_SHMMAP` startup failure without loading the
+entire application for each iteration.
+
+## The supervisor, UDP and the live cameras (2026-11-05)
+
+The Docker image runs go2rtc, nginx and Frigate under s6 with shell helpers (tempio,
+jq, openssl) that PrismOS does not carry. `linux/frigate/runtime/launch.py`, the package's
+entry point (`args = "-B /prism-frigate.py"` in the manifest), now does what those run
+scripts did: it exports the image's environment and the `FRIGATE_*` variables from
+`/config/prism.env` (the RTSP password), probes `libavformat`'s major version, renders
+nginx's generated includes (`listen.conf` without TLS unless a certificate exists under
+`/etc/letsencrypt/live/frigate`, since the cluster gateway terminates TLS; `base_path.conf`),
+writes go2rtc's `/dev/shm/go2rtc.yaml` with upstream's `create_config.py`, starts the
+three programs and restarts go2rtc/nginx with a backoff. It exits with Frigate's status, so
+procd's workload supervision decides about a restart. An empty `/config` is seeded from
+`/opt/prism/seed/config` when the rootfs carries one (`build_frigate_runtime.py --seed DIR`,
+development only: the operator's `config.yml`, model and `prism.env`).
+
+Linux programs can now use UDP: netd keeps per-network UDP sockets (`net::UDP_OPEN`,
+`UDP_SENDTO`/`UDP_RECVFROM` through frames, `UDP_INFO`, `UDP_SUBSCRIBE`, `UDP_CLOSE`; a
+handle space apart from TCP's), and linuxd implements `SOCK_DGRAM` on them: bind,
+connect (a default destination), sendto/sendmsg, recvfrom/recvmsg with the source
+address, poll/epoll readiness, `SO_TYPE`. An explicit port needs a network of the
+workload's own (outbound-only programs get ephemeral ports). glibc's resolver works on
+top: linuxd rewrites `/etc/resolv.conf` from the network's DHCP lease (`net::INFO` word 5)
+whenever a program opens it, so camera names such as `deckcam.gs` resolve through the
+LAN's server (QEMU's user network answers 10.0.2.3). go2rtc's STUN/WebRTC candidates use
+the same sockets. UDP sockets do not travel with a moving workload yet (`connections_move`
+refuses). Frigate's manifest now says `prefer = ["gpu"]` instead of requiring the Linux GPU
+features, so the package is placeable while FFmpeg and the detector run on the CPU.
+
+The live fixture `frigate-live-check` (`tools/fixtures/frigate-app.py live`) runs the seeded
+operator configuration against the real cameras and reports, through the API: cameras
+configured, per-camera `camera_fps`/`process_fps`/`detection_fps`, detector inference
+speed, go2rtc producers online, a JPEG from `latest.jpg`, nginx fronting the UI and API
+on port 5000, recording summaries and segment files on the store.
+
+```powershell
+python -B tools/build_frigate_runtime.py --assemble --seed out/frigate-seed
+cargo xtask build
+cargo xtask probe-boot --frigate
+python tools/test_linux_loader.py --live --only frigate-live-check --keep 1800
+```
+
+With `--keep` the UI stays reachable at `http://127.0.0.1:15000/` or `:16000/` (the
+workload's first or second user-network lease).
+
+What the first live runs found and what changed for them:
+
+- The kernel heap was a fixed 8 MiB and ran out once ONNX Runtime's mappings and twenty
+  processes' capability tables existed; it is now 1/32 of RAM (8 MiB to 512 MiB).
+- `fork` copied every private page; Frigate's multiprocessing forks its large main
+  process for each camera and detector, which exhausted the workload's memory budget.
+  linuxd's `fork` is copy-on-write now: private VMAs are shared read-only by parent and
+  child, a write fault (or a linuxd write into a guest buffer) copies the 2 MiB chunk it
+  touches, and the last holder of a chunk gets write access back without a copy.
+  Copy-on-write tasks do not migrate.
+- paho-mqtt makes a socket pair by listening on `127.0.0.1:0`; netd's `TCP_LISTEN` now
+  picks an ephemeral port for port 0 (it refused it, which Frigate reported as
+  "Address already in use" for its MQTT server).
+- The OpenVINO CPU detector crashed in `compile_model` (hwloc found no CPU topology and
+  every process saw one CPU); `/sys/devices/system/cpu` now describes the node's CPUs and
+  `sched_getaffinity` reports them all. The seeded configuration runs the same YOLOv9
+  model through the `onnx` detector (CPU provider) until OpenVINO is re-qualified.
+- nginx wanted `ioctl(FIONBIO)` on an eventfd and Linux AIO (`io_setup`): the ioctl works
+  on every descriptor kind now; AIO stays unimplemented and nginx falls back (its
+  per-worker emergency line is noise).
+- go2rtc's hardware probes run FFmpeg with `-init_hw_device` for CUDA/VAAPI/Vulkan; those
+  runs abort (no such devices), which is what the probe expects. FFmpeg itself runs.
+- linuxd supervised at most 23 Linux processes (one 4 TiB mirror slot each); Frigate with
+  five cameras runs about thirty (launcher, go2rtc, nginx and its workers, the application,
+  recording, review, detector, output, a processor and a capture process per camera, two
+  FFmpegs per camera). Slots are 1 TiB now and there are 64; a process's addresses stay
+  below 1 TiB (the interpreter loads at 512 GiB, the stack and mmap area just under 1 TiB).
+- `select`/`pselect6` are implemented on the poll readiness (paho-mqtt's network loop and
+  Python's `select` module); `symlink`/`symlinkat` in the private file view (the launcher
+  points `/etc/localtime` at the `TZ` zone from `prism.env`); the rootfs carries OpenSSL's
+  default CA bundle paths so HTTPS clients verify certificates.
+- Other syscalls met on the way: `sendmmsg`/`recvmmsg` (glibc's resolver), `close_range`,
+  `sched_setaffinity` (accepted, ignored), `mbind`, `pidfd_open`, `waitid` (ENOSYS).
+- Every Frigate process logs through one thread of the main process to stdout, and stdout
+  was the node's serial console: when a camera's FFmpeg retried in a loop, the serial line
+  saturated and every process blocked at its next log line (the startup looked hung after
+  the camera processors). The launcher now pumps each program's output into
+  `/config/logs/<program>.log` on the store and echoes only error lines to the console,
+  at most twenty per ten seconds.
+- A workload on a scratch VM on piper with four vCPUs ran about ten times slower than with
+  two: one CPU saturated with a run queue of a dozen threads while the others spun stealing
+  (the host saw the VM at 380 %). Every Linux syscall was served on the one CPU that owned
+  linuxd's supervisor endpoint, which pulled every Linux thread there. linuxd now serves a
+  supervisor endpoint per CPU and locks per task; syscall throughput scales about 10x at
+  16 CPUs (docs/proposals/2026-11-02-smp.md, Section 7), and the Frigate VM runs 8 cores.
+- FFmpeg's RTSP client reads replies one byte per `recv`; linuxd now keeps a read-ahead
+  buffer per connection for reads under 1 KiB, shared by forked holders of the socket.
+- go2rtc (Go) dials with a non-blocking `connect`, registers the socket with edge-triggered
+  epoll before connecting, and after each wake-up asks `getpeername` whether the connection
+  is up. linuxd answered with the peer while the handshake was still running and never
+  re-reported writability, so every go2rtc dial (cameras, and the UDP DNS lookups before
+  them) stalled until Go's timeout. `getpeername` now says ENOTCONN until the handshake is
+  done, `SO_ERROR` reports a refused connect once, and an in-progress connect re-arms the
+  writability edge; a Python replay of Go's sequence against the doorbell gets its RTSP
+  reply in QEMU.
+- Memory on the 12 GiB piper VM: the 2.2 GiB ramdisk, the 1.8 GiB rootfs frame of the
+  workload (procd reads the archive into a fresh frame for every exec; linuxd keeps one per
+  digest and drops duplicates, but the allocation itself is transient and contiguous) and
+  Frigate's processes left 2.5 GiB free with the 2 MiB copy-on-write chunks and 4 MiB eager
+  thread stacks; the chunks are 512 KiB and the thread stack limit 2 MiB now, and the
+  per-process summary reports private pages so the next run shows where the rest goes.
+  Lazy (fault-allocated) anonymous memory is the structural fix still missing.
+- The Amcrest cameras live on a separate VLAN (10.20.125.0/24) that the house firewall
+  opens only to chosen addresses: the docker VM's and the workstation's. Neither Proxmox
+  host reaches them, so a Frigate workload on PrismOS needs its address (or the docker
+  VM's MAC and address, with a static network) allowed before those three cameras connect;
+  the Reolink doorbell and porch cameras on the main LAN connect from anywhere. Tagging the
+  VM's interface with VLAN 3 (2026-11-06) put it on 10.20.50.0/24, where DNS and UDP
+  work but TCP to every other subnet (the cameras, the MQTT broker) times out, from the
+  VM and from a test interface on the host alike; the VM is back on the untagged LAN.
+
+## Remaining gates before Frigate can ship
+
+The initial compatibility target is upstream
+[Frigate v0.16.2](https://github.com/blakeblackshear/frigate/tree/v0.16.2), whose
+[requirements](https://github.com/blakeblackshear/frigate/blob/v0.16.2/docker/main/requirements-wheels.txt)
+include CPython 3.11 native extensions (NumPy, OpenCV, inference runtimes and pyzmq).
+This version is a bounded porting baseline, not a claim that it is the latest release.
+
+1. Extend the passing CPython/glibc, threads, native-extension and multiprocessing checks
+   to the complete Frigate extension set and its actual camera workload.
+2. Qualify shared-memory resource limits and load with real camera frames. Complete
+   mapped truncation/SIGBUS and writable ordinary-file shared mappings if dependencies require them.
+3. Extend the Unix-domain IPC qualification to Frigate's remaining messaging patterns
+   and sustained camera load. Qualify DNS and outgoing networking under load; IPv4 TCP
+   and UDP sockets exist (IPv6 does not).
+4. Assemble and license-track the Python dependency closure, FFmpeg/ffprobe, go2rtc,
+   Frigate's application/UI and its web frontend. Supervise their lifecycle and signal
+   shutdown in a native launcher; do not assume Docker/s6 exists on PrismOS. Check package
+   transfer/allocation limits: pkgd's current HTTP body cap is 16 MiB, below a full runtime.
+5. Complete the [mandatory GPU gates](frigate-gpu.md), then prove the camera pipeline:
+   validate configuration, play RTSP, record and read
+   video, detect objects, use the authenticated UI, stop/restart and retain configuration
+   and recordings after reboot. Both FFmpeg and the detector must use the GPU. CPU probes
+   remain compatibility regressions and do not qualify the shipping package.
+6. Install/update/remove the qualified package; verify no default installation, restart
+   recovery and that `svc:frigate` cannot read unrelated private store files.
+
+The upstream [entry point](https://github.com/blakeblackshear/frigate/blob/v0.16.2/frigate/__main__.py)
+provides `python -m frigate --validate-config` as an early application acceptance check.
+Passing this check alone is insufficient to claim a working NVR.

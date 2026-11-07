@@ -526,8 +526,10 @@ The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026
   its task table is a spin lock held across IPC calls to `fsd`, `netd` and the console, and
   the event thread spinning on it at the services' priority starved `fsd` for seconds while
   the holder waited for an `fsd` write; contenders now yield instead of spinning.
-- **Not yet:** UDP and IPv6 sockets, copy-on-write `fork`, `execve` of a multi-threaded
-  process with running threads, stop/continue signals and job control, `signalfd`,
+- **Not yet:** IPv6 sockets (UDP arrived 2026-11-05 for the Frigate port: netd's per-network
+  UDP tables, `SOCK_DGRAM` in linuxd, `/etc/resolv.conf` from the lease), `execve` of a multi-threaded `execve` of a multi-threaded
+  process with running threads (`fork` is copy-on-write since 2026-11-05: 2 MiB chunks shared
+  read-only, copied on the first write fault or linuxd write), stop/continue signals and job control, `signalfd`,
   `mmap` of `/data` files, `chdir` into `/data`, lazy page mapping, and migration of
   foreign processes. The gaps are listed with their designs in `out/design-review.md`
   (Linux compatibility: next steps).
@@ -844,7 +846,8 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   copy-on-write; a few milliseconds for nginx's 5 MiB), a process may create at most 256
   threads over its life (kernel thread indices are not reused) and 64 at a time, forked
   children are not `procd` processes (they are counted into their program's `ps` row and
-  die with it, but cannot be addressed or moved individually), no UDP/IPv6, a signal for a
+  die with it, but cannot be addressed or moved individually), no IPv6 and UDP sockets do not
+  move with a workload, a signal for a
   running thread waits for the next timer tick (`ForeignInterrupt` is delivered from the
   interrupt path, not with an IPI), stop/continue signals are dropped and there is no job
   control, the private tree is a RAM copy of the package's rootfs archive (only `/data` is

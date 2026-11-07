@@ -3,6 +3,7 @@
 
 use alloc::string::String;
 use alloc::vec::Vec;
+use alloc::rc::Rc;
 
 use prism_rt::sys;
 
@@ -14,7 +15,7 @@ use crate::gsp::Gsp;
 /// What a render leaves behind: the image (kept alive for the client's mapping) and the
 /// report.
 pub struct Image {
-    pub pixels: Dma,
+    pub pixels: Rc<Dma>,
     pub width: u32,
     pub height: u32,
     pub report: String,
@@ -26,12 +27,8 @@ fn kernel(g: &mut Gsp, rm: &mut Rm, name: &str) -> Result<usize, String> {
 }
 
 /// A system-memory buffer mapped into the channel's VA space.
-fn mapped(g: &mut Gsp, rm: &mut Rm, bytes: usize) -> Result<(Dma, u64), String> {
-    let d = Dma::alloc(bytes)?;
-    let va = rm.chan.vmm.alloc_va(d.len as u64, 4096);
-    rm.chan.vmm.map(va, d.pa, d.len as u64, false, false, false)?;
-    rm.chan.vmm.flush(&g.bar0)?;
-    Ok((d, va))
+fn mapped(g: &mut Gsp, rm: &mut Rm, bytes: usize) -> Result<(Rc<Dma>, u64), String> {
+    rm.map_dma(g, bytes)
 }
 
 fn launch(g: &mut Gsp, rm: &mut Rm, ki: usize, grid: [u32; 3], block: [u32; 3], params: &[&[u8]]) -> Result<u64, String> {
@@ -92,7 +89,7 @@ pub fn triangles(g: &mut Gsp, rm: &mut Rm, w: u32, h: u32, max_tris: u32) -> Res
     // Depth buffer in VRAM: the atomics stay on the card.
     let zbuf_bytes = (npix as u64 * 8 + 0xFFF) & !0xFFF;
     let zbuf_pa = rm.vram.alloc(zbuf_bytes, 4096)?;
-    let zbuf_va = rm.chan.vmm.alloc_va(zbuf_bytes, 4096);
+    let zbuf_va = rm.chan.vmm.alloc_va(zbuf_bytes, 4096)?;
     rm.chan.vmm.map(zbuf_va, zbuf_pa, zbuf_bytes, true, false, false)?;
     rm.chan.vmm.flush(&g.bar0)?;
 

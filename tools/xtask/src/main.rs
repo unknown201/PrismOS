@@ -22,6 +22,7 @@
 
 mod image;
 mod media;
+mod optional;
 mod publish;
 mod test;
 
@@ -31,15 +32,15 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd", "gate", "gate-probe", "route", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "webd", "gate", "gate-probe", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
-const COMMANDS: &[&str] = &["route", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
+const COMMANDS: &[&str] = &["route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
 const PACKAGED_PROGRAMS: &[&str] = &["gate", "route", "gate-probe", "hello", "store", "gpu", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "web", "user", "policy", "cluster"];
 /// Manifest-only packages (a `<name>.manifest.toml` in user/manifests).
 const PACKAGED_MANIFESTS: &[&str] = &["infer", "burn"];
 /// Core services published as `service` packages (restarted in place by init).
-const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "casd", "authd", "gpud", "webd"];
+const PACKAGED_SERVICES: &[&str] = &["console", "netd", "fabricd", "procd", "pkgd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "webd"];
 
 /// Proxmox nodes hosting PrismOS VMs (spec ADR-009, Section 3.5).
 struct Node {
@@ -106,6 +107,41 @@ fn main() {
     fs::create_dir_all(&out).expect("create out/");
 
     match cmd.as_str() {
+        "probe-boot" => {
+            // Local compatibility tests only: a boot volume separate from the fixed
+            // production ESP and its installer/deploy layout.
+            let frigate = opts.extra.iter().any(|a| a == "--frigate");
+            let dir = out.join(if frigate { "frigate-probe" } else { "native-probe" });
+            fs::create_dir_all(&dir).unwrap();
+            let base = fs::read(out.join("initrd.tar")).expect("build the base image first");
+            let mut tar = prism_tar::write::Builder::new();
+            for e in prism_tar::Archive::new(&base).entries() {
+                if e.name != "python-probe" && e.name != "python-probe-rootfs.tar" {
+                    tar.add_file(e.name, e.data);
+                }
+            }
+            for name in ["python-probe", "python-probe-rootfs.tar"] {
+                tar.add_file(name, &fs::read(out.join("native-python").join(name)).expect("build the native Python probe first"));
+            }
+            if frigate {
+                tar.add_file("frigate-check", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
+                tar.add_file("frigate-check-rootfs.tar", &fs::read(out.join("frigate-runtime/runtime-rootfs.tar")).unwrap());
+                tar.add_file("frigate-check.manifest.toml", &fs::read(root.join("linux/frigate-check/frigate-check.manifest.toml")).unwrap());
+                tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
+                tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
+                for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check"] {
+                    tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
+                }
+            }
+            let ramdisk = dir.join("initrd.tar");
+            fs::write(&ramdisk, tar.finish()).unwrap();
+            let efi = image::ensure_uefi_bootloader(&out);
+            let kernel = out.join("prism-core");
+            let needed = fs::metadata(&ramdisk).unwrap().len() + fs::metadata(&kernel).unwrap().len() + (16 << 20);
+            let size = needed.next_multiple_of(64 << 20).max(128 << 20);
+            image::create_fat(&[("efi/boot/bootx64.efi", &efi), ("kernel-x86_64", &kernel), ("ramdisk", &ramdisk)], &dir.join("boot.fat"), size);
+            println!("xtask: local native probe boot volume ready ({} MiB)", size >> 20);
+        }
         "build" | "image" => {
             build_all(&root, &out, &opts);
         }
@@ -416,10 +452,11 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     if out.join("linux").is_dir() {
         pack_rootfs(root, out);
     }
+    let optional = optional::names(root);
     if let Ok(dir) = fs::read_dir(out.join("linux")) {
         for entry in dir.flatten() {
             let path = entry.path();
-            if path.is_file() {
+            if path.is_file() && !optional::artifact(&entry.file_name().to_string_lossy(), &optional) {
                 let name = path.file_name().unwrap().to_string_lossy().into_owned();
                 tar.add_file(&name, &fs::read(&path).expect("read linux file"));
             }
@@ -428,7 +465,7 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     if let Ok(dir) = fs::read_dir(root.join("linux")) {
         for entry in dir.flatten() {
             let manifest = entry.path().join(format!("{}.manifest.toml", entry.file_name().to_string_lossy()));
-            if manifest.is_file() {
+            if manifest.is_file() && !optional.contains(&entry.file_name().to_string_lossy().into_owned()) {
                 let name = manifest.file_name().unwrap().to_string_lossy().into_owned();
                 tar.add_file(&name, &fs::read(&manifest).expect("read linux manifest"));
             }

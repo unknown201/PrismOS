@@ -40,6 +40,8 @@ impl AtomicBitmap {
 
     /// Mark frame `i` free. Returns false when it already was (a double free).
     pub fn free(&self, i: usize) -> bool {
+        // Singles come from the lowest free word: the cursor goes back down to this one.
+        self.cursor.fetch_min(i / 64, Ordering::Relaxed);
         let prev = self.words[i / 64].fetch_or(1 << (i % 64), Ordering::Release);
         if prev & (1 << (i % 64)) != 0 {
             return false;
@@ -94,20 +96,41 @@ impl AtomicBitmap {
         None
     }
 
-    /// Claim `count` consecutive frames starting at a multiple of `align`.
+    /// Claim `count` consecutive frames starting at a multiple of `align`. Runs are
+    /// looked for from the top of memory down, single frames (`claim_one`) from the
+    /// bottom up: a single frame taken out of the middle of a free run ruins it for
+    /// every mapping bigger than a page, and that happened within minutes of use.
     pub fn claim_run(&self, count: usize, align: usize) -> Option<usize> {
-        if count == 0 || count > self.free_count() {
+        if count == 0 || count > self.free_count() || count > self.frames {
             return None;
         }
         if count == 1 && align <= 1 {
             return self.claim_one();
         }
         let align = align.max(1);
-        let mut start = 0usize;
-        while start + count <= self.frames {
-            // Find a candidate run that looks free, then claim it bit by bit.
-            if let Some(used) = (start..start + count).rev().find(|&i| !self.is_free(i)) {
-                start = (used + 1).next_multiple_of(align);
+        let mut start = (self.frames - count) / align * align;
+        loop {
+            // The lowest used frame in the candidate run decides where the next
+            // candidate (below it) can end. Whole words with nothing free are skipped.
+            let mut lowest_used = None;
+            let mut i = start;
+            while i < start + count {
+                let w = self.words[i / 64].load(Ordering::Relaxed);
+                if w == 0 {
+                    lowest_used = Some(i);
+                    break;
+                }
+                if w & (1 << (i % 64)) == 0 {
+                    lowest_used = Some(i);
+                    break;
+                }
+                i += 1;
+            }
+            if let Some(used) = lowest_used {
+                if used < count {
+                    return None;
+                }
+                start = (used - count) / align * align;
                 continue;
             }
             let mut got = 0;
@@ -117,13 +140,15 @@ impl AtomicBitmap {
             if got == count {
                 return Some(start);
             }
-            // Another CPU took a frame inside the run: give back ours, look further on.
-            for i in start..start + got {
-                self.free(i);
+            // Another CPU took a frame inside the run: give back ours, look further down.
+            for k in start..start + got {
+                self.free(k);
             }
-            start = (start + got + 1).next_multiple_of(align);
+            if start < align {
+                return None;
+            }
+            start = (start - align) / align * align;
         }
-        None
     }
 }
 

@@ -1,0 +1,17 @@
+[package]
+name = "sharefsd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Remote shares (SMB2/3 client over netd) served to Linux programs as mounts"
+
+[[bin]]
+name = "sharefsd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-smb.workspace = true

@@ -1,0 +1,44 @@
+//! Bounded, lazily grown slot storage. Slot zero is always reserved.
+use alloc::vec::Vec;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Error { Full, Busy, Invalid }
+
+pub struct Slots<T> {
+    entries: Vec<Option<T>>,
+    first_free: usize,
+    count: usize,
+    limit: usize,
+}
+
+impl<T> Slots<T> {
+    pub fn new(limit: usize) -> Self {
+        let mut entries = Vec::with_capacity(64.min(limit));
+        entries.push(None);
+        Self { entries, first_free: 1, count: 0, limit }
+    }
+    pub fn get(&self, slot: usize) -> Option<&T> { self.entries.get(slot)?.as_ref() }
+    pub fn insert(&mut self, requested: usize, value: T) -> Result<usize, Error> {
+        let slot = if requested == 0 { self.first_free } else { requested };
+        if slot >= self.limit { return Err(Error::Full); }
+        if slot >= self.entries.len() { self.entries.resize_with(slot + 1, || None); }
+        if self.entries[slot].is_some() { return Err(Error::Busy); }
+        self.entries[slot] = Some(value);
+        self.count += 1;
+        if slot == self.first_free {
+            self.first_free += 1;
+            while self.first_free < self.entries.len() && self.entries[self.first_free].is_some() {
+                self.first_free += 1;
+            }
+        }
+        Ok(slot)
+    }
+    pub fn remove(&mut self, slot: usize) -> Result<T, Error> {
+        if slot == 0 { return Err(Error::Invalid); }
+        let value = self.entries.get_mut(slot).and_then(Option::take).ok_or(Error::Invalid)?;
+        self.first_free = self.first_free.min(slot);
+        self.count -= 1;
+        Ok(value)
+    }
+    pub fn len(&self) -> usize { self.count }
+}

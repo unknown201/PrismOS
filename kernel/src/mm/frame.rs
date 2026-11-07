@@ -130,6 +130,9 @@ pub fn alloc_frames(count: usize, align: usize) -> Option<PhysAddr> {
     run.map(|i| PhysAddr::new(i as u64 * FRAME_SIZE))
 }
 
+/// Frames holding page tables (allocated outside any pool budget).
+pub static TABLE_FRAMES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
 /// Return this CPU's cached frames to the bitmap.
 fn flush_cache() {
     if !caching() {

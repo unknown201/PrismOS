@@ -1,0 +1,8 @@
+[package]
+name = "prism-smb"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SMB2/3 client messages and session state (sans-I/O) for the share service"
+
+[dependencies]

@@ -1,0 +1,12 @@
+# Diagnostic: the same FFmpeg run with every syscall traced by linuxd.
+[program]
+name = "ffmpeg-trace"
+abi = "linux"
+network = "dhcp"
+
+[[component]]
+name = "ffmpeg-trace"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-c __import__('subprocess').run(['/usr/lib/ffmpeg/7.0/bin/ffmpeg','-hide_banner','-version'])"
+trace = true

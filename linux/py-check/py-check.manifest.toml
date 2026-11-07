@@ -1,0 +1,16 @@
+# Diagnostic: run /var/py-check/run.py from the store with the Frigate rootfs (own DHCP
+# interface), so a check can be written with `store put/append` without rebuilding the image.
+[program]
+name = "py-check"
+abi = "linux"
+singleton = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "py-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /var/py-check/run.py"
+mounts = ["/var/py-check=/var/py-check"]
+movable = false

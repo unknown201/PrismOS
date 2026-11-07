@@ -13,7 +13,7 @@
 //!   (`auth@<node>`, through the fabric), so logging out ends it everywhere.
 //! - **Policy** is one node tagged `policy`: lines `allow|deny <verb> <what> to <who>,...`.
 //!   Open by default: a verb and thing no rule mentions is allowed, except the services
-//!   that reach hardware or the machine itself (`service:gpu`, `service:svc`,
+//!   that reach hardware or the machine itself (`service:gpu`, `service:gpu-buffer`, `service:svc`,
 //!   `service:ramdisk`, `service:endpoint`, `service:login`), which need a rule. `admin`
 //!   needs the `role:admin` tag; admins are never limited.
 //! - The **audit trail** is one node per node tagged `audit audit:<node> append`: a line per
@@ -67,7 +67,7 @@ const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
-const CLOSED: [&str; 5] = ["service:gpu", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
+const CLOSED: [&str; 6] = ["service:gpu", "service:gpu-buffer", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
 /// Wrong tokens tolerated per name before a pause.
 const FAIL_LIMIT: u32 = 5;
 const FAIL_PAUSE_MS: u64 = 30_000;

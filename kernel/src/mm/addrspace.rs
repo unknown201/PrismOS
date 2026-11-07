@@ -24,6 +24,7 @@ struct KernelFrameAlloc;
 unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
         let p = frame::alloc_frame()?;
+        frame::TABLE_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Page-table frames must start zeroed.
         // SAFETY: freshly allocated frame, mapped through the physical window.
         unsafe { core::ptr::write_bytes(phys_to_virt(p).as_mut_ptr::<u8>(), 0, 4096) };
@@ -43,7 +44,20 @@ pub struct Mapping {
 pub struct AddressSpace {
     l4: PhysAddr,
     pub mappings: Vec<Mapping>,
+    /// Mappings removed without a TLB shootdown (`MemUnmap` with its lazy flag): their
+    /// frames stay alive, so a stale TLB entry on another CPU reaches memory nobody else
+    /// has yet. One shootdown frees a batch of them, and any map over their addresses
+    /// flushes first, so a stale entry never shadows a new mapping.
+    pub deferred: Vec<Mapping>,
+    /// Pages in `deferred` (their frames are held until the next shootdown).
+    pub deferred_pages: u64,
 }
+
+/// Lazily unmapped mappings, or pages, kept before one shootdown frees them all: enough
+/// to batch a process's munmap churn, little enough that a dead process's memory is not
+/// held for long.
+pub const DEFERRED_BATCH: usize = 64;
+pub const DEFERRED_PAGES: u64 = 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MapError {
@@ -72,12 +86,107 @@ impl AddressSpace {
         Some(AddressSpace {
             l4: l4_phys,
             mappings: Vec::new(),
+            deferred: Vec::new(),
+            deferred_pages: 0,
         })
     }
 
     #[allow(dead_code)]
     pub fn l4(&self) -> PhysAddr {
         self.l4
+    }
+
+    /// Free the page tables of the user half (the frames they map belong to their
+    /// `FrameObj`s and are not touched). For a process whose threads are all dead and
+    /// whose table no CPU has loaded: until now a dead process kept its tables for as
+    /// long as procd kept the process, and a node that starts and stops processes all
+    /// day ran out of memory with its pool budget far from spent.
+    pub fn release_tables(&mut self) {
+        self.mappings.clear();
+        self.deferred.clear();
+        self.deferred_pages = 0;
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
+        // no CPU runs on these tables any more.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        for i in 0..256 {
+            let e4 = &mut l4[i];
+            if e4.is_unused() {
+                continue;
+            }
+            let l3p = e4.addr();
+            // SAFETY: a present level-4 entry points at a level-3 table we allocated.
+            let l3 = unsafe { &mut *phys_to_virt(l3p).as_mut_ptr::<PageTable>() };
+            for e3 in l3.iter_mut() {
+                if e3.is_unused() || e3.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    continue;
+                }
+                let l2p = e3.addr();
+                // SAFETY: as above, one level down.
+                let l2 = unsafe { &mut *phys_to_virt(l2p).as_mut_ptr::<PageTable>() };
+                for e2 in l2.iter_mut() {
+                    if e2.is_unused() || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+                        continue;
+                    }
+                    frame::free_frames(e2.addr(), 1);
+                    frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                    e2.set_unused();
+                }
+                frame::free_frames(l2p, 1);
+                frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                e3.set_unused();
+            }
+            frame::free_frames(l3p, 1);
+            frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            e4.set_unused();
+        }
+    }
+
+    /// Free the level-1 tables (and level-2 tables they leave empty) that cover
+    /// [`vaddr`, `end`) and map nothing any more. Called after the TLB shootdown for the
+    /// range: until then a CPU's paging-structure cache may still point at them. (A
+    /// process that maps and unmaps at ever new addresses, as Python's allocator does
+    /// through linuxd's mirror, left a table behind for every 2 MiB it ever touched.)
+    pub fn prune_tables(&mut self, vaddr: u64, end: u64) {
+        let (mut at, end) = (vaddr & !0x1F_FFFF, end.min(USER_END));
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        while at < end {
+            let (i4, i3, i2) = ((at >> 39) as usize & 511, (at >> 30) as usize & 511, (at >> 21) as usize & 511);
+            at += 0x20_0000;
+            if i4 >= 256 || l4[i4].is_unused() {
+                continue;
+            }
+            // SAFETY: present entries point at tables this space allocated.
+            let l3 = unsafe { &mut *phys_to_virt(l4[i4].addr()).as_mut_ptr::<PageTable>() };
+            if l3[i3].is_unused() || l3[i3].flags().contains(PageTableFlags::HUGE_PAGE) {
+                continue;
+            }
+            let l2p = l3[i3].addr();
+            let l2 = unsafe { &mut *phys_to_virt(l2p).as_mut_ptr::<PageTable>() };
+            let e2 = &mut l2[i2];
+            if e2.is_unused() || e2.flags().contains(PageTableFlags::HUGE_PAGE) {
+                continue;
+            }
+            let l1p = e2.addr();
+            let l1 = unsafe { &*phys_to_virt(l1p).as_ptr::<PageTable>() };
+            if l1.iter().any(|e| !e.is_unused()) {
+                continue;
+            }
+            e2.set_unused();
+            frame::free_frames(l1p, 1);
+            frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            if l2.iter().all(|e| e.is_unused()) {
+                l3[i3].set_unused();
+                frame::free_frames(l2p, 1);
+                frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// Does a lazily unmapped mapping cover any of `count` pages at `vaddr`?
+    pub fn deferred_overlaps(&self, vaddr: u64, count: u64) -> bool {
+        let end = vaddr.saturating_add(count.saturating_mul(4096));
+        self.deferred.iter().any(|m| m.vaddr < end && vaddr < m.vaddr + m.count * 4096)
     }
 
     fn table(&mut self) -> OffsetPageTable<'static> {
@@ -111,15 +220,20 @@ impl AddressSpace {
         if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
-        if offset + count > frame.count as u64 {
+        // `offset` comes straight from a syscall register: checked, or a wrapped sum would
+        // pass the bound and name arbitrary physical memory.
+        if offset.checked_add(count).is_none_or(|end| end > frame.count as u64) {
             return Err(MapError::InvalidAddress);
         }
+        let Some(phys_base) = offset.checked_mul(4096).and_then(|o| frame.phys.as_u64().checked_add(o)) else {
+            return Err(MapError::InvalidAddress);
+        };
         let flags = Self::flags_for(rights, frame.device);
         let mut table = self.table();
         let mut alloc = KernelFrameAlloc;
         for i in 0..count {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            let pf = PhysFrame::containing_address(frame.phys + (offset + i) * 4096);
+            let pf = PhysFrame::containing_address(PhysAddr::new(phys_base + i * 4096));
             // SAFETY: mapping user pages into a table we own; flags keep them user-only.
             let r = unsafe { table.map_to(page, pf, flags, &mut alloc) };
             match r {
@@ -140,10 +254,19 @@ impl AddressSpace {
     }
 
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        let end = count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).filter(|end| *end <= USER_END).ok_or(MapError::InvalidAddress)?;
+        if !vaddr.is_multiple_of(4096) || count == 0 {
             return Err(MapError::InvalidAddress);
         }
         let mut table = self.table();
+        // Every page must be mapped before any is cleared: a failure half way would leave
+        // records (and their frames) for pages that are already gone.
+        for i in 0..count {
+            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
+            if table.translate_page(page).is_err() {
+                return Err(MapError::NotMapped);
+            }
+        }
         for i in 0..count {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
             match table.unmap(page) {
@@ -152,14 +275,58 @@ impl AddressSpace {
                 Err(_) => return Err(MapError::InvalidAddress),
             }
         }
-        // Drop bookkeeping for mappings fully inside the range. They go back to the
-        // caller, which frees their frames only after the TLB shootdown (other CPUs may
-        // still have the pages cached).
-        let end = vaddr + count * 4096;
-        let (gone, kept): (Vec<Mapping>, Vec<Mapping>) =
-            self.mappings.drain(..).partition(|m| m.vaddr >= vaddr && m.vaddr + m.count * 4096 <= end);
+        // Split partially unmapped records too. Leaving the original spanning record
+        // retained frames forever after mprotect/partial munmap followed by exit.
+        // Removed records stay alive in `gone` through the caller's TLB shootdown.
+        let mut gone = Vec::new();
+        let mut kept = Vec::new();
+        for m in self.mappings.drain(..) {
+            if m.vaddr + m.count * 4096 <= vaddr || m.vaddr >= end { kept.push(m); continue; }
+            let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
+            for span in [left, right].into_iter().flatten() {
+                kept.push(Mapping { vaddr: span.start, count: span.pages, offset: span.offset, frame: m.frame.clone() });
+            }
+            gone.push(m);
+        }
         self.mappings = kept;
         Ok(gone)
+    }
+
+    /// Take access away from `count` mapped pages at `vaddr`, in place: the pages keep
+    /// the rights in `rights` that they had. (Giving access is a map with the frame's
+    /// capability, which is what checks it.) The caller shoots down other CPUs.
+    pub fn protect(&mut self, vaddr: u64, count: u64, rights: Rights) -> Result<(), MapError> {
+        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+            return Err(MapError::InvalidAddress);
+        }
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let mut table = self.table();
+        for i in 0..count {
+            let addr = VirtAddr::new(vaddr + i * 4096);
+            if !matches!(table.translate(addr), TranslateResult::Mapped { .. }) {
+                return Err(MapError::NotMapped);
+            }
+        }
+        for i in 0..count {
+            let addr = VirtAddr::new(vaddr + i * 4096);
+            let TranslateResult::Mapped { flags: cur, .. } = table.translate(addr) else { return Err(MapError::NotMapped) };
+            let mut flags = cur;
+            if !rights.contains(Rights::WRITE) {
+                flags.remove(PageTableFlags::WRITABLE);
+            }
+            if !rights.contains(Rights::EXEC) {
+                flags.insert(PageTableFlags::NO_EXECUTE);
+            }
+            if flags != cur {
+                let page = Page::<Size4KiB>::containing_address(addr);
+                // SAFETY: the page is mapped in this table; only access bits change.
+                match unsafe { table.update_flags(page, flags) } {
+                    Ok(flush) => flush.flush(),
+                    Err(_) => return Err(MapError::NotMapped),
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Rights of the mapping at `vaddr`, from the page-table flags.
@@ -191,5 +358,12 @@ impl AddressSpace {
             // SAFETY: l4 is a valid level-4 table with the kernel half mapped.
             unsafe { Cr3::write(PhysFrame::containing_address(self.l4), flags) };
         }
+    }
+}
+
+impl Drop for AddressSpace {
+    fn drop(&mut self) {
+        self.release_tables();
+        frame::free_frames(self.l4, 1);
     }
 }

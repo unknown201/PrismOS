@@ -16,7 +16,7 @@ prism_rt::entry!(main);
 
 const GPUD: prism_abi::CapSlot = slots::ARG7;
 const STORE: prism_abi::CapSlot = slots::ARG6;
-const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot | chan | run | render rt|tri [<w> <h> [<param>]] [<name>]\r\n";
+const USAGE: &str = "usage: gpu [info] | rd <hex offset> | wr <hex offset> <hex value> | bios | fw | boot | chan | run | broker-test | render rt|tri [<w> <h> [<param>]] [<name>]\r\n";
 
 fn errtext(r: &ipc::Reply) -> String {
     let mut b = [0u8; 256];
@@ -206,6 +206,11 @@ fn main(_arg: u64) {
         (Some("boot"), _, _) => bios(&con, gpu::BOOT),
         (Some("chan"), _, _) => bios(&con, gpu::CHANNEL),
         (Some("run"), _, _) => bios(&con, gpu::RUN),
+        (Some("broker-test"), _, _) => match prism_commands::gpu_buffer_test::run(GPUD) {
+            Ok(true) => con.write("gpu: broker isolation and hardware transfers OK\r\n"),
+            Ok(false) => con.write("gpu: broker isolation OK (no GPU; hardware transfers untested)\r\n"),
+            Err(e) => cprint!(&con, "gpu: broker test FAILED: {e}\r\n"),
+        },
         _ => con.write(USAGE),
     }
 }

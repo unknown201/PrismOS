@@ -1,0 +1,177 @@
+"""Local snapshot QEMU acceptance: static binaries plus ELF interpreter and execve.
+
+Run build_linux_loader_probe.py and cargo xtask build first. Never deploys or uploads.
+"""
+import os
+import argparse
+from pathlib import Path
+import shutil
+import socket
+import subprocess
+import tarfile
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+SERIAL = 14655
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--python', action='store_true', help='also require the unmodified CPython probe')
+    parser.add_argument('--native', action='store_true', help='also require Frigate native image/config dependencies')
+    parser.add_argument('--inference', action='store_true', help='also require the upstream CPU detector and model')
+    parser.add_argument('--frigate', action='store_true', help='require the complete upstream Frigate application')
+    parser.add_argument('--serve', action='store_true', help='start the complete Frigate service and require its HTTP API')
+    parser.add_argument('--live', action='store_true', help='start the seeded operator configuration against the LAN cameras and require frames, streams and recordings')
+    parser.add_argument('--keep', type=int, default=0, help='keep QEMU running this many seconds after the cases (browser checks)')
+    parser.add_argument('--smp', default='2')
+    parser.add_argument('--sqlite', action='store_true', help='require SQLite WAL on a persistent service-account mount')
+    parser.add_argument('--share', action='store_true', help='require the cloud store share (SMB2/3 over the LAN) to list, read and take scratch writes')
+    parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
+    options = parser.parse_args()
+    options.frigate |= options.serve or options.live
+    options.native |= options.inference or options.frigate
+    options.python |= options.native or options.sqlite
+    probe_directory = 'frigate-probe' if options.frigate else 'native-probe'
+    with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'initrd.tar')) as archive:
+        names = set(archive.getnames())
+    assert 'loader-linux' in names and 'loader-linux-rootfs.tar' in names
+    if options.python: assert 'python-probe' in names and 'python-probe-rootfs.tar' in names
+    assert not {'frigate', 'frigate.manifest.toml', 'frigate-rootfs.tar'} & names, 'optional Frigate leaked into boot image'
+    varsfile = OUT / 'ovmf-vars-loader.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(QEMU), '-machine', 'q35', '-m', '16384' if options.frigate else '4096' if options.native else '1024', '-smp', options.smp, '-cpu', 'Nehalem',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000), ('10.0.2.17', 16000)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
+            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    if options.native:
+        args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / probe_directory / "boot.fat"}',
+                 '-device', 'ide-hd,drive=probe-boot,bootindex=0']
+    with open(OUT / 'linux-loader-serial.log', 'wb') as log, open(OUT / 'linux-loader-qemu.log', 'wb') as errors:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        serial = None
+        try:
+            deadline = time.monotonic() + 30
+            while serial is None:
+                try:
+                    serial = socket.create_connection(('127.0.0.1', SERIAL), 1)
+                    serial.settimeout(.2)
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline: raise
+                    time.sleep(.1)
+
+            def until(marker, timeout=30):
+                data = b''
+                failure_deadline = None
+                failure_started = None
+                deadline = time.monotonic() + timeout
+                while marker not in data and time.monotonic() < deadline:
+                    try:
+                        chunk = serial.recv(65536)
+                        if not chunk: raise RuntimeError('QEMU serial closed')
+                        data += chunk
+                        log.write(chunk); log.flush()
+                        if failure_started is None and b'Traceback (most recent call last):' in data:
+                            failure_started = time.monotonic()
+                        if failure_started is not None:
+                            # Multiple workers can interleave a slow traceback with logs.
+                            # Drain until quiet, with a bound for a continuously noisy app.
+                            failure_deadline = min(time.monotonic() + 2, failure_started + 20)
+                    except socket.timeout:
+                        pass
+                    if failure_deadline is not None and time.monotonic() >= failure_deadline:
+                        raise AssertionError(data.decode(errors='replace')[-5000:])
+                assert marker in data, data.decode(errors='replace')[-5000:]
+                return data
+
+            until(b'prism> ', 300 if options.frigate else 60)
+            cases = [
+                ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
+                ('run hello-linux', b'hello from a static musl binary'),
+                ('run loader-linux', b'loader-linux: execve OK'),
+            ]
+            if options.live:
+                # The live cameras take minutes to connect and record under TCG.
+                cases.append(('run frigate-live-check', b'frigate-app: live cameras, streams and recordings '))
+            elif options.frigate:
+                cases.append(('run frigate-serve-check', b'frigate-app: upstream service HTTP API OK') if options.serve else
+                             ('run frigate-check', b'Your config file is valid.'))
+            if options.share:
+                cases.append(('run share-check', b'python-probe: SMB share list, read and scratch write OK'))
+            if options.sqlite:
+                cases.append(('run sqlite-check', b'python-probe: SQLite WAL connections, threads, fork and integrity OK'))
+                cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
+            if options.python:
+                cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
+                cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
+                cases.append(('stop gpu-linux-denied', b'gpu-linux-denied: stopping'))
+                cases.append(('policy allow use service:gpu-buffer to svc:gpu-linux-probe', b'rule added'))
+                cases.append(('run gpu-linux-probe', b'gpu-linux: service principal, reset and exec lifetime OK'))
+                cases.append(('stop gpu-linux-probe', b'gpu-linux-probe: stopping'))
+                if options.native:
+                    cases.append(('run python-probe -S -B /native.py', b'python-probe: GPU detector rejects missing NVIDIA runtime OK'))
+                    if options.inference:
+                        cases.append(('run python-probe -S -B /inference.py', b'python-probe: upstream Frigate CPU TFLite inference OK'))
+                cases.append(('run python-probe', b'python-probe: glibc execve OK'))
+                cases.append(('run python-probe -S -B /shm.py', b'python-probe: multiprocessing queue OK'))
+                cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
+                cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
+                cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
+                cases.append(('run loopback-check-a', b'python-probe: localhost TCP exchange OK a'))
+                cases.append(('run loopback-check-b', b'python-probe: localhost TCP exchange OK b'))
+                cases.append(('run python-probe -S -B /loopback.py outsider', b'python-probe: localhost workload isolation OK'))
+                cases.append(('stop loopback-check-a', b'loopback-check-a: stopping'))
+                cases.append(('stop loopback-check-b', b'loopback-check-b: stopping'))
+                cases.append(('run python-probe -S -B /unix.py', b'python-probe: abstract Unix addresses and backlog OK'))
+                cases.append(('run python-probe -S -B /zmq.py', b'python-probe: ZeroMQ IPC multipart request/reply OK'))
+                cases.append(('run python-probe -S -B /frigate-ipc.py', b'python-probe: upstream Frigate IPC dispatch and shutdown OK'))
+                cases.append(('run shm-owner-a', b'python-probe: shared-memory owner a OK'))
+                cases.append(('run shm-owner-b', b'python-probe: shared-memory owner b OK'))
+                cases.append(('run python-probe -S -B /shm-isolation.py outsider', b'python-probe: shared-memory account isolation OK'))
+                # Reuse the same IPC pathname and process-history slots without a reboot.
+                for _ in range(3):
+                    cases.append(('run python-probe -S -B /frigate-ipc.py', b'python-probe: upstream Frigate IPC dispatch and shutdown OK'))
+            if options.only:
+                cases = [(command, expect) for command, expect in cases if options.only in command]
+                assert cases, 'no matching test cases'
+            for command, expect in cases:
+                serial.sendall(command.encode() + b'\r')
+                data = until(expect, 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                if command == 'run frigate-live-check':
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    assert b'live cameras, streams and recordings OK' in data, 'live check incomplete'
+                assert b'shared file writeback failed' not in data, 'shared-file cleanup failed'
+                assert b'orphan cleanup failed' not in data, 'unlinked-file cleanup failed'
+                if command == 'run loader-linux':
+                    assert b'loader-linux: dynamic entry OK' in data
+                    assert b'invalid auxiliary vector' not in data
+                if command == 'run python-probe':
+                    assert b'python-probe: CPython 3.11 interpreter and native extension OK' in data
+                    assert b'python-probe: glibc fork/wait OK' in data
+                if command.endswith('/clock.py'):
+                    # The RTC should match the host, rather than a hard-coded epoch.
+                    # Read the remainder if the serial chunk ended at the marker.
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    stamp = int(data.rsplit(b'python-probe: machine realtime and absolute waits OK ', 1)[1].split()[0])
+                    assert abs(time.time() - stamp) < 600, 'Linux realtime differs from the machine clock'
+                print(command, 'OK', flush=True)
+            if options.keep:
+                print(f'keeping QEMU up for {options.keep}s (serial {SERIAL})', flush=True)
+                time.sleep(options.keep)
+        finally:
+            if serial: serial.close()
+            process.terminate()
+            try: process.wait(timeout=10)
+            except subprocess.TimeoutExpired: process.kill(); process.wait(timeout=10)
+
+
+if __name__ == '__main__':
+    main()

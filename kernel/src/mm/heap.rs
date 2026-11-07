@@ -8,18 +8,40 @@ use x86_64::VirtAddr;
 use crate::boot::BootInfo;
 use crate::mm::frame::{self, FRAME_SIZE};
 
-pub const HEAP_SIZE: usize = 8 * 1024 * 1024;
+/// The smallest heap (a 1 GiB node gets 32 MiB) and the largest one.
+pub const MIN_HEAP_SIZE: usize = 8 * 1024 * 1024;
+pub const MAX_HEAP_SIZE: usize = 512 * 1024 * 1024;
 
 #[global_allocator]
 static HEAP: LockedHeap = LockedHeap::empty();
 
+static HEAP_BYTES: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+/// The heap's size: 1/32 of the usable RAM, within the bounds above. Capability tables and
+/// mapping records grow with the workloads (a Frigate node runs twenty Linux processes
+/// with thousands of mappings each); a fixed 8 MiB heap ran out there.
+pub fn size() -> usize {
+    HEAP_BYTES.load(core::sync::atomic::Ordering::Relaxed)
+}
+
 pub fn init(info: &BootInfo) {
-    let frames = HEAP_SIZE / FRAME_SIZE as usize;
-    let phys = frame::alloc_frames(frames, 1).expect("not enough contiguous memory for kernel heap");
+    let (_, total_frames) = frame::stats();
+    let want = (total_frames * FRAME_SIZE as usize / 32).clamp(MIN_HEAP_SIZE, MAX_HEAP_SIZE) / FRAME_SIZE as usize * FRAME_SIZE as usize;
+    let mut size = want;
+    let phys = loop {
+        if let Some(p) = frame::alloc_frames(size / FRAME_SIZE as usize, 1) {
+            break p;
+        }
+        if size <= MIN_HEAP_SIZE {
+            panic!("not enough contiguous memory for kernel heap");
+        }
+        size /= 2;
+    };
+    HEAP_BYTES.store(size, core::sync::atomic::Ordering::Relaxed);
     let virt: VirtAddr = info.phys_to_virt(phys);
     // SAFETY: the frames are freshly allocated, mapped through the physical-memory offset,
     // and owned by the heap for the kernel's lifetime.
-    unsafe { HEAP.lock().init(virt.as_mut_ptr::<u8>(), HEAP_SIZE) };
+    unsafe { HEAP.lock().init(virt.as_mut_ptr::<u8>(), size) };
 }
 
 #[allow(dead_code)]

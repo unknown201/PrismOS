@@ -17,6 +17,12 @@ prism-store.workspace = true
 blake3 = { version = "1", default-features = false }
 
 [[bin]]
+name = "gpu-buffer-probe"
+path = "src/bin/gpu-buffer-probe.rs"
+test = false
+bench = false
+
+[[bin]]
 name = "help"
 path = "src/bin/help.rs"
 test = false

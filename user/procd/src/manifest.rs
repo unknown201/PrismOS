@@ -140,7 +140,11 @@ impl Manifest {
             match section {
                 Section::Program => match key {
                     "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
-                    "services" => program_services = parse_array(value),
+                    "services" => {
+                        for service in parse_array(value) {
+                            if !program_services.contains(&service) { program_services.push(service); }
+                        }
+                    },
                     "requires" => program_requires = parse_array(value),
                     "kind" => m.kind = parse_string(value).unwrap_or_else(|| String::from("program")),
                     "singleton" => m.singleton = value == "true",
@@ -160,7 +164,11 @@ impl Manifest {
                         "binary" => c.binary = parse_string(value).unwrap_or_default(),
                         "args" => c.args = parse_string(value).unwrap_or_default(),
                         "requires" => c.requires = parse_array(value),
-                        "services" => c.services = parse_array(value),
+                        "services" => {
+                            for service in parse_array(value) {
+                                if !c.services.contains(&service) { c.services.push(service); }
+                            }
+                        },
                         "prefer" => c.prefer = parse_array(value),
                         "movable" => c.movable = value == "true",
                         "abi" => {
@@ -234,7 +242,7 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu") {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu" || s == "gpu-buffer") {
                 // A GPU context stays with its GPU. Everything else moves (W3): its services
                 // are granted again on the destination (the store is one for the machine,
                 // its network interface follows it, its own endpoint comes back empty), a

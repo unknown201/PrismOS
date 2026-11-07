@@ -19,7 +19,7 @@ use prism_rt::{cap, dprintln, ipc, mem, thread};
 use crate::linux::*;
 use crate::signal::{self, SigInfo};
 use crate::task::{Action, LThread, Regs, Task, Wait};
-use crate::{State, loader, net, remote, sys, terminate};
+use crate::{State, TaskCell, loader, net, remote, sys, terminate};
 
 // clone(2)
 const CLONE_VM: u64 = 0x100;
@@ -36,8 +36,12 @@ const ENOEXEC: i64 = 8;
 pub const SIGKILL: i32 = signal::SIGKILL as i32;
 
 /// The syscalls handled here (they may touch more than the calling task).
-pub fn handles(nr: u64) -> bool {
-    matches!(nr, SYS_CLONE | SYS_FORK | SYS_VFORK | SYS_EXECVE | SYS_WAIT4 | SYS_KILL | SYS_TGKILL | SYS_TKILL | SYS_SETPGID | SYS_GETPGID)
+pub fn handles(nr: u64, flags: u64) -> bool {
+    // execve, wait4 and the forks touch their own task only (the store round trips of an
+    // exec, or the page tables of a fork of a large process, held every other process's
+    // syscalls for seconds): they take the task lock. A new thread needs the table.
+    matches!(nr, SYS_KILL | SYS_TGKILL | SYS_TKILL | SYS_SETPGID | SYS_GETPGID)
+        || (nr == SYS_CLONE && flags & CLONE_VM != 0 && flags & CLONE_THREAD != 0)
 }
 
 fn ret(r: Result<i64, i64>) -> Action {
@@ -53,8 +57,6 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
     st.tasks[slot].as_mut().unwrap().syscalls += 1;
     let act = match nr {
         SYS_CLONE if a[0] & CLONE_VM != 0 && a[0] & CLONE_THREAD != 0 => ret(clone_thread(st, slot, ti, regs, a)),
-        // fork, vfork and clone without a shared address space all copy the process.
-        SYS_CLONE | SYS_FORK | SYS_VFORK => ret(fork(st, slot, ti, regs)),
         SYS_EXECVE => execve(st.tasks[slot].as_mut().unwrap(), ti, regs, a),
         SYS_WAIT4 => wait4(st.tasks[slot].as_mut().unwrap(), a),
         SYS_KILL => kill(st, slot, ti, a[0] as i32 as i64, a[1]),
@@ -111,7 +113,7 @@ fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]
     if t.threads.len() >= 64 {
         return Err(EAGAIN);
     }
-    let tid = st.next_pid;
+    let tid = crate::state::next_pid();
     let t = st.tasks[slot].as_mut().unwrap();
     let (tcap, index) = new_thread(t.process, regs.0[R_RIP], stack, t.priority)?;
     // The child returns from the syscall like the parent, on its own stack, with 0 in rax.
@@ -131,7 +133,6 @@ fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]
     let mut th = LThread::new(index, tid, tcap, t.threads[ti].sigmask);
     th.clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
     t.threads.push(th);
-    st.next_pid += 1;
     thread::start(tcap).map_err(|_| EAGAIN)?;
     Ok(tid as i64)
 }
@@ -149,33 +150,85 @@ pub fn thread_exit(t: &mut Task, ti: usize) {
 
 // --- fork ---------------------------------------------------------------------------------------
 
-fn fork(st: &mut State, slot: usize, ti: usize, regs: &Regs) -> Result<i64, i64> {
-    let new_slot = st.tasks.iter().position(|t| t.is_none()).ok_or(EAGAIN)?;
-    let pid = st.next_pid;
-    let parent = st.tasks[slot].as_mut().unwrap();
-    let process = thread::process_create(ProcFlags::FOREIGN_ABI).map_err(|_| EAGAIN)?;
+/// A child built by `fork`, to go into the table once the parent's lock is let go.
+pub struct PendingChild {
+    slot: usize,
+    task: Task,
+    tcap: CapSlot,
+}
+
+static PENDING: spin::Mutex<Vec<PendingChild>> = spin::Mutex::new(Vec::new());
+
+/// Is this syscall a fork (a new process: fork, vfork, clone without a shared space)?
+pub fn is_fork(nr: u64, flags: u64) -> bool {
+    matches!(nr, SYS_FORK | SYS_VFORK) || (nr == SYS_CLONE && !(flags & CLONE_VM != 0 && flags & CLONE_THREAD != 0))
+}
+
+/// fork/vfork/clone: the child is built here, under the parent's lock alone (the page
+/// tables of a large parent take a while; the table stays free for everyone else), and
+/// `insert_children` puts it in the table and starts it once the parent's lock is gone.
+pub fn fork(st: &State, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
+    let Some(new_slot) = st.free_slot() else { return Action::Ret(-EAGAIN) };
+    let pid = crate::state::next_pid();
+    crate::wake::phase("fork: creating the process");
+    let process = match thread::process_create(ProcFlags::FOREIGN_ABI) {
+        Ok(p) => p,
+        Err(_) => {
+            crate::state::release_slot(new_slot);
+            return Action::Ret(-EAGAIN);
+        }
+    };
+    let started = sys::now_us();
     let child = match make_child(parent, new_slot, pid, ti, process, regs) {
         Ok(c) => c,
         Err(e) => {
             let _ = thread::process_destroy(process);
             let _ = cap::delete(process);
-            return Err(e);
+            crate::state::release_slot(new_slot);
+            return Action::Ret(-e);
         }
     };
-    st.next_pid += 1;
+    let took = sys::now_us().saturating_sub(started);
+    if took >= 100_000 {
+        dprintln!("linuxd: fork of {} ({} pages, {} threads) took {} ms", parent.name, parent.mm.mapped_pages(), parent.threads.len(), took / 1000);
+    }
     parent.children.push((pid, child.pgid));
     let tcap = child.threads[0].cap;
-    st.tasks[new_slot] = Some(child);
-    thread::start(tcap).map_err(|_| EAGAIN)?;
-    Ok(pid as i64)
+    PENDING.lock().push(PendingChild { slot: new_slot, task: child, tcap });
+    Action::Ret(pid as i64)
+}
+
+/// Children built since the last call: into the table, then started. Called with no
+/// task lock held.
+pub fn insert_children() {
+    let pending: Vec<PendingChild> = core::mem::take(&mut *PENDING.lock());
+    if pending.is_empty() {
+        return;
+    }
+    let mut starts = Vec::new();
+    {
+        crate::wake::phase("fork: waiting for the table");
+        let mut st = crate::write_state();
+        for c in pending {
+            st.tasks[c.slot] = Some(TaskCell::new(c.task));
+            crate::state::release_slot(c.slot);
+            starts.push(c.tcap);
+        }
+    }
+    for tcap in starts {
+        let _ = thread::start(tcap);
+    }
 }
 
 fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
     thread::process_set_supervisor(process, slots::ARG0).map_err(|_| EAGAIN)?;
+    crate::wake::phase("fork: supervisors");
+    crate::attach_supervisors(process);
     let kpid = thread::process_kernel_pid(process).map_err(|_| EAGAIN)?;
     let console = cap::copy(0, parent.console, 0, Rights::SEND).map_err(|_| EAGAIN)?;
     let net = if parent.net != 0 { cap::copy(0, parent.net, 0, Rights::SEND | Rights::GRANT).unwrap_or(0) } else { 0 };
+    crate::wake::phase("fork: memory");
     let mm = match parent.mm.fork(slot, process) {
         Ok(m) => m,
         Err(e) => {
@@ -186,6 +239,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
             return Err(e);
         }
     };
+    crate::wake::phase("fork: thread");
     let (tcap, index) = new_thread(process, regs.0[R_RIP], regs.0[R_RSP], parent.priority)?;
     let mut child_regs = *regs;
     child_regs.0[R_RAX] = 0;
@@ -193,7 +247,10 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     // The child's one thread is the forking thread: same mask and alternate stack.
     let mut th = LThread::new(index, pid, tcap, parent.threads[ti].sigmask);
     th.altstack = parent.threads[ti].altstack;
+    crate::wake::phase("fork: task");
     Ok(Task {
+        argv: parent.argv.clone(),
+        started_us: sys::now_us(),
         kpid,
         pid,
         ppid: parent.pid,
@@ -204,6 +261,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         process,
         console,
         net,
+        gpu: parent.gpu.as_ref().map(crate::gpu::Access::fork),
         mm,
         vfs: parent.vfs.clone(),
         fds: parent.fork_fds(),
@@ -250,7 +308,7 @@ pub fn wait4(t: &mut Task, a: [u64; 6]) -> Action {
             return Action::Ret(-e);
         }
         if rusage != 0
-            && let Ok(s) = t.mm.slice(rusage, 144)
+            && let Ok(s) = t.mm.output_slice(rusage, 144)
         {
             s.fill(0);
         }
@@ -410,7 +468,7 @@ fn read_strv(t: &Task, mut at: u64) -> Result<Vec<String>, i64> {
 
 /// The bytes of an executable: the process's own image, a file of its root file system or a
 /// file on the shared file system.
-fn read_file(t: &Task, path: &str) -> Result<Arc<Vec<u8>>, i64> {
+fn read_file(t: &Task, path: &str) -> Result<Arc<crate::bytes::Bytes>, i64> {
     if path == "/proc/self/exe" {
         return Ok(t.exe.clone());
     }
@@ -419,18 +477,18 @@ fn read_file(t: &Task, path: &str) -> Result<Arc<Vec<u8>>, i64> {
         let mut data = alloc::vec![0u8; size as usize];
         let n = remote::read(ino, 0, &mut data)?;
         data.truncate(n);
-        return Ok(Arc::new(data));
+        return Ok(Arc::new(data.into()));
     }
     let (_, _, node) = t.vfs.resolve(t.cwd, path, true)?;
     let node = node.ok_or(ENOENT)?;
     match t.vfs.nodes[node].kind {
-        crate::vfs::Kind::File => Ok(Arc::new(t.vfs.nodes[node].data.clone())),
+        crate::vfs::Kind::File => Ok(t.vfs.nodes[node].data.clone()),
         crate::vfs::Kind::Dir => Err(EACCES),
         _ => Err(ENOEXEC),
     }
 }
 
-fn execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Action {
+pub fn execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Action {
     match do_execve(t, ti, regs, a) {
         Ok(()) => Action::Regs,
         Err(e) if e > 0 => Action::Ret(-e),
@@ -447,13 +505,13 @@ fn execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Action {
 /// space was already torn down.
 fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<(), i64> {
     let path = t.mm.cstr(a[0])?;
+    if t.trace { dprintln!("linuxd: {}: execve path {path}", t.name); }
     let argv = read_strv(t, a[1])?;
     let envp = read_strv(t, a[2])?;
     let image = read_file(t, &path)?;
-    let elf = prism_elf::Elf::parse(&image).map_err(|_| ENOEXEC)?;
-    if elf.pie {
-        return Err(ENOEXEC);
-    }
+    let elf = prism_elf::linux::Image::parse(&image).map_err(|_| ENOEXEC)?;
+    let interpreter = elf.interpreter.map(|path| read_file(t, path)).transpose()?;
+    let prepared = loader::Prepared::new(&image, interpreter.as_deref().map(|v| v.as_slice())).map_err(|_| ENOEXEC)?;
     // Other threads must be gone. Parked ones can be killed here; a running one cannot yet.
     if t.threads.iter().enumerate().any(|(i, th)| i != ti && th.wait.is_none()) {
         return Err(EBUSY);
@@ -468,13 +526,19 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
     let ti = 0;
 
     // Point of no return.
+    if let Some(gpu) = &mut t.gpu { gpu.reset(); }
     t.mm.clear();
+    crate::filemap::collect();
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);
-    let loaded = loader::load(&mut t.mm, &image, &argv, &envp, &random).map_err(|e| {
+    let loaded = loader::load(&mut t.mm, &prepared, &argv, &envp, &random).map_err(|e| {
         dprintln!("linuxd: {}: execve {path}: {e}", t.name);
         -1
     })?;
+    if path != "/proc/self/exe" {
+        let executable = if path.starts_with('/') { path.clone() } else { alloc::format!("{}/{}", t.vfs.path_of(t.cwd), path) };
+        t.vfs.set_exe_path(&executable);
+    }
     t.exe = image;
     for fd in 0..t.fds.len() {
         if t.fds[fd].as_ref().is_some_and(|f| f.flags & O_CLOEXEC != 0) {
@@ -490,6 +554,7 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
     }
     t.threads[ti].altstack = (0, 0, true);
     t.name = argv.first().cloned().unwrap_or(path);
+    t.argv = argv;
     t.threads[ti].clear_child_tid = 0;
     *regs = Regs::default();
     regs.0[R_RIP] = loaded.entry;

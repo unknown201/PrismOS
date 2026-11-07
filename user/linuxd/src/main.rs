@@ -1,7 +1,7 @@
 //! `linuxd`: the Linux ABI personality (spec Section 4.2, Milestone 4).
 //!
 //! `procd` creates a `FOREIGN_ABI` process whose supervisor endpoint is ours and asks us
-//! to `EXEC` a static Linux ELF in it. From then on every `syscall` the process makes
+//! to `EXEC` a Linux ELF (and, when present, its rootfs interpreter) in it. Every `syscall`
 //! arrives here as an IPC message carrying its registers; we answer with a return value,
 //! new registers, a kill, or park the thread and finish the call later from the event
 //! thread (`ForeignResume`). Signals ride on the same replies (`signal.rs`).
@@ -11,6 +11,10 @@
 
 extern crate alloc;
 
+mod bytes;
+mod file_locks;
+mod filemap;
+mod gpu;
 mod linux;
 mod loader;
 mod local;
@@ -19,11 +23,17 @@ mod mm;
 mod net;
 mod pipe;
 mod process;
+mod procfs;
 mod remote;
 mod signal;
+mod share;
+mod shm;
+mod state;
 mod sys;
 mod task;
 mod vfs;
+mod unix;
+mod wake;
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -33,33 +43,14 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use prism_abi::foreign::*;
 use prism_abi::{CapSlot, Rights, linux as proto, slots};
 use prism_rt::{cap, dprintln, ipc, mem, thread};
-use spin::Mutex;
+
 
 use signal::{Delivered, SigInfo};
 use task::{Action, Fd, FdKind, LThread, Regs, Task, Timer, Wait};
 
 prism_rt::entry!(main);
 
-pub struct State {
-    pub tasks: Vec<Option<Task>>,
-    /// Next Linux pid/tid (one namespace, as on Linux).
-    pub next_pid: u32,
-}
-
-static STATE: Mutex<State> = Mutex::new(State { tasks: Vec::new(), next_pid: 100 });
-
-/// The task table. Syscall handlers hold it across IPC calls to other services (fsd, netd,
-/// the console), so a contender yields the CPU instead of spinning: a spinning thread at
-/// the services' priority would starve the very service the holder is waiting for and turn
-/// a millisecond write into seconds.
-fn lock_state() -> spin::MutexGuard<'static, State> {
-    loop {
-        if let Some(g) = STATE.try_lock() {
-            return g;
-        }
-        prism_rt::sys::yield_now();
-    }
-}
+pub use state::{State, TaskCell, read_state, write_state};
 static EVENT_NTF: AtomicU32 = AtomicU32::new(0);
 /// Notification bits: a kick from the main loop, or a readiness change from netd.
 pub const BIT_KICK: u64 = 1;
@@ -69,19 +60,59 @@ pub fn event_ntf() -> CapSlot {
     EVENT_NTF.load(Ordering::Relaxed)
 }
 
-/// Wake the event thread (something parked or a wake-up condition changed).
+/// Wake the event thread for every task: something changed that no one task can be
+/// named for. Changes to one object name its waiters instead (`wake`).
 pub fn kick() {
-    let _ = ipc::signal(event_ntf(), BIT_KICK);
+    wake::kick_all();
 }
 
 fn main(_arg: u64) {
-    lock_state().tasks.resize_with(mm::MAX_TASKS, || None);
+    remote::act_as(0);
+    write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
     EVENT_NTF.store(ntf, Ordering::Relaxed);
     thread::spawn(event_thread, ntf as u64).expect("event thread");
     net::init();
-    dprintln!("linuxd: up (Linux x86_64 personality, build {})", option_env!("PRISM_BUILD").unwrap_or("dev"));
+    // One supervisor endpoint per CPU, served by a thread pinned there: a Linux syscall
+    // is then handled on the CPU that made it, and the kernel's idle CPUs can spread
+    // Linux threads over the machine without every syscall pulling them back.
+    let cpus = prism_rt::sys::cpu_count().min(MAX_SERVE_CPUS as u32);
+    for cpu in 0..cpus {
+        thread::spawn(serve_cpu, cpu as u64).expect("serve thread");
+    }
+    // Every CPU's endpoint exists before the first process (which gets them all).
+    while (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
+        prism_rt::sys::yield_now();
+    }
+    dprintln!("linuxd: up (Linux x86_64 personality, build {}, {cpus} CPUs)", option_env!("PRISM_BUILD").unwrap_or("dev"));
     serve(slots::ARG0);
+}
+
+/// CPUs that get a supervisor endpoint of their own.
+const MAX_SERVE_CPUS: usize = 64;
+/// Each CPU's supervisor endpoint, 0 until its serve thread made it.
+static SUPERVISORS: [AtomicU32; MAX_SERVE_CPUS] = [const { AtomicU32::new(0) }; MAX_SERVE_CPUS];
+
+/// A serve thread pinned to CPU `cpu` with an endpoint that CPU owns.
+extern "C" fn serve_cpu(cpu: u64) -> ! {
+    remote::act_as(0);
+    if let Err(e) = prism_rt::sys::cpu_pin(cpu as u32) {
+        dprintln!("linuxd: cannot pin a serve thread to CPU {cpu}: {e:?}");
+    }
+    let ep = ipc::endpoint_create().expect("supervisor endpoint");
+    SUPERVISORS[cpu as usize].store(ep, Ordering::Release);
+    serve(ep)
+}
+
+/// Give a new Linux process the supervisor endpoint of every CPU (its fallback, ARG0,
+/// is set by whoever created it).
+pub fn attach_supervisors(process: CapSlot) {
+    for (cpu, ep) in SUPERVISORS.iter().enumerate() {
+        let ep = ep.load(Ordering::Acquire);
+        if ep != 0 && let Err(e) = thread::process_set_supervisor_on(process, ep, cpu as u32) {
+            dprintln!("linuxd: supervisor for CPU {cpu}: {e:?}");
+        }
+    }
 }
 
 // --- EXEC ---------------------------------------------------------------------------------
@@ -113,6 +144,11 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let trace = flags & prism_abi::linux::EXEC_TRACE != 0;
     let rootfs_cap = if rootfs_len > 0 { caps.get(3).copied() } else { None };
     let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_cap.is_some() as usize).copied() } else { None };
+    let gpu = if flags & proto::EXEC_GPU_BUFFER != 0 {
+        let index = 3 + usize::from(rootfs_len > 0) + usize::from(flags & proto::EXEC_NET != 0);
+        let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized GPU buffer endpoint")?;
+        Some(gpu::Access::authorized(endpoint, owner))
+    } else { None };
     let mut scratch = [0u8; 1024];
     let n = msg.bytes_at(5, &mut scratch);
     let mut fields = scratch[..n].split(|&b| b == 0).map(|f| String::from(core::str::from_utf8(f).unwrap_or("")));
@@ -129,7 +165,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     remote::act_as(owner);
     for (_, target) in &mounts {
         let folder = target.split_whitespace().next().unwrap_or("");
-        if !folder.starts_with('?') && folder != "/" {
+        if !folder.starts_with('?') && folder != "/" && !share::is_share(folder) {
             remote::ensure_folder(folder);
         }
     }
@@ -138,27 +174,42 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         let kinds: Vec<String> = caps.iter().map(|&c| alloc::format!("{:?}", cap::identify(c).map(|(k, _)| k))).collect();
         alloc::format!("cannot map the ELF frame ({} bytes; caps {})", elf_len, kinds.join(", "))
     })?;
-    let rootfs = rootfs_cap.and_then(|c| take_frame(c, rootfs_len));
+    let rootfs = match rootfs_cap {
+        Some(c) => Some(bytes::ArchiveBytes::take(c, rootfs_len).ok_or("cannot map rootfs frame")?),
+        None if rootfs_len != 0 => return Err(String::from("missing rootfs frame")),
+        None => None,
+    };
 
-    let mut st = lock_state();
-    reclaim_dead(&mut st);
-    let slot = st.tasks.iter().position(|t| t.is_none()).ok_or("too many Linux processes")?;
-    let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
-    let pid = st.next_pid;
-    st.next_pid += 1;
-
+    // The root file system index and the ELF are prepared before the table is taken: a
+    // large root file system takes a while, and every running program's syscalls wait
+    // behind a writer.
     let mut vfs = vfs::Vfs::with_mounts(&mounts);
-    if let Some(tar) = &rootfs {
+    if let Some(tar) = rootfs {
         let files = vfs.load_tar(tar);
         if trace {
             dprintln!("linuxd: {name}: rootfs with {files} files");
         }
     }
-    let mut m = mm::Mm::new(slot, process);
+    vfs.set_exe_path(&if name.starts_with('/') { name.clone() } else { alloc::format!("/bin/{name}") });
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);
-    let loaded = loader::load(&mut m, &elf, &argv, &envp, &random)?;
+    let parsed = prism_elf::linux::Image::parse(&elf).map_err(|e| alloc::format!("ELF: {e:?}"))?;
+    let interpreter = if let Some(path) = parsed.interpreter {
+        let node = vfs.lookup(path).map_err(|e| alloc::format!("interpreter {path}: errno {e}"))?;
+        if !matches!(vfs.nodes[node].kind, vfs::Kind::File) { return Err(alloc::format!("interpreter {path} is not a file")); }
+        Some(vfs.nodes[node].data.clone())
+    } else { None };
+    let prepared = loader::Prepared::new(&elf, interpreter.as_ref().map(|v| v.as_slice()))?;
+    let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
+
+    let mut st = write_state();
+    reclaim_dead(&mut st);
+    let slot = st.free_slot_now().ok_or("too many Linux processes")?;
+    let pid = state::next_pid();
+    let mut m = mm::Mm::new(slot, process);
+    let loaded = loader::load(&mut m, &prepared, &argv, &envp, &random)?;
     let priority = priority.clamp(1, 11);
+    attach_supervisors(process);
     let (tcap, index) = process::new_thread(process, loaded.entry, loaded.rsp, priority).map_err(|e| alloc::format!("thread: errno {e}"))?;
 
     let mut fds = Vec::new();
@@ -166,7 +217,9 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         fds.push(Some(Fd { kind: FdKind::Console, flags: 0, pos: 0 }));
     }
     let cwd = vfs.lookup("/").unwrap_or(vfs::ROOT);
-    st.tasks[slot] = Some(Task {
+    st.tasks[slot] = Some(TaskCell::new(Task {
+        argv,
+        started_us: sys::now_us(),
         kpid,
         pid,
         ppid: 1,
@@ -176,6 +229,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
+        gpu,
         mm: m,
         vfs,
         fds,
@@ -198,9 +252,9 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         priority,
         children: Vec::new(),
         zombies: Vec::new(),
-        exe: Arc::new(elf),
+        exe: Arc::new(elf.into()),
         owner,
-    });
+    }));
     drop(st);
     thread::start(tcap).map_err(|e| alloc::format!("start: {e:?}"))?;
     if trace {
@@ -228,6 +282,7 @@ pub fn terminate(st: &mut State, slot: usize, sig: u64) {
     if let Some(t) = st.tasks[slot].as_mut() {
         t.exited = true;
         t.exit_signal = sig as i32;
+        wake::phase("terminate: destroying the process");
         let _ = thread::process_destroy(t.process);
         finish(st, slot, "signalled");
     }
@@ -245,11 +300,23 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
     if t.trace || how != "exited" {
         dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
     }
-    if t.threads.len() > 1 || how == "signalled" {
-        // exit_group with other threads alive: take the whole process down.
-        let _ = thread::process_destroy(t.process);
-    }
+    wake::report(sys::now_us());
+    // Take the kernel process down whatever ended it: other threads still alive die,
+    // and its capabilities and page tables go now rather than when procd lets go of
+    // the process object (a node that starts and stops ffmpeg all day leaked a few MiB
+    // of page tables per process otherwise).
+    wake::phase("finish: destroying the process");
+    let _ = thread::process_destroy(t.process);
+    // procd keeps the root process capability for history. Release its foreign
+    // mappings before dropping our capability, instead of pinning them until that
+    // history disappears. Other threads have already been killed above.
+    wake::phase("finish: unmapping");
+    t.mm.clear();
+    wake::phase("finish: writing shared files back");
+    filemap::collect();
+    wake::phase("finish: releasing descriptors");
     t.release();
+    wake::phase("finish: children and parent");
     let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.tasks[i].as_ref().is_some_and(|c| c.ppid == t.pid)).collect();
     for cs in child_slots {
         let c = st.tasks[cs].as_mut().unwrap();
@@ -268,7 +335,7 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
     let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
     if reaps {
         p.zombies.push((t.pid, t.pgid, status));
-        kick();
+        wake::kick_task(p.kpid);
     }
     let info = SigInfo {
         code: if t.exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
@@ -322,48 +389,177 @@ fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action
 }
 
 fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
+    let kpid = msg.badge() >> 16;
+    wake::enter(kpid);
+    let r = handle_syscall_in(msg);
+    wake::leave();
+    r
+}
+
+fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let mut regs = Regs::from_msg(msg);
-    let mut st = lock_state();
-    let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) else {
-        dprintln!("linuxd: syscall from unknown process {kpid}; killed");
-        return ipc::Message::new(REPLY_KILL);
+    let nr = regs.nr();
+    wake::doing(nr);
+    // Syscalls that reach across processes (fork, kill, process groups, wait) own the
+    // whole table; every other one shares it and locks just its task, so the syscalls of
+    // different processes are handled in parallel, each on the CPU that made it.
+    if process::handles(nr, regs.args()[0]) {
+        wake::phase("waiting for the table");
+        let mut st = write_state();
+        wake::phase("holding the table");
+        let Some(slot) = st.slot_of(kpid) else {
+            dprintln!("linuxd: syscall from unknown process {kpid}; killed");
+            return ipc::Message::new(REPLY_KILL);
+        };
+        let t = st.tasks[slot].as_mut().unwrap();
+        let Some(ti) = t.thread_by_index(index) else {
+            dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
+            return ipc::Message::new(REPLY_KILL);
+        };
+        t.threads[ti].in_syscall = true;
+        remote::act_as(t.owner);
+        let act = process::dispatch(&mut st, slot, ti, &mut regs);
+        // The task may be gone (a signal sent to itself ended it).
+        let Some(t) = st.tasks[slot].as_mut() else { return ipc::Message::new(REPLY_KILL) };
+        let (act, ended) = settle(t, index, &mut regs, act);
+        after_settle(t);
+        if let Some(how) = ended {
+            finish(&mut st, slot, how);
+        }
+        return reply_for(&act, &regs);
+    }
+    // A look at /proc shows the other tasks: the view is refreshed with the whole table.
+    let proc_fds = {
+        let st = read_state();
+        let Some(cell) = st.cell(kpid) else {
+            dprintln!("linuxd: syscall from unknown process {kpid}; killed");
+            return ipc::Message::new(REPLY_KILL);
+        };
+        let t = cell.lock();
+        procfs::requested(&t, nr, regs.args())
     };
-    let t = st.tasks[slot].as_mut().unwrap();
-    let Some(ti) = t.thread_by_index(index) else {
-        dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
-        return ipc::Message::new(REPLY_KILL);
+    if let Some(fds) = proc_fds {
+        let mut st = write_state();
+        if let Some(slot) = st.slot_of(kpid) {
+            procfs::refresh(&mut st, slot, fds);
+        }
+    }
+    let (reply, ended) = {
+        wake::phase("waiting to read the table");
+        let st = read_state();
+        wake::phase("waiting for the task");
+        let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+        let mut t = cell.lock();
+        wake::phase("handling");
+        if net::resolv_requested(&t, nr, regs.args()) {
+            net::refresh_resolv(&mut t);
+        }
+        let Some(ti) = t.thread_by_index(index) else {
+            dprintln!("linuxd: {}: syscall from unknown thread {index}; killed", t.name);
+            return ipc::Message::new(REPLY_KILL);
+        };
+        t.threads[ti].in_syscall = true;
+        remote::act_as(t.owner);
+        let act = if process::is_fork(nr, regs.args()[0]) { process::fork(&st, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
+        let (act, ended) = settle(&mut t, index, &mut regs, act);
+        after_settle(&mut t);
+        (reply_for(&act, &regs), ended)
     };
-    t.threads[ti].in_syscall = true;
-    remote::act_as(t.owner);
-    let act = if process::handles(regs.nr()) {
-        process::dispatch(&mut st, slot, ti, &mut regs)
-    } else {
-        sys::dispatch(st.tasks[slot].as_mut().unwrap(), ti, &mut regs)
+    // A child built by a fork goes into the table now, with no task lock held, and
+    // starts; its parent learns the pid from the reply after that.
+    process::insert_children();
+    if let Some(how) = ended {
+        finish_by_kpid(kpid, how);
+    }
+    reply
+}
+
+/// A thread parked: what ends its wait, for the event thread. A deadline is noted; a
+/// network wait registers the task with the network's wake-ups; pipes, socket pairs and
+/// futexes registered the task themselves when they found nothing to do.
+fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
+    let deadline = match w {
+        Wait::Sleep(d) => Some(*d),
+        Wait::Stdin { .. } => Some(now + 50_000),
+        Wait::FileLock { .. } => Some(now + 10_000),
+        Wait::Futex { deadline, .. } | Wait::Socket { deadline } | Wait::Epoll { deadline } | Wait::Poll { deadline } | Wait::Sigset { deadline, .. } => *deadline,
+        Wait::Child | Wait::Suspend { .. } => None,
     };
-    // The task may be gone (a signal sent to itself ended it) or the thread may have left.
-    let Some(t) = st.tasks[slot].as_mut() else { return ipc::Message::new(REPLY_KILL) };
-    let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
-    let act = with_signals(t, ti, &mut regs, act);
+    if let Some(d) = deadline {
+        wake::note_deadline(t.kpid, d);
+    }
+    let on_net = match w {
+        Wait::Epoll { .. } | Wait::Poll { .. } => true,
+        Wait::Socket { .. } => {
+            let nr = regs.nr();
+            if matches!(nr, linux::SYS_READ | linux::SYS_WRITE | linux::SYS_READV | linux::SYS_WRITEV | linux::SYS_PREAD64 | linux::SYS_PWRITE64) {
+                t.fd(regs.args()[0]).is_ok_and(|f| matches!(f.kind, FdKind::Socket(_) | FdKind::Unix(_)))
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+    t.threads[ti].on_net = on_net;
+    if on_net {
+        wake::net_wait(t.kpid);
+    }
+}
+
+/// The syscall just handled woke a thread of its own task (a futex, a pipe between
+/// threads): finish those waits now, on this CPU, instead of through the event thread.
+fn after_settle(t: &mut Task) {
+    if t.exited {
+        return;
+    }
+    let mut rounds = 0;
+    while wake::take_self() && rounds < 4 {
+        rounds += 1;
+        let mut next = u64::MAX;
+        recheck(t, sys::now_us(), &mut next);
+        if next != u64::MAX {
+            wake::note_deadline(t.kpid, next);
+        }
+    }
+}
+
+/// After a syscall's action is known: deliver pending signals, park or end the thread.
+/// Returns the action to reply with and, when the whole process ended, how (`finish`
+/// needs the table, which the caller takes).
+fn settle(t: &mut Task, index: u32, regs: &mut Regs, act: Action) -> (Action, Option<&'static str>) {
+    // The thread may have left (a signal ended it).
+    let Some(ti) = t.thread_by_index(index) else { return (Action::Kill, None) };
+    let act = with_signals(t, ti, regs, act);
     t.threads[ti].in_syscall = false;
     match &act {
         Action::Park(w) => {
             t.threads[ti].wait = Some(w.clone());
-            t.threads[ti].regs = regs;
-            kick();
+            t.threads[ti].regs = *regs;
+            let now = sys::now_us();
+            t.threads[ti].parked_at = now;
+            t.threads[ti].reported_at = 0;
+            note_wait(t, ti, regs, w, now);
         }
         Action::Kill => {
             if t.exited {
                 let how = if t.exit_signal != 0 { "signalled" } else { "exited" };
-                finish(&mut st, slot, how);
-            } else {
-                process::thread_exit(t, ti);
+                return (act, Some(how));
             }
+            process::thread_exit(t, ti);
         }
         _ => {}
     }
-    reply_for(&act, &regs)
+    (act, None)
+}
+
+/// End the task with kernel pid `kpid`, if it is still in the table.
+fn finish_by_kpid(kpid: u64, how: &str) {
+    let mut st = write_state();
+    if let Some(slot) = st.slot_of(kpid) {
+        finish(&mut st, slot, how);
+    }
 }
 
 /// The kernel interrupted a running thread for us (`ForeignInterrupt`): deliver what is
@@ -372,15 +568,19 @@ fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let mut regs = Regs::from_msg(msg);
-    let mut st = lock_state();
-    let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) else { return ipc::Message::new(REPLY_KILL) };
-    let t = st.tasks[slot].as_mut().unwrap();
-    let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
-    let act = with_signals(t, ti, &mut regs, Action::Regs);
-    if matches!(act, Action::Kill) {
-        finish(&mut st, slot, "signalled");
+    let (reply, ended) = {
+        let st = read_state();
+        let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+        let mut t = cell.lock();
+        let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
+        remote::act_as(t.owner);
+        let act = with_signals(&mut t, ti, &mut regs, Action::Regs);
+        (reply_for(&act, &regs), matches!(act, Action::Kill))
+    };
+    if ended {
+        finish_by_kpid(kpid, "signalled");
     }
-    reply_for(&act, &regs)
+    reply
 }
 
 fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
@@ -388,37 +588,57 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let (vector, code, addr, rip) = (msg.word(FAULT_VECTOR), msg.word(FAULT_CODE), msg.word(FAULT_ADDR), msg.word(R_RIP));
     let mut regs = Regs::from_msg(msg);
-    let mut st = lock_state();
-    if let Some(slot) = st.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid)) {
-        let t = st.tasks[slot].as_mut().unwrap();
-        let (what, sig) = match vector {
-            14 => ("segmentation fault", signal::SIGSEGV),
-            13 => ("general protection fault", signal::SIGSEGV),
-            6 => ("illegal instruction", signal::SIGILL),
-            0 | 16 | 19 => ("arithmetic fault", signal::SIGFPE),
-            17 => ("alignment fault", signal::SIGBUS),
-            _ => ("fault", signal::SIGSEGV),
-        };
-        // A handler for the fault's signal gets the registers of the faulting instruction.
-        if let Some(ti) = t.thread_by_index(index)
-            && signal::has_handler(t, sig)
-        {
-            t.threads[ti].pending.push((sig, SigInfo { code: signal::SEGV_MAPERR, pid: 0, status: 0, addr }));
-            if let Delivered::Frame = signal::deliver(t, ti, &mut regs, None) {
-                if t.trace {
-                    dprintln!("linuxd: {}: {what} at {rip:#x} (addr {addr:#x}) delivered as signal {sig}", t.name);
-                }
-                return reply_for(&Action::Regs, &regs);
+    let st = read_state();
+    let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+    let mut t = cell.lock();
+    remote::act_as(t.owner);
+    // A write to a copy-on-write page (error code bit 1): give it a frame of its own
+    // and run the instruction again.
+    if vector == 14 {
+        let write = code & 2 != 0;
+        if write {
+            match t.mm.break_cow(addr) {
+                Ok(true) => return reply_for(&Action::Regs, &regs),
+                Ok(false) => {}
+                Err(e) => dprintln!("linuxd: {}: copy-on-write at {addr:#x} failed: errno {e}", t.name),
             }
         }
-        let line = alloc::format!("{}: {what} at {rip:#x} (addr {addr:#x}, err {code:#x})\n", t.name);
-        sys::console_write(t.console, line.as_bytes());
-        dprintln!("linuxd: {}", line.trim_end());
-        t.exited = true;
-        t.exit_code = 128 + sig as i32;
-        t.exit_signal = sig as i32;
-        finish(&mut st, slot, "faulted");
+        // Another thread's fault, fork or mprotect remapped this page between the
+        // fault and now (unmap then map): the mapping permits the access, so run the
+        // instruction again.
+        if t.mm.permits(addr, write) {
+            return reply_for(&Action::Regs, &regs);
+        }
     }
+    let (what, sig) = match vector {
+        14 => ("segmentation fault", signal::SIGSEGV),
+        13 => ("general protection fault", signal::SIGSEGV),
+        6 => ("illegal instruction", signal::SIGILL),
+        0 | 16 | 19 => ("arithmetic fault", signal::SIGFPE),
+        17 => ("alignment fault", signal::SIGBUS),
+        _ => ("fault", signal::SIGSEGV),
+    };
+    // A handler for the fault's signal gets the registers of the faulting instruction.
+    if let Some(ti) = t.thread_by_index(index)
+        && signal::has_handler(&t, sig)
+    {
+        t.threads[ti].pending.push((sig, SigInfo { code: signal::SEGV_MAPERR, pid: 0, status: 0, addr }));
+        if let Delivered::Frame = signal::deliver(&mut t, ti, &mut regs, None) {
+            if t.trace {
+                dprintln!("linuxd: {}: {what} at {rip:#x} (addr {addr:#x}) delivered as signal {sig}", t.name);
+            }
+            return reply_for(&Action::Regs, &regs);
+        }
+    }
+    let line = alloc::format!("{}: {what} at {rip:#x} (addr {addr:#x}, err {code:#x})\n", t.name);
+    sys::console_write(t.console, line.as_bytes());
+    dprintln!("linuxd: {}", line.trim_end());
+    t.exited = true;
+    t.exit_code = 128 + sig as i32;
+    t.exit_signal = sig as i32;
+    drop(t);
+    drop(st);
+    finish_by_kpid(kpid, "faulted");
     ipc::Message::new(REPLY_KILL)
 }
 
@@ -429,7 +649,7 @@ fn serve(ep: CapSlot) -> ! {
         let mut handed: Vec<CapSlot> = Vec::new();
         let reply = match msg.label() {
             proto::EXPORT => {
-                let r = migrate::export(&mut lock_state(), msg.word(0));
+                let r = migrate::export(&mut write_state(), msg.word(0));
                 match r {
                     Ok(blob) => match mem::alloc_mapped((blob.len() as u64).div_ceil(4096).max(1)) {
                         Ok((frame, va)) => {
@@ -440,7 +660,7 @@ fn serve(ep: CapSlot) -> ! {
                             ipc::Message::new(0).word(blob.len() as u64).cap(frame)
                         }
                         Err(e) => {
-                            migrate::export_end(&mut lock_state(), msg.word(0), false);
+                            migrate::export_end(&mut write_state(), msg.word(0), false);
                             ipc::Message::new(1).bytes(alloc::format!("blob frame: {e:?}").as_bytes())
                         }
                     },
@@ -449,7 +669,7 @@ fn serve(ep: CapSlot) -> ! {
                 }
             }
             proto::EXPORT_END => {
-                let found = migrate::export_end(&mut lock_state(), msg.word(0), msg.word(1) != 0);
+                let found = migrate::export_end(&mut write_state(), msg.word(0), msg.word(1) != 0);
                 ipc::Message::new(if found { 0 } else { 1 })
             }
             proto::IMPORT => {
@@ -458,7 +678,7 @@ fn serve(ep: CapSlot) -> ! {
                 let net = if flags & proto::EXEC_NET != 0 { caps.get(2).copied().unwrap_or(0) } else { 0 };
                 let r = match (caps.first(), caps.get(1)) {
                     (Some(&frame), Some(&console)) => match take_frame(frame, len) {
-                        Some(blob) => migrate::import(&mut lock_state(), &blob, console, net),
+                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net),
                         None => Err(String::from("cannot map the blob")),
                     },
                     _ => Err(String::from("IMPORT needs the blob and a console")),
@@ -488,15 +708,24 @@ fn serve(ep: CapSlot) -> ! {
                 }
             },
             proto::LIST => {
-                let st = lock_state();
-                let mut m = ipc::Message::new(0);
                 let mut text = String::new();
-                for t in st.tasks.iter().flatten() {
-                    // One line per task: name pid ppid kernel-pid threads fds pages syscalls.
-                    text.push_str(&alloc::format!("{} {} {} {} {} {} {} {}\n", t.name.rsplit('/').next().unwrap_or("?"), t.pid, t.ppid, t.kpid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
+                match state::try_read_state() {
+                    Some(st) => {
+                        for cell in st.tasks.iter().flatten() {
+                            if cell.is_busy() {
+                                text.push_str(&alloc::format!("busy ? ? {} ? ? ? ?\n", cell.kpid));
+                                continue;
+                            }
+                            let t = cell.lock();
+                            // One line per task: name pid ppid kernel-pid threads fds pages syscalls.
+                            text.push_str(&alloc::format!("{} {} {} {} {} {} {} {}\n", t.name.rsplit('/').next().unwrap_or("?"), t.pid, t.ppid, t.kpid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
+                        }
+                    }
+                    None => {
+                        dprintln!("linuxd: the task table is held; {}", wake::where_are_we(sys::now_us()).replace('\n', "; "));
+                    }
                 }
-                m = m.bytes(text.as_bytes());
-                m
+                ipc::Message::new(0).bytes(text.as_bytes())
             }
             other => {
                 dprintln!("linuxd: unknown request {other}");
@@ -531,6 +760,7 @@ pub fn resume_regs(capslot: CapSlot, regs: &Regs) {
 /// A parked syscall of thread `ti` finished with `v`: resume the thread, through a signal
 /// handler first when one is due. The caller has cleared `wait`.
 pub fn resume_thread(t: &mut Task, ti: usize, v: i64) {
+    sys::futex_cancel(t.threads[ti].tid);
     let mut regs = t.threads[ti].regs;
     regs.0[R_RAX] = v as u64;
     match signal::deliver(t, ti, &mut regs, None) {
@@ -584,7 +814,8 @@ fn check_thread_next(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Optio
             }
         },
         Wait::Futex { deadline, .. } => {
-            if deadline.is_some_and(|d| now >= d) {
+            if sys::futex_ready(t.threads[ti].tid) { Some(0) }
+            else if deadline.is_some_and(|d| now >= d) {
                 Some(-linux::ETIMEDOUT)
             } else {
                 track(deadline, next);
@@ -602,6 +833,11 @@ fn check_thread_next(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Optio
                 Action::Ret(v) => Some(v),
                 _ => None,
             }
+        }
+        Wait::FileLock { file, lock, .. } => {
+            let result = sys::retry_file_lock(file, lock);
+            if result.is_none() { track(Some(now + 10_000), next); }
+            result
         }
         Wait::Suspend { .. } => None,
         Wait::Sigset { set, info, deadline } => {
@@ -655,52 +891,161 @@ fn check_timers(t: &mut Task, now: u64, next: &mut u64) -> Option<u64> {
         }
     }
     if fired {
-        kick();
+        wake::kick_task(t.kpid);
     }
     term
 }
 
+static LAST_SUMMARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Can any of task `t`'s parked threads go on? Resume those that can; `next` collects
+/// the earliest deadline among the rest.
+fn recheck(t: &mut Task, now: u64, next: &mut u64) {
+    remote::act_as(t.owner);
+    let mut ti = 0;
+    while ti < t.threads.len() {
+        if let Some(v) = check_thread_next(t, ti, now, next) {
+            t.threads[ti].wait = None;
+            resume_thread(t, ti, v);
+        } else if let Some(w) = &t.threads[ti].wait
+            && now.saturating_sub(t.threads[ti].parked_at) >= 120_000_000
+            && now.saturating_sub(t.threads[ti].reported_at) >= 120_000_000
+        {
+            // A long wait is normal for a server; a line every two minutes names
+            // the syscall and its wait so a hang can be told from a quiet socket.
+            dprintln!("linuxd: {} pid {} tid {}: {} waiting {} s ({:?})", t.name, t.pid, t.threads[ti].tid,
+                linux::name(t.threads[ti].regs.nr()), now.saturating_sub(t.threads[ti].parked_at) / 1_000_000, w);
+            t.threads[ti].reported_at = now;
+        }
+        ti += 1;
+    }
+    // A network pass consumed the task's registration: a thread still waiting there
+    // registers it again.
+    if t.threads.iter().any(|th| th.wait.is_some() && th.on_net) {
+        wake::net_wait(t.kpid);
+    }
+}
+
+/// One task's turn with the event thread: its timers, its parked threads, and (on a full
+/// pass) whether its kernel process is still there. Returns the task's next deadline.
+fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, ended: &mut Vec<(usize, u64, u64)>, dead: &mut Vec<(usize, u64)>) -> u64 {
+    let mut next = u64::MAX;
+    let mut t = cell.lock();
+    // On its way to another node: nothing here wakes it.
+    if t.exporting {
+        return next;
+    }
+    if full && thread::process_info(t.process).map(|(threads, _)| threads == 0).unwrap_or(true) {
+        dead.push((slot, cell.kpid));
+        return next;
+    }
+    wake::enter(cell.kpid);
+    if let Some(sig) = check_timers(&mut t, now, &mut next) {
+        ended.push((slot, cell.kpid, sig));
+        wake::leave();
+        return next;
+    }
+    let mut rounds = 0;
+    loop {
+        recheck(&mut t, now, &mut next);
+        rounds += 1;
+        if !wake::take_self() || rounds >= 4 {
+            break;
+        }
+    }
+    wake::leave();
+    if summary && !t.exited {
+        let parked = t.threads.iter().filter(|th| th.wait.is_some()).count();
+        let cpu_ms = prism_rt::thread::process_stats(t.process).map(|s| s.0 / 1000).unwrap_or(0);
+        let last = t.threads.first().map(|th| linux::name(th.regs.nr())).unwrap_or("-");
+        let recent: Vec<&str> = t.threads.first().map(|th| {
+            let n = th.recent_n.min(8) as usize;
+            (0..n).map(|k| linux::name(th.recent[((th.recent_n as usize + 8 - n + k) % 8)] as u64)).collect()
+        }).unwrap_or_default();
+        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), last, recent.join(","));
+    }
+    next
+}
+
 extern "C" fn event_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
+    remote::act_as(0);
+    // Each task's next deadline, kept between wake-ups.
+    let mut deadlines: alloc::collections::BTreeMap<u64, u64> = alloc::collections::BTreeMap::new();
+    let mut full_at = 0u64;
     loop {
-        let _ = ipc::wait(ntf);
+        let bits = ipc::wait(ntf).unwrap_or(0);
         let now = sys::now_us();
-        let mut next = u64::MAX;
-        let mut st = lock_state();
+        let due = wake::take(bits);
+        for (k, d) in due.deadlines {
+            let e = deadlines.entry(k).or_insert(d);
+            *e = (*e).min(d);
+        }
+        // Every task once a second: processes killed from outside are noticed, and a
+        // wake-up nobody named is caught. Every two minutes one line per Linux process
+        // says what it does with its time (a diagnostic for workloads that go quiet).
+        let full = due.all || now >= full_at;
+        let summary = now.saturating_sub(LAST_SUMMARY.load(Ordering::Relaxed)) >= 120_000_000;
+        let mut ended: Vec<(usize, u64, u64)> = Vec::new();
+        let mut dead: Vec<(usize, u64)> = Vec::new();
         let mut any_task = false;
-        for slot in 0..st.tasks.len() {
-            if st.tasks[slot].is_none() {
-                continue;
+        {
+            let st = read_state();
+            if full {
+                full_at = now + 1_000_000;
+                deadlines.clear();
             }
-            any_task = true;
-            // On its way to another node: nothing here wakes it.
-            if st.tasks[slot].as_ref().unwrap().exporting {
-                continue;
-            }
-            if let Some(sig) = check_timers(st.tasks[slot].as_mut().unwrap(), now, &mut next) {
-                terminate(&mut st, slot, sig);
-                continue;
-            }
-            let t = st.tasks[slot].as_mut().unwrap();
-            remote::act_as(t.owner);
-            let mut ti = 0;
-            while ti < t.threads.len() {
-                if let Some(v) = check_thread_next(t, ti, now, &mut next) {
-                    t.threads[ti].wait = None;
-                    resume_thread(t, ti, v);
+            for slot in 0..st.tasks.len() {
+                let Some(cell) = st.tasks[slot].as_ref() else { continue };
+                any_task = true;
+                let k = cell.kpid;
+                let wanted = full || due.tasks.contains(&k) || deadlines.get(&k).is_some_and(|&d| d <= now);
+                if !wanted {
+                    continue;
                 }
-                ti += 1;
+                let next = attend(cell, slot, now, full, summary, &mut ended, &mut dead);
+                if next == u64::MAX {
+                    deadlines.remove(&k);
+                } else {
+                    deadlines.insert(k, next);
+                }
             }
         }
-        if any_task {
-            // Reclaim processes killed behind our back, once a second.
-            next = next.min(now + 1_000_000);
-            reclaim_dead(&mut st);
+        if summary {
+            LAST_SUMMARY.store(now, Ordering::Relaxed);
+            let s: Vec<u64> = wake::STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            dprintln!("linuxd: wake-ups in 120 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
         }
-        drop(st);
+        if !ended.is_empty() || !dead.is_empty() {
+            wake::enter(u64::MAX);
+            wake::phase("event thread: waiting for the table");
+            let mut st = write_state();
+            wake::phase("event thread: ending tasks");
+            for (slot, kpid, sig) in ended {
+                if st.tasks[slot].as_ref().is_some_and(|c| c.kpid == kpid) {
+                    terminate(&mut st, slot, sig);
+                }
+            }
+            for (slot, kpid) in dead {
+                if st.tasks[slot].as_ref().is_some_and(|c| c.kpid == kpid) {
+                    finish(&mut st, slot, "killed");
+                }
+            }
+            drop(st);
+            wake::leave();
+        }
+        for (k, d) in wake::pending_deadlines() {
+            let e = deadlines.entry(k).or_insert(d);
+            *e = (*e).min(d);
+        }
+        let mut next = deadlines.values().copied().min().unwrap_or(u64::MAX);
+        if any_task {
+            next = next.min(full_at);
+        }
+        wake::arm(next);
         if next != u64::MAX {
             let ms = (next.saturating_sub(now)).div_ceil(1000).max(1);
-            let _ = ipc::timer_set(ntf, ms, 1);
+            let _ = ipc::timer_set(ntf, ms, BIT_KICK);
         }
     }
 }

@@ -9,6 +9,8 @@
 
 extern crate alloc;
 
+pub mod linux;
+
 use alloc::vec::Vec;
 
 pub const PAGE: u64 = 4096;

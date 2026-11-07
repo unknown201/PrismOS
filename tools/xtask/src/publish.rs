@@ -41,6 +41,7 @@ struct Package {
     file: String,
     bytes: Vec<u8>,
     digest: String,
+    optional: bool,
 }
 
 fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String, Vec<u8>)]) -> Package {
@@ -59,6 +60,7 @@ fn make_package(name: &str, version: &str, kind: &'static str, files: &[(String,
         file: format!("{name}-{version}.tar"),
         bytes,
         digest,
+        optional: false,
     }
 }
 
@@ -100,10 +102,17 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
             }
             let mut files = vec![(name.clone(), fs::read(&bin).unwrap()), (format!("{name}.manifest.toml"), fs::read(&manifest).unwrap())];
             let rootfs = out.join("linux").join(format!("{name}-rootfs.tar"));
+            let optional = super::optional::manifest(&fs::read_to_string(&manifest).unwrap());
+            if optional && !rootfs.is_file() {
+                eprintln!("xtask: {name}: optional Linux package requires its rootfs, skipping");
+                continue;
+            }
             if rootfs.is_file() {
                 files.push((format!("{name}-rootfs.tar"), fs::read(&rootfs).unwrap()));
             }
-            packages.push(make_package(&name, &version, "linux", &files));
+            let mut package = make_package(&name, &version, "linux", &files);
+            package.optional = optional;
+            packages.push(package);
         }
     }
     // The web interface: the files webd serves, as `ui/<name>`.
@@ -130,10 +139,10 @@ pub fn publish(root: &Path, out: &Path, build: &str, bins: &[(String, PathBuf)],
     let dir = out.join("pkg");
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
-    let mut index = String::from("# name version kind file size blake3\n");
+    let mut index = String::from("# name version kind file size blake3 [optional]\n");
     for p in &packages {
         fs::write(dir.join(&p.file), &p.bytes).unwrap();
-        index.push_str(&format!("{} {} {} {} {} {}\n", p.name, p.version, p.kind, p.file, p.bytes.len(), p.digest));
+        index.push_str(&format!("{} {} {} {} {} {}{}\n", p.name, p.version, p.kind, p.file, p.bytes.len(), p.digest, if p.optional { " optional" } else { "" }));
         println!("xtask: package {} {} ({} bytes, {}..)", p.name, p.version, p.bytes.len(), &p.digest[..12]);
     }
     fs::write(dir.join("index.txt"), &index).unwrap();

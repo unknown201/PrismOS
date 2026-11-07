@@ -37,6 +37,8 @@ prism_rt::entry!(main);
 
 /// authd's endpoint (for the admin check on `svc reboot`).
 static AUTHD: Mutex<CapSlot> = Mutex::new(0);
+static BLOCK: Mutex<CapSlot> = Mutex::new(0);
+static LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// A capability to hand to a child: (slot in our table, slot in the child's table, rights).
 #[derive(Clone)]
@@ -112,10 +114,12 @@ fn main(_arg: u64) {
     let net_ep = ipc::endpoint_create().expect("net endpoint");
     let fabric_ep = ipc::endpoint_create().expect("fabric endpoint");
     let blk_ep = ipc::endpoint_create().expect("blk endpoint");
+    *BLOCK.lock() = blk_ep;
     let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
     let procd_ep = ipc::endpoint_create().expect("procd endpoint");
     let svc_ep = ipc::endpoint_create().expect("svc endpoint");
     let linux_ep = ipc::endpoint_create().expect("linux endpoint");
+    let share_ep = ipc::endpoint_create().expect("share endpoint");
     let fs_ep = ipc::endpoint_create().expect("fs endpoint");
     let gpu_ep = ipc::endpoint_create().expect("gpu endpoint");
     let auth_ep = ipc::endpoint_create().expect("auth endpoint");
@@ -184,11 +188,19 @@ fn main(_arg: u64) {
     let key = match prism_store::Store(fs_ep).unlock(&key) {
         Ok(()) => key,
         Err(e) if matches!(e.errno, store::EBLANK | LOCKED | store::ENODISK) => {
-            let state = match e.errno {
+            let mut state = match e.errno {
                 store::EBLANK => State::Blank,
                 store::ENODISK => State::NoDisk,
                 _ => State::Locked,
             };
+            if state == State::NoDisk {
+                let r = ipc::Message::new(blk::STAGE).call(blk_ep).expect("live RAM disk");
+                assert_eq!(r.label(), 0, "cannot stage live setup");
+                install::install(blk_ep, &archive, rd).expect("prepare live RAM disk");
+                LIVE.store(true, core::sync::atomic::Ordering::Relaxed);
+                state = State::Blank;
+                dprintln!("init: live setup in RAM; target disk is untouched until Finish and install");
+            }
             dprintln!("init: setup mode ({}): open the setup page (the console shows its address and code)", state.text(blk_ep));
             let own = ipc::endpoint_create().expect("setup webd endpoint");
             let svc_cap = cap::mint(0, svc_ep, 0, Rights::SEND | Rights::GRANT, svc::SETUP_BADGE).expect("setup svc cap");
@@ -279,10 +291,16 @@ fn main(_arg: u64) {
     start_service(&archive, "gpud", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
-        Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         // Firmware and CUDA kernels come from the store (a package may replace them).
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+    ]);
+    // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
+    start_service(&archive, "sharefsd", "", &[
+        pool.clone(),
+        Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
+        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "linuxd", "", &[
         pool.clone(),
@@ -292,6 +310,7 @@ fn main(_arg: u64) {
         // their owner: linuxd mints capabilities badged as each program's owner.
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
     start_service(&archive, "procd", "", &[
         pool.clone(),
@@ -466,7 +485,8 @@ fn serve(ep: CapSlot) -> ! {
     loop {
         let caller = msg.badge();
         let sealing = msg.label() == svc::SEAL && caller == svc::AUTHD_BADGE;
-        if msg.label() != svc::LIST && caller != 0 && !sealing {
+        let setup = msg.label() == svc::SETUP && caller == svc::SETUP_BADGE;
+        if msg.label() != svc::LIST && caller != 0 && !sealing && !setup {
             // Only the services restart services (pkgd's updates); a person reboots a node
             // only as an admin.
             let ok = msg.label() == svc::REBOOT && prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc reboot").is_ok();
@@ -476,6 +496,27 @@ fn serve(ep: CapSlot) -> ! {
             }
         }
         let reply = match msg.label() {
+            svc::SETUP if setup => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let command = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
+                let result = match command {
+                    "state" => Ok(live_state()),
+                    "install" if LIVE.load(core::sync::atomic::Ordering::Relaxed) => (|| -> Result<String, String> {
+                        let store = SUP.lock().as_ref().unwrap().store.ok_or("store not ready")?;
+                        let r = ipc::Message::new(store::DURABLE).call(store).map_err(|_| "cannot sync setup configuration")?;
+                        if r.label() != 0 { return Err("cannot sync setup configuration".into()); }
+                        let r = ipc::Message::new(blk::INSTALL).call(*BLOCK.lock()).map_err(|_| "installer unavailable")?;
+                        if r.label() != 0 {
+                            let mut b = [0;256]; let n = r.bytes_at(0, &mut b);
+                            return Err(String::from_utf8_lossy(&b[..n]).into_owned());
+                        }
+                        LIVE.store(false, core::sync::atomic::Ordering::Relaxed);
+                        Ok("installed: OS and setup configuration saved; remove the ISO before rebooting".into())
+                    })(),
+                    _ => Err("no pending live installation".into()),
+                };
+                match result { Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()), Err(e) => ipc::Message::new(1).bytes(e.as_bytes()) }
+            }
             svc::RESTART => {
                 let n = msg.bytes_at(1, &mut scratch);
                 let name = String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
@@ -545,11 +586,18 @@ enum State {
 impl State {
     fn text(self, blk_ep: CapSlot) -> String {
         match self {
+            State::Blank if LIVE.load(core::sync::atomic::Ordering::Relaxed) => live_state(),
             State::Blank => String::from("blank"),
             State::Locked => String::from("locked"),
             State::NoDisk => alloc::format!("nodisk {}", install::disk_sectors(blk_ep)),
         }
     }
+}
+
+fn live_state() -> String {
+    if !LIVE.load(core::sync::atomic::Ordering::Relaxed) { return "ready".into(); }
+    let sectors = ipc::Message::new(blk::INFO).call(*BLOCK.lock()).map(|r| r.word(4)).unwrap_or(0);
+    alloc::format!("live {sectors}")
 }
 
 /// Serves `svc::SETUP` from setup mode's webd until casd has the secret (a new cluster's,

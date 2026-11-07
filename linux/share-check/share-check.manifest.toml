@@ -1,0 +1,15 @@
+# Diagnostic: a remote share (the cloud store's skydrive over SMB2/3) mounted into a Linux
+# program; lists, reads and writes inside the scratch directory (tools/fixtures/python-share.py).
+[program]
+name = "share-check"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-check"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share.py /mnt/skydrive"
+mounts = ["/mnt/skydrive=share://10.20.25.5/skydrive"]
+movable = false

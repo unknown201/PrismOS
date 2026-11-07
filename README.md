@@ -20,6 +20,16 @@ maps to a section there.
 
 ## Layout
 
+The [native Frigate port](docs/frigate.md) is in progress. Its optional workload manifest
+uses `svc:frigate` and private persistent configuration/media mounts. The runtime can now
+start unmodified CPython 3.11, native extensions and multiprocessing with isolated shared
+memory and named Unix/ZeroMQ IPC under `linuxd`. Frigate's image utilities, configuration
+models and CPU TFLite detector run in local probes. The full application, camera pipeline
+and installable package still need qualification.
+GPU video and detection are [required for the shipping Frigate profile](docs/frigate-gpu.md).
+A service-authorized Linux GPU buffer API and ELF C library pass local isolation checks;
+CUDA compute and NVIDIA video interfaces remain unfinished.
+
 ```
 kernel/        prism-core   the microkernel (x86_64-unknown-none)
 crates/

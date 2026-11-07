@@ -23,7 +23,7 @@ use spin::Once;
 use crate::obj::{Notification, Thread};
 
 /// CPUs the kernel can run on.
-pub const MAX_CPUS: usize = 16;
+pub const MAX_CPUS: usize = 64;
 
 /// The CPU running this code.
 #[inline]

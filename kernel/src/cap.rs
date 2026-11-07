@@ -2,7 +2,7 @@
 //! in a per-process table indexed by slot (spec Section 3.1).
 
 use alloc::sync::Arc;
-use alloc::vec::Vec;
+mod slots;
 
 use prism_abi::{CapSlot, Error, ObjectKind, Rights};
 
@@ -59,10 +59,13 @@ impl Capability {
     }
 }
 
-pub const MAX_SLOTS: usize = 4096;
+// A Linux personality retains frames for all supervised processes. A single
+// Frigate interpreter has over 2,200 VMAs before forking its workers. Storage
+// grows on demand; ordinary processes retain the small initial allocation.
+pub const MAX_SLOTS: usize = 65_536;
 
 pub struct CapTable {
-    slots: Vec<Option<Capability>>,
+    slots: slots::Slots<Capability>,
 }
 
 impl Default for CapTable {
@@ -73,59 +76,29 @@ impl Default for CapTable {
 
 impl CapTable {
     pub fn new() -> Self {
-        let mut slots = Vec::with_capacity(64);
-        slots.push(None); // slot 0 is CAP_NULL
-        CapTable { slots }
+        CapTable { slots: slots::Slots::new(MAX_SLOTS) }
     }
 
     pub fn get(&self, slot: CapSlot) -> Result<&Capability, Error> {
-        self.slots
-            .get(slot as usize)
-            .and_then(|s| s.as_ref())
-            .ok_or(Error::InvalidCap)
+        self.slots.get(slot as usize).ok_or(Error::InvalidCap)
     }
 
     /// Insert at a specific slot (must be empty) or, with `slot == 0`, at any free slot.
     pub fn insert(&mut self, slot: CapSlot, cap: Capability) -> Result<CapSlot, Error> {
-        if slot == 0 {
-            if let Some(i) = self.slots.iter().skip(1).position(|s| s.is_none()) {
-                let i = i + 1;
-                self.slots[i] = Some(cap);
-                return Ok(i as CapSlot);
-            }
-            if self.slots.len() >= MAX_SLOTS {
-                return Err(Error::OutOfSlots);
-            }
-            self.slots.push(Some(cap));
-            return Ok((self.slots.len() - 1) as CapSlot);
-        }
-        let i = slot as usize;
-        if i >= MAX_SLOTS {
-            return Err(Error::OutOfSlots);
-        }
-        if i >= self.slots.len() {
-            self.slots.resize_with(i + 1, || None);
-        }
-        if self.slots[i].is_some() {
-            return Err(Error::Busy);
-        }
-        self.slots[i] = Some(cap);
-        Ok(slot)
+        self.slots.insert(slot as usize, cap).map(|slot| slot as CapSlot).map_err(|error| match error {
+            slots::Error::Full => Error::OutOfSlots,
+            slots::Error::Busy => Error::Busy,
+            slots::Error::Invalid => Error::InvalidCap,
+        })
     }
 
     pub fn remove(&mut self, slot: CapSlot) -> Result<Capability, Error> {
-        if slot == 0 {
-            return Err(Error::InvalidCap);
-        }
-        self.slots
-            .get_mut(slot as usize)
-            .and_then(|s| s.take())
-            .ok_or(Error::InvalidCap)
+        self.slots.remove(slot as usize).map_err(|_| Error::InvalidCap)
     }
 
     #[allow(dead_code)]
     pub fn len(&self) -> usize {
-        self.slots.iter().filter(|s| s.is_some()).count()
+        self.slots.len()
     }
 
     #[allow(dead_code)]

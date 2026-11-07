@@ -1,0 +1,14 @@
+[program]
+name = "gpu-linux-denied"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "gpu-linux-denied"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /gpu-linux.py service"
+services = ["gpu-buffer"]
+movable = false

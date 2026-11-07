@@ -1,0 +1,228 @@
+//! Remote shares (`sharefsd`): a manifest mount whose target is
+//! `share://<server>/<share>[/<path>]` is served by the share service instead of the
+//! store. `remote` routes to here by the `share://` prefix of a path and the `SHARE_INO`
+//! bit of an inode; the syscalls above see the same `Stat`, inode and handle shapes.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use prism_abi::{CapSlot, Rights, share, slots};
+use prism_rt::{cap, ipc, mem};
+use spin::Mutex;
+
+use crate::linux::*;
+use crate::remote::Stat;
+
+const SHAREFS: CapSlot = slots::ARG4;
+/// Inodes of files on shares carry this bit; the rest is the service's handle.
+pub const SHARE_INO: u64 = 1 << 62;
+pub const PREFIX: &str = "share://";
+
+/// Trees connected so far: ("server/share", tree id).
+static TREES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+
+pub fn is_share(path: &str) -> bool {
+    path.starts_with(PREFIX)
+}
+
+pub fn is_share_ino(ino: u64) -> bool {
+    ino & SHARE_INO != 0
+}
+
+fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
+    let r = m.call(SHAREFS).map_err(|_| EIO)?;
+    if r.label() != 0 {
+        return Err(r.word(0) as i64);
+    }
+    Ok(r)
+}
+
+/// `share://server/share/a/b` -> (tree, "a/b").
+fn resolve(path: &str) -> Result<(u64, String), i64> {
+    let rest = path.strip_prefix(PREFIX).ok_or(ENOENT)?;
+    // `user:password@server/share/...`: the credentials belong to the connection key.
+    let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
+    let (share_name, sub) = match after.split_once('/') {
+        Some((s, p)) => (s, p),
+        None => (after, ""),
+    };
+    if server.is_empty() || share_name.is_empty() {
+        return Err(ENOENT);
+    }
+    let key = alloc::format!("{server}/{share_name}");
+    let tree = {
+        let trees = TREES.lock();
+        trees.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
+    };
+    let tree = match tree {
+        Some(t) => t,
+        None => {
+            let t = call(ipc::Message::new(share::CONNECT).bytes(key.as_bytes()))?.word(0);
+            TREES.lock().push((key, t));
+            t
+        }
+    };
+    Ok((tree, String::from(sub.trim_matches('/'))))
+}
+
+fn stat_words(r: &ipc::Reply, ino: u64) -> Stat {
+    Stat { is_dir: r.word(0) != 0, size: r.word(1), ino, mtime: r.word(2), mode: if r.word(3) & 1 != 0 { 0o444 } else { 0 } }
+}
+
+fn path_ino(path: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &x in path.as_bytes() {
+        h = (h ^ x as u64).wrapping_mul(0x100_0000_01b3);
+    }
+    SHARE_INO | (1 << 61) | (h & 0xffff_ffff)
+}
+
+pub fn stat(path: &str) -> Result<Stat, i64> {
+    let (tree, sub) = resolve(path)?;
+    let r = call(ipc::Message::new(share::STAT).word(tree).bytes(sub.as_bytes()))?;
+    Ok(stat_words(&r, path_ino(path)))
+}
+
+/// Opens (flags: `share::OPEN_*`). Returns (inode, size).
+pub fn open(path: &str, flags: u64) -> Result<(u64, u64), i64> {
+    let (tree, sub) = resolve(path)?;
+    let r = call(ipc::Message::new(share::OPEN).word(tree).word(flags).bytes(sub.as_bytes()))?;
+    Ok((SHARE_INO | r.word(0), r.word(1)))
+}
+
+pub fn close(ino: u64) {
+    let _ = call(ipc::Message::new(share::CLOSE).word(ino & !SHARE_INO));
+}
+
+pub fn fstat(ino: u64) -> Result<Stat, i64> {
+    let r = call(ipc::Message::new(share::FSTAT).word(ino & !SHARE_INO))?;
+    Ok(stat_words(&r, ino))
+}
+
+/// A scratch frame for bulk transfers, mapped in this process.
+struct Scratch {
+    cap: CapSlot,
+    va: u64,
+    pages: u64,
+}
+
+impl Scratch {
+    fn new(bytes: usize) -> Result<Scratch, i64> {
+        let pages = (bytes as u64).div_ceil(4096).max(1);
+        let (cap, va) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+        Ok(Scratch { cap, va, pages })
+    }
+
+    fn slice(&mut self) -> &mut [u8] {
+        // SAFETY: pages pages are mapped read-write at va for as long as this lives.
+        unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, (self.pages * 4096) as usize) }
+    }
+
+    fn cap_for_service(&self) -> Result<CapSlot, i64> {
+        cap::copy(0, self.cap, 0, Rights::RW | Rights::MAP).map_err(|_| EIO)
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = mem::unmap_from(0, self.va, self.pages);
+        let _ = cap::delete(self.cap);
+    }
+}
+
+/// Reads of more than a message go through a frame, 1 MiB at a time.
+const BULK: usize = 1 << 20;
+
+pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
+    let h = ino & !SHARE_INO;
+    if out.len() <= share::MAX_BYTES {
+        let r = call(ipc::Message::new(share::READ).word(h).word(off).word(out.len() as u64))?;
+        return Ok(r.bytes_at(0, out));
+    }
+    let mut scratch = Scratch::new(out.len().min(BULK))?;
+    let mut done = 0;
+    while done < out.len() {
+        let want = (out.len() - done).min(BULK);
+        let frame = scratch.cap_for_service()?;
+        let r = call(ipc::Message::new(share::READ_FRAME).word(h).word(off + done as u64).word(want as u64).word(0).cap(frame))?;
+        let n = r.word(0) as usize;
+        out[done..done + n].copy_from_slice(&scratch.slice()[..n]);
+        done += n;
+        if n < want {
+            break;
+        }
+    }
+    Ok(done)
+}
+
+pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    let h = ino & !SHARE_INO;
+    if data.len() <= share::MAX_BYTES {
+        let r = call(ipc::Message::new(share::WRITE).word(h).word(off).bytes(data))?;
+        return Ok(r.word(0) as usize);
+    }
+    let mut scratch = Scratch::new(data.len().min(BULK))?;
+    let mut done = 0;
+    while done < data.len() {
+        let n = (data.len() - done).min(BULK);
+        scratch.slice()[..n].copy_from_slice(&data[done..done + n]);
+        let frame = scratch.cap_for_service()?;
+        let r = call(ipc::Message::new(share::WRITE_FRAME).word(h).word(off + done as u64).word(n as u64).word(0).cap(frame))?;
+        let k = r.word(0) as usize;
+        if k == 0 {
+            break;
+        }
+        done += k;
+    }
+    Ok(done)
+}
+
+pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
+    call(ipc::Message::new(share::TRUNCATE).word(ino & !SHARE_INO).word(size)).map(|_| ())
+}
+
+pub fn flush(ino: u64) -> Result<(), i64> {
+    call(ipc::Message::new(share::FLUSH).word(ino & !SHARE_INO)).map(|_| ())
+}
+
+/// (is directory, size, name) for each entry.
+pub fn readdir(path: &str) -> Result<Vec<(bool, u64, String)>, i64> {
+    let (tree, sub) = resolve(path)?;
+    let mut out = Vec::new();
+    let mut at = 0u64;
+    loop {
+        let r = call(ipc::Message::new(share::READDIR).word(tree).word(at).bytes(sub.as_bytes()))?;
+        let mut buf = [0u8; prism_abi::IPC_DATA_BYTES];
+        let n = r.bytes_at(1, &mut buf);
+        for line in core::str::from_utf8(&buf[..n]).unwrap_or("").lines() {
+            let mut f = line.splitn(4, ' ');
+            let (Some(kind), Some(size), Some(_mtime), Some(name)) = (f.next(), f.next(), f.next(), f.next()) else { continue };
+            out.push((kind == "d", size.parse().unwrap_or(0), String::from(name)));
+        }
+        at = r.word(0);
+        if at == 0 {
+            break;
+        }
+    }
+    Ok(out)
+}
+
+pub fn mkdir(path: &str) -> Result<(), i64> {
+    let (tree, sub) = resolve(path)?;
+    call(ipc::Message::new(share::MKDIR).word(tree).bytes(sub.as_bytes())).map(|_| ())
+}
+
+pub fn unlink(path: &str, rmdir: bool) -> Result<(), i64> {
+    let (tree, sub) = resolve(path)?;
+    call(ipc::Message::new(share::UNLINK).word(tree).word(rmdir as u64).bytes(sub.as_bytes())).map(|_| ())
+}
+
+pub fn rename(from: &str, to: &str) -> Result<(), i64> {
+    let (tree, a) = resolve(from)?;
+    let (tree_b, b) = resolve(to)?;
+    if tree != tree_b {
+        return Err(EXDEV);
+    }
+    let both = alloc::format!("{a}\0{b}");
+    call(ipc::Message::new(share::RENAME).word(tree).bytes(both.as_bytes())).map(|_| ())
+}

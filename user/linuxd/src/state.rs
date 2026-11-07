@@ -1,0 +1,314 @@
+//! The task table and its locking.
+//!
+//! The table is a reader-writer lock. A syscall, interrupt or fault handler takes it for
+//! reading and then its one task's own lock, so the handlers of different processes run
+//! in parallel, each on the CPU that made the call. Work that reaches across tasks (fork,
+//! kill, wait, exit, `/proc`, moving a program) takes it for writing and then owns every
+//! task outright. A writer waiting makes new readers stand back, so a fork never starves
+//! behind a stream of syscalls.
+//!
+//! A contender spins briefly (a hold by another CPU's syscall is short) and then parks
+//! on a notification of its own until the holder lets go. It never spins or yields for
+//! long: the serve threads run at service priority, so a yielding serve thread is picked
+//! again at once and every Linux thread on its CPU stands still until the lock is free;
+//! a parked one leaves the CPU to them.
+
+use alloc::vec::Vec;
+use core::cell::UnsafeCell;
+use core::mem::ManuallyDrop;
+use core::ops::{Deref, DerefMut};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+use prism_abi::CapSlot;
+use prism_rt::ipc;
+
+use crate::task::Task;
+
+pub struct State {
+    pub tasks: Vec<Option<TaskCell>>,
+}
+
+/// Next Linux pid/tid (one namespace, as on Linux).
+static NEXT_PID: AtomicU32 = AtomicU32::new(100);
+
+pub fn next_pid() -> u32 {
+    NEXT_PID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Pids up to `pid` are taken (a program that arrived from another node).
+pub fn note_pid(pid: u32) {
+    NEXT_PID.fetch_max(pid, Ordering::Relaxed);
+}
+
+/// Slots reserved by a fork in progress: the child is built under the parent's lock and
+/// put in the table afterwards, and nobody else takes the slot meanwhile.
+static RESERVED: [AtomicBool; crate::mm::MAX_TASKS] = [const { AtomicBool::new(false) }; crate::mm::MAX_TASKS];
+
+pub fn release_slot(slot: usize) {
+    RESERVED[slot].store(false, Ordering::Release);
+}
+
+impl State {
+    /// A free slot, reserved for the caller (who holds the table for reading): the
+    /// caller inserts into it later under the write lock and releases the reservation.
+    pub fn free_slot(&self) -> Option<usize> {
+        (0..self.tasks.len().min(crate::mm::MAX_TASKS))
+            .find(|&i| self.tasks[i].is_none() && RESERVED[i].compare_exchange(false, true, Ordering::AcqRel, Ordering::Relaxed).is_ok())
+    }
+
+    /// A free slot for a holder of the write lock, who inserts at once.
+    pub fn free_slot_now(&self) -> Option<usize> {
+        (0..self.tasks.len().min(crate::mm::MAX_TASKS)).find(|&i| self.tasks[i].is_none() && !RESERVED[i].load(Ordering::Acquire))
+    }
+
+    /// The slot of the task with kernel pid `kpid`.
+    pub fn slot_of(&self, kpid: u64) -> Option<usize> {
+        self.tasks.iter().position(|t| t.as_ref().is_some_and(|t| t.kpid == kpid))
+    }
+
+    /// The task with kernel pid `kpid`.
+    pub fn cell(&self, kpid: u64) -> Option<&TaskCell> {
+        self.tasks.iter().flatten().find(|t| t.kpid == kpid)
+    }
+}
+
+// --- parking -------------------------------------------------------------------------------
+
+const MAX_THREADS: usize = prism_abi::MAX_THREADS_PER_PROCESS as usize;
+/// Spins before parking, for a lock held briefly by another CPU.
+const SPINS: u32 = 200;
+
+/// Each thread's own notification, made on first use. A pinned serve thread makes it on
+/// its CPU, so waiting on it never moves the thread.
+static NTFS: [AtomicU32; MAX_THREADS] = [const { AtomicU32::new(0) }; MAX_THREADS];
+
+fn my_ntf() -> CapSlot {
+    let i = (prism_rt::thread_block().thread_index as usize).min(MAX_THREADS - 1);
+    let n = NTFS[i].load(Ordering::Relaxed);
+    if n != 0 {
+        return n;
+    }
+    let n = ipc::notification_create().expect("lock notification");
+    NTFS[i].store(n, Ordering::Relaxed);
+    n
+}
+
+/// Threads parked on a lock: their notifications, signalled by whoever lets the lock go.
+pub struct Waiters {
+    any: AtomicBool,
+    list: spin::Mutex<Vec<CapSlot>>,
+}
+
+impl Waiters {
+    pub const fn new() -> Waiters {
+        Waiters { any: AtomicBool::new(false), list: spin::Mutex::new(Vec::new()) }
+    }
+
+    /// Wait until the lock may be free: register, try once more (a release in between
+    /// is not missed: the notification's bits stay set until waited for), then park.
+    /// True when the lock was taken on that try.
+    fn park(&self, try_lock: &mut dyn FnMut() -> bool) -> bool {
+        let ntf = my_ntf();
+        {
+            let mut l = self.list.lock();
+            l.push(ntf);
+            self.any.store(true, Ordering::Release);
+        }
+        if try_lock() {
+            return true;
+        }
+        let _ = ipc::wait(ntf);
+        false
+    }
+
+    /// The lock was let go: wake everyone parked on it.
+    fn wake_all(&self) {
+        if !self.any.load(Ordering::Acquire) {
+            return;
+        }
+        let parked: Vec<CapSlot> = {
+            let mut l = self.list.lock();
+            self.any.store(false, Ordering::Release);
+            core::mem::take(&mut *l)
+        };
+        for n in parked {
+            let _ = ipc::signal(n, 1);
+        }
+    }
+}
+
+/// Take a lock: spin a little, then park until it is let go.
+fn acquire(waiters: &Waiters, mut try_lock: impl FnMut() -> bool) {
+    for _ in 0..SPINS {
+        if try_lock() {
+            return;
+        }
+        core::hint::spin_loop();
+    }
+    loop {
+        if waiters.park(&mut try_lock) || try_lock() {
+            return;
+        }
+    }
+}
+
+// --- tasks ---------------------------------------------------------------------------------
+
+/// A task in the table. Through the table's write lock it is a plain `Task` (`Deref`, the
+/// writer owns them all); under the read lock it is reached through `lock()` only.
+pub struct TaskCell {
+    /// The kernel pid, fixed for the task's life (readable without its lock).
+    pub kpid: u64,
+    busy: AtomicBool,
+    waiters: Waiters,
+    task: UnsafeCell<Task>,
+}
+
+// SAFETY: the task inside is reached either with the table's write lock held (one
+// writer, no readers) or through `lock()`, which admits one holder at a time.
+unsafe impl Sync for TaskCell {}
+unsafe impl Send for TaskCell {}
+
+impl TaskCell {
+    pub fn new(task: Task) -> TaskCell {
+        TaskCell { kpid: task.kpid, busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
+    }
+
+    /// The task, for a holder of the table's read lock.
+    pub fn lock(&self) -> TaskGuard<'_> {
+        acquire(&self.waiters, || self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok());
+        TaskGuard(self)
+    }
+
+    /// Is the task's lock held right now (for diagnostics)?
+    pub fn is_busy(&self) -> bool {
+        self.busy.load(Ordering::Relaxed)
+    }
+}
+
+impl Deref for TaskCell {
+    type Target = Task;
+    fn deref(&self) -> &Task {
+        // SAFETY: see `Sync` above; the caller holds the table's write lock.
+        unsafe { &*self.task.get() }
+    }
+}
+
+impl DerefMut for TaskCell {
+    fn deref_mut(&mut self) -> &mut Task {
+        self.task.get_mut()
+    }
+}
+
+pub struct TaskGuard<'a>(&'a TaskCell);
+
+impl Deref for TaskGuard<'_> {
+    type Target = Task;
+    fn deref(&self) -> &Task {
+        // SAFETY: this guard is the task's one holder.
+        unsafe { &*self.0.task.get() }
+    }
+}
+
+impl DerefMut for TaskGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Task {
+        // SAFETY: this guard is the task's one holder.
+        unsafe { &mut *self.0.task.get() }
+    }
+}
+
+impl Drop for TaskGuard<'_> {
+    fn drop(&mut self) {
+        self.0.busy.store(false, Ordering::Release);
+        self.0.waiters.wake_all();
+    }
+}
+
+// --- the table -----------------------------------------------------------------------------
+
+static STATE: spin::RwLock<State> = spin::RwLock::new(State { tasks: Vec::new() });
+/// Writers waiting for the table; readers stand back while there is one.
+static WRITERS_WAITING: AtomicUsize = AtomicUsize::new(0);
+static STATE_WAITERS: Waiters = Waiters::new();
+
+pub struct ReadGuard(ManuallyDrop<spin::RwLockReadGuard<'static, State>>);
+pub struct WriteGuard(ManuallyDrop<spin::RwLockWriteGuard<'static, State>>);
+
+impl Deref for ReadGuard {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+
+impl Drop for ReadGuard {
+    fn drop(&mut self) {
+        // SAFETY: dropped once, here; the waiters are woken only once the lock is free.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+        STATE_WAITERS.wake_all();
+    }
+}
+
+impl Deref for WriteGuard {
+    type Target = State;
+    fn deref(&self) -> &State {
+        &self.0
+    }
+}
+
+impl DerefMut for WriteGuard {
+    fn deref_mut(&mut self) -> &mut State {
+        &mut self.0
+    }
+}
+
+impl Drop for WriteGuard {
+    fn drop(&mut self) {
+        // SAFETY: as for `ReadGuard`.
+        unsafe { ManuallyDrop::drop(&mut self.0) };
+        STATE_WAITERS.wake_all();
+    }
+}
+
+/// The table, shared: lock the one task to work on.
+pub fn read_state() -> ReadGuard {
+    let mut got = None;
+    acquire(&STATE_WAITERS, || {
+        if WRITERS_WAITING.load(Ordering::Acquire) == 0
+            && let Some(g) = STATE.try_read()
+        {
+            got = Some(g);
+            return true;
+        }
+        false
+    });
+    ReadGuard(ManuallyDrop::new(got.expect("read lock")))
+}
+
+/// The table, shared, if it can be had within a few spins (diagnostics that must not
+/// hang behind a stuck holder).
+pub fn try_read_state() -> Option<ReadGuard> {
+    for _ in 0..SPINS {
+        if let Some(g) = STATE.try_read() {
+            return Some(ReadGuard(ManuallyDrop::new(g)));
+        }
+        core::hint::spin_loop();
+    }
+    None
+}
+
+/// The table, owned: every task is the caller's to touch.
+pub fn write_state() -> WriteGuard {
+    WRITERS_WAITING.fetch_add(1, Ordering::AcqRel);
+    let mut got = None;
+    acquire(&STATE_WAITERS, || {
+        if let Some(g) = STATE.try_write() {
+            got = Some(g);
+            return true;
+        }
+        false
+    });
+    WRITERS_WAITING.fetch_sub(1, Ordering::AcqRel);
+    // Readers that stood back for this writer wake when it lets the lock go.
+    WriteGuard(ManuallyDrop::new(got.expect("write lock")))
+}

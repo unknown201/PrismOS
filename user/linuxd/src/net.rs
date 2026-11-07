@@ -107,7 +107,7 @@ fn retain_handle(ep: CapSlot, h: u64) {
 /// Drop one task's reference; true when it was the last.
 fn release_handle(ep: CapSlot, h: u64) -> bool {
     let mut m = HANDLE_REFS.lock();
-    match m.get_mut(&(ep, h)) {
+    let last = match m.get_mut(&(ep, h)) {
         Some(n) if *n > 1 => {
             *n -= 1;
             false
@@ -117,7 +117,37 @@ fn release_handle(ep: CapSlot, h: u64) -> bool {
             true
         }
         None => true,
+    };
+    if last {
+        RX_AHEAD.lock().remove(&(ep, h));
     }
+    last
+}
+
+/// Bytes already taken from netd for small reads, per connection handle (shared by the
+/// tasks that share the handle after `fork`, as the socket buffer is on Linux). FFmpeg's
+/// RTSP client reads replies one byte at a time; one IPC round trip per byte was slow
+/// enough under load to trip its 5 s socket timeout.
+static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), alloc::collections::VecDeque<u8>>> = spin::Mutex::new(BTreeMap::new());
+/// Reads smaller than this fetch a whole netd message ahead.
+const AHEAD_READ: u64 = 1024;
+
+fn ahead_len(ep: CapSlot, h: u64) -> usize {
+    RX_AHEAD.lock().get(&(ep, h)).map_or(0, |q| q.len())
+}
+
+/// Serve `len` bytes from the read-ahead buffer: the bytes copied, 0 when it is empty.
+fn take_ahead(t: &mut Task, ep: CapSlot, h: u64, buf: u64, len: u64) -> Result<usize, i64> {
+    let mut m = RX_AHEAD.lock();
+    let Some(q) = m.get_mut(&(ep, h)) else { return Ok(0) };
+    let n = q.len().min(len as usize);
+    if n == 0 {
+        return Ok(0);
+    }
+    let bytes: Vec<u8> = q.drain(..n).collect();
+    drop(m);
+    t.mm.write_bytes(buf, &bytes)?;
+    Ok(n)
 }
 
 /// The socket table of a forked child: the same sockets, sharing the `netd` handles.
@@ -144,12 +174,27 @@ pub struct Socket {
     pub state: SockState,
     pub refs: u32,
     pub bound_port: u16,
+    pub bound_ip: u32,
     /// The netd endpoint its handle belongs to (handles are per network): ours for the
     /// node's network, else a copy of its task's network endpoint, kept until the last
     /// reference to the handle goes (forked children share it).
     pub ep: CapSlot,
     /// `connect` started and the handshake has not finished yet.
     pub connecting: bool,
+    /// A `SOCK_DGRAM` (UDP) socket: `Connected(h)` then holds its netd UDP handle, tagged
+    /// with `UDP_TAG` so it never collides with a TCP handle of the same number.
+    pub dgram: bool,
+    /// The default destination of a connected UDP socket.
+    pub peer: Option<(u32, u16)>,
+}
+
+/// Marks a UDP handle in `SockState::Connected` (netd's UDP handles are a space of their own).
+pub const UDP_TAG: u64 = 1 << 48;
+
+impl Socket {
+    fn stream(state: SockState, ep: CapSlot) -> Socket {
+        Socket { state, refs: 1, bound_port: 0, bound_ip: 0, ep, connecting: false, dgram: false, peer: None }
+    }
 }
 
 /// The endpoint for a new handle of task `t`: its own network's (a copy the socket owns),
@@ -183,7 +228,11 @@ impl Socket {
         if let Some(h) = self.handle()
             && release_handle(self.ep, h)
         {
-            let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(self.ep);
+            if self.dgram {
+                let _ = ipc::Message::new(net::UDP_CLOSE).word(h & !UDP_TAG).call(self.ep);
+            } else {
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(self.ep);
+            }
             if self.ep != NETD {
                 let _ = cap::delete(self.ep);
             }
@@ -239,6 +288,141 @@ fn info(ep: CapSlot, handle: u64) -> Option<[u64; 6]> {
     Some([r.word(0), r.word(1), r.word(2), r.word(3), r.word(4), r.word(5)])
 }
 
+/// Let `netd` wake our event thread when a datagram arrives on UDP handle `handle`.
+fn subscribe_udp(ep: CapSlot, handle: u64) {
+    let ntf = crate::event_ntf();
+    if let Ok(copy) = cap::copy(0, ntf, 0, Rights::SEND) {
+        let _ = ipc::Message::new(net::UDP_SUBSCRIBE).word(handle & !UDP_TAG).word(crate::BIT_NET).cap(copy).call(ep);
+        let _ = cap::delete(copy);
+    }
+}
+
+/// Readiness and addresses of any bound socket, TCP or UDP: [bits, local ip, local port,
+/// remote ip, remote port, bytes waiting].
+fn sock_info(s: &Socket) -> Option<[u64; 6]> {
+    let h = s.handle()?;
+    if !s.dgram {
+        return info(s.ep, h);
+    }
+    let r = ipc::Message::new(net::UDP_INFO).word(h & !UDP_TAG).call(s.ep).ok()?;
+    if r.label() != 0 {
+        return None;
+    }
+    let (pip, pport) = s.peer.unwrap_or((0, 0));
+    Some([r.word(0), r.word(1), r.word(2), pip as u64, pport as u64, r.word(3)])
+}
+
+/// The netd UDP handle (untagged) and endpoint of socket `si`, opened on an ephemeral port
+/// first if it is not bound yet (`sendto` on a fresh socket does that on Linux too).
+fn udp_handle(t: &mut Task, si: usize) -> Result<(u64, CapSlot), i64> {
+    let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+    if !s.dgram {
+        return Err(ENOTSOCK);
+    }
+    if let SockState::Connected(h) = s.state {
+        return Ok((h & !UDP_TAG, s.ep));
+    }
+    let (port, ip) = (s.bound_port, s.bound_ip);
+    udp_open(t, si, port, ip)
+}
+
+/// Bind UDP socket `si` in netd: `port` 0 picks an ephemeral one.
+fn udp_open(t: &mut Task, si: usize, port: u16, ip: u32) -> Result<(u64, CapSlot), i64> {
+    // Asked before the request is built: both use this thread's IPC buffer.
+    let ep = netd_of(t);
+    let r = ipc::Message::new(net::UDP_OPEN).word(port as u64).word(ip as u64).call(ep).map_err(|_| EIO)?;
+    if r.label() != 0 {
+        prism_rt::dprintln!("linuxd: {}: udp bind port {port} refused by netd (label {})", t.name, r.label());
+    }
+    match r.label() {
+        0 => {}
+        1 => return Err(EADDRINUSE),
+        3 => return Err(EACCES),
+        net::E_LIMIT => return Err(EMFILE),
+        _ => return Err(ENETUNREACH),
+    }
+    let (h, bound) = (r.word(0), r.word(1) as u16);
+    let hep = handle_ep(t);
+    let s = t.sockets[si].as_mut().ok_or(EBADF)?;
+    s.state = SockState::Connected(h | UDP_TAG);
+    s.ep = hep;
+    s.bound_port = bound;
+    subscribe_udp(hep, h);
+    Ok((h, hep))
+}
+
+/// Send one datagram from UDP socket `si`.
+fn udp_sendto(t: &mut Task, si: usize, ip: u32, port: u16, data: &[u8]) -> Result<i64, i64> {
+    if data.len() > net::UDP_MAX_BYTES {
+        return Err(EMSGSIZE);
+    }
+    if port == 0 {
+        return Err(EINVAL);
+    }
+    let (h, ep) = udp_handle(t, si)?;
+    with_bulk(|frame, b| {
+        b[..data.len()].copy_from_slice(data);
+        let r = ipc::Message::new(net::UDP_SENDTO).word(h).word(ip as u64).word(port as u64).word(data.len() as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
+        match r.label() {
+            0 => Ok(data.len() as i64),
+            2 => Err(EAGAIN),
+            _ => Err(ENETUNREACH),
+        }
+    })
+}
+
+/// Receive one datagram into `buf` (longer ones are truncated, as on Linux): Ok(None) =
+/// nothing waiting. Returns (bytes, source ip, source port).
+fn udp_recv(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<(i64, u32, u16)>, i64> {
+    let (h, ep) = udp_handle(t, si)?;
+    let want = (len as usize).min(BULK_BYTES);
+    with_bulk(|frame, b| {
+        let r = ipc::Message::new(net::UDP_RECVFROM).word(h).word(want as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
+        match r.label() {
+            0 => {
+                let n = (r.word(2) as usize).min(want);
+                t.mm.write_bytes(buf, &b[..n])?;
+                Ok(Some((n as i64, r.word(0) as u32, r.word(1) as u16)))
+            }
+            2 => Ok(None),
+            _ => Err(ECONNREFUSED),
+        }
+    })
+}
+
+/// The first DNS server of the task's network (its DHCP lease), or 0.
+fn dns_server(t: &Task) -> u32 {
+    let ep = netd_of(t);
+    if ep == 0 {
+        return 0;
+    }
+    match ipc::Message::new(net::INFO).call(ep) {
+        Ok(r) if r.label() == 0 && r.len() > net::INFO_DNS => r.word(net::INFO_DNS) as u32,
+        _ => 0,
+    }
+}
+
+/// Is this syscall about `/etc/resolv.conf`? The file is then refreshed from the network
+/// before the syscall runs, so glibc's resolver asks the servers the lease named.
+pub fn resolv_requested(t: &Task, nr: u64, a: [u64; 6]) -> bool {
+    let pointer = match nr {
+        SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS => a[0],
+        SYS_OPENAT | SYS_NEWFSTATAT | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_STATX => a[1],
+        _ => return false,
+    };
+    matches!(t.mm.cstr(pointer).as_deref(), Ok("/etc/resolv.conf"))
+}
+
+pub fn refresh_resolv(t: &mut Task) {
+    let dns = dns_server(t);
+    if dns == 0 {
+        return;
+    }
+    let [a, b, c, d] = dns.to_be_bytes();
+    let text = alloc::format!("# From the network's DHCP lease (PrismOS linuxd).\nnameserver {a}.{b}.{c}.{d}\noptions timeout:2 attempts:2\n");
+    t.vfs.put_file("/etc/resolv.conf", text.as_bytes());
+}
+
 fn sock_of(t: &Task, fd: u64) -> Result<usize, i64> {
     match t.fd(fd)?.kind {
         FdKind::Socket(s) => Ok(s),
@@ -260,7 +444,7 @@ fn new_socket(t: &mut Task, sock: Socket, flags: u32) -> Result<i64, i64> {
     Ok(t.alloc_fd(FdKind::Socket(si), flags)? as i64)
 }
 
-fn write_sockaddr(t: &Task, addr: u64, lenp: u64, ip: u32, port: u16) -> Result<(), i64> {
+fn write_sockaddr(t: &mut Task, addr: u64, lenp: u64, ip: u32, port: u16) -> Result<(), i64> {
     if addr == 0 {
         return Ok(());
     }
@@ -297,6 +481,15 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
     match &f.kind {
         FdKind::Socket(si) => {
             let Some(Some(s)) = t.sockets.get(*si) else { return EPOLLERR | EPOLLHUP };
+            if s.dgram {
+                return match s.state {
+                    SockState::Connected(_) => match sock_info(s) {
+                        Some(i) => (if i[0] & net::READY_RECV != 0 { EPOLLIN } else { 0 }) | if i[0] & net::READY_SEND != 0 { EPOLLOUT } else { 0 },
+                        None => EPOLLERR,
+                    },
+                    _ => EPOLLOUT,
+                };
+            }
             match s.state {
                 SockState::Listening(h) => {
                     let i = info(s.ep, h);
@@ -310,7 +503,7 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
                     Some(i) => {
                         let bits = i[0];
                         let mut r = 0;
-                        if bits & net::READY_RECV != 0 {
+                        if bits & net::READY_RECV != 0 || ahead_len(s.ep, h) > 0 {
                             r |= EPOLLIN;
                         }
                         if bits & net::READY_SEND != 0 {
@@ -345,6 +538,8 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
             }
         }
         FdKind::Epoll(_) => 0,
+        FdKind::Unix(socket) => socket.ready(),
+        FdKind::Shm(_) => EPOLLIN | EPOLLOUT,
     }
 }
 
@@ -364,26 +559,100 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
         SYS_ACCEPT4 => return accept(t, ti, a[0], a[1], a[2], a[3]),
         SYS_CONNECT => return connect(t, a[0], a[1], a[2]),
         SYS_SENDTO => {
+            let unix = matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..)));
             let data = match t.mm.slice(a[1], a[2]) {
-                Ok(s) => s.to_vec(),
+                Ok(s) => if unix { s[..s.len().min(crate::unix::BUFFER)].to_vec() } else { s.to_vec() },
                 Err(e) => return Action::Ret(-e),
             };
-            write(t, a[0], &data)
+            // A datagram to an explicit address.
+            if a[4] != 0 && let Ok(si) = sock_of(t, a[0]) && t.sockets[si].as_ref().is_some_and(|s| s.dgram) {
+                return Action::Ret(match read_sockaddr(t, a[4], a[5]).and_then(|(ip, port)| udp_sendto(t, si, ip, port, &data)) {
+                    Ok(n) => n,
+                    Err(e) => -e,
+                });
+            }
+            let r = write(t, a[0], &data);
+            if unix { return unix_send_result(t, ti, a[0], r, a[3]); }
+            r
         }
-        SYS_SENDMSG => sendmsg(t, a[0], a[1]),
-        SYS_RECVFROM => return read(t, ti, a[0], a[1], a[2]),
-        SYS_RECVMSG => return recvmsg(t, ti, a[0], a[1]),
+        SYS_SENDMSG => {
+            let r = sendmsg(t, a[0], a[1]);
+            if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) { return unix_send_result(t, ti, a[0], r, a[2]); }
+            r
+        }
+        SYS_RECVFROM => {
+            if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) {
+                if a[4] != 0 && let Err(e) = sockname(t, a[0], a[4], a[5], true) { return Action::Ret(-e); }
+                return unix_read(t, a[0], a[1], a[2], a[3]);
+            }
+            if let Ok(si) = sock_of(t, a[0]) && t.sockets[si].as_ref().is_some_and(|s| s.dgram) {
+                return recvfrom_dgram(t, a[0], si, a[1], a[2], a[3], a[4], a[5]);
+            }
+            return read(t, ti, a[0], a[1], a[2]);
+        }
+        SYS_RECVMSG => return recvmsg(t, ti, a[0], a[1], a[2]),
+        // glibc's resolver sends the A and AAAA queries in one sendmmsg; each entry is a
+        // 64-byte mmsghdr (a msghdr and its msg_len). Entries are sent in turn; an error
+        // after the first message is reported by a short count, as on Linux.
+        SYS_SENDMMSG => {
+            let (fd, vec, vlen) = (a[0], a[1], (a[2] as u32).min(1024) as u64);
+            let mut sent = 0u64;
+            while sent < vlen {
+                let entry = vec + sent * 64;
+                let r = sendmsg(t, fd, entry);
+                if matches!(t.fd(fd).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) && r == Err(EAGAIN) && sent == 0 {
+                    return unix_send_result(t, ti, fd, r, a[3]);
+                }
+                match r {
+                    Ok(n) => {
+                        if let Err(e) = t.mm.write_u32(entry + 56, n as u32) {
+                            return Action::Ret(-e);
+                        }
+                        sent += 1;
+                    }
+                    Err(e) if sent == 0 => return Action::Ret(-e),
+                    Err(_) => break,
+                }
+            }
+            Ok(sent as i64)
+        }
+        SYS_RECVMMSG => {
+            // One message per call is enough for the callers seen (no MSG_WAITFORONE
+            // batching); the timeout argument is ignored.
+            let (fd, vec, vlen) = (a[0], a[1], a[2] as u32);
+            if vlen == 0 {
+                return Action::Ret(-EINVAL);
+            }
+            match recvmsg_into(t, fd, vec, a[3]) {
+                Ok(Some(n)) => match t.mm.write_u32(vec + 56, n as u32) {
+                    Ok(()) => Ok(1),
+                    Err(e) => Err(e),
+                },
+                Ok(None) => {
+                    rearm(t, fd, EPOLLIN);
+                    if a[3] & 0x40 != 0 || pair_nonblocking(t, fd) {
+                        return Action::Ret(-EAGAIN);
+                    }
+                    return Action::Park(Wait::Socket { deadline: None });
+                }
+                Err(e) => Err(e),
+            }
+        }
         SYS_SHUTDOWN => match t.fd(a[0]).map(|f| f.kind.clone()) {
-            Ok(FdKind::Local(..)) => Ok(0),
+            Ok(FdKind::Local(p, e)) => crate::local::shutdown(p, e, a[1]),
+            Ok(FdKind::Unix(socket)) => socket.end().and_then(|(p, e)| crate::local::shutdown(p, e, a[1])),
             _ => shutdown(t, a[0]),
         },
         SYS_GETSOCKNAME => sockname(t, a[0], a[1], a[2], false),
         SYS_GETPEERNAME => sockname(t, a[0], a[1], a[2], true),
+        SYS_SETSOCKOPT if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_))) => crate::unix::setsockopt(t, a),
+        SYS_GETSOCKOPT if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_))) => crate::unix::getsockopt(t, a),
         SYS_SETSOCKOPT | SYS_GETSOCKOPT if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Local(..))) => {
             let mut r = Ok(0);
             if nr == SYS_GETSOCKOPT {
                 if a[3] != 0 {
-                    r = r.and(t.mm.write_u32(a[3], 0).map(|_| 0));
+                    let value = match a[2] { 3 | 39 => 1, 7 | 8 => crate::unix::BUFFER as u32, _ => 0 };
+                    r = r.and(t.mm.write_u32(a[3], value).map(|_| 0));
                 }
                 if a[4] != 0 {
                     r = r.and(t.mm.write_u32(a[4], 4).map(|_| 0));
@@ -409,7 +678,22 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
             };
             return poll(t, a[0], a[1], deadline);
         }
-        SYS_SELECT | SYS_PSELECT6 => Err(ENOSYS),
+        SYS_SELECT => {
+            let deadline = match crate::sys::read_timeval_opt(t, a[4]) {
+                Ok(None) => None,
+                Ok(Some(us)) => Some(now_us() + us),
+                Err(e) => return Action::Ret(-e),
+            };
+            return select(t, a[0], a[1], a[2], a[3], deadline);
+        }
+        SYS_PSELECT6 => {
+            let deadline = match crate::sys::read_timespec(t, a[4]) {
+                Ok(0) if a[4] == 0 => None,
+                Ok(us) => Some(now_us() + us),
+                Err(e) => return Action::Ret(-e),
+            };
+            return select(t, a[0], a[1], a[2], a[3], deadline);
+        }
         _ => Err(ENOSYS),
     };
     Action::Ret(match r {
@@ -418,18 +702,18 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
     })
 }
 
-fn socket(t: &mut Task, domain: u64, stype: u64, _proto: u64) -> Result<i64, i64> {
+fn socket(t: &mut Task, domain: u64, stype: u64, proto: u64) -> Result<i64, i64> {
+    if domain == AF_UNIX { return crate::unix::socket(t, stype, proto); }
     match domain {
         AF_INET => {}
         AF_INET6 | AF_UNIX => return Err(EAFNOSUPPORT),
         _ => return Err(EAFNOSUPPORT),
     }
-    if stype & 0xFF != SOCK_STREAM {
-        if stype & 0xFF == SOCK_DGRAM {
-            return Err(EPROTONOSUPPORT);
-        }
-        return Err(EPROTONOSUPPORT);
-    }
+    let dgram = match stype & 0xFF {
+        SOCK_STREAM if proto == 0 || proto == 6 => false,
+        SOCK_DGRAM if proto == 0 || proto == 17 => true,
+        _ => return Err(EPROTONOSUPPORT),
+    };
     let mut flags = 0;
     if stype & SOCK_NONBLOCK != 0 {
         flags |= O_NONBLOCK;
@@ -437,32 +721,73 @@ fn socket(t: &mut Task, domain: u64, stype: u64, _proto: u64) -> Result<i64, i64
     if stype & SOCK_CLOEXEC != 0 {
         flags |= O_CLOEXEC;
     }
-    new_socket(t, Socket { state: SockState::Unbound, refs: 1, bound_port: 0, ep: NETD, connecting: false }, flags)
+    let mut sock = Socket::stream(SockState::Unbound, NETD);
+    sock.dgram = dgram;
+    new_socket(t, sock, flags)
 }
 
 fn bind(t: &mut Task, fd: u64, addr: u64, len: u64) -> Result<i64, i64> {
+    if matches!(t.fd(fd)?.kind, FdKind::Unix(_)) { return crate::unix::bind(t, fd, addr, len); }
     let si = sock_of(t, fd)?;
-    let (_, port) = read_sockaddr(t, addr, len)?;
+    let (ip, port) = read_sockaddr(t, addr, len)?;
     let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     if !matches!(s.state, SockState::Unbound) {
         return Err(EINVAL);
     }
+    if s.dgram {
+        // A UDP socket is bound in netd at once: datagrams may arrive before any send.
+        udp_open(t, si, port, ip)?;
+        let s = t.sockets[si].as_mut().ok_or(EBADF)?;
+        s.bound_ip = ip;
+        return Ok(0);
+    }
     s.state = SockState::Bound(port);
     s.bound_port = port;
+    s.bound_ip = ip;
     Ok(0)
 }
 
+/// recvfrom(2) on a UDP socket: the datagram and, when asked, where it came from.
+#[allow(clippy::too_many_arguments)]
+fn recvfrom_dgram(t: &mut Task, fd: u64, si: usize, buf: u64, len: u64, flags: u64, addr: u64, lenp: u64) -> Action {
+    if !t.mm.check(buf, len) {
+        return Action::Ret(-EFAULT);
+    }
+    match udp_recv(t, si, buf, len) {
+        Ok(Some((n, ip, port))) => {
+            if addr != 0 && let Err(e) = write_sockaddr(t, addr, lenp, ip, port) {
+                return Action::Ret(-e);
+            }
+            Action::Ret(n)
+        }
+        Ok(None) => {
+            rearm(t, fd, EPOLLIN);
+            if flags & 0x40 != 0 || t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+                Action::Ret(-EAGAIN)
+            } else {
+                Action::Park(Wait::Socket { deadline: None })
+            }
+        }
+        Err(e) => Action::Ret(-e),
+    }
+}
+
 fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
+    if matches!(t.fd(fd)?.kind, FdKind::Unix(_)) { return crate::unix::listen(t, fd, backlog); }
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_mut().ok_or(EBADF)?;
+    if s.dgram {
+        return Err(EOPNOTSUPP);
+    }
     let port = match s.state {
         SockState::Bound(p) => p,
         SockState::Listening(_) => return Ok(0),
         _ => return Err(EINVAL),
     };
+    let ip = s.bound_ip;
     // Asked before the request is built: both use this thread's IPC buffer.
     let ep = netd_of(t);
-    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).call(ep).map_err(|_| EIO)?;
+    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).word(ip as u64).call(ep).map_err(|_| EIO)?;
     match r.label() {
         0 => {}
         // No network of its own: nothing may connect to it (`network = ...` in its manifest).
@@ -479,9 +804,13 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
 }
 
 fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -> Action {
+    if matches!(t.fd(fd).map(|f| &f.kind), Ok(FdKind::Unix(_))) { return crate::unix::accept(t, fd, addr, lenp, flags); }
     let res: Result<Option<i64>, i64> = (|| {
         let si = sock_of(t, fd)?;
         let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+        if s.dgram {
+            return Err(EOPNOTSUPP);
+        }
         let SockState::Listening(h) = s.state else { return Err(EINVAL) };
         let lep = s.ep;
         let r = ipc::Message::new(net::TCP_ACCEPT).word(h).call(lep).map_err(|_| EIO)?;
@@ -497,7 +826,7 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
                 if flags & SOCK_CLOEXEC != 0 {
                     fl |= O_CLOEXEC;
                 }
-                let nfd = new_socket(t, Socket { state: SockState::Connected(ch), refs: 1, bound_port: 0, ep: cep, connecting: false }, fl)?;
+                let nfd = new_socket(t, Socket::stream(SockState::Connected(ch), cep), fl)?;
                 write_sockaddr(t, addr, lenp, rip, rport)?;
                 Ok(Some(nfd))
             }
@@ -526,9 +855,17 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
 /// writable once connected. (Returning at once let a program write to a socket that was
 /// still opening: the first connection to an address, which waits for ARP, lost its request.)
 fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
+    if matches!(t.fd(fd).map(|f| &f.kind), Ok(FdKind::Unix(_))) { return crate::unix::connect(t, fd, addr, len); }
     let res: Result<Option<i64>, i64> = (|| {
         let si = sock_of(t, fd)?;
         let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+        if s.dgram {
+            // A connected UDP socket: the default destination of later sends.
+            let (ip, port) = read_sockaddr(t, addr, len)?;
+            udp_handle(t, si)?;
+            t.sockets[si].as_mut().ok_or(EBADF)?.peer = Some((ip, port));
+            return Ok(Some(0));
+        }
         let started_now = matches!(s.state, SockState::Unbound | SockState::Bound(_));
         if started_now {
             let (ip, port) = read_sockaddr(t, addr, len)?;
@@ -536,7 +873,9 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
             let ep = netd_of(t);
             let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|_| EIO)?;
             if r.label() != 0 {
-                return Err(ENETUNREACH);
+                let [a, b, c, d] = ip.to_be_bytes();
+                prism_rt::dprintln!("linuxd: {}: tcp connect {a}.{b}.{c}.{d}:{port} refused by netd (label {})", t.name, r.label());
+                return Err(if r.label() == net::E_LIMIT { EMFILE } else { ENETUNREACH });
             }
             let h = r.word(0);
             let hep = handle_ep(t);
@@ -573,6 +912,9 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
         Ok(Some(v)) => Action::Ret(v),
         Ok(None) => {
             if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+                // The handshake's end must show as a fresh writability edge: Go registers
+                // the socket with EPOLLET before connecting and waits for exactly that.
+                rearm(t, fd, EPOLLOUT);
                 Action::Ret(-EINPROGRESS)
             } else {
                 Action::Park(Wait::Socket { deadline: None })
@@ -580,6 +922,10 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
         }
         // A blocking connect woken while still opening waits again.
         Err(EALREADY) if !t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) => Action::Park(Wait::Socket { deadline: None }),
+        Err(EALREADY) => {
+            rearm(t, fd, EPOLLOUT);
+            Action::Ret(-EALREADY)
+        }
         Err(e) => Action::Ret(-e),
     }
 }
@@ -587,8 +933,34 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
 /// Receive into `buf`; Ok(None) = nothing yet (caller blocks or EAGAINs).
 fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>, i64> {
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+    if s.dgram {
+        return Ok(udp_recv(t, si, buf, len)?.map(|(n, _, _)| n));
+    }
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
     let ep = s.ep;
+    // Bytes fetched ahead come first (a short read is fine for a stream).
+    let ahead = take_ahead(t, ep, h, buf, len)?;
+    if ahead > 0 {
+        return Ok(Some(ahead as i64));
+    }
+    if len < AHEAD_READ {
+        // A small read: take a whole message from netd and keep the rest for the next one.
+        let mut scratch = [0u8; net::MAX_BYTES];
+        let r = ipc::Message::new(net::TCP_RECV).word(h).word(net::MAX_BYTES as u64).call(ep).map_err(|_| EIO)?;
+        if r.label() != 0 {
+            return Err(ECONNRESET);
+        }
+        let n = r.bytes_at(1, &mut scratch[..]);
+        if n == 0 {
+            return Ok((r.word(0) == net::TCP_FINISHED).then_some(0));
+        }
+        let give = n.min(len as usize);
+        t.mm.write_bytes(buf, &scratch[..give])?;
+        if give < n {
+            RX_AHEAD.lock().entry((ep, h)).or_default().extend(&scratch[give..n]);
+        }
+        return Ok(Some(give as i64));
+    }
     if len as usize > net::MAX_BYTES {
         // Through the bulk frame: netd takes no more than `want` from the socket.
         let want = (len as usize).min(BULK_BYTES);
@@ -631,6 +1003,7 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
 }
 
 pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
+    if matches!(t.fd(fd).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) { return unix_read(t, fd, buf, len, 0); }
     let si = match sock_of(t, fd) {
         Ok(s) => s,
         Err(e) => return Action::Ret(-e),
@@ -655,11 +1028,42 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
 /// The fd ran dry (EAGAIN, or a short write): its edge-triggered epoll items report the
 /// readiness again next time, as on Linux. Without this a socket whose buffer filled and
 /// drained between two epoll_waits never woke a waiting nginx (a download on the same node).
-fn rearm(t: &mut Task, fd: u64, bits: u32) {
+pub(crate) fn rearm(t: &mut Task, fd: u64, bits: u32) {
     for ep in t.epolls.iter_mut().flatten() {
         for item in ep.items.iter_mut().filter(|i| i.fd == fd) {
             item.last &= !bits;
         }
+    }
+}
+
+fn unix_send_result(t: &mut Task, ti: usize, fd: u64, result: Result<i64, i64>, flags: u64) -> Action {
+    if result == Err(EAGAIN) && flags & 0x40 == 0 && !pair_nonblocking(t, fd) {
+        return Action::Park(Wait::Socket { deadline: None });
+    }
+    crate::sys::socket_result(t, ti, result, flags)
+}
+
+fn pair_nonblocking(t: &Task, fd: u64) -> bool {
+    match t.fd(fd) { Ok(f) => match &f.kind { FdKind::Unix(socket) => socket.nonblocking(), _ => f.flags & O_NONBLOCK != 0 }, Err(_) => true }
+}
+
+fn unix_read(t: &mut Task, fd: u64, buf: u64, len: u64, flags: u64) -> Action {
+    let result = (|| {
+        if flags & !(2 | 0x40) != 0 { return Err(EOPNOTSUPP); }
+        let (p, e) = match &t.fd(fd)?.kind { FdKind::Unix(socket) => socket.end()?, FdKind::Local(p, e) => (*p, *e), _ => return Err(ENOTSOCK) };
+        let out = t.mm.output_slice(buf, len)?;
+        let Some((n, fds)) = crate::local::read_flags(p, e, out, flags & 2 != 0)? else { return Ok(None) };
+        for (p, e) in fds { crate::local::release(p, e); }
+        Ok(Some(n as i64))
+    })();
+    match result {
+        Ok(Some(n)) => Action::Ret(n),
+        Ok(None) => {
+            rearm(t, fd, EPOLLIN);
+            if flags & 0x40 != 0 || pair_nonblocking(t, fd) { Action::Ret(-EAGAIN) }
+            else { Action::Park(Wait::Socket { deadline: None }) }
+        }
+        Err(e) => Action::Ret(-e),
     }
 }
 
@@ -672,8 +1076,14 @@ pub fn write(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
 }
 
 fn write_inner(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
+    if let FdKind::Unix(socket) = &t.fd(fd)?.kind { let (p, e) = socket.end()?; return crate::local::write(p, e, data, Vec::new()); }
+    if let FdKind::Local(p, e) = t.fd(fd)?.kind { return crate::local::write(p, e, data, Vec::new()); }
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+    if s.dgram {
+        let (ip, port) = s.peer.ok_or(ENOTCONN)?;
+        return udp_sendto(t, si, ip, port, data);
+    }
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
     let ep = s.ep;
     let mut sent = 0usize;
@@ -745,24 +1155,74 @@ fn msghdr_iov(t: &Task, msg: u64) -> Result<Vec<(u64, u64)>, i64> {
 }
 
 fn sendmsg(t: &mut Task, fd: u64, msg: u64) -> Result<i64, i64> {
+    let unix = matches!(t.fd(fd)?.kind, FdKind::Unix(_));
     let mut data = Vec::new();
     for (base, len) in msghdr_iov(t, msg)? {
+        let len = if unix { len.min((crate::unix::BUFFER - data.len()) as u64) } else { len };
         data.extend_from_slice(t.mm.slice(base, len)?);
+        if unix && data.len() == crate::unix::BUFFER { break; }
+    }
+    if let FdKind::Unix(socket) = &t.fd(fd)?.kind {
+        let (p, e) = socket.end()?;
+        let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
+        if control != 0 { crate::local::validate_cmsg(t, control, controllen)?; }
+        let fds = if control != 0 { crate::local::fds_from_cmsg(t, control, controllen) } else { Vec::new() };
+        let result = crate::local::write(p, e, &data, fds);
+        if !matches!(result, Ok(n) if n as usize == data.len()) { rearm(t, fd, EPOLLOUT); }
+        return result;
     }
     if let FdKind::Local(p, e) = t.fd(fd)?.kind {
         let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
         let fds = if control != 0 { crate::local::fds_from_cmsg(t, control, controllen) } else { Vec::new() };
         return crate::local::write(p, e, &data, fds);
     }
+    // A datagram to the address in msg_name.
+    let (name, namelen) = (t.mm.read_u64(msg)?, t.mm.read_u64(msg + 8)? & 0xFFFF_FFFF);
+    if name != 0 && let Ok(si) = sock_of(t, fd) && t.sockets[si].as_ref().is_some_and(|s| s.dgram) {
+        let (ip, port) = read_sockaddr(t, name, namelen)?;
+        return udp_sendto(t, si, ip, port, &data);
+    }
     write(t, fd, &data)
 }
 
 /// recvmsg on a socket or a pair end. `Ok(None)`: nothing yet (the caller parks or EAGAINs).
-fn recvmsg_into(t: &mut Task, fd: u64, msg: u64) -> Result<Option<i64>, i64> {
+fn recvmsg_into(t: &mut Task, fd: u64, msg: u64, flags: u64) -> Result<Option<i64>, i64> {
+    if let FdKind::Unix(socket) = &t.fd(fd)?.kind {
+        if flags & !(2 | 0x40 | 0x4000_0000) != 0 { return Err(EOPNOTSUPP); }
+        let (p, e) = socket.end()?;
+        let vecs = msghdr_iov(t, msg)?;
+        let capacity = vecs.iter().try_fold(0u64, |n, (_, len)| n.checked_add(*len).ok_or(EINVAL))?.min(crate::unix::BUFFER as u64);
+        // Writable destinations, checked before the message is taken off the queue.
+        for (base, len) in &vecs { t.mm.output_slice(*base, *len)?; }
+        let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
+        if flags & 2 != 0 && controllen != 0 { return Err(EOPNOTSUPP); }
+        let name = t.mm.read_u64(msg)?;
+        if name != 0 { crate::unix::sockname(t, fd, name, msg + 8, true)?; } else { t.mm.write_u32(msg + 8, 0)?; }
+        let mut out = alloc::vec![0; capacity as usize];
+        let Some((n, fds)) = crate::local::read_flags(p, e, &mut out, flags & 2 != 0)? else { return Ok(None) };
+        let mut copied = 0;
+        for (base, len) in vecs {
+            let take = (len as usize).min(n - copied);
+            t.mm.write_bytes(base, &out[copied..copied + take])?;
+            copied += take;
+            if copied == n { break; }
+        }
+        let had_fds = !fds.is_empty();
+        let old: Vec<bool> = t.fds.iter().map(|f| f.is_some()).collect();
+        let written = crate::local::fds_to_cmsg(t, fds, control, controllen);
+        if flags & 0x4000_0000 != 0 {
+            for (i, f) in t.fds.iter_mut().enumerate() {
+                if !old.get(i).copied().unwrap_or(false) && let Some(f) = f { f.flags |= O_CLOEXEC; }
+            }
+        }
+        t.mm.write_u64(msg + 40, written)?;
+        t.mm.write_u32(msg + 48, if had_fds && written == 0 { 8 } else { 0 })?;
+        return Ok(Some(n as i64));
+    }
     let Some((base, len)) = msghdr_iov(t, msg)?.into_iter().find(|(_, l)| *l > 0) else { return Ok(Some(0)) };
     t.mm.write_u32(msg + 48, 0)?; // msg_flags: nothing truncated
     if let FdKind::Local(p, e) = t.fd(fd)?.kind {
-        let out = t.mm.slice(base, len)?;
+        let out = t.mm.output_slice(base, len)?;
         let Some((n, fds)) = crate::local::read(p, e, out)? else { return Ok(None) };
         let (control, controllen) = (t.mm.read_u64(msg + 32)?, t.mm.read_u64(msg + 40)?);
         let written = crate::local::fds_to_cmsg(t, fds, control, controllen);
@@ -770,14 +1230,24 @@ fn recvmsg_into(t: &mut Task, fd: u64, msg: u64) -> Result<Option<i64>, i64> {
         return Ok(Some(n as i64));
     }
     let si = sock_of(t, fd)?;
+    if t.sockets[si].as_ref().is_some_and(|s| s.dgram) {
+        let Some((n, ip, port)) = udp_recv(t, si, base, len)? else { return Ok(None) };
+        let (name, namelen) = (t.mm.read_u64(msg)?, msg + 8);
+        if name != 0 {
+            write_sockaddr(t, name, namelen, ip, port)?;
+        }
+        return Ok(Some(n));
+    }
     recv_into(t, si, base, len)
 }
 
-fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64) -> Action {
-    match recvmsg_into(t, fd, msg) {
+fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64, flags: u64) -> Action {
+    match recvmsg_into(t, fd, msg, flags) {
         Ok(Some(n)) => Action::Ret(n),
         Ok(None) => {
-            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+            rearm(t, fd, EPOLLIN);
+            let nonblock = pair_nonblocking(t, fd);
+            if flags & 0x40 != 0 || nonblock {
                 Action::Ret(-EAGAIN)
             } else {
                 Action::Park(Wait::Socket { deadline: None })
@@ -790,22 +1260,40 @@ fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64) -> Action {
 fn shutdown(t: &mut Task, fd: u64) -> Result<i64, i64> {
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
-    if let SockState::Connected(h) = s.state {
+    if let SockState::Connected(h) = s.state
+        && !s.dgram
+    {
         let _ = ipc::Message::new(net::TCP_SHUTDOWN).word(h).call(s.ep);
     }
     Ok(0)
 }
 
 fn sockname(t: &mut Task, fd: u64, addr: u64, lenp: u64, peer: bool) -> Result<i64, i64> {
+    if matches!(t.fd(fd)?.kind, FdKind::Unix(_)) { return crate::unix::sockname(t, fd, addr, lenp, peer); }
+    if matches!(t.fd(fd)?.kind, FdKind::Local(..)) { crate::unix::write_address(t, addr, lenp, &[])?; return Ok(0); }
     let si = sock_of(t, fd)?;
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
+    if s.dgram && peer {
+        let (ip, port) = s.peer.ok_or(ENOTCONN)?;
+        write_sockaddr(t, addr, lenp, ip, port)?;
+        return Ok(0);
+    }
     let (ip, port) = match (s.handle(), peer) {
-        (Some(h), _) => {
-            let i = info(s.ep, h).ok_or(ENOTCONN)?;
+        (Some(_), _) => {
+            let i = sock_info(s).ok_or(ENOTCONN)?;
+            if peer && s.connecting {
+                // Not connected until the handshake is done (Go confirms a non-blocking
+                // connect with getpeername after every wake-up, spurious ones included).
+                if i[0] & net::READY_SEND == 0 || i[0] & net::READY_ERROR != 0 {
+                    rearm(t, fd, EPOLLOUT);
+                    return Err(ENOTCONN);
+                }
+                t.sockets[si].as_mut().ok_or(EBADF)?.connecting = false;
+            }
             if peer { (i[3] as u32, i[4] as u16) } else { (i[1] as u32, i[2] as u16) }
         }
         (None, true) => return Err(ENOTCONN),
-        (None, false) => (0, s.bound_port),
+        (None, false) => (s.bound_ip, s.bound_port),
     };
     let ip = if ip == 0 && !peer { task_ip(t) } else { ip };
     write_sockaddr(t, addr, lenp, ip, port)?;
@@ -816,8 +1304,15 @@ fn getsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     let si = sock_of(t, a[0])?;
     let (level, name, val, lenp) = (a[1], a[2], a[3], a[4]);
     let v: u32 = match (level, name) {
-        (1, 3) => 1,                                                           // SO_TYPE
-        (1, 4) => 0,                                                           // SO_ERROR
+        (1, 3) => if t.sockets[si].as_ref().is_some_and(|s| s.dgram) { 2 } else { 1 }, // SO_TYPE
+        (1, 4) => match t.sockets[si].as_ref() {                               // SO_ERROR
+            // A failed non-blocking connect reports its error here, once.
+            Some(s) if s.connecting && !s.dgram && sock_info(s).is_some_and(|i| i[0] & net::READY_ERROR != 0) => {
+                t.sockets[si].as_mut().unwrap().connecting = false;
+                ECONNREFUSED as u32
+            }
+            _ => 0,
+        },
         (1, 7) | (1, 8) => 16384,                                              // SO_SNDBUF / SO_RCVBUF
         (1, 30) => matches!(t.sockets[si].as_ref().map(|s| &s.state), Some(SockState::Listening(_))) as u32, // SO_ACCEPTCONN
         _ => 0,
@@ -942,6 +1437,62 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
     Action::Ret(ready)
 }
 
+/// select(2)/pselect6(2) on the same readiness as poll: fd_set bitmaps in, the ready
+/// bits out (written only when the call completes, so a parked call can run again on the
+/// unchanged inputs). Exceptional conditions are never reported.
+fn select(t: &mut Task, nfds: u64, rfds: u64, wfds: u64, efds: u64, deadline: Option<u64>) -> Action {
+    let nfds = nfds.min(1024) as usize;
+    let words = nfds.div_ceil(64);
+    let read_set = |t: &Task, p: u64| -> Result<Vec<u64>, i64> {
+        if p == 0 || words == 0 {
+            return Ok(alloc::vec![0; words]);
+        }
+        let s = t.mm.slice(p, (words * 8) as u64)?;
+        Ok((0..words).map(|i| u64::from_le_bytes(s[i * 8..i * 8 + 8].try_into().unwrap())).collect())
+    };
+    let (r, w) = match (read_set(t, rfds), read_set(t, wfds), read_set(t, efds)) {
+        (Ok(r), Ok(w), Ok(_)) => (r, w),
+        (Err(e), _, _) | (_, Err(e), _) | (_, _, Err(e)) => return Action::Ret(-e),
+    };
+    let (mut ro, mut wo) = (alloc::vec![0u64; words], alloc::vec![0u64; words]);
+    let mut ready = 0i64;
+    for fd in 0..nfds {
+        let (word, bit) = (fd / 64, 1u64 << (fd % 64));
+        let (want_r, want_w) = (r[word] & bit != 0, w[word] & bit != 0);
+        if !want_r && !want_w {
+            continue;
+        }
+        let bits = ready_bits(t, fd as u64);
+        if bits & 0x20 != 0 {
+            return Action::Ret(-EBADF);
+        }
+        if want_r && bits & (EPOLLIN | EPOLLHUP | EPOLLERR) != 0 {
+            ro[word] |= bit;
+            ready += 1;
+        }
+        if want_w && bits & (EPOLLOUT | EPOLLERR) != 0 {
+            wo[word] |= bit;
+            ready += 1;
+        }
+    }
+    if ready == 0 {
+        match deadline {
+            Some(d) if now_us() >= d => {}
+            _ => return Action::Park(Wait::Poll { deadline }),
+        }
+    }
+    for (p, set) in [(rfds, &ro), (wfds, &wo), (efds, &alloc::vec![0u64; words])] {
+        if p == 0 {
+            continue;
+        }
+        let bytes: Vec<u8> = set.iter().flat_map(|w| w.to_le_bytes()).collect();
+        if let Err(e) = t.mm.write_bytes(p, &bytes) {
+            return Action::Ret(-e);
+        }
+    }
+    Action::Ret(ready)
+}
+
 // --- fd table hooks -----------------------------------------------------------------------------
 
 pub fn close_socket(t: &mut Task, si: usize) {
@@ -968,10 +1519,12 @@ pub fn socket_dup(t: &mut Task, si: usize) {
 }
 
 pub fn readable_bytes(t: &Task, si: usize) -> usize {
-    match t.sockets.get(si).and_then(|s| s.as_ref()).and_then(|s| s.handle().and_then(|h| info(s.ep, h))) {
-        Some(i) => i[5] as usize,
-        None => 0,
-    }
+    let Some(s) = t.sockets.get(si).and_then(|s| s.as_ref()) else { return 0 };
+    let ahead = match s.state {
+        SockState::Connected(h) if !s.dgram => ahead_len(s.ep, h),
+        _ => 0,
+    };
+    ahead + sock_info(s).map_or(0, |i| i[5] as usize)
 }
 
 /// A parked network wait: re-run the syscall; still parked means not ready. Returns the
@@ -981,14 +1534,16 @@ pub fn check_wait(t: &mut Task, ti: usize, w: &Wait, now: u64) -> (Option<i64>, 
         Wait::Socket { deadline, .. } | Wait::Epoll { deadline, .. } | Wait::Poll { deadline, .. } => *deadline,
         _ => None,
     };
-    if let Some(d) = deadline
-        && now >= d
-    {
-        return (Some(if matches!(w, Wait::Socket { .. }) { -EAGAIN } else { 0 }), None);
+    let expired = deadline.is_some_and(|d| now >= d);
+    if expired && matches!(w, Wait::Socket { .. }) {
+        return (Some(-EAGAIN), None);
     }
+    // Run the call again: it finds what is ready, or (past its deadline) finishes with
+    // nothing, writing its result sets as select(2) must.
     let mut regs = t.threads[ti].regs;
     match crate::sys::dispatch(t, ti, &mut regs) {
         Action::Ret(v) => (Some(v), None),
+        Action::Park(_) if expired => (Some(0), None),
         Action::Park(_) => (None, deadline),
         Action::Regs | Action::Kill => (Some(0), None),
     }
@@ -1000,24 +1555,33 @@ pub fn check_wait(t: &mut Task, ti: usize, w: &Wait, now: u64) -> (Option<i64>, 
 pub const DEAD_HANDLE: u64 = u64::MAX;
 
 /// A socket as (kind, handle, bound port, refs): kind 0 unbound, 1 bound, 2 listening,
-/// 3 connected.
-pub fn sock_parts(s: &Socket) -> (u8, u64, u16, u32) {
+/// 3 connected, 4 a UDP socket (its netd socket does not travel: it arrives unbound).
+pub fn sock_parts(s: &Socket) -> (u8, u64, u64, u32) {
+    let address = s.bound_port as u64 | ((s.bound_ip as u64) << 32);
+    if s.dgram {
+        return (4, 0, address, s.refs);
+    }
     match s.state {
-        SockState::Unbound => (0, 0, s.bound_port, s.refs),
-        SockState::Bound(p) => (1, p as u64, s.bound_port, s.refs),
-        SockState::Listening(h) => (2, h, s.bound_port, s.refs),
-        SockState::Connected(h) => (3, h, s.bound_port, s.refs),
+        SockState::Unbound => (0, 0, address, s.refs),
+        SockState::Bound(p) => (1, p as u64, address, s.refs),
+        SockState::Listening(h) => (2, h, address, s.refs),
+        SockState::Connected(h) => (3, h, address, s.refs),
     }
 }
 
-pub fn sock_from(kind: u8, handle: u64, port: u16, refs: u32, ep: CapSlot) -> Socket {
+pub fn sock_from(kind: u8, handle: u64, address: u64, refs: u32, ep: CapSlot) -> Socket {
     let state = match kind {
         1 => SockState::Bound(handle as u16),
         2 => SockState::Listening(handle),
         3 => SockState::Connected(handle),
         _ => SockState::Unbound,
     };
-    Socket { state, refs, bound_port: port, ep, connecting: false }
+    let mut s = Socket::stream(state, ep);
+    s.refs = refs;
+    s.bound_port = address as u16;
+    s.bound_ip = (address >> 32) as u32;
+    s.dgram = kind == 4;
+    s
 }
 
 /// The endpoint for a moved task's socket handles (its network's, as `handle_ep`).
@@ -1028,13 +1592,14 @@ pub fn task_handle_ep(t: &Task) -> CapSlot {
 /// Whether a moved task's connections came along (they did when it has a network of its
 /// own: its interface's TCP table moved with it).
 pub fn connections_move(t: &Task) -> bool {
-    t.net != 0
+    // UDP sockets are not carried between nodes yet: a bound one would arrive deaf.
+    t.net != 0 && !t.sockets.iter().flatten().any(|s| s.dgram && s.handle().is_some())
 }
 
 /// Listen on `port` again, on the task's network here (its listener came with it).
-pub fn relisten(t: &Task, port: u16, ep: CapSlot) -> Option<u64> {
+pub fn relisten(t: &Task, address: u64, ep: CapSlot) -> Option<u64> {
     let lep = netd_of(t);
-    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(8).call(lep).ok()?;
+    let r = ipc::Message::new(net::TCP_LISTEN).word(address as u16 as u64).word(8).word(address >> 32).call(lep).ok()?;
     if r.label() != 0 {
         return None;
     }

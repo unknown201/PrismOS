@@ -5,6 +5,8 @@
 #![no_std]
 
 extern crate alloc;
+#[doc(hidden)]
+pub extern crate alloc as __alloc;
 
 pub mod auth;
 pub mod cap;
@@ -28,15 +30,21 @@ impl Write for DebugLog {
     }
 }
 
+/// Debug output reaches the kernel log in one piece per call, so lines printed by threads
+/// on different CPUs never interleave mid-line.
 #[macro_export]
 macro_rules! dprint {
-    ($($arg:tt)*) => {{ use core::fmt::Write; let _ = write!($crate::DebugLog, $($arg)*); }};
+    ($($arg:tt)*) => {{ $crate::sys::debug_log(&$crate::__alloc::format!($($arg)*)); }};
 }
 
 #[macro_export]
 macro_rules! dprintln {
-    () => { $crate::dprint!("\n") };
-    ($($arg:tt)*) => {{ $crate::dprint!($($arg)*); $crate::dprint!("\n"); }};
+    () => { $crate::sys::debug_log("\n") };
+    ($($arg:tt)*) => {{
+        let mut line = $crate::__alloc::format!($($arg)*);
+        line.push('\n');
+        $crate::sys::debug_log(&line);
+    }};
 }
 
 /// Declare the program entry point. The kernel enters `_start(arg, ipc_page)`.

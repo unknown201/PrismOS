@@ -266,6 +266,7 @@ pub type Target<'a> = (&'a str, [u8; 6], u32, &'a mut Internal, &'a mut VecDeque
 /// Delivers a stamped frame to this node's internal interfaces it is for (all of them for a
 /// broadcast, except the sender). Returns whether any took it.
 pub fn deliver(fab: &mut Fabric, targets: &mut [Target<'_>], from_mac: [u8; 6], principal: u32, frame: &[u8]) -> bool {
+    if crate::loopback::contains_localhost(frame) { return false; }
     fab.learn(principal, frame);
     let dst = &frame[..6];
     let group = dst[0] & 1 != 0;

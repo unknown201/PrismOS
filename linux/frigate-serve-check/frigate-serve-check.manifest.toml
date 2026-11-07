@@ -1,0 +1,16 @@
+# Full service compatibility fixture; never part of the default boot or publisher.
+[program]
+name = "frigate-serve-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-serve-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py serve"
+mounts = ["/config=/var/frigate-serve-check/config tags=frigate-serve-check", "/media/frigate=/var/frigate-serve-check/media tags=frigate-serve-check", "/tmp/cache=/var/frigate-serve-check/cache tags=frigate-serve-check"]
+movable = false

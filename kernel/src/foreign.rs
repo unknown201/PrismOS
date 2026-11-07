@@ -56,9 +56,13 @@ enum Call {
 /// Send the message in the thread's IPC buffer to the supervisor as a `call`.
 fn call_supervisor(t: &Arc<Thread>) -> Call {
     let Some(p) = &t.process else { return Call::NoSupervisor };
-    let Some(ep) = p.supervisor.lock().clone() else { return Call::NoSupervisor };
+    let me = crate::cpu::current();
+    // The supervisor serving this CPU, if the supervisor runs one here; otherwise the
+    // process's one supervisor, wherever it is.
+    let here = p.supervisors.lock().get(me as usize).cloned().flatten();
+    let Some(ep) = here.or_else(|| p.supervisor.lock().clone()) else { return Call::NoSupervisor };
     let owner = ep.senders.owner();
-    if owner != crate::cpu::current() {
+    if owner != me {
         return Call::MoveTo(owner);
     }
     let cap = Capability {
@@ -147,17 +151,36 @@ pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
 /// message loads its initial registers instead (how `clone` children get the parent's
 /// state); the thread stays suspended until `ThreadStart`.
 pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
+    if !t.is_foreign() {
+        return Err(Error::InvalidArgument);
+    }
+    let Some(src) = cur.ipc_buffer() else { return Err(Error::InvalidArgument) };
+    let len = (src.len as usize).min(prism_abi::IPC_DATA_WORDS);
+    if t.owner() == crate::cpu::current() {
+        return finish_resume(t, src.label, &src.data[..len]);
+    }
+    // The thread belongs to another CPU: its state and IPC buffer are that CPU's to
+    // touch, so the reply travels there as a message (the caller stays put).
+    let label = src.label;
+    let data: alloc::vec::Vec<u64> = src.data[..len].to_vec();
+    crate::cpu::on_thread(t, move |t| {
+        if let Err(e) = finish_resume(t, label, &data) {
+            crate::kprintln!("{}: resume on CPU {} failed: {e:?}", t.name(), crate::cpu::current());
+        }
+    });
+    Ok(())
+}
+
+/// Load a supervisor reply into `t`'s IPC buffer and act on it. On `t`'s CPU.
+fn finish_resume(t: &Arc<Thread>, label: u64, data: &[u64]) -> Result<(), Error> {
     let state = t.state();
-    if !t.is_foreign() || !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.borrow().is_some() {
+    if !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.borrow().is_some() {
         return Err(Error::Busy);
     }
-    let (Some(src), Some(dst)) = (cur.ipc_buffer(), t.ipc_buffer()) else {
-        return Err(Error::InvalidArgument);
-    };
-    dst.label = src.label;
-    let len = (src.len as usize).min(prism_abi::IPC_DATA_WORDS);
-    dst.len = len as u32;
-    dst.data[..len].copy_from_slice(&src.data[..len]);
+    let Some(dst) = t.ipc_buffer() else { return Err(Error::InvalidArgument) };
+    dst.label = label;
+    dst.len = data.len() as u32;
+    dst.data[..data.len()].copy_from_slice(data);
     dst.cap_count = 0;
     on_reply(t);
     Ok(())

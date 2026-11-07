@@ -1,0 +1,14 @@
+[program]
+name = "sqlite-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /sqlite.py"
+mounts = ["/config=/var/sqlite-check/config tags=sqlite-check"]
+movable = false

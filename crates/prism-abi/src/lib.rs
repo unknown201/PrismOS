@@ -75,6 +75,7 @@ pub enum Syscall {
     /// (frame) -> (phys, frames) for DeviceMemory/Frame introspection
     MemInfo = 23,
     /// (pool) -> remaining frames
+    /// PoolInfo(pool): rax = remaining pages, rdx = original budget pages.
     PoolInfo = 24,
 
     // Processes and threads
@@ -121,6 +122,24 @@ pub enum Syscall {
     /// `pool`, so it can never hand out more than its parent has left. Frames return to
     /// the pool (and its parents) they came from when their last capability goes.
     PoolSplit = 74,
+    /// (cpu): move the calling thread to CPU `cpu` and pin it there: it is never stolen
+    /// by an idle CPU nor rehomed, so objects it creates afterwards belong to that CPU.
+    CpuPin = 75,
+    /// (process, endpoint, cpu): the supervisor for `process`'s threads while they run on
+    /// CPU `cpu` (`ProcSetSupervisor` sets the one used on CPUs without their own). An
+    /// endpoint owned by the CPU it serves lets a syscall stay on its CPU.
+    ProcSetSupervisorOn = 76,
+    /// (ptr, len): raw bytes to the serial console, written under the kernel's serial
+    /// lock so they never interleave with kernel log lines from other CPUs.
+    SerialWrite = 77,
+    /// Take access away from mapped pages in place: (process, vaddr, count, rights kept,
+    /// flags: bit 0 = no TLB shootdown now, `MemFlush` later).
+    MemProtect = 78,
+    /// Shoot down the TLBs for a process's table: after lazy `MemProtect`/`MemUnmap`
+    /// calls, before their effect is relied on; frees the lazily unmapped frames.
+    MemFlush = 79,
+    /// Physical memory: free frames (rdx = total frames, rsi = frames holding page tables).
+    MemStats = 80,
 
     // IPC
     /// () -> Endpoint cap
@@ -200,6 +219,12 @@ impl Syscall {
             72 => ForeignInterrupt,
             73 => WallMs,
             74 => PoolSplit,
+            75 => CpuPin,
+            76 => ProcSetSupervisorOn,
+            77 => SerialWrite,
+            78 => MemProtect,
+            79 => MemFlush,
+            80 => MemStats,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -410,7 +435,9 @@ impl IpcBuffer {
 pub struct ThreadBlock {
     pub self_addr: u64,
     pub thread_index: u64,
-    pub _reserved: [u64; 6],
+    /// A word the program keeps per thread (the kernel never touches it).
+    pub local: u64,
+    pub _reserved: [u64; 5],
     pub ipc: IpcBuffer,
 }
 
@@ -525,8 +552,9 @@ pub mod net {
     pub const TCP_FINISHED: u64 = 1;
 
     // TCP server sockets (Milestone 4).
-    /// Request: data[0] = port, data[1] = backlog (1..=8). Reply label 0: data[0] = listener
-    /// handle. Label 1: port in use or no address yet.
+    /// Request: data[0] = port, data[1] = backlog (1..=8), optional data[2] = bound IPv4
+    /// address (0 = wildcard). Reply label 0: data[0] = listener handle. Label 1: port
+    /// in use or bound address unavailable. Loopback stays within the caller's network.
     pub const TCP_LISTEN: u64 = 15;
     /// Request: data[0] = listener handle. Reply label 0: data[0] = connection handle,
     /// data[1] = remote ipv4, data[2] = remote port; label 2: nothing to accept yet.
@@ -566,6 +594,10 @@ pub mod net {
     /// Request (badge 0): data[0] = the principal it is for (0 = the machine). Reply label 0:
     /// cap = an outbound-only endpoint.
     pub const OUTBOUND_CAP: u64 = 30;
+    /// `INFO` reply (any badge): data[0] = MAC, data[1] = IPv4 address, data[2] = prefix
+    /// length, data[3] = gateway, data[4] = 1, data[5] = the first DNS server the network
+    /// learned from DHCP (0 = none), all of the caller's network.
+    pub const INFO_DNS: usize = 5;
     /// Look a name up (an A record) with the DNS servers the caller's network got from DHCP:
     /// bytes = the name. Reply label 0: data[0] = a query id; label 2: no DNS server known.
     pub const DNS_QUERY: u64 = 37;
@@ -616,6 +648,36 @@ pub mod net {
     pub const SET_KEY: u64 = 40;
     /// UDP port of the internal network's tunnel between nodes' netd.
     pub const INTERNAL_PORT: u16 = 7701;
+
+    // UDP sockets (Linux `SOCK_DGRAM`: DNS, STUN/WebRTC). Handles are indices in the
+    // caller's network's UDP table, a space of their own, separate from TCP handles.
+    /// Request: data[0] = port (0 = an ephemeral one), data[1] = bound IPv4 address (0 =
+    /// any). Reply label 0: data[0] = handle, data[1] = the port. Label 1: port in use;
+    /// label 2: no network; label 3: an explicit port on an outbound-only network;
+    /// E_LIMIT: the person's socket limit.
+    pub const UDP_OPEN: u64 = 41;
+    /// Request: data[0] = handle, data[1] = destination IPv4, data[2] = port, data[3] =
+    /// bytes (at most UDP_MAX_BYTES), data[4] = byte offset into the frame, cap[0] = a Frame
+    /// holding them. Reply label 0: data[0] = bytes sent; label 2: the socket's send buffer
+    /// is full (try again after a notification); label 1: no such handle. netd drops its
+    /// copy of the cap.
+    pub const UDP_SENDTO: u64 = 42;
+    /// Request: data[0] = handle, data[1] = max bytes, data[2] = byte offset into the frame,
+    /// cap[0] = a Frame to fill. Reply label 0: data[0] = source IPv4, data[1] = source port,
+    /// data[2] = bytes written (a longer datagram is truncated); label 2: nothing waiting;
+    /// label 1: no such handle.
+    pub const UDP_RECVFROM: u64 = 43;
+    /// Request: data[0] = handle.
+    pub const UDP_CLOSE: u64 = 44;
+    /// Request: data[0] = handle, data[1] = bits, one Notification cap (SEND). Signalled
+    /// when a datagram arrives on an empty socket.
+    pub const UDP_SUBSCRIBE: u64 = 45;
+    /// Request: data[0] = handle. Reply label 0: data[0] = readiness bits (READY_RECV,
+    /// READY_SEND, READY_OPEN), data[1] = local IPv4 (the network's address), data[2] =
+    /// local port, data[3] = bytes of the first waiting datagram.
+    pub const UDP_INFO: u64 = 46;
+    /// The largest datagram payload carried (an Ethernet MTU minus IPv4 and UDP headers).
+    pub const UDP_MAX_BYTES: usize = 1472;
 }
 
 /// Foreign-ABI supervision (spec Section 4.2). A process created with
@@ -674,8 +736,9 @@ pub mod foreign {
 pub mod linux {
     /// Start a Linux program in a prepared `FOREIGN_ABI` process whose supervisor is
     /// `linuxd`. caps = [process, console, ELF frame, rootfs tar frame (when data[1] > 0),
-    /// network endpoint (when data[3] has EXEC_NET)]; data[0] = ELF bytes, data[1] = rootfs
-    /// bytes, data[2] = priority, data[3] = flags (EXEC_TRACE, EXEC_NET), data[4] = the badge
+    /// network endpoint (when data[3] has EXEC_NET), privileged GPU buffer endpoint
+    /// (when data[3] has EXEC_GPU_BUFFER)]; data[0] = ELF bytes, data[1] = rootfs bytes,
+    /// data[2] = priority, data[3] = flags (EXEC_TRACE, EXEC_NET, EXEC_GPU_BUFFER), data[4] = the badge
     /// of its owner (the store sees the program as that person; 0 = the machine). Without a
     /// network endpoint the program may only connect out;
     /// bytes from data[5] = `argc\0arg0\0arg1\0...env0\0env1\0`. Reply label 0: data[0] =
@@ -683,6 +746,10 @@ pub mod linux {
     pub const EXEC: u64 = 0x100;
     pub const EXEC_TRACE: u64 = 1;
     pub const EXEC_NET: u64 = 2;
+    /// Append a privileged gpud endpoint after the optional network endpoint.
+    /// Only trusted linuxd receives it; foreign processes get scoped buffer handles.
+    pub const EXEC_GPU_BUFFER: u64 = 4;
+    pub mod gpu_buffer;
     /// Reply: bytes = one line per Linux process.
     pub const LIST: u64 = 0x101;
     /// Moving a Linux program to another node (One-machine W3). Request: data[0] = kernel
@@ -737,7 +804,8 @@ pub mod svc {
 /// reaches all.
 pub mod blk {
     /// Reply: data[0] = metadata partition sectors (0 = none), data[1] = disk capacity in
-    /// sectors, data[2] = ESP sectors, data[3] = data partition sectors.
+    /// sectors, data[2] = ESP sectors, data[3] = data partition sectors,
+    /// data[4] = physical target sectors (0 = absent), data[5] = 1 while staging in RAM.
     pub const INFO: u64 = 1;
     /// Request: data[0] = lba, data[1] = partition (PART_*).
     /// Reply label 0: 512 bytes from data[0].
@@ -757,6 +825,10 @@ pub mod blk {
     pub const FLUSH: u64 = 6;
     /// Read the partition table again (after an install). Reply as [`INFO`].
     pub const RESCAN: u64 = 7;
+    /// Init only: begin a sparse RAM disk for live setup; physical disk stays untouched.
+    pub const STAGE: u64 = 8;
+    /// Init only: persist the staged OS and configured store to the physical target.
+    pub const INSTALL: u64 = 9;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
@@ -959,6 +1031,8 @@ pub mod store {
     /// Request: data[0] = node, data[1] = list slot, bytes = the content's digest. The list
     /// becomes the node's content; the previous one is kept as a version.
     pub const SYNC_SET: u64 = 46;
+    /// Machine-only: commit all pending store changes (live installation boundary).
+    pub const DURABLE: u64 = 47;
     pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).
@@ -1106,6 +1180,33 @@ pub mod gpu {
     pub const LAUNCH_ENTRY: usize = 128;
     pub const LAUNCH_MAX_PARAMS: usize = 12;
     pub const MAX_BYTES: usize = 400;
+    /// Restricted native buffer broker. Only an unbadged, privileged GPU endpoint
+    /// may BIND. The returned endpoint has an immutable context badge and no DERIVE.
+    /// This protocol does not implement CUDA, NVDEC, NVENC or kernel submission.
+    pub mod buffer {
+        /// data[0] = owner principal; cap[0] = live Process. Reply cap[0] is scoped.
+        pub const BIND: u64 = 32;
+        /// Reply data: version, device count, owner principal, owner bytes in use,
+        /// owner limit, retained pool limit, broker healthy, context generation.
+        /// No GPU addresses.
+        pub const INFO: u64 = 33;
+        /// data[0] = bytes. Reply data[0] = opaque buffer handle, data[1] = bytes.
+        pub const ALLOC: u64 = 34;
+        /// data[0] = buffer handle. Interior addresses and other contexts are rejected.
+        pub const FREE: u64 = 35;
+        /// data = [handle, GPU-buffer byte offset, length, host-frame byte offset];
+        /// cap[0] = Frame. Transfers finish before reply; reply data[0] = microseconds.
+        pub const UPLOAD: u64 = 36;
+        pub const DOWNLOAD: u64 = 37;
+        /// Reclaim this context. Its stale endpoint and handles remain invalid.
+        pub const CLOSE: u64 = 38;
+        /// data = [handle, offset, length]; validate without exposing the GPU address.
+        pub const CHECK_RANGE: u64 = 39;
+        pub const VERSION: u64 = 1;
+        pub const OWNER_LIMIT: u64 = 256 << 20;
+        pub const POOL_LIMIT: u64 = 512 << 20;
+        pub const MAX_TRANSFER: u64 = 16 << 20;
+    }
 }
 
 /// Package manager protocol (`pkgd`, spec Section 5.6).
@@ -1241,6 +1342,61 @@ pub mod procd {
 }
 
 /// Console service protocol (user space, but shared by every client).
+/// Remote shares (`sharefsd`, cloud-store proposal Section 3): SMB2/3 trees served to
+/// Linux programs through a small path-based file interface. Every reply is label 0 on
+/// success; label 1 carries a Linux errno in data[0].
+pub mod share {
+    /// bytes "server/share" (server: dotted IPv4). Reply: data[0] = tree.
+    pub const CONNECT: u64 = 1;
+    /// data[0] = tree, bytes path (share-relative, forward slashes). Reply: data[0] = is
+    /// directory, data[1] = size, data[2] = modified (Unix seconds), data[3] = attributes.
+    pub const STAT: u64 = 2;
+    /// data[0] = tree, data[1] = OPEN_* flags, bytes path. Reply: data[0] = handle,
+    /// data[1] = size, data[2] = is directory.
+    pub const OPEN: u64 = 3;
+    /// data[0] = handle.
+    pub const CLOSE: u64 = 4;
+    /// data[0] = handle, data[1] = offset, data[2] = bytes (at most MAX_BYTES). Reply:
+    /// bytes from data[0] (fewer at the end of the file).
+    pub const READ: u64 = 5;
+    /// data[0] = handle, data[1] = offset, data[2] = bytes, data[3] = byte offset into the
+    /// frame, cap[0] = a Frame to fill. Reply: data[0] = bytes read.
+    pub const READ_FRAME: u64 = 6;
+    /// data[0] = handle, data[1] = offset, bytes from data[2]. Reply: data[0] = written.
+    pub const WRITE: u64 = 7;
+    /// data[0] = handle, data[1] = offset, data[2] = bytes, data[3] = byte offset into the
+    /// frame, cap[0] = the Frame holding them. Reply: data[0] = written.
+    pub const WRITE_FRAME: u64 = 8;
+    /// data[0] = tree, data[1] = index to start at (0 first), bytes path. Reply: data[0] =
+    /// index to continue at (0 = the listing is complete), bytes from data[1]: one entry
+    /// per line, "d|f size modified name".
+    pub const READDIR: u64 = 9;
+    /// data[0] = handle, data[1] = size.
+    pub const TRUNCATE: u64 = 10;
+    /// data[0] = tree, data[1] = 1 for a directory, bytes path.
+    pub const UNLINK: u64 = 11;
+    /// data[0] = tree, bytes path.
+    pub const MKDIR: u64 = 12;
+    /// data[0] = tree, bytes "from\0to".
+    pub const RENAME: u64 = 13;
+    /// data[0] = handle. Reply as STAT.
+    pub const FSTAT: u64 = 14;
+    /// data[0] = handle.
+    pub const FLUSH: u64 = 15;
+
+    pub const OPEN_WRITE: u64 = 1;
+    pub const OPEN_CREATE: u64 = 2;
+    pub const OPEN_TRUNC: u64 = 4;
+    pub const OPEN_EXCL: u64 = 8;
+    pub const OPEN_DIRECTORY: u64 = 16;
+    /// Payload bytes per READ/WRITE/READDIR reply.
+    pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 2) * 8;
+    /// The one directory of a share that may be written (created on first use); every
+    /// other path is read-only, whatever the server allows.
+    pub const SCRATCH: &str = "prismos-scratch";
+    pub const PORT: u16 = 445;
+}
+
 pub mod console {
     /// data[0] = byte count, bytes packed from data[1].
     pub const WRITE: u64 = 1;
