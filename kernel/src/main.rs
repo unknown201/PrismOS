@@ -12,6 +12,7 @@ mod arch;
 mod boot;
 mod cap;
 mod foreign;
+mod futex;
 mod console;
 mod cpu;
 mod ipc;

@@ -555,7 +555,16 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 return Err(Error::InvalidArgument);
             }
             t.interrupt_pending.store(true, core::sync::atomic::Ordering::Relaxed);
+            // Parked in a futex wait: the wait ends (EINTR) so the signal can be delivered.
+            if t.state() == ThreadState::BlockedFutex {
+                crate::futex::interrupt(&t);
+            }
             ok(0)
+        }
+        Syscall::FutexWake => {
+            // The supervisor wakes a word's waiters (a thread's clear_child_tid at exit).
+            let target = target_process(cur, a)?;
+            ok(crate::futex::wake_in(&target, b, c as u32))
         }
         Syscall::ThreadSetPriority => {
             let (t, _) = proc_.caps.lock().thread(a as u32, Rights::CONTROL)?;

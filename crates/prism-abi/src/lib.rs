@@ -140,6 +140,9 @@ pub enum Syscall {
     MemFlush = 79,
     /// Physical memory: free frames (rdx = total frames, rsi = frames holding page tables).
     MemStats = 80,
+    /// Wake futex waiters of a word in a process: (process, address, max). For the
+    /// supervisor of foreign threads, whose futex waits the kernel holds.
+    FutexWake = 81,
 
     // IPC
     /// () -> Endpoint cap
@@ -225,6 +228,7 @@ impl Syscall {
             78 => MemProtect,
             79 => MemFlush,
             80 => MemStats,
+            81 => FutexWake,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

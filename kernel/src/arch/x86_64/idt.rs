@@ -111,6 +111,9 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
             apic::on_timer_tick();
             crate::sched::on_tick();
             crate::timer::on_tick();
+            if crate::cpu::current() == 0 {
+                crate::futex::on_tick();
+            }
             apic::end_of_interrupt();
         }
         VECTOR_USER_BASE..VECTOR_USER_END => {

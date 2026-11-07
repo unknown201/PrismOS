@@ -78,6 +78,14 @@ fn call_supervisor(t: &Arc<Thread>) -> Call {
 
 /// A redirected syscall from the current (foreign) thread.
 pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
+    // futex wait and wake are the kernel's (a pending interrupt sends a wait on to the
+    // supervisor, which delivers the signal).
+    if let Some(outcome) = crate::futex::on_syscall(t, frame) {
+        if let ipc::Outcome::Done(v) = outcome {
+            frame.rax = v;
+        }
+        return;
+    }
     // The supervisor sees the thread now; a requested interrupt is moot.
     t.interrupt_pending.store(false, Ordering::Relaxed);
     if !fill_registers(t, frame, SYSCALL) {

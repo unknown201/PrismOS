@@ -334,6 +334,8 @@ pub enum ThreadState {
     Dead,
     /// Leaving for another CPU (SMP): made ready there once handed over.
     Moving,
+    /// A foreign thread parked in a futex wait (`futex.rs`).
+    BlockedFutex,
 }
 
 pub const KERNEL_STACK_FRAMES: usize = 8; // 32 KiB
@@ -365,7 +367,7 @@ impl KernelStack {
 pub struct StateWord(core::sync::atomic::AtomicU8);
 
 impl StateWord {
-    const ALL: [ThreadState; 10] = [
+    const ALL: [ThreadState; 11] = [
         ThreadState::Suspended,
         ThreadState::Ready,
         ThreadState::Running,
@@ -376,6 +378,7 @@ impl StateWord {
         ThreadState::Frozen,
         ThreadState::Dead,
         ThreadState::Moving,
+        ThreadState::BlockedFutex,
     ];
 
     pub const fn new(s: ThreadState) -> StateWord {

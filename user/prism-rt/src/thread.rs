@@ -58,6 +58,12 @@ pub fn foreign_interrupt(thread: CapSlot) -> Result<()> {
     check(syscall1(Syscall::ForeignInterrupt, thread as u64)).map(|_| ())
 }
 
+/// Wake up to `max` futex waiters of the word at `addr` in `process` (the kernel
+/// holds foreign threads' futex waits). Returns how many.
+pub fn futex_wake(process: CapSlot, addr: u64, max: u32) -> Result<u64> {
+    check(syscall3(Syscall::FutexWake, process as u64, addr, max as u64))
+}
+
 pub fn process_freeze(process: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::ProcFreeze, process as u64))
 }

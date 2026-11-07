@@ -960,7 +960,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         let last = t.threads.first().map(|th| linux::name(th.regs.nr())).unwrap_or("-");
         let recent: Vec<&str> = t.threads.first().map(|th| {
             let n = th.recent_n.min(8) as usize;
-            (0..n).map(|k| linux::name(th.recent[((th.recent_n as usize + 8 - n + k) % 8)] as u64)).collect()
+            (0..n).map(|k| linux::name(th.recent[(th.recent_n as usize + 8 - n + k) % 8] as u64)).collect()
         }).unwrap_or_default();
         dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), last, recent.join(","));
     }

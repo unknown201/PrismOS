@@ -694,67 +694,32 @@ fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
     if !t.mm.check(addr, 4) { return Action::Ret(-EFAULT); }
     let bitset = if op == 9 || op == 10 { a[5] as u32 } else { u32::MAX };
     if bitset == 0 { return Action::Ret(-EINVAL); }
-    let private = a[1] & 0x80 != 0;
+    let _ = ti;
     match op {
-        FUTEX_WAIT | 9 => {
-            let cur = match t.mm.slice(addr, 4) {
-                Ok(s) => u32::from_le_bytes(s[..4].try_into().unwrap()),
-                Err(e) => return Action::Ret(-e),
-            };
-            if cur != val {
-                return Action::Ret(-EAGAIN);
+        // The kernel holds futex waits (kernel futex.rs). A wait reaches us only when a
+        // signal is pending for the thread: `with_signals` delivers it around this
+        // answer, and the program checks the word and waits again.
+        FUTEX_WAIT | 9 => Action::Ret(-EAGAIN),
+        // Wakes are the kernel's too; one that arrives here goes on to it.
+        FUTEX_WAKE | 10 => {
+            if bitset != u32::MAX {
+                return Action::Ret(-ENOSYS);
             }
-            let deadline = match read_timespec(t, a[3]) {
-                Ok(_) if a[3] == 0 => None,
-                Ok(us) if op == 9 => Some(us.saturating_sub(if a[1] & 0x100 != 0 { realtime_epoch_us() } else { 0 })),
-                Ok(us) => Some(now_us().saturating_add(us)),
-                Err(e) => return Action::Ret(-e),
-            };
-            if deadline.is_some_and(|d| d <= now_us()) { return Action::Ret(-ETIMEDOUT); }
-            let tid = t.threads[ti].tid;
-            let key = futex_key(t, addr, private);
-            let mut waits = FUTEXES.lock();
-            waits.retain(|w| w.tid != tid);
-            waits.push(FutexWait { tid, kpid: t.kpid, key, bitset, woken: false });
-            Action::Park(Wait::Futex { addr, deadline })
+            Action::Ret(prism_rt::thread::futex_wake(t.process, addr, val).map(|n| n as i64).unwrap_or(-EINVAL))
         }
-        FUTEX_WAKE | 10 => Action::Ret(futex_wake_mask(t, addr, val, bitset, private) as i64),
         _ => Action::Ret(-ENOSYS),
     }
 }
 
-/// Wake up to `max` threads parked in FUTEX_WAIT on `addr`; returns how many.
+/// Wake up to `max` threads parked in FUTEX_WAIT on `addr` (the kernel's list).
 pub fn futex_wake(t: &mut Task, addr: u64, max: u32) -> u32 {
-    futex_wake_mask(t, addr, max, u32::MAX, false)
+    prism_rt::thread::futex_wake(t.process, addr, max).unwrap_or(0) as u32
 }
 
-struct FutexWait { tid: u32, kpid: u64, key: (bool, u64, u64), bitset: u32, woken: bool }
-static FUTEXES: spin::Mutex<Vec<FutexWait>> = spin::Mutex::new(Vec::new());
-
-fn futex_key(t: &Task, addr: u64, private: bool) -> (bool, u64, u64) {
-    if !private && let Some((frame, offset)) = t.mm.futex_key(addr) { return (true, frame, offset); }
-    (false, t.kpid, addr)
-}
-
-pub fn futex_cancel(tid: u32) { FUTEXES.lock().retain(|w| w.tid != tid); }
-pub fn futex_ready(tid: u32) -> bool { FUTEXES.lock().iter().any(|w| w.tid == tid && w.woken) }
-
-fn futex_wake_mask(t: &Task, addr: u64, max: u32, bitset: u32, private: bool) -> u32 {
-    let key = futex_key(t, addr, private);
-    let mut n = 0;
-    let mut woken: Vec<u64> = Vec::new();
-    for w in FUTEXES.lock().iter_mut() {
-        if !w.woken && w.key == key && w.bitset & bitset != 0 && n < max {
-            w.woken = true;
-            n += 1;
-            if !woken.contains(&w.kpid) {
-                woken.push(w.kpid);
-            }
-        }
-    }
-    crate::wake::kick_tasks(woken);
-    n
-}
+/// Readiness helpers kept for `Wait::Futex` entries still in flight (none are made
+/// any more: the kernel holds futex waits).
+pub fn futex_cancel(_tid: u32) {}
+pub fn futex_ready(_tid: u32) -> bool { false }
 
 // --- file descriptors ---------------------------------------------------------------------
 

@@ -329,6 +329,14 @@ impl AddressSpace {
         Ok(())
     }
 
+    /// The physical address `vaddr` maps to, if any.
+    pub fn translate(&mut self, vaddr: u64) -> Option<u64> {
+        if vaddr >= USER_END {
+            return None;
+        }
+        self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64())
+    }
+
     /// Rights of the mapping at `vaddr`, from the page-table flags.
     pub fn rights_at(&mut self, vaddr: u64) -> Option<Rights> {
         let table = self.table();
