@@ -404,7 +404,7 @@ fn dns_server(t: &Task) -> u32 {
 
 /// Is this syscall about `/etc/resolv.conf`? The file is then refreshed from the network
 /// before the syscall runs, so glibc's resolver asks the servers the lease named.
-pub fn resolv_requested(t: &Task, nr: u64, a: [u64; 6]) -> bool {
+pub fn resolv_requested(t: &mut Task, nr: u64, a: [u64; 6]) -> bool {
     let pointer = match nr {
         SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS => a[0],
         SYS_OPENAT | SYS_NEWFSTATAT | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_STATX => a[1],
@@ -461,7 +461,7 @@ fn write_sockaddr(t: &mut Task, addr: u64, lenp: u64, ip: u32, port: u16) -> Res
     Ok(())
 }
 
-fn read_sockaddr(t: &Task, addr: u64, len: u64) -> Result<(u32, u16), i64> {
+fn read_sockaddr(t: &mut Task, addr: u64, len: u64) -> Result<(u32, u16), i64> {
     if len < 8 {
         return Err(EINVAL);
     }
@@ -1144,7 +1144,7 @@ pub fn sendfile_store(t: &mut Task, fd: u64, ino: u64, pos: u64, count: u64) -> 
     Ok(sent as i64)
 }
 
-fn msghdr_iov(t: &Task, msg: u64) -> Result<Vec<(u64, u64)>, i64> {
+fn msghdr_iov(t: &mut Task, msg: u64) -> Result<Vec<(u64, u64)>, i64> {
     // struct msghdr: name, namelen, iov, iovlen, control, controllen, flags
     let iov = t.mm.read_u64(msg + 16)?;
     let iovlen = t.mm.read_u64(msg + 24)?.min(64);
@@ -1443,7 +1443,7 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
 fn select(t: &mut Task, nfds: u64, rfds: u64, wfds: u64, efds: u64, deadline: Option<u64>) -> Action {
     let nfds = nfds.min(1024) as usize;
     let words = nfds.div_ceil(64);
-    let read_set = |t: &Task, p: u64| -> Result<Vec<u64>, i64> {
+    let read_set = |t: &mut Task, p: u64| -> Result<Vec<u64>, i64> {
         if p == 0 || words == 0 {
             return Ok(alloc::vec![0; words]);
         }

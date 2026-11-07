@@ -66,6 +66,13 @@ fn epoch_us() -> u64 {
     crate::vclock::epoch_us()
 }
 
+/// Is `addr` mapped for the thread's process right now? Memory the supervisor populates
+/// on first touch is not until then: such a wait goes to the supervisor (EAGAIN), the
+/// program touches the word and comes back.
+fn mapped(t: &Arc<Thread>, addr: u64) -> bool {
+    t.process.as_ref().is_some_and(|p| p.space.lock().rights_at(addr).is_some())
+}
+
 /// Read a user word the thread has mapped (its tables are loaded).
 fn user_u32(addr: u64) -> Option<u32> {
     if !addr.is_multiple_of(4) || addr + 4 > USER_END {
@@ -104,6 +111,9 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
             let bitset = if op == FUTEX_WAIT_BITSET { val3 } else { u32::MAX };
             if bitset == 0 {
                 return done(EINVAL);
+            }
+            if !mapped(t, addr) || (timeout != 0 && !mapped(t, timeout)) {
+                return None;
             }
             let now = uptime_us();
             let deadline = if timeout == 0 {

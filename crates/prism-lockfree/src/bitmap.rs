@@ -100,6 +100,11 @@ impl AtomicBitmap {
     /// looked for from the top of memory down, single frames (`claim_one`) from the
     /// bottom up: a single frame taken out of the middle of a free run ruins it for
     /// every mapping bigger than a page, and that happened within minutes of use.
+    ///
+    /// The search goes a word (64 frames) at a time: `run` is the number of free frames
+    /// directly above the word in hand, so a run spanning words is seen without looking
+    /// at bits one by one (a fragmented 10 GiB bitmap took milliseconds per request
+    /// that way, inside a syscall with interrupts off).
     pub fn claim_run(&self, count: usize, align: usize) -> Option<usize> {
         if count == 0 || count > self.free_count() || count > self.frames {
             return None;
@@ -108,47 +113,83 @@ impl AtomicBitmap {
             return self.claim_one();
         }
         let align = align.max(1);
-        let mut start = (self.frames - count) / align * align;
-        loop {
-            // The lowest used frame in the candidate run decides where the next
-            // candidate (below it) can end. Whole words with nothing free are skipped.
-            let mut lowest_used = None;
-            let mut i = start;
-            while i < start + count {
-                let w = self.words[i / 64].load(Ordering::Relaxed);
+        let words = self.frames.div_ceil(64);
+        // Words [0, wi) are still to be looked at; bits at or above `frames` in the
+        // last word are never free.
+        let mut wi = words;
+        'scan: loop {
+            let mut run = 0usize;
+            let mut run_top = wi * 64;
+            while wi > 0 {
+                wi -= 1;
+                let w = self.words[wi].load(Ordering::Relaxed);
                 if w == 0 {
-                    lowest_used = Some(i);
-                    break;
+                    run = 0;
+                    run_top = wi * 64;
+                    continue;
                 }
-                if w & (1 << (i % 64)) == 0 {
-                    lowest_used = Some(i);
-                    break;
+                let top_free = w.leading_ones() as usize;
+                let total = run + top_free;
+                if total >= count {
+                    // The highest aligned start that keeps the run inside the free span.
+                    let bottom = run_top - total;
+                    let start = (run_top - count) / align * align;
+                    if start >= bottom {
+                        if self.try_claim(start, count) {
+                            return Some(start);
+                        }
+                        // Another CPU took a frame of the span: look at this word again.
+                        wi += 1;
+                        continue 'scan;
+                    }
                 }
-                i += 1;
-            }
-            if let Some(used) = lowest_used {
-                if used < count {
-                    return None;
+                if top_free == 64 {
+                    run += 64;
+                    continue;
                 }
-                start = (used - count) / align * align;
-                continue;
+                // Runs inside the word, between used frames (a run longer than a word
+                // always crosses a word boundary and is found above).
+                if count <= 64 && (w.count_ones() as usize) >= count {
+                    let mut x = w;
+                    for _ in 1..count {
+                        x &= x >> 1;
+                    }
+                    // A set bit b of x: frames b..b+count of this word are free.
+                    while x != 0 {
+                        let b = 63 - x.leading_zeros() as usize;
+                        let start = wi * 64 + b;
+                        if start.is_multiple_of(align) && start + count <= self.frames {
+                            if self.try_claim(start, count) {
+                                return Some(start);
+                            }
+                            wi += 1;
+                            continue 'scan;
+                        }
+                        x &= !(1u64 << b);
+                    }
+                }
+                let bottom_free = w.trailing_ones() as usize;
+                run = bottom_free;
+                run_top = wi * 64 + bottom_free;
             }
-            let mut got = 0;
-            while got < count && self.claim(start + got) {
-                got += 1;
-            }
-            if got == count {
-                return Some(start);
-            }
-            // Another CPU took a frame inside the run: give back ours, look further down.
-            for k in start..start + got {
-                self.free(k);
-            }
-            if start < align {
-                return None;
-            }
-            start = (start - align) / align * align;
+            return None;
         }
+    }
+
+    /// Claim frames [start, start+count); on a race with another CPU, give back the
+    /// ones taken and report false.
+    fn try_claim(&self, start: usize, count: usize) -> bool {
+        let mut got = 0;
+        while got < count && self.claim(start + got) {
+            got += 1;
+        }
+        if got == count {
+            return true;
+        }
+        for k in start..start + got {
+            self.free(k);
+        }
+        false
     }
 }
 
@@ -191,6 +232,42 @@ mod tests {
             assert!(b.free(i));
         }
         assert_eq!(b.free_count(), 190, "the run is still claimed");
+    }
+
+    #[test]
+    fn runs_across_and_inside_words() {
+        let b = bitmap(256);
+        // Only frames 60..=70 free: an 8-run spans the word boundary, placed as high as
+        // it goes.
+        for i in 0..256 {
+            if !(60..=70).contains(&i) {
+                assert!(b.claim(i));
+            }
+        }
+        assert_eq!(b.claim_run(8, 1), Some(63));
+        assert_eq!(b.claim_run(4, 4), None, "60..63 is three frames");
+        assert_eq!(b.claim_run(3, 1), Some(60));
+        assert_eq!(b.claim_run(1, 1), None);
+        // Every third frame used: runs of two exist, runs of three do not.
+        let b = bitmap(1000);
+        for i in (0..1000).step_by(3) {
+            assert!(b.claim(i));
+        }
+        assert_eq!(b.claim_run(3, 1), None);
+        let r = b.claim_run(2, 1).unwrap();
+        assert!(r % 3 == 1 && r + 2 <= 1000, "{r}");
+        assert_eq!(b.claim_run(2, 8), Some(976), "aligned to 8: 976, 977 free");
+        // A long run in a mostly used bitmap, with the last word partial.
+        let b = bitmap(1000);
+        for i in 0..1000 {
+            if !(300..=600).contains(&i) {
+                assert!(b.claim(i));
+            }
+        }
+        assert_eq!(b.claim_run(200, 1), Some(401));
+        assert_eq!(b.claim_run(100, 64), None, "320..420 runs into claimed frames");
+        assert_eq!(b.claim_run(100, 4), Some(300));
+        assert_eq!(b.claim_run(100, 1), None);
     }
 
     #[test]

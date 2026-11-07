@@ -124,7 +124,7 @@ pub fn load(
     // The signal trampoline (signal.rs) and the stack.
     crate::signal::map_trampoline(m).map_err(|e| alloc::format!("trampoline: errno {e}"))?;
     let stack_base = mm::STACK_TOP - mm::STACK_SIZE;
-    m.map_anon(Some(stack_base), mm::STACK_SIZE, PROT_READ | PROT_WRITE | PROT_GROWSDOWN)
+    m.map_lazy(Some(stack_base), mm::STACK_SIZE, PROT_READ | PROT_WRITE | PROT_GROWSDOWN)
         .map_err(|e| alloc::format!("stack: errno {e}"))?;
 
     // Strings go at the top, pointers below them.

@@ -397,7 +397,7 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
     }
 
     for &s in &g {
-        let t = st.tasks[s].as_ref().unwrap();
+        let t = st.tasks[s].as_mut().unwrap();
         w.u64(t.pid as u64);
         w.u64(t.ppid as u64);
         w.u64(t.pgid as u64);
@@ -456,6 +456,12 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
             w.u64(*prot as u64);
             let mut at = *start;
             while at < *end {
+                // Memory never touched moves as zero pages (no need to populate it here).
+                if !t.mm.is_populated(at, PAGE_SIZE) {
+                    w.u64(0);
+                    at += PAGE_SIZE;
+                    continue;
+                }
                 let page = t.mm.mapping_bytes(at, PAGE_SIZE).map_err(|e| alloc::format!("page {at:#x}: errno {e}"))?;
                 if page.iter().all(|&b| b == 0) {
                     w.u64(0);

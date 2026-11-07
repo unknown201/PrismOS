@@ -437,8 +437,8 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
             dprintln!("linuxd: syscall from unknown process {kpid}; killed");
             return ipc::Message::new(REPLY_KILL);
         };
-        let t = cell.lock();
-        procfs::requested(&t, nr, regs.args())
+        let mut t = cell.lock();
+        procfs::requested(&mut t, nr, regs.args())
     };
     if let Some(fds) = proc_fds {
         let mut st = write_state();
@@ -453,7 +453,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
         let mut t = cell.lock();
         wake::phase("handling");
-        if net::resolv_requested(&t, nr, regs.args()) {
+        if net::resolv_requested(&mut t, nr, regs.args()) {
             net::refresh_resolv(&mut t);
         }
         let Some(ti) = t.thread_by_index(index) else {
@@ -596,6 +596,15 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     // and run the instruction again.
     if vector == 14 {
         let write = code & 2 != 0;
+        // Memory mapped but not populated yet (error code bit 0 clear: the page was not
+        // present) gets its frames and the instruction runs again.
+        if code & 1 == 0 {
+            match t.mm.populate(addr, false) {
+                Ok(true) => return reply_for(&Action::Regs, &regs),
+                Ok(false) => {}
+                Err(e) => dprintln!("linuxd: {}: populating {addr:#x} failed: errno {e}", t.name),
+            }
+        }
         if write {
             match t.mm.break_cow(addr) {
                 Ok(true) => return reply_for(&Action::Regs, &regs),
@@ -954,7 +963,7 @@ fn waited_on(t: &Task, ti: usize) -> String {
     match regs.nr() {
         linux::SYS_POLL | linux::SYS_PPOLL => {
             let n = a[1].min(8) as usize;
-            if let Ok(bytes) = t.mm.slice(a[0], (n * 8) as u64) {
+            if let Ok(bytes) = t.mm.peek(a[0], (n * 8) as u64) {
                 for i in 0..n {
                     let fd = i32::from_le_bytes(bytes[i * 8..i * 8 + 4].try_into().unwrap());
                     if fd >= 0 {

@@ -6,7 +6,7 @@ use crate::{State, linux::*, task::{FdKind, Task}, vfs::{Kind, ROOT}};
 
 fn in_proc(path: &str) -> bool { path == "/proc" || path.starts_with("/proc/") }
 
-pub fn requested(t: &Task, nr: u64, a: [u64; 6]) -> Option<bool> {
+pub fn requested(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
     let describe = |path: &str| in_proc(path).then(|| path.split('/').any(|part| matches!(part, "fd" | "fdinfo")));
     let (dir, pointer) = match nr {
         SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_READLINK | SYS_CHDIR => (AT_FDCWD as u64, a[0]),

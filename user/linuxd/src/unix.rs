@@ -147,7 +147,7 @@ pub fn normalize(path: &str) -> String {
     alloc::format!("/{}", parts.join("/"))
 }
 
-fn address(t: &Task, pointer: u64, len: u64, autobind: Option<u64>) -> Result<Address, i64> {
+fn address(t: &mut Task, pointer: u64, len: u64, autobind: Option<u64>) -> Result<Address, i64> {
     if !(2..=110).contains(&len) {
         return Err(EINVAL);
     }
@@ -213,7 +213,7 @@ pub fn socket(t: &mut Task, ty: u64, protocol: u64) -> Result<i64, i64> {
     Ok(t.alloc_fd(FdKind::Unix(socket), fl(ty) | O_RDWR)? as i64)
 }
 
-pub fn bind(t: &Task, fd: u64, pointer: u64, len: u64) -> Result<i64, i64> {
+pub fn bind(t: &mut Task, fd: u64, pointer: u64, len: u64) -> Result<i64, i64> {
     let socket = socket_of(t, fd)?;
     let addr = address(t, pointer, len, Some(socket.id))?;
     let mut state = socket.state.lock();
@@ -270,7 +270,7 @@ pub fn listen(t: &Task, fd: u64, backlog: u64) -> Result<i64, i64> {
     Ok(0)
 }
 
-pub fn connect(t: &Task, fd: u64, pointer: u64, len: u64) -> Action {
+pub fn connect(t: &mut Task, fd: u64, pointer: u64, len: u64) -> Action {
     let result = (|| {
         let client = socket_of(t, fd)?;
         let addr = address(t, pointer, len, None)?;
@@ -447,7 +447,7 @@ pub fn getsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     Ok(0)
 }
 
-pub fn setsockopt(t: &Task, a: [u64; 6]) -> Result<i64, i64> {
+pub fn setsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     let socket = socket_of(t, a[0])?;
     if a[1] != 1 {
         return Err(92);

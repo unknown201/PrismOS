@@ -37,9 +37,11 @@ pub fn handle(frame: &mut TrapFrame) -> *mut TrapFrame {
         panic!("syscall with no current thread");
     };
     if cur.is_foreign() {
+        crate::cpu::note_kernel_entry(0x400 | (frame.rax & 0x1ff));
         crate::foreign::on_syscall(&cur, frame);
         return sched::finish(frame);
     }
+    crate::cpu::note_kernel_entry(0x200 | (frame.rax & 0xff));
     let result = match Syscall::from_u64(frame.rax) {
         Some(n) => match owner_cpu(&cur, n, frame) {
             Some(cpu) if cpu != crate::cpu::current() => {
@@ -192,6 +194,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (waited, taken) = crate::cpu::lock_stats();
             f.rdx = taken;
             f.rsi = sched::STOLEN.load(core::sync::atomic::Ordering::Relaxed) | (crate::cpu::FORWARDED.load(core::sync::atomic::Ordering::Relaxed) << 32);
+            // r8/r9: pages zeroed for fresh frames and the microseconds that took.
+            f.r8 = crate::obj::ZEROED_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+            f.r9 = crate::obj::ZEROING_US.load(core::sync::atomic::Ordering::Relaxed);
             ok(waited)
         }
         Syscall::MemStats => {

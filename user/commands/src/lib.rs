@@ -632,8 +632,9 @@ pub fn top(con: &Console) {
         let _ = write!(o, "cpu{:<11} {:>4}% {:>4}   {}.{:03} / {}.{:03} s\r\n", cpu, busy, queued, idle / 1_000_000, idle / 1000 % 1000, up / 1_000_000, up / 1000 % 1000);
         cpu += 1;
     }
-    let (waited, taken, stolen) = sys::lock_stats();
+    let (waited, taken, stolen, zeroed, zeroing_us) = sys::lock_stats();
     let _ = write!(o, "locks: {waited} of {taken} acquisitions waited; {} thread(s) stolen by idle CPUs; {} message(s) followed a moving thread\r\n", stolen & 0xffff_ffff, stolen >> 32);
+    let _ = write!(o, "zeroing: {} MiB of fresh frames in {} ms ({} us per MiB)\r\n", zeroed >> 8, zeroing_us / 1000, if zeroed > 0 { zeroing_us * 256 / zeroed } else { 0 });
     let (free, total, tables) = sys::mem_stats();
     let _ = write!(o, "frames: {} MiB free of {} MiB; page tables {} MiB\r\n", free * 4 / 1024, total * 4 / 1024, tables * 4 / 1024);
     drop(o);

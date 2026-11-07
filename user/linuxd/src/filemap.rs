@@ -106,7 +106,7 @@ pub fn flush_inode(ino: u64) -> Result<(), i64> {
     if let Some(file) = FILES.lock().iter().find(|f| f.ino == ino) { flush(file, None)?; }
     Ok(())
 }
-pub fn sync(mm: &Mm, address: u64, length: u64, flags: u64) -> Result<i64, i64> {
+pub fn sync(mm: &mut Mm, address: u64, length: u64, flags: u64) -> Result<i64, i64> {
     if !address.is_multiple_of(4096) || flags & !7 != 0 || flags & 5 == 5 { return Err(EINVAL); }
     if !mm.check(address, length) { return Err(ENOMEM); }
     let ids = mm.shared_ids(address, length);

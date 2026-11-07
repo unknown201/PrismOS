@@ -448,7 +448,7 @@ fn getpgid(st: &State, slot: usize, pid: i64) -> Result<i64, i64> {
 
 // --- execve -------------------------------------------------------------------------------------
 
-fn read_strv(t: &Task, mut at: u64) -> Result<Vec<String>, i64> {
+fn read_strv(t: &mut Task, mut at: u64) -> Result<Vec<String>, i64> {
     let mut out = Vec::new();
     if at == 0 {
         return Ok(out);

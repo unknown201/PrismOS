@@ -44,12 +44,32 @@ pub struct FrameObj {
     pool: Option<Arc<MemoryPool>>,
 }
 
+/// Pages zeroed for fresh frames, and the microseconds that took (diagnostics: in a VM the
+/// first touch of a guest page is a hypervisor fault, so zeroing is the kernel's main cost).
+pub static ZEROED_PAGES: AtomicU64 = AtomicU64::new(0);
+pub static ZEROING_US: AtomicU64 = AtomicU64::new(0);
+
 impl FrameObj {
     pub fn alloc(count: usize, align: usize) -> Option<Arc<Self>> {
         let phys = frame::alloc_frames(count, align)?;
-        // User-visible memory must never leak previous contents.
-        // SAFETY: freshly allocated, mapped through the physical window.
-        unsafe { core::ptr::write_bytes(phys_to_virt(phys).as_mut_ptr::<u8>(), 0, count * 4096) };
+        // User-visible memory must never leak previous contents. Zeroed in steps: between
+        // them this CPU answers the TLB flushes other CPUs wait for (interrupts are off in
+        // a syscall, and a large allocation in a VM takes milliseconds to touch).
+        let started = crate::arch::x86_64::tsc::uptime_us();
+        let base = phys_to_virt(phys).as_mut_ptr::<u8>();
+        const STEP: usize = 64;
+        let mut done = 0;
+        while done < count {
+            let n = (count - done).min(STEP);
+            // SAFETY: freshly allocated, mapped through the physical window.
+            unsafe { core::ptr::write_bytes(base.add(done * 4096), 0, n * 4096) };
+            done += n;
+            if done < count {
+                crate::cpu::flush_check();
+            }
+        }
+        ZEROED_PAGES.fetch_add(count as u64, Ordering::Relaxed);
+        ZEROING_US.fetch_add(crate::arch::x86_64::tsc::uptime_us().saturating_sub(started), Ordering::Relaxed);
         Some(Arc::new(FrameObj {
             phys,
             count,

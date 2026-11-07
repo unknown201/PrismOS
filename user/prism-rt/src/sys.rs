@@ -188,16 +188,19 @@ pub fn cpu_info(cpu: u32) -> Option<(u64, u64, u64)> {
     (ret >= 0).then_some((ret as u64, queued, busy))
 }
 
-/// (lock acquisitions that waited, all acquisitions, threads handed to idle CPUs).
-pub fn lock_stats() -> (u64, u64, u64) {
+/// (lock acquisitions that waited, all acquisitions, threads handed to idle CPUs,
+/// pages zeroed for fresh frames, microseconds spent zeroing them).
+pub fn lock_stats() -> (u64, u64, u64, u64, u64) {
     let ret: i64;
     let taken: u64;
     let stolen: u64;
+    let zeroed: u64;
+    let zeroing_us: u64;
     unsafe {
         asm!("syscall", inlateout("rax") Syscall::LockStats as u64 as i64 => ret,
-             out("rcx") _, out("r11") _, out("rdx") taken, out("rsi") stolen, options(nostack));
+             out("rcx") _, out("r11") _, out("rdx") taken, out("rsi") stolen, out("r8") zeroed, out("r9") zeroing_us, options(nostack));
     }
-    (ret.max(0) as u64, taken, stolen)
+    (ret.max(0) as u64, taken, stolen, zeroed, zeroing_us)
 }
 
 /// Physical memory: (free frames, total frames, frames holding page tables).

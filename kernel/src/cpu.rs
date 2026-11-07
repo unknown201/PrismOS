@@ -169,6 +169,8 @@ pub enum Msg {
 }
 
 static INBOX: [Once<Inbox<Msg>>; MAX_CPUS] = [const { Once::new() }; MAX_CPUS];
+/// Set while a CPU owes a look at its inbox for a kick already sent.
+static KICKED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
 /// Messages that had to follow a thread to another CPU (diagnostics: a storm of these
 /// is a thread bouncing between CPUs).
 pub static FORWARDED: AtomicU64 = AtomicU64::new(0);
@@ -192,7 +194,12 @@ pub fn post(cpu: u32, msg: Msg) {
         return;
     }
     inbox(cpu).push(msg);
-    kick(cpu);
+    // One interrupt per batch: a CPU that has not yet drained what it was kicked for is
+    // not kicked again (a burst of wake-ups for one CPU was an interrupt storm there,
+    // and the IPI vector outranks the timer and the devices).
+    if !KICKED[cpu as usize].swap(true, Ordering::AcqRel) {
+        kick(cpu);
+    }
 }
 
 /// Run `f` on the CPU that owns `t` (now, if that is this one).
@@ -207,6 +214,11 @@ pub fn on_thread(t: &Arc<Thread>, f: impl FnOnce(&Arc<Thread>) + Send + 'static)
 
 /// Take what other CPUs sent this one (on every kernel entry).
 pub fn drain() {
+    // Anything posted from here on earns a new kick. A locked exchange, not a store: on
+    // x86 a plain store may stay in this CPU's buffer while the pops below read the queue,
+    // and a poster that then sees the flag still set would skip its kick for a message
+    // those pops missed.
+    KICKED[current() as usize].swap(false, Ordering::AcqRel);
     let q = inbox(current());
     // SAFETY: this CPU is the inbox's only consumer, with interrupts off.
     while let Some(m) = unsafe { q.pop() } {
@@ -231,6 +243,36 @@ fn handle(msg: Msg) {
         Msg::Signal(n) => crate::ipc::notification_wake(&n),
     }
 }
+
+// --- what each CPU is doing (diagnostics) -------------------------------------------------
+
+/// Each CPU's last kernel entry: a vector (0x100 | v), a native syscall (0x200 | nr) or a
+/// foreign one (0x400 | nr), and the microsecond it happened. Read by another CPU that
+/// finds this one slow to answer (a shootdown).
+static ENTRY_KIND: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+static ENTRY_AT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+pub fn note_kernel_entry(kind: u64) {
+    let me = current() as usize;
+    ENTRY_KIND[me].store(kind, Ordering::Relaxed);
+    ENTRY_AT[me].store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
+}
+
+fn describe_entry(cpu: usize, now: u64) -> alloc::string::String {
+    let kind = ENTRY_KIND[cpu].load(Ordering::Relaxed);
+    let ago = now.saturating_sub(ENTRY_AT[cpu].load(Ordering::Relaxed));
+    let what = match kind {
+        0 => alloc::string::String::from("nothing yet"),
+        k if k & 0x100 != 0 => alloc::format!("vector {:#x}", k & 0xff),
+        k if k & 0x200 != 0 => alloc::format!("syscall {}", k & 0xff),
+        k => alloc::format!("linux syscall {}", k & 0x1ff),
+    };
+    alloc::format!("{what} entered {ago} us ago")
+}
+
+static SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+static SLOW_SHOOTDOWNS: AtomicU64 = AtomicU64::new(0);
+static LAST_SLOW_REPORT: AtomicU64 = AtomicU64::new(0);
 
 // --- TLB shootdown -------------------------------------------------------------------------
 
@@ -268,11 +310,30 @@ pub fn shootdown(l4: u64) {
             kick(c);
         }
     }
+    SHOOTDOWNS.fetch_add(1, Ordering::Relaxed);
+    let started = crate::arch::x86_64::tsc::uptime_us();
+    let mut reported = false;
     for c in 0..count() as usize {
         while waits[c] != 0 && FLUSH_DONE[c].load(Ordering::Acquire) < waits[c] {
             // Another CPU may be waiting for us the same way.
             flush_check();
             core::hint::spin_loop();
+            // A CPU that takes over 20 ms to flush is doing something long with interrupts
+            // off (or is not getting the kick): say what, once a second at most.
+            if !reported {
+                let now = crate::arch::x86_64::tsc::uptime_us();
+                if now.saturating_sub(started) > 20_000 {
+                    reported = true;
+                    let n = SLOW_SHOOTDOWNS.fetch_add(1, Ordering::Relaxed) + 1;
+                    let last = LAST_SLOW_REPORT.load(Ordering::Relaxed);
+                    if now.saturating_sub(last) > 1_000_000 {
+                        LAST_SLOW_REPORT.store(now, Ordering::Relaxed);
+                        crate::kprintln!(
+                            "shootdown: cpu {me} has waited {} ms for cpu {c} ({}; slow {n} of {} shootdowns)",
+                            now.saturating_sub(started) / 1000, describe_entry(c, now), SHOOTDOWNS.load(Ordering::Relaxed));
+                    }
+                }
+            }
         }
     }
 }

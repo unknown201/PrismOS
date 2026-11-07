@@ -248,7 +248,7 @@ pub fn readable(p: usize, end: usize) -> usize {
 
 /// The pair ends among the descriptors in an SCM_RIGHTS control message (others are
 /// ignored). Each is retained for the message.
-pub fn fds_from_cmsg(t: &Task, control: u64, controllen: u64) -> Vec<EndRef> {
+pub fn fds_from_cmsg(t: &mut Task, control: u64, controllen: u64) -> Vec<EndRef> {
     let mut out = Vec::new();
     let Ok(buf) = t.mm.slice(control, controllen) else { return out };
     let mut at = 0usize;
@@ -277,7 +277,7 @@ pub fn fds_from_cmsg(t: &Task, control: u64, controllen: u64) -> Vec<EndRef> {
 }
 
 /// Named sockets fail explicitly for unsupported descriptor kinds or control messages.
-pub fn validate_cmsg(t: &Task, control: u64, len: u64) -> Result<(), i64> {
+pub fn validate_cmsg(t: &mut Task, control: u64, len: u64) -> Result<(), i64> {
     let bytes = t.mm.slice(control, len)?;
     let mut at = 0;
     while at + 16 <= bytes.len() {

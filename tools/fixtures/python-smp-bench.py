@@ -216,9 +216,11 @@ def work_spawn(deadline):
 
 def work_bigfork(deadline):
     # A large parent (a Frigate-sized interpreter): how long does each fork take?
+    # 100 MiB per worker (Python's mmap is MAP_SHARED, so this memory is populated up
+    # front): eight workers fit a 2 GiB guest with room for their forks.
     import mmap
     keep = []
-    for _ in range(100):
+    for _ in range(25):
         m = mmap.mmap(-1, 4 << 20)
         for off in range(0, 4 << 20, 4096):
             m[off] = 1

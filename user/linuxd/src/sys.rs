@@ -97,7 +97,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_MPROTECT => ret(t.mm.protect(a[0], a[1], a[2] as u32).map(|_| 0)),
         SYS_MREMAP => ret(Err(ENOMEM)),
         SYS_MADVISE => ret(Ok(0)),
-        SYS_MSYNC => ret(crate::filemap::sync(&t.mm, a[0], a[1], a[2])),
+        SYS_MSYNC => ret(crate::filemap::sync(&mut t.mm, a[0], a[1], a[2])),
         SYS_GETPID => ret(Ok(t.pid as i64)),
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
         SYS_GETPPID => ret(Ok(t.ppid as i64)),
@@ -393,14 +393,19 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     if prot == 0 && flags & MAP_ANONYMOUS != 0 && flags & MAP_PRIVATE != 0 {
         return t.mm.reserve_anon(at, len).map(|v| v as i64);
     }
+    // Private anonymous memory is populated on first touch; shared memory, a populated
+    // mapping and a file's private copy get their frames now.
+    const MAP_POPULATE: u32 = 0x8000;
+    let lazy = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED == 0 && flags & MAP_POPULATE == 0;
+    let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else { m.map_anon(at, len, prot) };
     let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) {
         // Honour the hint when free.
-        match t.mm.map_anon(Some(addr), len, prot) {
+        match map(&mut t.mm, Some(addr)) {
             Ok(s) => s,
-            Err(_) => t.mm.map_anon(None, len, prot)?,
+            Err(_) => map(&mut t.mm, None)?,
         }
     } else {
-        t.mm.map_anon(at, len, prot)?
+        map(&mut t.mm, at)?
     };
     if flags & MAP_ANONYMOUS == 0 {
         // File mapping: copy the file contents in (private copy semantics).
@@ -490,11 +495,11 @@ fn sigtimedwait(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
 // --- interval timers ------------------------------------------------------------------------
 
 /// A `struct timeval *` that may be NULL (select's "wait forever").
-pub fn read_timeval_opt(t: &Task, addr: u64) -> Result<Option<u64>, i64> {
+pub fn read_timeval_opt(t: &mut Task, addr: u64) -> Result<Option<u64>, i64> {
     if addr == 0 { Ok(None) } else { read_timeval(t, addr).map(Some) }
 }
 
-fn read_timeval(t: &Task, addr: u64) -> Result<u64, i64> {
+fn read_timeval(t: &mut Task, addr: u64) -> Result<u64, i64> {
     let sec = t.mm.read_u64(addr)?;
     let usec = t.mm.read_u64(addr + 8)?;
     if (sec as i64) < 0 || usec >= 1_000_000 {
@@ -643,7 +648,7 @@ fn write_timespec(t: &mut Task, addr: u64, sec: u64, nsec: u64) -> R {
     Ok(0)
 }
 
-pub fn read_timespec(t: &Task, addr: u64) -> Result<u64, i64> {
+pub fn read_timespec(t: &mut Task, addr: u64) -> Result<u64, i64> {
     if addr == 0 {
         return Ok(0);
     }
@@ -833,7 +838,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             }
             let n = t.timerfds[i].expirations;
             if n == 0 {
-                return if f.flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
+                return if flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
             }
             t.timerfds[i].expirations = 0;
             let _ = t.mm.write_u64(buf, n);
@@ -862,7 +867,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             }
             let v = t.eventfds[e];
             if v == 0 {
-                return if f.flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
+                return if flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
             }
             t.eventfds[e] = 0;
             let _ = t.mm.write_u64(buf, v);
@@ -1025,7 +1030,7 @@ pub fn socket_result(t: &mut Task, ti: usize, r: R, flags: u64) -> Action {
 }
 
 /// The bytes of an iovec array.
-fn gather(t: &Task, iov: u64, n: u64) -> Result<Vec<u8>, i64> {
+fn gather(t: &mut Task, iov: u64, n: u64) -> Result<Vec<u8>, i64> {
     let mut data = Vec::new();
     for i in 0..n.min(1024) {
         let base = t.mm.read_u64(iov + i * 16)?;
@@ -1040,7 +1045,7 @@ fn pwrite(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     node_write(t, fd, &data, at)
 }
 
-fn iovecs(t: &Task, iov: u64, n: u64) -> Result<Vec<(u64, u64)>, i64> {
+fn iovecs(t: &mut Task, iov: u64, n: u64) -> Result<Vec<(u64, u64)>, i64> {
     let n = n.min(1024);
     let s = t.mm.slice(iov, n * 16)?;
     Ok((0..n as usize)
@@ -1669,10 +1674,10 @@ pub fn retry_file_lock(file: crate::file_locks::File, lock: crate::file_locks::L
 
 fn record_lock(t: &mut Task, fd: u64, cmd: u64, arg: u64) -> Action {
     use crate::file_locks::{Error, Lock, Range};
-    let prepare = || -> Result<_, i64> {
+    let mut prepare = || -> Result<_, i64> {
+        let data = t.mm.slice(arg, 32)?;
         let f = t.fd(fd)?;
         let file = lock_identity(t.pid, &f.kind).ok_or(EBADF)?;
-        let data = t.mm.slice(arg, 32)?;
         let kind = i16::from_le_bytes(data[0..2].try_into().unwrap());
         let whence = i16::from_le_bytes(data[2..4].try_into().unwrap());
         let start = i64::from_le_bytes(data[8..16].try_into().unwrap());
@@ -1865,8 +1870,9 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
 
 fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let (out_fd, in_fd, off_ptr, count) = (a[0], a[1], a[2], a[3]);
+    let off = if off_ptr != 0 { Some(t.mm.read_u64(off_ptr)?) } else { None };
     let f = t.fd(in_fd)?;
-    let pos = if off_ptr != 0 { t.mm.read_u64(off_ptr)? } else { f.pos };
+    let pos = off.unwrap_or(f.pos);
     if let (FdKind::Remote(ino, _), Ok(FdKind::Socket(_))) = (&f.kind, t.fd(out_fd).map(|o| &o.kind)) {
         let ino = *ino;
         let written = crate::net::sendfile_store(t, out_fd, ino, pos, count)?;

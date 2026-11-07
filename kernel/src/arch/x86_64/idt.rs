@@ -102,6 +102,7 @@ const EXCEPTION_NAMES: [&str; 32] = [
 /// Called from the assembly entry for every vector with interrupts disabled. Returns the
 /// frame to resume.
 pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
+    crate::cpu::note_kernel_entry(0x100 | (frame.vector as u64 & 0xff));
     crate::cpu::flush_check();
     crate::sched::note_entry(frame);
     let vector = frame.vector as u8;
