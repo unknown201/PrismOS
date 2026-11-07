@@ -908,13 +908,16 @@ fn recheck(t: &mut Task, now: u64, next: &mut u64) {
             t.threads[ti].wait = None;
             resume_thread(t, ti, v);
         } else if let Some(w) = &t.threads[ti].wait
-            && now.saturating_sub(t.threads[ti].parked_at) >= 120_000_000
-            && now.saturating_sub(t.threads[ti].reported_at) >= 120_000_000
+            && now.saturating_sub(t.threads[ti].parked_at) >= if ti == 0 { 10_000_000 } else { 120_000_000 }
+            && now.saturating_sub(t.threads[ti].reported_at) >= if ti == 0 { 30_000_000 } else { 120_000_000 }
         {
-            // A long wait is normal for a server; a line every two minutes names
-            // the syscall and its wait so a hang can be told from a quiet socket.
-            dprintln!("linuxd: {} pid {} tid {}: {} waiting {} s ({:?})", t.name, t.pid, t.threads[ti].tid,
-                linux::name(t.threads[ti].regs.nr()), now.saturating_sub(t.threads[ti].parked_at) / 1_000_000, w);
+            // A long wait is normal for a server; a line every two minutes (every thirty
+            // seconds for a process's main thread, after ten) names the syscall and its
+            // wait so a hang can be told from a quiet socket. A poll or read names what
+            // it waits on.
+            let what = waited_on(t, ti);
+            dprintln!("linuxd: {} pid {} tid {}: {} waiting {} s ({:?}){}", t.name, t.pid, t.threads[ti].tid,
+                linux::name(t.threads[ti].regs.nr()), now.saturating_sub(t.threads[ti].parked_at) / 1_000_000, w, what);
             t.threads[ti].reported_at = now;
         }
         ti += 1;
@@ -924,6 +927,48 @@ fn recheck(t: &mut Task, now: u64, next: &mut u64) {
     if t.threads.iter().any(|th| th.wait.is_some() && th.on_net) {
         wake::net_wait(t.kpid);
     }
+}
+
+/// What a parked poll or read waits on: " on fd N <kind>, ..." (diagnostics).
+fn waited_on(t: &Task, ti: usize) -> String {
+    let regs = t.threads[ti].regs;
+    let a = regs.args();
+    let kind = |fd: u64| -> String {
+        match t.fd(fd) {
+            Ok(f) => match &f.kind {
+                FdKind::Pipe(p, e) => alloc::format!("pipe {p}/{e}"),
+                FdKind::Local(p, e) => alloc::format!("socketpair {p}/{e}"),
+                FdKind::Socket(_) => String::from("socket"),
+                FdKind::Unix(_) => String::from("unix socket"),
+                FdKind::Console => String::from("console"),
+                FdKind::Remote(ino, _) => alloc::format!("file {ino}"),
+                FdKind::Node(_) => String::from("node"),
+                FdKind::EventFd(_) => String::from("eventfd"),
+                FdKind::Epoll(_) => String::from("epoll"),
+                _ => String::from("other"),
+            },
+            Err(_) => String::from("closed"),
+        }
+    };
+    let mut out = String::new();
+    match regs.nr() {
+        linux::SYS_POLL | linux::SYS_PPOLL => {
+            let n = a[1].min(8) as usize;
+            if let Ok(bytes) = t.mm.slice(a[0], (n * 8) as u64) {
+                for i in 0..n {
+                    let fd = i32::from_le_bytes(bytes[i * 8..i * 8 + 4].try_into().unwrap());
+                    if fd >= 0 {
+                        out.push_str(&alloc::format!("{} fd {} {}", if out.is_empty() { " on" } else { "," }, fd, kind(fd as u64)));
+                    }
+                }
+            }
+        }
+        linux::SYS_READ | linux::SYS_RECVFROM | linux::SYS_WRITE => {
+            out.push_str(&alloc::format!(" on fd {} {}", a[0], kind(a[0])));
+        }
+        _ => {}
+    }
+    out
 }
 
 /// One task's turn with the event thread: its timers, its parked threads, and (on a full
