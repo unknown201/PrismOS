@@ -795,7 +795,7 @@ fn route_internal(vifs: &mut [Vif], node: &mut Net, tunnel: Option<SocketHandle>
 
 /// A listening port whose readiness edges and accepts are traced on the console (a
 /// diagnostic for a server that stops answering).
-const TRACE_PORT: u16 = 5000;
+const TRACE_PORTS: [u16; 2] = [5000, 5001];
 
 /// Readiness notifications and cleanup for one TCP entry.
 fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>) {
@@ -811,7 +811,7 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     if now != c.last {
         c.last = now;
         if let Some(port) = c.listening_port
-            && port == TRACE_PORT
+            && TRACE_PORTS.contains(&port)
         {
             dprintln!("netd: listener :{port} pending {} subscriber {}", now.0, c.subscriber.is_some());
         }
@@ -1772,7 +1772,7 @@ fn serve(ep: CapSlot) -> ! {
                     let ready = tcp
                         .iter()
                         .position(|k| k.as_ref().is_some_and(|k| k.listener_of == Some(lidx) && acceptable(sockets.get::<tcp::Socket>(k.handle))));
-                    if port == TRACE_PORT {
+                    if TRACE_PORTS.contains(&port) {
                         let states: Vec<String> = tcp.iter().flatten().filter(|k| k.listener_of == Some(lidx)).map(|k| alloc::format!("{:?}", sockets.get::<tcp::Socket>(k.handle).state())).collect();
                         dprintln!("netd: accept on :{port} -> {:?}; backlog {}", ready, states.join(","));
                     }
