@@ -931,6 +931,36 @@ fn with_conn<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) ->
     Some(f(sockets.get_mut::<tcp::Socket>(c.handle)))
 }
 
+/// Like `with_conn`, for a receive or send: the connection's remembered readiness is
+/// refreshed as the caller leaves it, so the next change is an edge its subscriber is
+/// told about. (Before, `last` was refreshed only when netd polled: a reader that
+/// drained the buffer and parked just before more data came saw no edge and slept until
+/// its supervisor's safety pass, a second later, with the buffer full.)
+fn with_conn_mut<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> Option<R> {
+    let mut st = STACK.lock();
+    let Stack { node, vifs, .. } = &mut *st;
+    let Net { tcp, sockets, .. } = net_of(node, vifs, net)?;
+    let c = tcp.get_mut(h)?.as_mut()?;
+    let s = sockets.get_mut::<tcp::Socket>(c.handle);
+    let r = f(s);
+    if c.listening_port.is_none() {
+        c.last = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+    }
+    Some(r)
+}
+
+/// Like `with_udp`, for a receive: the remembered readiness is refreshed (see `with_conn_mut`).
+fn with_udp_mut<R>(net: u64, h: usize, f: impl FnOnce(&mut udp::Socket<'static>) -> R) -> Option<R> {
+    let mut st = STACK.lock();
+    let Stack { node, vifs, .. } = &mut *st;
+    let Net { udp, sockets, .. } = net_of(node, vifs, net)?;
+    let c = udp.get_mut(h)?.as_mut()?;
+    let s = sockets.get_mut::<udp::Socket>(c.handle);
+    let r = f(s);
+    c.last = s.can_recv();
+    Some(r)
+}
+
 /// Run `f` on UDP socket `h` of network `net` (None: no such socket).
 fn with_udp<R>(net: u64, h: usize, f: impl FnOnce(&mut udp::Socket<'static>) -> R) -> Option<R> {
     let mut st = STACK.lock();
@@ -1411,7 +1441,7 @@ fn serve(ep: CapSlot) -> ! {
                         let room = ((pages * 4096) as usize - off).min(max);
                         // SAFETY: pages writable pages mapped at va until unmapped below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, room) };
-                        let r = with_udp(my_net, h, |s| match s.recv() {
+                        let r = with_udp_mut(my_net, h, |s| match s.recv() {
                             Ok((data, meta)) => {
                                 let n = data.len().min(buf.len());
                                 buf[..n].copy_from_slice(&data[..n]);
@@ -1541,7 +1571,7 @@ fn serve(ep: CapSlot) -> ! {
             net::TCP_SEND => {
                 let h = msg.word(0) as usize;
                 let n = msg.bytes_at(1, &mut scratch);
-                let queued = with_conn(my_net, h, |s| s.send_slice(&scratch[..n]).unwrap_or(0));
+                let queued = with_conn_mut(my_net, h, |s| s.send_slice(&scratch[..n]).unwrap_or(0));
                 kick();
                 match queued {
                     Some(q) => ipc::Message::new(0).word(q as u64),
@@ -1552,7 +1582,7 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 // Never take more than the caller keeps: what it drops would be lost.
                 let want = if msg.len() >= 2 && msg.word(1) != 0 { (msg.word(1) as usize).min(net::MAX_BYTES) } else { net::MAX_BYTES };
-                let got = with_conn(my_net, h, |s| {
+                let got = with_conn_mut(my_net, h, |s| {
                     let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
                     (n, n == 0 && peer_finished(s))
                 });
@@ -1571,7 +1601,7 @@ fn serve(ep: CapSlot) -> ! {
                         let len = ((pages * 4096) as usize - off).min(max);
                         // SAFETY: pages writable pages mapped at va until unmapped below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
-                        let r = with_conn(my_net, h, |s| {
+                        let r = with_conn_mut(my_net, h, |s| {
                             let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
                             (n == 0 && peer_finished(s), n)
                         });
@@ -1601,7 +1631,7 @@ fn serve(ep: CapSlot) -> ! {
                     Some((va, pages)) if off + len <= (pages * 4096) as usize => {
                         // SAFETY: pages read-only pages mapped at va until unmapped below.
                         let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
-                        let queued = with_conn(my_net, h, |s| s.send_slice(data).unwrap_or(0));
+                        let queued = with_conn_mut(my_net, h, |s| s.send_slice(data).unwrap_or(0));
                         let _ = mem::unmap_from(0, va, pages);
                         kick();
                         match queued {

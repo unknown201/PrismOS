@@ -456,3 +456,13 @@ ffprobe child whose output the main thread reads) never returned and the start-u
 never reached the remaining cameras. netd now gives every connect a 30 s timeout (the
 timeout applies to data in flight only once a connection is up, so idle connections are
 untouched); the probe then fails like it does on Linux and Frigate moves on.
+
+With the connect timeout in place the three unreachable cameras cost about 40 s each
+and the start-up moved on, and the next thing it waited on was the probe of a reachable
+camera: its receive buffer sat full (131,072 bytes) while the reader slept. netd told a
+socket's subscriber about readiness changes only, and remembered the last readiness
+only when it polled; a reader that drained the buffer and parked just before more data
+arrived saw no edge and was woken by linuxd's one-second safety pass alone. Since the
+targeted wake-ups (SMP S5), that pass is all a socket reader gets without netd's
+signal, so camera streams crawled. netd now refreshes the remembered readiness as each
+receive or send leaves it, so the next change is an edge.
