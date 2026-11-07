@@ -38,8 +38,6 @@ const EAGAIN: i64 = -11;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const ETIMEDOUT: i64 = -110;
-/// linuxd's wall clock when the node has no RTC (`linux::EPOCH_BASE_S` there).
-const EPOCH_BASE_S: u64 = 1_793_404_800;
 
 struct Waiter {
     key: (u64, u64),
@@ -63,10 +61,9 @@ fn key_for(t: &Arc<Thread>, addr: u64, private: bool) -> Option<(u64, u64)> {
     Some((0, phys))
 }
 
-/// Microseconds of uptime at the Unix epoch, as linuxd computes its wall clock.
+/// Microseconds of uptime at the Unix epoch (one epoch for every clock answer).
 fn epoch_us() -> u64 {
-    let wall = crate::arch::x86_64::rtc::wall_ms();
-    if wall == 0 { EPOCH_BASE_S * 1_000_000 } else { (wall * 1000).saturating_sub(uptime_us()) }
+    crate::vclock::epoch_us()
 }
 
 /// Read a user word the thread has mapped (its tables are loaded).

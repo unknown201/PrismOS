@@ -13,6 +13,7 @@ mod boot;
 mod cap;
 mod foreign;
 mod futex;
+mod vclock;
 mod console;
 mod cpu;
 mod ipc;

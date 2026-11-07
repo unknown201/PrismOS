@@ -80,7 +80,7 @@ fn call_supervisor(t: &Arc<Thread>) -> Call {
 pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
     // futex wait and wake are the kernel's (a pending interrupt sends a wait on to the
     // supervisor, which delivers the signal).
-    if let Some(outcome) = crate::futex::on_syscall(t, frame) {
+    if let Some(outcome) = crate::futex::on_syscall(t, frame).or_else(|| crate::vclock::on_syscall(t, frame)) {
         if let ipc::Outcome::Done(v) = outcome {
             frame.rax = v;
         }
