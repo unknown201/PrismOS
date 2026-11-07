@@ -249,6 +249,9 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         trace,
         exporting: false,
         syscalls: 0,
+        faults: 0,
+        syscalls_reported: 0,
+        faults_reported: 0,
         priority,
         children: Vec::new(),
         zombies: Vec::new(),
@@ -629,6 +632,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     drop(st);
     let mut t = cell.lock();
     remote::act_as(t.owner);
+    t.faults += 1;
     // A write to a copy-on-write page (error code bit 1): give it a frame of its own
     // and run the instruction again.
     if vector == 14 {
@@ -1073,7 +1077,10 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
             let n = th.recent_n.min(8) as usize;
             (0..n).map(|k| linux::name(th.recent[(th.recent_n as usize + 8 - n + k) % 8] as u64)).collect()
         }).unwrap_or_default();
-        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), last, recent.join(","));
+        let (dsys, dfault) = (t.syscalls - t.syscalls_reported, t.faults - t.faults_reported);
+        t.syscalls_reported = t.syscalls;
+        t.faults_reported = t.faults;
+        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 120 s, main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
     }
     Some(next)
 }

@@ -200,6 +200,10 @@ pub struct Task {
     /// Being moved to another node (`migrate::export`): its parked threads stay parked.
     pub exporting: bool,
     pub syscalls: u64,
+    /// Page faults handled for it, and both counts at the last two-minute summary.
+    pub faults: u64,
+    pub syscalls_reported: u64,
+    pub faults_reported: u64,
     /// Scheduling priority of its threads (from the manifest).
     pub priority: u64,
     /// Live children and exited ones not yet collected.
