@@ -980,6 +980,9 @@ fn check_timers(t: &mut Task, now: u64, next: &mut u64) -> Option<u64> {
     term
 }
 
+/// How often linuxd prints its summary lines (per task, wake-ups, the event thread,
+/// store calls, long futex waits): short enough that a stall shows within a minute.
+const SUMMARY_US: u64 = 30_000_000;
 static LAST_SUMMARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Event thread passes in the summary period: full (count, total us, max us), then named.
 static PASSES: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
@@ -1109,11 +1112,11 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         let (dsys, dfault) = (t.syscalls - t.syscalls_reported, t.faults - t.faults_reported);
         t.syscalls_reported = t.syscalls;
         t.faults_reported = t.faults;
-        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 120 s, main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
+        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 30 s, main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
         // A busy process: which calls, how many failed and with what, on which descriptors.
         let hist = core::mem::take(&mut t.hist);
         let fds = core::mem::take(&mut t.hist_fds);
-        if dsys >= 10_000 {
+        if dsys >= 2_500 {
             let mut top: Vec<(u16, (u64, u64, i64))> = hist.into_iter().collect();
             top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
             let calls: Vec<String> = top.iter().take(6).map(|(nr, (n, e, last))| alloc::format!("{} {}{}", linux::name(*nr as u64), n, if *e > 0 { alloc::format!(" ({} failed, last {})", e, last) } else { String::new() })).collect();
@@ -1158,7 +1161,7 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         // wake-up nobody named is caught. Every two minutes one line per Linux process
         // says what it does with its time (a diagnostic for workloads that go quiet).
         let full = due.all || now >= full_at;
-        let summary = now.saturating_sub(LAST_SUMMARY.load(Ordering::Relaxed)) >= 120_000_000;
+        let summary = now.saturating_sub(LAST_SUMMARY.load(Ordering::Relaxed)) >= SUMMARY_US;
         let mut ended: Vec<(usize, u64, u64)> = Vec::new();
         let mut dead: Vec<(usize, u64)> = Vec::new();
         let mut any_task = false;
@@ -1207,17 +1210,17 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         if summary {
             LAST_SUMMARY.store(now, Ordering::Relaxed);
             let s: Vec<u64> = wake::STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: wake-ups in 120 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
+            dprintln!("linuxd: wake-ups in 30 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
-            dprintln!("linuxd: event thread in 120 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {})",
+            dprintln!("linuxd: event thread in 30 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {})",
                 p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed));
             // Threads blocked in a futex wait for over a minute (invisible here: the
             // kernel holds those waits), with what their word holds now.
-            let _ = prism_rt::thread::futex_report(60);
+            let _ = prism_rt::thread::futex_report(20);
             let store = prism_store::take_latency_report();
             if !store.is_empty() {
-                dprintln!("linuxd: store calls in 120 s: {store}");
+                dprintln!("linuxd: store calls in 30 s: {store}");
             }
         }
         if !ended.is_empty() || !dead.is_empty() {
