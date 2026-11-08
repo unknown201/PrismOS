@@ -801,11 +801,11 @@ fn serve(ep: CapSlot) -> ! {
                 match state::try_read_state() {
                     Some(st) => {
                         for cell in st.tasks.iter().flatten() {
-                            if cell.is_busy() {
+                            // Never wait for a cell while holding the table.
+                            let Some(t) = cell.try_lock() else {
                                 text.push_str(&alloc::format!("busy ? ? {} ? ? ? ?\n", cell.kpid));
                                 continue;
-                            }
-                            let t = cell.lock();
+                            };
                             // One line per task: name pid ppid kernel-pid threads fds pages syscalls.
                             text.push_str(&alloc::format!("{} {} {} {} {} {} {} {}\n", t.name.rsplit('/').next().unwrap_or("?"), t.pid, t.ppid, t.kpid, t.threads.len(), t.fds.iter().flatten().count(), t.mm.mapped_pages(), t.syscalls));
                         }
@@ -1006,6 +1006,11 @@ fn recheck(t: &mut Task, now: u64, next: &mut u64) {
     remote::act_as(t.owner);
     let mut ti = 0;
     while ti < t.threads.len() {
+        // A re-run that blocks is named by the slow-thread line.
+        if t.threads[ti].wait.is_some() {
+            wake::doing(t.threads[ti].regs.nr());
+            wake::phase("recheck");
+        }
         if let Some(v) = check_thread_next(t, ti, now, next) {
             t.threads[ti].wait = None;
             resume_thread(t, ti, v);
@@ -1179,13 +1184,20 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         let mut busy: Vec<u64> = Vec::new();
         let pass_started = sys::now_us();
         {
-            let st = read_state();
+            // The cells are taken from the table and the table let go before any task is
+            // attended: re-running a parked call can block (a store or netd request),
+            // and a reader held meanwhile stood every writer (fork, exit) and then every
+            // other reader still behind it, for as long as that call took.
+            let cells: Vec<(usize, alloc::sync::Arc<TaskCell>)> = {
+                let st = read_state();
+                (0..st.tasks.len()).filter_map(|slot| st.at(slot).map(|c| (slot, c))).collect()
+            };
             if full {
                 full_at = now + 1_000_000;
                 deadlines.clear();
             }
-            for slot in 0..st.tasks.len() {
-                let Some(cell) = st.tasks[slot].as_ref() else { continue };
+            for (slot, cell) in &cells {
+                let (slot, cell) = (*slot, cell.as_ref());
                 any_task = true;
                 let k = cell.kpid;
                 let wanted = full || due.tasks.contains(&k) || deadlines.get(&k).is_some_and(|&d| d <= now);
