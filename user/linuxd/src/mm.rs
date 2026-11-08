@@ -753,7 +753,8 @@ impl Mm {
     pub fn fork(&mut self, slot: usize, process: CapSlot) -> Result<Mm, i64> {
         let (vma_count, mapped) = (self.vmas.len(), self.mapped_pages());
         let failure = |stage: &str, v: &Vma, error: prism_abi::Error| {
-            prism_rt::dprintln!("linuxd: fork {stage}: {error:?}, region {:#x}..{:#x}, prot {}, {vma_count} VMAs, {mapped} mapped pages, pool {:?}", v.start, v.end, v.prot, mem::pool_remaining());
+            prism_rt::dprintln!("linuxd: fork {stage}: {error:?}, region {:#x}..{:#x} ({} pages at frame page {}, frame #{}), prot {}, shared {}, cow {}, {vma_count} VMAs, {mapped} mapped pages, pool {:?}",
+                v.start, v.end, (v.end - v.start) / PAGE_SIZE, v.frame_off, v.frame.as_ref().map_or(0, |f| f.1), v.prot, v.shared, v.cow, mem::pool_remaining());
             ENOMEM
         };
         let mut m = Mm::new(slot, process);

@@ -218,6 +218,21 @@ fn cat(o: &mut Out, t: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The last `kib` KiB of a file, from the first whole line (a log's latest entries: a
+/// whole log can be more than the console passes on).
+fn tail(o: &mut Out, t: &str, kib: usize) -> Result<(), String> {
+    let data = s().read_all(node(t)?).map_err(|e| e.msg)?;
+    let want = kib.clamp(1, 256) << 10;
+    let mut from = data.len().saturating_sub(want);
+    if from > 0 {
+        from += data[from..].iter().position(|&b| b == b'\n').map_or(0, |i| i + 1);
+    }
+    for line in String::from_utf8_lossy(&data[from..]).lines() {
+        let _ = write!(o, "{line}\r\n");
+    }
+    Ok(())
+}
+
 fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> {
     let st = s();
     // A line typed at a console cannot hold a new line: `\n` and `\t` stand for them.
@@ -282,6 +297,8 @@ fn main(_arg: u64) {
         }
         ["stat", t] => stat(&mut o, t),
         ["cat", t] => cat(&mut o, t),
+        ["tail", t] => tail(&mut o, t, 32),
+        ["tail", t, kib] => tail(&mut o, t, kib.parse().unwrap_or(32)),
         ["put", p, ..] => put(&mut o, p, text, false),
         ["append", p, ..] => put(&mut o, p, text, true),
         ["rm", t] => node(t).and_then(|id| st.delete(id).map_err(|e| e.msg)).map(|_| {

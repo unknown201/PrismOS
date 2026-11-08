@@ -228,6 +228,7 @@ impl AddressSpace {
         // `offset` comes straight from a syscall register: checked, or a wrapped sum would
         // pass the bound and name arbitrary physical memory.
         if offset.checked_add(count).is_none_or(|end| end > frame.count as u64) {
+            crate::kprintln!("map: pages {offset}..+{count} of a {}-page frame at {vaddr:#x}", frame.count);
             return Err(MapError::InvalidAddress);
         }
         let Some(phys_base) = offset.checked_mul(4096).and_then(|o| frame.phys.as_u64().checked_add(o)) else {
