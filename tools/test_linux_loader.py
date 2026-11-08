@@ -119,7 +119,7 @@ def main():
                     if options.inference:
                         cases.append(('run python-probe -S -B /inference.py', b'python-probe: upstream Frigate CPU TFLite inference OK'))
                 cases.append(('run python-probe', b'python-probe: glibc execve OK'))
-                cases.append(('run python-probe -S -B /shm.py', b'python-probe: multiprocessing queue OK'))
+                cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))

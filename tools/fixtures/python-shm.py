@@ -169,3 +169,37 @@ assert worker.exitcode == 0
 queue.close()
 queue.join_thread()
 print('python-probe: multiprocessing queue OK', flush=True)
+
+# An eventfd is one counter for every descriptor to it, in any process (ZeroMQ's mailbox
+# signal after a fork): a write in the child wakes a blocked read in the parent, and
+# epoll in the parent sees it.
+import select
+efd = os.eventfd(0)
+pid = os.fork()
+if pid == 0:
+    time.sleep(0.2)
+    os.eventfd_write(efd, 5)
+    os._exit(0)
+assert os.eventfd_read(efd) == 5
+os.waitpid(pid, 0)
+ep = select.epoll()
+ep.register(efd, select.EPOLLIN)
+pid = os.fork()
+if pid == 0:
+    os.eventfd_write(efd, 1)
+    os._exit(0)
+events = ep.poll(5)
+assert any(fd == efd and ev & select.EPOLLIN for fd, ev in events), events
+os.waitpid(pid, 0)
+assert os.eventfd_read(efd) == 1
+ep.close()
+sem = os.eventfd(3, os.EFD_SEMAPHORE | os.EFD_NONBLOCK)
+assert [os.eventfd_read(sem) for _ in range(3)] == [1, 1, 1]
+try:
+    os.eventfd_read(sem)
+    raise AssertionError('semaphore eventfd read past zero')
+except BlockingIOError:
+    pass
+os.close(sem)
+os.close(efd)
+print('python-probe: eventfd shared across fork OK', flush=True)

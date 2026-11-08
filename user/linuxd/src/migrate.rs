@@ -175,8 +175,10 @@ fn fd_kind(w: &mut W, k: &FdKind) {
             w.u64(*i as u64);
         }
         FdKind::EventFd(i) => {
+            // The counter's value travels; a counter shared by several descriptors
+            // arrives as one counter per descriptor.
             w.u64(5);
-            w.u64(*i as u64);
+            w.u64(crate::eventfd::value(*i));
         }
         FdKind::Remote(ino, _) => {
             w.u64(6);
@@ -431,10 +433,6 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         for tf in &t.timerfds {
             w.timer(tf, now);
         }
-        w.u64(t.eventfds.len() as u64);
-        for e in &t.eventfds {
-            w.u64(*e);
-        }
         w.u64(t.children.len() as u64);
         for (p, pg) in &t.children {
             w.u64(*p as u64);
@@ -652,10 +650,6 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             for _ in 0..r.n()? {
                 timerfds.push(r.timer(now)?);
             }
-            let mut eventfds = Vec::new();
-            for _ in 0..r.n()? {
-                eventfds.push(r.u64()?);
-            }
             let mut children = Vec::new();
             for _ in 0..r.n()? {
                 children.push((r.u64()? as u32, r.u64()? as u32));
@@ -705,7 +699,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                     2 => FdKind::Dir(r.n()?),
                     3 => FdKind::Socket(r.n()?),
                     4 => FdKind::Epoll(r.n()?),
-                    5 => FdKind::EventFd(r.n()?),
+                    5 => FdKind::EventFd(crate::eventfd::create(r.u64()?, false)),
                     6 => {
                         let ino = r.u64()?;
                         FdKind::Remote(ino, remote::Pin::new(ino))
@@ -793,7 +787,6 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 timerfds,
                 sockets: Vec::new(),
                 epolls,
-                eventfds,
                 trace,
                 exporting: false,
                 syscalls,

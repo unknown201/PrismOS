@@ -130,7 +130,7 @@ pub enum FdKind {
     /// A named AF_UNIX socket; dup and fork share its open socket description.
     Unix(Arc<crate::unix::Socket>),
     Epoll(usize),
-    /// eventfd(2): a counter (index into `Task::eventfds`).
+    /// eventfd(2): a counter shared by every descriptor to it (`eventfd.rs`).
     EventFd(usize),
     /// A file in the store: its node id, and the fd's pin on it (see `remote::Pin`).
     Remote(u64, crate::remote::Pin),
@@ -195,7 +195,6 @@ pub struct Task {
     pub timerfds: Vec<Timer>,
     pub sockets: Vec<Option<crate::net::Socket>>,
     pub epolls: Vec<Option<crate::net::Epoll>>,
-    pub eventfds: Vec<u64>,
     pub trace: bool,
     /// Being moved to another node (`migrate::export`): its parked threads stay parked.
     pub exporting: bool,
@@ -271,6 +270,7 @@ impl Task {
             match f.kind {
                 FdKind::Local(p, e) => crate::local::release(p, e),
                 FdKind::Pipe(p, e) => crate::pipe::release(p, e),
+                FdKind::EventFd(i) => crate::eventfd::release(i),
                 _ => {}
             }
         }
@@ -282,6 +282,7 @@ impl Task {
             match f.kind {
                 FdKind::Local(p, e) => crate::local::retain(p, e),
                 FdKind::Pipe(p, e) => crate::pipe::retain(p, e),
+                FdKind::EventFd(i) => crate::eventfd::retain(i),
                 _ => {}
             }
         }

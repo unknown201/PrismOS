@@ -341,10 +341,15 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
 }
 
 fn eventfd(t: &mut Task, initial: u64, flags: u32) -> R {
-    let e = t.eventfds.len();
-    t.eventfds.push(initial);
-    let fd = t.alloc_fd(FdKind::EventFd(e), flags & (O_NONBLOCK | O_CLOEXEC))?;
-    Ok(fd as i64)
+    const EFD_SEMAPHORE: u32 = 1;
+    let e = crate::eventfd::create(initial, flags & EFD_SEMAPHORE != 0);
+    match t.alloc_fd(FdKind::EventFd(e), flags & (O_NONBLOCK | O_CLOEXEC)) {
+        Ok(fd) => Ok(fd as i64),
+        Err(err) => {
+            crate::eventfd::release(e);
+            Err(err)
+        }
+    }
 }
 
 // --- memory ---------------------------------------------------------------------------------
@@ -880,13 +885,15 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             if len < 8 || !t.mm.check(buf, 8) {
                 return Action::Ret(-EINVAL);
             }
-            let v = t.eventfds[e];
-            if v == 0 {
-                return if flags & O_NONBLOCK != 0 { Action::Ret(-EAGAIN) } else { Action::Park(Wait::Socket { deadline: None }) };
+            match crate::eventfd::read(e) {
+                Ok(Some(v)) => {
+                    let _ = t.mm.write_u64(buf, v);
+                    Action::Ret(8)
+                }
+                Ok(None) if flags & O_NONBLOCK != 0 => Action::Ret(-EAGAIN),
+                Ok(None) => Action::Park(Wait::Socket { deadline: None }),
+                Err(err) => Action::Ret(-err),
             }
-            t.eventfds[e] = 0;
-            let _ = t.mm.write_u64(buf, v);
-            Action::Ret(8)
         }
         _ => {
             let out = match t.mm.output_slice(buf, len) {
@@ -990,9 +997,10 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             if data.len() < 8 {
                 return Err(EINVAL);
             }
-            t.eventfds[e] = t.eventfds[e].saturating_add(u64::from_le_bytes(data[..8].try_into().unwrap()));
-            crate::wake::kick_task(t.kpid);
-            Ok(8)
+            match crate::eventfd::write(e, u64::from_le_bytes(data[..8].try_into().unwrap()))? {
+                true => Ok(8),
+                false => Err(EAGAIN),
+            }
         }
         _ => Err(EBADF),
     }
@@ -1256,6 +1264,7 @@ pub fn close(t: &mut Task, fd: u64) -> R {
         FdKind::Socket(s) => crate::net::close_socket(t, s),
         FdKind::Local(p, e) => crate::local::release(p, e),
         FdKind::Pipe(p, e) => crate::pipe::release(p, e),
+        FdKind::EventFd(i) => crate::eventfd::release(i),
         _ => {}
     }
     // A closed descriptor leaves every epoll set it was in (as on Linux).
@@ -1784,6 +1793,7 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
         FdKind::Socket(s) => crate::net::socket_dup(t, s),
         FdKind::Local(p, e) => crate::local::retain(p, e),
         FdKind::Pipe(p, e) => crate::pipe::retain(p, e),
+        FdKind::EventFd(i) => crate::eventfd::retain(i),
         _ => {}
     }
     match to {

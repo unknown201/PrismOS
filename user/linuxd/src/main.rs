@@ -12,6 +12,7 @@
 extern crate alloc;
 
 mod bytes;
+mod eventfd;
 mod file_locks;
 mod filemap;
 mod gpu;
@@ -245,7 +246,6 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         timerfds: Vec::new(),
         sockets: Vec::new(),
         epolls: Vec::new(),
-        eventfds: Vec::new(),
         trace,
         exporting: false,
         syscalls: 0,

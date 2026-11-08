@@ -289,7 +289,6 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         timerfds: parent.timerfds.clone(),
         sockets: net::fork_sockets(&parent.sockets),
         epolls: parent.epolls.clone(),
-        eventfds: parent.eventfds.clone(),
         trace: parent.trace,
         exporting: false,
         syscalls: 0,
