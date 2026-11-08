@@ -647,6 +647,12 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     let mut t = cell.lock();
     remote::act_as(t.owner);
     t.faults += 1;
+    // A task faulting at a power-of-ten count says where (a fault answered "run again"
+    // that never stops is a CPU at 100 % and a program that goes nowhere).
+    let traced = t.faults.is_power_of_two() && t.faults >= 1024;
+    let note = |t: &Task, outcome: &str| if traced {
+        dprintln!("linuxd: {} pid {}: fault #{} vector {vector} code {code:#x} addr {addr:#x} rip {rip:#x}: {outcome}", t.name, t.pid, t.faults);
+    };
     // A write to a copy-on-write page (error code bit 1): give it a frame of its own
     // and run the instruction again.
     if vector == 14 {
@@ -655,14 +661,20 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         // present) gets its frames and the instruction runs again.
         if code & 1 == 0 {
             match t.mm.populate(addr, false) {
-                Ok(true) => return reply_for(&Action::Regs, &regs),
+                Ok(true) => {
+                    note(&t, "populated (or already populated): run again");
+                    return reply_for(&Action::Regs, &regs);
+                }
                 Ok(false) => {}
                 Err(e) => dprintln!("linuxd: {}: populating {addr:#x} failed: errno {e}", t.name),
             }
         }
         if write {
             match t.mm.break_cow(addr) {
-                Ok(true) => return reply_for(&Action::Regs, &regs),
+                Ok(true) => {
+                    note(&t, "copy-on-write broken: run again");
+                    return reply_for(&Action::Regs, &regs);
+                }
                 Ok(false) => {}
                 Err(e) => dprintln!("linuxd: {}: copy-on-write at {addr:#x} failed: errno {e}", t.name),
             }
@@ -671,6 +683,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         // fault and now (unmap then map): the mapping permits the access, so run the
         // instruction again.
         if t.mm.permits(addr, write) {
+            note(&t, "mapping permits it: run again");
             return reply_for(&Action::Regs, &regs);
         }
     }
