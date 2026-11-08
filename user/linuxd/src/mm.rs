@@ -147,6 +147,14 @@ fn rights_for(prot: u32) -> Rights {
     r
 }
 
+/// Unmap `pages` at `start` from a Linux process. A failure means the page tables and
+/// linuxd's record disagree (the kernel unmaps nothing unless every page is mapped): say so.
+fn unmap_process(process: CapSlot, start: u64, pages: u64, why: &str) {
+    if let Err(e) = mem::unmap_from(process, start, pages) {
+        prism_rt::dprintln!("linuxd: {why}: unmapping {pages} page(s) at {start:#x} failed: {e:?}");
+    }
+}
+
 pub fn page_up(v: u64) -> u64 {
     v.next_multiple_of(PAGE_SIZE)
 }
@@ -465,7 +473,7 @@ impl Mm {
             if v.start >= start && v.end <= end {
                 let pages = (v.end - v.start) / PAGE_SIZE;
                 if v.frame.is_some() {
-                    if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+                    if v.prot != 0 { unmap_process(self.process, v.start, pages, "munmap"); }
                     // The mirror is ours alone and never read once the range is gone.
                     let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
                 }
@@ -505,7 +513,7 @@ impl Mm {
             let pages = (v.end - v.start) / PAGE_SIZE;
             // Not populated yet: the new protection applies when a touch populates it.
             if let Some(frame) = &v.frame {
-                if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+                if v.prot != 0 { unmap_process(self.process, v.start, pages, "mprotect"); }
                 let rights = rights_for(if v.cow { prot & !PROT_WRITE } else { prot });
                 if prot != 0 && mem::map_into(self.process, frame.0, v.start, rights, v.frame_off, pages).is_err() {
                     // Leave a consistent inaccessible VMA if remapping fails.
@@ -704,7 +712,7 @@ impl Mm {
         let Some(frame) = frame else {
             // The last holder: no copy, just the write access the VMA's protection grants.
             if v.prot != 0 {
-                let _ = mem::unmap_from(process, start, pages);
+                unmap_process(process, start, pages, "copy-on-write (last holder)");
                 mem::map_into(process, old.0, start, rights_for(v.prot), v.frame_off, pages).map_err(|_| ENOMEM)?;
             }
             v.cow = false;
@@ -720,7 +728,7 @@ impl Mm {
         let _ = mem::unmap_from(0, mirror + start, pages);
         mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
         if v.prot != 0 {
-            let _ = mem::unmap_from(process, start, pages);
+            unmap_process(process, start, pages, "copy-on-write");
             mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
         }
         v.frame = Some(fr);
@@ -831,7 +839,7 @@ impl Mm {
         for v in self.vmas.drain(..) {
             if v.frame.is_none() { continue; }
             let pages = (v.end - v.start) / PAGE_SIZE;
-            if v.prot != 0 { let _ = mem::unmap_from(self.process, v.start, pages); }
+            if v.prot != 0 { unmap_process(self.process, v.start, pages, "execve"); }
             let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
         }
         // One shootdown for the whole mirror, and its frames go back now.

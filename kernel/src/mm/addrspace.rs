@@ -242,13 +242,30 @@ impl AddressSpace {
             let pf = PhysFrame::containing_address(PhysAddr::new(phys_base + i * 4096));
             // SAFETY: mapping user pages into a table we own; flags keep them user-only.
             let r = unsafe { table.map_to(page, pf, flags, &mut alloc) };
-            match r {
-                Ok(flush) => flush.flush(),
-                Err(MapToError::PageAlreadyMapped(_)) | Err(MapToError::ParentEntryHugePage) => {
-                    return Err(MapError::AlreadyMapped);
+            let err = match r {
+                Ok(flush) => {
+                    flush.flush();
+                    continue;
                 }
-                Err(MapToError::FrameAllocationFailed) => return Err(MapError::OutOfMemory),
+                Err(MapToError::PageAlreadyMapped(_)) | Err(MapToError::ParentEntryHugePage) => {
+                    use x86_64::structures::paging::mapper::TranslateResult;
+                    if let TranslateResult::Mapped { frame: old, flags: oflags, .. } = table.translate(page.start_address()) {
+                        crate::kprintln!("map: {:#x} is mapped already ({:#x} {:?}) while mapping {count} pages at {vaddr:#x}; nothing mapped",
+                            page.start_address().as_u64(), old.start_address().as_u64(), oflags);
+                    }
+                    MapError::AlreadyMapped
+                }
+                Err(MapToError::FrameAllocationFailed) => MapError::OutOfMemory,
+            };
+            // All or nothing: the pages mapped so far have no record to keep their frame
+            // alive (or to unmap them by), so they go again. The caller shoots down.
+            for j in 0..i {
+                let back = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + j * 4096));
+                if let Ok((_, flush)) = table.unmap(back) {
+                    flush.flush();
+                }
             }
+            return Err(err);
         }
         self.mappings.insert(vaddr, Mapping {
             vaddr,
