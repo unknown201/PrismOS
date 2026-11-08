@@ -629,6 +629,27 @@ impl Mm {
             && (!exec || v.prot & PROT_EXEC != 0))
     }
 
+    /// A fault the mapping permits keeps coming back at `addr`: what linuxd's record says
+    /// and what the page tables hold there, after which the page is mapped again from the
+    /// record (with write access only when the record grants it).
+    pub fn repair(&mut self, addr: u64) -> String {
+        let page = page_down(addr);
+        let Some(v) = self.vmas.iter().find(|v| v.start <= page && page < v.end) else { return String::from("no mapping there") };
+        let Some(fr) = v.frame.clone() else { return String::from("not populated") };
+        let index = v.frame_off + (page - v.start) / PAGE_SIZE;
+        let rights = rights_for(if v.cow { v.prot & !PROT_WRITE } else { v.prot });
+        let expected = mem::frame_info(fr.0).map(|(phys, _)| phys + index * PAGE_SIZE).unwrap_or(0);
+        let found = mem::query(self.process, page);
+        let what = alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders) page {index} = {expected:#x} {rights:?}; page tables {found:?}",
+            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1);
+        if v.prot == 0 {
+            return what;
+        }
+        let _ = mem::unmap_from(self.process, page, 1);
+        let again = mem::map_into(self.process, fr.0, page, rights, index, 1);
+        alloc::format!("{what}; mapped again: {again:?}")
+    }
+
     /// Any copy-on-write VMA left (its frames are shared with another address space)?
     pub fn has_cow(&self) -> bool { self.vmas.iter().any(|v| v.cow) }
 

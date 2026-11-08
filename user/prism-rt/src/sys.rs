@@ -58,6 +58,18 @@ pub fn syscall1_2(n: Syscall, a: u64) -> (i64, u64) {
     (ret, second)
 }
 
+/// Like `syscall2` but also returns the kernel's second result (rdx).
+#[inline(always)]
+pub fn syscall2_2(n: Syscall, a: u64, b: u64) -> (i64, u64) {
+    let ret: i64;
+    let second: u64;
+    unsafe {
+        asm!("syscall", inlateout("rax") n as u64 as i64 => ret, in("rdi") a, in("rsi") b,
+             out("rcx") _, out("r11") _, out("rdx") second, options(nostack));
+    }
+    (ret, second)
+}
+
 /// Like `syscall3` but also returns the kernel's second result (rdx).
 #[inline(always)]
 pub fn syscall3_2(n: Syscall, a: u64, b: u64, c: u64) -> (i64, u64) {

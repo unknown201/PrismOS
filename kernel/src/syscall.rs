@@ -360,6 +360,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             drop(gone);
             ok(0)
         }
+        Syscall::MemQuery => {
+            let target = target_process(cur, a)?;
+            let mut space = target.space.lock();
+            let phys = space.translate(b & !0xFFF).ok_or(Error::NotMapped)?;
+            let rights = space.rights_at(b & !0xFFF).ok_or(Error::NotMapped)?;
+            f.rdx = rights.bits() as u64;
+            ok(phys)
+        }
         Syscall::MemInfo => {
             let caps = proc_.caps.lock();
             let (frame, _) = caps.frame(a as u32, Rights::empty())?;

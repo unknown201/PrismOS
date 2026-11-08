@@ -80,6 +80,12 @@ pub fn unmap_lazy(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
     check(syscall4(Syscall::MemUnmap, process as u64, vaddr, count, 1)).map(|_| ())
 }
 
+/// What `process`'s page tables map at `vaddr`: (physical address, rights).
+pub fn query(process: CapSlot, vaddr: u64) -> Result<(u64, Rights)> {
+    let (r, rights) = syscall2_2(Syscall::MemQuery, process as u64, vaddr);
+    check(r).map(|phys| (phys, Rights::from_bits_truncate(rights as u32)))
+}
+
 /// (physical address, frame count) of a Frame/DeviceMemory capability.
 pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     let (r, count) = syscall1_2(Syscall::MemInfo, frame as u64);

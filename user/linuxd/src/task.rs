@@ -203,6 +203,10 @@ pub struct Task {
     pub faults: u64,
     pub syscalls_reported: u64,
     pub faults_reported: u64,
+    /// The last fault answered "run again" because the mapping permits it: (page, error
+    /// code, times in a row). One that keeps coming back means linuxd's record and the
+    /// page tables disagree.
+    pub last_fault: (u64, u64, u32),
     /// Syscalls finished since the last summary, by number: (calls, errors, last errno),
     /// and calls per (number, first argument) for the descriptor calls (diagnostics).
     pub hist: alloc::collections::BTreeMap<u16, (u64, u64, i64)>,

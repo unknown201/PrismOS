@@ -149,6 +149,10 @@ pub enum Syscall {
     KernelStats = 82,
     /// Print futex waits older than (seconds) on the kernel console; returns how many.
     FutexReport = 83,
+    /// What a process's page tables hold at an address (process, vaddr): the physical
+    /// address (rax) and the rights (rdx). A supervisor compares it with its own record
+    /// when a fault it answered "run again" comes back.
+    MemQuery = 84,
 
     // IPC
     /// () -> Endpoint cap
@@ -237,6 +241,7 @@ impl Syscall {
             81 => FutexWake,
             82 => KernelStats,
             83 => FutexReport,
+            84 => MemQuery,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

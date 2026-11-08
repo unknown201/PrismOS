@@ -252,6 +252,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         faults: 0,
         syscalls_reported: 0,
         faults_reported: 0,
+        last_fault: (0, 0, 0),
         hist: Default::default(),
         hist_fds: Default::default(),
         priority,
@@ -686,6 +687,16 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         // page mapped no-execute was answered "run again" for ever instead of SIGSEGV.
         if t.mm.permits(addr, write, code & 0x10 != 0) {
             note(&t, "mapping permits it: run again");
+            // The same fault again and again: the page tables do not hold what linuxd's
+            // record says (a CPU spun at 100 % on one such write for hours). Say what each
+            // holds and map the page again from the record.
+            let page = addr & !0xFFF;
+            t.last_fault = if t.last_fault.0 == page && t.last_fault.1 == code { (page, code, t.last_fault.2.saturating_add(1)) } else { (page, code, 1) };
+            let n = t.last_fault.2;
+            if n == 3 || (n > 3 && n.is_power_of_two()) {
+                let what = t.mm.repair(addr);
+                dprintln!("linuxd: {} pid {}: fault at {addr:#x} code {code:#x} rip {rip:#x} came back {n} times although the mapping permits it: {what}", t.name, t.pid);
+            }
             return reply_for(&Action::Regs, &regs);
         }
     }
