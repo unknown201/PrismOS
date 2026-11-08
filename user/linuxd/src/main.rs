@@ -682,7 +682,9 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         // Another thread's fault, fork or mprotect remapped this page between the
         // fault and now (unmap then map): the mapping permits the access, so run the
         // instruction again.
-        if t.mm.permits(addr, write) {
+        // An instruction fetch (error code bit 4) needs an executable mapping: one from a
+        // page mapped no-execute was answered "run again" for ever instead of SIGSEGV.
+        if t.mm.permits(addr, write, code & 0x10 != 0) {
             note(&t, "mapping permits it: run again");
             return reply_for(&Action::Regs, &regs);
         }

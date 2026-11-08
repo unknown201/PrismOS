@@ -621,9 +621,12 @@ impl Mm {
     /// Does the current mapping allow this access? True after another thread's fault or
     /// fork remapped the page between a thread's fault and its handling: the instruction
     /// just runs again.
-    pub fn permits(&self, addr: u64, write: bool) -> bool {
+    /// Does the mapping at `addr` allow this access (a write, an instruction fetch, else a
+    /// read) right now? Only then may a fault be answered by running the instruction again.
+    pub fn permits(&self, addr: u64, write: bool, exec: bool) -> bool {
         self.vmas.iter().any(|v| v.start <= addr && addr < v.end && v.frame.is_some() && v.prot & PROT_READ != 0
-            && (!write || (v.prot & PROT_WRITE != 0 && !v.cow)))
+            && (!write || (v.prot & PROT_WRITE != 0 && !v.cow))
+            && (!exec || v.prot & PROT_EXEC != 0))
     }
 
     /// Any copy-on-write VMA left (its frames are shared with another address space)?
