@@ -204,6 +204,10 @@ pub struct Task {
     pub faults: u64,
     pub syscalls_reported: u64,
     pub faults_reported: u64,
+    /// Syscalls finished since the last summary, by number: (calls, errors, last errno),
+    /// and calls per (number, first argument) for the descriptor calls (diagnostics).
+    pub hist: alloc::collections::BTreeMap<u16, (u64, u64, i64)>,
+    pub hist_fds: alloc::collections::BTreeMap<(u16, u64), u64>,
     /// Scheduling priority of its threads (from the manifest).
     pub priority: u64,
     /// Live children and exited ones not yet collected.

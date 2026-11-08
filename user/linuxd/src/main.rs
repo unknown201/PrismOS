@@ -252,6 +252,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         faults: 0,
         syscalls_reported: 0,
         faults_reported: 0,
+        hist: Default::default(),
+        hist_fds: Default::default(),
         priority,
         children: Vec::new(),
         zombies: Vec::new(),
@@ -567,6 +569,18 @@ fn after_settle(t: &mut Task) {
 /// Returns the action to reply with and, when the whole process ended, how (`finish`
 /// needs the table, which the caller takes).
 fn settle(t: &mut Task, index: u32, regs: &mut Regs, act: Action) -> (Action, Option<&'static str>) {
+    {
+        let nr = regs.nr() as u16;
+        let e = t.hist.entry(nr).or_insert((0, 0, 0));
+        e.0 += 1;
+        if let Action::Ret(v) = act && v < 0 {
+            e.1 += 1;
+            e.2 = v;
+        }
+        if matches!(nr as u64, linux::SYS_READ | linux::SYS_WRITE | linux::SYS_RECVFROM | linux::SYS_SENDTO | linux::SYS_POLL | linux::SYS_EPOLL_WAIT | linux::SYS_FUTEX) {
+            *t.hist_fds.entry((nr, regs.args()[0])).or_insert(0) += 1;
+        }
+    }
     // The thread may have left (a signal ended it).
     let Some(ti) = t.thread_by_index(index) else { return (Action::Kill, None) };
     let act = with_signals(t, ti, regs, act);
@@ -1081,6 +1095,32 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         t.syscalls_reported = t.syscalls;
         t.faults_reported = t.faults;
         dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 120 s, main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
+        // A busy process: which calls, how many failed and with what, on which descriptors.
+        let hist = core::mem::take(&mut t.hist);
+        let fds = core::mem::take(&mut t.hist_fds);
+        if dsys >= 10_000 {
+            let mut top: Vec<(u16, (u64, u64, i64))> = hist.into_iter().collect();
+            top.sort_by(|a, b| b.1.0.cmp(&a.1.0));
+            let calls: Vec<String> = top.iter().take(6).map(|(nr, (n, e, last))| alloc::format!("{} {}{}", linux::name(*nr as u64), n, if *e > 0 { alloc::format!(" ({} failed, last {})", e, last) } else { String::new() })).collect();
+            let mut by_fd: Vec<((u16, u64), u64)> = fds.into_iter().collect();
+            by_fd.sort_by(|a, b| b.1.cmp(&a.1));
+            let fdl: Vec<String> = by_fd.iter().take(4).map(|((nr, fd), n)| {
+                let kind = match t.fd(*fd).map(|f| &f.kind) {
+                    Ok(FdKind::Pipe(p, e)) => alloc::format!("pipe {p}/{e}"),
+                    Ok(FdKind::Local(p, e)) => alloc::format!("socketpair {p}/{e}"),
+                    Ok(FdKind::Socket(_)) => String::from("socket"),
+                    Ok(FdKind::Unix(_)) => String::from("unix socket"),
+                    Ok(FdKind::EventFd(_)) => String::from("eventfd"),
+                    Ok(FdKind::Epoll(_)) => String::from("epoll"),
+                    Ok(FdKind::Console) => String::from("console"),
+                    Ok(FdKind::Remote(..)) => String::from("file"),
+                    Ok(_) => String::from("other"),
+                    Err(_) => String::from("-"),
+                };
+                alloc::format!("{} {} ({kind}) x{n}", linux::name(*nr as u64), fd)
+            }).collect();
+            dprintln!("linuxd: {} pid {}: busiest calls {}; by descriptor {}", t.name, t.pid, calls.join(", "), fdl.join(", "));
+        }
     }
     Some(next)
 }

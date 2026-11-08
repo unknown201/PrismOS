@@ -800,6 +800,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 faults: 0,
                 syscalls_reported: syscalls,
                 faults_reported: 0,
+                hist: Default::default(),
+                hist_fds: Default::default(),
                 priority,
                 children,
                 zombies,

@@ -296,6 +296,8 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         faults: 0,
         syscalls_reported: 0,
         faults_reported: 0,
+        hist: Default::default(),
+        hist_fds: Default::default(),
         priority: parent.priority,
         children: Vec::new(),
         zombies: Vec::new(),
