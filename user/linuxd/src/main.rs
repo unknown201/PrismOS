@@ -1212,6 +1212,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             dprintln!("linuxd: event thread in 120 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {})",
                 p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed));
+            // Threads blocked in a futex wait for over a minute (invisible here: the
+            // kernel holds those waits), with what their word holds now.
+            let _ = prism_rt::thread::futex_report(60);
             let store = prism_store::take_latency_report();
             if !store.is_empty() {
                 dprintln!("linuxd: store calls in 120 s: {store}");

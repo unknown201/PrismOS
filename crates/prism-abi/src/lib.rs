@@ -147,6 +147,8 @@ pub enum Syscall {
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
     KernelStats = 82,
+    /// Print futex waits older than (seconds) on the kernel console; returns how many.
+    FutexReport = 83,
 
     // IPC
     /// () -> Endpoint cap
@@ -234,6 +236,7 @@ impl Syscall {
             80 => MemStats,
             81 => FutexWake,
             82 => KernelStats,
+            83 => FutexReport,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

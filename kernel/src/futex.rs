@@ -44,6 +44,11 @@ struct Waiter {
     bitset: u32,
     thread: Arc<Thread>,
     deadline: Option<u64>,
+    /// The user address and the value it was expected to hold, and when the wait began
+    /// (for `report`).
+    addr: u64,
+    val: u32,
+    since: u64,
 }
 
 static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
@@ -164,7 +169,7 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
                     t.set_state(ThreadState::Running);
                     return done(EAGAIN);
                 }
-                w.push(Waiter { key, bitset, thread: t.clone(), deadline });
+                w.push(Waiter { key, bitset, thread: t.clone(), deadline, addr, val, since: now });
             }
             STATS[0].fetch_add(1, Ordering::Relaxed);
             Some(Outcome::Blocked)
@@ -210,6 +215,39 @@ pub fn wake(key: (u64, u64), max: u32, bitset: u32) -> u64 {
         sched::complete(th, 0, 0);
     }
     woken.len() as u64
+}
+
+/// Print the waits older than `min_age_us` (at most 24): who waits, where, for what, and
+/// what the word holds now. A word no longer holding the value its waiter expected,
+/// with nobody woken, is a lost wake-up. From a syscall (never an interrupt): it takes
+/// address-space locks. Returns how many waits are that old.
+pub fn report(min_age_us: u64) -> u64 {
+    let now = uptime_us();
+    let old: Vec<((u64, u64), u64, u32, u64, Arc<Thread>, u32)> = {
+        let w = WAITERS.lock();
+        w.iter().filter(|x| now.saturating_sub(x.since) >= min_age_us)
+            .map(|x| (x.key, x.addr, x.val, x.since, x.thread.clone(), x.bitset)).collect()
+    };
+    for (key, addr, val, since, thread, bitset) in old.iter().take(24) {
+        let word = if key.0 == 0 {
+            Some(key.1)
+        } else {
+            thread.process.as_ref().and_then(|p| p.space.lock().translate(*addr))
+        };
+        // SAFETY: a physical address the waiter's tables map, read through the window.
+        let cur = word.map(|phys| unsafe { core::ptr::read_volatile(crate::mm::paging::phys_to_virt(x86_64::PhysAddr::new(phys)).as_ptr::<u32>()) });
+        let pname = thread.process.as_ref().map(|p| p.name.lock().clone()).unwrap_or_default();
+        let pid = thread.process.as_ref().map(|p| p.pid).unwrap_or(0);
+        crate::kprintln!(
+            "futex: {} (kernel pid {}) thread {} waits {} s on {:#x} ({}{}) expecting {:#x}, word now {}{}",
+            pname, pid, thread.index, now.saturating_sub(*since) / 1_000_000, addr,
+            if key.0 == 0 { "shared" } else { "private" },
+            if *bitset != u32::MAX { alloc::format!(", bitset {bitset:#x}") } else { alloc::string::String::new() },
+            val,
+            cur.map(|c| alloc::format!("{c:#x}")).unwrap_or_else(|| alloc::string::String::from("unmapped")),
+            if cur.is_some_and(|c| c != *val) { " (CHANGED: a wake-up was lost)" } else { "" });
+    }
+    old.len() as u64
 }
 
 /// The supervisor woke the waiters of a word in `process` (a thread's clear_child_tid at

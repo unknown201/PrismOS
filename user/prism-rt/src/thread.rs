@@ -58,6 +58,11 @@ pub fn foreign_interrupt(thread: CapSlot) -> Result<()> {
     check(syscall1(Syscall::ForeignInterrupt, thread as u64)).map(|_| ())
 }
 
+/// Print futex waits older than `min_age_s` seconds on the kernel console.
+pub fn futex_report(min_age_s: u64) -> u64 {
+    check(syscall1(Syscall::FutexReport, min_age_s)).unwrap_or(0)
+}
+
 /// Wake up to `max` futex waiters of the word at `addr` in `process` (the kernel
 /// holds foreign threads' futex waits). Returns how many.
 pub fn futex_wake(process: CapSlot, addr: u64, max: u32) -> Result<u64> {

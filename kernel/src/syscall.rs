@@ -196,6 +196,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.r9 = crate::obj::ZEROING_US.load(core::sync::atomic::Ordering::Relaxed);
             ok(waited)
         }
+        Syscall::FutexReport => ok(crate::futex::report(a.saturating_mul(1_000_000))),
         Syscall::KernelStats => {
             let s = &crate::futex::STATS;
             f.rdx = s[1].load(core::sync::atomic::Ordering::Relaxed);
