@@ -325,16 +325,20 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
     // from the graveyard): that is the slow part, and it held every other process's
     // syscalls for seconds.
     wake::phase("finish: children and parent");
-    let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.at(i).is_some_and(|c| c.lock().ppid == pid)).collect();
+    // Under the table's write lock: children and parent are found from their cells' pids
+    // without locking each task (one busy in a long call held every Linux syscall behind
+    // this scan, at every exit of one of Frigate's many ffmpeg children).
+    let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.at(i).is_some_and(|c| c.ppid.load(core::sync::atomic::Ordering::Acquire) == pid)).collect();
     for cs in child_slots {
         if how == "killed" {
             finish(st, cs, "killed");
         } else if let Some(c) = st.at(cs) {
+            c.ppid.store(1, core::sync::atomic::Ordering::Release);
             c.lock().ppid = 1;
         }
     }
     let status = if exit_signal != 0 { exit_signal } else { (exit_code & 0xff) << 8 };
-    let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.lock().pid == ppid)) else {
+    let Some(ps) = st.tasks.iter().position(|p| p.as_ref().is_some_and(|p| p.pid == ppid)) else {
         state::bury(cell, slot);
         return;
     };

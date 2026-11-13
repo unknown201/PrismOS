@@ -204,6 +204,9 @@ pub struct TaskCell {
     /// waiting for a task that is busy in a call).
     pub pid: u32,
     pub owner: u64,
+    /// Its parent's pid, mirrored from the task (it changes only when the parent ends and
+    /// it is handed to pid 1), so a parent's end finds its children without locking each.
+    pub ppid: core::sync::atomic::AtomicU32,
     busy: AtomicBool,
     waiters: Waiters,
     task: UnsafeCell<Task>,
@@ -215,7 +218,7 @@ unsafe impl Send for TaskCell {}
 
 impl TaskCell {
     pub fn new(task: Task) -> TaskCell {
-        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
+        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
     }
 
     /// The task, for its one holder at a time.
