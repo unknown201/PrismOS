@@ -94,6 +94,47 @@ else:
     client.close()
     assert got, 'a new connection was never accepted after clients gave up while connecting'
     backlog.close()
+    # A stream read back byte for byte with reads of mixed sizes (tiny ones go through
+    # linuxd's read-ahead, large ones through the bulk frame), as FFmpeg's RTSP reader does:
+    # any byte repeated, lost or moved shows as a mismatch at its offset (Frigate's camera
+    # streams turned to 'No frames received' and h264 errors while bytes kept arriving).
+    def pattern(n):
+        return bytes(((i * 2654435761) >> 13) & 0xFF for i in range(n))
+    total = 3 << 20
+    want = pattern(total)
+    stream_port = port + 2
+    srv = socket.socket()
+    srv.bind(('127.0.0.1', stream_port))
+    srv.listen(1)
+    def send_stream():
+        c, _ = srv.accept()
+        sizes = [1, 333, 1460, 4096, 70000, 9000, 17]
+        at, k = 0, 0
+        while at < total:
+            n = min(sizes[k % len(sizes)], total - at)
+            c.sendall(want[at:at + n])
+            at += n
+            k += 1
+        c.close()
+    sender = threading.Thread(target=send_stream, daemon=True)
+    sender.start()
+    rx = socket.create_connection(('127.0.0.1', stream_port), timeout=20)
+    got = bytearray()
+    reads = [1, 4, 1023, 1, 100000, 7, 1024, 4096, 12, 65536, 1, 2000]
+    k = 0
+    while len(got) < total:
+        chunk = rx.recv(reads[k % len(reads)])
+        k += 1
+        if not chunk:
+            break
+        got += chunk
+    rx.close()
+    sender.join(20)
+    srv.close()
+    assert len(got) == total, f'stream ended at {len(got)} of {total} bytes'
+    if bytes(got) != want:
+        bad = next(i for i in range(total) if got[i] != want[i])
+        raise AssertionError(f'stream byte {bad} differs (read {k} times)')
     print('python-probe: localhost TCP exchange OK ' + (sys.argv[1] if len(sys.argv) > 1 else ''), flush=True)
     if len(sys.argv) > 1:
         time.sleep(60) # Keep each listener alive while the other workload binds.
