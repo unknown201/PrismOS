@@ -318,6 +318,12 @@ pub fn flush_check() {
 pub fn shootdown(l4: u64) {
     let me = current();
     core::sync::atomic::fence(Ordering::SeqCst);
+    // This CPU too, when it runs that space (linuxd's own mirror): an earlier lazy unmap
+    // on another CPU invalidated the page there only, and the frames freed after this
+    // call must not stay reachable from here.
+    if ACTIVE_CR3[me as usize].load(Ordering::SeqCst) == l4 {
+        x86_64::instructions::tlb::flush_all();
+    }
     let mut waits: [u64; MAX_CPUS] = [0; MAX_CPUS];
     for c in 0..count() {
         if c != me && ACTIVE_CR3[c as usize].load(Ordering::SeqCst) == l4 {

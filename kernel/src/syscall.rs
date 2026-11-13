@@ -328,7 +328,8 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if mapped.is_err() {
                 // A map that failed half way took its pages back: other CPUs may have
                 // cached them meanwhile.
-                crate::cpu::shootdown(target.space.lock().l4().as_u64());
+                let l4 = target.space.lock().l4().as_u64();
+                crate::cpu::shootdown(l4);
             }
             mapped?;
             ok(0)
