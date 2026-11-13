@@ -141,6 +141,27 @@ pub fn init_bsp() {
     KERNEL_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     BSP_CR0.store(Cr0::read_raw(), Ordering::Relaxed);
     BSP_CR4.store(Cr4::read_raw(), Ordering::Relaxed);
+    let (cr4, before) = limit_xsave();
+    crate::kprintln!("cpu: CR4 {cr4:#x} (OSXSAVE {}), XCR0 {before:#x} -> {:#x}", cr4 >> 18 & 1, if cr4 & 1 << 18 != 0 { 3 } else { 0 });
+}
+
+/// Threads' FPU state is saved with fxsave (x87 and SSE): the firmware may leave XSAVE on
+/// with AVX state enabled (OVMF under KVM with the host's CPU model does), and Linux
+/// programs then use AVX (glibc's memcpy and strlen, numpy, ffmpeg) whose upper halves
+/// another thread overwrites on any switch. With XCR0 at x87+SSE they see no AVX.
+/// Returns (CR4, XCR0 as found).
+pub fn limit_xsave() -> (u64, u64) {
+    let cr4 = Cr4::read_raw();
+    if cr4 & 1 << 18 == 0 {
+        return (cr4, 0);
+    }
+    let (lo, hi): (u32, u32);
+    // SAFETY: CR4.OSXSAVE is set, so XGETBV/XSETBV are defined; x87|SSE is always valid.
+    unsafe {
+        core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nomem, nostack));
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") 3u32, in("edx") 0u32, options(nomem, nostack));
+    }
+    (cr4, (hi as u64) << 32 | lo as u64)
 }
 
 /// Start every other CPU the MADT lists. Returns the number of CPUs online.
@@ -247,6 +268,7 @@ extern "C" fn ap_entry(cpu: u64) -> ! {
         core::arch::asm!("mov cr4, {}", in(reg) BSP_CR4.load(Ordering::Relaxed));
         core::arch::asm!("mov cr0, {}", in(reg) BSP_CR0.load(Ordering::Relaxed));
     }
+    let _ = limit_xsave();
     let tss = super::gdt::init_ap();
     super::percpu::init_ap(cpu as u32, tss);
     let off = super::tsc::sync_ap(cpu as u32);
