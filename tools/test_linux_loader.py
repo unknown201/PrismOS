@@ -7,14 +7,54 @@ import argparse
 from pathlib import Path
 import shutil
 import socket
+import struct
 import subprocess
 import tarfile
+import threading
 import time
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
 SERIAL = 14655
+
+
+STREAM_PORT = 15999
+STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
+
+
+def serve_stream(port):
+    """Offset-stamped 4 KiB blocks for /stream.py (python-stream.py): the first half as
+    fast as the guest takes them, the rest paced like a camera (about 1 MiB/s)."""
+    table = bytes(range(256)) * 32
+
+    def block(n):
+        r = n % 256
+        return struct.pack('<Q', n * 4096) + (table[r:] + table[:r])[:4088]
+
+    def one(conn):
+        with conn:
+            total = struct.unpack('<Q', conn.recv(8, socket.MSG_WAITALL))[0]
+            # Keep-alives from the reader: drained and dropped, until the reader closes.
+            drained = threading.Thread(target=lambda: [None for _ in iter(lambda: conn.recv(4096), b'')], daemon=True)
+            drained.start()
+            blocks = total // 4096
+            for n in range(blocks):
+                conn.sendall(block(n))
+                if n >= blocks // 2 and n % 16 == 15:
+                    time.sleep(0.06)
+            # A FIN, then wait for the reader's: closing with keep-alives unread would
+            # send a reset, which discards whatever is still on its way.
+            conn.shutdown(socket.SHUT_WR)
+            drained.join(120)
+
+    def accept():
+        with socket.create_server(('127.0.0.1', port)) as server:
+            while True:
+                conn, _ = server.accept()
+                threading.Thread(target=one, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
 
 
 def main():
@@ -122,6 +162,8 @@ def main():
                 cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /forkchurn.py', b'python-probe: fork while threads churn memory OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
+                serve_stream(STREAM_PORT)
+                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
@@ -144,7 +186,8 @@ def main():
                 assert cases, 'no matching test cases'
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
-                data = until(expect, 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                # The external stream takes about 3 s per MiB under QEMU.
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
                 if command == 'run frigate-live-check':
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')
