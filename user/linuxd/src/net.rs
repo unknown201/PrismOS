@@ -132,6 +132,18 @@ static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), alloc::collections::VecDeq
 /// Reads smaller than this fetch a whole netd message ahead.
 const AHEAD_READ: u64 = 1024;
 
+/// A new connection under (endpoint slot, handle): nothing read ahead under that key
+/// belongs to it. Both numbers are reused (a capability slot freed by a closed socket,
+/// a handle netd gave out before), and a read finishing after its socket was closed could
+/// leave bytes there: a new RTSP session then began with the old one's ("Invalid data
+/// found when processing input" from Frigate's ffmpeg on every reconnect).
+fn fresh_connection(ep: CapSlot, h: u64) {
+    if RX_AHEAD.lock().remove(&(ep, h)).is_some_and(|q| !q.is_empty()) {
+        prism_rt::dprintln!("linuxd: stale read-ahead dropped for a new connection (handle {h})");
+    }
+    HANDLE_REFS.lock().remove(&(ep, h));
+}
+
 fn ahead_len(ep: CapSlot, h: u64) -> usize {
     RX_AHEAD.lock().get(&(ep, h)).map_or(0, |q| q.len())
 }
@@ -826,6 +838,7 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
                 if flags & SOCK_CLOEXEC != 0 {
                     fl |= O_CLOEXEC;
                 }
+                fresh_connection(cep, ch);
                 let nfd = new_socket(t, Socket::stream(SockState::Connected(ch), cep), fl)?;
                 write_sockaddr(t, addr, lenp, rip, rport)?;
                 Ok(Some(nfd))
@@ -879,6 +892,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
             }
             let h = r.word(0);
             let hep = handle_ep(t);
+            fresh_connection(hep, h);
             let s = t.sockets[si].as_mut().ok_or(EBADF)?;
             s.state = SockState::Connected(h);
             s.ep = hep;
