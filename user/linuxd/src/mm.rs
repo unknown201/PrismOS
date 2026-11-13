@@ -915,6 +915,7 @@ impl Mm {
         // end covers them all (one per mapping made fork 30 ms for a Python process).
         let mut downgraded = false;
         let mut forked = Vec::new();
+        let copied: Result<(), i64> = 'copy: {
         for v in self.vmas.iter_mut() {
             let len = v.end - v.start;
             let pages = len / PAGE_SIZE;
@@ -924,10 +925,10 @@ impl Mm {
                 continue;
             };
             if v.shared {
-                mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("shared mirror", v, e))?;
+                match mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("shared mirror", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
                 if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot), v.frame_off, pages) {
                     let _ = mem::unmap_from(0, m.mirror + v.start, pages);
-                    return Err(failure("shared child", v, e));
+                    break 'copy Err(failure("shared child", v, e));
                 }
                 m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false, last: ("new", seq()) });
                 continue;
@@ -937,24 +938,27 @@ impl Mm {
             // Python's multiprocessing forks a large process many times; copying every
             // page up front ran a Frigate node out of memory.
             if !v.cow && v.prot & PROT_WRITE != 0 {
-                mem::protect(parent, v.start, pages, rights_for(v.prot & !PROT_WRITE), true).map_err(|e| failure("parent read-only", v, e))?;
+                match mem::protect(parent, v.start, pages, rights_for(v.prot & !PROT_WRITE), true).map_err(|e| failure("parent read-only", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
                 downgraded = true;
                 forked.push((v.start, pages));
             }
             v.cow = true;
             v.last = ("fork (parent)", seq());
-            mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e))?;
+            match mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
             if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages) {
                 let _ = mem::unmap_from(0, m.mirror + v.start, pages);
-                return Err(failure("child", v, e));
+                break 'copy Err(failure("child", v, e));
             }
             m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true, last: ("new", seq()) });
         }
+            Ok(())
+        };
         if downgraded {
             crate::wake::phase("fork: flushing the parent's TLBs");
             let _ = mem::flush(parent);
         }
         for (at, pages) in forked { self.note("fork read-only", at, pages, 0, 0); }
+        copied?;
         Ok(m)
     }
 

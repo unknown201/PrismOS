@@ -694,7 +694,10 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
             // when they disagree the program cannot go on correctly (its memory is not what
             // linuxd thinks), so it gets the fault's signal instead of running on.
             let page = addr & !0xFFF;
-            t.last_fault = if t.last_fault.0 == page && t.last_fault.1 == code { (page, code, t.last_fault.2.saturating_add(1)) } else { (page, code, 1) };
+            // Per thread: sibling threads (and one spurious fault per CPU after a fork)
+            // must not add up to a count that looks like a loop.
+            let key = code | (index as u64) << 32;
+            t.last_fault = if t.last_fault.0 == page && t.last_fault.1 == key { (page, key, t.last_fault.2.saturating_add(1)) } else { (page, key, 1) };
             let n = t.last_fault.2;
             if n == 3 || (n > 3 && n.is_power_of_two()) {
                 let (what, differs) = t.mm.audit(addr);
