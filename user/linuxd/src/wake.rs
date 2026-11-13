@@ -47,7 +47,8 @@ fn phase_of(i: usize) -> &'static str {
     unsafe { core::str::from_utf8_unchecked(core::slice::from_raw_parts(ptr, len)) }
 }
 /// Set when the task a thread handles was kicked by that thread's own work.
-static SELF_KICK: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
+/// What the task this thread handles kicked in itself (keys; see `kick_task_key`).
+static SELF_KICK: [Mutex<Vec<u64>>; MAX_THREADS] = [const { Mutex::new(Vec::new()) }; MAX_THREADS];
 /// Tasks named for the event thread.
 /// Tasks to look at, with what changed for them (`KEY_ANY`: anything; see `kick_task_key`).
 static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
@@ -85,7 +86,7 @@ pub fn enter(kpid: u64) {
     SINCE[i].store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
     DOING[i].store(u64::MAX, Ordering::Relaxed);
     PHASE[i].store(0, Ordering::Relaxed);
-    SELF_KICK[i].store(false, Ordering::Relaxed);
+    SELF_KICK[i].lock().clear();
 }
 
 /// One line per thread of ours that is handling a task: "thread i: task K for N ms".
@@ -120,7 +121,7 @@ pub fn where_are_we_over(now: u64, min_us: u64) -> alloc::string::String {
 pub fn leave() {
     let i = me();
     CURRENT[i].store(0, Ordering::Relaxed);
-    SELF_KICK[i].store(false, Ordering::Relaxed);
+    SELF_KICK[i].lock().clear();
 }
 
 /// The task this thread handles (0 outside a request).
@@ -144,7 +145,16 @@ pub fn kick_task_key(kpid: u64, key: u64) {
     }
     if kpid == current() {
         STATS[0].fetch_add(1, Ordering::Relaxed);
-        SELF_KICK[me()].store(true, Ordering::Relaxed);
+        let mut k = SELF_KICK[me()].lock();
+        if !k.contains(&key) {
+            // Many objects at once: anything.
+            if k.len() >= 16 {
+                k.clear();
+                k.push(KEY_ANY);
+            } else if !k.contains(&KEY_ANY) {
+                k.push(key);
+            }
+        }
         return;
     }
     STATS[1].fetch_add(1, Ordering::Relaxed);
@@ -171,8 +181,9 @@ pub fn kick_all() {
 }
 
 /// Was the task this thread handles kicked by its own work? (Cleared.)
-pub fn take_self() -> bool {
-    SELF_KICK[me()].swap(false, Ordering::Relaxed)
+pub fn take_self() -> Option<Vec<u64>> {
+    let keys = core::mem::take(&mut *SELF_KICK[me()].lock());
+    (!keys.is_empty()).then_some(keys)
 }
 
 /// Task `kpid` has a wait that ends at `deadline` (microseconds of uptime).

@@ -602,10 +602,14 @@ fn after_settle(t: &mut Task) {
         return;
     }
     let mut rounds = 0;
-    while wake::take_self() && rounds < 4 {
+    while rounds < 4 && let Some(keys) = wake::take_self() {
         rounds += 1;
         let mut next = u64::MAX;
-        recheck(t, sys::now_us(), &mut next);
+        // Only the threads waiting on what this call changed (a pipe or eventfd between
+        // two threads of the task): every parked thread was re-checked here, by the serve
+        // thread, after each such call.
+        let keys = (!keys.contains(&wake::KEY_ANY)).then_some(keys);
+        recheck_keys(t, sys::now_us(), &mut next, keys.as_deref(), false);
         if next != u64::MAX {
             wake::note_deadline(t.kpid, next);
         }
@@ -1080,6 +1084,8 @@ static ATTEND_MAX_TASK: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 /// Threads resumed by a full pass that no targeted wake-up had re-checked (with their wait
 /// not timed out): each names a missing notification source. Reported in the summary.
 static FULL_PASS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The first few of them since the last summary: task, syscall, keys.
+static FULL_PASS_WHO: spin::Mutex<Vec<String>> = spin::Mutex::new(Vec::new());
 /// Parked threads a targeted pass skipped and ones it re-checked (30 s, summary).
 static TARGETED: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
 
@@ -1095,10 +1101,6 @@ fn wait_deadline(w: &Wait) -> Option<u64> {
 /// Re-check the parked threads of `t`. `keys`: what changed (None: anything, a full pass
 /// or a deadline); a thread whose wait involves none of them, and whose deadline has not
 /// come, is left alone.
-fn recheck(t: &mut Task, now: u64, next: &mut u64) {
-    recheck_keys(t, now, next, None, false);
-}
-
 fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
     let mut ti = 0;
@@ -1123,8 +1125,12 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
             wake::phase("recheck");
         }
         if let Some(v) = check_thread_next(t, ti, now, next) {
-            if full && !timed_out && net::wait_keys(t, ti).is_some_and(|k| !k.is_empty()) {
+            if full && !timed_out && let Some(k) = net::wait_keys(t, ti) && !k.is_empty() {
                 FULL_PASS_WAKES.fetch_add(1, Ordering::Relaxed);
+                let mut who = FULL_PASS_WHO.lock();
+                if who.len() < 6 {
+                    who.push(alloc::format!("{} pid {} {} keys {:x?}", t.name.rsplit('/').next().unwrap_or(""), t.pid, linux::name(t.threads[ti].regs.nr()), k));
+                }
             }
             t.threads[ti].wait = None;
             resume_thread(t, ti, v);
@@ -1224,14 +1230,18 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, key
     }
     let mut rounds = 0;
     let recheck_started = sys::now_us();
+    let mut own: Option<Vec<u64>> = None;
     loop {
-        // The first round only for what changed; a round after the task's own work kicked
-        // it looks at everything.
-        recheck_keys(&mut t, now, &mut next, if rounds == 0 { keys } else { None }, full);
+        // The first round for what changed; a round after the task's own work kicked it,
+        // for what that work changed.
+        let round_keys = if rounds == 0 { keys } else { own.as_deref() };
+        recheck_keys(&mut t, now, &mut next, round_keys, full);
         rounds += 1;
-        if !wake::take_self() || rounds >= 4 {
+        let Some(more) = wake::take_self() else { break };
+        if rounds >= 4 {
             break;
         }
+        own = (!more.contains(&wake::KEY_ANY)).then_some(more);
     }
     t.attend_us += sys::now_us().saturating_sub(recheck_started);
     wake::leave();
@@ -1342,7 +1352,17 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 }
                 // Only what changed, unless this is a full pass, a deadline came or anything
                 // may have changed.
-                let keys = due.keys.get(&k).filter(|v| !full && !deadline_due && !v.contains(&wake::KEY_ANY)).map(|v| v.as_slice());
+                // A deadline alone: only the threads whose deadline came (an empty key set).
+                let keys: Option<&[u64]> = if full {
+                    None
+                } else {
+                    match due.keys.get(&k) {
+                        Some(v) if v.contains(&wake::KEY_ANY) => None,
+                        Some(v) => Some(v.as_slice()),
+                        None if deadline_due => Some(&[]),
+                        None => None,
+                    }
+                };
                 let attend_started = sys::now_us();
                 let attended = attend(cell, slot, now, full, summary, keys, &mut ended, &mut dead);
                 PASS_LOCK[2].fetch_add(sys::now_us().saturating_sub(attend_started), Ordering::Relaxed);
@@ -1380,6 +1400,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass",
                 TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed));
+            let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
+            if !who.is_empty() {
+                dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));
+            }
             dprintln!("linuxd: event thread in 30 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {}); {} ms waiting for the table ({} ms max), {} ms attending",
                 p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed),
                 l[0] / 1000, l[1] / 1000, l[2] / 1000);
