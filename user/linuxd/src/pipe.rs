@@ -87,7 +87,7 @@ pub fn release(p: usize, end: usize) {
         pipes[p] = None;
     }
     drop(pipes);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pipe(p));
 }
 
 /// Append as much of `data` as fits. `Ok(None)`: the pipe is full (the caller parks or
@@ -108,7 +108,7 @@ pub fn write(p: usize, data: &[u8]) -> Result<Option<usize>, i64> {
     pipe.buf.extend(&data[..n]);
     let w = pipe.waiters.wake();
     drop(pipes);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pipe(p));
     Ok(Some(n))
 }
 
@@ -129,7 +129,7 @@ pub fn read(p: usize, out: &mut [u8]) -> Result<Option<usize>, i64> {
     }
     let w = pipe.waiters.wake();
     drop(pipes);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pipe(p));
     Ok(Some(n))
 }
 

@@ -1077,16 +1077,55 @@ static ATTEND_MAX_TASK: core::sync::atomic::AtomicU64 = core::sync::atomic::Atom
 
 /// Can any of task `t`'s parked threads go on? Resume those that can; `next` collects
 /// the earliest deadline among the rest.
+/// Threads resumed by a full pass that no targeted wake-up had re-checked (with their wait
+/// not timed out): each names a missing notification source. Reported in the summary.
+static FULL_PASS_WAKES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Parked threads a targeted pass skipped and ones it re-checked (30 s, summary).
+static TARGETED: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The deadline of a parked thread's wait, if it has one.
+fn wait_deadline(w: &Wait) -> Option<u64> {
+    match w {
+        Wait::Sleep(d) => Some(*d),
+        Wait::Futex { deadline, .. } | Wait::Socket { deadline } | Wait::Epoll { deadline } | Wait::Poll { deadline } | Wait::Sigset { deadline, .. } => *deadline,
+        _ => None,
+    }
+}
+
+/// Re-check the parked threads of `t`. `keys`: what changed (None: anything, a full pass
+/// or a deadline); a thread whose wait involves none of them, and whose deadline has not
+/// come, is left alone.
 fn recheck(t: &mut Task, now: u64, next: &mut u64) {
+    recheck_keys(t, now, next, None, false);
+}
+
+fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
     let mut ti = 0;
     while ti < t.threads.len() {
+        if let (Some(keys), Some(w)) = (keys, &t.threads[ti].wait) {
+            let deadline = wait_deadline(w);
+            let due = deadline.is_some_and(|d| d <= now);
+            if !due && let Some(wk) = net::wait_keys(t, ti) && !wk.iter().any(|k| keys.contains(k)) {
+                if let Some(d) = deadline {
+                    *next = (*next).min(d);
+                }
+                TARGETED[0].fetch_add(1, Ordering::Relaxed);
+                ti += 1;
+                continue;
+            }
+            TARGETED[1].fetch_add(1, Ordering::Relaxed);
+        }
+        let timed_out = t.threads[ti].wait.as_ref().and_then(wait_deadline).is_some_and(|d| d <= now);
         // A re-run that blocks is named by the slow-thread line.
         if t.threads[ti].wait.is_some() {
             wake::doing(t.threads[ti].regs.nr());
             wake::phase("recheck");
         }
         if let Some(v) = check_thread_next(t, ti, now, next) {
+            if full && !timed_out && net::wait_keys(t, ti).is_some_and(|k| !k.is_empty()) {
+                FULL_PASS_WAKES.fetch_add(1, Ordering::Relaxed);
+            }
             t.threads[ti].wait = None;
             resume_thread(t, ti, v);
         } else if let Some(w) = &t.threads[ti].wait
@@ -1166,7 +1205,7 @@ fn waited_on(t: &Task, ti: usize) -> String {
 /// pass) whether its kernel process is still there. Returns the task's next deadline.
 /// One task's turn with the event thread: its next deadline, or None when its cell was
 /// busy (a handler has it and rechecks it when done; the event thread tries again soon).
-fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, ended: &mut Vec<(usize, u64, u64)>, dead: &mut Vec<(usize, u64)>) -> Option<u64> {
+fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, keys: Option<&[u64]>, ended: &mut Vec<(usize, u64, u64)>, dead: &mut Vec<(usize, u64)>) -> Option<u64> {
     let mut next = u64::MAX;
     let mut t = cell.try_lock()?;
     // On its way to another node: nothing here wakes it.
@@ -1186,7 +1225,9 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
     let mut rounds = 0;
     let recheck_started = sys::now_us();
     loop {
-        recheck(&mut t, now, &mut next);
+        // The first round only for what changed; a round after the task's own work kicked
+        // it looks at everything.
+        recheck_keys(&mut t, now, &mut next, if rounds == 0 { keys } else { None }, full);
         rounds += 1;
         if !wake::take_self() || rounds >= 4 {
             break;
@@ -1294,12 +1335,16 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 let (slot, cell) = (*slot, cell.as_ref());
                 any_task = true;
                 let k = cell.kpid;
-                let wanted = full || due.tasks.contains(&k) || deadlines.get(&k).is_some_and(|&d| d <= now);
+                let deadline_due = deadlines.get(&k).is_some_and(|&d| d <= now);
+                let wanted = full || due.tasks.contains(&k) || deadline_due;
                 if !wanted {
                     continue;
                 }
+                // Only what changed, unless this is a full pass, a deadline came or anything
+                // may have changed.
+                let keys = due.keys.get(&k).filter(|v| !full && !deadline_due && !v.contains(&wake::KEY_ANY)).map(|v| v.as_slice());
                 let attend_started = sys::now_us();
-                let attended = attend(cell, slot, now, full, summary, &mut ended, &mut dead);
+                let attended = attend(cell, slot, now, full, summary, keys, &mut ended, &mut dead);
                 PASS_LOCK[2].fetch_add(sys::now_us().saturating_sub(attend_started), Ordering::Relaxed);
                 let Some(next) = attended else {
                     // A handler has the task: it rechecks it when done; try again soon all
@@ -1333,6 +1378,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass",
+                TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed));
             dprintln!("linuxd: event thread in 30 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {}); {} ms waiting for the table ({} ms max), {} ms attending",
                 p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed),
                 l[0] / 1000, l[1] / 1000, l[2] / 1000);

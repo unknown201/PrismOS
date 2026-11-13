@@ -135,7 +135,7 @@ pub fn release(p: usize, end: usize) {
             pairs[p] = None;
         }
         drop(pairs);
-        crate::wake::kick_tasks(w);
+        crate::wake::kick_tasks_key(w, crate::wake::key_pair(p));
         for (fp, fe) in discarded { release(fp, fe); }
         return;
     }
@@ -164,7 +164,7 @@ pub fn write(p: usize, end: usize, data: &[u8], fds: Vec<EndRef>) -> Result<i64,
     peer.queue.push_back(Msg { data: data[..n].to_vec(), fds });
     let w = pair.waiters.wake();
     drop(pairs);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pair(p));
     Ok(n as i64)
 }
 
@@ -200,7 +200,7 @@ pub fn read_flags(p: usize, end: usize, out: &mut [u8], peek: bool) -> Result<Op
     }
     let w = pair.waiters.wake();
     drop(pairs);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pair(p));
     Ok(Some((n, fds)))
 }
 
@@ -226,7 +226,7 @@ pub fn ready(p: usize, end: usize) -> u32 {
 
 pub fn set_buffers(p: usize, end: usize, send: usize, recv: usize) {
     let w = if let Some(Some(pair)) = PAIRS.lock().get_mut(p) { pair.ends[end].send_limit = send; pair.ends[end].recv_limit = recv; pair.waiters.wake() } else { Vec::new() };
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pair(p));
 }
 
 pub fn shutdown(p: usize, end: usize, how: u64) -> Result<i64, i64> {
@@ -242,7 +242,7 @@ pub fn shutdown(p: usize, end: usize, how: u64) -> Result<i64, i64> {
     let w = pairs.get_mut(p).and_then(|p| p.as_mut()).map(|p| p.waiters.wake()).unwrap_or_default();
     drop(pairs);
     for (fp, fe) in discarded { release(fp, fe); }
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_pair(p));
     Ok(0)
 }
 

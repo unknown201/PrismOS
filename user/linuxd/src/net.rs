@@ -272,6 +272,67 @@ impl Epoll {
     pub fn len(&self) -> usize { self.items.len() }
 }
 
+/// The wake-up key of what descriptor `fd` refers to, or None when no targeted wake-up
+/// names it (the thread is then re-checked on every pass, as before).
+fn fd_key(t: &Task, fd: u64) -> Option<u64> {
+    match &t.fd(fd).ok()?.kind {
+        FdKind::Pipe(p, _) => Some(crate::wake::key_pipe(*p)),
+        FdKind::Local(p, _) => Some(crate::wake::key_pair(*p)),
+        FdKind::Unix(socket) => socket.end().ok().map(|(p, _)| crate::wake::key_pair(p)),
+        FdKind::EventFd(e) => Some(crate::wake::key_eventfd(*e)),
+        FdKind::Socket(_) => Some(crate::wake::KEY_NET),
+        _ => None,
+    }
+}
+
+/// The wake-up keys a parked poll, epoll_wait or socket/pipe read or write waits on; None
+/// when they cannot be told (always re-checked). Deadlines are handled apart.
+pub fn wait_keys(t: &Task, ti: usize) -> Option<Vec<u64>> {
+    let th = t.threads.get(ti)?;
+    let w = th.wait.as_ref()?;
+    if let crate::task::Wait::Sleep(_) = w {
+        return Some(Vec::new());
+    }
+    if !matches!(w, crate::task::Wait::Socket { .. } | crate::task::Wait::Poll { .. } | crate::task::Wait::Epoll { .. }) {
+        return None;
+    }
+    let a = th.regs.args();
+    match th.regs.nr() {
+        SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_RECVFROM | SYS_SENDTO | SYS_RECVMSG | SYS_SENDMSG
+        | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT => fd_key(t, a[0]).map(|k| alloc::vec![k]),
+        SYS_POLL | SYS_PPOLL => {
+            let n = a[1].min(256);
+            let s = t.mm.peek(a[0], n * 8).ok()?;
+            let mut keys = Vec::new();
+            for i in 0..n as usize {
+                let fd = i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().ok()?);
+                if fd < 0 {
+                    continue;
+                }
+                let k = fd_key(t, fd as u64)?;
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            Some(keys)
+        }
+        SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT => {
+            let FdKind::Epoll(ei) = t.fd(a[0]).ok()?.kind else { return None };
+            let ep = t.epolls.get(ei)?.as_ref()?;
+            let mut keys = Vec::new();
+            for item in &ep.items {
+                // A nested epoll set (or anything without a key): no targeting.
+                let k = fd_key(t, item.fd)?;
+                if !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+            Some(keys)
+        }
+        _ => None,
+    }
+}
+
 pub fn init() {
     if let Ok(r) = ipc::Message::new(net::INFO).call(NETD)
         && r.label() == 0

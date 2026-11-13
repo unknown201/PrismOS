@@ -49,7 +49,19 @@ fn phase_of(i: usize) -> &'static str {
 /// Set when the task a thread handles was kicked by that thread's own work.
 static SELF_KICK: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
 /// Tasks named for the event thread.
-static PENDING: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Tasks to look at, with what changed for them (`KEY_ANY`: anything; see `kick_task_key`).
+static PENDING: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
+
+/// What changed, for a targeted re-check: only a parked thread whose wait involves the
+/// object (or whose wait cannot be classified) is looked at again. Every pass re-checked
+/// every parked thread of the task: 30 threads x 100 epoll items in Frigate's main process
+/// for each event (8-12 s of the event thread's 30 s, soak 63).
+pub const KEY_ANY: u64 = u64::MAX;
+/// Any socket's readiness (netd's signal names no connection).
+pub const KEY_NET: u64 = 4 << 60;
+pub fn key_pipe(id: usize) -> u64 { 1 << 60 | id as u64 }
+pub fn key_pair(id: usize) -> u64 { 2 << 60 | id as u64 }
+pub fn key_eventfd(id: usize) -> u64 { 3 << 60 | id as u64 }
 /// Every task (a kick without a target).
 static ALL: AtomicBool = AtomicBool::new(false);
 /// Deadlines noted since the event thread last looked, and the one it is armed for.
@@ -122,6 +134,11 @@ fn signal() {
 
 /// Something task `kpid` may be waiting for changed.
 pub fn kick_task(kpid: u64) {
+    kick_task_key(kpid, KEY_ANY);
+}
+
+/// Object `key` changed and task `kpid` may wait on it.
+pub fn kick_task_key(kpid: u64, key: u64) {
     if kpid == 0 {
         return;
     }
@@ -133,16 +150,16 @@ pub fn kick_task(kpid: u64) {
     STATS[1].fetch_add(1, Ordering::Relaxed);
     {
         let mut p = PENDING.lock();
-        if !p.contains(&kpid) {
-            p.push(kpid);
+        if !p.contains(&(kpid, key)) {
+            p.push((kpid, key));
         }
     }
     signal();
 }
 
-pub fn kick_tasks(list: Vec<u64>) {
+pub fn kick_tasks_key(list: Vec<u64>, key: u64) {
     for k in list {
-        kick_task(k);
+        kick_task_key(k, key);
     }
 }
 
@@ -181,20 +198,31 @@ pub fn net_wait(kpid: u64) {
 pub struct Due {
     pub all: bool,
     pub tasks: Vec<u64>,
+    /// What changed for each task named (contains `KEY_ANY` when anything may have).
+    pub keys: alloc::collections::BTreeMap<u64, Vec<u64>>,
     pub deadlines: Vec<(u64, u64)>,
 }
 
 pub fn take(bits: u64) -> Due {
-    let mut tasks = core::mem::take(&mut *PENDING.lock());
+    let mut pending = core::mem::take(&mut *PENDING.lock());
     if bits & crate::BIT_NET != 0 {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         for k in core::mem::take(&mut *NET.lock()) {
-            if !tasks.contains(&k) {
-                tasks.push(k);
-            }
+            pending.push((k, KEY_NET));
         }
     }
-    Due { all: ALL.swap(false, Ordering::AcqRel), tasks, deadlines: core::mem::take(&mut *DEADLINES.lock()) }
+    let mut tasks = Vec::new();
+    let mut keys: alloc::collections::BTreeMap<u64, Vec<u64>> = alloc::collections::BTreeMap::new();
+    for (k, key) in pending {
+        if !tasks.contains(&k) {
+            tasks.push(k);
+        }
+        let e = keys.entry(k).or_default();
+        if !e.contains(&key) {
+            e.push(key);
+        }
+    }
+    Due { all: ALL.swap(false, Ordering::AcqRel), tasks, keys, deadlines: core::mem::take(&mut *DEADLINES.lock()) }
 }
 
 /// Deadlines noted since the last `take` (merged before the event thread arms its timer,
@@ -208,8 +236,8 @@ pub fn pending_deadlines() -> Vec<(u64, u64)> {
 pub fn requeue(kpids: &[u64]) {
     let mut p = PENDING.lock();
     for &k in kpids {
-        if !p.contains(&k) {
-            p.push(k);
+        if !p.contains(&(k, KEY_ANY)) {
+            p.push((k, KEY_ANY));
         }
     }
 }

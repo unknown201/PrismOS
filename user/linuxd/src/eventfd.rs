@@ -74,7 +74,7 @@ pub fn read(i: usize) -> Result<Option<u64>, i64> {
     // A writer waiting for room may go on.
     let w = c.waiters.wake();
     drop(cs);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_eventfd(i));
     Ok(Some(v))
 }
 
@@ -93,7 +93,7 @@ pub fn write(i: usize, add: u64) -> Result<bool, i64> {
     c.value += add;
     let w = c.waiters.wake();
     drop(cs);
-    crate::wake::kick_tasks(w);
+    crate::wake::kick_tasks_key(w, crate::wake::key_eventfd(i));
     Ok(true)
 }
 
