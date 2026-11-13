@@ -40,8 +40,16 @@ pub fn handles(nr: u64, flags: u64) -> bool {
     // execve, wait4 and the forks touch their own task only (the store round trips of an
     // exec, or the page tables of a fork of a large process, held every other process's
     // syscalls for seconds): they take the task lock. A new thread needs the table.
+    // A new thread needs only its own task (it was taken here with the whole table, and
+    // waited for its task's lock while holding it: every other syscall and the event
+    // thread stood still behind a sibling's slow call, 47 s at worst in soak 51).
+    let _ = flags;
     matches!(nr, SYS_KILL | SYS_TGKILL | SYS_TKILL | SYS_SETPGID | SYS_GETPGID)
-        || (nr == SYS_CLONE && flags & CLONE_VM != 0 && flags & CLONE_THREAD != 0)
+}
+
+/// clone(CLONE_VM | CLONE_THREAD): a new thread in the caller's task (under its lock).
+pub fn is_thread_clone(nr: u64, flags: u64) -> bool {
+    nr == SYS_CLONE && flags & CLONE_VM != 0 && flags & CLONE_THREAD != 0
 }
 
 fn ret(r: Result<i64, i64>) -> Action {
@@ -58,7 +66,6 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
     // Each arm locks the caller's cell for as long as it needs it, never across a call
     // that may lock other cells (a kill's targets include the caller itself).
     let act = match nr {
-        SYS_CLONE if a[0] & CLONE_VM != 0 && a[0] & CLONE_THREAD != 0 => ret(clone_thread(st, slot, ti, regs, a)),
         SYS_EXECVE => {
             let cell = st.at(slot).unwrap();
             let mut t = cell.lock();
@@ -133,11 +140,8 @@ pub fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
     thread::foreign_resume(tcap).map_err(|_| EAGAIN)
 }
 
-fn clone_thread(st: &mut State, slot: usize, ti: usize, regs: &Regs, a: [u64; 6]) -> Result<i64, i64> {
+pub fn clone_thread(t: &mut Task, ti: usize, regs: &Regs, a: [u64; 6]) -> Result<i64, i64> {
     let (flags, stack, ptid, ctid, tls) = (a[0], a[1], a[2], a[3], a[4]);
-    let cell = st.at(slot).unwrap();
-    let mut guard = cell.lock();
-    let t = &mut *guard;
     if stack == 0 || !t.mm.check(stack - 8, 8) {
         return Err(EINVAL);
     }
