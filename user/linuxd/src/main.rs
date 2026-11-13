@@ -1153,6 +1153,8 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
     // registers it again.
     if t.threads.iter().any(|th| th.wait.is_some() && th.on_net) {
         wake::net_wait(t.kpid);
+    } else {
+        wake::net_unwait(t.kpid);
     }
 }
 
@@ -1239,6 +1241,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, key
         rounds += 1;
         let Some(more) = wake::take_self() else { break };
         if rounds >= 4 {
+            wake::put_back_self(more);
             break;
         }
         own = (!more.contains(&wake::KEY_ANY)).then_some(more);

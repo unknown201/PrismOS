@@ -120,8 +120,33 @@ pub fn where_are_we_over(now: u64, min_us: u64) -> alloc::string::String {
 
 pub fn leave() {
     let i = me();
-    CURRENT[i].store(0, Ordering::Relaxed);
-    SELF_KICK[i].lock().clear();
+    let kpid = CURRENT[i].swap(0, Ordering::Relaxed);
+    // What the task kicked in itself and no round re-checked (the rounds are capped): to
+    // the event thread. Dropped, the object's waiter list was already taken by the kick,
+    // so the parked thread waited for the once-a-second full pass.
+    let left = core::mem::take(&mut *SELF_KICK[i].lock());
+    if kpid != 0 && kpid != u64::MAX && !left.is_empty() {
+        STATS[1].fetch_add(1, Ordering::Relaxed);
+        {
+            let mut p = PENDING.lock();
+            for key in left {
+                if !p.contains(&(kpid, key)) {
+                    p.push((kpid, key));
+                }
+            }
+        }
+        signal();
+    }
+}
+
+/// Keys taken by `take_self` that no round will re-check: back, for `leave`.
+pub fn put_back_self(keys: Vec<u64>) {
+    let mut k = SELF_KICK[me()].lock();
+    for key in keys {
+        if !k.contains(&key) {
+            k.push(key);
+        }
+    }
 }
 
 /// The task this thread handles (0 outside a request).
@@ -198,11 +223,19 @@ pub fn note_deadline(kpid: u64, deadline: u64) {
 }
 
 /// Task `kpid` has a thread parked on the network: a readiness change there wakes it.
+/// It stays on the list until a re-check finds no such thread (`net_unwait`): drained by
+/// each network signal, a task whose re-check could not run then (its lock busy) was not
+/// named by the next signals and waited for the once-a-second pass.
 pub fn net_wait(kpid: u64) {
     let mut n = NET.lock();
     if !n.contains(&kpid) {
         n.push(kpid);
     }
+}
+
+/// Task `kpid` has no thread parked on the network any more.
+pub fn net_unwait(kpid: u64) {
+    NET.lock().retain(|&k| k != kpid);
 }
 
 /// What the event thread should look at after a wake-up with `bits`.
@@ -218,7 +251,7 @@ pub fn take(bits: u64) -> Due {
     let mut pending = core::mem::take(&mut *PENDING.lock());
     if bits & crate::BIT_NET != 0 {
         STATS[4].fetch_add(1, Ordering::Relaxed);
-        for k in core::mem::take(&mut *NET.lock()) {
+        for &k in NET.lock().iter() {
             pending.push((k, KEY_NET));
         }
     }
