@@ -579,7 +579,7 @@ fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<()
 
     // Point of no return.
     if let Some(gpu) = &mut t.gpu { gpu.reset(); }
-    t.mm.clear();
+    t.mm.clear(false);
     crate::filemap::collect();
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);

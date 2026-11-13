@@ -361,7 +361,7 @@ pub fn teardown(cell: alloc::sync::Arc<TaskCell>) {
     wake::phase("teardown: destroying the process");
     let _ = thread::process_destroy(t.process);
     wake::phase("teardown: unmapping");
-    t.mm.clear();
+    t.mm.clear(true);
     wake::phase("teardown: writing shared files back");
     filemap::collect();
     wake::phase("teardown: releasing descriptors");

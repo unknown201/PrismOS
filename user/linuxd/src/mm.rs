@@ -834,12 +834,13 @@ impl Mm {
         Ok(m)
     }
 
-    /// Drop every mapping (`execve`).
-    pub fn clear(&mut self) {
+    /// Drop every mapping (`execve`; `gone`: the process was destroyed already, so its
+    /// page tables need no unmapping, only linuxd's mirror).
+    pub fn clear(&mut self, gone: bool) {
         for v in self.vmas.drain(..) {
             if v.frame.is_none() { continue; }
             let pages = (v.end - v.start) / PAGE_SIZE;
-            if v.prot != 0 { unmap_process(self.process, v.start, pages, "execve"); }
+            if v.prot != 0 && !gone { unmap_process(self.process, v.start, pages, "execve"); }
             let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
         }
         // One shootdown for the whole mirror, and its frames go back now.
