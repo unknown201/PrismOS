@@ -134,7 +134,13 @@ pub struct Mm {
     pub brk_start: u64,
     pub brk: u64,
     mmap_cursor: u64,
+    /// The last page-table operations on the process (what, first page, pages, physical
+    /// address of the first page; 0 for an unmap), for a fault that finds the page tables
+    /// disagreeing with the record.
+    hist: alloc::collections::VecDeque<(&'static str, u64, u64, u64)>,
 }
+
+const HIST: usize = 2048;
 
 fn rights_for(prot: u32) -> Rights {
     let mut r = Rights::READ;
@@ -172,7 +178,25 @@ impl Mm {
             brk_start: 0,
             brk: 0,
             mmap_cursor: MMAP_TOP,
+            hist: alloc::collections::VecDeque::new(),
         }
+    }
+
+    /// Note a page-table operation on the process (`frame` 0: an unmap).
+    fn note(&mut self, what: &'static str, start: u64, pages: u64, frame: CapSlot, off: u64) {
+        let phys = if frame == 0 { 0 } else { mem::frame_info(frame).map(|(p, _)| p + off * PAGE_SIZE).unwrap_or(1) };
+        if self.hist.len() >= HIST { self.hist.pop_front(); }
+        self.hist.push_back((what, start, pages, phys));
+    }
+
+    /// The noted operations that covered `page`, oldest first.
+    fn history(&self, page: u64) -> String {
+        let mut out = String::new();
+        for (what, start, pages, phys) in self.hist.iter().filter(|h| h.1 <= page && page < h.1 + h.2 * PAGE_SIZE) {
+            let at = if *phys > 1 { phys + (page - start) } else { *phys };
+            out += &alloc::format!(" [{what} {start:#x}+{pages}: {at:#x}]");
+        }
+        out
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
@@ -249,6 +273,7 @@ impl Mm {
                 self.unmap(start, done);
                 return Err(ENOMEM);
             }
+            if prot != 0 { self.note("map", at, pages, frame, 0); }
             let i = self.vmas.iter().position(|v| v.start > at).unwrap_or(self.vmas.len());
             self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false });
             done += piece;
@@ -327,6 +352,7 @@ impl Mm {
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
+        if prot != 0 { self.note("populate", start, pages, frame, 0); }
         let v = &mut self.vmas[i];
         v.frame = Some(fr);
         v.frame_off = 0;
@@ -412,6 +438,7 @@ impl Mm {
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
+        if prot != 0 { self.note("map shared", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
         self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false });
         Ok(())
@@ -431,6 +458,7 @@ impl Mm {
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
+        if prot != 0 { self.note("map file", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
         self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true });
         Ok(())
@@ -473,9 +501,13 @@ impl Mm {
             if v.start >= start && v.end <= end {
                 let pages = (v.end - v.start) / PAGE_SIZE;
                 if v.frame.is_some() {
-                    if v.prot != 0 { unmap_process(self.process, v.start, pages, "munmap"); }
+                    let (vs, mapped) = (v.start, v.prot != 0);
+                    if mapped {
+                        unmap_process(self.process, vs, pages, "munmap");
+                        self.note("munmap", vs, pages, 0, 0);
+                    }
                     // The mirror is ours alone and never read once the range is gone.
-                    let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
+                    let _ = mem::unmap_lazy(0, self.mirror + vs, pages);
                 }
                 self.vmas.remove(i);
             } else {
@@ -506,6 +538,9 @@ impl Mm {
         if prot & PROT_WRITE != 0 && self.vmas.iter().any(|v| v.start < end && v.end > start && !v.may_write) { return Err(EACCES); }
         self.split_at(start);
         self.split_at(end);
+        let mut notes = Vec::new();
+        let process = self.process;
+        let mut result = Ok(());
         for v in self.vmas.iter_mut().filter(|v| v.start >= start && v.end <= end) {
             if v.prot == prot {
                 continue;
@@ -513,17 +548,25 @@ impl Mm {
             let pages = (v.end - v.start) / PAGE_SIZE;
             // Not populated yet: the new protection applies when a touch populates it.
             if let Some(frame) = &v.frame {
-                if v.prot != 0 { unmap_process(self.process, v.start, pages, "mprotect"); }
+                if v.prot != 0 {
+                    unmap_process(process, v.start, pages, "mprotect");
+                    notes.push(("mprotect unmap", v.start, pages, 0, 0));
+                }
                 let rights = rights_for(if v.cow { prot & !PROT_WRITE } else { prot });
-                if prot != 0 && mem::map_into(self.process, frame.0, v.start, rights, v.frame_off, pages).is_err() {
-                    // Leave a consistent inaccessible VMA if remapping fails.
-                    v.prot = 0;
-                    return Err(ENOMEM);
+                if prot != 0 {
+                    if mem::map_into(process, frame.0, v.start, rights, v.frame_off, pages).is_err() {
+                        // Leave a consistent inaccessible VMA if remapping fails.
+                        v.prot = 0;
+                        result = Err(ENOMEM);
+                        break;
+                    }
+                    notes.push((if rights.contains(Rights::WRITE) { "mprotect rw" } else { "mprotect ro" }, v.start, pages, frame.0, v.frame_off));
                 }
             }
             v.prot = prot;
         }
-        Ok(())
+        for (what, at, pages, frame, off) in notes { self.note(what, at, pages, frame, off); }
+        result
     }
 
     /// Is [addr, addr+len) entirely mapped (populating lazy memory on the way)?
@@ -648,8 +691,8 @@ impl Mm {
         let rights = rights_for(if v.cow { v.prot & !PROT_WRITE } else { v.prot });
         let expected = mem::frame_info(fr.0).map(|(phys, _)| phys + index * PAGE_SIZE).unwrap_or(0);
         let found = mem::query(self.process, page);
-        let what = alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders) page {index} = {expected:#x} {rights:?}; page tables {found:?}",
-            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1);
+        let what = alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders) page {index} = {expected:#x} {rights:?}; page tables {found:?}; history{}",
+            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1, self.history(page));
         if v.prot == 0 {
             return what;
         }
@@ -711,11 +754,13 @@ impl Mm {
         let old = v.frame.clone().ok_or(EFAULT)?;
         let Some(frame) = frame else {
             // The last holder: no copy, just the write access the VMA's protection grants.
-            if v.prot != 0 {
+            let (mapped, off) = (v.prot != 0, v.frame_off);
+            if mapped {
                 unmap_process(process, start, pages, "copy-on-write (last holder)");
-                mem::map_into(process, old.0, start, rights_for(v.prot), v.frame_off, pages).map_err(|_| ENOMEM)?;
+                mem::map_into(process, old.0, start, rights_for(v.prot), off, pages).map_err(|_| ENOMEM)?;
             }
             v.cow = false;
+            if mapped { self.note("cow last holder", start, pages, old.0, off); }
             return Ok(true);
         };
         let fr = Arc::new(FrameRef::new(frame));
@@ -727,13 +772,15 @@ impl Mm {
         let _ = mem::unmap_from(0, tmp, pages);
         let _ = mem::unmap_from(0, mirror + start, pages);
         mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
-        if v.prot != 0 {
+        let mapped = v.prot != 0;
+        if mapped {
             unmap_process(process, start, pages, "copy-on-write");
             mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
         }
         v.frame = Some(fr);
         v.frame_off = 0;
         v.cow = false;
+        if mapped { self.note("cow copy", start, pages, frame, 0); }
         Ok(true)
     }
 
@@ -794,6 +841,7 @@ impl Mm {
         // Writable private mappings lose write access in place; one TLB shootdown at the
         // end covers them all (one per mapping made fork 30 ms for a Python process).
         let mut downgraded = false;
+        let mut forked = Vec::new();
         for v in self.vmas.iter_mut() {
             let len = v.end - v.start;
             let pages = len / PAGE_SIZE;
@@ -818,6 +866,7 @@ impl Mm {
             if !v.cow && v.prot & PROT_WRITE != 0 {
                 mem::protect(parent, v.start, pages, rights_for(v.prot & !PROT_WRITE), true).map_err(|e| failure("parent read-only", v, e))?;
                 downgraded = true;
+                forked.push((v.start, pages));
             }
             v.cow = true;
             mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e))?;
@@ -831,6 +880,7 @@ impl Mm {
             crate::wake::phase("fork: flushing the parent's TLBs");
             let _ = mem::flush(parent);
         }
+        for (at, pages) in forked { self.note("fork read-only", at, pages, 0, 0); }
         Ok(m)
     }
 
