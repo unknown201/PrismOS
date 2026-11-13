@@ -69,6 +69,24 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
             let mut t = cell.lock();
             wait4(&mut t, a)
         }
+        // Signals that end or dump a program are named on the console (Frigate died in
+        // Python's traceback dump with nothing else to show what started it).
+        SYS_KILL | SYS_TGKILL | SYS_TKILL if {
+            let sig = if nr == SYS_TGKILL { a[2] } else { a[1] };
+            matches!(sig, 3 | 4 | 5 | 6 | 7 | 8 | 10 | 11 | 12 | 31)
+        } => {
+            let (sig, target) = if nr == SYS_TGKILL { (a[2], a[1] as i32) } else { (a[1], a[0] as i32) };
+            if let Some(cell) = st.at(slot) {
+                let t = cell.lock();
+                dprintln!("linuxd: {} pid {} (thread {}) sends signal {sig} to {} {target}", t.name, t.pid, t.threads.get(ti).map_or(0, |th| th.tid),
+                    if nr == SYS_KILL { "pid" } else { "thread" });
+            }
+            match nr {
+                SYS_KILL => kill(st, slot, ti, a[0] as i32 as i64, a[1]),
+                SYS_TGKILL => tgkill(st, slot, ti, a[0] as i32 as i64, a[1] as i32 as i64, a[2]),
+                _ => tgkill(st, slot, ti, -1, a[0] as i32 as i64, a[1]),
+            }
+        }
         SYS_KILL => kill(st, slot, ti, a[0] as i32 as i64, a[1]),
         SYS_TGKILL => tgkill(st, slot, ti, a[0] as i32 as i64, a[1] as i32 as i64, a[2]),
         SYS_TKILL => tgkill(st, slot, ti, -1, a[0] as i32 as i64, a[1]),
