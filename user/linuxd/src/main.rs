@@ -740,11 +740,18 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         _ => ("fault", signal::SIGSEGV),
     };
     // A handler for the fault's signal gets the registers of the faulting instruction.
+    let mut why = "no handler";
     if let Some(ti) = t.thread_by_index(index)
         && signal::has_handler(&t, sig)
     {
         t.threads[ti].pending.push((sig, SigInfo { code: signal::SEGV_MAPERR, pid: 0, status: 0, addr }));
-        if let Delivered::Frame = signal::deliver(&mut t, ti, &mut regs, None) {
+        let delivered = signal::deliver(&mut t, ti, &mut regs, None);
+        why = match delivered {
+            Delivered::Frame => "",
+            Delivered::Terminate(_) => "its handler's frame could not be written",
+            Delivered::None => "the signal was blocked",
+        };
+        if let Delivered::Frame = delivered {
             // Always said: a program's own fault handler (Python's faulthandler in Frigate)
             // may crash in turn, and only its fault would be seen otherwise.
             let audit = if vector == 14 { t.mm.audit(addr).0 } else { String::new() };
@@ -754,7 +761,8 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     }
     let line = alloc::format!("{}: {what} at {rip:#x} (addr {addr:#x}, err {code:#x})\n", t.name);
     sys::console_write(t.console, line.as_bytes());
-    dprintln!("linuxd: {}", line.trim_end());
+    let audit = if vector == 14 { t.mm.audit(addr).0 } else { String::new() };
+    dprintln!("linuxd: {} (pid {}, thread {index}, {why}) {audit}", line.trim_end(), t.pid);
     t.exited = true;
     t.exit_code = 128 + sig as i32;
     t.exit_signal = sig as i32;
