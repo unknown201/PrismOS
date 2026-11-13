@@ -94,6 +94,22 @@ fn main(_arg: u64) {
         prism_rt::sys::yield_now();
     }
     dprintln!("linuxd: up (Linux x86_64 personality, build {}, {cpus} CPUs)", option_env!("PRISM_BUILD").unwrap_or("dev"));
+    // The fallback endpoint (EXEC, LIST, migration, a process's calls before its CPU
+    // endpoints are attached) is served at the same priority as every other linuxd thread:
+    // served by this first thread at the default priority, it could hold one of linuxd's
+    // spin locks while the eight priority-10 serve threads spun for it on every CPU, and
+    // nothing below priority 10 (the console included) ran again (soaks 56-59).
+    let fallback = thread::spawn(serve_fallback, 0).expect("fallback serve thread");
+    if let Err(e) = thread::set_priority(fallback, SUPERVISOR_PRIORITY) {
+        dprintln!("linuxd: fallback serve thread priority: {e:?}");
+    }
+    let idle = ipc::notification_create().expect("idle notification");
+    loop {
+        let _ = ipc::wait(idle);
+    }
+}
+
+extern "C" fn serve_fallback(_: u64) -> ! {
     serve(slots::ARG0);
 }
 
