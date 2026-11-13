@@ -27,15 +27,25 @@ fn escaped_mount(path: &str) -> String {
 }
 
 pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
+    // Under the table's write lock: no task is waited for. One busy in a call keeps the
+    // entries it had; waiting for it held every Linux syscall and the event thread behind
+    // this refresh for as long as that call took (seconds, with Frigate's psutil reading
+    // /proc all the time: soak 50).
     let (owner, pid) = {
         let c = st.at(viewer).unwrap();
-        let t = c.lock();
-        (prism_abi::auth::principal_of(t.owner), t.pid)
+        (prism_abi::auth::principal_of(c.owner), c.pid)
     };
+    let mut busy: Vec<u32> = Vec::new();
     let snapshots: Vec<_> = st.tasks.iter().flatten()
-        .filter(|c| { let t = c.lock(); !t.exited && prism_abi::auth::principal_of(t.owner) == owner })
-        .map(|c| {
-            let t = c.lock();
+        .filter(|c| prism_abi::auth::principal_of(c.owner) == owner)
+        .filter_map(|c| {
+            let Some(t) = c.try_lock() else {
+                busy.push(c.pid);
+                return None;
+            };
+            if t.exited {
+                return None;
+            }
             let mut comm = String::from(t.name.rsplit('/').next().unwrap_or(&t.name));
             while comm.len() > 15 { comm.pop(); }
             comm = comm.replace(['\n', '\r'], "?");
@@ -80,14 +90,16 @@ pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
             }).collect() } else { Vec::new() };
             let mut cmdline = t.argv.join("\0");
             cmdline.push('\0');
-            (t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline)
+            Some((t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline))
         }).collect();
     let vcell = st.at(viewer).unwrap();
-    let mut viewer_task = vcell.lock();
+    // The viewer busy elsewhere (another of its threads in a call): its /proc stays as it
+    // was this time.
+    let Some(mut viewer_task) = vcell.try_lock() else { return };
     let vfs = &mut viewer_task.vfs;
     let Ok(root) = vfs.lookup("/proc") else { return };
     // Remove dead processes and any numeric entries supplied by a package rootfs.
-    vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().is_err()
+    vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().ok().is_none_or(|n| busy.contains(&n))
         || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0)));
     let uptime = crate::sys::now_us();
     let (mut busy_sum, mut idle_sum, mut cpus) = (0, 0, String::new());

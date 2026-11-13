@@ -200,6 +200,10 @@ fn acquire(waiters: &Waiters, mut try_lock: impl FnMut() -> bool) {
 pub struct TaskCell {
     /// The kernel pid, fixed for the task's life (readable without its lock).
     pub kpid: u64,
+    /// Its Linux pid and owner, fixed for its life too (`/proc` is built from them without
+    /// waiting for a task that is busy in a call).
+    pub pid: u32,
+    pub owner: u64,
     busy: AtomicBool,
     waiters: Waiters,
     task: UnsafeCell<Task>,
@@ -211,7 +215,7 @@ unsafe impl Send for TaskCell {}
 
 impl TaskCell {
     pub fn new(task: Task) -> TaskCell {
-        TaskCell { kpid: task.kpid, busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
+        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
     }
 
     /// The task, for its one holder at a time.
