@@ -255,6 +255,17 @@ impl Mm {
         out
     }
 
+    /// Is `addr` in a mapping that has no frame yet (populated on the first touch)?
+    pub fn unpopulated(&self, addr: u64) -> bool {
+        self.vmas.iter().any(|v| v.start <= addr && addr < v.end && v.frame.is_none())
+    }
+
+    /// Is [addr, addr+len) inside user space and free of mappings (reservations count)?
+    pub fn range_free(&self, addr: u64, len: u64) -> bool {
+        let len = page_up(len);
+        len != 0 && addr.checked_add(len).is_some_and(|end| end <= USER_LIMIT) && !self.overlaps(addr, addr + len)
+    }
+
     fn overlaps(&self, start: u64, end: u64) -> bool {
         self.vmas.iter().any(|v| v.start < end && start < v.end)
     }
@@ -780,10 +791,11 @@ impl Mm {
         let mut at = page_down(addr);
         while at < end {
             match self.vmas.iter().find(|v| v.start <= at && at < v.end) {
+                // The chunk broken may be smaller than COW_CHUNK (break_cow halves it when
+                // memory is fragmented): look again at `at`, now in a mapping of its own,
+                // instead of skipping a rest that would stay shared.
                 Some(v) if v.cow => {
-                    let chunk_end = ((at / COW_CHUNK + 1) * COW_CHUNK).min(v.end);
                     self.break_cow(at)?;
-                    at = chunk_end;
                 }
                 Some(v) => at = v.end,
                 None => return Err(EFAULT),
@@ -827,7 +839,11 @@ impl Mm {
             let (mapped, off) = (v.prot != 0, v.frame_off);
             if mapped {
                 unmap_process(process, start, pages, "copy-on-write (last holder)");
-                mem::map_into(process, old.0, start, rights_for(v.prot), off, pages).map_err(|_| ENOMEM)?;
+                if mem::map_into(process, old.0, start, rights_for(v.prot), off, pages).is_err() {
+                    // Put the read-only mapping back: record and tables stay as they were.
+                    let _ = mem::map_into(process, old.0, start, rights_for(v.prot & !PROT_WRITE), off, pages);
+                    return Err(ENOMEM);
+                }
             }
             v.cow = false;
             v.last = (if mapped { "cow last holder" } else { "cow last holder (no access)" }, seq());
@@ -841,13 +857,18 @@ impl Mm {
         // tmp for `pages` pages; the ranges do not overlap.
         unsafe { core::ptr::copy_nonoverlapping((mirror + start) as *const u8, tmp as *mut u8, (end - start) as usize) };
         let _ = mem::unmap_from(0, tmp, pages);
-        let _ = mem::unmap_from(0, mirror + start, pages);
-        mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
+        // The process first: if its new mapping fails, the old read-only one goes back and
+        // nothing else has changed (the mirror still shows the record's frame).
         let mapped = v.prot != 0;
         if mapped {
             unmap_process(process, start, pages, "copy-on-write");
-            mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).map_err(|_| ENOMEM)?;
+            if mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).is_err() {
+                let _ = mem::map_into(process, old.0, start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages);
+                return Err(ENOMEM);
+            }
         }
+        let _ = mem::unmap_from(0, mirror + start, pages);
+        mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
         v.frame = Some(fr);
         v.frame_off = 0;
         v.cow = false;

@@ -660,7 +660,9 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         let write = code & 2 != 0;
         // Memory mapped but not populated yet (error code bit 0 clear: the page was not
         // present) gets its frames and the instruction runs again.
-        if code & 1 == 0 {
+        // A present-page fault on such memory too: a stale entry on this CPU for a page
+        // unmapped and mapped again lazily meanwhile.
+        if code & 1 == 0 || t.mm.unpopulated(addr) {
             match t.mm.populate(addr, false) {
                 Ok(true) => {
                     note(&t, "populated (or already populated): run again");
