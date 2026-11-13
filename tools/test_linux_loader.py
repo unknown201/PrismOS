@@ -121,6 +121,7 @@ def main():
                 cases.append(('run python-probe', b'python-probe: glibc execve OK'))
                 cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /forkchurn.py', b'python-probe: fork while threads churn memory OK'))
+                cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
