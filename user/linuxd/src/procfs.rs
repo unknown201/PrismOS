@@ -9,8 +9,18 @@ fn in_proc(path: &str) -> bool { path == "/proc" || path.starts_with("/proc/") }
 /// Does this call look under /proc, and so need the caller's view rebuilt? Some(true) when
 /// it lists descriptors (always rebuilt); a plain look rebuilds it at most once a second
 /// (ffmpeg and psutil open /proc files by the hundred, each a rebuild of every process).
-pub fn requested(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
-    let want = wanted(t, nr, a)?;
+/// Every process's entries (a listing of /proc itself).
+pub const SCOPE_ALL: u32 = u32::MAX;
+/// Only the files about the machine (/proc/stat, /proc/meminfo, ...).
+pub const SCOPE_NONE: u32 = 0;
+
+pub fn requested(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<(bool, u32)> {
+    let (want, scope) = wanted(t, nr, a)?;
+    let scope = if scope == u32::MAX - 1 { t.pid } else { scope };
+    if scope != SCOPE_ALL {
+        // One process's entries (or none): cheap, built every time.
+        return Some((want, scope));
+    }
     let now = crate::sys::now_us();
     let generation = crate::state::TABLE_GEN.load(core::sync::atomic::Ordering::Relaxed);
     // Not when a process came or went since (a child looked for right after its fork).
@@ -18,11 +28,21 @@ pub fn requested(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
         return None;
     }
     t.proc_at = (now, generation);
-    Some(want)
+    Some((want, scope))
 }
 
-fn wanted(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
-    let describe = |path: &str| in_proc(path).then(|| path.split('/').any(|part| matches!(part, "fd" | "fdinfo")));
+/// (descriptor listing wanted, scope): SCOPE_ALL, SCOPE_NONE, a pid, or u32::MAX - 1 for
+/// the caller itself (/proc/self).
+fn wanted(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<(bool, u32)> {
+    let describe = |path: &str| in_proc(path).then(|| {
+        let fds = path.split('/').any(|part| matches!(part, "fd" | "fdinfo"));
+        let scope = match path.split('/').nth(2) {
+            None | Some("") => SCOPE_ALL,
+            Some("self") | Some("thread-self") => u32::MAX - 1,
+            Some(part) => part.parse::<u32>().unwrap_or(SCOPE_NONE),
+        };
+        (fds, scope)
+    });
     let (dir, pointer) = match nr {
         SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_READLINK | SYS_CHDIR => (AT_FDCWD as u64, a[0]),
         SYS_OPENAT | SYS_NEWFSTATAT | SYS_READLINKAT | SYS_FACCESSAT | SYS_FACCESSAT2 | SYS_STATX => (a[0], a[1]),
@@ -41,7 +61,7 @@ fn escaped_mount(path: &str) -> String {
     path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
 }
 
-pub fn refresh(st: &State, viewer: usize, want_fds: bool) {
+pub fn refresh(st: &State, viewer: usize, want_fds: bool, scope: u32) {
     // Under the table's write lock: no task is waited for. One busy in a call keeps the
     // entries it had; waiting for it held every Linux syscall and the event thread behind
     // this refresh for as long as that call took (seconds, with Frigate's psutil reading
@@ -52,7 +72,7 @@ pub fn refresh(st: &State, viewer: usize, want_fds: bool) {
     };
     let mut busy: Vec<u32> = Vec::new();
     let snapshots: Vec<_> = st.tasks.iter().flatten()
-        .filter(|c| prism_abi::auth::principal_of(c.owner) == owner)
+        .filter(|c| prism_abi::auth::principal_of(c.owner) == owner && (scope == SCOPE_ALL || c.pid == scope))
         .filter_map(|c| {
             let Some(t) = c.try_lock() else {
                 busy.push(c.pid);
@@ -114,8 +134,15 @@ pub fn refresh(st: &State, viewer: usize, want_fds: bool) {
     let vfs = &mut viewer_task.vfs;
     let Ok(root) = vfs.lookup("/proc") else { return };
     // Remove dead processes and any numeric entries supplied by a package rootfs.
-    vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().ok().is_none_or(|n| busy.contains(&n))
-        || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0)));
+    // Pruned only by a full view (one process's view says nothing about the others); a
+    // process looked up by pid that is gone loses its entry.
+    if scope == SCOPE_ALL {
+        vfs.nodes[root].children.retain(|(name, _)| name.parse::<u32>().ok().is_none_or(|n| busy.contains(&n))
+            || snapshots.iter().any(|s| name == &alloc::format!("{}", s.0)));
+    } else if scope != SCOPE_NONE && snapshots.is_empty() && !busy.contains(&scope) {
+        let gone = alloc::format!("{scope}");
+        vfs.nodes[root].children.retain(|(name, _)| name != &gone);
+    }
     let uptime = crate::sys::now_us();
     let (mut busy_sum, mut idle_sum, mut cpus) = (0, 0, String::new());
     let mut cpuinfo = String::new();

@@ -488,13 +488,13 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         let mut t = cell.lock();
         procfs::requested(&mut t, nr, regs.args())
     };
-    if let Some(fds) = proc_fds {
+    if let Some((fds, scope)) = proc_fds {
         // The view is built from the table, not written to it (only the viewer's own /proc,
         // under its lock): a shared hold. Under the write lock, each open under /proc (ffmpeg
         // and psutil open many) stood every other Linux syscall behind a 0.4-1.4 s rebuild.
         let st = read_state();
         if let Some(slot) = st.slot_of(kpid) {
-            procfs::refresh(&st, slot, fds);
+            procfs::refresh(&st, slot, fds, scope);
         }
     }
     let (reply, ended) = {
