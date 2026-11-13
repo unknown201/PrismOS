@@ -133,6 +133,11 @@ pub fn read(p: usize, out: &mut [u8]) -> Result<Option<usize>, i64> {
     Ok(Some(n))
 }
 
+/// Is task `kpid` registered on pipe `p` (diagnostics)?
+pub fn has_waiter(p: usize, kpid: u64) -> Option<bool> {
+    PIPES.lock().get(p).and_then(|x| x.as_ref()).map(|x| x.waiters.has(kpid))
+}
+
 /// poll(2) readiness of an end.
 pub fn ready(p: usize, end: usize) -> u32 {
     let mut pipes = PIPES.lock();

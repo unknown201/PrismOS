@@ -1124,12 +1124,23 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
             wake::doing(t.threads[ti].regs.nr());
             wake::phase("recheck");
         }
+        // Before the check re-registers it: was the task still on each object's waiter
+        // list? (Yes: a kick never came; no: one took the list and no re-check followed.)
+        let before: Option<(Vec<u64>, Vec<Option<bool>>)> = if full && !timed_out && t.threads[ti].wait.is_some() {
+            net::wait_keys(t, ti).filter(|k| !k.is_empty()).map(|k| {
+                let r = k.iter().map(|&key| wake::registered(key, t.kpid)).collect();
+                (k, r)
+            })
+        } else {
+            None
+        };
         if let Some(v) = check_thread_next(t, ti, now, next) {
-            if full && !timed_out && let Some(k) = net::wait_keys(t, ti) && !k.is_empty() {
+            if let Some((k, reg)) = before {
                 FULL_PASS_WAKES.fetch_add(1, Ordering::Relaxed);
                 let mut who = FULL_PASS_WHO.lock();
                 if who.len() < 6 {
-                    who.push(alloc::format!("{} pid {} {} keys {:x?}", t.name.rsplit('/').next().unwrap_or(""), t.pid, linux::name(t.threads[ti].regs.nr()), k));
+                    let reg: Vec<&str> = reg.iter().map(|r| match r { Some(true) => "listed", Some(false) => "unlisted", None => "gone" }).collect();
+                    who.push(alloc::format!("{} pid {} {} keys {:x?} {:?} parked {} ms", t.name.rsplit('/').next().unwrap_or(""), t.pid, linux::name(t.threads[ti].regs.nr()), k, reg, now.saturating_sub(t.threads[ti].parked_at) / 1000));
                 }
             }
             t.threads[ti].wait = None;

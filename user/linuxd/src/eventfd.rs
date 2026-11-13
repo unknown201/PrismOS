@@ -97,6 +97,11 @@ pub fn write(i: usize, add: u64) -> Result<bool, i64> {
     Ok(true)
 }
 
+/// Is task `kpid` registered on counter `i` (diagnostics)?
+pub fn has_waiter(i: usize, kpid: u64) -> Option<bool> {
+    COUNTERS.lock().get(i).and_then(|x| x.as_ref()).map(|x| x.waiters.has(kpid))
+}
+
 /// poll(2) readiness (the caller is registered for the next change).
 pub fn ready(i: usize) -> u32 {
     let mut cs = COUNTERS.lock();

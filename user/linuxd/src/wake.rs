@@ -233,6 +233,19 @@ pub fn net_wait(kpid: u64) {
     }
 }
 
+/// Is task `kpid` on the object named by `key` (its waiter list, or the network's)?
+/// None: no such object (diagnostics for a wake-up only the full pass made).
+pub fn registered(key: u64, kpid: u64) -> Option<bool> {
+    let id = (key & ((1 << 60) - 1)) as usize;
+    match key >> 60 {
+        1 => crate::pipe::has_waiter(id, kpid),
+        2 => crate::local::has_waiter(id, kpid),
+        3 => crate::eventfd::has_waiter(id, kpid),
+        4 => Some(NET.lock().contains(&kpid)),
+        _ => None,
+    }
+}
+
 /// Task `kpid` has no thread parked on the network any more.
 pub fn net_unwait(kpid: u64) {
     NET.lock().retain(|&k| k != kpid);
@@ -299,6 +312,11 @@ pub struct Waiters(Vec<u64>);
 impl Waiters {
     pub const fn new() -> Waiters {
         Waiters(Vec::new())
+    }
+
+    /// Is task `kpid` registered (diagnostics)?
+    pub fn has(&self, kpid: u64) -> bool {
+        self.0.contains(&kpid)
     }
 
     /// The task being handled will park on (or poll) this object.

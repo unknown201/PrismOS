@@ -204,6 +204,11 @@ pub fn read_flags(p: usize, end: usize, out: &mut [u8], peek: bool) -> Result<Op
     Ok(Some((n, fds)))
 }
 
+/// Is task `kpid` registered on pair `p` (diagnostics)?
+pub fn has_waiter(p: usize, kpid: u64) -> Option<bool> {
+    PAIRS.lock().get(p).and_then(|x| x.as_ref()).map(|x| x.waiters.has(kpid))
+}
+
 /// poll(2) readiness of an end.
 pub fn ready(p: usize, end: usize) -> u32 {
     let mut pairs = PAIRS.lock();
