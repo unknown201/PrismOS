@@ -828,6 +828,20 @@ const TRACE_PORTS: [u16; 2] = [5000, 5001];
 /// Readiness notifications and cleanup for one TCP entry.
 fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>) {
     let Some(c) = &tcp[i] else { return };
+    // A backlog socket whose connection was reset before the program accepted it is
+    // Closed (one the peer finished is CloseWait and still accepted): it listens again.
+    // Left Closed it was never accepted nor replaced, and a listener with every backlog
+    // socket Closed refused each new connection (FastAPI on :5001 behind nginx, soak 48).
+    if let Some(l) = c.listener_of
+        && sockets.get::<tcp::Socket>(c.handle).state() == tcp::State::Closed
+        && let Some((ip, port)) = tcp.get(l).and_then(|x| x.as_ref()).and_then(|lc| lc.listening_port.map(|p| (lc.listening_ip, p)))
+    {
+        let endpoint = IpListenEndpoint { addr: (ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(ip))), port };
+        if sockets.get_mut::<tcp::Socket>(c.handle).listen(endpoint).is_ok() && TRACE_PORTS.contains(&port) {
+            dprintln!("netd: listener :{port}: a backlog socket reset before accept listens again");
+        }
+    }
+    let Some(c) = &tcp[i] else { return };
     let now = if c.listening_port.is_some() {
         let pending = tcp.iter().flatten().any(|k| k.listener_of == Some(i) && acceptable(sockets.get::<tcp::Socket>(k.handle)));
         (pending, false, true)
@@ -1735,8 +1749,14 @@ fn serve(ep: CapSlot) -> ! {
                             c.subscriber = None;
                             tcp[h] = Some(c);
                         } else {
+                            // The reset goes out with the next poll: removed now, it never
+                            // did, and the peer (often our own listener, on localhost) kept
+                            // a connection nobody would ever finish. Freed once sent.
                             s.abort();
-                            sockets.remove(c.handle);
+                            let mut c = c;
+                            c.closing = true;
+                            c.subscriber = None;
+                            tcp[h] = Some(c);
                         }
                     }
                 }
@@ -1754,7 +1774,7 @@ fn serve(ep: CapSlot) -> ! {
             net::TCP_LISTEN => {
                 let port = msg.word(0) as u16;
                 let bind_ip = if msg.len() >= 3 { msg.word(2) as u32 } else { 0 };
-                let backlog = (msg.word(1) as usize).clamp(1, 8);
+                let backlog = (msg.word(1) as usize).clamp(1, 16);
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, next_port, .. } = &mut *st;
