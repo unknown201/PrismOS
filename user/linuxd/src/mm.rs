@@ -36,16 +36,31 @@ pub const STACK_LIMIT: u64 = 2 << 20;
 /// Anonymous mappings grow down from here.
 pub const MMAP_TOP: u64 = 0x00FF_0000_0000;
 
+/// A frame capability linuxd owns: (slot, id, physical address it named when made).
 #[derive(Debug)]
-struct FrameRef(CapSlot, u64);
+struct FrameRef(CapSlot, u64, u64);
 
 static NEXT_FRAME_ID: AtomicU64 = AtomicU64::new(1);
 impl FrameRef {
-    fn new(cap: CapSlot) -> Self { Self(cap, NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed)) }
+    fn new(cap: CapSlot) -> Self {
+        let phys = mem::frame_info(cap).map(|(p, _)| p).unwrap_or(0);
+        Self(cap, NEXT_FRAME_ID.fetch_add(1, Ordering::Relaxed), phys)
+    }
+
+    /// Does the slot still name the frame it was made for? A slot deleted by someone else
+    /// and reused names another frame: every map through it maps the wrong memory.
+    fn intact(&self) -> bool {
+        mem::frame_info(self.0).is_ok_and(|(p, _)| p == self.2)
+    }
 }
 
 impl Drop for FrameRef {
     fn drop(&mut self) {
+        if !self.intact() {
+            prism_rt::dprintln!("linuxd: frame #{} (slot {}, {:#x}) was deleted by someone else: the slot names {:?} now; left alone",
+                self.1, self.0, self.2, mem::frame_info(self.0));
+            return;
+        }
         let _ = cap::delete(self.0);
     }
 }
@@ -681,24 +696,24 @@ impl Mm {
     }
 
     /// A fault the mapping permits keeps coming back at `addr`: what linuxd's record says
-    /// and what the page tables hold there, after which the page is mapped again from the
-    /// record (with write access only when the record grants it).
-    pub fn repair(&mut self, addr: u64) -> String {
+    /// and what the page tables hold there, with the page-table operations that covered
+    /// the page. True when they disagree. (Mapping the record's frame again is no repair:
+    /// the program had been reading the page the tables held, so the record was the stale
+    /// side, and a soak that did so crashed Frigate with corrupted objects.)
+    pub fn audit(&self, addr: u64) -> (String, bool) {
         let page = page_down(addr);
-        let Some(v) = self.vmas.iter().find(|v| v.start <= page && page < v.end) else { return String::from("no mapping there") };
-        let Some(fr) = v.frame.clone() else { return String::from("not populated") };
+        let Some(v) = self.vmas.iter().find(|v| v.start <= page && page < v.end) else { return (String::from("no mapping there"), true) };
+        let Some(fr) = v.frame.clone() else { return (String::from("not populated"), true) };
         let index = v.frame_off + (page - v.start) / PAGE_SIZE;
         let rights = rights_for(if v.cow { v.prot & !PROT_WRITE } else { v.prot });
         let expected = mem::frame_info(fr.0).map(|(phys, _)| phys + index * PAGE_SIZE).unwrap_or(0);
         let found = mem::query(self.process, page);
-        let what = alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders) page {index} = {expected:#x} {rights:?}; page tables {found:?}; history{}",
-            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1, self.history(page));
-        if v.prot == 0 {
-            return what;
-        }
-        let _ = mem::unmap_from(self.process, page, 1);
-        let again = mem::map_into(self.process, fr.0, page, rights, index, 1);
-        alloc::format!("{what}; mapped again: {again:?}")
+        let differs = !matches!(found, Ok((phys, r)) if phys == expected && r == rights);
+        let made = fr.2 + index * PAGE_SIZE;
+        let slot = if fr.intact() { String::from("slot intact") } else { alloc::format!("SLOT {} REUSED: made for {made:#x}", fr.0) };
+        let others = self.vmas.iter().filter(|w| w.start <= page && page < w.end).count();
+        (alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders, {slot}, {others} mapping(s) here) page {index} = {expected:#x} {rights:?}; page tables {found:?}; history{}",
+            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1, self.history(page)), differs)
     }
 
     /// Any copy-on-write VMA left (its frames are shared with another address space)?

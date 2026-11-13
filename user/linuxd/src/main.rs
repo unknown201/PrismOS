@@ -664,6 +664,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
             match t.mm.populate(addr, false) {
                 Ok(true) => {
                     note(&t, "populated (or already populated): run again");
+                    t.last_fault = (0, 0, 0);
                     return reply_for(&Action::Regs, &regs);
                 }
                 Ok(false) => {}
@@ -674,6 +675,7 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
             match t.mm.break_cow(addr) {
                 Ok(true) => {
                     note(&t, "copy-on-write broken: run again");
+                    t.last_fault = (0, 0, 0);
                     return reply_for(&Action::Regs, &regs);
                 }
                 Ok(false) => {}
@@ -688,16 +690,24 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
         if t.mm.permits(addr, write, code & 0x10 != 0) {
             note(&t, "mapping permits it: run again");
             // The same fault again and again: the page tables do not hold what linuxd's
-            // record says (a CPU spun at 100 % on one such write for hours). Say what each
-            // holds and map the page again from the record.
+            // record says, or the CPU walks tables they no longer are. Say what each holds;
+            // when they disagree the program cannot go on correctly (its memory is not what
+            // linuxd thinks), so it gets the fault's signal instead of running on.
             let page = addr & !0xFFF;
             t.last_fault = if t.last_fault.0 == page && t.last_fault.1 == code { (page, code, t.last_fault.2.saturating_add(1)) } else { (page, code, 1) };
             let n = t.last_fault.2;
             if n == 3 || (n > 3 && n.is_power_of_two()) {
-                let what = t.mm.repair(addr);
+                let (what, differs) = t.mm.audit(addr);
                 dprintln!("linuxd: {} pid {}: fault at {addr:#x} code {code:#x} rip {rip:#x} came back {n} times although the mapping permits it: {what}", t.name, t.pid);
+                if differs || n >= 1 << 16 {
+                    dprintln!("linuxd: {} pid {}: its memory is not what linuxd's record says: SIGSEGV", t.name, t.pid);
+                    t.last_fault = (0, 0, 0);
+                } else {
+                    return reply_for(&Action::Regs, &regs);
+                }
+            } else {
+                return reply_for(&Action::Regs, &regs);
             }
-            return reply_for(&Action::Regs, &regs);
         }
     }
     let (what, sig) = match vector {

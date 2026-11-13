@@ -158,6 +158,7 @@ os.execve('/usr/bin/python3.11', ['python3.11', '-S', '-B', '/child.py'], {})
 """
     files['child.py'] = b"import sys\nassert sys.version_info[:2] == (3, 11)\nprint('python-probe: glibc execve OK', flush=True)\n"
     files['shm.py'] = (ROOT / 'tools/fixtures/python-shm.py').read_bytes()
+    files['forkchurn.py'] = (ROOT / 'tools/fixtures/python-forkchurn.py').read_bytes()
     files['file-locks.py'] = (ROOT / 'tools/fixtures/python-file-locks.py').read_bytes()
     files['procfs.py'] = (ROOT / 'tools/fixtures/python-procfs.py').read_bytes()
     files['loopback.py'] = (ROOT / 'tools/fixtures/python-loopback.py').read_bytes()
