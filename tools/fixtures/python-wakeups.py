@@ -101,6 +101,40 @@ if not flag.wait(5):
 else:
     check('pipe across fork', started)
 
+# 5. Frames through a pipe between two processes, as FFmpeg hands raw frames to Frigate's
+# capture process: both ends block in turn (the pipe holds less than a frame), so each
+# frame needs many wake-ups each way. A lost one costs the full pass (a second).
+FRAME = 640 * 480 * 3 // 2
+FRAMES = 20
+r, w = os.pipe()
+pid = os.fork()
+if pid == 0:
+    os.close(w)
+    buf = bytearray(FRAME)
+    for _ in range(FRAMES):
+        view = memoryview(buf)
+        while view:
+            n = os.readv(r, [view])
+            if n == 0:
+                os._exit(1)
+            view = view[n:]
+    os._exit(0)
+os.close(r)
+frame = b'f' * FRAME
+started = time.monotonic()
+for _ in range(FRAMES):
+    view = memoryview(frame)
+    while view:
+        view = view[os.write(w, view):]
+os.close(w)
+_, status = os.waitpid(pid, 0)
+took = time.monotonic() - started
+print(f'python-probe: {FRAMES} frames through a pipe in {took:.2f} s', flush=True)
+if status != 0:
+    late.append(f'frame reader exited with {status}')
+elif took > FRAMES * 0.25:
+    late.append(f'{FRAMES} frames through a pipe took {took:.1f} s')
+
 if late:
     print('python-probe: targeted wake-ups FAILED: ' + '; '.join(late[:6]), flush=True)
     sys.exit(1)

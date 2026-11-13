@@ -235,13 +235,13 @@ pub fn net_wait(kpid: u64) {
 
 /// Is task `kpid` on the object named by `key` (its waiter list, or the network's)?
 /// None: no such object (diagnostics for a wake-up only the full pass made).
-pub fn registered(key: u64, kpid: u64) -> Option<bool> {
+pub fn registered(key: u64, kpid: u64) -> Option<alloc::string::String> {
     let id = (key & ((1 << 60) - 1)) as usize;
     match key >> 60 {
         1 => crate::pipe::has_waiter(id, kpid),
         2 => crate::local::has_waiter(id, kpid),
         3 => crate::eventfd::has_waiter(id, kpid),
-        4 => Some(NET.lock().contains(&kpid)),
+        4 => Some(alloc::string::String::from(if NET.lock().contains(&kpid) { "listed" } else { "unlisted" })),
         _ => None,
     }
 }
@@ -307,16 +307,28 @@ pub fn arm(deadline: u64) {
 /// The tasks waiting on one object (a pipe, a socket pair): registered by the task being
 /// handled when it finds nothing to do, woken by whoever changes the object.
 #[derive(Default)]
-pub struct Waiters(Vec<u64>);
+pub struct Waiters(Vec<u64>, Taken);
+
+/// The last time a waiter list was taken (diagnostics): when (uptime us), by the task
+/// being handled, and the tasks it kicked.
+#[derive(Default)]
+struct Taken(u64, u64, Vec<u64>);
 
 impl Waiters {
     pub const fn new() -> Waiters {
-        Waiters(Vec::new())
+        Waiters(Vec::new(), Taken(0, 0, Vec::new()))
     }
 
-    /// Is task `kpid` registered (diagnostics)?
-    pub fn has(&self, kpid: u64) -> bool {
-        self.0.contains(&kpid)
+    /// Is task `kpid` registered, and if not, who took the list last (diagnostics)?
+    pub fn describe(&self, kpid: u64) -> alloc::string::String {
+        if self.0.contains(&kpid) {
+            return alloc::string::String::from("listed");
+        }
+        let Taken(at, by, ref kicked) = self.1;
+        if at == 0 {
+            return alloc::string::String::from("unlisted, never taken");
+        }
+        alloc::format!("unlisted, taken {} ms ago by {by} kicking {kicked:?}", prism_rt::sys::uptime_us().saturating_sub(at) / 1000)
     }
 
     /// The task being handled will park on (or poll) this object.
@@ -329,7 +341,11 @@ impl Waiters {
 
     /// The object changed: the tasks to kick (after the object's lock is dropped).
     pub fn wake(&mut self) -> Vec<u64> {
-        core::mem::take(&mut self.0)
+        let w = core::mem::take(&mut self.0);
+        if !w.is_empty() {
+            self.1 = Taken(prism_rt::sys::uptime_us(), current(), w.clone());
+        }
+        w
     }
 }
 

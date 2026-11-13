@@ -205,8 +205,8 @@ pub fn read_flags(p: usize, end: usize, out: &mut [u8], peek: bool) -> Result<Op
 }
 
 /// Is task `kpid` registered on pair `p` (diagnostics)?
-pub fn has_waiter(p: usize, kpid: u64) -> Option<bool> {
-    PAIRS.lock().get(p).and_then(|x| x.as_ref()).map(|x| x.waiters.has(kpid))
+pub fn has_waiter(p: usize, kpid: u64) -> Option<alloc::string::String> {
+    PAIRS.lock().get(p).and_then(|x| x.as_ref()).map(|x| x.waiters.describe(kpid))
 }
 
 /// poll(2) readiness of an end.

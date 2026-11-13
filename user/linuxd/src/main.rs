@@ -1101,8 +1101,15 @@ fn wait_deadline(w: &Wait) -> Option<u64> {
 /// Re-check the parked threads of `t`. `keys`: what changed (None: anything, a full pass
 /// or a deadline); a thread whose wait involves none of them, and whose deadline has not
 /// come, is left alone.
+/// Each task's last targeted re-check (uptime us, keys): diagnostics for a wake-up only
+/// the full pass made.
+static LAST_PASS: spin::Mutex<alloc::collections::BTreeMap<u64, (u64, Vec<u64>)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+
 fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
+    if !full {
+        LAST_PASS.lock().insert(t.kpid, (sys::now_us(), keys.map_or_else(|| alloc::vec![wake::KEY_ANY], |k| k.to_vec())));
+    }
     let mut ti = 0;
     while ti < t.threads.len() {
         if let (Some(keys), Some(w)) = (keys, &t.threads[ti].wait) {
@@ -1126,7 +1133,7 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
         }
         // Before the check re-registers it: was the task still on each object's waiter
         // list? (Yes: a kick never came; no: one took the list and no re-check followed.)
-        let before: Option<(Vec<u64>, Vec<Option<bool>>)> = if full && !timed_out && t.threads[ti].wait.is_some() {
+        let before: Option<(Vec<u64>, Vec<Option<String>>)> = if full && !timed_out && t.threads[ti].wait.is_some() {
             net::wait_keys(t, ti).filter(|k| !k.is_empty()).map(|k| {
                 let r = k.iter().map(|&key| wake::registered(key, t.kpid)).collect();
                 (k, r)
@@ -1139,8 +1146,9 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
                 FULL_PASS_WAKES.fetch_add(1, Ordering::Relaxed);
                 let mut who = FULL_PASS_WHO.lock();
                 if who.len() < 6 {
-                    let reg: Vec<&str> = reg.iter().map(|r| match r { Some(true) => "listed", Some(false) => "unlisted", None => "gone" }).collect();
-                    who.push(alloc::format!("{} pid {} {} keys {:x?} {:?} parked {} ms", t.name.rsplit('/').next().unwrap_or(""), t.pid, linux::name(t.threads[ti].regs.nr()), k, reg, now.saturating_sub(t.threads[ti].parked_at) / 1000));
+                    let reg: Vec<&str> = reg.iter().map(|r| r.as_deref().unwrap_or("gone")).collect();
+                    let last = LAST_PASS.lock().get(&t.kpid).map(|(at, keys)| alloc::format!("{} ms ago for {:x?}", now.saturating_sub(*at) / 1000, keys)).unwrap_or_else(|| String::from("never"));
+                    who.push(alloc::format!("{} pid {} (task {}) {} keys {:x?} {:?} parked {} ms, last targeted re-check {last}", t.name.rsplit('/').next().unwrap_or(""), t.pid, t.kpid, linux::name(t.threads[ti].regs.nr()), k, reg, now.saturating_sub(t.threads[ti].parked_at) / 1000));
                 }
             }
             t.threads[ti].wait = None;
