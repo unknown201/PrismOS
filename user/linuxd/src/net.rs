@@ -584,12 +584,12 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
                 });
             }
             let r = write(t, a[0], &data);
-            if unix { return unix_send_result(t, ti, a[0], r, a[3]); }
+            if unix || is_stream(t, a[0]) { return unix_send_result(t, ti, a[0], r, a[3]); }
             r
         }
         SYS_SENDMSG => {
             let r = sendmsg(t, a[0], a[1]);
-            if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) { return unix_send_result(t, ti, a[0], r, a[2]); }
+            if matches!(t.fd(a[0]).map(|f| &f.kind), Ok(FdKind::Unix(_) | FdKind::Local(..))) || is_stream(t, a[0]) { return unix_send_result(t, ti, a[0], r, a[2]); }
             r
         }
         SYS_RECVFROM => {
@@ -1055,6 +1055,12 @@ fn unix_send_result(t: &mut Task, ti: usize, fd: u64, result: Result<i64, i64>, 
         return Action::Park(Wait::Socket { deadline: None });
     }
     crate::sys::socket_result(t, ti, result, flags)
+}
+
+/// A TCP socket (a full send buffer blocks a blocking writer, as on Linux: it returned
+/// EAGAIN, which Python's sendall and FFmpeg's RTSP writer take for an error).
+pub fn is_stream(t: &Task, fd: u64) -> bool {
+    matches!(t.fd(fd).map(|f| &f.kind), Ok(FdKind::Socket(si)) if t.sockets.get(*si).and_then(|s| s.as_ref()).is_some_and(|s| !s.dgram))
 }
 
 fn pair_nonblocking(t: &Task, fd: u64) -> bool {

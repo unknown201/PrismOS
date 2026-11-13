@@ -1027,6 +1027,10 @@ fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
             Err(EAGAIN) if !nonblock => return Action::Park(Wait::Socket { deadline: None }),
             r => r,
         },
+        FdKind::Socket(_) if crate::net::is_stream(t, fd) => match crate::net::write(t, fd, data) {
+            Err(EAGAIN) if !nonblock => return Action::Park(Wait::Socket { deadline: None }),
+            r => r,
+        },
         FdKind::Pipe(p, end) => {
             if end != 1 {
                 return Action::Ret(-EBADF);
