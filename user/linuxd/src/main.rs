@@ -745,9 +745,10 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     {
         t.threads[ti].pending.push((sig, SigInfo { code: signal::SEGV_MAPERR, pid: 0, status: 0, addr }));
         if let Delivered::Frame = signal::deliver(&mut t, ti, &mut regs, None) {
-            if t.trace {
-                dprintln!("linuxd: {}: {what} at {rip:#x} (addr {addr:#x}) delivered as signal {sig}", t.name);
-            }
+            // Always said: a program's own fault handler (Python's faulthandler in Frigate)
+            // may crash in turn, and only its fault would be seen otherwise.
+            let audit = if vector == 14 { t.mm.audit(addr).0 } else { String::new() };
+            dprintln!("linuxd: {} pid {}: {what} at {rip:#x} (addr {addr:#x}, err {code:#x}) delivered as signal {sig} to its handler {audit}", t.name, t.pid);
             return reply_for(&Action::Regs, &regs);
         }
     }
