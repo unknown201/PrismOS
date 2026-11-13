@@ -72,14 +72,22 @@ fn main(_arg: u64) {
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
     EVENT_NTF.store(ntf, Ordering::Relaxed);
-    thread::spawn(event_thread, ntf as u64).expect("event thread");
+    let event = thread::spawn(event_thread, ntf as u64).expect("event thread");
+    // linuxd's own threads run above the Linux programs they serve (8): at the same
+    // priority the event thread, which wakes every parked Linux thread, was time-sliced
+    // against Frigate's decoders and detector, and its passes took seconds (an accept
+    // on :5001 waited up to 11 s, soak 49).
+    if let Err(e) = thread::set_priority(event, SUPERVISOR_PRIORITY) {
+        dprintln!("linuxd: event thread priority: {e:?}");
+    }
     net::init();
     // One supervisor endpoint per CPU, served by a thread pinned there: a Linux syscall
     // is then handled on the CPU that made it, and the kernel's idle CPUs can spread
     // Linux threads over the machine without every syscall pulling them back.
     let cpus = prism_rt::sys::cpu_count().min(MAX_SERVE_CPUS as u32);
     for cpu in 0..cpus {
-        thread::spawn(serve_cpu, cpu as u64).expect("serve thread");
+        let serve = thread::spawn(serve_cpu, cpu as u64).expect("serve thread");
+        let _ = thread::set_priority(serve, SUPERVISOR_PRIORITY);
     }
     // Every CPU's endpoint exists before the first process (which gets them all).
     while (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
@@ -1198,6 +1206,9 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
     }
     Some(next)
 }
+
+/// linuxd's event and serve threads: above Linux programs (8), below realtime (12).
+const SUPERVISOR_PRIORITY: u64 = 10;
 
 extern "C" fn event_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
