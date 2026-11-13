@@ -147,7 +147,7 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
     transfer(cur, &caller, 0, true);
     if caller.is_foreign() {
         // The reply is the result of a redirected syscall (spec 4.2).
-        crate::foreign::on_reply(&caller);
+        crate::foreign::on_supervisor_reply(&caller);
     } else {
         caller.set_return(0, 0);
         sched::make_ready(&caller);

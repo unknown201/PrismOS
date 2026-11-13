@@ -848,6 +848,7 @@ pub fn create_thread(
         cpu_cycles: core::sync::atomic::AtomicU64::new(0),
         fs_base: core::sync::atomic::AtomicU64::new(0),
         reply_to: crate::cpu::CpuCell::new(None),
+        supervisor_call: spin::Mutex::new((false, None)),
         blocked_on: crate::cpu::CpuCell::new(None),
         wants_reply: crate::cpu::CpuCell::new(false),
         pending_send: crate::cpu::CpuCell::new((0, false)),

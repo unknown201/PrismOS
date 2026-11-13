@@ -72,6 +72,7 @@ fn call_supervisor(t: &Arc<Thread>) -> Call {
     };
     // Always blocks (the supervisor replies through `on_reply`), unless the supervisor is
     // already waiting, in which case the thread parks in BlockedReply straight away.
+    *t.supervisor_call.lock() = (true, None);
     let _ = ipc::send(t, &ep, &cap, true);
     Call::Sent
 }
@@ -181,6 +182,17 @@ pub fn resume(cur: &Arc<Thread>, t: &Arc<Thread>) -> Result<(), Error> {
 
 /// Load a supervisor reply into `t`'s IPC buffer and act on it. On `t`'s CPU.
 fn finish_resume(t: &Arc<Thread>, label: u64, data: &[u64]) -> Result<(), Error> {
+    {
+        // The supervisor parked the thread and finished its wait before its reply to the
+        // thread's call got here: keep the resume for that reply (`on_supervisor_reply`).
+        // Applied now it would let the thread run on, and the late reply would land on
+        // its next call (parked there with nobody to finish it); refused, it was lost.
+        let mut call = t.supervisor_call.lock();
+        if call.0 {
+            call.1 = Some((label, data.to_vec()));
+            return Ok(());
+        }
+    }
     let state = t.state();
     if !matches!(state, ThreadState::BlockedReply | ThreadState::Suspended) || t.reply_to.borrow().is_some() {
         return Err(Error::Busy);
@@ -192,6 +204,26 @@ fn finish_resume(t: &Arc<Thread>, label: u64, data: &[u64]) -> Result<(), Error>
     dst.cap_count = 0;
     on_reply(t);
     Ok(())
+}
+
+/// The supervisor's own reply to `t`'s call: act on it, then on a resume that arrived
+/// before it (only after a park; any other reply makes it moot).
+pub fn on_supervisor_reply(t: &Arc<Thread>) {
+    let early = {
+        let mut call = t.supervisor_call.lock();
+        call.0 = false;
+        call.1.take()
+    };
+    let parked = t.ipc_buffer().is_some_and(|b| b.label == REPLY_PARK);
+    on_reply(t);
+    if parked && let Some((label, data)) = early {
+        let Some(dst) = t.ipc_buffer() else { return };
+        dst.label = label;
+        dst.len = data.len() as u32;
+        dst.data[..data.len()].copy_from_slice(&data);
+        dst.cap_count = 0;
+        on_reply(t);
+    }
 }
 
 /// The supervisor replied to `t`'s message: load the result and let it run.

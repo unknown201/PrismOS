@@ -446,6 +446,10 @@ pub struct Thread {
     pub fs_base: AtomicU64,
     /// The thread whose `call` we received and must `reply` to.
     pub reply_to: CpuCell<Option<Arc<Thread>>>,
+    /// A foreign thread between calling its supervisor and that supervisor's reply (true),
+    /// and a `ForeignResume` that arrived meanwhile (label, words): the supervisor may
+    /// have parked the thread and finished its wait before its own reply got here.
+    pub supervisor_call: spin::Mutex<(bool, Option<(u64, alloc::vec::Vec<u64>)>)>,
     /// While blocked on an endpoint or notification: which one (for cleanup on exit).
     pub blocked_on: CpuCell<Option<BlockedOn>>,
     /// While in `call`: the message to be transferred when a receiver shows up is in our
