@@ -82,7 +82,13 @@ pub struct Vma {
     /// first write, by the process (a fault) or by linuxd (an output buffer), copies
     /// this VMA's chunk into a frame of its own.
     cow: bool,
+    /// The last operation that changed this mapping (its page tables, frame or
+    /// copy-on-write state), and when (`SEQ`): for a fault that finds them disagreeing.
+    last: (&'static str, u64),
 }
+
+static SEQ: AtomicU64 = AtomicU64::new(1);
+fn seq() -> u64 { SEQ.fetch_add(1, Ordering::Relaxed) }
 
 /// Copy-on-write granularity: a write copies this much of a shared VMA, not all of it.
 const COW_CHUNK: u64 = 512 << 10;
@@ -153,6 +159,22 @@ pub struct Mm {
     /// address of the first page; 0 for an unmap), for a fault that finds the page tables
     /// disagreeing with the record.
     hist: alloc::collections::VecDeque<(&'static str, u64, u64, u64)>,
+    /// Who is inside right now (linuxd thread index + 1, and what): two at once means the
+    /// task's lock did not keep them apart, and the record and page tables part.
+    inside: AtomicU64,
+    inside_what: core::cell::Cell<&'static str>,
+}
+
+/// Marks an `Mm` entered for the length of an operation (see `Mm::enter`).
+pub struct Inside(*const AtomicU64, u64);
+
+impl Drop for Inside {
+    fn drop(&mut self) {
+        if self.1 != 0 {
+            // SAFETY: the Mm outlives the operation that entered it (a local of that call).
+            let _ = unsafe { &*self.0 }.compare_exchange(self.1, 0, Ordering::AcqRel, Ordering::Relaxed);
+        }
+    }
 }
 
 const HIST: usize = 2048;
@@ -194,6 +216,25 @@ impl Mm {
             brk: 0,
             mmap_cursor: MMAP_TOP,
             hist: alloc::collections::VecDeque::new(),
+            inside: AtomicU64::new(0),
+            inside_what: core::cell::Cell::new(""),
+        }
+    }
+
+    /// Enter for `what`; another thread already inside is named on the console.
+    fn enter(&self, what: &'static str) -> Inside {
+        let me = prism_rt::thread_block().thread_index as u64 + 1;
+        match self.inside.compare_exchange(0, me, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => {
+                self.inside_what.set(what);
+                Inside(&self.inside, me)
+            }
+            Err(other) if other == me => Inside(&self.inside, 0),
+            Err(other) => {
+                prism_rt::dprintln!("linuxd: {what} by thread {} while thread {} is inside the same memory map ({}): the task lock let two in",
+                    me - 1, other - 1, self.inside_what.get());
+                Inside(&self.inside, 0)
+            }
         }
     }
 
@@ -237,6 +278,7 @@ impl Mm {
 
     /// Map fresh zeroed memory at `addr` (or a free place when `addr` is None).
     pub fn map_anon(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        let _inside = self.enter("map_anon");
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
         let grows_down = prot & PROT_GROWSDOWN != 0;
         let prot = prot & !PROT_GROWSDOWN;
@@ -290,7 +332,7 @@ impl Mm {
             }
             if prot != 0 { self.note("map", at, pages, frame, 0); }
             let i = self.vmas.iter().position(|v| v.start > at).unwrap_or(self.vmas.len());
-            self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false });
+            self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false, last: ("new", seq()) });
             done += piece;
         }
         Ok(start)
@@ -300,6 +342,7 @@ impl Mm {
     /// frame for the whole range (a small one is mapped up front). A fork copies it for
     /// nothing, and a thread's 8 MiB stack or a runtime's arena costs what it touches.
     pub fn map_lazy(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        let _inside = self.enter("map_lazy");
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
         let len = page_up(len);
         if len == 0 {
@@ -321,7 +364,7 @@ impl Mm {
             None => self.find_free(0, len).ok_or(ENOMEM)?,
         };
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down, cow: false });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down, cow: false, last: ("new", seq()) });
         Ok(start)
     }
 
@@ -330,6 +373,7 @@ impl Mm {
     /// was already); Ok(false): no mapping there, or one the program may not touch
     /// (PROT_NONE; `internal` lifts that for linuxd's own accesses).
     pub fn populate(&mut self, addr: u64, internal: bool) -> Result<bool, i64> {
+        let _inside = self.enter("populate");
         let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end) else { return Ok(false) };
         // PROT_NONE is no touch for the program, populated or not: a fault there is a
         // fault (answering "run again" would re-fault for ever).
@@ -371,6 +415,7 @@ impl Mm {
         let v = &mut self.vmas[i];
         v.frame = Some(fr);
         v.frame_off = 0;
+        v.last = ("populate", seq());
         Ok(true)
     }
 
@@ -422,7 +467,7 @@ impl Mm {
     pub fn reserve_anon(&mut self, addr: Option<u64>, len: u64) -> Result<u64, i64> {
         let start = self.shared_range(addr, len)?;
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
-        self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false });
+        self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false, last: ("new", seq()) });
         Ok(start)
     }
 
@@ -455,7 +500,7 @@ impl Mm {
         }
         if prot != 0 { self.note("map shared", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false, last: ("new", seq()) });
         Ok(())
     }
 
@@ -475,7 +520,7 @@ impl Mm {
         }
         if prot != 0 { self.note("map file", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true, last: ("new", seq()) });
         Ok(())
     }
 
@@ -500,6 +545,7 @@ impl Mm {
                 may_write: v.may_write,
                 grows_down: v.grows_down,
                 cow: v.cow,
+                last: v.last,
             };
             v.end = addr;
             self.vmas.insert(i + 1, tail);
@@ -507,6 +553,7 @@ impl Mm {
     }
 
     pub fn unmap(&mut self, addr: u64, len: u64) {
+        let _inside = self.enter("munmap");
         let (start, end) = (page_down(addr), page_up(addr + len));
         self.split_at(start);
         self.split_at(end);
@@ -532,6 +579,7 @@ impl Mm {
     }
 
     pub fn protect(&mut self, addr: u64, len: u64, prot: u32) -> Result<(), i64> {
+        let _inside = self.enter("mprotect");
         if !addr.is_multiple_of(PAGE_SIZE) || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
         if len == 0 { return Ok(()); }
         let end = page_up(addr.checked_add(len).filter(|end| *end <= USER_LIMIT).ok_or(ENOMEM)?);
@@ -579,6 +627,7 @@ impl Mm {
                 }
             }
             v.prot = prot;
+            v.last = ("mprotect", seq());
         }
         for (what, at, pages, frame, off) in notes { self.note(what, at, pages, frame, off); }
         result
@@ -701,8 +750,12 @@ impl Mm {
     /// the program had been reading the page the tables held, so the record was the stale
     /// side, and a soak that did so crashed Frigate with corrupted objects.)
     pub fn audit(&self, addr: u64) -> (String, bool) {
+        let _inside = self.enter("audit");
         let page = page_down(addr);
-        let Some(v) = self.vmas.iter().find(|v| v.start <= page && page < v.end) else { return (String::from("no mapping there"), true) };
+        let Some(vi) = self.vmas.iter().position(|v| v.start <= page && page < v.end) else { return (String::from("no mapping there"), true) };
+        let v = &self.vmas[vi];
+        let (seen_start, seen_end) = (v.start, v.end);
+        let near: Vec<(u64, u64, bool)> = self.vmas[vi.saturating_sub(1)..(vi + 2).min(self.vmas.len())].iter().map(|w| (w.start, w.end, w.cow)).collect();
         let Some(fr) = v.frame.clone() else { return (String::from("not populated"), true) };
         let index = v.frame_off + (page - v.start) / PAGE_SIZE;
         let rights = rights_for(if v.cow { v.prot & !PROT_WRITE } else { v.prot });
@@ -712,8 +765,9 @@ impl Mm {
         let made = fr.2 + index * PAGE_SIZE;
         let slot = if fr.intact() { String::from("slot intact") } else { alloc::format!("SLOT {} REUSED: made for {made:#x}", fr.0) };
         let others = self.vmas.iter().filter(|w| w.start <= page && page < w.end).count();
-        (alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} frame #{} ({} holders, {slot}, {others} mapping(s) here) page {index} = {expected:#x} {rights:?}; page tables {found:?}; history{}",
-            v.start, v.end, v.prot, v.cow, v.shared, fr.1, Arc::strong_count(&fr) - 1, self.history(page)), differs)
+        (alloc::format!("record {:#x}..{:#x} prot {} cow {} shared {} last {:?} (now {}) frame #{} ({} holders, {slot}, {others} mapping(s) here) page {index} = {expected:#x} {rights:?}; page tables {found:?}; history{}",
+            v.start, v.end, v.prot, v.cow, v.shared, v.last, SEQ.load(Ordering::Relaxed), fr.1, Arc::strong_count(&fr) - 1, self.history(page))
+            + &alloc::format!("; seen {seen_start:#x}..{seen_end:#x} at #{vi} of {}, neighbours {near:x?}", self.vmas.len()), differs)
     }
 
     /// Any copy-on-write VMA left (its frames are shared with another address space)?
@@ -742,6 +796,7 @@ impl Mm {
     /// around it gets a frame of its own, or write access back when nobody else holds the
     /// frame any more. Ok(false): the address is not copy-on-write.
     pub fn break_cow(&mut self, addr: u64) -> Result<bool, i64> {
+        let _inside = self.enter("break_cow");
         let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end && v.cow) else { return Ok(false) };
         let (vstart, vend) = (self.vmas[i].start, self.vmas[i].end);
         // The last holder needs no copy; otherwise the chunk's frame comes first, and a
@@ -775,6 +830,7 @@ impl Mm {
                 mem::map_into(process, old.0, start, rights_for(v.prot), off, pages).map_err(|_| ENOMEM)?;
             }
             v.cow = false;
+            v.last = (if mapped { "cow last holder" } else { "cow last holder (no access)" }, seq());
             if mapped { self.note("cow last holder", start, pages, old.0, off); }
             return Ok(true);
         };
@@ -795,6 +851,7 @@ impl Mm {
         v.frame = Some(fr);
         v.frame_off = 0;
         v.cow = false;
+        v.last = (if mapped { "cow copy" } else { "cow copy (no access)" }, seq());
         if mapped { self.note("cow copy", start, pages, frame, 0); }
         Ok(true)
     }
@@ -842,6 +899,7 @@ impl Mm {
     /// A copy of this address space for a forked child in `slot`/`process`: every mapping
     /// gets fresh frames holding the same bytes, with the same protection.
     pub fn fork(&mut self, slot: usize, process: CapSlot) -> Result<Mm, i64> {
+        let _inside = self.enter("fork");
         let (vma_count, mapped) = (self.vmas.len(), self.mapped_pages());
         let failure = |stage: &str, v: &Vma, error: prism_abi::Error| {
             prism_rt::dprintln!("linuxd: fork {stage}: {error:?}, region {:#x}..{:#x} ({} pages at frame page {}, frame #{}), prot {}, shared {}, cow {}, {vma_count} VMAs, {mapped} mapped pages, pool {:?}",
@@ -862,7 +920,7 @@ impl Mm {
             let pages = len / PAGE_SIZE;
             let Some(parent_frame) = v.frame.clone() else {
                 // Not populated: nothing to share, both sides touch their own zero pages.
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, last: ("new", seq()) });
                 continue;
             };
             if v.shared {
@@ -871,7 +929,7 @@ impl Mm {
                     let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                     return Err(failure("shared child", v, e));
                 }
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false, last: ("new", seq()) });
                 continue;
             }
             // Private memory is shared copy-on-write: both sides map the parent's frame
@@ -884,12 +942,13 @@ impl Mm {
                 forked.push((v.start, pages));
             }
             v.cow = true;
+            v.last = ("fork (parent)", seq());
             mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e))?;
             if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages) {
                 let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                 return Err(failure("child", v, e));
             }
-            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true });
+            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true, last: ("new", seq()) });
         }
         if downgraded {
             crate::wake::phase("fork: flushing the parent's TLBs");

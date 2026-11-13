@@ -150,6 +150,7 @@ def main():
                     assert b'live cameras, streams and recordings OK' in data, 'live check incomplete'
                 assert b'shared file writeback failed' not in data, 'shared-file cleanup failed'
                 assert b"memory is not what linuxd's record says" not in data, 'page tables and linuxd parted'
+                assert b'the task lock let two in' not in data, 'two handlers inside one task'
                 assert b'orphan cleanup failed' not in data, 'unlinked-file cleanup failed'
                 if command == 'run loader-linux':
                     assert b'loader-linux: dynamic entry OK' in data

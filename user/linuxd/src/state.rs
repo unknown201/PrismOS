@@ -223,7 +223,11 @@ impl TaskCell {
     /// The task if its lock is free right now, else None (the event thread never waits
     /// behind a handler: that handler rechecks the task when it is done).
     pub fn try_lock(&self) -> Option<TaskGuard<'_>> {
-        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok().then_some(TaskGuard(self))
+        // `then`, not `then_some`: a guard built eagerly for a failed attempt was dropped
+        // at once, and its drop let go of the lock its real holder still had (a fork of a
+        // large process lost its lock to the event thread's attempt, and a page fault of
+        // the same task ran in the middle of it: page tables and linuxd's record parted).
+        self.busy.compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed).is_ok().then(|| TaskGuard(self))
     }
 
     /// Is the task's lock held right now (for diagnostics)?

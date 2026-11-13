@@ -27,6 +27,9 @@ struct Frames {
     ram: &'static [u64],
     /// Frames that were ever marked free (usable RAM minus the bitmap itself).
     total: usize,
+    /// Frames sitting in some CPU's cache (free, though the bitmap says allocated): a
+    /// second free of one of them is caught here, whichever CPU it comes through.
+    cached: &'static [AtomicU64],
 }
 
 static ALLOC: Once<Frames> = Once::new();
@@ -122,7 +125,7 @@ pub fn init(info: &BootInfo) {
         .expect("no usable memory");
     let frames = (max_end / FRAME_SIZE) as usize;
     let words = frames.div_ceil(64);
-    let bitmap_bytes = (words * 8 * 2) as u64; // free bitmap + RAM bitmap
+    let bitmap_bytes = (words * 8 * 3) as u64; // free bitmap + RAM bitmap + cached bitmap
 
     // Find a usable region big enough to hold the bitmap itself; carve it from the start.
     let home = info
@@ -141,6 +144,10 @@ pub fn init(info: &BootInfo) {
     let ram: &'static mut [u64] =
         unsafe { core::slice::from_raw_parts_mut(bitmap_virt.as_mut_ptr::<u64>().add(words), words) };
     ram.fill(0);
+    // SAFETY: third part of the same reserved region.
+    let cached: &'static [AtomicU64] =
+        unsafe { core::slice::from_raw_parts(bitmap_virt.as_ptr::<AtomicU64>().add(2 * words), words) };
+    for w in cached { w.store(0, Ordering::Relaxed); }
     let free = AtomicBitmap::new(free_words, frames);
 
     let bitmap_end = bitmap_phys.as_u64() + bitmap_bytes.next_multiple_of(FRAME_SIZE);
@@ -160,7 +167,7 @@ pub fn init(info: &BootInfo) {
             start += FRAME_SIZE;
         }
     }
-    ALLOC.call_once(|| Frames { free, ram, total });
+    ALLOC.call_once(|| Frames { free, ram, total, cached });
 }
 
 /// Allocate `count` physically contiguous frames aligned to `align` frames. Frames are not
@@ -189,6 +196,7 @@ fn flush_cache() {
     let f = frames();
     let mut c = CACHES.borrow();
     for k in 0..c.len {
+        set_cached(f, c.frames[k], false);
         f.free.free(c.frames[k]);
     }
     c.len = 0;
@@ -207,6 +215,7 @@ pub fn alloc_frame() -> Option<PhysAddr> {
             let Some(i) = f.free.claim_one() else { break };
             let n = c.len;
             c.frames[n] = i;
+            set_cached(f, i, true);
             c.len += 1;
         }
     }
@@ -215,21 +224,46 @@ pub fn alloc_frame() -> Option<PhysAddr> {
     }
     c.len -= 1;
     CACHED[cpu].store(c.len, Ordering::Relaxed);
+    set_cached(f, c.frames[c.len], false);
     Some(PhysAddr::new(c.frames[c.len] as u64 * FRAME_SIZE))
 }
 
+fn set_cached(f: &Frames, i: usize, on: bool) {
+    let bit = 1u64 << (i % 64);
+    if on { f.cached[i / 64].fetch_or(bit, Ordering::AcqRel); } else { f.cached[i / 64].fetch_and(!bit, Ordering::AcqRel); }
+}
+
+fn is_cached(f: &Frames, i: usize) -> bool {
+    f.cached[i / 64].load(Ordering::Acquire) & (1 << (i % 64)) != 0
+}
+
+/// A frame freed while it is free already (in the bitmap or some CPU's cache) is a frame
+/// two owners would get next: named and not freed again.
+#[track_caller]
+fn double_free(f: &Frames, i: usize) -> bool {
+    if f.free.is_free(i) || is_cached(f, i) {
+        let at = core::panic::Location::caller();
+        crate::kprintln!("frames: frame {:#x} freed twice ({}:{}); left alone", i as u64 * FRAME_SIZE, at.file(), at.line());
+        return true;
+    }
+    false
+}
+
+#[track_caller]
 pub fn free_frames(start: PhysAddr, count: usize) {
     let f = frames();
     let first = (start.as_u64() / FRAME_SIZE) as usize;
     if count == 1 && caching() {
         debug_assert!(f.ram[first / 64] & (1 << (first % 64)) != 0, "freeing frame {first} that is not RAM");
-        debug_assert!(!f.free.is_free(first), "frame {first} freed twice");
+        if double_free(f, first) {
+            return;
+        }
         let cpu = crate::cpu::current() as usize;
         let mut c = CACHES.borrow();
-        debug_assert!(!c.frames[..c.len].contains(&first), "frame {first} freed twice");
         if c.len == CACHE {
             // Full: hand the older half back to the bitmap.
             for k in 0..BATCH {
+                set_cached(f, c.frames[k], false);
                 let fresh = f.free.free(c.frames[k]);
                 debug_assert!(fresh);
             }
@@ -238,14 +272,17 @@ pub fn free_frames(start: PhysAddr, count: usize) {
         }
         let n = c.len;
         c.frames[n] = first;
+        set_cached(f, first, true);
         c.len += 1;
         CACHED[cpu].store(c.len, Ordering::Relaxed);
         return;
     }
     for i in first..first + count {
         debug_assert!(f.ram[i / 64] & (1 << (i % 64)) != 0, "freeing frame {i} that is not RAM");
-        let fresh = f.free.free(i);
-        debug_assert!(fresh, "frame {i} freed twice");
+        if double_free(f, i) {
+            continue;
+        }
+        f.free.free(i);
     }
 }
 
