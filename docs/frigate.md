@@ -536,3 +536,40 @@ Soaks start Frigate with its manifest arguments again.
 copy-on-write fork here; a child that writes its exec error into the parent's memory
 is not seen by the parent. `madvise` is still a no-op returning success, so
 `MADV_DONTNEED` does not zero pages.
+
+## The API behind a held task table (2026-11-12 to 2026-11-13)
+
+Once the memory fixes were in, Frigate's main process stayed up and logged "Starting
+FastAPI app", but nginx answered 500 for every API call. Two things stood between them.
+netd left a listener's backlog socket Closed for good when its connection was reset
+before the program accepted it (nginx giving up on a slow `/auth` subrequest); after
+eight of those FastAPI's port refused every connection. Such sockets now listen again,
+and an aborted socket stays until its reset has actually been sent. With that,
+`/api/version` answered for the first time (soak 49, after 18 s).
+
+The rest of the time went to linuxd's task table. The event thread, which wakes every
+parked Linux thread, reported waiting up to 47 s for the table in one pass (soak 51).
+Every holder of the table's write lock that then waited for a task's own lock let one
+task's slow call (a 3 s poll, a store read) stop every other Linux syscall: creating a
+thread, `kill`/`tgkill` (which locked every task to compare pids), a process's end
+(which did the same to find its children and parent) and the `/proc` rebuild (which
+locked every process of the principal and rebuilt all their entries, descriptors
+included, on each open under `/proc`; Frigate's psutil and its ffmpeg children open them
+by the hundred). A new thread is now made under its own task's lock; pid, owner and
+parent pid live in the task's cell and are matched without locking; `/proc` is rebuilt
+under a shared hold, for the one process a path names (or only the machine's files),
+and a full rebuild for a listing of `/proc` at most once a second unless a process came
+or went. linuxd's event and serve threads also run above the programs they serve.
+
+Soak 53 reached the first camera frames: porch at 1.0 fps and doorbell at 0.4 fps
+processed by Frigate, the ONNX detector at 72 ms per inference, `/api/version` in 16-26 s.
+`latest.jpg` and the recordings summary still timed out in nginx.
+
+Soak 54 (build dfba9e5, the scoped `/proc` rebuild) reached the camera milestone: nine
+minutes after start `/api/version` answered in 0.2-0.6 s and `/api/stats` in 0.3 s, the
+doorbell and porch ran at their configured 5 fps, `/api/porch/latest.jpg` returned a
+91 KB JPEG, and the porch had recorded segments on the store (15 s and 12.5 s, about
+1.25 MB each; one served as a 556 KB MP4 clip). The event thread waited 10-77 ms per 30 s
+for the table instead of tens of seconds. Still open: occasional replies after ~35 s
+(and 77 s for the clip), the doorbell's recordings, MQTT disconnects, and the three
+Amcrest cameras, which piper cannot reach (house firewall).
