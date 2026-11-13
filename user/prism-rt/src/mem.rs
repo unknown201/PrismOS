@@ -59,7 +59,9 @@ pub fn map_into(
 }
 
 pub fn unmap_from(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
-    check(syscall3(Syscall::MemUnmap, process as u64, vaddr, count)).map(|_| ())
+    // The lazy flag is the fourth argument: syscall3 left r10 as it was, and the kernel
+    // read whatever it held (an unmap that was meant to wait for every CPU sometimes did not).
+    check(syscall4(Syscall::MemUnmap, process as u64, vaddr, count, 0)).map(|_| ())
 }
 
 /// Take access away from `count` mapped pages at `vaddr` in `process` (0: this one),
