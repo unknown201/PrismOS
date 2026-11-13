@@ -414,21 +414,18 @@ fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
     if sig >= NSIG as u64 {
         return Action::Ret(-EINVAL);
     }
-    let (my_pid, my_pgid) = {
-        let me = st.at(slot).unwrap();
-        let me = me.lock();
-        (me.pid, me.pgid)
-    };
+    // Under the table's write lock: a pid is matched without locking any task (one busy
+    // in a long call held every Linux syscall behind this scan); only a process-group
+    // match reads the (changeable) group under each task's lock.
+    let my_pid = st.at(slot).unwrap().pid;
+    let my_pgid = if pid <= 0 && pid != -1 { st.at(slot).unwrap().lock().pgid } else { 0 };
     let targets: Vec<usize> = (0..st.tasks.len())
         .filter(|&i| {
-            st.at(i).is_some_and(|c| {
-                let t = c.lock();
-                match pid {
-                    p if p > 0 => t.pid as i64 == p,
-                    0 => t.pgid == my_pgid,
-                    -1 => t.pid != my_pid,
-                    p => t.pgid as i64 == -p,
-                }
+            st.at(i).is_some_and(|c| match pid {
+                p if p > 0 => c.pid as i64 == p,
+                -1 => c.pid != my_pid,
+                0 => c.lock().pgid == my_pgid,
+                p => c.lock().pgid as i64 == -p,
             })
         })
         .collect();
@@ -454,13 +451,14 @@ fn tgkill(st: &mut State, slot: usize, ti: usize, tgid: i64, tid: i64, sig: u64)
     if sig >= NSIG as u64 || tid <= 0 {
         return Action::Ret(-EINVAL);
     }
-    let my_pid = st.at(slot).unwrap().lock().pid;
+    let my_pid = st.at(slot).unwrap().pid;
+    // A thread group named: only that task is locked (see `kill`).
     let Some((target, th)) = (0..st.tasks.len()).find_map(|i| {
         let c = st.at(i)?;
-        let t = c.lock();
-        if tgid > 0 && t.pid as i64 != tgid {
+        if tgid > 0 && c.pid as i64 != tgid {
             return None;
         }
+        let t = c.lock();
         t.thread_by_tid(tid as u32).map(|th| (i, th))
     }) else {
         return Action::Ret(-ESRCH);
