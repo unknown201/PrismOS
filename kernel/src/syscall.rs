@@ -102,13 +102,39 @@ fn owner_cpu(cur: &Arc<Thread>, n: Syscall, f: &TrapFrame) -> Option<u32> {
 }
 
 /// After a shootdown: free the page tables that the unmapped `gone` ranges left empty.
+/// After the shootdown for an unmap (counted in `inflight` when its entries were
+/// cleared): free the tables its ranges left empty, once no other unmap is between
+/// clearing its entries and its shootdown. A table freed while another CPU may still
+/// cache it is a table that CPU walks after its frame is reused: wrong translations in
+/// a Linux process (pages of another frame, read-only) and in linuxd's mirror.
 fn prune_after(target: &Arc<Process>, gone: &[crate::mm::addrspace::Mapping]) {
-    if gone.is_empty() {
+    let mut space = target.space.lock();
+    space.inflight = space.inflight.saturating_sub(1);
+    for m in gone {
+        space.prune_later.push((m.vaddr, m.vaddr + m.count * 4096));
+    }
+    if space.inflight != 0 {
         return;
     }
-    let mut space = target.space.lock();
-    for m in gone {
-        space.prune_tables(m.vaddr, m.vaddr + m.count * 4096);
+    let ranges = core::mem::take(&mut space.prune_later);
+    let mut detached = alloc::vec::Vec::new();
+    for (start, end) in ranges {
+        space.prune_tables(start, end, &mut detached);
+    }
+    if detached.is_empty() {
+        return;
+    }
+    let l4 = space.l4().as_u64();
+    drop(space);
+    // Every CPU forgets the detached tables (this one too, when it runs this space:
+    // linuxd's own mirror) before their frames can be reused.
+    crate::cpu::shootdown(l4);
+    if x86_64::registers::control::Cr3::read().0.start_address().as_u64() == l4 {
+        x86_64::instructions::tlb::flush_all();
+    }
+    for table in detached {
+        crate::mm::frame::free_frames(table, 1);
+        crate::mm::frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -287,6 +313,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 let mut space = target.space.lock();
                 if space.deferred_overlaps(c, g) {
                     space.deferred_pages = 0;
+                    space.inflight += 1;
                     Some((core::mem::take(&mut space.deferred), space.l4()))
                 } else {
                     None
@@ -323,11 +350,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                         return ok(0);
                     }
                     space.deferred_pages = 0;
+                    space.inflight += 1;
                     (core::mem::take(&mut space.deferred), space.l4())
                 } else {
                     let mut gone = gone;
                     gone.append(&mut space.deferred);
                     space.deferred_pages = 0;
+                    space.inflight += 1;
                     (gone, space.l4())
                 }
             };
@@ -359,6 +388,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let (gone, l4) = {
                 let mut space = target.space.lock();
                 space.deferred_pages = 0;
+                space.inflight += 1;
                 (core::mem::take(&mut space.deferred), space.l4())
             };
             crate::cpu::shootdown(l4.as_u64());

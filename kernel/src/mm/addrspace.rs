@@ -56,6 +56,12 @@ pub struct AddressSpace {
     pub deferred: Vec<Mapping>,
     /// Pages in `deferred` (their frames are held until the next shootdown).
     pub deferred_pages: u64,
+    /// Unmaps whose entries are cleared but whose shootdown has not finished yet: until
+    /// it has, another CPU may still cache the tables those entries were in, so no table
+    /// may be freed (`prune_after`).
+    pub inflight: u32,
+    /// Ranges to prune once nothing is in flight.
+    pub prune_later: Vec<(u64, u64)>,
 }
 
 /// Lazily unmapped mappings, or pages, kept before one shootdown frees them all: enough
@@ -93,6 +99,8 @@ impl AddressSpace {
             mappings: BTreeMap::new(),
             deferred: Vec::new(),
             deferred_pages: 0,
+            inflight: 0,
+            prune_later: Vec::new(),
         })
     }
 
@@ -110,6 +118,7 @@ impl AddressSpace {
         self.mappings.clear();
         self.deferred.clear();
         self.deferred_pages = 0;
+        self.prune_later.clear();
         // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
         // no CPU runs on these tables any more.
         let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
@@ -151,13 +160,22 @@ impl AddressSpace {
     /// range: until then a CPU's paging-structure cache may still point at them. (A
     /// process that maps and unmaps at ever new addresses, as Python's allocator does
     /// through linuxd's mirror, left a table behind for every 2 MiB it ever touched.)
-    pub fn prune_tables(&mut self, vaddr: u64, end: u64) {
+    /// The tables are detached here, not freed: a CPU that walked the range after the
+    /// unmap's shootdown may cache them again, so the caller shoots down once more and
+    /// only then frees them (`detached`).
+    pub fn prune_tables(&mut self, vaddr: u64, end: u64, detached: &mut Vec<PhysAddr>) {
         let (mut at, end) = (vaddr & !0x1F_FFFF, end.min(USER_END));
         // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access.
         let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
         while at < end {
             let (i4, i3, i2) = ((at >> 39) as usize & 511, (at >> 30) as usize & 511, (at >> 21) as usize & 511);
+            let block = at;
             at += 0x20_0000;
+            // A table emptied by a lazy unmap is still cached by other CPUs until the
+            // next shootdown: it stays.
+            if self.deferred_overlaps(block, 512) {
+                continue;
+            }
             if i4 >= 256 || l4[i4].is_unused() {
                 continue;
             }
@@ -178,12 +196,10 @@ impl AddressSpace {
                 continue;
             }
             e2.set_unused();
-            frame::free_frames(l1p, 1);
-            frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+            detached.push(l1p);
             if l2.iter().all(|e| e.is_unused()) {
                 l3[i3].set_unused();
-                frame::free_frames(l2p, 1);
-                frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                detached.push(l2p);
             }
         }
     }
