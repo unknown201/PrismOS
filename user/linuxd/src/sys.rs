@@ -418,8 +418,9 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     const MAP_POPULATE: u32 = 0x8000;
     let lazy = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED == 0 && flags & MAP_POPULATE == 0;
     let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else { m.map_anon(at, len, prot) };
-    let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) {
-        // Honour the hint when free.
+    let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) && t.mm.range_free(addr, len) {
+        // Honour the hint when free (only then: a map at an address replaces what is
+        // there, as for MAP_FIXED, and a hint over live memory zeroed it).
         match map(&mut t.mm, Some(addr)) {
             Ok(s) => s,
             Err(_) => map(&mut t.mm, None)?,
