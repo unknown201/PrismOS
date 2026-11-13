@@ -251,14 +251,33 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
             return Err(e);
         }
     };
+    // clone's arguments for a new process (fork and vfork have none): a stack of its own,
+    // its TLS, and where the parent's and the child's memory get the child's tid. glibc's
+    // fork asks for the child's thread block to get it (CLONE_CHILD_SETTID); without it
+    // the child's glibc took itself for the parent's thread.
+    let a = regs.args();
+    let (flags, stack, ptid, ctid, tls) = if regs.nr() == SYS_CLONE { (a[0], a[1], a[2], a[3], a[4]) } else { (0, 0, 0, 0, 0) };
+    let mut mm = mm;
+    if flags & CLONE_CHILD_SETTID != 0 && mm.write_u32(ctid, pid).is_err() {
+        dprintln!("linuxd: {}: fork could not set the child's tid at {ctid:#x}", parent.name);
+    }
+    if flags & CLONE_PARENT_SETTID != 0 {
+        let _ = parent.mm.write_u32(ptid, pid);
+    }
     crate::wake::phase("fork: thread");
-    let (tcap, index) = new_thread(process, regs.0[R_RIP], regs.0[R_RSP], parent.priority)?;
+    let rsp = if stack != 0 { stack } else { regs.0[R_RSP] };
+    let (tcap, index) = new_thread(process, regs.0[R_RIP], rsp, parent.priority)?;
     let mut child_regs = *regs;
     child_regs.0[R_RAX] = 0;
+    child_regs.0[R_RSP] = rsp;
+    if flags & CLONE_SETTLS != 0 {
+        child_regs.0[R_FS_BASE] = tls;
+    }
     load_registers(tcap, &child_regs)?;
     // The child's one thread is the forking thread: same mask and alternate stack.
     let mut th = LThread::new(index, pid, tcap, parent.threads[ti].sigmask);
     th.altstack = parent.threads[ti].altstack;
+    th.clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
     crate::wake::phase("fork: task");
     Ok(Task {
         argv: parent.argv.clone(),
