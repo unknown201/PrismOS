@@ -842,6 +842,17 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         }
     }
     let Some(c) = &tcp[i] else { return };
+    // The 30 s timeout given at connect is for a peer that never answers the SYN. smoltcp
+    // also applies it to a connection whose peer has been quiet that long when there is
+    // something to send, so an idle MQTT connection was cut at Frigate's next publish or
+    // keep-alive (every 30-60 s); it is cleared once the connection is up.
+    if c.listening_port.is_none() && c.listener_of.is_none() {
+        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+        if s.timeout().is_some() && s.state() == tcp::State::Established {
+            s.set_timeout(None);
+        }
+    }
+    let Some(c) = &tcp[i] else { return };
     let now = if c.listening_port.is_some() {
         let pending = tcp.iter().flatten().any(|k| k.listener_of == Some(i) && acceptable(sockets.get::<tcp::Socket>(k.handle)));
         (pending, false, true)
@@ -1616,8 +1627,7 @@ fn serve(ep: CapSlot) -> ! {
                     // A peer that never answers the SYN (a camera on an unreachable VLAN)
                     // fails the connect after a while instead of leaving the caller in
                     // SYN-SENT for ever: Frigate's probe of such a camera hung its whole
-                    // start-up. Once established the timeout only applies to data in
-                    // flight, so an idle connection is left alone.
+                    // start-up. Cleared once established (`continue_tcp`).
                     sock.set_timeout(Some(smoltcp::time::Duration::from_secs(30)));
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
