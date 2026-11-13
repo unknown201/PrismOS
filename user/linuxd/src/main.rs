@@ -1207,6 +1207,9 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
     Some(next)
 }
 
+/// The event thread's time in 30 s: waiting for the table (total, longest), attending tasks.
+static PASS_LOCK: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+
 /// linuxd's event and serve threads: above Linux programs (8), below realtime (12).
 const SUPERVISOR_PRIORITY: u64 = 10;
 
@@ -1239,8 +1242,12 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             // attended: re-running a parked call can block (a store or netd request),
             // and a reader held meanwhile stood every writer (fork, exit) and then every
             // other reader still behind it, for as long as that call took.
+            let lock_started = sys::now_us();
             let cells: Vec<(usize, alloc::sync::Arc<TaskCell>)> = {
                 let st = read_state();
+                let waited = sys::now_us().saturating_sub(lock_started);
+                PASS_LOCK[0].fetch_add(waited, Ordering::Relaxed);
+                PASS_LOCK[1].fetch_max(waited, Ordering::Relaxed);
                 (0..st.tasks.len()).filter_map(|slot| st.at(slot).map(|c| (slot, c))).collect()
             };
             if full {
@@ -1256,7 +1263,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                     continue;
                 }
                 let attend_started = sys::now_us();
-                let Some(next) = attend(cell, slot, now, full, summary, &mut ended, &mut dead) else {
+                let attended = attend(cell, slot, now, full, summary, &mut ended, &mut dead);
+                PASS_LOCK[2].fetch_add(sys::now_us().saturating_sub(attend_started), Ordering::Relaxed);
+                let Some(next) = attended else {
                     // A handler has the task: it rechecks it when done; try again soon all
                     // the same (its wake-up may have come after that handler looked).
                     busy.push(k);
@@ -1287,8 +1296,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             dprintln!("linuxd: wake-ups in 30 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
-            dprintln!("linuxd: event thread in 30 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {})",
-                p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed));
+            let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            dprintln!("linuxd: event thread in 30 s: {} full passes ({} ms avg, {} ms max), {} named passes ({} ms avg, {} ms max), longest attend {} ms (task {}); {} ms waiting for the table ({} ms max), {} ms attending",
+                p[0], if p[0] > 0 { p[1] / p[0] / 1000 } else { 0 }, p[2] / 1000, p[3], if p[3] > 0 { p[4] / p[3] / 1000 } else { 0 }, p[5] / 1000, attend_max / 1000, ATTEND_MAX_TASK.load(Ordering::Relaxed),
+                l[0] / 1000, l[1] / 1000, l[2] / 1000);
             // Threads blocked in a futex wait for over a minute (invisible here: the
             // kernel holds those waits), with what their word holds now.
             let _ = prism_rt::thread::futex_report(20);
