@@ -86,11 +86,36 @@ struct TcpConn {
     /// is aborted after a minute, as Linux's tcp_fin_timeout does.
     closed_ms: u64,
     trace_stage: u8,
+    /// An RTSP connection (remote port 554), watched for stalls (see `Watch`).
+    watch: Option<alloc::boxed::Box<Watch>>,
 }
+
+/// Stall diagnostics for a camera stream. Frigate's record ffmpegs lost their Reolink
+/// streams ("RTP: bad cseq", then a 5-10 s read timeout) while the same bytes, read the
+/// same way from the PC, arrive intact: who went quiet, the camera (nothing arriving
+/// while the receive buffer had room) or the reader (the buffer full, nothing read)?
+struct Watch {
+    /// Receive queue at the last look, and bytes the program took since.
+    queued: usize,
+    taken: usize,
+    total_in: u64,
+    last_arrival_ms: u64,
+    last_read_ms: u64,
+    /// When the receive buffer became full (0: not full).
+    full_since_ms: u64,
+    max_quiet_ms: u64,
+    max_full_ms: u64,
+    max_unread_ms: u64,
+    started_ms: u64,
+    done: bool,
+}
+
+/// RTSP connections stalled longer than this are reported as it happens.
+const WATCH_REPORT_MS: u64 = 3_000;
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0 }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
     }
 }
 
@@ -863,6 +888,12 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
             s.set_timeout(None);
         }
     }
+    if let Some(c) = tcp[i].as_mut()
+        && c.listening_port.is_none()
+        && c.listener_of.is_none()
+    {
+        watch_rtsp(i, c, sockets.get::<tcp::Socket>(c.handle));
+    }
     let Some(c) = &tcp[i] else { return };
     let now = if c.listening_port.is_some() {
         let pending = tcp.iter().flatten().any(|k| k.listener_of == Some(i) && acceptable(sockets.get::<tcp::Socket>(k.handle)));
@@ -913,6 +944,70 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
             let _ = cap::delete(ntf);
         }
         tcp[i] = None;
+    }
+}
+
+/// Look at an RTSP connection after a poll (see `Watch`).
+fn watch_rtsp(h: usize, c: &mut TcpConn, s: &tcp::Socket) {
+    let now = sys::uptime_ms();
+    let peer = match s.remote_endpoint() {
+        Some(IpEndpoint { addr: IpAddress::Ipv4(a), port: 554 }) => a,
+        _ => return,
+    };
+    if c.watch.is_none() {
+        if s.state() != tcp::State::Established {
+            return;
+        }
+        c.watch = Some(alloc::boxed::Box::new(Watch { queued: 0, taken: 0, total_in: 0, last_arrival_ms: now, last_read_ms: now, full_since_ms: 0, max_quiet_ms: 0, max_full_ms: 0, max_unread_ms: 0, started_ms: now, done: false }));
+    }
+    let w = c.watch.as_mut().unwrap();
+    if w.done {
+        return;
+    }
+    let queued = s.recv_queue();
+    let arrived = (queued + w.taken).saturating_sub(w.queued);
+    w.taken = 0;
+    w.queued = queued;
+    // Less than a segment of room: the window is (about) closed.
+    let full = s.recv_capacity().saturating_sub(queued) < 1460;
+    if arrived > 0 {
+        let quiet = now.saturating_sub(w.last_arrival_ms);
+        if w.full_since_ms == 0 && quiet > w.max_quiet_ms {
+            w.max_quiet_ms = quiet;
+            if quiet >= WATCH_REPORT_MS {
+                dprintln!("netd: rtsp {peer} (handle {h}): nothing arrived for {quiet} ms with room in the buffer ({queued} B queued, last read {} ms ago)", now.saturating_sub(w.last_read_ms));
+            }
+        }
+        w.last_arrival_ms = now;
+        w.total_in += arrived as u64;
+    }
+    if full && w.full_since_ms == 0 {
+        w.full_since_ms = now;
+    } else if !full && w.full_since_ms != 0 {
+        let held = now.saturating_sub(w.full_since_ms);
+        w.max_full_ms = w.max_full_ms.max(held);
+        if held >= WATCH_REPORT_MS {
+            dprintln!("netd: rtsp {peer} (handle {h}): receive buffer full for {held} ms (the program's last read {} ms before it drained)", now.saturating_sub(w.last_read_ms));
+        }
+        w.full_since_ms = 0;
+        // Nothing could arrive while full: not the camera's quiet.
+        w.last_arrival_ms = now;
+    }
+    if s.state() != tcp::State::Established {
+        w.done = true;
+        let unread = now.saturating_sub(w.last_read_ms);
+        dprintln!("netd: rtsp {peer} (handle {h}): {:?} after {} s, {} KiB in; longest quiet {} ms, longest full buffer {} ms, longest between reads {} ms (last read {unread} ms ago, {queued} B unread)",
+            s.state(), now.saturating_sub(w.started_ms) / 1000, w.total_in / 1024, w.max_quiet_ms, w.max_full_ms, w.max_unread_ms.max(unread));
+    }
+}
+
+/// The program took `n` bytes from connection `h` (an RTSP stream's `Watch`).
+fn watch_read(c: &mut TcpConn, n: usize) {
+    if let Some(w) = c.watch.as_mut() {
+        let now = sys::uptime_ms();
+        w.max_unread_ms = w.max_unread_ms.max(now.saturating_sub(w.last_read_ms));
+        w.last_read_ms = now;
+        w.taken += n;
     }
 }
 
@@ -1029,6 +1124,23 @@ fn with_conn_mut<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>
     let r = f(s);
     if c.listening_port.is_none() {
         c.last = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+    }
+    Some(r)
+}
+
+/// `with_conn_mut` for a receive: `f` also returns the bytes taken (an RTSP stream's watch).
+fn with_conn_recv<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) -> (R, usize)) -> Option<R> {
+    let mut st = STACK.lock();
+    let Stack { node, vifs, .. } = &mut *st;
+    let Net { tcp, sockets, .. } = net_of(node, vifs, net)?;
+    let c = tcp.get_mut(h)?.as_mut()?;
+    let s = sockets.get_mut::<tcp::Socket>(c.handle);
+    let (r, n) = f(s);
+    if c.listening_port.is_none() {
+        c.last = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+    }
+    if n > 0 {
+        watch_read(c, n);
     }
     Some(r)
 }
@@ -1668,9 +1780,9 @@ fn serve(ep: CapSlot) -> ! {
                 trace_stage(my_net, h, 3, "first recv");
                 // Never take more than the caller keeps: what it drops would be lost.
                 let want = if msg.len() >= 2 && msg.word(1) != 0 { (msg.word(1) as usize).min(net::MAX_BYTES) } else { net::MAX_BYTES };
-                let got = with_conn_mut(my_net, h, |s| {
+                let got = with_conn_recv(my_net, h, |s| {
                     let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
-                    (n, n == 0 && peer_finished(s))
+                    ((n, n == 0 && peer_finished(s)), n)
                 });
                 kick();
                 match got {
@@ -1687,9 +1799,9 @@ fn serve(ep: CapSlot) -> ! {
                         let len = ((pages * 4096) as usize - off).min(max);
                         // SAFETY: pages writable pages mapped at va until unmapped below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
-                        let r = with_conn_mut(my_net, h, |s| {
+                        let r = with_conn_recv(my_net, h, |s| {
                             let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
-                            (n == 0 && peer_finished(s), n)
+                            ((n == 0 && peer_finished(s), n), n)
                         });
                         let _ = mem::unmap_from(0, va, pages);
                         kick();
