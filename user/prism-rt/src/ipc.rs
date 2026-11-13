@@ -152,3 +152,19 @@ impl Reply {
         n
     }
 }
+
+/// Run `f` with the message already built in this thread's IPC buffer kept. Work done
+/// after a reply is built (a child started, a task torn down, a parked thread resumed)
+/// makes calls of its own through the same buffer: without this the reply sent was
+/// theirs (a fork could return the store's answer instead of the child's pid).
+pub fn keep_message<R>(f: impl FnOnce() -> R) -> R {
+    let kept = *crate::ipc_buffer();
+    let r = f();
+    let b = crate::ipc_buffer();
+    b.label = kept.label;
+    b.len = kept.len;
+    b.cap_count = kept.cap_count;
+    b.data = kept.data;
+    b.caps = kept.caps;
+    r
+}

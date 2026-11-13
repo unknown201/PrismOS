@@ -458,6 +458,9 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         if let Some(how) = ended {
             finish(&mut st, slot, how);
         }
+        // The table guard's drop tears down tasks that ended (store calls through the
+        // IPC buffer): before the reply is built.
+        drop(st);
         return reply_for(&act, &regs);
     }
     // A look at /proc shows the other tasks: the view is refreshed with the whole table.
@@ -510,10 +513,12 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     };
     // A child built by a fork goes into the table now, with no task lock held, and
     // starts; its parent learns the pid from the reply after that.
-    process::insert_children();
-    if let Some(how) = ended {
-        finish_by_kpid(kpid, how);
-    }
+    ipc::keep_message(|| {
+        process::insert_children();
+        if let Some(how) = ended {
+            finish_by_kpid(kpid, how);
+        }
+    });
     reply
 }
 
@@ -632,7 +637,7 @@ fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
         (reply_for(&act, &regs), matches!(act, Action::Kill))
     };
     if ended {
-        finish_by_kpid(kpid, "signalled");
+        ipc::keep_message(|| finish_by_kpid(kpid, "signalled"));
     }
     reply
 }
