@@ -354,9 +354,55 @@ fn measure_busy(sched: &Scheduler) {
     idle0.store(idle, Ordering::Relaxed);
 }
 
+/// What each CPU ran at its last tick: kernel pid << 16 | thread index (0: idle), and the
+/// first 16 bytes of the process name. CPU 0 names them every 10 s while every CPU is busy
+/// with a program (soaks 56-57: all CPUs spun in a Linux program's code and every service,
+/// the console included, starved; the samples gave addresses but not the program).
+static RUNNING: [AtomicU64; crate::cpu::MAX_CPUS] = [const { AtomicU64::new(0) }; crate::cpu::MAX_CPUS];
+static RUNNING_NAME: [[AtomicU64; 2]; crate::cpu::MAX_CPUS] = [const { [const { AtomicU64::new(0) }; 2] }; crate::cpu::MAX_CPUS];
+static RUNNING_REPORTED: AtomicU64 = AtomicU64::new(0);
+
+fn note_running(cur: Option<&Arc<Thread>>) {
+    let me = crate::cpu::current() as usize;
+    let Some(t) = cur else { RUNNING[me].store(0, Ordering::Relaxed); return };
+    let Some(p) = &t.process else { RUNNING[me].store(0, Ordering::Relaxed); return };
+    RUNNING[me].store(p.pid << 16 | (t.index as u64 & 0xffff), Ordering::Relaxed);
+    if let Some(name) = p.name.try_lock() {
+        let mut b = [0u8; 16];
+        let src = name.as_bytes();
+        let src = &src[src.len().saturating_sub(16)..];
+        b[..src.len()].copy_from_slice(src);
+        RUNNING_NAME[me][0].store(u64::from_le_bytes(b[..8].try_into().unwrap()), Ordering::Relaxed);
+        RUNNING_NAME[me][1].store(u64::from_le_bytes(b[8..].try_into().unwrap()), Ordering::Relaxed);
+    }
+    if me != 0 {
+        return;
+    }
+    let now = crate::arch::x86_64::tsc::uptime_us();
+    if now.saturating_sub(RUNNING_REPORTED.load(Ordering::Relaxed)) < 10_000_000 {
+        return;
+    }
+    let n = crate::cpu::count() as usize;
+    if (0..n).any(|c| RUNNING[c].load(Ordering::Relaxed) == 0) {
+        return;
+    }
+    RUNNING_REPORTED.store(now, Ordering::Relaxed);
+    let mut line = alloc::string::String::from("sched: every CPU busy:");
+    for c in 0..n {
+        let r = RUNNING[c].load(Ordering::Relaxed);
+        let mut b = [0u8; 16];
+        b[..8].copy_from_slice(&RUNNING_NAME[c][0].load(Ordering::Relaxed).to_le_bytes());
+        b[8..].copy_from_slice(&RUNNING_NAME[c][1].load(Ordering::Relaxed).to_le_bytes());
+        let name = core::str::from_utf8(&b).unwrap_or("?").trim_end_matches('\0');
+        line.push_str(&alloc::format!(" cpu{c} {name} (kernel pid {} thread {})", r >> 16, r & 0xffff));
+    }
+    crate::kprintln!("{line}");
+}
+
 pub fn on_tick() {
     let mut sched = SCHED.borrow();
     measure_busy(&sched);
+    note_running(sched.current.as_ref());
     let mut idle = false;
     if let Some(cur) = &sched.current {
         idle = cur.process.is_none();
