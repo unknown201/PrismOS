@@ -466,3 +466,73 @@ arrived saw no edge and was woken by linuxd's one-second safety pass alone. Sinc
 targeted wake-ups (SMP S5), that pass is all a socket reader gets without netd's
 signal, so camera streams crawled. netd now refreshes the remembered readiness as each
 receive or send leaves it, so the next change is an edge.
+
+## A write fault answered for ever, and a lock that let go (2026-11-08 to 2026-11-12)
+
+Soak 37 on piper showed Frigate's main process at 100 % of a CPU on one write fault:
+134 million faults at the same address, each answered "the mapping permits it: run
+again". The API never came up (nginx :5000 answered 500, FastAPI on :5001 never
+listened). A new kernel call, `MemQuery`, reports what a process's page tables hold at
+an address; with it linuxd compares its record with the tables when such a fault comes
+back. Soak 38 confirmed the mismatch: the record said private and writable, the tables
+held another frame read-only. Mapping the record's frame again (the first reaction)
+was wrong: in soak 40 Frigate then failed with `'dict' object is not callable` and a
+general protection fault, because the process had been reading the page the tables
+held all along. The comparison now stays a detector: when the tables and the record
+disagree, the program gets SIGSEGV and the console says so ("its memory is not what
+linuxd's record says"); a soak that prints it has failed.
+
+Two causes turned up. The first was in the kernel: `prune_tables` freed a page table as
+soon as its entries were clear, while another CPU could still cache it (after the
+unmap's shootdown, or because another unmap in the same table had not been shot down
+yet), and walked its frame after reuse. Emptied tables are now detached under the lock,
+every CPU flushes (the current one too, for linuxd's own mirror), and only then are
+they freed; blocks with lazily unmapped entries keep their tables, and pruning waits
+while any unmap is between clearing its entries and its shootdown. A kernel map that
+meets a mapped page now takes back what it mapped and names the page, and linuxd names
+every failed unmap of a process's pages.
+
+The second, and the one Frigate hit, was in linuxd. `TaskCell::try_lock` built its
+guard with `bool::then_some`, which evaluates the guard even when the compare-exchange
+fails; the guard was dropped at once and its drop cleared the lock its real holder
+still had. The event thread tries busy tasks constantly, so a fork of Frigate's large
+main process lost its lock part way, and a page fault of the same process ran
+copy-on-write in the middle of fork's write-protect pass. The record then said
+writable (or named a child's frame) while the tables kept fork's read-only page. The
+way there: a per-process ring of page-table operations with physical addresses, a
+per-mapping "last operation", an entry guard on each memory map ("the task lock let two
+in") and a frame allocator check for a frame freed twice from any CPU's cache.
+
+`python-probe -S -B /forkchurn.py` (in `test_linux_loader.py --python`) is the
+regression: worker threads map, fill, check and unmap 2-4 MiB regions while the main
+thread forks children that check and rewrite an inherited 8 MiB buffer. Before the fix
+it breached the lock in 5 of 8 runs at 8 CPUs under QEMU and failed 3; after it, 8 of
+8 were clean. The loader test fails on either diagnostic line.
+
+A review of the memory paths after the fix found more ways for memory to go wrong
+without a trace, fixed in their own commits: `mem::unmap_from` called `MemUnmap` with
+three arguments, so its lazy flag was whatever `r10` held and an unmap meant to wait for
+every CPU sometimes did not; a shootdown skipped the calling CPU; an `mmap` address hint
+replaced live memory at that address (it was handled like `MAP_FIXED`);
+`break_cow_range` skipped the rest of a chunk that `break_cow` had halved, so linuxd
+wrote through its mirror into a frame still shared with another process; a failed
+copy-on-write map left the process unmapped; a reply built in the IPC buffer was
+overwritten by the store calls of a teardown run before it was sent (a fork could
+return the store's answer instead of the child's pid); a resume of a thread whose
+REPLY_PARK had not been sent yet was refused ("resume failed: Busy") or let the late
+reply park the thread's next call for good (the kernel now keeps such a resume until
+the supervisor's reply); a fork-type `clone` ignored its stack, TLS and tid arguments
+(glibc's fork asks for the child's tid in its thread block); a handler that locked a
+task after its teardown went on with capability slots that may already name another
+task's objects.
+
+The diagnostic start script used for the piper soaks (`faulthandler.dump_traceback_later`
+every minute, stacks into `/config/logs/stacks-<pid>.log`) crashed Frigate itself in
+soaks 43 and 44: the watchdog thread walks every thread's frames without the GIL, and
+both crash addresses (`0x445ca0`, `0x461187` in Debian's python3.11) are in that walk.
+Soaks start Frigate with its manifest arguments again.
+
+`clone` with `CLONE_VM` but without `CLONE_THREAD` (posix_spawn's vfork) is still a
+copy-on-write fork here; a child that writes its exec error into the parent's memory
+is not seen by the parent. `madvise` is still a no-op returning success, so
+`MADV_DONTNEED` does not zero pages.
