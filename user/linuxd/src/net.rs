@@ -267,6 +267,11 @@ pub struct Epoll {
     items: Vec<EpItem>,
 }
 
+impl Epoll {
+    /// Descriptors registered with it (diagnostics).
+    pub fn len(&self) -> usize { self.items.len() }
+}
+
 pub fn init() {
     if let Ok(r) = ipc::Message::new(net::INFO).call(NETD)
         && r.label() == 0

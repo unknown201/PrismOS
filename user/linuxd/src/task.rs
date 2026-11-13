@@ -213,6 +213,8 @@ pub struct Task {
     /// epoll_wait/poll calls in a row that returned ready at once (a program spinning on a
     /// readiness it never consumes is named at power-of-two counts).
     pub ready_streak: u64,
+    /// Time the event thread spent re-checking its parked threads since the last summary.
+    pub attend_us: u64,
     /// Syscalls finished since the last summary, by number: (calls, errors, last errno),
     /// and calls per (number, first argument) for the descriptor calls (diagnostics).
     pub hist: alloc::collections::BTreeMap<u16, (u64, u64, i64)>,

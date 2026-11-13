@@ -279,6 +279,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         last_fault: (0, 0, 0),
         proc_at: (0, 0),
         ready_streak: 0,
+        attend_us: 0,
         hist: Default::default(),
         hist_fds: Default::default(),
         priority,
@@ -1183,6 +1184,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         return Some(next);
     }
     let mut rounds = 0;
+    let recheck_started = sys::now_us();
     loop {
         recheck(&mut t, now, &mut next);
         rounds += 1;
@@ -1190,6 +1192,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
             break;
         }
     }
+    t.attend_us += sys::now_us().saturating_sub(recheck_started);
     wake::leave();
     if summary && !t.exited {
         let parked = t.threads.iter().filter(|th| th.wait.is_some()).count();
@@ -1202,7 +1205,11 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
         let (dsys, dfault) = (t.syscalls - t.syscalls_reported, t.faults - t.faults_reported);
         t.syscalls_reported = t.syscalls;
         t.faults_reported = t.faults;
-        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 30 s, main thread last {} (recent {})", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
+        let fds = t.fds.iter().flatten().count();
+        let sockets = t.sockets.iter().flatten().count();
+        let epoll_items: usize = t.epolls.iter().flatten().map(|e| e.len()).sum();
+        let attend_ms = core::mem::take(&mut t.attend_us) / 1000;
+        dprintln!("linuxd: {} pid {}: {} thread(s), {} parked, cpu {} ms, {} pages ({} private), {} syscalls and {} faults in 30 s, main thread last {} (recent {}); {fds} fds, {sockets} sockets, {epoll_items} epoll items, re-checked for {attend_ms} ms", t.name, t.pid, t.threads.len(), parked, cpu_ms, t.mm.mapped_pages(), t.mm.private_pages(), dsys, dfault, last, recent.join(","));
         // A busy process: which calls, how many failed and with what, on which descriptors.
         let hist = core::mem::take(&mut t.hist);
         let fds = core::mem::take(&mut t.hist_fds);
