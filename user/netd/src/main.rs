@@ -82,12 +82,15 @@ struct TcpConn {
     /// Diagnostics for a traced port: when the connection became acceptable (uptime ms)
     /// and how far its life has been reported (1 acceptable, 2 accepted, 3 read, 4 written).
     trace_ms: u64,
+    /// When the program closed it (uptime ms; 0: open): a close the peer never finishes
+    /// is aborted after a minute, as Linux's tcp_fin_timeout does.
+    closed_ms: u64,
     trace_stage: u8,
 }
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0 }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0 }
     }
 }
 
@@ -842,6 +845,14 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         }
     }
     let Some(c) = &tcp[i] else { return };
+    // A close the peer has not finished after a minute (FIN-WAIT-2 with a silent peer, or
+    // one that keeps sending) is aborted.
+    if c.closing && c.closed_ms != 0 && sys::uptime_ms().saturating_sub(c.closed_ms) > 60_000 {
+        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+        if s.is_open() {
+            s.abort();
+        }
+    }
     // The 30 s timeout given at connect is for a peer that never answers the SYN. smoltcp
     // also applies it to a connection whose peer has been quiet that long when there is
     // something to send, so an idle MQTT connection was cut at Frigate's next publish or
@@ -1753,9 +1764,17 @@ fn serve(ep: CapSlot) -> ! {
                             // Let queued data and the FIN go out, also after a shutdown (an
                             // HTTP server's reply ends with one): until they are acknowledged
                             // the socket must stay to resend them. Freed when closed.
-                            s.close();
+                            // Bytes the program never read make it a reset, as on Linux: a
+                            // camera streaming into a socket nobody reads kept its session (and
+                            // its place under the camera's session limit) for ever in FIN-WAIT-2.
+                            if s.recv_queue() > 0 {
+                                s.abort();
+                            } else {
+                                s.close();
+                            }
                             let mut c = c;
                             c.closing = true;
+                            c.closed_ms = sys::uptime_ms().max(1);
                             c.subscriber = None;
                             tcp[h] = Some(c);
                         } else {
