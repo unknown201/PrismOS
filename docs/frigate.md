@@ -573,3 +573,25 @@ doorbell and porch ran at their configured 5 fps, `/api/porch/latest.jpg` return
 for the table instead of tens of seconds. Still open: occasional replies after ~35 s
 (and 77 s for the clip), the doorbell's recordings, MQTT disconnects, and the three
 Amcrest cameras, which piper cannot reach (house firewall).
+
+## Cameras that stay up (2026-11-13)
+
+Three more faults sat between the first frames and steady recording. netd kept the 30 s
+connect timeout on established connections, and smoltcp aborts a connection whose peer
+has been quiet that long as soon as there is something to send: Frigate's MQTT link
+died every 30-60 s. The timeout is now cleared once a connection is up; a close with
+unread bytes resets the connection and a close the peer never finishes is aborted after a
+minute, as on Linux (half-closed camera connections of killed ffmpegs had piled up in
+FIN-WAIT-2). And a blocking TCP write returned EAGAIN whenever netd's send buffer was
+full; Python's `sendall` raised and FFmpeg's RTSP client gave up. A 3 MiB loopback
+stream, read back byte for byte with mixed read sizes, is the regression.
+
+Soaks 56-60 also wedged with every CPU in linuxd's own serve threads: a priority boost
+for linuxd's threads (d1d6178) let a busy linuxd starve the programs it serves and the
+console. It is undone (9e19c43); the kernel now names, every 10 s while every CPU runs a
+program, what each CPU runs, which is how it was found.
+
+Soak 62 (build c1509ea) ran both Reolinks at 5 fps with recordings on both for about 20
+minutes, the API answering in 0.2-2 s. After that the node is CPU-bound: linuxd's serve
+threads hold most CPUs serving the programs' calls and the camera rate falls to ~3 fps
+with the API answering intermittently. linuxd's cost per call is the next target.
