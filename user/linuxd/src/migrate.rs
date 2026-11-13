@@ -795,6 +795,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 faults_reported: 0,
                 last_fault: (0, 0, 0),
                 proc_at: (0, 0),
+        ready_streak: 0,
                 hist: Default::default(),
                 hist_fds: Default::default(),
                 priority,

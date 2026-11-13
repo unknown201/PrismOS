@@ -210,6 +210,9 @@ pub struct Task {
     /// When its /proc view was last rebuilt (`procfs::requested` rebuilds it at most once
     /// a second, except for descriptor listings).
     pub proc_at: (u64, u64),
+    /// epoll_wait/poll calls in a row that returned ready at once (a program spinning on a
+    /// readiness it never consumes is named at power-of-two counts).
+    pub ready_streak: u64,
     /// Syscalls finished since the last summary, by number: (calls, errors, last errno),
     /// and calls per (number, first argument) for the descriptor calls (diagnostics).
     pub hist: alloc::collections::BTreeMap<u16, (u64, u64, i64)>,

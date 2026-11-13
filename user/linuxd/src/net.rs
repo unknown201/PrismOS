@@ -1413,10 +1413,16 @@ fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u
         }
     }
     if out.is_empty() {
+        t.ready_streak = 0;
         return match deadline {
             Some(d) if now_us() >= d => Action::Ret(0),
             _ => Action::Park(Wait::Epoll { deadline }),
         };
+    }
+    t.ready_streak += 1;
+    if t.ready_streak >= 4096 && t.ready_streak.is_power_of_two() {
+        let what: Vec<alloc::string::String> = out.iter().take(6).map(|(bits, data)| alloc::format!("data {data:#x} bits {bits:#x}")).collect();
+        prism_rt::dprintln!("linuxd: {} pid {}: epoll_wait on fd {epfd} ready at once {} times in a row: {}", t.name, t.pid, t.ready_streak, what.join(", "));
     }
     for (i, (bits, data)) in out.iter().enumerate() {
         let at = events + (i * 12) as u64;
@@ -1433,20 +1439,30 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
         Err(e) => return Action::Ret(-e),
     };
     let mut ready = 0;
+    let mut hot: Vec<(i32, u32)> = Vec::new();
     for i in 0..n as usize {
         let fd = i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().unwrap());
         let want = u16::from_le_bytes(s[i * 8 + 4..i * 8 + 6].try_into().unwrap()) as u32;
         let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64) & (want | EPOLLERR | EPOLLHUP | 0x20) };
         let _ = t.mm.write_bytes(fds + (i * 8 + 6) as u64, &(revents as u16).to_le_bytes());
+        if revents != 0 && hot.len() < 6 {
+            hot.push((fd, revents));
+        }
         if revents != 0 {
             ready += 1;
         }
     }
     if ready == 0 {
+        t.ready_streak = 0;
         return match deadline {
             Some(d) if now_us() >= d => Action::Ret(0),
             _ => Action::Park(Wait::Poll { deadline }),
         };
+    }
+    t.ready_streak += 1;
+    if t.ready_streak >= 4096 && t.ready_streak.is_power_of_two() {
+        let what: Vec<alloc::string::String> = hot.iter().map(|(fd, bits)| alloc::format!("fd {fd} bits {bits:#x}")).collect();
+        prism_rt::dprintln!("linuxd: {} pid {}: poll ready at once {} times in a row: {}", t.name, t.pid, t.ready_streak, what.join(", "));
     }
     Action::Ret(ready)
 }
