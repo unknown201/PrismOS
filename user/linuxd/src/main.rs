@@ -1236,8 +1236,11 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, end
 /// The event thread's time in 30 s: waiting for the table (total, longest), attending tasks.
 static PASS_LOCK: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 
-/// linuxd's event and serve threads: above Linux programs (8), below realtime (12).
-const SUPERVISOR_PRIORITY: u64 = 10;
+/// linuxd's event and serve threads: the programs' own priority (8). Above them (10, as
+/// d1d6178 had it) a busy linuxd took every CPU for its serve threads and starved the
+/// programs it served and the console with them (soaks 56-60); the event thread's long
+/// passes it was meant to cure came from the held task table, fixed since.
+const SUPERVISOR_PRIORITY: u64 = prism_abi::PRIORITY_DEFAULT;
 
 extern "C" fn event_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
