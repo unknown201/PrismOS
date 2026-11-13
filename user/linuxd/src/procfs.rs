@@ -6,7 +6,22 @@ use crate::{State, linux::*, task::{FdKind, Task}, vfs::{Kind, ROOT}};
 
 fn in_proc(path: &str) -> bool { path == "/proc" || path.starts_with("/proc/") }
 
+/// Does this call look under /proc, and so need the caller's view rebuilt? Some(true) when
+/// it lists descriptors (always rebuilt); a plain look rebuilds it at most once a second
+/// (ffmpeg and psutil open /proc files by the hundred, each a rebuild of every process).
 pub fn requested(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
+    let want = wanted(t, nr, a)?;
+    let now = crate::sys::now_us();
+    let generation = crate::state::TABLE_GEN.load(core::sync::atomic::Ordering::Relaxed);
+    // Not when a process came or went since (a child looked for right after its fork).
+    if !want && t.proc_at.0 != 0 && t.proc_at.1 == generation && now.saturating_sub(t.proc_at.0) < 1_000_000 {
+        return None;
+    }
+    t.proc_at = (now, generation);
+    Some(want)
+}
+
+fn wanted(t: &mut Task, nr: u64, a: [u64; 6]) -> Option<bool> {
     let describe = |path: &str| in_proc(path).then(|| path.split('/').any(|part| matches!(part, "fd" | "fdinfo")));
     let (dir, pointer) = match nr {
         SYS_OPEN | SYS_STAT | SYS_LSTAT | SYS_ACCESS | SYS_READLINK | SYS_CHDIR => (AT_FDCWD as u64, a[0]),
@@ -26,7 +41,7 @@ fn escaped_mount(path: &str) -> String {
     path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
 }
 
-pub fn refresh(st: &mut State, viewer: usize, want_fds: bool) {
+pub fn refresh(st: &State, viewer: usize, want_fds: bool) {
     // Under the table's write lock: no task is waited for. One busy in a call keeps the
     // entries it had; waiting for it held every Linux syscall and the event thread behind
     // this refresh for as long as that call took (seconds, with Frigate's psutil reading

@@ -216,8 +216,13 @@ pub struct TaskCell {
 unsafe impl Sync for TaskCell {}
 unsafe impl Send for TaskCell {}
 
+/// Bumped whenever a task joins or leaves the table (a /proc view older than a change is
+/// rebuilt at once: `procfs::requested`).
+pub static TABLE_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl TaskCell {
     pub fn new(task: Task) -> TaskCell {
+        TABLE_GEN.fetch_add(1, Ordering::Relaxed);
         TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
     }
 

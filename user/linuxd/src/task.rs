@@ -207,6 +207,9 @@ pub struct Task {
     /// code, times in a row). One that keeps coming back means linuxd's record and the
     /// page tables disagree.
     pub last_fault: (u64, u64, u32),
+    /// When its /proc view was last rebuilt (`procfs::requested` rebuilds it at most once
+    /// a second, except for descriptor listings).
+    pub proc_at: (u64, u64),
     /// Syscalls finished since the last summary, by number: (calls, errors, last errno),
     /// and calls per (number, first argument) for the descriptor calls (diagnostics).
     pub hist: alloc::collections::BTreeMap<u16, (u64, u64, i64)>,

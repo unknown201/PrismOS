@@ -261,6 +261,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         syscalls_reported: 0,
         faults_reported: 0,
         last_fault: (0, 0, 0),
+        proc_at: (0, 0),
         hist: Default::default(),
         hist_fds: Default::default(),
         priority,
@@ -309,6 +310,7 @@ pub fn terminate(st: &mut State, slot: usize, sig: u64) {
 /// down with it when it was killed from outside, so `kill nginx` ends the workers too.
 pub fn finish(st: &mut State, slot: usize, how: &str) {
     let Some(cell) = st.tasks[slot].take() else { return };
+    state::TABLE_GEN.fetch_add(1, Ordering::Relaxed);
     let (pid, ppid, pgid, exit_code, exit_signal) = {
         let mut t = cell.lock();
         if how == "killed" && t.exit_signal == 0 {
@@ -487,9 +489,12 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         procfs::requested(&mut t, nr, regs.args())
     };
     if let Some(fds) = proc_fds {
-        let mut st = write_state();
+        // The view is built from the table, not written to it (only the viewer's own /proc,
+        // under its lock): a shared hold. Under the write lock, each open under /proc (ffmpeg
+        // and psutil open many) stood every other Linux syscall behind a 0.4-1.4 s rebuild.
+        let st = read_state();
         if let Some(slot) = st.slot_of(kpid) {
-            procfs::refresh(&mut st, slot, fds);
+            procfs::refresh(&st, slot, fds);
         }
     }
     let (reply, ended) = {

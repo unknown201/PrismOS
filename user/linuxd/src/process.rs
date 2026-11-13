@@ -337,6 +337,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         syscalls_reported: 0,
         faults_reported: 0,
         last_fault: (0, 0, 0),
+        proc_at: (0, 0),
         hist: Default::default(),
         hist_fds: Default::default(),
         priority: parent.priority,
