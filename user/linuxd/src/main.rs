@@ -494,6 +494,12 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         wake::phase("waiting for the task");
         let mut t = cell.lock();
         wake::phase("handling");
+        if t.exited {
+            if let Some(slot) = reserved {
+                state::release_slot(slot);
+            }
+            return ipc::Message::new(REPLY_KILL);
+        }
         if net::resolv_requested(&mut t, nr, regs.args()) {
             net::refresh_resolv(&mut t);
         }
@@ -651,6 +657,11 @@ fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
     let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
     drop(st);
     let mut t = cell.lock();
+    // Found before its end and locked after it: its process and frames may be gone and
+    // their capability slots reused by another task (a populate would map into that one).
+    if t.exited {
+        return ipc::Message::new(REPLY_KILL);
+    }
     remote::act_as(t.owner);
     t.faults += 1;
     // A task faulting at a power-of-ten count says where (a fault answered "run again"

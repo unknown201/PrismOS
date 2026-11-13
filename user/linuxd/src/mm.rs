@@ -997,6 +997,7 @@ impl Mm {
         self.brk_start = 0;
         self.brk = 0;
         self.mmap_cursor = MMAP_TOP;
+        self.hist.clear();
     }
 
     /// Its mappings as (start, end, prot), for a move to another node.
