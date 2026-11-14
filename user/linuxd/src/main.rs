@@ -179,6 +179,19 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     }
     let (process, console, elf_cap) = (caps[0], caps[1], caps[2]);
     let (elf_len, rootfs_len, priority, flags, owner) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2), msg.word(3), msg.word(4));
+    // A program instance starts: if its principal has no process left here, whatever shared
+    // memory it held (an earlier instance's /dev/shm and memory mounts, possibly not yet
+    // dropped when procd restarted it) is not this instance's to inherit.
+    {
+        let principal = prism_abi::auth::principal_of(owner);
+        let alive = read_state().tasks.iter().flatten().any(|c| prism_abi::auth::principal_of(c.owner) == principal);
+        if !alive {
+            let n = shm::drop_owner(principal);
+            if n > 0 {
+                dprintln!("linuxd: a new instance of principal {principal}: {n} shared-memory name(s) of an earlier one dropped");
+            }
+        }
+    }
     let trace = flags & prism_abi::linux::EXEC_TRACE != 0;
     let rootfs_cap = if rootfs_len > 0 { caps.get(3).copied() } else { None };
     let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_cap.is_some() as usize).copied() } else { None };
@@ -361,6 +374,14 @@ pub fn terminate(st: &mut State, slot: usize, sig: u64) {
 pub fn finish(st: &mut State, slot: usize, how: &str) {
     let Some(cell) = st.tasks[slot].take() else { return };
     state::TABLE_GEN.fetch_add(1, Ordering::Relaxed);
+    // Its owner's last process: the owner's shared memory and memory mounts go with it.
+    let principal = prism_abi::auth::principal_of(cell.owner);
+    if !st.tasks.iter().flatten().any(|c| prism_abi::auth::principal_of(c.owner) == principal) {
+        let n = shm::drop_owner(principal);
+        if n > 0 {
+            dprintln!("linuxd: the last process of principal {principal} ended: {n} shared-memory name(s) dropped");
+        }
+    }
     let (pid, ppid, pgid, exit_code, exit_signal) = {
         let mut t = cell.lock();
         if how == "killed" && t.exit_signal == 0 {

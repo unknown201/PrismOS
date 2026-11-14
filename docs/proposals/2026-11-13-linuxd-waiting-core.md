@@ -412,8 +412,14 @@ thread. What one node-wide linuxd does today, and what changes with many instanc
   (5.4). Passing a descriptor between programs (SCM_RIGHTS across instances) needs the
   description to travel with a store handle; today it cannot.
 - **Shared memory and memory mounts** (/dev/shm, `memory:<ns>` with its size limit) are
-  linuxd's frames, per owner principal. Per program they are per instance, which matches
-  Linux's per-container tmpfs; a POSIX name shared by two programs would need a broker.
+  linuxd's frames, per owner principal. Their lifetime is the program instance's: the
+  names go when the principal's last process ends, and a program that starts with no
+  process of its principal left drops whatever names remain (a restart must not inherit
+  an earlier instance's full cache or old frames, as Frigate did on 2026-11-14). One gap:
+  procd starting a new instance before linuxd has ended the old one's last process. With
+  one linuxd per program instance the namespace is the instance's by construction, which
+  closes it; keep the rule (names die with the instance). A POSIX name shared by two
+  programs would need a broker.
 - **Store metadata.** linuxd caches nothing of the store's metadata yet (every stat and
   lookup is a casd call; a missing name costs a call each time). A stat or negative-lookup
   cache, once added, must be invalidated across instances: by casd change notices, since

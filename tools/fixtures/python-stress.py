@@ -57,6 +57,15 @@ futexstorm Threads handing work to each other through locks, conditions with and
            timeouts, events and queues, and a semaphore shared with forked children (the
            kernel's futex waits: private and shared words, wakes and timeouts crossing).
            Every hand-over must arrive, every timeout must fire, none over 0.5 s late.
+shmframes  Frigate's frame store: an exec'd writer (the camera capture process) puts frames
+           in /dev/shm objects through multiprocessing.shared_memory (create, ftruncate,
+           MAP_SHARED, write), a ring of names it unlinks and creates again, and tells the
+           reader each name; the reader (the API's latest.jpg) opens the name, maps it and
+           checks the frame's number and checksum. A stale, zero-filled or torn frame fails.
+memlife    Shared memory lives as long as the program instance: run twice in a row, each
+           run fails if it finds a marker an earlier instance left in /tmp/cache or /dev/shm
+           (both memory mounts in python-probe's manifest), then leaves its own. A restarted
+           Frigate found its last instance's full cache and gigabytes of old frames.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -797,6 +806,97 @@ def images(seconds):
     return ok, f'cache {first} KB after the first execs, {after} KB after 200 more; {8 - bad} of 8 concurrent pythons kept their own state'
 
 
+def memlife(seconds):
+    from multiprocessing import shared_memory, resource_tracker
+    left = [p for p in ('/tmp/cache/memlife-marker',) if os.path.exists(p)]
+    try:
+        s = shared_memory.SharedMemory(name='memlife-marker')
+        left.append('/dev/shm/memlife-marker')
+        s.close()
+    except FileNotFoundError:
+        pass
+    st = os.statvfs('/dev/shm')
+    with open('/tmp/cache/memlife-marker', 'wb') as f:
+        f.write(b'x' * 4096)
+    s = shared_memory.SharedMemory(name='memlife-marker', create=True, size=1 << 20)
+    try:
+        resource_tracker.unregister(s._name, 'shared_memory')
+    except Exception:
+        pass
+    s.close()
+    ok = not left
+    return ok, f'an earlier instance left {left or "nothing"}; /dev/shm is {st.f_blocks * st.f_frsize >> 20} MiB; markers left for the next run'
+
+
+def shmframes_writer(frames, size, ring):
+    from multiprocessing import shared_memory
+    import hashlib
+    held = {}
+    for k in range(frames):
+        name = f'prism_frame_{k % ring}'
+        old = held.pop(name, None)
+        if old is not None:
+            # Frigate deletes a frame's object when it is done with it, and makes the name again.
+            old.close()
+            old.unlink()
+        # The writer owns its objects: its unlink below unregisters them (the reader, which
+        # only opens, unregisters its own registration so it never unlinks the writer's).
+        shm = shared_memory.SharedMemory(name=name, create=True, size=size)
+        body = bytes([(k * 7 + i) & 0xFF for i in range(256)]) * (size // 256 - 1)
+        head = k.to_bytes(8, 'little') + hashlib.sha256(body).digest()
+        shm.buf[:40] = head
+        shm.buf[256:256 + len(body)] = body
+        held[name] = shm
+        sys.stdout.write(f'{name} {k}\n')
+        sys.stdout.flush()
+        time.sleep(0.04)
+    for shm in held.values():
+        shm.close()
+        shm.unlink()
+    sys.stdout.write('end\n')
+    sys.stdout.flush()
+
+
+def shmframes(seconds):
+    from multiprocessing import shared_memory, resource_tracker
+    import hashlib
+    size = 640 * 360 * 3 // 2 // 256 * 256
+    frames, ring = int(seconds * 25), 6
+    w = subprocess.Popen([sys.executable, '-S', '-B', '/stress.py', 'shmframes-writer', str(frames), str(size), str(ring)], stdout=subprocess.PIPE, text=True)
+    good, bad, worst = 0, [], 0.0
+    for line in w.stdout:
+        if line.strip() == 'end':
+            break
+        name, k = line.split()
+        k = int(k)
+        a = time.monotonic()
+        try:
+            shm = shared_memory.SharedMemory(name=name)
+        except FileNotFoundError:
+            # The writer may already have recreated the name: a later frame is fine, gone is not.
+            bad.append(f'{name} frame {k}: not found')
+            continue
+        try:
+            resource_tracker.unregister(shm._name, 'shared_memory')
+        except Exception:
+            pass
+        got = int.from_bytes(bytes(shm.buf[:8]), 'little')
+        digest = bytes(shm.buf[8:40])
+        body = bytes(shm.buf[256:256 + size - 256])
+        shm.close()
+        worst = max(worst, time.monotonic() - a)
+        if got < k:
+            bad.append(f'{name}: frame {got} where {k} was written (stale object)')
+        elif got == k and hashlib.sha256(body).digest() != digest:
+            zero = body.count(0) > len(body) // 2
+            bad.append(f'{name} frame {k}: torn or {"zero-filled" if zero else "wrong"} body')
+        else:
+            good += 1
+    w.wait()
+    ok = not bad and good > frames * 0.9
+    return ok, f'{good} of {frames} frames of {size} bytes read whole through {ring} recycled /dev/shm names, slowest open+read {worst * 1000:.0f} ms{"; " + "; ".join(bad[:4]) if bad else ""}'
+
+
 def memcache_writer(segments, size):
     # ffmpeg's segment muxer: a placeholder header, the data in 32 KiB writes, then the
     # header written again at the start; the next segment is opened before this is closed.
@@ -949,11 +1049,14 @@ def memcache(seconds):
     return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; Shmem {-free0} -> {-free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
 
 
-CASES = {'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
         writer(float(sys.argv[2]))
+        sys.exit(0)
+    if sys.argv[1] == 'shmframes-writer':
+        shmframes_writer(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4]))
         sys.exit(0)
     if sys.argv[1] == 'memcache-writer':
         memcache_writer(int(sys.argv[2]), int(sys.argv[3]))

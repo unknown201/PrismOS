@@ -40,6 +40,10 @@ STRESS_CASES = [
     ('exitbusy', 20, {}),
     ('images', 60, {}),
     ('memcache', 30, {}),
+    ('shmframes', 20, {}),
+    # Twice: the second run checks the first one's shared memory went with it.
+    ('memlife', 5, {}),
+    ('memlife', 5, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]

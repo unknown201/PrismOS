@@ -38,6 +38,7 @@ fn frigate_is_an_explicit_service_workload_with_private_persistent_mounts() {
             .any(|s| s == "mount=/media/frigate=/var/frigate/media tags=frigate")
     );
     assert!(c.services.iter().any(|s| s == "mount=/tmp/cache=memory:cache size=1G"));
+    assert!(c.services.iter().any(|s| s == "mount=/dev/shm=memory:shm size=2G"));
     assert!(!c.services.iter().any(|s| s == "pkgd" || s == "procd"));
 }
 

@@ -861,4 +861,12 @@ Open items:
   /etc/letsencrypt/live/frigate has a certificate; the workload has none and the runtime has
   no openssl to make Frigate's self-signed one, so a TLS client on 8971 fails (curl exit 35).
   A certificate for the workload (store-mounted, or made at start without openssl) fixes it.
+- **Shared memory outlived Frigate (fixed 2026-11-14).** /tmp/cache in memory (5033a8f)
+  and /dev/shm kept their files after Frigate ended: a restarted Frigate found the last
+  instance's full cache (ENOSPC at start, a crash loop) and 7.2 GiB of old frames in
+  /dev/shm. Names now go with the program instance, and /dev/shm is a memory mount with a
+  size (2 GiB in Frigate's manifests; Frigate sizes its frame count from it). Soaks from 97
+  on ran with /tmp/cache in memory; every run after the first in one boot (soaks 98-102,
+  the 16:43 and 17:38 checks) started with the earlier instances' cache and frames still
+  held: their free-memory figures, cache use and snapshots are not representative.
 

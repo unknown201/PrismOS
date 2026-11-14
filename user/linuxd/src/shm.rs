@@ -266,6 +266,21 @@ pub fn listing(owner: u32) -> Vec<(String, u64)> {
     NAMES.lock().iter().filter(|(o, _, _)| *o == owner).map(|(_, n, f)| (n.clone(), f.ino)).collect()
 }
 
+/// The owner's last process ended: its names go, /dev/shm's and its memory mounts' (as a
+/// container's tmpfs and /dev/shm go with it). An object still open or mapped somewhere
+/// lives on until that ends. Without this a restarted Frigate found its previous instance's
+/// full cache (ENOSPC at start) and gigabytes of old frames in /dev/shm.
+pub fn drop_owner(owner: u32) -> usize {
+    let gone: Vec<(u32, String, Arc<Object>)> = {
+        let mut names = NAMES.lock();
+        let (gone, keep): (Vec<_>, Vec<_>) = core::mem::take(&mut *names).into_iter().partition(|(o, _, _)| *o == owner);
+        *names = keep;
+        gone
+    };
+    // The objects are dropped here, outside the names' lock (their frames are freed).
+    gone.len()
+}
+
 pub fn has_names(owner: u32) -> bool {
     NAMES.lock().iter().any(|(o, _, _)| *o == owner)
 }
