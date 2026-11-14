@@ -298,7 +298,8 @@ def report(text, symbols, top):
     functions = {}
     for l in lines:
         f = l.split()
-        if f[0] == 'hot':
+        # Another process's line can land inside a profile line on the serial console.
+        if f[0] == 'hot' and len(f) > 4 and f[4].isdigit():
             process = f[2]
             short = process.rsplit('/', 1)[-1]
             where = symbols.name(process, int(f[3], 16)) or f'{int(f[3], 16):#x}'
