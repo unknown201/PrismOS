@@ -595,3 +595,51 @@ Soak 62 (build c1509ea) ran both Reolinks at 5 fps with recordings on both for a
 minutes, the API answering in 0.2-2 s. After that the node is CPU-bound: linuxd's serve
 threads hold most CPUs serving the programs' calls and the camera rate falls to ~3 fps
 with the API answering intermittently. linuxd's cost per call is the next target.
+
+## Wake-ups by name, a thread budget, and frames that wait for a thread (2026-11-13)
+
+Soak 63 showed what made soak 62 CPU-bound: each wake-up re-checked every parked thread of
+the task, 30 threads with a hundred epoll items in Frigate's main process, 8-12 s of the
+event thread's 30 s. A wake-up now names what changed (a pipe, a socket pair, an eventfd,
+the network) and only the threads waiting on it are re-checked; a deadline re-checks only
+the threads whose deadline came (e27cc7c, dcf715b). The once-a-second full pass stays as a
+safety net and names any thread only it woke. Its first reports found two holes (e433919):
+netd's network signal drained the list of tasks parked on sockets, losing a task whose
+lock was busy at that moment, and a task's own kicks beyond four re-check rounds were
+dropped after the object's waiter list was taken. Soak 66 (two Reolinks): the event thread
+attends 4.7 s per 30 s instead of 11-15, a full pass takes 10-18 ms instead of 90-155, and
+two hours passed without the decay.
+
+Recordings still failed. A test that reads a long offset-stamped stream from the PC through
+virtio-net, smoltcp, netd and linuxd the way FFmpeg reads a camera (1- and 4-byte reads,
+poll, keep-alives on the same socket, reader stalls) gets 24 and 64 MiB byte-exact
+(`stream.py`, regression case 31), so the network path is not at fault. netd now reports
+stalls of RTSP connections (port 554) as they happen (3fe4322): on Frigate's Reolink
+streams the receive buffer stayed **full** for 10-73 s at a time, the camera sending and
+FFmpeg not reading. FFmpeg sat in `write()` on the pipe that carries raw frames to
+Frigate's capture process, and that process waited for its wake-up. The quick stress case
+`framepipe` (`test_linux_loader.py --stress`: eight camera-shaped process pairs passing
+460 KB frames through pipes under unrelated load) fails the same way in 40 s, and
+linuxd's summary says why: the wake-ups are not lost, they **wait up to 2.2 s for the
+event thread**, which competes for the busy CPUs like any other thread. Removing that
+thread from the path is the first stage of the rebuild in
+`docs/proposals/2026-11-13-linuxd-waiting-core.md`.
+
+Two other faults surfaced on the way:
+
+- Frigate's recording maintainer failed with "can't start new thread" after 18-20 minutes
+  (soaks 67, 68). A process's thread index came from a counter that never went back, so a
+  process could create 256 threads in its life; indices are reused now, the old IPC page
+  shot down before the new one is mapped, and linuxd's own cap of 64 threads per process
+  is 240 (44410af). The wake-up fixture creates 400 threads in a row and 100 at once; the
+  old code fails at "thread 226 of 400".
+- A parked thread checked from another task's call (a signal's check from the sender)
+  registered the sender on the object's waiter list (84848d9).
+
+With the gateway rule for the workload's MAC (02:75:ff:93:25:87, 10.20.25.169), the
+Amcrest cameras on 10.20.125.0/24 connect (soak 67). Five cameras raise the event
+thread's attending time to 11.5-14.5 s per 30 s; that is a performance item for after the
+rebuild.
+
+Still open: Frigate's own logging and watchdog stopped at 14:00 in soak 66 while its
+processes kept running (not yet looked at).
