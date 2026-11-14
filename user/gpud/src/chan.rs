@@ -554,19 +554,33 @@ impl Rm {
 
     fn wait_sem_inner(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
         let t0 = sys::uptime_us();
+        let mut polls = 0u32;
         loop {
             if self.sem.read_u32(off) == want {
                 return Ok((sys::uptime_us() - t0) / 1000);
+            }
+            polls = polls.wrapping_add(1);
+            let waited = sys::uptime_us() - t0;
+            // Most waits are a few milliseconds of GPU work (a detector frame is about ten).
+            // Giving the CPU away between looks costs a turn of every other busy service
+            // thread each time: with all CPUs busy a 12 ms frame took 45 to 62 ms. So the
+            // first SPIN_US are spent looking, on this CPU; a longer job (a model upload)
+            // yields as before.
+            if waited < SPIN_US && !polls.is_multiple_of(64) {
+                core::hint::spin_loop();
+                continue;
             }
             let rc = g.rc_count;
             g.drain()?;
             if g.rc_count != rc {
                 return Err(alloc::format!("{what}: the RM reported a channel error (RC) while waiting; GP_GET {}", self.chan.gp_get()));
             }
-            if sys::uptime_us() - t0 > timeout_us {
+            if waited > timeout_us {
                 return Err(alloc::format!("{what}: semaphore at {off:#x} reads {:#x}, wanted {want:#x}; GP_GET {} GP_PUT {}", self.sem.read_u32(off), self.chan.gp_get(), self.chan.gp_put));
             }
-            sys::yield_now();
+            if waited >= SPIN_US {
+                sys::yield_now();
+            }
         }
     }
 
@@ -598,3 +612,6 @@ impl Rm {
         Ok(())
     }
 }
+
+/// How long a wait for the card looks without giving the CPU away (see `wait_sem_inner`).
+const SPIN_US: u64 = 30_000;
