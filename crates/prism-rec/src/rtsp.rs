@@ -307,6 +307,73 @@ pub struct Video {
 }
 
 /// The first H.264 or H.265 video track of a session description.
+/// The AAC track of a session description, when there is one this recorder can copy:
+/// `MPEG4-GENERIC` in the high bit rate mode with its configuration given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Audio {
+    pub payload_type: u8,
+    pub control: String,
+    pub track: crate::segment::AudioTrack,
+    /// Bits of a frame's size and of its index in the payload's headers.
+    pub size_bits: u8,
+    pub index_bits: u8,
+}
+
+pub fn parse_sdp_audio(sdp: &str) -> Option<Audio> {
+    fn finish(types: &[u8], map: Option<(u8, u32, u8)>, control: &str, fmtp: &str) -> Option<Audio> {
+        let (payload_type, rate, channels) = map?;
+        if !types.contains(&payload_type) {
+            return None;
+        }
+        let value = |name: &str| fmtp.split(';').filter_map(|p| p.trim().split_once('=')).find(|(k, _)| k.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim());
+        if !value("mode").is_some_and(|m| m.eq_ignore_ascii_case("AAC-hbr")) {
+            return None;
+        }
+        let hex = value("config")?;
+        if hex.is_empty() || hex.len() % 2 != 0 || hex.len() > 64 {
+            return None;
+        }
+        let config = (0..hex.len() / 2).map(|i| u8::from_str_radix(hex.get(i * 2..i * 2 + 2)?, 16).ok()).collect::<Option<Vec<u8>>>()?;
+        let size_bits = value("sizelength").and_then(|v| v.parse().ok()).unwrap_or(13);
+        let index_bits = value("indexlength").and_then(|v| v.parse().ok()).unwrap_or(3);
+        let control = if control.is_empty() { String::from("*") } else { control.to_string() };
+        Some(Audio { payload_type, control, track: crate::segment::AudioTrack { rate, channels, config }, size_bits, index_bits })
+    }
+    let mut found: Option<Audio> = None;
+    let mut inside = false;
+    let (mut types, mut map, mut control, mut fmtp): (Vec<u8>, Option<(u8, u32, u8)>, String, String) = (Vec::new(), None, String::new(), String::new());
+    for line in sdp.lines().map(str::trim) {
+        if let Some(media) = line.strip_prefix("m=") {
+            if inside && found.is_none() {
+                found = finish(&types, map, &control, &fmtp);
+            }
+            inside = media.starts_with("audio");
+            types = media.split_whitespace().skip(3).filter_map(|p| p.parse().ok()).collect();
+            (map, control, fmtp) = (None, String::new(), String::new());
+        } else if !inside {
+        } else if let Some(m) = line.strip_prefix("a=rtpmap:") {
+            let Some((pt, name)) = m.split_once(' ') else { continue };
+            let mut parts = name.trim().split('/');
+            if parts.next().is_some_and(|n| n.eq_ignore_ascii_case("MPEG4-GENERIC")) {
+                if let (Ok(pt), Some(Ok(rate))) = (pt.trim().parse::<u8>(), parts.next().map(str::parse::<u32>)) {
+                    let channels = parts.next().and_then(|c| c.parse().ok()).unwrap_or(1);
+                    if rate > 0 && map.is_none() {
+                        map = Some((pt, rate, channels));
+                    }
+                }
+            }
+        } else if let Some(c) = line.strip_prefix("a=control:") {
+            control = c.trim().to_string();
+        } else if let Some(f) = line.strip_prefix("a=fmtp:") {
+            fmtp = f.split_once(' ').map_or("", |(_, rest)| rest).to_string();
+        }
+    }
+    if inside && found.is_none() {
+        found = finish(&types, map, &control, &fmtp);
+    }
+    found
+}
+
 pub fn parse_sdp(sdp: &str) -> Option<Video> {
     // The lines of a media section come in any order: what was seen of the current one.
     struct Track {
@@ -479,6 +546,12 @@ mod tests {
         assert_eq!((v.codec, v.payload_type, v.control.as_str(), v.parameter_sets.len()), (Codec::H265, 98, "trackID=0", 3));
         assert_eq!(v.parameter_sets[0][0] >> 1 & 0x3f, 32);
         assert_eq!(parse_sdp("m=audio 0 RTP/AVP 0\r\n"), None);
+        // AAC needs its fmtp line; G.711 (payload type 8) is not AAC.
+        assert_eq!(parse_sdp_audio(sdp), None);
+        assert_eq!(parse_sdp_audio(hevc), None);
+        let aac = "m=video 0 RTP/AVP 96\r\na=control:track1\r\nm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/16000\r\na=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1408\r\na=control:track2\r\n";
+        let a = parse_sdp_audio(aac).unwrap();
+        assert_eq!((a.payload_type, a.control.as_str(), a.track.rate, a.track.channels, a.track.config.as_slice(), a.size_bits, a.index_bits), (97, "track2", 16000, 1, &[0x14, 0x08][..], 13, 3));
         assert_eq!(parse_session("1234ABCD;timeout=30"), ("1234ABCD".to_string(), 30));
         assert_eq!(parse_session(" 77 "), ("77".to_string(), 60));
     }

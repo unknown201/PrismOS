@@ -14,6 +14,7 @@ use crate::segment::{Assembler, Segment, Segmenter};
 enum State {
     Describing,
     SettingUp,
+    SettingUpAudio,
     Starting,
     Playing,
 }
@@ -40,6 +41,10 @@ pub struct Session {
     session_id: String,
     timeout: u32,
     video: Option<Video>,
+    audio: Option<rtsp::Audio>,
+    /// AAC frames taken, and audio packets that were not what the camera described.
+    pub audio_frames: u64,
+    pub bad_audio: u64,
     incoming: Vec<u8>,
     depacketizer: Option<Depacketizer>,
     assembler: Option<Assembler>,
@@ -69,6 +74,9 @@ impl Session {
             session_id: String::new(),
             timeout: 60,
             video: None,
+            audio: None,
+            audio_frames: 0,
+            bad_audio: 0,
             incoming: Vec::new(),
             depacketizer: None,
             assembler: None,
@@ -94,6 +102,11 @@ impl Session {
     /// The video track, once the camera has described it.
     pub fn video(&self) -> Option<&Video> {
         self.video.as_ref()
+    }
+
+    /// The AAC track being copied, when the camera sends one.
+    pub fn audio(&self) -> Option<&rtsp::Audio> {
+        self.audio.as_ref()
     }
 
     /// Seconds between keep-alives: half the timeout the camera gave, 5 at least.
@@ -149,9 +162,11 @@ impl Session {
                 Ok(Some((item, used))) => {
                     match item {
                         Item::Data { channel, payload } => {
+                            let range = at + payload.start..at + payload.end;
                             if channel == 0 {
-                                let range = at + payload.start..at + payload.end;
                                 self.packet(range, segments);
+                            } else if channel == 2 {
+                                self.audio_packet(range);
                             }
                         }
                         Item::Response(r) => self.reply(r, out)?,
@@ -186,6 +201,31 @@ impl Session {
         }
     }
 
+    fn audio_packet(&mut self, range: core::ops::Range<usize>) {
+        let (Some(audio), Some(segmenter)) = (&self.audio, &mut self.segmenter) else { return };
+        let Some((header, payload)) = rtp::parse(&self.incoming[range]) else {
+            self.bad_audio += 1;
+            return;
+        };
+        if header.payload_type != audio.payload_type {
+            return;
+        }
+        let mut frames = 0;
+        let taken = rtp::aac_frames(payload, audio.size_bits, audio.index_bits, |frame| {
+            segmenter.push_audio(frame);
+            frames += 1;
+        });
+        if taken.is_err() {
+            self.bad_audio += 1;
+        }
+        self.audio_frames += frames;
+    }
+
+    fn play(&mut self, out: &mut Vec<u8>) {
+        self.state = State::Starting;
+        self.send("PLAY", self.base.clone(), alloc::vec![("Range", String::from("npt=0.000-"))], true, out);
+    }
+
     fn reply(&mut self, r: Response, out: &mut Vec<u8>) -> Result<(), Failed> {
         // While playing, the only replies are to keep-alives.
         if self.state == State::Playing {
@@ -207,6 +247,16 @@ impl Session {
                 None => Err(Failed(String::from("the camera asks for an authentication this recorder does not speak"))),
             };
         }
+        if r.status != 200 && self.state == State::SettingUpAudio {
+            // The pictures are the recording: a camera that will not set its sound up
+            // is recorded without it.
+            self.audio = None;
+            if let Some(s) = &mut self.segmenter {
+                s.audio = None;
+            }
+            self.play(out);
+            return Ok(());
+        }
         if r.status != 200 {
             return Err(Failed(format!("{} answered {}", pending.method, r.status)));
         }
@@ -224,6 +274,8 @@ impl Session {
                 self.depacketizer = Some(Depacketizer::new(video.codec));
                 let mut segmenter = Segmenter::new(video.codec);
                 segmenter.target = self.segment_seconds * crate::segment::TICKS_PER_SECOND;
+                self.audio = rtsp::parse_sdp_audio(sdp);
+                segmenter.audio = self.audio.as_ref().map(|a| a.track.clone());
                 self.segmenter = Some(segmenter);
                 self.assembler = Some(assembler);
                 let track = rtsp::track_url(&self.base, &video.control);
@@ -235,9 +287,15 @@ impl Session {
                 let (id, timeout) = rtsp::parse_session(r.header("Session").ok_or_else(|| Failed(String::from("SETUP gave no session")))?);
                 self.session_id = id;
                 self.timeout = timeout;
-                self.state = State::Starting;
-                self.send("PLAY", self.base.clone(), alloc::vec![("Range", String::from("npt=0.000-"))], true, out);
+                match self.audio.as_ref().map(|a| rtsp::track_url(&self.base, &a.control)) {
+                    Some(track) => {
+                        self.state = State::SettingUpAudio;
+                        self.send("SETUP", track, alloc::vec![("Transport", String::from("RTP/AVP/TCP;unicast;interleaved=2-3"))], true, out);
+                    }
+                    None => self.play(out),
+                }
             }
+            State::SettingUpAudio => self.play(out),
             State::Starting => self.state = State::Playing,
             State::Playing => {}
         }

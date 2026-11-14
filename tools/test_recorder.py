@@ -128,12 +128,14 @@ def main():
     parser.add_argument('--clip', default='doorbell_main')
     parser.add_argument('--seconds', type=int, default=36, help='how long the recorder runs (three 10 s segments need 31)')
     parser.add_argument('--smp', default='4')
+    parser.add_argument('--audio', action='store_true', help='the fake camera also sends AAC, which the segments must hold')
     parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
     options = parser.parse_args()
     if options.frigate:
         return with_frigate(options)
     camera = fake_camera(options.clip)
-    here = on_this_pc(options.clip, 25, OUT / 'rec-check-pc')
+    stream = options.clip + ('?audio=1' if options.audio else '')
+    here = on_this_pc(stream, 25, OUT / 'rec-check-pc')
     assert len(here) >= 2, here
     print(f'recorder: on this PC: {here}', flush=True)
 
@@ -182,7 +184,7 @@ def main():
 
             until(b'procd: workload webd at', 300 if options.accel == 'tcg' else 90)
             command('')
-            command(f'run recorder-check media=/var/recorder-check tag=recorder-check cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{options.clip}',
+            command(f'run recorder-check media=/var/recorder-check tag=recorder-check cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}',
                     b'recorderd: test: recording', 90)
             print('recorder: the session is up in the guest', flush=True)
             time.sleep(options.seconds)

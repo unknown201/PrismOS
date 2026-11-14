@@ -157,3 +157,29 @@ fn aggregate(mut p: &[u8], emit: &mut impl FnMut(&[u8])) -> Result<(), Error> {
     }
     Ok(())
 }
+
+/// The AAC frames of one RTP payload (RFC 3640: the access unit headers' length in bits,
+/// one header per frame with its size in the first `size_bits`, then the frames). A frame
+/// that does not fit its packet (a fragment: cameras' frames are far smaller than a
+/// packet) ends the payload. Err: not such a payload.
+pub fn aac_frames(payload: &[u8], size_bits: u8, index_bits: u8, mut frame: impl FnMut(&[u8])) -> Result<(), ()> {
+    let header_bits = usize::from(size_bits) + usize::from(index_bits);
+    if payload.len() < 2 || size_bits == 0 || size_bits > 16 || header_bits > 24 {
+        return Err(());
+    }
+    let headers_bits = usize::from(u16::from_be_bytes([payload[0], payload[1]]));
+    let headers = payload.get(2..2 + headers_bits.div_ceil(8)).ok_or(())?;
+    let mut data = &payload[2 + headers.len()..];
+    for n in 0..headers_bits / header_bits {
+        let mut size = 0usize;
+        for bit in n * header_bits..n * header_bits + usize::from(size_bits) {
+            size = size << 1 | usize::from(headers[bit / 8] >> (7 - bit % 8) & 1);
+        }
+        if size == 0 || size > data.len() {
+            return if n == 0 { Err(()) } else { Ok(()) };
+        }
+        frame(&data[..size]);
+        data = &data[size..];
+    }
+    Ok(())
+}

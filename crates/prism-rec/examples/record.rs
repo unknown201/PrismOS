@@ -67,5 +67,5 @@ fn main() {
         save(s, &mut written);
     }
     let video = session.video().map(|v| format!("{:?} payload type {}", v.codec, v.payload_type)).unwrap_or_default();
-    println!("{video}: {} packets ({} unusable), {bytes} bytes in {:.1} s, {written} segment(s)", session.packets, session.bad_payloads, started.elapsed().as_secs_f64());
+    println!("{video}: {} packets ({} unusable), {bytes} bytes in {:.1} s, {written} segment(s); audio {} frame(s), {} unusable packet(s)", session.packets, session.bad_payloads, started.elapsed().as_secs_f64(), session.audio_frames, session.bad_audio);
 }

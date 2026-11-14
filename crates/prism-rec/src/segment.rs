@@ -98,6 +98,27 @@ pub struct Sample {
     pub key: bool,
 }
 
+/// An AAC track as the camera describes it (nothing is decoded: the frames are copied).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AudioTrack {
+    /// Samples per second: the track's clock.
+    pub rate: u32,
+    pub channels: u8,
+    /// The AudioSpecificConfig, from the session description.
+    pub config: Vec<u8>,
+}
+
+/// AAC samples per frame.
+pub const AUDIO_FRAME: u32 = 1024;
+
+/// A segment's sound: whole AAC frames, each `AUDIO_FRAME` samples long.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Audio {
+    pub track: AudioTrack,
+    pub sizes: Vec<u32>,
+    pub data: Vec<u8>,
+}
+
 /// A run of frames from a key frame up to the next cut.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Segment {
@@ -108,6 +129,8 @@ pub struct Segment {
     pub samples: Vec<Sample>,
     /// The samples' bytes, one after the other.
     pub data: Vec<u8>,
+    /// The sound that arrived while the segment's pictures did, when the camera sends AAC.
+    pub audio: Option<Audio>,
 }
 
 impl Segment {
@@ -125,6 +148,8 @@ pub struct Segmenter {
     /// Cut anyway (key frame or not) when a segment holds this many bytes: memory is
     /// bounded whatever the camera does.
     pub max_bytes: usize,
+    /// The camera's AAC track, when it is recorded.
+    pub audio: Option<AudioTrack>,
     current: Option<Segment>,
     last_timestamp: u32,
     last_duration: u32,
@@ -136,7 +161,7 @@ const BREAK_TICKS: u32 = 5 * TICKS_PER_SECOND;
 
 impl Segmenter {
     pub fn new(codec: Codec) -> Segmenter {
-        Segmenter { codec, target: 10 * TICKS_PER_SECOND, max_bytes: 24 << 20, current: None, last_timestamp: 0, last_duration: TICKS_PER_SECOND / 20 }
+        Segmenter { codec, target: 10 * TICKS_PER_SECOND, max_bytes: 24 << 20, audio: None, current: None, last_timestamp: 0, last_duration: TICKS_PER_SECOND / 20 }
     }
 
     /// Feed one frame with the parameter sets in force. Returns the segment this frame
@@ -163,13 +188,25 @@ impl Segmenter {
             if !frame.key || !sets.complete(self.codec) {
                 return done;
             }
-            self.current = Some(Segment { codec: self.codec, sets: sets.clone(), start: frame.timestamp, samples: Vec::new(), data: Vec::new() });
+            self.current = Some(Segment { codec: self.codec, sets: sets.clone(), start: frame.timestamp, samples: Vec::new(), data: Vec::new(), audio: self.audio.clone().map(|track| Audio { track, sizes: Vec::new(), data: Vec::new() }) });
         }
         let seg = self.current.as_mut().unwrap();
         seg.samples.push(Sample { size: frame.data.len() as u32, duration: self.last_duration, key: frame.key });
         seg.data.extend_from_slice(&frame.data);
         self.last_timestamp = frame.timestamp;
         done
+    }
+
+    /// One AAC frame, as it arrives: it belongs to the segment whose pictures are arriving
+    /// (sound and pictures are matched by arrival, as cameras interleave them in order;
+    /// sound before the first key frame has no pictures and is dropped).
+    pub fn push_audio(&mut self, frame: &[u8]) {
+        if let Some(Segment { audio: Some(audio), .. }) = &mut self.current {
+            if audio.data.len() + frame.len() <= self.max_bytes / 8 {
+                audio.sizes.push(frame.len() as u32);
+                audio.data.extend_from_slice(frame);
+            }
+        }
     }
 
     /// The segment in progress, at the end of a stream (its last frame keeps the

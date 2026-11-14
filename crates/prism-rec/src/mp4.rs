@@ -6,7 +6,7 @@ use alloc::vec::Vec;
 
 use crate::Codec;
 use crate::nal;
-use crate::segment::{Segment, TICKS_PER_SECOND};
+use crate::segment::{AUDIO_FRAME, Segment, TICKS_PER_SECOND};
 
 /// Why a segment could not be written.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,6 +75,12 @@ pub fn write(segment: &Segment) -> Result<Vec<u8>, Error> {
     let pps_nal = segment.sets.pps.as_deref().ok_or(Error::ParameterSets)?;
     let sps = nal::parse_sps(segment.codec, sps_nal).ok_or(Error::ParameterSets)?;
     let duration = u32::try_from(segment.ticks()).map_err(|_| Error::TooLarge)?;
+    // Sound, when the camera sent frames this segment: a second track.
+    let audio = segment.audio.as_ref().filter(|a| !a.sizes.is_empty() && a.track.rate > 0 && a.track.config.len() < 64);
+    let audio_samples = audio.map_or(0, |a| a.sizes.len() as u64 * u64::from(AUDIO_FRAME));
+    let audio_ticks = audio.map_or(0, |a| audio_samples * u64::from(TICKS_PER_SECOND) / u64::from(a.track.rate));
+    let audio_ticks = u32::try_from(audio_ticks).map_err(|_| Error::TooLarge)?;
+    let audio_samples = u32::try_from(audio_samples).map_err(|_| Error::TooLarge)?;
     if segment.data.len() > u32::MAX as usize - (1 << 20) {
         return Err(Error::TooLarge);
     }
@@ -92,13 +98,13 @@ pub fn write(segment: &Segment) -> Result<Vec<u8>, Error> {
     o.u32(0); // creation and modification times: not kept (the file's name is its time)
     o.u32(0);
     o.u32(TICKS_PER_SECOND);
-    o.u32(duration);
+    o.u32(duration.max(audio_ticks));
     o.u32(0x0001_0000); // rate 1.0
     o.u16(0x0100); // volume
     o.zeros(10);
     MATRIX.iter().for_each(|m| o.u32(*m));
     o.zeros(24);
-    o.u32(2); // next track id
+    o.u32(if audio.is_some() { 3 } else { 2 }); // next track id
     o.close(mvhd);
 
     let trak = o.open(b"trak");
@@ -257,12 +263,119 @@ pub fn write(segment: &Segment) -> Result<Vec<u8>, Error> {
     o.close(minf);
     o.close(mdia);
     o.close(trak);
+
+    let mut audio_offset_at = 0;
+    if let Some(a) = audio {
+        let trak = o.open(b"trak");
+        let tkhd = o.open_full(b"tkhd", 0, 3);
+        o.u32(0);
+        o.u32(0);
+        o.u32(2); // track id
+        o.u32(0);
+        o.u32(audio_ticks);
+        o.zeros(8);
+        o.u16(0); // layer
+        o.u16(1); // alternate group
+        o.u16(0x0100); // volume
+        o.u16(0);
+        MATRIX.iter().for_each(|m| o.u32(*m));
+        o.u32(0);
+        o.u32(0);
+        o.close(tkhd);
+        let mdia = o.open(b"mdia");
+        let mdhd = o.open_full(b"mdhd", 0, 0);
+        o.u32(0);
+        o.u32(0);
+        o.u32(a.track.rate);
+        o.u32(audio_samples);
+        o.u16(0x55c4);
+        o.u16(0);
+        o.close(mdhd);
+        let hdlr = o.open_full(b"hdlr", 0, 0);
+        o.u32(0);
+        o.bytes(b"soun");
+        o.zeros(12);
+        o.bytes(b"SoundHandler\0");
+        o.close(hdlr);
+        let minf = o.open(b"minf");
+        let smhd = o.open_full(b"smhd", 0, 0);
+        o.u32(0);
+        o.close(smhd);
+        let dinf = o.open(b"dinf");
+        let dref = o.open_full(b"dref", 0, 0);
+        o.u32(1);
+        let url = o.open_full(b"url ", 0, 1);
+        o.close(url);
+        o.close(dref);
+        o.close(dinf);
+        let stbl = o.open(b"stbl");
+        let stsd = o.open_full(b"stsd", 0, 0);
+        o.u32(1);
+        let entry = o.open(b"mp4a");
+        o.zeros(6);
+        o.u16(1); // data reference index
+        o.zeros(8);
+        o.u16(u16::from(a.track.channels));
+        o.u16(16); // bits per sample
+        o.u32(0);
+        o.u32(a.track.rate.min(0xffff) << 16);
+        let esds = o.open_full(b"esds", 0, 0);
+        let config = a.track.config.len() as u8;
+        o.u8(3); // the stream's descriptor
+        o.u8(3 + 2 + 13 + 2 + config + 3);
+        o.u16(2);
+        o.u8(0);
+        o.u8(4); // its decoder: MPEG-4 audio
+        o.u8(13 + 2 + config);
+        o.u8(0x40);
+        o.u8(0x15);
+        o.zeros(3 + 4 + 4); // buffer size and bit rates: not known
+        o.u8(5); // the AudioSpecificConfig
+        o.u8(config);
+        o.bytes(&a.track.config);
+        o.u8(6);
+        o.u8(1);
+        o.u8(2);
+        o.close(esds);
+        o.close(entry);
+        o.close(stsd);
+        let stts = o.open_full(b"stts", 0, 0);
+        o.u32(1);
+        o.u32(a.sizes.len() as u32);
+        o.u32(AUDIO_FRAME);
+        o.close(stts);
+        let stsc = o.open_full(b"stsc", 0, 0);
+        o.u32(1);
+        o.u32(1);
+        o.u32(a.sizes.len() as u32);
+        o.u32(1);
+        o.close(stsc);
+        let stsz = o.open_full(b"stsz", 0, 0);
+        o.u32(0);
+        o.u32(a.sizes.len() as u32);
+        a.sizes.iter().for_each(|s| o.u32(*s));
+        o.close(stsz);
+        let stco = o.open_full(b"stco", 0, 0);
+        o.u32(1);
+        audio_offset_at = o.0.len();
+        o.u32(0);
+        o.close(stco);
+        o.close(stbl);
+        o.close(minf);
+        o.close(mdia);
+        o.close(trak);
+    }
     o.close(moov);
 
     let mdat = o.open(b"mdat");
     let data_at = o.0.len() as u32;
     o.0[offset_at..offset_at + 4].copy_from_slice(&data_at.to_be_bytes());
     o.bytes(&segment.data);
+    if let Some(a) = audio {
+        let at = o.0.len() as u32;
+        o.0[audio_offset_at..audio_offset_at + 4].copy_from_slice(&at.to_be_bytes());
+        o.bytes(&a.data);
+    }
     o.close(mdat);
     Ok(o.0)
 }

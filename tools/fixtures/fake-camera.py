@@ -4,7 +4,8 @@ interleaved RTP, paced like the camera that made them.
     python tools/fixtures/fake-camera.py [--port 8554] [--fps 20] [--user admin] [--password secret] [clip.mkv ...]
 
 `rtsp://admin:secret@host:8554/<clip name without extension>` plays that clip from its first
-picture, looping, for as long as the client stays. Each connection starts at the clip's
+picture, looping, for as long as the client stays; with `?audio=1` after the name the
+camera also sends AAC (a tone, 16 kHz mono) as a second track. Each connection starts at the clip's
 beginning, so two recorders see the same pictures. Needs ffmpeg and ffprobe (to turn a
 clip into its pictures once, at start). Clips default to out/camera-bench/*.mkv.
 """
@@ -55,6 +56,26 @@ def pictures(clip):
     return codec, units
 
 
+AUDIO_RATE = 16000
+
+
+def tone():
+    """Ten seconds of a tone as AAC frames (ADTS headers removed)."""
+    with tempfile.TemporaryDirectory() as work:
+        path = os.path.join(work, 'tone.aac')
+        subprocess.run(['ffmpeg', '-v', 'error', '-y', '-f', 'lavfi', '-i', f'sine=frequency=440:sample_rate={AUDIO_RATE}', '-t', '10',
+                        '-ac', '1', '-c:a', 'aac', '-b:a', '32k', '-f', 'adts', path], check=True)
+        data = Path(path).read_bytes()
+    frames, at = [], 0
+    while at + 7 <= len(data) and data[at] == 0xff and data[at + 1] & 0xf0 == 0xf0:
+        size = (data[at + 3] & 3) << 11 | data[at + 4] << 3 | data[at + 5] >> 5
+        header = 7 if data[at + 1] & 1 else 9
+        frames.append(data[at + header:at + size])
+        at += size
+    assert len(frames) > 100, len(frames)
+    return frames
+
+
 def payloads(codec, nal):
     """A NAL unit as RTP payloads: whole, or in fragments."""
     if len(nal) <= MTU:
@@ -94,7 +115,7 @@ class Camera(socketserver.BaseRequestHandler):
 
     def handle(self):
         sock = self.request
-        buffer, playing, clip = b'', None, None
+        buffer, playing, clip, audio = b'', None, None, None
         stop = threading.Event()
         try:
             while True:
@@ -120,13 +141,22 @@ class Camera(socketserver.BaseRequestHandler):
                         self.reply('404 Not Found', cseq)
                         continue
                     sdp = f'v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=fake\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {clip[0]}/90000\r\na=control:track1\r\n'
+                    if 'audio=1' in url:
+                        with self.server.lock:
+                            self.server.tone = self.server.tone or tone()
+                        sdp += (f'm=audio 0 RTP/AVP 97\r\na=rtpmap:97 MPEG4-GENERIC/{AUDIO_RATE}/1\r\n'
+                                'a=fmtp:97 streamtype=5;profile-level-id=1;mode=AAC-hbr;sizelength=13;indexlength=3;indexdeltalength=3;config=1408\r\na=control:track2\r\n')
                     self.reply('200 OK', cseq, [('Content-Base', url.rstrip('/') + '/')], sdp.encode())
                 elif method == 'SETUP':
-                    self.reply('200 OK', cseq, [('Transport', 'RTP/AVP/TCP;unicast;interleaved=0-1'), ('Session', '12345678;timeout=20')])
+                    second = url.rstrip('/').endswith('track2')
+                    if second:
+                        audio = self.server.tone
+                    channels = '2-3' if second else '0-1'
+                    self.reply('200 OK', cseq, [('Transport', f'RTP/AVP/TCP;unicast;interleaved={channels}'), ('Session', '12345678;timeout=20')])
                 elif method == 'PLAY':
                     self.reply('200 OK', cseq, [('Session', '12345678')])
                     if playing is None and clip is not None:
-                        playing = threading.Thread(target=self.play, args=(clip, stop), daemon=True)
+                        playing = threading.Thread(target=self.play, args=(clip, stop, audio), daemon=True)
                         playing.start()
                 elif method == 'TEARDOWN':
                     self.reply('200 OK', cseq)
@@ -138,10 +168,11 @@ class Camera(socketserver.BaseRequestHandler):
         finally:
             stop.set()
 
-    def play(self, clip, stop):
+    def play(self, clip, stop, audio=None):
         codec, units = clip
         fps = self.server.options.fps
         sequence, started, n = 0, time.monotonic(), 0
+        sent = 0  # audio frames
         try:
             while not stop.is_set():
                 timestamp = (90000 * n // fps) & 0xffffffff
@@ -151,6 +182,12 @@ class Camera(socketserver.BaseRequestHandler):
                     sequence = (sequence + 1) & 0xffff
                     rtp = struct.pack('>BBHII', 0x80, 96 | (0x80 if i == len(packets) - 1 else 0), sequence, timestamp, 0x1234) + payload
                     out += b'$\x00' + struct.pack('>H', len(rtp)) + rtp
+                # The sound due by this picture's time, a frame per packet.
+                while audio and sent * 1024 * fps <= n * AUDIO_RATE:
+                    frame = audio[sent % len(audio)]
+                    rtp = struct.pack('>BBHII', 0x80, 0x80 | 97, sent & 0xffff, (sent * 1024) & 0xffffffff, 0x5678) + struct.pack('>HH', 16, len(frame) << 3) + frame
+                    out += b'$\x02' + struct.pack('>H', len(rtp)) + rtp
+                    sent += 1
                 self.request.sendall(out)
                 n += 1
                 delay = started + n / fps - time.monotonic()
@@ -168,6 +205,7 @@ class Server(socketserver.ThreadingTCPServer):
 def serve(options, clips):
     server = Server((options.bind, options.port), Camera)
     server.options, server.clips, server.nonce = options, clips, hashlib.md5(os.urandom(8)).hexdigest()
+    server.tone, server.lock = None, threading.Lock()
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
 
