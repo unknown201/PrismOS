@@ -407,7 +407,7 @@ fn udp_handle(t: &mut Task, si: usize) -> Result<(u64, CapSlot), i64> {
 /// Bind UDP socket `si` in netd: `port` 0 picks an ephemeral one.
 fn udp_open(t: &mut Task, si: usize, port: u16, ip: u32) -> Result<(u64, CapSlot), i64> {
     // Asked before the request is built: both use this thread's IPC buffer.
-    let ep = netd_of(t);
+    let ep = crate::netsel::pick_udp(t, ip)?.unwrap_or_else(|| netd_of(t));
     let r = ipc::Message::new(net::UDP_OPEN).word(port as u64).word(ip as u64).call(ep).map_err(|_| EIO)?;
     if r.label() != 0 {
         prism_rt::dprintln!("linuxd: {}: udp bind port {port} refused by netd (label {})", t.name, r.label());
@@ -420,7 +420,7 @@ fn udp_open(t: &mut Task, si: usize, port: u16, ip: u32) -> Result<(u64, CapSlot
         _ => return Err(ENETUNREACH),
     }
     let (h, bound) = (r.word(0), r.word(1) as u16);
-    let hep = handle_ep(t);
+    let hep = crate::netsel::handle(t, ep).unwrap_or_else(|| handle_ep(t));
     let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     s.state = SockState::Connected(h | UDP_TAG);
     s.ep = hep;
@@ -437,6 +437,7 @@ fn udp_sendto(t: &mut Task, si: usize, ip: u32, port: u16, data: &[u8]) -> Resul
     if port == 0 {
         return Err(EINVAL);
     }
+    t.route_hint = ip;
     let (h, ep) = udp_handle(t, si)?;
     with_bulk(|frame, b| {
         b[..data.len()].copy_from_slice(data);
@@ -470,7 +471,7 @@ fn udp_recv(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<(i64, 
 
 /// The first DNS server of the task's network (its DHCP lease), or 0.
 fn dns_server(t: &Task) -> u32 {
-    let ep = netd_of(t);
+    let ep = crate::netsel::default_ep(t).unwrap_or_else(|| netd_of(t));
     if ep == 0 {
         return 0;
     }
@@ -864,7 +865,7 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
     };
     let ip = s.bound_ip;
     // Asked before the request is built: both use this thread's IPC buffer.
-    let ep = netd_of(t);
+    let ep = crate::netsel::pick_bound(t, ip)?.unwrap_or_else(|| netd_of(t));
     let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).word(ip as u64).call(ep).map_err(|_| EIO)?;
     match r.label() {
         0 => {}
@@ -873,7 +874,7 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
         _ => return Err(EADDRINUSE),
     }
     let h = r.word(0);
-    let hep = handle_ep(t);
+    let hep = crate::netsel::handle(t, ep).unwrap_or_else(|| handle_ep(t));
     let s = t.sockets[si].as_mut().ok_or(EBADF)?;
     s.state = SockState::Listening(h);
     s.ep = hep;
@@ -941,6 +942,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
         if s.dgram {
             // A connected UDP socket: the default destination of later sends.
             let (ip, port) = read_sockaddr(t, addr, len)?;
+            t.route_hint = ip;
             udp_handle(t, si)?;
             t.sockets[si].as_mut().ok_or(EBADF)?.peer = Some((ip, port));
             return Ok(Some(0));
@@ -949,7 +951,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
         if started_now {
             let (ip, port) = read_sockaddr(t, addr, len)?;
             // Asked before the request is built: both use this thread's IPC buffer.
-            let ep = netd_of(t);
+            let ep = crate::netsel::pick(t, ip)?.unwrap_or_else(|| netd_of(t));
             let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|_| EIO)?;
             if r.label() != 0 {
                 let [a, b, c, d] = ip.to_be_bytes();
@@ -957,7 +959,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
                 return Err(if r.label() == net::E_LIMIT { EMFILE } else { ENETUNREACH });
             }
             let h = r.word(0);
-            let hep = handle_ep(t);
+            let hep = crate::netsel::handle(t, ep).unwrap_or_else(|| handle_ep(t));
             fresh_connection(hep, h);
             let s = t.sockets[si].as_mut().ok_or(EBADF)?;
             s.state = SockState::Connected(h);

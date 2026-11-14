@@ -1,6 +1,7 @@
 # VLANs and several networks per workload
 
-Status: draft, revision 1, 2026-11-13, for Josh's review (Section 7 lists the questions).
+Status: V1 to V4 implemented on branch `vlan-networks` (2026-11-13); Section 8 records what
+the code settled. Section 7's questions are still open.
 Written against the V6 specification (Sections 4.2, 5.5 and 5.7), the one-machine proposal
 (W2, workload networks), the gateway proposal (G2, the internal network), ADR-018 (one
 `linuxd` per Linux program) and the code as of master on 2026-11-13.
@@ -193,3 +194,36 @@ VLAN and `accept` already give, no hardware VLAN filtering.
 4. Should `lan` stay open by default, or be closed like every other network so that each
    workload's LAN access is a grant too? (The draft keeps it open: that is today's
    behaviour.)
+
+## 8. As implemented (V1 to V4)
+
+- **prism-netcfg** (`crates/prism-netcfg`) holds the pure parts with host tests: 802.1Q
+  classify, strip and insert; `[[network]]` parsing and checks; definitions; route choice.
+- **netd** (`user/netd/src/vlan.rs`): as Section 3.4. A frame looped between interfaces of
+  one node is kept tagged while queued, so the same classification keeps it inside its VLAN
+  (local-MAC shortcut and localhost included). Priority-tagged frames (VID 0) count as
+  untagged; VID 4095 is dropped. A MAC already up on one VLAN cannot be shared on another.
+- **procd**: the VLAN rides in the interface's mode (`dhcp vlan 125`), so moves and remote
+  starts carry it unchanged. The first network is `vif=` as before; the others are `vif+=`,
+  with `networks=lan+cameras*` naming them in order (`*`: the listen network).
+  `net define|undefine|networks` are admin-only (`procd::NETWORKS`); definitions are
+  machine-owned store nodes, and a VLAN id can belong to one name only.
+- **Grants**: authd closes every `network:<name>` an admin defines and keeps
+  `network:lan` *and* `network:internal` open by default (closing `internal` would stop the
+  existing gate workloads; it is already bound by `accept` and principals). The check runs
+  on the leader for every network, including the single `network =` form.
+- **Native programs** with `[[network]]` get the first network at ARG1 and an `internal`
+  one at ARG7; any other further network refuses the start until V5.
+- **Linux programs**: `EXEC` has no room for more capabilities (six per message), so procd
+  sends `linux::NETWORKS` (kernel pid, the table, the endpoints) just before `EXEC`, and
+  linuxd attaches it to the new process (`user/linuxd/src/netsel.rs`). The list is shared by
+  the program's processes (fork and clone inherit it) and is never node-wide. `connect`,
+  `sendto` and a UDP socket's first destination pick the network by Section 3.5's rules; a
+  bound address picks its own network; a wildcard listener is on the listen network only;
+  DNS uses the first network with a gateway. Addresses from DHCP are asked of netd when
+  needed.
+- **Tests**: `cargo test -p prism-netcfg`; `tools/test_vlan.py` (one QEMU node, NIC dump):
+  grant refusal and audit, two VLAN workloads talking, an untagged workload and the node
+  on the same subnet cut off, tagged frames on the wire, and, with the python-probe runtime,
+  a Linux program on the LAN and a VLAN routing by destination (a forked child too) and
+  listening on the VLAN only. A two-node check across a real wire is still to do.

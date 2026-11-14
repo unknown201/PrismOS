@@ -1,0 +1,24 @@
+# VLAN test workload (tools/test_vlan.py): a Linux program on the LAN and a VLAN. Runs the
+# python-probe runtime with tools/fixtures/python-vlan.py added to its root file system
+# (`python tools/test_vlan.py prepare`). Explicitly started, never autostarted.
+[program]
+name = "vlan-py"
+kind = "service"
+singleton = true
+abi = "linux"
+
+[[network]]
+name = "lan"
+address = "static 10.0.2.60/24 via 10.0.2.2"
+
+[[network]]
+name = "cameras"
+address = "static 10.9.125.20/24"
+listen = true
+
+[[component]]
+name = "vlan-py"
+binary = "python-probe"
+args = "-S -B /vlan.py"
+rootfs = "python-probe-rootfs.tar"
+movable = false

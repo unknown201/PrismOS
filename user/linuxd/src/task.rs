@@ -174,6 +174,11 @@ pub struct Task {
     /// The program's network (`netd` endpoint): its workload's own interface, or 0 for the
     /// node's address, outbound only (`net::netd_of`). Children inherit it.
     pub net: CapSlot,
+    /// All its networks when it has more than one (VLAN proposal V4, netsel.rs): shared by
+    /// the program's processes, children inherit it.
+    pub nets: crate::netsel::Shared,
+    /// The destination a UDP socket about to be opened sends to first (netsel::pick_udp).
+    pub route_hint: u32,
     /// A manifest-authorized GPU permit, bound lazily per process. Never a guest cap.
     pub gpu: Option<crate::gpu::Access>,
     pub mm: Mm,
@@ -275,6 +280,7 @@ impl Task {
         if self.net != 0 {
             let _ = cap::delete(self.net);
         }
+        self.nets = None;
         for s in self.sockets.iter_mut().flatten() {
             s.close();
         }

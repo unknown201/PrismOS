@@ -771,6 +771,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 process,
                 console,
                 net,
+                // Several networks never move (procd restarts such a program instead).
+                nets: None,
+                route_hint: 0,
                 gpu: None,
                 mm: m,
                 vfs,

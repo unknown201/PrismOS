@@ -22,6 +22,7 @@ mod local;
 mod migrate;
 mod mm;
 mod net;
+mod netsel;
 mod pipe;
 mod process;
 mod procfs;
@@ -254,6 +255,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
+        nets: netsel::take_pending(kpid),
+        route_hint: 0,
         gpu,
         mm: m,
         vfs,
@@ -944,6 +947,10 @@ fn serve(ep: CapSlot) -> ! {
             SYSCALL => handle_syscall(&msg),
             INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
+            proto::NETWORKS if msg.badge() == 0 => match netsel::add_pending(&msg) {
+                Ok(()) => ipc::Message::new(0),
+                Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+            },
             proto::EXEC => match exec(&msg) {
                 Ok(pid) => ipc::Message::new(0).word(pid as u64),
                 Err(e) => {

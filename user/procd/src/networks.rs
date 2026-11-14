@@ -120,6 +120,55 @@ pub fn request(caller: u64, line: &str) -> Result<String, String> {
     }
 }
 
+/// A Linux program's networks for linuxd (`linux::NETWORKS`, before its EXEC): names from
+/// `networks=` (the listen one starred), addresses from the `vif=`/`vif+=` specs (static
+/// ones; DHCP and internal ones linuxd asks of netd), one endpoint each.
+pub fn send_to_linuxd(linuxd: prism_abi::CapSlot, process: prism_abi::CapSlot, services: &[String], eps: &[prism_abi::CapSlot]) -> Result<(), String> {
+    use prism_netcfg::route;
+    let names: Vec<&str> = services.iter().find_map(|s| s.strip_prefix("networks=")).map(|l| l.split('+').collect()).unwrap_or_default();
+    let specs: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("vif=").or_else(|| s.strip_prefix("vif+="))).collect();
+    let kpid = prism_rt::thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
+    let mut words: Vec<u64> = Vec::new();
+    let mut text = String::new();
+    for (i, spec) in specs.iter().enumerate().take(eps.len()) {
+        let name = names.get(i).copied().unwrap_or("");
+        let (name, listen) = match name.strip_suffix('*') {
+            Some(n) => (n, route::LISTEN),
+            None => (name, 0),
+        };
+        let mode = spec.splitn(3, ';').nth(2).unwrap_or("");
+        let (ip, prefix, gw, flags) = if is_internal(spec) {
+            (0, 0, 0, route::INTERNAL)
+        } else {
+            let (addr, _) = split_vlan(mode)?;
+            match prism_netcfg::manifest::parse_address(addr) {
+                Ok(prism_netcfg::manifest::Address::Static { ip, prefix, gw }) => (ip, prefix, gw, 0),
+                _ => (0, 0, 0, 0),
+            }
+        };
+        words.extend([ip as u64, prefix as u64, gw as u64, (flags | listen) as u64]);
+        text.push_str(name);
+        text.push('\0');
+    }
+    let n = words.len() / 4;
+    if n > prism_abi::IPC_CAP_SLOTS {
+        return Err(String::from("a Linux program has at most six networks"));
+    }
+    let mut m = prism_rt::ipc::Message::new(prism_abi::linux::NETWORKS).word(kpid).word(n as u64);
+    for w in words {
+        m = m.word(w);
+    }
+    m = m.bytes(text.as_bytes());
+    for &c in &eps[..n] {
+        m = m.cap(c);
+    }
+    let r = m.call(linuxd).map_err(|e| alloc::format!("linuxd: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(String::from("linuxd refused the networks"));
+    }
+    Ok(())
+}
+
 /// Whether a VIF spec (`name;mac;mode`) is for the internal network.
 pub fn is_internal(spec: &str) -> bool {
     spec.splitn(3, ';').nth(2).is_some_and(|m| m.trim().starts_with("internal"))

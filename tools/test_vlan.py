@@ -11,6 +11,12 @@ One node, QEMU's user network (10.0.2.0/24), the NIC's frames dumped to out/vlan
 - vlan-c, on the same subnet but untagged, and the node itself cannot reach vlan-a, while
   the node reaches vlan-c (so the untagged path works).
 - The wire carries vlan-a's frames tagged with VID 125 and never untagged.
+
+With the python-probe runtime in out/linux (V4; `python tools/test_vlan.py prepare` adds
+tools/fixtures/python-vlan.py to its root file system, then `cargo xtask build`): vlan-py, a
+Linux program on `lan` (10.0.2.60) and `cameras` (10.9.125.20, listen = true), reaches
+vlan-d on the VLAN and vlan-c on the LAN by destination, a forked child too, and its
+wildcard listener answers on the VLAN but not on the LAN.
 """
 import os
 from pathlib import Path
@@ -24,8 +30,38 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL = 14655
+SERIAL = 14755
 PCAP = OUT / 'vlan-wire.pcap'
+LINUX = OUT / 'linux'
+
+
+def prepare():
+    """Add python-vlan.py to the python-probe root file system as /vlan.py."""
+    import io
+    import tarfile
+    rootfs = LINUX / 'python-probe-rootfs.tar'
+    with tarfile.open(rootfs, 'a') as tar:
+        if 'vlan.py' in tar.getnames():
+            tar.close()
+            rootfs.write_bytes(b''.join(_without(rootfs, 'vlan.py')))
+    data = (ROOT / 'tools/fixtures/python-vlan.py').read_bytes()
+    with tarfile.open(rootfs, 'a') as tar:
+        info = tarfile.TarInfo('vlan.py')
+        info.size = len(data)
+        info.mode = 0o644
+        tar.addfile(info, io.BytesIO(data))
+    print(f'vlan: added vlan.py to {rootfs}')
+
+
+def _without(path, name):
+    import io
+    import tarfile
+    out = io.BytesIO()
+    with tarfile.open(path) as src, tarfile.open(fileobj=out, mode='w') as dst:
+        for m in src.getmembers():
+            if m.name != name:
+                dst.addfile(m, src.extractfile(m) if m.isfile() else None)
+    yield out.getvalue()
 
 
 def connect(port):
@@ -155,6 +191,20 @@ def main():
         check('the node cannot reach vlan-a',
               'vlan-probe n: 10.0.2.50 unreachable' in seen and 'vlan-probe n: 10.0.2.50 answered' not in seen, seen)
         check('net shows the VLAN interface', 'vlan 125' in command('net'))
+
+        if (LINUX / 'python-probe').exists():
+            command('policy allow use network:cameras to svc:vlan-d')
+            command('policy allow use network:cameras to svc:vlan-py')
+            command('run vlan-d')
+            command('run vlan-py')
+            check('vlan-py (Linux) listening', wait_for('vlan-py: listening on port 7', 180), seen)
+            check('vlan-py reaches vlan-d on the VLAN', wait_for('vlan-py: 10.9.125.10 answered', 60), seen)
+            check('vlan-py reaches vlan-c on the LAN', wait_for('vlan-py: 10.0.2.51 answered', 30), seen)
+            check('its forked child reaches vlan-d', wait_for('vlan-py child: 10.9.125.10 answered', 60), seen)
+            check('its wildcard listener answers on the VLAN', wait_for('vlan-probe d: 10.9.125.20 answered', 30), seen)
+            check('and not on the LAN', wait_for('vlan-probe c: 10.0.2.60 refused', 30), seen)
+        else:
+            print('vlan: no out/linux/python-probe: the Linux (V4) checks are skipped', flush=True)
         check('net undefine cameras', 'undefined' in command('net undefine cameras'))
     finally:
         if serial:
@@ -181,4 +231,7 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    if sys.argv[1:] == ['prepare']:
+        prepare()
+    else:
+        main()

@@ -537,7 +537,9 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     }
     let mut made = Vec::new();
     let res = if is_linux {
-        spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge)
+        // Every network's endpoint, in manifest order (`vif=` then each `vif+=`).
+        let eps: Vec<CapSlot> = vif.iter().chain(extra_vifs.iter()).map(|(_, c)| *c).collect();
+        spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge, &eps)
     } else {
         let mut grants = service_grants(services, con, net, pool, &mut made);
         if let Some((_, c)) = internal_vif.or(extra_vifs.first().copied()) {
@@ -692,11 +694,16 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
 /// process capability, so exit tracking, `ps` and `kill` work as for native programs.
 /// A Linux program under linuxd, acting in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
-fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64) -> Result<CapSlot, String> {
+#[allow(clippy::too_many_arguments)]
+fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot]) -> Result<CapSlot, String> {
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(file_frame).transpose()?;
     let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, binary);
     thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+    // Several networks (VLAN proposal V4): linuxd has the table before the program runs.
+    if eps.len() > 1 {
+        networks::send_to_linuxd(LINUXD, process, services, eps)?;
+    }
     let elf_frame = frame_with(elf)?;
     let trace = services.iter().any(|s| s == "trace");
     let gpu_buffer = services.iter().any(|s| s == "gpu-buffer");

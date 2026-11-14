@@ -14,6 +14,7 @@ bench = false
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true
+prism-netcfg.workspace = true
 prism-store.workspace = true
 prism-tar.workspace = true
 prism-elf.workspace = true

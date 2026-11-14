@@ -782,6 +782,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-elf",
+ "prism-netcfg",
  "prism-rt",
  "prism-store",
  "prism-tar",
