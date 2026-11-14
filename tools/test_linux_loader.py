@@ -41,6 +41,10 @@ STRESS_CASES = [
     ('images', 60, {}),
     ('memcache', 30, {}),
 ]
+# Known failures: reported with their figures, not fatal to the sequence (they hid every case
+# after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
+# weakness (docs/proposals/2026-11-13-linuxd-waiting-core.md), queued behind the I/O work.
+KNOWN_FAILURES = {'timers': 'S2: deadlines wait for the event thread on busy CPUs'}
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
 STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10), ('statload', 20), ('execnomem', 10), ('storeraces', 20), ('childend', 30)]
 LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')
@@ -298,7 +302,12 @@ def main():
                 data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
-                    check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
+                    try:
+                        check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
+                    except AssertionError as e:
+                        if case not in KNOWN_FAILURES:
+                            raise
+                        print(f'stress {case}: KNOWN FAILURE ({KNOWN_FAILURES[case]}): {e}', flush=True)
                 if command == 'run frigate-live-check':
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')

@@ -826,6 +826,9 @@ Open items:
 - `timers` fails after `framepipe` in the same boot with and without the small-block
   allocator (deadlines 128-355 ms against 200; 5 of 6 runs): deadlines are still the
   event thread's (S2 of the waiting-core proposal).
+  test_linux_loader.py lists it in KNOWN_FAILURES (2026-11-14): its figure is printed as a
+  known failure and the stress sequence goes on, instead of stopping every run before the
+  cases after it. Remove it from the list when S2 lands.
 - The API waits on store calls made under its process's lock: newfstatat, fstat, lseek,
   unlink on store paths take 270-530 ms each with casd 85-90% busy, and the process's
   other threads (the API's) wait behind them. S3 made store open, read, write and fsync
