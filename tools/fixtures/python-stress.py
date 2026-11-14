@@ -26,6 +26,10 @@ timers     Threads in short sleeps and timed polls over the saturating backgroun
            linuxd's "deadlines late up to" (200 ms); oversleep is reported.
 netready   A reader parked in poll on a socket the PC writes to every 100 ms (socket
            readiness, the event thread's other duty): no gap over 0.6 s.
+mixed      The camera load of framepipe at once with what linuxd's event thread still does
+           after S0 and S3: threads in 10 ms sleeps and polls (deadlines) and a reader in poll
+           on a socket the PC writes every 100 ms (network readiness). The harness judges it
+           by linuxd's "deadlines late up to" (200 ms); a socket gap over 0.6 s fails it here.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -164,9 +168,15 @@ def framepipe(seconds):
     return frames > 0, summary
 
 
+# False while `mixed` runs its parts over the one background it started.
+_OWN_BACKGROUND = [True]
+
+
 def background(seconds, pairs=6):
     """Pairs of processes passing data through pipes as fast as they can (the load under
     which the event thread fell 2 s behind); returns their pids."""
+    if not _OWN_BACKGROUND[0]:
+        return []
     pids = []
     for _ in range(pairs):
         r, w = os.pipe()
@@ -458,7 +468,29 @@ def busytimers(seconds):
     return w <= LATE, f'4 threads in 10 ms sleeps and polls beside 8 calling back to back, worst oversleep {w:.2f} s'
 
 
-CASES = {'framepipe': framepipe, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def mixed(seconds):
+    load = background(seconds + 5)
+    _OWN_BACKGROUND[0] = False
+    result = {}
+
+    def cams():
+        result['cams'] = framepipe(seconds)
+
+    def net():
+        result['net'] = netready(seconds)
+    ths = [threading.Thread(target=cams), threading.Thread(target=net)]
+    for t in ths:
+        t.start()
+    tm = timers(seconds)
+    for t in ths:
+        t.join()
+    _OWN_BACKGROUND[0] = True
+    reap(load)
+    ok = result['net'][0] and result['cams'][0]
+    return ok, f"cameras: {result['cams'][1]}; timers: {tm[1]}; network: {result['net'][1]}"
+
+
+CASES = {'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

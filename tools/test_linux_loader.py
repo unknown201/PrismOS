@@ -26,6 +26,7 @@ SERIAL = 14655
 STRESS_CASES = [
     ('framepipe', 40, {'waker': 200, 'mailbox': 200, 'event': 200}),
     ('timers', 40, {'deadlines': 200}),
+    ('mixed', 40, {'deadlines': 200}),
     ('busytimers', 20, {}),
     ('netready', 30, {}),
     ('sockpipe', 30, {}),
