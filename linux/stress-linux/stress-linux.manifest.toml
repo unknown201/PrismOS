@@ -1,0 +1,15 @@
+# Quick stress cases for linuxd in C (linux/stress-linux/stress.c): `run stress-linux
+# <case> <seconds>`. /data is on the store, for the slow-store case.
+[program]
+name = "stress-linux"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "stress-linux"
+binary = "stress-linux"
+mounts = ["/data=/var/stress-linux/data tags=stress-linux"]
+latency_class = "interactive"
+movable = false

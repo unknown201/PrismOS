@@ -13,6 +13,8 @@ echo "== echo-linux"
 $CC -static -no-pie -O2 -o out/echo-linux echo-linux/echo.c
 echo "== fork-linux"
 $CC -static -no-pie -O2 -pthread -o out/fork-linux fork-linux/fork.c
+echo "== stress-linux"
+$CC -static -no-pie -O2 -pthread -o out/stress-linux stress-linux/stress.c
 
 # nginx: a static build without the modules that need PCRE/zlib/OpenSSL.
 NGINX_VER="${NGINX_VER:-1.26.3}"

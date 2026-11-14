@@ -32,6 +32,8 @@ STRESS_CASES = [
     ('epollchurn', 30, {}),
     ('sigparked', 20, {}),
 ]
+# The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
+STRESS_C_CASES = [('busy', 20), ('slowstore', 30)]
 LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')
 
 
@@ -188,6 +190,8 @@ def main():
                 serve_stream(STREAM_PORT)
                 cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          for case, seconds, _ in STRESS_CASES]
+                cases += [(f'run stress-linux {case} {seconds}', f'stress-linux: {case} OK'.encode())
+                          for case, seconds in STRESS_C_CASES]
             elif options.python:
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
@@ -228,7 +232,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
