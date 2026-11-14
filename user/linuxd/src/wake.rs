@@ -154,6 +154,18 @@ pub fn current() -> u64 {
     CURRENT[me()].load(Ordering::Relaxed)
 }
 
+/// The task an object's waiter list gets while this thread checks another task's parked
+/// thread (0: the one it handles); returns the previous setting.
+static REGISTER_AS: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+
+/// Waiter registrations in 30 s that `register_as` gave another task than the one being
+/// handled, and ones with no task at all (dropped): see the summary.
+pub static REGISTER_ODD: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+pub fn register_as(kpid: u64) -> u64 {
+    REGISTER_AS[me()].swap(kpid, Ordering::Relaxed)
+}
+
 fn signal() {
     let _ = prism_rt::ipc::signal(crate::event_ntf(), crate::BIT_KICK);
 }
@@ -333,7 +345,18 @@ impl Waiters {
 
     /// The task being handled will park on (or poll) this object.
     pub fn register(&mut self) {
-        let k = current();
+        let k = match REGISTER_AS[me()].load(Ordering::Relaxed) {
+            0 => current(),
+            k => {
+                if k != current() {
+                    REGISTER_ODD[0].fetch_add(1, Ordering::Relaxed);
+                }
+                k
+            }
+        };
+        if k == 0 {
+            REGISTER_ODD[1].fetch_add(1, Ordering::Relaxed);
+        }
         if k != 0 && !self.0.contains(&k) {
             self.0.push(k);
         }

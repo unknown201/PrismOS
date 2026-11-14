@@ -962,6 +962,16 @@ pub fn check_thread(t: &mut Task, ti: usize, now: u64) -> Option<i64> {
 }
 
 fn check_thread_next(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Option<i64> {
+    // What the check finds not ready registers this task, whichever task this thread of
+    // ours is handling: a signal's check (a child's exit raising SIGCHLD in its parent)
+    // registered the child, and the parent, off the pipe's list, waited for the full pass.
+    let before = wake::register_as(t.kpid);
+    let r = check_thread_inner(t, ti, now, next);
+    wake::register_as(before);
+    r
+}
+
+fn check_thread_inner(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Option<i64> {
     let w = t.threads[ti].wait.clone()?;
     let track = |d: Option<u64>, next: &mut u64| {
         if let Some(d) = d {
@@ -1420,8 +1430,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass",
-                TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed));
+            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}",
+                TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed),
+                wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed));
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));
