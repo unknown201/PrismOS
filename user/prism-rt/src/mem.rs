@@ -137,6 +137,9 @@ pub mod heap {
     //! allocator is a linked-list heap over that range; when an allocation fails, the next
     //! chunk of the range is mapped and the heap extended (chunks are contiguous, so one
     //! allocator region suffices).
+    //!
+    //! Blocks up to 4096 bytes do not go through that list: `crate::small` keeps a free
+    //! list per size, in a region of its own after the heap's range.
 
     use core::alloc::{GlobalAlloc, Layout};
 
@@ -156,14 +159,6 @@ pub mod heap {
         heap: Heap,
         mapped: u64,
     }
-
-    struct GrowHeap(Mutex<State>);
-
-    #[global_allocator]
-    static HEAP: GrowHeap = GrowHeap(Mutex::new(State {
-        heap: Heap::empty(),
-        mapped: 0,
-    }));
 
     /// Map `bytes` more at the end of the range. Returns false when out of memory.
     fn grow(st: &mut State, bytes: u64) -> bool {
@@ -202,8 +197,50 @@ pub mod heap {
         true
     }
 
-    unsafe impl GlobalAlloc for GrowHeap {
-        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+    /// The big heap: the linked list and how much of its range is mapped.
+    struct Linked(Mutex<State>);
+
+    /// The small blocks' region, after the big heap's range.
+    const SMALL_BASE: u64 = HEAP_BASE + (4 << 30);
+
+    impl crate::small::Backing for Linked {
+        fn small_base(&self) -> usize {
+            SMALL_BASE as usize
+        }
+
+        fn map_slab(&self, index: usize) -> bool {
+            // Slabs are mapped sixteen at a time (1 MiB): one frame capability per group
+            // instead of one per slab (a process's capability table is not endless).
+            const GROUP: usize = 16;
+            static MAPPED: Mutex<[u64; crate::small::MAX_SLABS / GROUP / 64]> = Mutex::new([0; crate::small::MAX_SLABS / GROUP / 64]);
+            let group = index / GROUP;
+            let mut mapped = MAPPED.lock();
+            if mapped[group / 64] & 1 << (group % 64) != 0 {
+                return true;
+            }
+            let pages = (GROUP * crate::small::SLAB) as u64 / PAGE_SIZE;
+            let va = SMALL_BASE + (group * GROUP * crate::small::SLAB) as u64;
+            // In runs as long as memory has them, down to single frames (as `grow`).
+            let mut done = 0u64;
+            let mut run = pages;
+            while done < pages {
+                let n = (pages - done).min(run);
+                match super::alloc_frames(n) {
+                    Ok(frame) => {
+                        if super::map_into(0, frame, va + done * PAGE_SIZE, Rights::RW, 0, n).is_err() {
+                            return false;
+                        }
+                        done += n;
+                    }
+                    Err(_) if run > 1 => run /= 2,
+                    Err(_) => return false,
+                }
+            }
+            mapped[group / 64] |= 1 << (group % 64);
+            true
+        }
+
+        fn alloc_big(&self, layout: Layout) -> *mut u8 {
             let mut st = self.0.lock();
             loop {
                 if let Ok(p) = st.heap.allocate_first_fit(layout) {
@@ -216,7 +253,7 @@ pub mod heap {
             }
         }
 
-        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe fn free_big(&self, ptr: *mut u8, layout: Layout) {
             if let Some(nn) = core::ptr::NonNull::new(ptr) {
                 // SAFETY: ptr came from allocate_first_fit with this layout.
                 unsafe { self.0.lock().heap.deallocate(nn, layout) };
@@ -224,8 +261,36 @@ pub mod heap {
         }
     }
 
+    struct GrowHeap(crate::small::Classes<Linked>);
+
+    #[global_allocator]
+    static HEAP: GrowHeap = GrowHeap(crate::small::Classes::new(Linked(Mutex::new(State {
+        heap: Heap::empty(),
+        mapped: 0,
+    }))));
+
+    /// Slabs of small blocks mapped so far, per size (16, 32, ... 4096 bytes), 64 KiB each.
+    pub fn small_slabs() -> [usize; crate::small::CLASSES] {
+        HEAP.0.slabs_by_class()
+    }
+
+    unsafe impl GlobalAlloc for GrowHeap {
+        unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+            // SAFETY (all three): the caller's GlobalAlloc contract, passed on unchanged.
+            unsafe { self.0.alloc(layout) }
+        }
+
+        unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+            unsafe { self.0.dealloc(ptr, layout) }
+        }
+
+        unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+            unsafe { self.0.realloc(ptr, layout, new_size) }
+        }
+    }
+
     pub fn init() {
-        let mut st = HEAP.0.lock();
+        let mut st = HEAP.0.backing().0.lock();
         if st.mapped == 0 {
             let _ = grow(&mut st, CHUNK);
         }

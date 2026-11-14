@@ -12,6 +12,7 @@ pub mod auth;
 pub mod cap;
 pub mod ipc;
 pub mod mem;
+pub mod small;
 pub mod sys;
 pub mod thread;
 
