@@ -294,6 +294,8 @@ struct Dirty {
     hasher: Option<blake3::Hasher>,
     hashed: u64,
     writer: u32,
+    /// When the file was first changed since its last materialize (the pool's clock, ms).
+    since: u64,
 }
 
 struct Open {
@@ -313,6 +315,12 @@ pub struct Flow {
     pub chunk_freed: u64,
     pub cleaned_bytes: u64,
     pub cleaned_segments: u64,
+    /// Bytes clients read (read and read_at).
+    pub read: u64,
+    /// The decrypted-chunk cache: hits, and misses (chunks read from the device) by who
+    /// asked: [client reads, materialize re-reading a file's stored chunks, anything else].
+    pub cache_hits: u64,
+    pub miss_bytes: [u64; 3],
 }
 
 impl Flow {
@@ -325,6 +333,9 @@ impl Flow {
             chunk_freed: self.chunk_freed - before.chunk_freed,
             cleaned_bytes: self.cleaned_bytes - before.cleaned_bytes,
             cleaned_segments: self.cleaned_segments - before.cleaned_segments,
+            read: self.read - before.read,
+            cache_hits: self.cache_hits - before.cache_hits,
+            miss_bytes: core::array::from_fn(|i| self.miss_bytes[i] - before.miss_bytes[i]),
         }
     }
 }
@@ -371,6 +382,15 @@ pub struct Pool {
     pub phases: Phases,
     /// Bytes through the pool since it was mounted (never reset; callers take differences).
     pub flow: Flow,
+    /// `materialize_ahead` leaves a file open for writing until it is closed, unless it has
+    /// this many dirty bytes or has been dirty this long (ms): a program that rewrites its
+    /// file before closing it (ffmpeg's faststart moves the index to the front) would have
+    /// its first version chunked and written for nothing (docs/proposals/
+    /// 2026-11-13-linuxd-waiting-core.md 5.5). Commits are unchanged.
+    pub ahead_open_bytes: u64,
+    pub ahead_open_ms: u64,
+    /// Who is reading chunks now (Flow::miss_bytes' index).
+    reader: usize,
     /// The metadata and data devices' traffic and time (reset with `phases`).
     pub io_meta: Rc<core::cell::RefCell<crate::dev::IoStats>>,
     pub io_data: Rc<core::cell::RefCell<crate::dev::IoStats>>,
@@ -535,6 +555,9 @@ impl Pool {
             ilog_writes: 0,
             cleaned: (0, 0),
             flow: Flow::default(),
+            ahead_open_bytes: 16 << 20,
+            ahead_open_ms: 30_000,
+            reader: 2,
             chunk_cache: Vec::new(),
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
@@ -723,7 +746,12 @@ impl Pool {
             }
             let Some(d) = self.dirty.get(&n) else { continue };
             let pending: u64 = d.extents.values().map(|v| v.len() as u64).sum();
+            let since = d.since;
             if pending == 0 || history_depth(&self.node_tags(n)?).is_some() {
+                continue;
+            }
+            let young = pending < self.ahead_open_bytes && self.now.saturating_sub(since) < self.ahead_open_ms;
+            if young && self.handles.values().any(|o| o.node == n && o.flags.write) {
                 continue;
             }
             self.materialize(n)?;
@@ -1103,10 +1131,12 @@ impl Pool {
             let e = self.chunk_cache.remove(i);
             let b = e.1.clone();
             self.chunk_cache.insert(0, e);
+            self.flow.cache_hits += 1;
             return Ok(b);
         }
         let r = self.get_chunk(c)?;
         let b = Rc::new(self.chunk_content(&r)?);
+        self.flow.miss_bytes[self.reader] += b.len() as u64;
         // Least recently used chunks go until the new one fits the byte budget.
         let mut held: usize = self.chunk_cache.iter().map(|(_, v)| v.len()).sum();
         while held + b.len() > CHUNK_CACHE_BYTES && !self.chunk_cache.is_empty() {
@@ -1324,6 +1354,7 @@ impl Pool {
                 hasher: (size == 0).then(blake3::Hasher::new),
                 hashed: 0,
                 writer: n.owner,
+                since: self.now,
             });
         }
         Ok(self.dirty.get_mut(&node).unwrap())
@@ -1444,6 +1475,13 @@ impl Pool {
 
     /// Turns a node's dirty content into its new current object.
     fn materialize(&mut self, node: u64) -> Result<()> {
+        self.reader = 1;
+        let r = self.materialize_inner(node);
+        self.reader = 2;
+        r
+    }
+
+    fn materialize_inner(&mut self, node: u64) -> Result<()> {
         let Some(d) = self.dirty.get(&node) else { return Ok(()) };
         let (base, base_size, base_len, size, lo, writer) = (d.base, d.base_size, d.base_len, d.size, d.lo, d.writer);
         let digest = match &d.hasher {
@@ -1809,7 +1847,13 @@ impl Pool {
 
     pub fn read(&mut self, h: Handle, off: u64, len: usize) -> Result<Vec<u8>> {
         let node = self.handle(h)?.node;
-        self.read_node(node, off, len)
+        self.reader = 0;
+        let r = self.read_node(node, off, len);
+        self.reader = 2;
+        if let Ok(b) = &r {
+            self.flow.read += b.len() as u64;
+        }
+        r
     }
 
     /// Writes at `off` (at the end for an append handle); returns the offset written at.
@@ -2848,7 +2892,13 @@ impl Pool {
     /// Handle-free read for the path protocol (`fs`): up to `len` bytes at `off`.
     pub fn read_at(&mut self, id: u64, off: u64, len: usize) -> Result<Vec<u8>> {
         self.live_node(id)?;
-        self.read_node(id, off, len)
+        self.reader = 0;
+        let r = self.read_node(id, off, len);
+        self.reader = 2;
+        if let Ok(b) = &r {
+            self.flow.read += b.len() as u64;
+        }
+        r
     }
 
     /// Handle-free write for the path protocol; `off` u64::MAX appends. Returns the size.

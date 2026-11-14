@@ -1614,8 +1614,9 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             // the device's writes against what clients wrote is the store's amplification.
             let f = pool.flow.since(&flow_at);
             let kib = |blocks: u64| blocks * 4;
-            dprintln!("casd: bytes in 30 s: clients wrote {} KiB; chunks new {} KiB, already stored {} KiB, freed {} KiB; cleaner moved {} KiB emptying {} segment(s); data device wrote {} KiB, read {} KiB; metadata device wrote {} KiB, read {} KiB",
+            dprintln!("casd: bytes in 30 s: clients wrote {} KiB; chunks new {} KiB, already stored {} KiB, freed {} KiB; cleaner moved {} KiB emptying {} segment(s); clients read {} KiB; chunk cache {} hits, misses read {} KiB for clients, {} KiB for materialize, {} KiB other; data device wrote {} KiB, read {} KiB; metadata device wrote {} KiB, read {} KiB",
                 f.written >> 10, f.chunk_new >> 10, f.chunk_dup >> 10, f.chunk_freed >> 10, f.cleaned_bytes >> 10, f.cleaned_segments,
+                f.read >> 10, f.cache_hits, f.miss_bytes[0] >> 10, f.miss_bytes[1] >> 10, f.miss_bytes[2] >> 10,
                 kib(io_acc[0]), kib(io_acc[1]), kib(io_acc[2]), kib(io_acc[3]));
             flow_at = pool.flow;
             io_acc = [0; 4];

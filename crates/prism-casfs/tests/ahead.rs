@@ -34,6 +34,8 @@ fn pool() -> Pool {
     let mut p = Pool::format(Box::new(MemDev::new(16384)), Box::new(MemDev::new(65536)), opts).unwrap();
     // No commit by the policy during the test: only the final one.
     p.policy.dirty_bytes = u64::MAX;
+    // Files open for writing are taken ahead at once (these tests are about the step itself).
+    p.ahead_open_bytes = 0;
     p
 }
 
@@ -96,6 +98,7 @@ fn pool_on(m: &MemDev, d: &MemDev) -> Pool {
     };
     let mut p = Pool::format(Box::new(m.clone()), Box::new(d.clone()), opts).unwrap();
     p.policy.dirty_bytes = u64::MAX;
+    p.ahead_open_bytes = 0;
     p
 }
 
@@ -170,4 +173,54 @@ fn crash_between_ahead_and_commit() {
     q.close(h2).unwrap();
     q.commit(prism_casfs::Trigger::Explicit).unwrap();
     assert!(read_all(&mut q, id2) == noise(FILE, 8));
+}
+
+/// ffmpeg's `-movflags +faststart` (Frigate's copy of each kept recording): the file is
+/// written, read back, and written again from offset 0 shifted by the index, then closed,
+/// with casd stepping ahead throughout. Returns (file size, new chunk bytes).
+fn faststart(take_open: bool) -> (u64, u64) {
+    let (m, d) = (MemDev::new(16384), MemDev::new(65536));
+    let mut p = pool_on(&m, &d);
+    p.ahead_open_bytes = if take_open { 0 } else { 16 << 20 };
+    let id = p.create(0, &["recording"], Some("/media/f.mp4")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    let body = noise(FILE, 9);
+    let index = noise(40_000, 10);
+    let before = p.flow;
+    for k in 0..FILE / PIECE {
+        p.write(h, (k * PIECE) as u64, &body[k * PIECE..(k + 1) * PIECE]).unwrap();
+        if (k + 1) % 16 == 0 {
+            p.materialize_ahead(4 << 20).unwrap();
+        }
+    }
+    p.write(h, FILE as u64, &index).unwrap();
+    // The shift: read back, written again after the index, the index at the front.
+    assert!(p.read(h, 0, FILE).unwrap() == body);
+    let mut want = index.clone();
+    want.extend_from_slice(&body);
+    for k in 0..want.len().div_ceil(PIECE) {
+        let end = ((k + 1) * PIECE).min(want.len());
+        p.write(h, (k * PIECE) as u64, &want[k * PIECE..end]).unwrap();
+        if (k + 1) % 16 == 0 {
+            p.materialize_ahead(4 << 20).unwrap();
+        }
+    }
+    p.close(h).unwrap();
+    p.materialize_ahead(u64::MAX).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    assert!(read_all(&mut p, id) == want, "the file does not read back as written");
+    let new = p.flow.since(&before).chunk_new;
+    drop(p);
+    let mut q = Pool::mount_with(Box::new(m), Box::new(d), 5000, Some(SECRET)).unwrap();
+    assert!(read_all(&mut q, id) == want, "after a remount the file differs");
+    (want.len() as u64, new)
+}
+
+#[test]
+fn faststart_rewrite_is_chunked_once() {
+    let (size, new) = faststart(false);
+    let (_, eager) = faststart(true);
+    println!("faststart: {size} bytes; new chunk bytes {new} left until close, {eager} taken while open");
+    assert!(new <= size + size / 10, "{new} new chunk bytes for a {size}-byte file");
+    assert!(eager > new, "taking the open file ahead cost nothing extra ({eager} against {new})");
 }
