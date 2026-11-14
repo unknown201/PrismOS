@@ -39,6 +39,7 @@ const ALIGN: u64 = 256;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Kernel {
     Conv,
+    Conv4,
     Unary,
     Binary,
     Gather,
@@ -52,12 +53,13 @@ pub enum Kernel {
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 11] = [Kernel::Conv, Kernel::Unary, Kernel::Binary, Kernel::Gather, Kernel::Transpose, Kernel::Softmax, Kernel::Pool, Kernel::Upsample, Kernel::ToImage, Kernel::ToPlain, Kernel::ImageU8];
+    pub const ALL: [Kernel; 12] = [Kernel::Conv, Kernel::Conv4, Kernel::Unary, Kernel::Binary, Kernel::Gather, Kernel::Transpose, Kernel::Softmax, Kernel::Pool, Kernel::Upsample, Kernel::ToImage, Kernel::ToPlain, Kernel::ImageU8];
 
     /// The function's name in `cuda/yolo.cubin`.
     pub fn name(self) -> &'static str {
         match self {
             Kernel::Conv => "conv",
+            Kernel::Conv4 => "conv4",
             Kernel::Unary => "unary",
             Kernel::Binary => "binary",
             Kernel::Gather => "gather",
@@ -126,7 +128,7 @@ impl Step {
         let a: Vec<u64> = self.args.iter().map(|a| if let Arg::Imm(v) = a { *v } else { 0 }).collect();
         let (low, high) = (|v: u64| v & 0xFFFF_FFFF, |v: u64| v >> 32);
         let reach: Vec<u64> = match self.kernel {
-            Kernel::Conv => {
+            Kernel::Conv | Kernel::Conv4 => {
                 let (icg, positions_in, oc, positions_out, cfg) = (a[4], a[5] * a[6], a[7], a[8] * a[9], a[10]);
                 let (k, groups, quads) = (cfg & 0xff, cfg >> 48, oc.div_ceil(4));
                 vec![(positions_out - 1) * high(a[11]) + oc, (positions_in - 1) * low(a[11]) + icg * groups, quads * k * k * icg * 4, quads * 4]
@@ -199,6 +201,25 @@ pub enum Input {
     /// One byte per value, `[H, W, C]` (a camera frame as Frigate holds it); each becomes
     /// `byte * scale` (1/255 for a model that expects 0..1).
     Bytes { scale: f32 },
+}
+
+/// Choices that change how fast a plan runs, not what it computes.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Options {
+    pub input: Input,
+    /// A convolution thread sums at least this many products per output before the sum
+    /// over input channels is split further among the lanes of its warp. Small values
+    /// suit a card with idle cores; a card that is busy throughout wants no split.
+    pub min_products: usize,
+    /// Output positions a convolution thread computes (1 or 4): with 4 each weight is
+    /// loaded once for four positions.
+    pub positions: usize,
+}
+
+impl Default for Options {
+    fn default() -> Self {
+        Options { input: Input::Floats, min_products: MIN_PRODUCTS, positions: 1 }
+    }
 }
 
 #[derive(Debug)]
@@ -281,6 +302,7 @@ struct Planner<'m, 'a> {
     io_bytes: u64,
     /// The model's output: computed in the input/output region.
     result: &'a str,
+    options: Options,
     steps: Vec<Step>,
     values: Vec<Value>,
     by_name: BTreeMap<&'a str, T>,
@@ -288,8 +310,8 @@ struct Planner<'m, 'a> {
 }
 
 impl<'m, 'a> Planner<'m, 'a> {
-    fn new(model: &'m Model<'a>, init: BTreeMap<&'a str, usize>, shapes: BTreeMap<&'a str, Vec<usize>>, place: BTreeMap<&'a str, (usize, usize)>, result: &'a str, dry: bool) -> Self {
-        Planner { model, init, dry, shapes, place, joined: BTreeMap::new(), consts: Vec::new(), act_bytes: 0, io_bytes: 0, result, steps: Vec::new(), values: Vec::new(), by_name: BTreeMap::new(), node: 0 }
+    fn new(model: &'m Model<'a>, init: BTreeMap<&'a str, usize>, shapes: BTreeMap<&'a str, Vec<usize>>, place: BTreeMap<&'a str, (usize, usize)>, result: &'a str, options: Options, dry: bool) -> Self {
+        Planner { model, init, dry, shapes, place, joined: BTreeMap::new(), consts: Vec::new(), act_bytes: 0, io_bytes: 0, result, options, steps: Vec::new(), values: Vec::new(), by_name: BTreeMap::new(), node: 0 }
     }
 
     fn fail<X>(&self, why: &str) -> Result<X> {
@@ -518,14 +540,15 @@ impl<'m, 'a> Planner<'m, 'a> {
         // The sum over input channels is split among 2^split lanes of a warp while each
         // lane still has a worthwhile run of whole (vector) steps.
         let mut split = 0;
-        while split < 5 && icg % (2 << split) == 0 && (!aligned || (icg >> (split + 1)) % 4 == 0) && (icg >> (split + 1)) * k * k >= MIN_PRODUCTS {
+        while split < 5 && icg % (2 << split) == 0 && (!aligned || (icg >> (split + 1)) % 4 == 0) && (icg >> (split + 1)) * k * k >= self.options.min_products {
             split += 1;
         }
         let y = self.output_image(out_name, oc, oh, ow)?;
         let cfg = k as u64 | (stride as u64) << 8 | (pad as u64) << 16 | (silu as u64) << 24 | (split as u64) << 32 | (aligned as u64) << 40 | (groups as u64) << 48;
+        let (kernel, tiles) = if self.options.positions == 4 { (Kernel::Conv4, oh * ow.div_ceil(4)) } else { (Kernel::Conv, oh * ow) };
         self.push(
-            Kernel::Conv,
-            (quads * oh * ow) << split,
+            kernel,
+            (quads * tiles) << split,
             vec![y.at(), x.at(), Arg::At(weights), Arg::At(bias), imm(icg), imm(h), imm(w), imm(oc), imm(oh), imm(ow), Arg::Imm(cfg), pair(x_stride, y.stride())],
         );
         Ok(())
@@ -972,6 +995,15 @@ pub fn plan(model: &Model) -> Result<Plan> {
 /// As [`plan`], with the input supplied as `how` says (always at the start of the
 /// input/output region).
 pub fn plan_for(model: &Model, how: Input) -> Result<Plan> {
+    plan_with(model, Options { input: how, ..Options::default() })
+}
+
+/// As [`plan`], with every choice given.
+pub fn plan_with(model: &Model, options: Options) -> Result<Plan> {
+    let how = options.input;
+    if !matches!(options.positions, 1 | 4) {
+        return Err(String::from("a convolution thread computes 1 or 4 positions"));
+    }
     let mut init = BTreeMap::new();
     for (i, t) in model.initializers.iter().enumerate() {
         init.insert(t.name, i);
@@ -989,7 +1021,7 @@ pub fn plan_for(model: &Model, how: Input) -> Result<Plan> {
     let mut shapes = BTreeMap::new();
     let mut place = BTreeMap::new();
     for dry in [true, false] {
-        let mut p = Planner::new(model, init.clone(), shapes, place, output.name, dry);
+        let mut p = Planner::new(model, init.clone(), shapes, place, output.name, options, dry);
         // The input is the first thing in the input/output region.
         let count = elements(&input_shape)?;
         let input_bytes = match how {

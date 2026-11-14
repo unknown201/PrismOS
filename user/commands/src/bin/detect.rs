@@ -7,8 +7,8 @@
 //! plans it, runs it on a fixed input and reports the time per inference. With a reference
 //! (the raw f32 output `tools/check_detector.py --pattern --reference` wrote from ONNX
 //! Runtime for the same input) the output is compared with it. `profile` says where a
-//! frame's time goes on this card: the whole list submitted with and without the waits
-//! between launches and the cache invalidations, then each launch on its own.
+//! frame's time goes on this card, for each way the planner can thread the convolutions:
+//! the whole list, then each launch on its own.
 #![no_std]
 #![no_main]
 
@@ -22,6 +22,7 @@ use prism_commands::llm::gpu::Gpu;
 use prism_commands::llm::http::Stream;
 use prism_commands::llm::model::read_whole;
 use prism_commands::{Console, cprint};
+use prism_detect::plan::Options;
 use prism_rt::sys;
 
 prism_rt::entry!(main);
@@ -119,66 +120,48 @@ fn error(d: &Detector, want: &[u8]) -> f32 {
 
 fn profile(con: &Console, model: &str, reference: Option<&str>) -> Result<(), String> {
     let bytes = read_whole(model, "onnx", |note| con.write(&alloc::format!("{note}\r\n")))?;
-    let mut d = Detector::load(&bytes)?;
-    drop(bytes);
-    cprint!(con, "{}\r\n", d.summary);
-    for (i, v) in d.input().as_chunks_mut::<4>().0.iter_mut().enumerate() {
-        *v = pattern(i).to_le_bytes();
-    }
     let want = match reference {
-        Some(url) => Some(fetch(url)?).filter(|w| w.len() == d.output().len()),
+        Some(url) => Some(fetch(url)?),
         None => None,
     };
-    // The whole frame, by how its launches are submitted. The variants that have never
-    // run on a card come last: a fault stops gpud's channel until the node restarts.
-    const RUNS: u64 = 30;
-    let frames = |d: &mut Detector, waits: Waits, keep: bool| -> Result<(), String> {
-        let waiting = d.submit_as(waits, keep);
-        let (mut sum, mut best) = (0, u64::MAX);
-        for _ in 0..RUNS {
-            let us = d.run()?;
-            sum += us;
-            best = best.min(us);
+    // How convolutions are threaded: positions per thread, and how short a thread's sum
+    // may get before it stops being split among lanes (the last: never split).
+    for (positions, min_products) in [(1, 32), (1, 128), (1, 512), (1, usize::MAX), (4, 32), (4, 128), (4, 512), (4, usize::MAX)] {
+        let mut d = Detector::load_with(&bytes, Options { positions, min_products, ..Options::default() })?;
+        for (i, v) in d.input().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            *v = pattern(i).to_le_bytes();
         }
-        let verdict = match &want {
-            Some(w) => alloc::format!("; against the reference {:.2e}", error(d, w)),
-            None => String::new(),
-        };
-        cprint!(con, "waits {waits:?} ({waiting} of {}), caches {}: {:.2} ms per frame (best {:.2}){verdict}\r\n", d.steps.len(), if keep { "kept" } else { "invalidated" }, sum as f64 / RUNS as f64 / 1000.0, best as f64 / 1000.0);
-        Ok(())
-    };
-    frames(&mut d, Waits::All, false)?;
-    d.submit_as(Waits::All, false);
-    // Each launch on its own, repeated in one list: what it costs including the launch itself.
-    const TIMES: usize = 64;
-    let mut each: Vec<(u64, usize)> = Vec::new();
-    for step in 0..d.steps.len() {
-        each.push((d.repeat(step, TIMES)? / TIMES as u64, step));
-    }
-    let total: u64 = each.iter().map(|e| e.0).sum();
-    let floor = each.iter().map(|e| e.0).min().unwrap_or(0);
-    cprint!(con, "launch by launch: {:.2} ms in all; the cheapest launch takes {floor} us, so {:.2} ms is the launches themselves\r\n", total as f64 / 1000.0, (floor * each.len() as u64) as f64 / 1000.0);
-    let mut by_kernel: Vec<(&str, u64, u32)> = Vec::new();
-    for &(us, step) in &each {
-        let name = d.steps[step].0;
-        match by_kernel.iter_mut().find(|k| k.0 == name) {
-            Some(k) => {
-                k.1 += us;
-                k.2 += 1;
+        let split = if min_products == usize::MAX { String::from("never split") } else { alloc::format!("split down to {min_products} products") };
+        cprint!(con, "{positions} position(s) per thread, {split}:\r\n");
+        // The whole frame as every list was submitted so far, then with no waits and the
+        // caches kept (the card ran the launches in order on 2026-11-14).
+        const RUNS: u64 = 20;
+        for (waits, keep) in [(Waits::All, false), (Waits::None, true)] {
+            d.submit_as(waits, keep);
+            let (mut sum, mut best) = (0, u64::MAX);
+            for _ in 0..RUNS {
+                let us = d.run()?;
+                sum += us;
+                best = best.min(us);
             }
-            None => by_kernel.push((name, us, 1)),
+            let verdict = match &want {
+                Some(w) if w.len() == d.output().len() => alloc::format!("; against the reference {:.2e}", error(&d, w)),
+                _ => String::new(),
+            };
+            cprint!(con, "  waits {waits:?}: {:.2} ms per frame (best {:.2}){verdict}\r\n", sum as f64 / RUNS as f64 / 1000.0, best as f64 / 1000.0);
         }
-    }
-    by_kernel.sort_by_key(|k| core::cmp::Reverse(k.1));
-    for (name, us, count) in by_kernel {
-        cprint!(con, "  {name:<10} {count:>4} launches {:>8.2} ms\r\n", us as f64 / 1000.0);
-    }
-    each.sort_by_key(|e| core::cmp::Reverse(e.0));
-    for &(us, step) in each.iter().take(12) {
-        cprint!(con, "  #{step:<4} {:<10} {:>6} blocks {us:>6} us\r\n", d.steps[step].0, d.steps[step].1);
-    }
-    for (waits, keep) in [(Waits::Dependent, false), (Waits::All, true), (Waits::Dependent, true), (Waits::None, true)] {
-        frames(&mut d, waits, keep)?;
+        d.submit_as(Waits::All, false);
+        // Each launch on its own, repeated in one list.
+        const TIMES: usize = 16;
+        let mut each: Vec<(u64, usize)> = Vec::new();
+        for step in 0..d.steps.len() {
+            each.push((d.repeat(step, TIMES)? / TIMES as u64, step));
+        }
+        let convolutions: u64 = each.iter().filter(|e| d.steps[e.1].0.starts_with("conv")).map(|e| e.0).sum();
+        let total: u64 = each.iter().map(|e| e.0).sum();
+        each.sort_by_key(|e| core::cmp::Reverse(e.0));
+        let slowest: Vec<String> = each.iter().take(5).map(|&(us, step)| alloc::format!("#{step} {us} us")).collect();
+        cprint!(con, "  launch by launch {:.2} ms, {:.2} ms of it convolutions; slowest {}\r\n", total as f64 / 1000.0, convolutions as f64 / 1000.0, slowest.join(", "));
     }
     Ok(())
 }

@@ -19,6 +19,17 @@ fn main() {
     let mut args: Vec<String> = std::env::args().collect();
     let bytes_input = args.iter().any(|a| a == "--bytes");
     args.retain(|a| a != "--bytes");
+    // --positions=4 --min-products=128: how convolutions are threaded (plan::Options).
+    let mut options = prism_detect::plan::Options::default();
+    for a in &args {
+        if let Some(v) = a.strip_prefix("--positions=") {
+            options.positions = v.parse().expect("--positions");
+        }
+        if let Some(v) = a.strip_prefix("--min-products=") {
+            options.min_products = v.parse().expect("--min-products");
+        }
+    }
+    args.retain(|a| !a.starts_with("--"));
     if args.len() != 3 {
         eprintln!("usage: plan <model.onnx> <out dir> [--bytes]   (--bytes: the input is a [H, W, C] byte frame scaled by 1/255)");
         std::process::exit(2);
@@ -26,7 +37,8 @@ fn main() {
     let bytes = std::fs::read(&args[1]).expect("read model");
     let model = prism_detect::onnx::parse(&bytes).unwrap_or_else(|e| panic!("parse: {e}"));
     let how = if bytes_input { prism_detect::plan::Input::Bytes { scale: 1.0 / 255.0 } } else { prism_detect::plan::Input::Floats };
-    let plan = prism_detect::plan::plan_for(&model, how).unwrap_or_else(|e| panic!("plan: {e}"));
+    options.input = how;
+    let plan = prism_detect::plan::plan_with(&model, options).unwrap_or_else(|e| panic!("plan: {e}"));
     let mut j = String::new();
     write!(j, "{{\"block\":{},\"act_bytes\":{},\"io_bytes\":{},\"bytes_input\":{bytes_input},\"const_bytes\":{},\"input\":{},\"output\":{},\n\"steps\":[\n", prism_detect::plan::BLOCK, plan.act_bytes, plan.io_bytes, plan.consts.len(), plan.input, plan.output).unwrap();
     for (i, s) in plan.steps.iter().enumerate() {

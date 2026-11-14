@@ -52,8 +52,13 @@ fn bytes_of(plan: &Plan, value: usize) -> Result<Range<usize>, String> {
 impl Detector {
     /// Plan the ONNX model in `model` and put it on the card.
     pub fn load(model: &[u8]) -> Result<Detector, String> {
+        Detector::load_with(model, plan::Options::default())
+    }
+
+    /// As `load`, with the planner's choices given (the input must stay floats).
+    pub fn load_with(model: &[u8], options: plan::Options) -> Result<Detector, String> {
         let t0 = prism_rt::sys::uptime_ms();
-        let plan = plan::plan(&onnx::parse(model)?)?;
+        let plan = plan::plan_with(&onnx::parse(model)?, options)?;
         let planned_ms = prism_rt::sys::uptime_ms() - t0;
         let gpu = Gpu::new();
         let const_bytes = plan.consts.len() as u64;

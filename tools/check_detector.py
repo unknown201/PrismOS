@@ -23,7 +23,7 @@ import numpy as np
 
 
 # The kernels' 64-bit integer parameters (the others are 32-bit), by position.
-WIDE = {'conv': (10, 11), 'pool': (8,), 'upsample': (6,)}
+WIDE = {'conv': (10, 11), 'conv4': (10, 11), 'pool': (8,), 'upsample': (6,)}
 
 
 def main():
@@ -179,7 +179,7 @@ def main():
             step = plan['steps'][index]
             ints = [a for a in step['args'] if not isinstance(a, list)]
             note = ''
-            if step['kernel'] == 'conv':
+            if step['kernel'] in ('conv', 'conv4'):
                 icg, ih, iw, oc, oh, ow, cfg, strides = ints
                 macs = oc * oh * ow * icg * (cfg & 0xff) ** 2
                 ints = ints[:6] + [f'k{cfg & 0xff} s{cfg >> 8 & 0xff} split{1 << (cfg >> 32 & 0xff)} vec{cfg >> 40 & 0xff} g{cfg >> 48}']

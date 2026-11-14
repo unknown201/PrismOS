@@ -96,6 +96,110 @@ extern "C" __global__ void conv(float *dst, const float *src, const float *w, co
     if (q * 4 + 3 < oc) o[3] = acc.w;
 }
 
+// conv for four adjacent output positions of a row per thread (the last tile of a row may
+// hang over its end): each weight is loaded once for four positions. Parameters, weights
+// and the split among lanes are conv's; the grid covers oh * ceil(ow / 4) tiles.
+#define CONV4_VEC(A, X) \
+    A.x += X.x * w0.x + X.y * w1.x + X.z * w2.x + X.w * w3.x; \
+    A.y += X.x * w0.y + X.y * w1.y + X.z * w2.y + X.w * w3.y; \
+    A.z += X.x * w0.z + X.y * w1.z + X.z * w2.z + X.w * w3.z; \
+    A.w += X.x * w0.w + X.y * w1.w + X.z * w2.w + X.w * w3.w;
+#define CONV4_ONE(A, X) \
+    A.x += X * ww.x; \
+    A.y += X * ww.y; \
+    A.z += X * ww.z; \
+    A.w += X * ww.w;
+#define CONV4_SUM(A) \
+    A.x += __shfl_xor_sync(0xffffffffu, A.x, o); \
+    A.y += __shfl_xor_sync(0xffffffffu, A.y, o); \
+    A.z += __shfl_xor_sync(0xffffffffu, A.z, o); \
+    A.w += __shfl_xor_sync(0xffffffffu, A.w, o);
+#define CONV4_OUT(A, P) \
+    if (ox0 + P < ow) { \
+        if (act) { \
+            A.x = silu(A.x); \
+            A.y = silu(A.y); \
+            A.z = silu(A.z); \
+            A.w = silu(A.w); \
+        } \
+        float *o = dst + (size_t)(oy * ow + ox0 + P) * dstride + q * 4; \
+        o[0] = A.x; \
+        if (q * 4 + 1 < oc) o[1] = A.y; \
+        if (q * 4 + 2 < oc) o[2] = A.z; \
+        if (q * 4 + 3 < oc) o[3] = A.w; \
+    }
+
+extern "C" __global__ void conv4(float *dst, const float *src, const float *w, const float *bias,
+                                 unsigned icg, unsigned ih, unsigned iw, unsigned oc, unsigned oh, unsigned ow,
+                                 unsigned long long cfg, unsigned long long strides)
+{
+    unsigned k = cfg & 0xff, stride = (cfg >> 8) & 0xff, pad = (cfg >> 16) & 0xff, act = (cfg >> 24) & 0xff;
+    unsigned split = (cfg >> 32) & 0xff, vec = (cfg >> 40) & 0xff, groups = (unsigned)(cfg >> 48);
+    unsigned sstride = (unsigned)strides, dstride = (unsigned)(strides >> 32);
+    unsigned tw = (ow + 3) / 4, ntile = oh * tw;
+    unsigned gid = blockIdx.x * blockDim.x + threadIdx.x;
+    unsigned slice = gid & ((1u << split) - 1);
+    unsigned t = gid >> split;
+    unsigned q = t / ntile, tile = t - q * ntile;
+    bool valid = q * 4 < oc;
+    if (!valid) q = 0;
+    unsigned n = valid ? icg >> split : 0;
+    unsigned ic0 = slice * (icg >> split);
+    unsigned oy = tile / tw, ox0 = (tile - oy * tw) * 4;
+    const float *in = src + ((q * 4) / (oc / groups)) * icg + ic0;
+    const float4 *wq = (const float4 *)w + (size_t)q * k * k * icg + ic0;
+    float4 a0 = make_float4(0.f, 0.f, 0.f, 0.f);
+    if (slice == 0) a0 = ((const float4 *)bias)[q];
+    float4 a1 = a0, a2 = a0, a3 = a0;
+    int y0 = (int)(oy * stride) - (int)pad, x0 = (int)(ox0 * stride) - (int)pad;
+    for (unsigned ky = 0; ky < k; ky++) {
+        unsigned iy = (unsigned)(y0 + (int)ky);
+        if (iy >= ih) continue;
+        const float *row = in + (size_t)iy * iw * sstride;
+        for (unsigned kx = 0; kx < k; kx++) {
+            // The four positions' input columns; one outside the image contributes nothing
+            // (its address is replaced by column 0 and its value by 0).
+            unsigned i0 = (unsigned)(x0 + (int)kx), i1 = i0 + stride, i2 = i1 + stride, i3 = i2 + stride;
+            float m0 = i0 < iw ? 1.f : 0.f, m1 = i1 < iw ? 1.f : 0.f, m2 = i2 < iw ? 1.f : 0.f, m3 = i3 < iw ? 1.f : 0.f;
+            const float *p0 = row + (size_t)(i0 < iw ? i0 : 0) * sstride, *p1 = row + (size_t)(i1 < iw ? i1 : 0) * sstride;
+            const float *p2 = row + (size_t)(i2 < iw ? i2 : 0) * sstride, *p3 = row + (size_t)(i3 < iw ? i3 : 0) * sstride;
+            bool inside = i0 < iw && i3 < iw && i1 < iw && i2 < iw;
+            const float4 *wp = wq + (ky * k + kx) * icg;
+            if (vec && inside) {
+                for (unsigned ic = 0; ic < n; ic += 4) {
+                    float4 w0 = wp[ic], w1 = wp[ic + 1], w2 = wp[ic + 2], w3 = wp[ic + 3];
+                    float4 x0v = *(const float4 *)(p0 + ic), x1v = *(const float4 *)(p1 + ic);
+                    float4 x2v = *(const float4 *)(p2 + ic), x3v = *(const float4 *)(p3 + ic);
+                    CONV4_VEC(a0, x0v)
+                    CONV4_VEC(a1, x1v)
+                    CONV4_VEC(a2, x2v)
+                    CONV4_VEC(a3, x3v)
+                }
+            } else {
+                for (unsigned ic = 0; ic < n; ic++) {
+                    float4 ww = wp[ic];
+                    float x0s = p0[ic] * m0, x1s = p1[ic] * m1, x2s = p2[ic] * m2, x3s = p3[ic] * m3;
+                    CONV4_ONE(a0, x0s)
+                    CONV4_ONE(a1, x1s)
+                    CONV4_ONE(a2, x2s)
+                    CONV4_ONE(a3, x3s)
+                }
+            }
+        }
+    }
+    for (unsigned o = (1u << split) >> 1; o > 0; o >>= 1) {
+        CONV4_SUM(a0)
+        CONV4_SUM(a1)
+        CONV4_SUM(a2)
+        CONV4_SUM(a3)
+    }
+    if (!valid || slice != 0) return;
+    CONV4_OUT(a0, 0)
+    CONV4_OUT(a1, 1)
+    CONV4_OUT(a2, 2)
+    CONV4_OUT(a3, 3)
+}
+
 // The elementwise kernels read tensors that fill their buffers and write element i to
 // dst[(i / c) * dstride + i % c]: an image of c channels inside a wider one, or (c = n)
 // a plain run.
