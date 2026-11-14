@@ -340,6 +340,52 @@ flags. The file (pin, socket, pipe end) is released when the last Arc goes. **Ch
 storeraces fails on a lost byte; dup'd descriptors share position and O_NONBLOCK; fork
 children share both; close-on-exec stays per descriptor.
 
+## 5.5 Where the written bytes go: short-lived data off the device
+
+Soak 97 on VM 135 (8 vCPUs, 12 GiB; commits 5033a8f, fdaba33), 30 s averages while
+five cameras record. linuxd: programs wrote 70 MiB to the store and 91 MiB to /tmp/cache,
+now a memory mount (`memory:cache`, Docker's tmpfs; until 5033a8f it was on the store, and
+those 91 MiB were written, read back by the recording maintainer and written again).
+casd: clients wrote 80 MiB; new chunks 155 MiB, references to stored ones 57 MiB, freed
+151 MiB; the cleaner moved 23 MiB; the data device wrote 179 MiB and read 444 MiB, the
+metadata device wrote 10 MiB. The device writes 2.6 bytes for each byte programs write to
+the store.
+
+Most of it is data that dies within seconds. Frigate copies each kept segment from the
+cache with `ffmpeg -c copy -movflags +faststart`: ffmpeg writes the file, reads it back
+and writes it again shifted, with the index first. casd chunks the first version (ahead
+of the commit, 5.3, or at a commit while ffmpeg writes) and puts it on the device; the
+rewrite starts at offset 0, so materialize re-chunks the whole file, and the first
+version's chunks are freed. New chunks are twice what clients wrote, and freed bytes
+match new ones. The cleaner is not the cost (23 MiB moved in 30 s).
+
+**Design.** Keep short-lived data off the device, and apart from long-lived data when it
+gets there:
+
+1. A file open for writing is not materialized before its close, unless its dirty bytes
+   pass a cap (16 MiB) or it has been open and dirty for 30 s. Closed files are
+   materialized as now. A program that rewrites a file before closing it (faststart,
+   SQLite's journal) writes one version to the device, not two. Durability is unchanged:
+   until a commit, written data is not durable either way, and close stays a durability
+   point (the intent log).
+2. Chunks written for files still open, or changed in the last minute, go to segments of
+   their own (hot), and chunks of closed, settled files to others (cold), as log-structured
+   file systems segregate data by expected lifetime. Hot segments die whole, and the
+   cleaner empties them without moving live data; cold segments stay nearly full.
+
+**Checks.** On the soak: chunks new / clients wrote near 1; freed bytes a small share of
+new; device writes / program store writes near 1 plus metadata; cleaner moves per freed
+byte down. A casfs test: a file written, rewritten from offset 0 and closed writes its
+content to the data device once.
+
+**Open.** The data device reads 444 MiB in 30 s, more than with the cache on the store.
+The next counters split client reads (Frigate's API, ffmpeg's faststart read-back) from
+casd's own (materialize re-reading a file's stored chunks to re-chunk it). The depth probe
+(blkd) read 16 MiB one at a time in 690 ms and eight at once in 236 ms at idle, but 269 ms
+against 277 ms while recording. That is one pair each, and the second reused places the
+first had read. Repeated probes at fresh places decide whether several reads in flight
+(READ_VEC) are worth doing.
+
 ## 6. Out of scope
 
 Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance
