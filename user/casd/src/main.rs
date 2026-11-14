@@ -1524,7 +1524,8 @@ fn work_done(label: u64, us: u64) {
                 line.push_str(&alloc::format!("{} {} in {} ms avg, {} ms max; ", op_name(l as u64), n, total / n / 1000, max / 1000));
             }
         }
-        dprintln!("casd: work in 30 s (one thread, busy {}%): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1));
+        let c: [u64; 4] = core::array::from_fn(|i| prism_rt::mem::CALLS[i].swap(0, core::sync::atomic::Ordering::Relaxed));
+        dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2]);
         *w = ([(0, 0, 0); 64], 0, now);
     }
 }

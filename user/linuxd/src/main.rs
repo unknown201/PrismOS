@@ -1628,6 +1628,15 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let f: Vec<u64> = net::FETCHES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             dprintln!("linuxd: socket reads in 30 s: {} fetches from netd ({} KiB, {} bytes avg), {} reads served from read-ahead, {} with a frame of their own",
                 f[0], f[1] >> 10, if f[0] > 0 { f[1] / f[0] } else { 0 }, f[2], f[3]);
+            let c: Vec<u64> = prism_rt::mem::CALLS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            let sites: Vec<alloc::string::String> = mm::SITES.iter().zip(mm::SITE_NAMES).filter_map(|(c, n)| {
+                let v = c.swap(0, Ordering::Relaxed);
+                (v > 0).then(|| alloc::format!("{n} {v}"))
+            }).collect();
+            dprintln!("linuxd: memory calls in 30 s: {} maps, {} unmaps, {} lazy unmaps, {} protects; mm by site: {}", c[0], c[1], c[2], c[3], sites.join(", "));
+            let fb: Vec<u64> = sys::FUTEX_BOUNCED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            let ops: Vec<alloc::string::String> = fb[..16].iter().enumerate().filter(|(_, n)| **n > 0).map(|(op, n)| alloc::format!("op {op} x{n}")).collect();
+            dprintln!("linuxd: futex calls passed on by the kernel in 30 s: {}; waits with a signal pending {}, with the word or timeout not mapped yet {}", ops.join(", "), fb[16], fb[17]);
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));

@@ -37,6 +37,10 @@ pub fn alloc_frames(pages: u64) -> Result<CapSlot> {
     alloc_frames_from(slots::MEMORY_POOL, pages, 1)
 }
 
+/// This process's map, unmap (eager and lazy) and protect calls (diagnostics: a service
+/// can print them to see what its memory work costs in kernel entries).
+pub static CALLS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Map `count` pages of `frame` (starting at page `offset`) into `process` (0 = self).
 pub fn map_into(
     process: CapSlot,
@@ -46,6 +50,7 @@ pub fn map_into(
     offset: u64,
     count: u64,
 ) -> Result<()> {
+    CALLS[0].fetch_add(1, Ordering::Relaxed);
     check(syscall6(
         Syscall::MemMap,
         process as u64,
@@ -61,12 +66,14 @@ pub fn map_into(
 pub fn unmap_from(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
     // The lazy flag is the fourth argument: syscall3 left r10 as it was, and the kernel
     // read whatever it held (an unmap that was meant to wait for every CPU sometimes did not).
+    CALLS[1].fetch_add(1, Ordering::Relaxed);
     check(syscall4(Syscall::MemUnmap, process as u64, vaddr, count, 0)).map(|_| ())
 }
 
 /// Take access away from `count` mapped pages at `vaddr` in `process` (0: this one),
 /// keeping only `rights`. With `lazy`, other CPUs keep the old access until `flush`.
 pub fn protect(process: CapSlot, vaddr: u64, count: u64, rights: Rights, lazy: bool) -> Result<()> {
+    CALLS[3].fetch_add(1, Ordering::Relaxed);
     check(syscall5(Syscall::MemProtect, process as u64, vaddr, count, rights.bits() as u64, lazy as u64)).map(|_| ())
 }
 
@@ -79,6 +86,7 @@ pub fn flush(process: CapSlot) -> Result<()> {
 /// this process will not touch again before it is mapped anew (the kernel flushes before
 /// that). The frames are released in batches.
 pub fn unmap_lazy(process: CapSlot, vaddr: u64, count: u64) -> Result<()> {
+    CALLS[2].fetch_add(1, Ordering::Relaxed);
     check(syscall4(Syscall::MemUnmap, process as u64, vaddr, count, 1)).map(|_| ())
 }
 

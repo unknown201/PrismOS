@@ -88,6 +88,26 @@ pub struct Vma {
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Kernel map, unmap and protect calls this file makes, by call site (diagnostics: which
+/// memory work costs linuxd kernel time; printed and reset in linuxd's 30 s summary).
+pub static SITES: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
+pub const SITE_NAMES: [&str; 11] = ["window", "munmap", "anon", "populate", "file", "unmap", "protect", "cow", "fork", "clear", "window_drop"];
+const S_WINDOW: usize = 0;
+const S_MUNMAP: usize = 1;
+const S_ANON: usize = 2;
+const S_POPULATE: usize = 3;
+const S_FILE: usize = 4;
+const S_UNMAP: usize = 5;
+const S_PROTECT: usize = 6;
+const S_COW: usize = 7;
+const S_FORK: usize = 8;
+const S_CLEAR: usize = 9;
+const S_WINDOW_DROP: usize = 10;
+fn site(i: usize) {
+    SITES[i].fetch_add(1, Ordering::Relaxed);
+}
+
 fn seq() -> u64 { SEQ.fetch_add(1, Ordering::Relaxed) }
 
 /// Copy-on-write granularity: a write copies this much of a shared VMA, not all of it.
@@ -116,6 +136,7 @@ impl SharedFrame {
         let frame = mem::alloc_frames(len / PAGE_SIZE).map_err(|_| ENOMEM)?;
         let frame = Arc::new(FrameRef::new(frame));
         let va = mem::reserve_va(len / PAGE_SIZE);
+        site(S_WINDOW);
         mem::map_into(0, frame.0, va, Rights::RW, 0, len / PAGE_SIZE).map_err(|_| ENOMEM)?;
         // SAFETY: the newly allocated extent is mapped writable for its whole length.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len as usize); }
@@ -145,7 +166,7 @@ impl SharedFrame {
 }
 
 impl Drop for SharedFrame {
-    fn drop(&mut self) { let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE); }
+    fn drop(&mut self) { site(S_WINDOW_DROP); let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE); }
 }
 
 pub struct Mm {
@@ -193,6 +214,7 @@ fn rights_for(prot: u32) -> Rights {
 /// Unmap `pages` at `start` from a Linux process. A failure means the page tables and
 /// linuxd's record disagree (the kernel unmaps nothing unless every page is mapped): say so.
 fn unmap_process(process: CapSlot, start: u64, pages: u64, why: &str) {
+    site(S_MUNMAP);
     if let Err(e) = mem::unmap_from(process, start, pages) {
         prism_rt::dprintln!("linuxd: {why}: unmapping {pages} page(s) at {start:#x} failed: {e:?}");
     }
@@ -331,11 +353,14 @@ impl Mm {
             let piece = pages * PAGE_SIZE;
             let at = start + done;
             let fr = Arc::new(FrameRef::new(frame));
+            site(S_ANON);
             if mem::map_into(0, frame, self.mirror + at, Rights::RW, 0, pages).is_err() {
                 self.unmap(start, done);
                 return Err(ENOMEM);
             }
+            site(S_ANON);
             if prot != 0 && let Err(e) = mem::map_into(self.process, frame, at, rights_for(prot), 0, pages) {
+                site(S_ANON);
                 let _ = mem::unmap_from(0, self.mirror + at, pages);
                 prism_rt::dprintln!("linuxd: map into process failed: {e:?}");
                 self.unmap(start, done);
@@ -414,11 +439,14 @@ impl Mm {
         self.split_at(end);
         let i = self.vmas.iter().position(|v| v.start == start && v.end == end).ok_or(EFAULT)?;
         let pages = (end - start) / PAGE_SIZE;
+        site(S_POPULATE);
         if mem::map_into(0, frame, self.mirror + start, Rights::RW, 0, pages).is_err() {
             return Err(ENOMEM);
         }
         let prot = self.vmas[i].prot;
+        site(S_POPULATE);
         if prot != 0 && mem::map_into(self.process, frame, start, rights_for(prot), 0, pages).is_err() {
+            site(S_POPULATE);
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
@@ -504,8 +532,11 @@ impl Mm {
             || offset.checked_add(len).is_none_or(|end| end > backing.len)
             || start.checked_add(len).is_none_or(|end| end > USER_LIMIT) || self.overlaps(start, start + len) { return Err(EINVAL); }
         let pages = len / PAGE_SIZE;
+        site(S_FILE);
         mem::map_into(0, backing.frame.0, self.mirror + start, Rights::RW, offset / PAGE_SIZE, pages).map_err(|_| ENOMEM)?;
+        site(S_FILE);
         if prot != 0 && mem::map_into(self.process, backing.frame.0, start, rights_for(prot), offset / PAGE_SIZE, pages).is_err() {
+            site(S_FILE);
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
@@ -524,8 +555,11 @@ impl Mm {
             || offset.checked_add(len).is_none_or(|end| end > backing.len)
             || start.checked_add(len).is_none_or(|end| end > USER_LIMIT) || self.overlaps(start, start + len) { return Err(EINVAL); }
         let pages = len / PAGE_SIZE;
+        site(S_FILE);
         mem::map_into(0, backing.frame.0, self.mirror + start, Rights::RW, offset / PAGE_SIZE, pages).map_err(|_| ENOMEM)?;
+        site(S_FILE);
         if prot != 0 && mem::map_into(self.process, backing.frame.0, start, rights_for(prot & !PROT_WRITE), offset / PAGE_SIZE, pages).is_err() {
+            site(S_FILE);
             let _ = mem::unmap_from(0, self.mirror + start, pages);
             return Err(ENOMEM);
         }
@@ -580,6 +614,7 @@ impl Mm {
                         self.note("munmap", vs, pages, 0, 0);
                     }
                     // The mirror is ours alone and never read once the range is gone.
+                    site(S_UNMAP);
                     let _ = mem::unmap_lazy(0, self.mirror + vs, pages);
                 }
                 self.vmas.remove(i);
@@ -628,6 +663,7 @@ impl Mm {
                 }
                 let rights = rights_for(if v.cow { prot & !PROT_WRITE } else { prot });
                 if prot != 0 {
+                    site(S_PROTECT);
                     if mem::map_into(process, frame.0, v.start, rights, v.frame_off, pages).is_err() {
                         // Leave a consistent inaccessible VMA if remapping fails.
                         v.prot = 0;
@@ -839,8 +875,10 @@ impl Mm {
             let (mapped, off) = (v.prot != 0, v.frame_off);
             if mapped {
                 unmap_process(process, start, pages, "copy-on-write (last holder)");
+                site(S_COW);
                 if mem::map_into(process, old.0, start, rights_for(v.prot), off, pages).is_err() {
                     // Put the read-only mapping back: record and tables stay as they were.
+                    site(S_COW);
                     let _ = mem::map_into(process, old.0, start, rights_for(v.prot & !PROT_WRITE), off, pages);
                     return Err(ENOMEM);
                 }
@@ -852,22 +890,28 @@ impl Mm {
         };
         let fr = Arc::new(FrameRef::new(frame));
         let tmp = mem::reserve_va(pages);
+        site(S_COW);
         mem::map_into(0, frame, tmp, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
         // SAFETY: the shared chunk is mapped read-write in the mirror and the fresh frame at
         // tmp for `pages` pages; the ranges do not overlap.
         unsafe { core::ptr::copy_nonoverlapping((mirror + start) as *const u8, tmp as *mut u8, (end - start) as usize) };
+        site(S_COW);
         let _ = mem::unmap_from(0, tmp, pages);
         // The process first: if its new mapping fails, the old read-only one goes back and
         // nothing else has changed (the mirror still shows the record's frame).
         let mapped = v.prot != 0;
         if mapped {
             unmap_process(process, start, pages, "copy-on-write");
+            site(S_COW);
             if mem::map_into(process, frame, start, rights_for(v.prot), 0, pages).is_err() {
+                site(S_COW);
                 let _ = mem::map_into(process, old.0, start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages);
                 return Err(ENOMEM);
             }
         }
+        site(S_COW);
         let _ = mem::unmap_from(0, mirror + start, pages);
+        site(S_COW);
         mem::map_into(0, frame, mirror + start, Rights::RW, 0, pages).map_err(|_| ENOMEM)?;
         v.frame = Some(fr);
         v.frame_off = 0;
@@ -946,8 +990,11 @@ impl Mm {
                 continue;
             };
             if v.shared {
+                site(S_FORK);
                 match mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("shared mirror", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
+                site(S_FORK);
                 if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot), v.frame_off, pages) {
+                    site(S_FORK);
                     let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                     break 'copy Err(failure("shared child", v, e));
                 }
@@ -959,14 +1006,18 @@ impl Mm {
             // Python's multiprocessing forks a large process many times; copying every
             // page up front ran a Frigate node out of memory.
             if !v.cow && v.prot & PROT_WRITE != 0 {
+                site(S_FORK);
                 match mem::protect(parent, v.start, pages, rights_for(v.prot & !PROT_WRITE), true).map_err(|e| failure("parent read-only", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
                 downgraded = true;
                 forked.push((v.start, pages));
             }
             v.cow = true;
             v.last = ("fork (parent)", seq());
+            site(S_FORK);
             match mem::map_into(0, parent_frame.0, m.mirror + v.start, Rights::RW, v.frame_off, pages).map_err(|e| failure("mirror", v, e)) { Ok(_) => {} Err(e) => break 'copy Err(e) }
+            site(S_FORK);
             if v.prot != 0 && let Err(e) = mem::map_into(process, parent_frame.0, v.start, rights_for(v.prot & !PROT_WRITE), v.frame_off, pages) {
+                site(S_FORK);
                 let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                 break 'copy Err(failure("child", v, e));
             }
@@ -990,6 +1041,7 @@ impl Mm {
             if v.frame.is_none() { continue; }
             let pages = (v.end - v.start) / PAGE_SIZE;
             if v.prot != 0 && !gone { unmap_process(self.process, v.start, pages, "execve"); }
+            site(S_CLEAR);
             let _ = mem::unmap_lazy(0, self.mirror + v.start, pages);
         }
         // One shootdown for the whole mirror, and its frames go back now.
@@ -1033,6 +1085,7 @@ impl Drop for Mm {
         // The foreign process is gone or going; release our mirror and the frames.
         for v in &self.vmas {
             if v.frame.is_none() { continue; }
+            site(S_CLEAR);
             let _ = mem::unmap_lazy(0, self.mirror + v.start, (v.end - v.start) / PAGE_SIZE);
         }
         let _ = mem::flush(0);

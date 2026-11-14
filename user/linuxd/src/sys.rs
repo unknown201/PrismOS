@@ -721,8 +721,18 @@ pub fn fill_random(s: &mut [u8]) {
     *SEED.lock() = x;
 }
 
+/// futex calls the kernel passed on, by operation (0-15) and, for waits, why: [16] a
+/// signal was pending, [17] the word or the timeout was not mapped yet (diagnostics; the
+/// 30 s summary).
+pub static FUTEX_BOUNCED: [core::sync::atomic::AtomicU64; 18] = [const { core::sync::atomic::AtomicU64::new(0) }; 18];
+
 fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
     let (addr, op, val) = (a[0], a[1] as u32 & FUTEX_CMD_MASK, a[2] as u32);
+    FUTEX_BOUNCED[(op & 15) as usize].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    if op == FUTEX_WAIT || op == 9 {
+        let unmapped = !t.mm.is_populated(addr & !3, 4) || (a[3] != 0 && !t.mm.is_populated(a[3], 16));
+        FUTEX_BOUNCED[if unmapped { 17 } else { 16 }].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
     if !addr.is_multiple_of(4) { return Action::Ret(-EINVAL); }
     if !t.mm.check(addr, 4) { return Action::Ret(-EFAULT); }
     let bitset = if op == 9 || op == 10 { a[5] as u32 } else { u32::MAX };
