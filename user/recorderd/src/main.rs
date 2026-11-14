@@ -6,7 +6,7 @@
 //! the store, where Frigate's recording maintainer takes it over with a rename.
 //!
 //! It runs as a component of the Frigate workload, so with that workload's service
-//! principal: its networks (the LAN at ARG1, the camera VLAN at ARG7) and its store tags.
+//! principal: its networks (the LAN at ARG1, the camera VLAN at NETWORK2) and its store tags.
 //! Arguments: `config=<store path> media=<store path> tag=<tag>`; `cam=<name>,<url>` (any
 //! number) names cameras directly instead of the file, for the check fixture.
 
@@ -338,7 +338,7 @@ fn main(_arg: u64) {
     // The workload's networks, once their interfaces have addresses (DHCP): 30 s at most.
     let mut networks = Vec::new();
     let deadline = sys::uptime_ms() + 30_000;
-    for ep in [slots::ARG1, slots::ARG7] {
+    for ep in [slots::ARG1, slots::NETWORK2] {
         loop {
             match network_info(ep) {
                 Some((ip, prefix)) => {

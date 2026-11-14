@@ -237,6 +237,9 @@ struct Proc {
     window: (u64, u64, u64),
     /// The interface's address last written to the workload's row.
     address: String,
+    /// The workload whose components live and end together here (empty: none): when one
+    /// ends, the others are ended, and the workload starts whole again.
+    group: String,
 }
 
 /// An inbound migration being assembled.
@@ -503,14 +506,16 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         }
     } else { None };
     // Further networks (`vif+=`, VLAN proposal V3): an interface each. A native program
-    // holds its first network at ARG1 and the internal one at ARG7; Linux programs get them
-    // all (linuxd routes by destination).
+    // holds its first network at ARG1, the internal one at ARG7 and one more of any kind
+    // (a workload's camera VLAN beside its LAN: the native recorder) at NETWORK2, each
+    // granted to the workload's principal like every network it lists; Linux programs get
+    // them all (linuxd routes by destination).
     let extra: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("vif+=")).collect();
-    // One further network of any kind (a workload's camera VLAN beside its LAN: the native
-    // recorder), as granted to the workload's principal like every network it lists.
-    let native_ok = extra.len() <= 1 && internal_vif.is_none() && !services.iter().any(|s| s == "gpu");
+    let internals = extra.iter().filter(|s| networks::is_internal(s)).count();
+    let native_ok = extra.len() - internals <= 1 && (internals == 0 || (internals == 1 && internal_vif.is_none() && !services.iter().any(|s| s == "gpu")));
     let mut extra_vifs: Vec<(u64, CapSlot)> = Vec::new();
-    let mut failed = (!is_linux && !extra.is_empty() && !native_ok).then(|| String::from("a native program has two networks at most (ARG1 and ARG7); more come later"));
+    let mut failed = (!is_linux && !extra.is_empty() && !native_ok).then(|| String::from("a native program has its first network, the internal one and one more at most"));
+    let extra_specs = extra.clone();
     for spec in extra {
         if failed.is_some() {
             break;
@@ -534,8 +539,13 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge, &eps)
     } else {
         let mut grants = service_grants(services, con, net, pool, &mut made);
-        if let Some((_, c)) = internal_vif.or(extra_vifs.first().copied()) {
+        // `extra_vifs` is in the order of `extra`.
+        let internal_extra = extra_specs.iter().position(|s| networks::is_internal(s)).map(|i| extra_vifs[i]);
+        if let Some((_, c)) = internal_vif.or(internal_extra) {
             grants.push(loader::Grant(c, slots::ARG7, Rights::SEND | Rights::GRANT));
+        }
+        if let Some(i) = extra_specs.iter().position(|s| !networks::is_internal(s)) {
+            grants.push(loader::Grant(extra_vifs[i].1, slots::NETWORK2, Rights::SEND | Rights::GRANT));
         }
         loader::spawn(
         &elf_bytes,
@@ -588,6 +598,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         internal_vif,
         extra_vifs,
         address: String::new(),
+        group: String::new(),
         services: services.to_vec(),
         sample: (0, 0),
         window: (0, 0, 0),
@@ -1031,16 +1042,35 @@ fn manifest_programs() -> Vec<String> {
 fn kill_local(pid: u64) -> bool {
     let mut t = TABLE.lock();
     let node = t.node.clone();
-    match t.procs.iter_mut().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
+    let group = match t.procs.iter_mut().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING) {
         Some(p) => {
             let _ = thread::process_destroy(p.cap);
             p.state = procd::STATE_KILLED;
             dprintln!("procd: {node}:{pid} {} killed", p.label);
             notify_watchers(p);
             release_vif(p);
-            true
+            core::mem::take(&mut p.group)
         }
-        None => false,
+        None => return false,
+    };
+    end_group(&mut t.procs, &group, &node);
+    true
+}
+
+/// A workload's components live and end together: the ones still running here when one of
+/// them ended (the workload's record follows its first component alone; it starts every
+/// component again, so none may be left from the run before).
+fn end_group(procs: &mut [Proc], group: &str, node: &str) {
+    if group.is_empty() {
+        return;
+    }
+    for p in procs.iter_mut().filter(|p| p.group == group && p.state == procd::STATE_RUNNING) {
+        let _ = thread::process_destroy(p.cap);
+        p.state = procd::STATE_KILLED;
+        p.group.clear();
+        dprintln!("procd: {node}:{} {} ended with its workload", p.pid, p.label);
+        notify_watchers(p);
+        release_vif(p);
     }
 }
 
@@ -1075,6 +1105,7 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
     };
     let mut placed: Vec<(String, u32)> = Vec::new();
     let mut first: Option<(u64, String)> = None;
+    let mut local: Vec<u64> = Vec::new();
     // Constrained components first so they claim their nodes before the free ones spread.
     let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
     order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
@@ -1092,7 +1123,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         let pid = if node == my_node {
             // Each local component gets its own copy of a handed-over console.
             let con = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND).ok());
-            spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services, quiet, con)?
+            let pid = spawn_local(&c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services, quiet, con)?;
+            local.push(pid);
+            pid
         } else {
             spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services)?
         };
@@ -1102,6 +1135,13 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         }
         if first.is_none() {
             first = Some((pid, node));
+        }
+    }
+    // A workload of several components here is one group (see `end_group`).
+    if own_console && local.len() > 1 {
+        let mut t = TABLE.lock();
+        for p in t.procs.iter_mut().filter(|p| local.contains(&p.pid)) {
+            p.group = manifest.name.clone();
         }
     }
     Ok(first.unwrap())
@@ -1114,6 +1154,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
         let _ = ipc::wait(ntf as CapSlot);
         let mut t = TABLE.lock();
         let node = t.node.clone();
+        let mut groups: Vec<String> = Vec::new();
         for p in t.procs.iter_mut() {
             if p.state == procd::STATE_RUNNING
                 && let Ok((threads, _)) = thread::process_info(p.cap)
@@ -1125,7 +1166,13 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 }
                 notify_watchers(p);
                 release_vif(p);
+                if !p.group.is_empty() {
+                    groups.push(core::mem::take(&mut p.group));
+                }
             }
+        }
+        for group in groups {
+            end_group(&mut t.procs, &group, &node);
         }
     }
 }
@@ -1621,6 +1668,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             internal_vif: None,
             extra_vifs: Vec::new(),
             address: String::new(),
+            group: String::new(),
             services: tr.services.clone(),
             sample: (0, 0),
             window: (0, 0, 0),

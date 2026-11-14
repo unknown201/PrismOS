@@ -72,10 +72,13 @@ Per segment: no exec, no `/proc` scan, the bytes written once.
 - Names are Frigate's cache names, `<camera>@<YYYYmmddHHMMSS+0000>.mp4`, in
   `/media/frigate/spool/`, on the same store mount as the recordings so that keeping a
   segment is a rename.
-- Audio: none in revision 1. Upstream's default record preset transcodes audio to AAC,
-  which is a codec, not a copy. Cameras that already send AAC can get an audio track
-  later (`mp4a`, copied); the seeded configuration records without it today only if its
-  preset says so, see 5.
+- Audio: AAC is copied when the camera sends it (`MPEG4-GENERIC`, mode AAC-hbr: a second
+  `mp4a` track, frames taken from the packets as they are; Josh's choice). Nothing is
+  transcoded, so a camera with another audio codec, or none, is recorded with pictures
+  only. Of the house cameras, door and deck send AAC-LC at 8 kHz mono, doorbell and porch
+  at 16 kHz mono, garage sends no audio. Sound and pictures are matched by arrival (the
+  frames that came while a segment's pictures did are its sound), not by the cameras'
+  sender reports.
 
 ### 3.3 Frigate's side (three small changes, shipped as an overlay)
 
@@ -119,7 +122,7 @@ behaves as upstream, so the same rootfs runs either way.
   read the small sub streams; their cost is decoding, which is real work.
 - go2rtc's live view sessions stay (a camera then has the recorder's session where it had
   the record FFmpeg's: no more sessions than today).
-- Transcoding, audio in revision 1, and recording from go2rtc's restream.
+- Transcoding (audio that is not AAC is left out), and recording from go2rtc's restream.
 - Moving with the workload to another node: `recorderd` restarts there and reconnects.
 
 ## 5. Open questions
@@ -131,13 +134,13 @@ behaves as upstream, so the same rootfs runs either way.
    firewall already allows. A native program holds its first network at `ARG1` and one
    more at `ARG7`, but procd accepts a second network for a native program only when it is
    the internal one ("a native program has one LAN network (and the internal one); more
-   come later"). R1 lifts that for one further network of any kind (the camera VLAN at
-   `ARG7`); `recorderd` asks each endpoint for its address and prefix and connects through
-   the one whose subnet holds the camera. Not yet run: a program with a Linux and a
-   native component; if procd's workload start gives the interfaces to the first component
-   only, R1 changes that too.
-2. Which record preset the seeded configuration resolves to (with or without audio), and
-   whether Josh wants audio in recordings: revision 1 is video only.
+   come later"). Decided with the bring-up thread: `ARG7` stays the internal network's,
+   and a native program's one further network of any kind gets its own slot
+   (`slots::NETWORK2`, 17); `recorderd` asks each endpoint for its address and prefix and
+   connects through the one whose subnet holds the camera. Run in R2: a program with a
+   Linux and a native component starts both on the workload's one address
+   (`linux/frigate-rec-check`).
+2. Audio: answered (copy AAC when the camera sends it, 3.2).
 3. Wall-clock start times: a segment's name is the time its first frame arrived here,
    as FFmpeg's `-strftime` names are.
 

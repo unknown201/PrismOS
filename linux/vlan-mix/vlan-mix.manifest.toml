@@ -1,0 +1,39 @@
+# VLAN test workload (tools/test_vlan.py): a Linux component and native ones in one
+# workload on the LAN and a VLAN, as Frigate with the native recorder is. The components
+# share the workload's interfaces (one MAC and address per network): the native ones reach
+# the LAN through their first network and the VLAN through their second
+# (`slots::NETWORK2`). Explicitly started, never autostarted.
+[program]
+name = "vlan-mix"
+kind = "service"
+singleton = true
+
+[[network]]
+name = "lan"
+address = "static 10.0.2.61/24 via 10.0.2.2"
+
+[[network]]
+name = "cameras"
+address = "static 10.9.125.21/24"
+
+[[component]]
+name = "linux"
+abi = "linux"
+binary = "busybox"
+args = "sleep 100000"
+rootfs = "busybox-rootfs.tar"
+movable = false
+
+[[component]]
+name = "on-vlan"
+binary = "vlan-probe"
+args = "mix-vlan second connect 10.9.125.10"
+services = ["net"]
+movable = false
+
+[[component]]
+name = "on-lan"
+binary = "vlan-probe"
+args = "mix-lan connect 10.0.2.51"
+services = ["net"]
+movable = false

@@ -156,6 +156,12 @@ def main():
                 pump(.5)
             return needle in seen
 
+        def wait_for_after(mark, needle, seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and needle not in seen[mark:]:
+                pump(.5)
+            return needle in seen[mark:]
+
         def command(cmd, seconds=3):
             serial.sendall(cmd.encode() + b'\r')
             data = pump(seconds)
@@ -203,6 +209,26 @@ def main():
             check('its forked child reaches vlan-d', wait_for('vlan-py child: 10.9.125.10 answered', 60), seen)
             check('its wildcard listener answers on the VLAN', wait_for('vlan-probe d: 10.9.125.20 answered', 30), seen)
             check('and not on the LAN', wait_for('vlan-probe c: 10.0.2.60 refused', 30), seen)
+            # A Linux component and native ones in one workload (Frigate with the native
+            # recorder): they share the workload's interfaces, the native ones hold the
+            # VLAN as their second network.
+            command('policy allow use network:cameras to svc:vlan-mix')
+            command('run vlan-mix')
+            check('vlan-mix: its native component reaches vlan-d on the VLAN', wait_for('vlan-probe mix-vlan: 10.9.125.10 answered', 90), seen)
+            check('vlan-mix: and vlan-c on the LAN', wait_for('vlan-probe mix-lan: 10.0.2.51 answered', 60), seen)
+            listing = command('net', 4)
+            check('vlan-mix: one interface per network for all its components', listing.count('10.9.125.21') == 1 and listing.count('10.0.2.61') == 1, listing)
+            # Stopped, the interfaces go when the last component does; started again, they
+            # come back for all of them.
+            mark = len(seen)
+            command('stop vlan-mix', 8)
+            check('vlan-mix stopped: every component ended', seen[mark:].count('ended with its workload') == 2 and 'vlan-mix/linux killed' in seen[mark:], seen[mark:])
+            listing = command('net', 4)
+            check('vlan-mix stopped: its interfaces are gone', '10.9.125.21' not in listing and '10.0.2.61' not in listing, listing)
+            mark = len(seen)
+            command('run vlan-mix')
+            check('vlan-mix again: the VLAN through the second network', wait_for_after(mark, 'vlan-probe mix-vlan: 10.9.125.10 answered', 90), seen[mark:])
+            check('vlan-mix again: the LAN through the first', wait_for_after(mark, 'vlan-probe mix-lan: 10.0.2.51 answered', 60), seen[mark:])
         else:
             print('vlan: no out/linux/python-probe: the Linux (V4) checks are skipped', flush=True)
         check('net undefine cameras', 'undefined' in command('net undefine cameras'))
