@@ -382,7 +382,17 @@ What the first live runs found and what changed for them:
   saturated and every process blocked at its next log line (the startup looked hung after
   the camera processors). The launcher now pumps each program's output into
   `/config/logs/<program>.log` on the store and echoes only error lines to the console,
-  at most twenty per ten seconds.
+  at most twenty per ten seconds. Since then (frigate-quiet): each log moves to
+  `<program>.log.1` at 8 MiB, so go2rtc, nginx and Frigate hold at most 48 MiB of the
+  workload's quota (store path `/var/frigate-live-check/config/logs/`). The console gets
+  only Frigate ERROR/CRITICAL lines, a Traceback's first line, nginx emerg/alert/crit,
+  go2rtc fatal lines and disk-full errors; known chatter (nginx's per-worker `io_setup()`,
+  FFmpeg's RTSP `CSeq`/`Last message repeated`/unset timestamps) stays in the file. Each
+  distinct line (digits ignored) is shown at most once a minute, at most ten lines per ten
+  seconds, written by a thread of their own so a pump never waits on the console (a
+  console write costs about 55 ms), and once a minute a program with hidden lines gets one
+  `[prism-frigate] <program>: N line(s) ... not shown; see /config/logs/<program>.log`.
+  Start, exit and restart lines of the launcher are unchanged.
 - A workload on a scratch VM on piper with four vCPUs ran about ten times slower than with
   two: one CPU saturated with a run queue of a dozen threads while the others spun stealing
   (the host saw the VM at 380 %). Every Linux syscall was served on the one CPU that owned

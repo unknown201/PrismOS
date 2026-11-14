@@ -11,6 +11,7 @@ Files under /opt/prism/seed/config are copied into an empty /config on first sta
 """
 import json
 import os
+import queue
 import re
 import shutil
 import signal
@@ -177,50 +178,141 @@ def render_nginx(config):
 
 
 LOG_DIR = CONFIG_DIR + '/logs'
-# Lines echoed to the console per window: the console is the serial line, and every
-# Frigate process blocks on its next log line once that line is saturated.
-ECHO_LIMIT, ECHO_WINDOW = 20, 10.0
-ECHO_MARKERS = ('ERROR', 'Traceback', 'Error', 'CRITICAL', 'FATAL', 'emerg', 'panic')
+# Each child's log is bounded: at LOG_LIMIT bytes it moves to <name>.log.1 (replacing the
+# last one) and a new file starts, so the three logs never pass 6 x LOG_LIMIT of the
+# workload's store quota.
+LOG_LIMIT = 8 << 20
+# The console is the serial line: a write there blocks the writer for tens of milliseconds
+# (linuxd sends each Linux write to fd 1/2 to the console synchronously). Only important
+# lines are echoed, each distinct one at most once per ECHO_REPEAT seconds, no more than
+# ECHO_LIMIT per ECHO_WINDOW, by a thread of their own so a pump never waits on the console.
+ECHO_LIMIT, ECHO_WINDOW, ECHO_REPEAT, SUMMARY_EVERY = 10, 10.0, 60.0, 60.0
+ECHO_LINE_MAX = 240
+IMPORTANT = re.compile(
+    r'\b(ERROR|CRITICAL|FATAL)\b|^Traceback \(most recent call last\)'
+    r'|\[(emerg|alert|crit)\]|\b(FTL|PNC)\b|panic:|Disk quota exceeded|No space left')
+# Known, harmless or per-camera chatter that matches IMPORTANT and stays in the log file:
+# nginx without Linux AIO (one per worker), ffmpeg's RTSP warnings forwarded by Frigate.
+NOISE = re.compile(
+    r'io_setup\(\) failed|Last message repeated|CSeq \d+ expected|Timestamps are unset'
+    r'|non monotonically increasing dts')
+
+
+def signature(line):
+    return re.sub(r'0x[0-9a-f]+|\d+', 'N', line)[:120]
+
+
+class Echo(threading.Thread):
+    """The one writer of child lines to the console (see ECHO_LIMIT)."""
+    pending = None  # set by the first Echo()
+
+    def __init__(self):
+        super().__init__(name='echo', daemon=True)
+        Echo.pending = queue.Queue(maxsize=64)
+
+    @classmethod
+    def put(cls, line):
+        try:
+            cls.pending.put_nowait(line)
+            return True
+        except queue.Full:  # the console is behind, the line stays in the log file
+            return False
+
+    def run(self):
+        while True:
+            print(self.pending.get(), flush=True)
+
+
+class LogFile:
+    """A child's log on the store, rotated at LOG_LIMIT."""
+
+    def __init__(self, name):
+        self.path = os.path.join(LOG_DIR, f'{name}.log')
+        self.file = open(self.path, 'ab', buffering=0)
+        try:
+            self.size = os.fstat(self.file.fileno()).st_size
+        except OSError:
+            self.size = 0
+
+    def write(self, data):
+        if self.size + len(data) > LOG_LIMIT:
+            self.rotate()
+        try:
+            self.file.write(data)
+            self.size += len(data)
+        except OSError:
+            pass
+
+    def rotate(self):
+        self.file.close()
+        try:
+            os.replace(self.path, self.path + '.1')
+        except OSError:
+            pass  # without a rename the file is started over below
+        self.file = open(self.path, 'wb', buffering=0)
+        self.size = 0
+
+    def close(self):
+        self.file.close()
 
 
 class Pump(threading.Thread):
-    """Copy a child's output to its log file on the store; echo errors, rate-limited."""
+    """Copy a child's output to its log file; echo important lines, rarely."""
     echoed, window_start = 0, 0.0
+    last_seen = {}
     lock = threading.Lock()
 
     def __init__(self, name, pipe):
         super().__init__(name=f'pump:{name}', daemon=True)
         self.child_name, self.pipe = name, pipe
+        self.suppressed, self.summary_at = 0, time.monotonic()
 
     def run(self):
         os.makedirs(LOG_DIR, exist_ok=True)
         try:
-            target = open(os.path.join(LOG_DIR, f'{self.child_name}.log'), 'ab', buffering=0)
+            target = LogFile(self.child_name)
         except OSError as error:
-            log(f'{self.child_name}: no log file ({error}); output stays on the console')
+            log(f'{self.child_name}: no log file ({error}); only important lines reach the console')
             target = None
         for raw in self.pipe:
             if target is not None:
-                try:
-                    target.write(raw)
-                except OSError:
-                    pass
-            line = raw.decode(errors='replace').rstrip()
-            if target is None or any(marker in line for marker in ECHO_MARKERS):
-                self.echo(line)
+                target.write(raw)
+            # ffmpeg's progress uses carriage returns: the last segment is the message.
+            line = raw.decode(errors='replace').rstrip().rsplit('\r', 1)[-1].strip()
+            if not (IMPORTANT.search(line) and not NOISE.search(line) and self.echo(line)):
+                self.suppressed += 1
+            now = time.monotonic()
+            if now - self.summary_at >= SUMMARY_EVERY:
+                self.summarize(now)
+        if self.suppressed:
+            self.summarize(time.monotonic())
         if target is not None:
             target.close()
+
+    def summarize(self, now):
+        if self.suppressed:
+            Echo.put(f'[prism-frigate] {self.child_name}: {self.suppressed} line(s) in the last '
+                     f'{now - self.summary_at:.0f}s not shown; see {LOG_DIR}/{self.child_name}.log')
+        self.suppressed, self.summary_at = 0, now
 
     @classmethod
     def echo(cls, line):
         now = time.monotonic()
+        key = signature(line)
         with cls.lock:
+            if now - cls.last_seen.get(key, -ECHO_REPEAT) < ECHO_REPEAT:
+                return False
             if now - cls.window_start > ECHO_WINDOW:
                 cls.window_start, cls.echoed = now, 0
+            if cls.echoed >= ECHO_LIMIT:
+                return False
             cls.echoed += 1
-            if cls.echoed > ECHO_LIMIT:
-                return
-        print(line, flush=True)
+            if len(cls.last_seen) > 512:
+                cls.last_seen.clear()
+            cls.last_seen[key] = now
+        if len(line) > ECHO_LINE_MAX:
+            line = line[:ECHO_LINE_MAX] + ' ...'
+        return Echo.put(line)
 
 
 class Child:
@@ -321,6 +413,7 @@ def main():
         log(f'using the go2rtc binary from {go2rtc_binary}')
     run_go2rtc_config()
 
+    Echo().start()
     children = [
         Child('go2rtc', [go2rtc_binary, f'-config={GO2RTC_CONFIG}']),
         Child('nginx', [NGINX]),
