@@ -40,6 +40,8 @@ STRESS_CASES = [
     ('exitbusy', 20, {}),
     ('images', 60, {}),
     ('memcache', 30, {}),
+    ('steal', 12, {}),
+    ('futexstorm', 20, {}),
 ]
 # Known failures: reported with their figures, not fatal to the sequence (they hid every case
 # after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
