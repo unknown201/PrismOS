@@ -197,12 +197,20 @@ pub fn kick_task_key(kpid: u64, key: u64) {
     STATS[1].fetch_add(1, Ordering::Relaxed);
     {
         let mut p = PENDING.lock();
+        if p.is_empty() {
+            KICK_SINCE.store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
+        }
         if !p.contains(&(kpid, key)) {
             p.push((kpid, key));
         }
     }
     signal();
 }
+
+/// When the pending kicks became non-empty, and the longest they waited for the event
+/// thread in the summary period (us): a slow event thread, not a lost wake-up.
+static KICK_SINCE: AtomicU64 = AtomicU64::new(0);
+pub static KICK_WAIT_MAX: AtomicU64 = AtomicU64::new(0);
 
 pub fn kick_tasks_key(list: Vec<u64>, key: u64) {
     for k in list {
@@ -274,6 +282,10 @@ pub struct Due {
 
 pub fn take(bits: u64) -> Due {
     let mut pending = core::mem::take(&mut *PENDING.lock());
+    if !pending.is_empty() {
+        let waited = prism_rt::sys::uptime_us().saturating_sub(KICK_SINCE.load(Ordering::Relaxed));
+        KICK_WAIT_MAX.fetch_max(waited, Ordering::Relaxed);
+    }
     if bits & crate::BIT_NET != 0 {
         STATS[4].fetch_add(1, Ordering::Relaxed);
         for &k in NET.lock().iter() {

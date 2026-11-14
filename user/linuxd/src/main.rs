@@ -1115,6 +1115,9 @@ fn wait_deadline(w: &Wait) -> Option<u64> {
 /// the full pass made.
 static LAST_PASS: spin::Mutex<alloc::collections::BTreeMap<u64, (u64, Vec<u64>)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
 
+/// The kicks the event thread's current full pass carries for the task it attends.
+static PASS_KICKED: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
+
 fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
     if !full {
@@ -1144,7 +1147,8 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
         // Before the check re-registers it: was the task still on each object's waiter
         // list? (Yes: a kick never came; no: one took the list and no re-check followed.)
         let before: Option<(Vec<u64>, Vec<Option<String>>)> = if full && !timed_out && t.threads[ti].wait.is_some() {
-            net::wait_keys(t, ti).filter(|k| !k.is_empty()).map(|k| {
+            let kicked = PASS_KICKED.lock().clone();
+            net::wait_keys(t, ti).filter(|k| !k.is_empty() && !kicked.contains(&wake::KEY_ANY) && !k.iter().any(|x| kicked.contains(x))).map(|k| {
                 let r = k.iter().map(|&key| wake::registered(key, t.kpid)).collect();
                 (k, r)
             })
@@ -1396,6 +1400,11 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                     }
                 };
                 let attend_started = sys::now_us();
+                // A full pass that also carries this task's kicks: what those wake is not the
+                // full pass's doing (see FULL_PASS_WAKES).
+                if full {
+                    *PASS_KICKED.lock() = due.keys.get(&k).cloned().unwrap_or_default();
+                }
                 let attended = attend(cell, slot, now, full, summary, keys, &mut ended, &mut dead);
                 PASS_LOCK[2].fetch_add(sys::now_us().saturating_sub(attend_started), Ordering::Relaxed);
                 let Some(next) = attended else {
@@ -1430,9 +1439,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}",
+            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}; kicks waited for the event thread up to {} ms",
                 TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed),
-                wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed));
+                wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed), wake::KICK_WAIT_MAX.swap(0, Ordering::Relaxed) / 1000);
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));
