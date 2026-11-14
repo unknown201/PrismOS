@@ -242,15 +242,34 @@ post-processing reads. About 3.3 billion multiply-adds per frame.
   services `gpu`, `net`, `store`): loads the model (store or HTTP, as `llm` does), plans
   it, uploads constants, maps the input/output frame into the GPU, runs the launch list
   and reports milliseconds per inference (on the card, and as the caller sees it) and the
-  difference from the reference. This is the hardware check; it has **not run on the RTX
-  2060 yet**.
+  difference from the reference. This is the hardware check.
 - gpud: a launch list batch is 512 launches (was 256), so a frame is one submission.
 
-On the development PC's card (not the 2060) the 260 launches take about 2 ms of GPU time
-beyond the cost of queueing them. gpud measured about 10 µs per launch for the LLM, so
-about 2.6 ms of a frame on PrismOS is launch overhead before any tuning (fusing `Add`
-into the convolution and dropping `WAIT_FOR_IDLE` between independent launches are the
-obvious next steps if the 2060's numbers ask for them).
+### Measured on the RTX 2060 (2026-11-14, VM 126: 2 vCPUs, 4 GiB)
+
+```text
+prism> detect check yolov9-s-320.onnx http://10.20.25.101/models/yolov9-s-320.reference.bin 300
+260 launches of 10 kernels; 27849 KiB of constants and 52512 KiB of activations in VRAM, 1889 KiB shared; planned in 51 ms, loaded in 74 ms
+input [1, 3, 320, 320], output [1, 84, 2100]; 300 inferences: 20.51 ms each on the GPU (best 19.39), 21.70 ms each as the caller sees it (best 20.48)
+reference: largest difference 0.0006 of a range of 334.7 (1.69e-6): PASS
+```
+
+| Detector | Per inference |
+|---|---|
+| Native, RTX 2060 (this) | 20.5 ms on the card, 21.7 ms as the caller sees it |
+| ONNX Runtime, CPU, 8 fast cores (local VM, after e82381e) | 18 ms |
+| ONNX Runtime, CPU, VM 135 (Xeon X5650) | 72 ms quiet, up to 450 ms under load |
+
+The output is right on the first run on the card, and the time does not depend on what
+the CPUs are doing. It is not yet the single-digit figure the proposal expected. The same
+launches take about 2 ms of GPU time on the development PC's RTX 5090, and 20.5 ms / 260
+is 79 µs per launch here, close to the LLM's 70 µs per launch (334 launches in a 23 ms
+token), while `gpu run` reports about 620 µs for one trivial launch submitted alone. The
+working explanation, not yet proven by a profile on the card, is that the frame is
+dominated by a fixed cost per launch (each one is followed by `WAIT_FOR_IDLE` and
+invalidates the caches in its QMD) and not by arithmetic. Next: a per-launch profile on
+the card, then launches with no dependency on each other submitted without the wait
+between them, `Add` fused into the convolution, and the kernels' throughput after that.
 
 ### How Frigate reaches it (designed, not built)
 
