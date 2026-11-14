@@ -46,6 +46,16 @@ static BUSY_PCT: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS]
 static WINDOW: [(AtomicU64, AtomicU64); MAX_CPUS] = [const { (AtomicU64::new(0), AtomicU64::new(0)) }; MAX_CPUS];
 /// Each CPU's queued threads, published at every switch for other CPUs to read.
 static QUEUED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Of those, the ones an idle CPU may take (ready, not pinned).
+static STEALABLE: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// Until when (uptime, us) an idle CPU does not ask again: set by the CPU it asked and
+/// that had nothing to give.
+static NO_WORK_UNTIL: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// After an empty answer an idle CPU waits this long before it asks again. A ready thread
+/// on a busy CPU is still taken within a tick of this plus `STEAL_HOLD_US`.
+const STEAL_BACKOFF_US: u64 = 1_000;
+/// Requests to steal sent, and those answered with nothing (diagnostics).
+pub static STEAL_ASKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
 /// CPUs in their idle loop, a bit each. A CPU that sends a woken thread to an idle one
 /// takes its bit (so two wakers do not pick the same CPU); the CPU sets it again when it
@@ -95,8 +105,13 @@ pub fn runq_depth() -> u64 {
 }
 
 fn publish_queued(sched: &Scheduler) {
+    let me = crate::cpu::current() as usize;
     let n = sched.queues.iter().map(|q| q.len() as u64).sum();
-    QUEUED[crate::cpu::current() as usize].store(n, Ordering::Relaxed);
+    QUEUED[me].store(n, Ordering::Relaxed);
+    // What an idle CPU could take: ready and not pinned. Pinned threads (linuxd's serve
+    // threads, a driver's) wait here whatever an idle CPU asks.
+    let takeable = sched.queues.iter().flatten().filter(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed)).count();
+    STEALABLE[me].store(takeable as u64, Ordering::Relaxed);
 }
 
 /// One scheduler per CPU, touched only by its CPU (no lock: SMP proposal).
@@ -485,17 +500,28 @@ pub fn on_tick() {
     }
 }
 
-/// This CPU has nothing to run: ask the CPU with the most waiting threads for one. One
-/// request at a time; the victim clears it.
+/// This CPU has nothing to run: ask the CPU with the most threads it could give for one.
+/// One request at a time; the victim clears it.
+///
+/// A request is an interrupt on a CPU that is running something. Idle CPUs used to ask on
+/// every tick and every time they went idle, whenever any CPU had a thread queued, also
+/// when all that waited there were pinned threads nobody can take or threads stolen a
+/// moment ago: 545,000 interrupts a minute on Frigate's node with five CPUs of eight idle
+/// (soak 81). They now ask only a CPU that has a thread to give, and after an empty answer
+/// wait `STEAL_BACKOFF_US`.
 fn ask_to_steal() {
     let me = crate::cpu::current();
     let n = crate::cpu::count();
     if n < 2 || STEAL_ASKED[me as usize].load(Ordering::Relaxed) {
         return;
     }
-    let victim = (0..n).filter(|&c| c != me).max_by_key(|&c| QUEUED[c as usize].load(Ordering::Relaxed));
-    let Some(v) = victim.filter(|&c| QUEUED[c as usize].load(Ordering::Relaxed) > 0) else { return };
+    let victim = (0..n).filter(|&c| c != me).max_by_key(|&c| STEALABLE[c as usize].load(Ordering::Relaxed));
+    let Some(v) = victim.filter(|&c| STEALABLE[c as usize].load(Ordering::Relaxed) > 0) else { return };
+    if crate::arch::x86_64::tsc::uptime_us() < NO_WORK_UNTIL[me as usize].load(Ordering::Relaxed) {
+        return;
+    }
     STEAL_ASKED[me as usize].store(true, Ordering::Relaxed);
+    STEAL_ASKS[0].fetch_add(1, Ordering::Relaxed);
     crate::cpu::post(v, crate::cpu::Msg::Steal(me));
 }
 
@@ -523,6 +549,11 @@ pub fn give_work(thief: u32) {
         publish_queued(&sched);
         found
     };
+    if taken.is_none() {
+        // Nothing to give (what waits here was stolen a moment ago, or went meanwhile).
+        STEAL_ASKS[1].fetch_add(1, Ordering::Relaxed);
+        NO_WORK_UNTIL[thief as usize].store(crate::arch::x86_64::tsc::uptime_us() + STEAL_BACKOFF_US, Ordering::Relaxed);
+    }
     STEAL_ASKED[thief as usize].store(false, Ordering::Relaxed);
     if let Some(t) = taken {
         STOLEN.fetch_add(1, Ordering::Relaxed);

@@ -48,6 +48,15 @@ memcache   Frigate's /tmp/cache in memory (python-probe's manifest: /tmp/cache=m
            calls). The memory comes back after the deletes. The mount's size (size=128M in
            python-probe's manifest) holds: statvfs reports it, a write past it fails with
            ENOSPC, and a delete gives the room back.
+steal      Twice as many computing processes as CPUs, then half of them killed: the ones
+           left share CPUs two by two here and leave others idle, and only an idle CPU
+           taking a waiting thread fixes that. Each survivor must then compute at least
+           1.3 times as fast as when two shared a CPU (the kernel's work stealing, and
+           the bound on how long a ready thread waits beside an idle CPU).
+futexstorm Threads handing work to each other through locks, conditions with and without
+           timeouts, events and queues, and a semaphore shared with forked children (the
+           kernel's futex waits: private and shared words, wakes and timeouts crossing).
+           Every hand-over must arrive, every timeout must fire, none over 0.5 s late.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -486,6 +495,189 @@ def busytimers(seconds):
     return w <= LATE, f'4 threads in 10 ms sleeps and polls beside 8 calling back to back, worst oversleep {w:.2f} s'
 
 
+def steal(seconds):
+    import mmap
+    import random
+    import signal
+    cpus = os.cpu_count() or 1
+    if cpus < 2:
+        return True, 'one CPU: nothing to steal'
+
+    def spin(counts, slot, until):
+        n = 0
+        while time.monotonic() < until:
+            for _ in range(2000):
+                n += 1
+            struct.pack_into('<Q', counts, slot * 8, n)
+
+    def rates(counts, slots, over):
+        before = [struct.unpack_from('<Q', counts, s * 8)[0] for s in slots]
+        time.sleep(over)
+        return [(struct.unpack_from('<Q', counts, s * 8)[0] - b) / over for s, b in zip(slots, before)]
+
+    rng = random.Random(1)
+    worst, rounds = 9.0, 0
+    detail = []
+    end = time.monotonic() + seconds
+    while rounds == 0 or time.monotonic() + 4 < end:
+        counts = mmap.mmap(-1, 8 * 2 * cpus)
+        pids = []
+        for slot in range(2 * cpus):
+            pid = os.fork()
+            if pid == 0:
+                spin(counts, slot, time.monotonic() + 6)
+                os._exit(0)
+            pids.append(pid)
+        time.sleep(0.4)
+        # Two to a CPU: the rate each gets now is the measure (the host's speed varies,
+        # and eight busy virtual CPUs are not eight times one).
+        shared = sorted(rates(counts, range(2 * cpus), 0.6))[cpus]
+        gone = set(rng.sample(range(2 * cpus), cpus))
+        for slot in gone:
+            os.kill(pids[slot], signal.SIGKILL)
+        # Time for idle CPUs to take what waits: a tick, the backoff and the hold, with room.
+        time.sleep(0.3)
+        left = [s for s in range(2 * cpus) if s not in gone]
+        got = rates(counts, left, 1.2)
+        for pid in pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except OSError:
+                pass
+            os.waitpid(pid, 0)
+        ratios = sorted(g / max(shared, 1) for g in got)
+        detail.append(' '.join(f'{r:.1f}' for r in ratios))
+        worst = min(worst, ratios[0])
+        rounds += 1
+    return worst >= 1.3, f'{rounds} round(s) of {cpus} computing processes left on {cpus} CPUs after killing as many: the slowest then ran {worst:.2f} times as fast as when two shared a CPU (2.0: a CPU each; all of them, per round: {" | ".join(detail)})'
+
+
+def futexstorm(seconds):
+    import multiprocessing
+    import queue
+    stop = threading.Event()
+    late = [0.0]
+    problems = []
+
+    def note_late(asked, started):
+        over = time.monotonic() - started - asked
+        if over > late[0]:
+            late[0] = over
+
+    # Pairs passing a token through a condition: every pass must arrive.
+    passes = [0] * 8
+
+    def pair(i):
+        cond = threading.Condition()
+        state = {'token': 0, 'seen': 0}
+
+        def taker():
+            while not stop.is_set():
+                with cond:
+                    while state['seen'] == state['token'] and not stop.is_set():
+                        cond.wait(0.2)
+                    state['seen'] = state['token']
+                    cond.notify_all()
+        t = threading.Thread(target=taker, daemon=True)
+        t.start()
+        while not stop.is_set():
+            with cond:
+                state['token'] += 1
+                cond.notify_all()
+                started = time.monotonic()
+                while state['seen'] != state['token'] and not stop.is_set():
+                    cond.wait(0.2)
+                    if time.monotonic() - started > 2:
+                        problems.append(f'pair {i}: a notify was not seen for 2 s')
+                        return
+            passes[i] += 1
+        with cond:
+            cond.notify_all()
+        t.join(2)
+
+    # Timeouts that nothing ends early: they must fire, on time.
+    def timeouts(i):
+        event = threading.Event()
+        lock = threading.Lock()
+        lock.acquire()
+        while not stop.is_set():
+            asked = 0.003 + 0.004 * (i % 3)
+            t = time.monotonic()
+            if i % 2:
+                if event.wait(asked):
+                    problems.append('an event nobody set was set')
+            elif lock.acquire(timeout=asked):
+                problems.append('a held lock was acquired')
+            note_late(asked, t)
+
+    # A queue with several producers and consumers: nothing lost, nothing twice.
+    q = queue.Queue(maxsize=64)
+    produced = [0] * 4
+    consumed = []
+    consumed_lock = threading.Lock()
+
+    def producer(i):
+        while not stop.is_set():
+            try:
+                q.put((i, produced[i]), timeout=0.2)
+                produced[i] += 1
+            except queue.Full:
+                pass
+
+    def consumer():
+        mine = []
+        while True:
+            try:
+                mine.append(q.get(timeout=0.2))
+            except queue.Empty:
+                if stop.is_set():
+                    break
+        with consumed_lock:
+            consumed.extend(mine)
+
+    # A semaphore shared with forked children (a futex word in shared memory).
+    sem = multiprocessing.Semaphore(0)
+    shared = [0]
+
+    def across_processes():
+        while not stop.is_set():
+            pid = os.fork()
+            if pid == 0:
+                for _ in range(200):
+                    sem.release()
+                os._exit(0)
+            for _ in range(200):
+                if not sem.acquire(timeout=5):
+                    problems.append('a release from a child process never arrived')
+                    break
+                shared[0] += 1
+            os.waitpid(pid, 0)
+
+    threads = [threading.Thread(target=pair, args=(i,), daemon=True) for i in range(8)]
+    threads += [threading.Thread(target=timeouts, args=(i,), daemon=True) for i in range(6)]
+    threads += [threading.Thread(target=producer, args=(i,), daemon=True) for i in range(4)]
+    consumers = [threading.Thread(target=consumer, daemon=True) for _ in range(4)]
+    threads += [threading.Thread(target=across_processes, daemon=True)]
+    for t in threads + consumers:
+        t.start()
+    time.sleep(seconds)
+    stop.set()
+    for t in threads + consumers:
+        t.join(10)
+        if t.is_alive():
+            problems.append('a thread did not finish within 10 s of the end')
+    for i in range(4):
+        got = sorted(n for who, n in consumed if who == i)
+        if got != list(range(produced[i])) and got != list(range(produced[i] + 1)):
+            problems.append(f'queue: producer {i} put {produced[i]}, consumers got {len(got)} (lost or twice)')
+    if min(passes) == 0:
+        problems.append('a pair passed nothing')
+    if late[0] > LATE:
+        problems.append(f'a timeout fired {late[0]:.2f} s late')
+    summary = f'{sum(passes)} condition hand-overs in 8 pairs, {len(consumed)} queue items, {shared[0]} releases across processes, worst timeout {late[0] * 1000:.0f} ms late'
+    return not problems, summary + ('; ' + '; '.join(problems[:4]) if problems else '')
+
+
 def mixed(seconds):
     load = background(seconds + 5)
     _OWN_BACKGROUND[0] = False
@@ -757,7 +949,7 @@ def memcache(seconds):
     return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; Shmem {-free0} -> {-free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
 
 
-CASES = {'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
