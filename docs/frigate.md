@@ -737,3 +737,45 @@ and the Reolink recording restarts that remain are reader throughput (porch's bu
 3-15 s while ffmpeg read flat out), not the store. `store info` prints the reclaimable dead
 data (2bdef15). Write-behind for recordings and several requests in flight in blkd are the
 performance items that would hide the device's latency from writers.
+
+## Where the cameras' CPU went (2026-11-13, branch perf-cameras)
+
+The Reolinks send 20 frames a second (doorbell sub stream 640x480 H.264, porch sub stream
+1920x576 H.264; main streams 2560x1920 H.264 and 5120x1552 HEVC); the 5 fps Frigate reports
+is its configured `detect.fps`. What kept the node from more was CPU, and not where it was
+expected. Measured with the kernel's profiler (`top prof start`, `top prof stop`: tick
+samples per process, thread and code address, time per kind of kernel entry, service time
+per Linux syscall) around the cases of `tools/bench_cameras.py`, which boots the Frigate
+probe volume under WHPX (guest code at the host's speed; 8 CPUs) and runs
+`tools/fixtures/camera-bench.py` one stage at a time:
+
+| Stage | Before | After | What changed |
+| --- | --- | --- | --- |
+| One RTSP-shaped stream, unpaced | 368-446 us per packet, 3-3.6 MiB/s | 33-48 us, 28-40 MiB/s | one netd call per batch of packets |
+| Five streams of 400 packets/s | 1.15 CPUs (linuxd 0.70, netd 0.38) | 0.50 CPUs (linuxd 0.12, netd 0.34) | the same |
+| ONNX detector, Frigate's default session | 104-118 ms per inference, one thread | 18 ms, eight threads | `/proc/cpuinfo`, wake-ups on idle CPUs |
+| Frigate's detect command, porch clip, unpaced | 554-593 frames/s | 659-694 frames/s | wake-ups on idle CPUs |
+| Five cameras decoded, scaled and piped at 5 and at 20 fps | 2-3 % of the machine | the same | nothing: never the limit |
+
+- **Socket reads.** FFmpeg reads RTSP as poll, 4 header bytes, poll, the packet. Each poll
+  asked netd for readiness and each read took at most 936 bytes: five round trips per
+  packet, each one a trip of linuxd's serve thread to netd's CPU and back (two IPIs). A
+  read or a read-only poll now takes all netd holds in one `TCP_RECV_FRAME` (which also
+  returns the readiness); later reads and polls are served from linuxd's read-ahead buffer.
+- **The detector ran on one thread.** ONNX Runtime starts a thread per core, and counts
+  cores through the cpuinfo library, which groups processors by the `apicid` lines of
+  `/proc/cpuinfo`. There were none, so every processor was core 0. The file now reads as
+  Linux writes it (CPUID's vendor, model and flags; core id and APIC id per processor).
+- **Woken threads waited behind their waker.** A futex wake or a finished parked call
+  queued the thread on its home CPU, usually the waker's, until an idle CPU's tick stole
+  it. A Linux thread whose home is busy now goes to an idle CPU; priorities are unchanged.
+  `sched_yield` is answered by the kernel.
+
+Not changed, and measured: decoding the sub streams and passing 460 KB frames through
+pipes cost a few percent of the machine at 20 fps for five cameras. Still open: a
+console write takes about 54 ms (a `memmove` in the console service); netd maps and unmaps
+the caller's frame on every bulk receive; each netd call still moves the calling thread to
+netd's CPU; AVX state is not kept across thread switches (irrelevant on piper's X5650,
+worth 2-3x for the detector on newer CPUs); the GPU gates of docs/frigate-gpu.md. These
+numbers are from WHPX on a Ryzen 9950X3D, where an IPI costs more than under KVM: the
+ratios need a VM 135 soak to confirm.
