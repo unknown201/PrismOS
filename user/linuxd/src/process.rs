@@ -128,7 +128,7 @@ pub fn new_thread(process: CapSlot, rip: u64, rsp: u64, priority: u64) -> Result
     let r = thread::create_indexed(process, rip, rsp, 0, ipc_frame);
     // The kernel keeps the frame alive as the thread's IPC page.
     let _ = cap::delete(ipc_frame);
-    let (tcap, index) = r.map_err(|_| EAGAIN)?;
+    let (tcap, index) = r.map_err(|e| { prism_rt::dprintln!("linuxd: thread create refused (EAGAIN): {e:?}"); EAGAIN })?;
     let _ = thread::set_priority(tcap, priority);
     Ok((tcap, index))
 }
@@ -230,12 +230,16 @@ fn is_vfork(regs: &Regs) -> bool {
 }
 
 pub fn fork(reserved: Option<usize>, cell: &Arc<TaskCell>, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
-    let Some(new_slot) = reserved else { return Action::Ret(-EAGAIN) };
+    let Some(new_slot) = reserved else {
+        prism_rt::dprintln!("linuxd: {} pid {}: fork refused (EAGAIN): no free task slot", parent.name, parent.pid);
+        return Action::Ret(-EAGAIN);
+    };
     let pid = crate::state::next_pid();
     crate::wake::phase("fork: creating the process");
     let process = match thread::process_create(ProcFlags::FOREIGN_ABI) {
         Ok(p) => p,
-        Err(_) => {
+        Err(e) => {
+            prism_rt::dprintln!("linuxd: {} pid {}: fork refused (EAGAIN): process_create {:?}", parent.name, parent.pid, e);
             crate::state::release_slot(new_slot);
             return Action::Ret(-EAGAIN);
         }
@@ -296,11 +300,12 @@ pub fn insert_children() {
 
 fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs, vfork: Option<Arc<TaskCell>>) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
-    thread::process_set_supervisor(process, slots::ARG0).map_err(|_| EAGAIN)?;
+    let why = |what: &'static str| { let (n, p) = (parent.name.clone(), parent.pid); move |e| { prism_rt::dprintln!("linuxd: {n} pid {p}: fork refused (EAGAIN): {what} {e:?}"); EAGAIN } };
+    thread::process_set_supervisor(process, slots::ARG0).map_err(why("process_set_supervisor"))?;
     crate::wake::phase("fork: supervisors");
     crate::attach_supervisors(process);
-    let kpid = thread::process_kernel_pid(process).map_err(|_| EAGAIN)?;
-    let console = cap::copy(0, parent.console, 0, Rights::SEND).map_err(|_| EAGAIN)?;
+    let kpid = thread::process_kernel_pid(process).map_err(why("process_kernel_pid"))?;
+    let console = cap::copy(0, parent.console, 0, Rights::SEND).map_err(why("console cap copy"))?;
     let net = if parent.net != 0 { cap::copy(0, parent.net, 0, Rights::SEND | Rights::GRANT).unwrap_or(0) } else { 0 };
     crate::wake::phase("fork: memory");
     // A vfork child's memory is its parent's (borrowed per call); its own record stays
