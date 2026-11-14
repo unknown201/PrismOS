@@ -1,0 +1,184 @@
+"""VLAN acceptance (proposal 2026-11-13, V2 and V3) in an isolated QEMU snapshot.
+Run after cargo xtask build. Uses only Python's standard library and QEMU.
+
+One node, QEMU's user network (10.0.2.0/24), the NIC's frames dumped to out/vlan-wire.pcap:
+
+- `net define cameras vlan 125`; vlan-a (10.0.2.50) and vlan-b (10.0.2.52) list the
+  `cameras` network, vlan-c (10.0.2.51) the untagged `lan`.
+- vlan-a without `use network:cameras` does not start, and the refusal is audited; granted,
+  it starts on VLAN 125.
+- vlan-b reaches vlan-a (both on VLAN 125, looped tagged inside netd).
+- vlan-c, on the same subnet but untagged, and the node itself cannot reach vlan-a, while
+  the node reaches vlan-c (so the untagged path works).
+- The wire carries vlan-a's frames tagged with VID 125 and never untagged.
+"""
+import os
+from pathlib import Path
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+SERIAL = 14655
+PCAP = OUT / 'vlan-wire.pcap'
+
+
+def connect(port):
+    deadline = time.monotonic() + 60
+    last_error = None
+    while time.monotonic() < deadline:
+        try:
+            s = socket.create_connection(('127.0.0.1', port), 1)
+            s.settimeout(.2)
+            return s
+        except OSError as e:
+            last_error = e
+            time.sleep(.1)
+    raise RuntimeError(f'port {port} did not start: {last_error}')
+
+
+def frames(path):
+    """(dst, src, ethertype, vid or None, inner ethertype, payload) per frame of a pcap."""
+    data = path.read_bytes()
+    magic = struct.unpack('<I', data[:4])[0]
+    order = '<' if magic in (0xa1b2c3d4, 0xa1b23c4d) else '>'
+    at = 24
+    while at + 16 <= len(data):
+        _, _, incl, _ = struct.unpack(order + 'IIII', data[at:at + 16])
+        f = data[at + 16:at + 16 + incl]
+        at += 16 + incl
+        if len(f) < 14:
+            continue
+        et = struct.unpack('>H', f[12:14])[0]
+        if et == 0x8100 and len(f) >= 18:
+            vid = struct.unpack('>H', f[14:16])[0] & 0xfff
+            yield f[:6], f[6:12], et, vid, struct.unpack('>H', f[16:18])[0], f[18:]
+        else:
+            yield f[:6], f[6:12], et, None, et, f[14:]
+
+
+def main():
+    varsfile = OUT / 'ovmf-vars-vlan.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    if PCAP.exists():
+        PCAP.unlink()
+    args = [str(QEMU), '-machine', 'q35', '-m', '1024', '-smp', '2', '-cpu', 'Nehalem',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0',
+            '-device', 'virtio-net-pci,netdev=net0',
+            '-object', f'filter-dump,id=wire,netdev=net0,file={PCAP}',
+            '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
+            '-display', 'none', '-no-reboot']
+    log = open(OUT / 'vlan-serial.log', 'wb')
+    errors = open(OUT / 'vlan-qemu.log', 'wb')
+    process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    serial = None
+    seen = ''
+    results = []
+
+    def check(name, ok, detail=''):
+        results.append((name, ok))
+        print(f'vlan: {name:<58} {"ok" if ok else "FAILED"}', flush=True)
+        if not ok and detail:
+            print(detail[-2500:], flush=True)
+
+    try:
+        serial = connect(SERIAL)
+
+        def pump(seconds):
+            nonlocal seen
+            end = time.monotonic() + seconds
+            data = b''
+            while time.monotonic() < end:
+                try:
+                    b = serial.recv(65536)
+                    if not b:
+                        raise RuntimeError('serial closed')
+                    data += b
+                    log.write(b)
+                    log.flush()
+                except socket.timeout:
+                    pass
+            text = data.decode(errors='replace')
+            seen += text
+            return text
+
+        def wait_for(needle, seconds):
+            end = time.monotonic() + seconds
+            while time.monotonic() < end:
+                if needle in seen:
+                    return True
+                pump(.5)
+            return needle in seen
+
+        def command(cmd, seconds=3):
+            serial.sendall(cmd.encode() + b'\r')
+            data = pump(seconds)
+            print('>', cmd, '\n', data[-1200:], flush=True)
+            return data
+
+        if not wait_for('prism>', 60):
+            raise RuntimeError('no shell prompt:\n' + seen[-3000:])
+        # The leader acts 15 s after boot.
+        pump(12)
+        check('net define cameras vlan 125', 'VLAN 125 defined' in command('net define cameras vlan 125'))
+        check('net networks lists it', 'cameras' in command('net networks'))
+        check('net define refuses a reserved name', 'built in' in command('net define lan vlan 7'))
+
+        command('run vlan-a')
+        check('vlan-a refused without use network:cameras',
+              wait_for('workload vlan-a: not allowed', 30), seen)
+        check('the refusal is audited', 'network:cameras' in command('user audit 40 network', 4))
+        check('policy allow use network:cameras to svc:vlan-a',
+              'rule added' in command('policy allow use network:cameras to svc:vlan-a'))
+        check('vlan-a up on VLAN 125', wait_for('vlan-a: interface', 40) and '(vlan 125)' in seen, seen)
+        check('vlan-a listens', wait_for('vlan-probe a: listening', 20), seen)
+
+        command('policy allow use network:cameras to svc:vlan-b')
+        command('run vlan-b')
+        command('run vlan-c')
+        command('run vlan-probe n connect 10.0.2.50 10.0.2.51')
+        check('vlan-b reaches vlan-a on the VLAN', wait_for('vlan-probe b: 10.0.2.50 answered', 60), seen)
+        check('the node reaches vlan-c (untagged)', wait_for('vlan-probe n: 10.0.2.51 answered', 60), seen)
+        pump(10)
+        check('vlan-c (untagged) cannot reach vlan-a',
+              'vlan-probe c: 10.0.2.50 unreachable' in seen and 'vlan-probe c: 10.0.2.50 answered' not in seen, seen)
+        check('the node cannot reach vlan-a',
+              'vlan-probe n: 10.0.2.50 unreachable' in seen and 'vlan-probe n: 10.0.2.50 answered' not in seen, seen)
+        check('net shows the VLAN interface', 'vlan 125' in command('net'))
+        check('net undefine cameras', 'undefined' in command('net undefine cameras'))
+    finally:
+        if serial:
+            serial.close()
+        process.kill()
+        process.wait()
+        log.close()
+        errors.close()
+
+    a_ip = bytes([10, 0, 2, 50])
+    tagged = untagged = 0
+    for dst, src, et, vid, inner, payload in frames(PCAP):
+        # vlan-a's ARP (gratuitous or replies) says who has 10.0.2.50.
+        if inner == 0x0806 and payload[14:18] == a_ip:
+            if vid == 125:
+                tagged += 1
+            else:
+                untagged += 1
+    check(f'the wire carries vlan-a tagged VID 125 ({tagged} ARPs)', tagged > 0)
+    check(f'and never untagged ({untagged})', untagged == 0)
+    failed = [n for n, ok in results if not ok]
+    print(f'vlan: {len(results) - len(failed)}/{len(results)} passed', flush=True)
+    sys.exit(1 if failed else 0)
+
+
+if __name__ == '__main__':
+    main()

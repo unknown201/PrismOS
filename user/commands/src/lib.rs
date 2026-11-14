@@ -104,9 +104,27 @@ pub fn net_info(con: &Console) {
             if f.first() == Some(&"tcp") {
                 cprint!(con, "{line}\r\n");
             } else if f.len() >= 3 {
-                cprint!(con, "workload {:<12} mac {}  ipv4 {}\r\n", f[0], f[1], f[2]);
+                let vlan = f.iter().find_map(|w| w.strip_prefix("vlan=")).map(|v| alloc::format!("  vlan {v}")).unwrap_or_default();
+                cprint!(con, "workload {:<12} mac {}  ipv4 {}{vlan}\r\n", f[0], f[1], f[2]);
             }
         }
+    }
+}
+
+/// `net define <name> vlan <id>`, `net undefine <name>`, `net networks`: the machine's
+/// networks (procd, admins only; VLAN proposal V3).
+pub fn net_networks(con: &Console, line: &str) {
+    match ipc::Message::new(procd::NETWORKS).bytes(line.trim().as_bytes()).call(PROCD) {
+        Ok(r) => {
+            let mut b = [0u8; 900];
+            let n = r.bytes_at(0, &mut b);
+            for l in core::str::from_utf8(&b[..n]).unwrap_or("?").lines() {
+                cprint!(con, "{l}
+");
+            }
+        }
+        Err(e) => cprint!(con, "procd: {e:?}
+"),
     }
 }
 

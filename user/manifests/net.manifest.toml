@@ -1,4 +1,4 @@
 [program]
 name = "net"
 kind = "command"
-services = ["net"]
+services = ["net", "procd"]

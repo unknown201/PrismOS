@@ -1,0 +1,15 @@
+# VLAN test workload (tools/test_vlan.py). Explicitly started, never autostarted.
+[program]
+name = "vlan-c"
+kind = "service"
+singleton = true
+
+[[network]]
+name = "lan"
+address = "static 10.0.2.51/24"
+
+[[component]]
+name = "probe"
+binary = "vlan-probe"
+args = "c listen connect 10.0.2.50"
+services = ["net"]

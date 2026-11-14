@@ -1357,6 +1357,10 @@ pub mod procd {
     /// Request: bytes = workload name. Reply bytes: its placement history, one line per
     /// node it ran on (One-machine W4).
     pub const HISTORY: u64 = 16;
+    /// The machine's networks (VLAN proposal V3), admins only: bytes = `define <name> vlan
+    /// <id>`, `undefine <name>` or `networks`. Reply label 0: bytes = what happened (or the
+    /// list); label 1: bytes = error.
+    pub const NETWORKS: u64 = 17;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

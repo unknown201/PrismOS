@@ -19,6 +19,10 @@
 //! runs, and the interface announces itself from the node it lands on. The node running it
 //! writes the address to the row (`address`). `network = "shared:<other>"` uses the other
 //! workload's interface and runs on its node.
+//!
+//! A manifest may instead list several networks as `[[network]]` tables (VLAN proposal V3):
+//! one interface each, the first with the row's `mac`, the others with `mac.<network>`, a
+//! defined network's interface on its VLAN.
 
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
@@ -219,14 +223,19 @@ fn new_mac(name: &str) -> String {
     alloc::format!("02{:02x}{:02x}{:02x}{:02x}{:02x}", b[0], b[1], b[2], b[3], b[4])
 }
 
-/// A workload's network: the interface (`name;mac;mode` for procd) and the node it must run
-/// on (empty: anywhere). `Err` = not yet (the workload it shares a network with is not up).
-fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, String), String> {
-    let Ok(m) = crate::load_manifest(&r.program, &r.args) else { return Ok((None, String::new())) };
+/// A workload's networks: `(network, interface)` in order (the interface as
+/// `name;mac;mode` for procd) and the node it must run on (empty: anywhere). `Err` = not yet
+/// (the workload it shares a network with is not up, a network is not defined).
+fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Vec<(String, String)>, String), String> {
+    let Ok(m) = crate::load_manifest(&r.program, &r.args) else { return Ok((Vec::new(), String::new())) };
+    if !m.networks.is_empty() {
+        return networks_for(s, r, &m).map(|v| (v, String::new()));
+    }
     let network = m.network.trim();
     if network.is_empty() {
-        return Ok((None, String::new()));
+        return Ok((Vec::new(), String::new()));
     }
+    let lan = |spec: String| alloc::vec![(String::from(if network == "internal" { "internal" } else { "lan" }), spec)];
     if let Some(other) = network.strip_prefix("shared:") {
         let o = all.iter().find(|x| x.name == other).ok_or_else(|| alloc::format!("shares the network of {other}, which is not a workload"))?;
         let (node, _) = o.instance.clone().ok_or_else(|| alloc::format!("waits for {other}"))?;
@@ -235,7 +244,7 @@ fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, Str
             return Err(alloc::format!("waits for {other}"));
         }
         // Same MAC on the same node: netd shares the interface.
-        return Ok((Some(alloc::format!("{other};{mac};dhcp")), node));
+        return Ok((lan(alloc::format!("{other};{mac};dhcp")), node));
     }
     // The MAC (and so the DHCP lease and address) is the workload's for good: made once,
     // and the one a backup copy carried while the original's node was gone wins.
@@ -243,7 +252,35 @@ fn network_for(s: &Cluster, r: &Row, all: &[Row]) -> Result<(Option<String>, Str
     if attr(s, r.id, "mac") != mac {
         let _ = s.set_attr(r.id, "mac", mac.as_bytes());
     }
-    Ok((Some(alloc::format!("{};{mac};{network}", r.name)), String::new()))
+    Ok((lan(alloc::format!("{};{mac};{network}", r.name)), String::new()))
+}
+
+/// The interfaces of a workload with `[[network]]` tables: a MAC each, made once and kept
+/// (`mac` for the first network, `mac.<network>` for the others), a defined network's VLAN
+/// in the mode (`dhcp vlan 125`).
+fn networks_for(s: &Cluster, r: &Row, m: &crate::manifest::Manifest) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (i, n) in m.networks.iter().enumerate() {
+        if n.is_internal() {
+            // Its MAC and address follow from the principal.
+            out.push((n.name.clone(), alloc::format!("{};0;internal", r.name)));
+            continue;
+        }
+        let vid = crate::networks::vlan_of(&n.name)?;
+        let key = if i == 0 { String::from("mac") } else { alloc::format!("mac.{}", n.name) };
+        let kept = if i == 0 { r.mac.clone() } else { attr(s, r.id, &key) };
+        let mac = if kept.is_empty() { new_mac(&alloc::format!("{}.{}", r.name, n.name)) } else { kept };
+        if attr(s, r.id, &key) != mac {
+            let _ = s.set_attr(r.id, &key, mac.as_bytes());
+        }
+        let mut mode = n.address.unwrap_or(prism_netcfg::manifest::Address::Dhcp).spec();
+        if vid != 0 {
+            mode.push_str(&alloc::format!(" vlan {vid}"));
+        }
+        let ifname = if i == 0 { r.name.clone() } else { alloc::format!("{}.{}", r.name, n.name) };
+        out.push((n.name.clone(), alloc::format!("{ifname};{mac};{mode}")));
+    }
+    Ok(out)
 }
 
 /// When this leader last tried to start each workload (its own uptime). The pause between
@@ -366,7 +403,7 @@ pub fn reconcile() {
                 if last_try(&r.name).is_some_and(|t| now < t + backoff_ms(r.restarts)) {
                     continue;
                 }
-                let (vif, hint) = match network_for(&s, &r, &all) {
+                let (nets, hint) = match network_for(&s, &r, &all) {
                     Ok(v) => v,
                     Err(why) => {
                         dprintln!("procd: workload {}: {why}", r.name);
@@ -385,7 +422,7 @@ pub fn reconcile() {
                         crate::history::update(&r.name, n, |h| h.lost += 1);
                     }
                 }
-                match crate::run_workload(&r.program, &r.args, vif.as_deref(), &hint) {
+                match crate::run_workload(&r.program, &r.args, &nets, &hint) {
                     Ok((pid, node)) => {
                         set_started(&r.name, &node, pid);
                         crate::history::update(&r.name, &node, |h| h.runs += 1);

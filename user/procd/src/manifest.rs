@@ -1,5 +1,5 @@
 //! Application manifests (spec Section 3.7): the subset of TOML we need, parsed by hand.
-//! Supported: `[program]`, `[[component]]`, `key = "string"`, `key = ["a", "b"]`,
+//! Supported: `[program]`, `[[component]]`, `[[network]]`, `key = "string"`, `key = ["a", "b"]`,
 //! `key = true|false`, `key = 123`, `#` comments. Anything else is ignored.
 
 use alloc::string::String;
@@ -42,6 +42,9 @@ pub struct Manifest {
     /// Its own network (One-machine W2): `dhcp`, `static <ip>/<prefix> [via <gateway>]` or
     /// `shared:<workload>`; empty = none (it may only connect out, through the node).
     pub network: String,
+    /// Several networks (VLAN proposal V3): the `[[network]]` tables, in order (the first
+    /// keeps the row's `mac`). Not together with `network`.
+    pub networks: Vec<prism_netcfg::manifest::Network>,
     /// A workload that acts for the machine (`machine = true`: webd), not as a service
     /// principal of its own (gateway proposal G1).
     pub machine: bool,
@@ -63,6 +66,7 @@ impl Manifest {
             singleton: false,
             autostart: false,
             network: String::new(),
+            networks: Vec::new(),
             machine: false,
             reads: Vec::new(),
             writes: Vec::new(),
@@ -89,6 +93,7 @@ impl Manifest {
             singleton: false,
             autostart: false,
             network: String::new(),
+            networks: Vec::new(),
             machine: false,
             reads: Vec::new(),
             writes: Vec::new(),
@@ -99,6 +104,7 @@ impl Manifest {
             None,
             Program,
             Component,
+            Network,
             Other,
         }
         let mut section = Section::None;
@@ -123,6 +129,9 @@ impl Manifest {
                         services: Vec::new(),
                     });
                     Section::Component
+                } else if h.trim() == "network" {
+                    m.networks.push(prism_netcfg::manifest::Network::default());
+                    Section::Network
                 } else {
                     Section::Other
                 };
@@ -157,6 +166,10 @@ impl Manifest {
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },
+                Section::Network => {
+                    let n = m.networks.last_mut().unwrap();
+                    n.set(key, value).map_err(|e| alloc::format!("line {}: {e}", lineno + 1))?;
+                }
                 Section::Component => {
                     let c = m.components.last_mut().unwrap();
                     match key {
@@ -219,6 +232,12 @@ impl Manifest {
                 }
                 _ => {}
             }
+        }
+        if !m.networks.is_empty() {
+            if !m.network.trim().is_empty() {
+                return Err(String::from("`network =` and [[network]] tables together: use one form"));
+            }
+            prism_netcfg::manifest::finish(&mut m.networks)?;
         }
         if m.components.is_empty() {
             // A manifest without components describes a single program of that name.

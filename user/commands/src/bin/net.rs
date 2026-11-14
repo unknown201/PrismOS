@@ -11,7 +11,9 @@ prism_rt::entry!(main);
 
 fn main(_arg: u64) {
     let con = Console::new();
-    #[allow(unused_variables)]
     let a = prism_commands::args();
-    prism_commands::net_info(&con);
+    match a.split_whitespace().next() {
+        Some("define" | "undefine" | "networks") => prism_commands::net_networks(&con, a),
+        _ => prism_commands::net_info(&con),
+    }
 }

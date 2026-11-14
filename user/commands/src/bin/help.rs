@@ -12,7 +12,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   echo <text>     print text\r\n\
   uptime          seconds since boot\r\n\
   caps            this process's capabilities\r\n\
-  net             link, MAC and IPv4 address\r\n\
+  net             link, MAC and IPv4 address (net networks: VLANs)\r\n\
   nodes           cluster members, round trip, load and features\r\n\
   ping <node|ip>  measured round trip to a node\r\n\
   hostname <name> rename this node\r\n\

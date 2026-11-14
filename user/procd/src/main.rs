@@ -13,6 +13,7 @@ extern crate alloc;
 mod history;
 mod loader;
 mod manifest;
+mod networks;
 mod workload;
 
 use alloc::string::{String, ToString};
@@ -238,6 +239,8 @@ struct Proc {
     /// Its workload's network interface in netd (id, endpoint), brought down when it ends.
     vif: Option<(u64, CapSlot)>,
     internal_vif: Option<(u64, CapSlot)>,
+    /// Its workload's further networks (`vif+=`, VLAN proposal V3).
+    extra_vifs: Vec<(u64, CapSlot)>,
     /// The services it was started with (granted again where it moves).
     services: Vec<String>,
     /// Placement history sampling: (uptime ms, CPU ms) at the last sample.
@@ -509,12 +512,35 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             }
         }
     } else { None };
+    // Further networks (`vif+=`, VLAN proposal V3): an interface each. A native program
+    // holds its first network at ARG1 and the internal one at ARG7; Linux programs get them
+    // all (linuxd routes by destination).
+    let extra: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("vif+=")).collect();
+    let native_ok = extra.iter().all(|s| networks::is_internal(s)) && extra.len() <= 1 && internal_vif.is_none() && !services.iter().any(|s| s == "gpu");
+    let mut extra_vifs: Vec<(u64, CapSlot)> = Vec::new();
+    let mut failed = (!is_linux && !extra.is_empty() && !native_ok).then(|| String::from("a native program has one LAN network (and the internal one); more come later"));
+    for spec in extra {
+        if failed.is_some() {
+            break;
+        }
+        match vif_up(spec, auth::principal_of(badge)) {
+            Ok(v) => extra_vifs.push(v),
+            Err(e) => failed = Some(e),
+        }
+    }
+    if let Some(e) = failed {
+        for v in extra_vifs.into_iter().chain(vif).chain(internal_vif) {
+            vif_down(v);
+        }
+        if owned { let _ = cap::delete(con); }
+        return Err(e);
+    }
     let mut made = Vec::new();
     let res = if is_linux {
         spawn_linux(binary, &elf_bytes, args, con, priority, services, net, badge)
     } else {
         let mut grants = service_grants(services, con, net, pool, &mut made);
-        if let Some((_, c)) = internal_vif {
+        if let Some((_, c)) = internal_vif.or(extra_vifs.first().copied()) {
             grants.push(loader::Grant(c, slots::ARG7, Rights::SEND | Rights::GRANT));
         }
         loader::spawn(
@@ -541,6 +567,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         Err(e) => {
             if let Some(v) = vif { vif_down(v); }
             if let Some(v) = internal_vif { vif_down(v); }
+            for v in extra_vifs { vif_down(v); }
             return Err(e);
         }
     };
@@ -557,7 +584,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
         watchers: Vec::new(),
-        movable: movable && internal_vif.is_none(),
+        movable: movable && internal_vif.is_none() && extra_vifs.is_empty(),
         priority,
         console_ref: String::from(console_ref),
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
@@ -565,6 +592,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         quiet,
         vif,
         internal_vif,
+        extra_vifs,
         address: String::new(),
         services: services.to_vec(),
         sample: (0, 0),
@@ -796,9 +824,9 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
 
 /// The leader starts a workload: placed on the best node (no launching node), each
 /// component writing to the console of the node it lands on. Returns (first pid, node).
-/// `vif`: its network interface (`name;mac;mode`), `hint`: a node it must run on (empty:
-/// any).
-fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Result<(u64, String), String> {
+/// `nets`: its networks with their interfaces (`network`, `name;mac;mode`), `hint`: a node
+/// it must run on (empty: any).
+fn run_workload(program: &str, args: &str, nets: &[(String, String)], hint: &str) -> Result<(u64, String), String> {
     // A workload runs as its own service principal (gateway proposal G1): the store lets it
     // reach its own files and the tags it asks for, nothing else. One that acts for the
     // machine (`machine = true`: webd, the admin interface) runs as `system`.
@@ -825,10 +853,21 @@ fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Res
         }
         r.word(0)
     };
+    // Each network must be granted to its principal (`use network:<name>`; authd: `lan` and
+    // `internal` open by default, defined networks closed). The machine's own workloads
+    // skip this, as they skip service grants. A refusal is in the audit trail.
+    if badge != 0 {
+        for (name, _) in nets {
+            prism_rt::auth::check(AUTHD, badge, "use", &prism_netcfg::defs::object(name)).map_err(|e| {
+                alloc::format!("not allowed: {e} (an admin grants it: `policy allow use network:{name} to svc:{}`)", m.name)
+            })?;
+        }
+    }
     // An internal interface takes connections only from the services its manifest accepts
     // (their principals, made if they have not run yet).
-    let vif = match vif {
-        Some(v) if v.rsplit(';').next().is_some_and(|mode| mode.trim() == "internal") && !m.accept.is_empty() => {
+    let mut vifs: Vec<String> = Vec::new();
+    for (i, (_, v)) in nets.iter().enumerate() {
+        let v = if v.rsplit(';').next().is_some_and(|mode| mode.trim() == "internal") && !m.accept.is_empty() {
             let mut ids = Vec::new();
             for a in &m.accept {
                 let r = ipc::Message::new(auth::SERVICE).bytes(a.as_bytes()).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
@@ -837,11 +876,21 @@ fn run_workload(program: &str, args: &str, vif: Option<&str>, hint: &str) -> Res
                 }
                 ids.push(alloc::format!("{}", auth::principal_of(r.word(0))));
             }
-            Some(alloc::format!("{v} accept={}", ids.join(",")))
-        }
-        other => other.map(String::from),
-    };
-    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, vif.as_deref(), badge)
+            alloc::format!("{v} accept={}", ids.join(","))
+        } else {
+            v.clone()
+        };
+        // The first interface as always (`vif=`, it moves with the workload); the others
+        // (`vif+=`) keep the workload where it starts.
+        vifs.push(alloc::format!("{}={v}", if i == 0 { "vif" } else { "vif+" }));
+    }
+    if !m.networks.is_empty() {
+        // The names in order, the listen network starred (linuxd's network table).
+        let listen = prism_netcfg::manifest::listen_index(&m.networks);
+        let names: Vec<String> = m.networks.iter().enumerate().map(|(i, n)| if Some(i) == listen { alloc::format!("{}*", n.name) } else { n.name.clone() }).collect();
+        vifs.push(alloc::format!("networks={}", names.join("+")));
+    }
+    run(program, args, "", if hint.is_empty() { "*" } else { hint }, None, true, &vifs, badge)
 }
 
 // --- networks (One-machine W2) ----------------------------------------------------------------
@@ -926,9 +975,11 @@ fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64, principal: u32) -> R
             (net::VIF_INTERNAL, principal as u64, 0, 0, alloc::format!("{name}\0{accept}"))
         }
         None => {
+            // A defined network's VLAN (`dhcp vlan 125`), netd's mode bits 16..27.
+            let (mode, vid) = networks::split_vlan(mode)?;
             let (kind, ip, prefix, gw) = parse_network_mode(mode)?;
             let (ip, prefix, gw) = if kind == net::VIF_DHCP { at } else { (ip, prefix, gw) };
-            (kind, ip, prefix, gw, String::from(name))
+            (kind | (vid as u64) << net::VIF_VLAN_SHIFT, ip, prefix, gw, String::from(name))
         }
     };
     let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind | flags).word(ip).word(prefix).word(gw).bytes(label.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
@@ -950,6 +1001,7 @@ fn vif_down((id, c): (u64, CapSlot)) {
 /// A process ended or left: its interface goes (netd keeps it while others share it).
 fn release_vif(p: &mut Proc) {
     if let Some(v) = p.internal_vif.take() { vif_down(v); }
+    for v in p.extra_vifs.drain(..) { vif_down(v); }
     if let Some(v) = p.vif.take() {
         vif_down(v);
     }
@@ -1000,10 +1052,11 @@ fn reconcile_soon() {
 
 /// `run`: load the manifest, place every component, start them. Returns (first pid, node).
 /// `own_console`: each component writes to its own node's console (workloads).
-/// `vif`: a workload's network interface (`name;mac;mode`), given to every component that
-/// uses the network (`net`, or a Linux program).
+/// `vifs`: a workload's network interfaces (`vif=name;mac;mode`, then `vif+=...` and
+/// `networks=...` for several), given to every component that uses the network (`net`, or
+/// a Linux program).
 #[allow(clippy::too_many_arguments)]
-fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool, vif: Option<&str>, badge: u64) -> Result<(u64, String), String> {
+fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option<CapSlot>, own_console: bool, vifs: &[String], badge: u64) -> Result<(u64, String), String> {
     let manifest = load_manifest(program, args)?;
     let nodes = cluster_nodes();
     let my_node = TABLE.lock().node.clone();
@@ -1029,10 +1082,8 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         // May they run it, and which services may it have? (Every component, before any
         // starts: refused means nothing runs.)
         let mut services = gate(badge, &manifest.name, &c.services)?;
-        if let Some(v) = vif
-            && services.iter().any(|s| s == "net" || s == "linux")
-        {
-            services.push(alloc::format!("vif={v}"));
+        if !vifs.is_empty() && services.iter().any(|s| s == "net" || s == "linux") {
+            services.extend(vifs.iter().cloned());
         }
         let pid = if node == my_node {
             // Each local component gets its own copy of a handed-over console.
@@ -1160,7 +1211,7 @@ fn serve(ep: CapSlot) -> ! {
                         })
                     })
                 } else {
-                    run(&program, &args, &console_ref, &hint, console, false, None, badge)
+                    run(&program, &args, &console_ref, &hint, console, false, &[], badge)
                 };
                 if let Some(c) = console {
                     let _ = cap::delete(c);
@@ -1208,6 +1259,15 @@ fn serve(ep: CapSlot) -> ! {
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
                 let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
                 match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::NETWORKS => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let line = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                // Before the reply is built: the store calls use this IPC buffer.
+                match networks::request(caller, &line) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -1555,6 +1615,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             quiet: false,
             vif,
             internal_vif: None,
+            extra_vifs: Vec::new(),
             address: String::new(),
             services: tr.services.clone(),
             sample: (0, 0),
@@ -1621,7 +1682,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
     let (cap, label, reason, console_ref, priority, movable, history, my_node, services, vif) = {
         let t = TABLE.lock();
         let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
-        if p.internal_vif.is_some() { return Err("dual-network workloads restart on failover; live migration is not supported".into()); }
+        if p.internal_vif.is_some() || !p.extra_vifs.is_empty() { return Err("dual-network workloads restart on failover; live migration is not supported".into()); }
         (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone(), p.services.clone(), p.vif)
     };
     // The meta travels in one proxied request: keep the newest history.

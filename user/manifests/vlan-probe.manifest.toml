@@ -1,0 +1,5 @@
+# VLAN test probe (tools/test_vlan.py): `run vlan-probe <tag> connect <ip>...` tries from
+# the node's own address. Never autostarted.
+[program]
+name = "vlan-probe"
+services = ["net"]

@@ -11,6 +11,12 @@ path = "src/main.rs"
 test = false
 bench = false
 
+[[bin]]
+name = "vlan-probe"
+path = "src/vlan_probe.rs"
+test = false
+bench = false
+
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true

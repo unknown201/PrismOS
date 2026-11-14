@@ -14,7 +14,8 @@
 //! - **Policy** is one node tagged `policy`: lines `allow|deny <verb> <what> to <who>,...`.
 //!   Open by default: a verb and thing no rule mentions is allowed, except the services
 //!   that reach hardware or the machine itself (`service:gpu`, `service:gpu-buffer`, `service:svc`,
-//!   `service:ramdisk`, `service:endpoint`, `service:login`), which need a rule. `admin`
+//!   `service:ramdisk`, `service:endpoint`, `service:login`) and the networks an admin
+//!   defined (`network:<name>` but `network:lan` and `network:internal`), which need a rule. `admin`
 //!   needs the `role:admin` tag; admins are never limited.
 //! - The **audit trail** is one node per node tagged `audit audit:<node> append`: a line per
 //!   login, run, service grant, admin action and refusal (the store's refusals of people
@@ -68,6 +69,12 @@ const FABRIC: CapSlot = slots::ARG2;
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
 const CLOSED: [&str; 6] = ["service:gpu", "service:gpu-buffer", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
+
+/// Whether `what` needs a rule: the CLOSED services, and every network an admin defined (a
+/// VLAN is a security boundary); the LAN and the internal network are open like today.
+fn closed(what: &str) -> bool {
+    CLOSED.contains(&what) || (what.starts_with("network:") && what != "network:lan" && what != "network:internal")
+}
 /// Wrong tokens tolerated per name before a pause.
 const FAIL_LIMIT: u32 = 5;
 const FAIL_PAUSE_MS: u64 = 30_000;
@@ -691,7 +698,7 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
     if about.iter().any(|r| r.allow && r.who.iter().any(|w| covers(w, &tags))) {
         return Ok(name);
     }
-    if about.is_empty() && !CLOSED.contains(&what) {
+    if about.is_empty() && !closed(what) {
         return Ok(name);
     }
     Err(alloc::format!("{name}: no rule allows {verb} {what}"))
