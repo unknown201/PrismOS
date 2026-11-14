@@ -22,6 +22,20 @@ const PIE_BIAS: u64 = 0x4000_0000;
 // and of the stack and mmap area at the top.
 const INTERP_BIAS: u64 = 0x0040_0000_0000;
 
+impl Prepared<'_> {
+    /// Frames an exec of this image takes at once (pages): an image without a shared
+    /// backing (a root file system's) is copied whole into fresh memory, as is the
+    /// interpreter; a backed one maps its file pages shared and takes its bss lazily.
+    /// execve checks the pool for these before it lets go of the old address space.
+    pub fn frames_needed(&self, backed: bool) -> u64 {
+        let span = |i: &Image<'_>| {
+            let lo = i.segments.iter().map(|s| s.vaddr).min().unwrap_or(0) & !0xfff;
+            i.end.saturating_sub(lo).div_ceil(4096)
+        };
+        (if backed { 0 } else { span(&self.image) }) + self.interpreter.as_ref().map_or(0, span)
+    }
+}
+
 /// Validate both images before execve discards the old address space.
 pub struct Prepared<'a> {
     image: Image<'a>,

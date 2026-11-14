@@ -31,6 +31,8 @@ const CLONE_CHILD_CLEARTID: u64 = 0x20_0000;
 const CLONE_CHILD_SETTID: u64 = 0x100_0000;
 
 const WNOHANG: u64 = 1;
+/// Free pages an exec leaves beyond its image (its stack, page tables, the first faults).
+const EXEC_SPARE_PAGES: u64 = 8192;
 const E2BIG: i64 = 7;
 const ENOEXEC: i64 = 8;
 
@@ -709,6 +711,17 @@ fn exec_with(t: &mut Task, ti: usize, regs: &mut Regs, path: String, argv: Vec<S
     let elf = prism_elf::linux::Image::parse(&image).map_err(|_| ENOEXEC)?;
     let interpreter = elf.interpreter.map(|path| read_file(t, path)).transpose()?;
     let prepared = loader::Prepared::new(&image, interpreter.as_deref().map(|v| v.as_slice())).map_err(|_| ENOEXEC)?;
+    // The new image's frames must be there before the old address space goes: past that
+    // point a failure kills the program (a camera's ffmpeg restarted by Frigate's watchdog
+    // died that way when memory ran short, and the camera stayed at 0 fps). With too
+    // little free the caller gets ENOMEM and can try again.
+    let need = prepared.frames_needed(backing.is_some());
+    if let Ok(free) = prism_rt::mem::pool_remaining()
+        && free < need + EXEC_SPARE_PAGES
+    {
+        dprintln!("linuxd: {}: execve {path}: {need} pages needed, {free} free: ENOMEM", t.name);
+        return Err(ENOMEM);
+    }
     // Other threads must be gone. Parked ones can be killed here; a running one cannot yet.
     if t.threads.iter().enumerate().any(|(i, th)| i != ti && th.wait.is_none()) {
         return Err(EBUSY);

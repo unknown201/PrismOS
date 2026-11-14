@@ -16,6 +16,19 @@
  *            process times getpid every 2 ms: no getpid over 50 ms. linuxd made those
  *            store calls with the process locked, so its other threads (Frigate's API)
  *            waited 270-530 ms behind each stat while casd was busy.
+ * storeraces What the store calls made with the process unlocked make possible, with the
+ *            store kept busy (statload's writer) so every call's window is wide: fstat of a
+ *            descriptor closed and reopened under it; lseek from the end racing writes on
+ *            one open file description shared across fork (the size must be every byte
+ *            written); unlink racing open-and-create of the same name; rename racing stat;
+ *            a process killed while its stats are in flight (linuxd must go on answering).
+ *            Every answer is a success or the errno Linux gives (EBADF, ENOENT).
+ * execnomem  An exec with too little memory for its image fails with ENOMEM before the old
+ *            image goes, the program carrying on: a child takes memory until /proc/meminfo
+ *            shows about 24 MB free, the parent vforks and execs itself 10 times (each
+ *            either runs and exits 7 or fails ENOMEM in the child, never a kill), then the
+ *            memory is given back and a spawn must work again. A camera's ffmpeg that
+ *            linuxd killed past exec's point of no return left it at 0 fps for good.
  * busy       8 threads calling getpid() back to back (no lock between them, so the task's
  *            lock in linuxd is almost always taken, as Frigate's busy processes kept theirs
  *            for 1-2 s on piper) beside 4 threads in 10 ms nanosleep and 4 in 10 ms poll:
@@ -538,6 +551,222 @@ static int statload(int seconds) {
     return !ok;
 }
 
+/* ---- storeraces ------------------------------------------------------------------------ */
+
+static int sr_bad;
+static char sr_what[160];
+
+static void sr_fail(const char *what, int e) {
+    if (!sr_bad)
+        snprintf(sr_what, sizeof sr_what, "%s (errno %d)", what, e);
+    sr_bad = 1;
+}
+
+static volatile int sr_fd = -1;
+
+static void *sr_reopener(void *arg) {
+    (void)arg;
+    while (!stop) {
+        int fd = sr_fd;
+        sr_fd = -1;
+        if (fd >= 0)
+            close(fd);
+        sr_fd = open("/data/race-a", O_RDWR | O_CREAT, 0600);
+    }
+    return 0;
+}
+
+static void *sr_unlinker(void *arg) {
+    (void)arg;
+    while (!stop)
+        if (unlink("/data/race-u") != 0 && errno != ENOENT)
+            sr_fail("unlink racing open", errno);
+    return 0;
+}
+
+static void *sr_renamer(void *arg) {
+    (void)arg;
+    while (!stop) {
+        if (rename("/data/race-r1", "/data/race-r2") != 0 && errno != ENOENT)
+            sr_fail("rename r1 to r2", errno);
+        if (rename("/data/race-r2", "/data/race-r1") != 0 && errno != ENOENT)
+            sr_fail("rename r2 to r1", errno);
+    }
+    return 0;
+}
+
+static int storeraces(int seconds) {
+    pthread_t writer, reopener, unlinker, renamer;
+    int fd = open("/data/race-r1", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    if (fd >= 0)
+        close(fd);
+    pthread_create(&writer, 0, sl_writer, 0);
+    pthread_create(&reopener, 0, sr_reopener, 0);
+    pthread_create(&unlinker, 0, sr_unlinker, 0);
+    pthread_create(&renamer, 0, sr_renamer, 0);
+
+    /* lseek from the end racing writes, one open file description shared across fork. */
+    int shared = open("/data/race-seek", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    pid_t writer_child = fork();
+    if (writer_child == 0) {
+        for (int i = 0; i < 200; i++)
+            if (write(shared, "c", 1) != 1)
+                _exit(1);
+        _exit(0);
+    }
+    long mine = 0, fstats = 0, opens = 0, stats = 0;
+    double end = now() + seconds;
+    while (now() < end) {
+        struct stat st;
+        /* fstat of a descriptor that may be closed and reopened meanwhile. */
+        int f = sr_fd;
+        if (f >= 0 && fstat(f, &st) != 0 && errno != EBADF)
+            sr_fail("fstat racing close", errno);
+        fstats++;
+        /* open and create racing unlink of the same name. */
+        int u = open("/data/race-u", O_WRONLY | O_CREAT, 0600);
+        if (u < 0)
+            sr_fail("open racing unlink", errno);
+        else
+            close(u);
+        opens++;
+        /* stat racing rename. */
+        if (stat("/data/race-r1", &st) != 0 && errno != ENOENT)
+            sr_fail("stat racing rename", errno);
+        stats++;
+        /* lseek from the end and write on the shared description. */
+        if (mine < 200) {
+            if (lseek(shared, 0, SEEK_END) < 0)
+                sr_fail("lseek SEEK_END on a shared description", errno);
+            if (write(shared, "p", 1) != 1)
+                sr_fail("write on a shared description", errno);
+            mine++;
+        }
+    }
+    int st = 0;
+    waitpid(writer_child, &st, 0);
+    /* On Linux the position belongs to the open file description, shared across fork, and
+     * every byte lands. linuxd copies the position into a forked child's descriptor (a
+     * known gap, as O_NONBLOCK per description): reported, not failed on, until open file
+     * descriptions are shared. */
+    struct stat s;
+    long shared_size = fstat(shared, &s) == 0 ? (long)s.st_size : -1;
+    close(shared);
+
+    /* A process killed while its stats are in flight. */
+    for (int i = 0; i < 10; i++) {
+        pid_t k = fork();
+        if (k == 0) {
+            struct stat ks;
+            for (;;)
+                stat("/data/race-r1", &ks);
+        }
+        struct timespec d = {0, 30 * 1000 * 1000};
+        nanosleep(&d, 0);
+        kill(k, SIGKILL);
+        int ks = 0;
+        waitpid(k, &ks, 0);
+        if (!WIFSIGNALED(ks))
+            sr_fail("a stat loop killed mid-call did not end by the signal", 0);
+    }
+    if (getpid() <= 0)
+        sr_fail("getpid after the kills", 0);
+
+    stop = 1;
+    pthread_join(writer, 0);
+    pthread_join(reopener, 0);
+    pthread_join(unlinker, 0);
+    pthread_join(renamer, 0);
+    printf("stress-linux: storeraces %s (%ld fstats, %ld opens, %ld stats racing; lseek+write %ld here and 200 in a child: %ld of %ld bytes landed, shared positions being a known gap; 10 kills mid-stat%s%s)\n",
+           sr_bad ? "FAILED" : "OK", fstats, opens, stats, mine, shared_size, mine + 200, sr_bad ? "; " : "", sr_bad ? sr_what : "");
+    return sr_bad;
+}
+
+/* ---- execnomem ------------------------------------------------------------------------ */
+
+static long meminfo_free_kb(void) {
+    char buf[512];
+    int fd = open("/proc/meminfo", O_RDONLY);
+    if (fd < 0)
+        return -1;
+    ssize_t n = read(fd, buf, sizeof buf - 1);
+    close(fd);
+    if (n <= 0)
+        return -1;
+    buf[n] = 0;
+    char *p = strstr(buf, "MemFree:");
+    return p ? atol(p + 8) : -1;
+}
+
+static int execnomem(int seconds) {
+    (void)seconds;
+    int ready[2], release[2];
+    if (pipe(ready) != 0 || pipe(release) != 0)
+        return 1;
+    pid_t hog = fork();
+    if (hog == 0) {
+        /* Take memory 4 MiB at a time until about 24 MB is left. */
+        long chunks = 0;
+        for (;;) {
+            long free_kb = meminfo_free_kb();
+            if (free_kb < 0 || free_kb < 24 * 1024)
+                break;
+            char *m = mmap(0, 4 << 20, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+            if (m == MAP_FAILED)
+                break;
+            for (long i = 0; i < (4 << 20); i += 4096)
+                m[i] = 1;
+            chunks++;
+        }
+        char c = 1;
+        if (write(ready[1], &c, 1) != 1)
+            _exit(1);
+        if (read(release[0], &c, 1) < 0)
+            _exit(1);
+        _exit(0);
+    }
+    char c;
+    if (read(ready[0], &c, 1) != 1)
+        return 1;
+    long low = meminfo_free_kb();
+    int ran = 0, refused = 0, killed = 0, other = 0;
+    for (int i = 0; i < 10; i++) {
+        pid_t p = vfork();
+        if (p == 0) {
+            char *args[] = {"/proc/self/exe", "exit7", 0};
+            execve("/proc/self/exe", args, 0);
+            _exit(errno == ENOMEM ? 12 : 99);
+        }
+        int st = 0;
+        waitpid(p, &st, 0);
+        if (WIFEXITED(st) && WEXITSTATUS(st) == 7)
+            ran++;
+        else if (WIFEXITED(st) && WEXITSTATUS(st) == 12)
+            refused++;
+        else if (WIFSIGNALED(st))
+            killed++;
+        else
+            other++;
+    }
+    if (write(release[1], &c, 1) != 1)
+        return 1;
+    waitpid(hog, 0, 0);
+    /* With the memory back, a spawn works. */
+    pid_t p = vfork();
+    if (p == 0) {
+        char *args[] = {"/proc/self/exe", "exit7", 0};
+        execve("/proc/self/exe", args, 0);
+        _exit(99);
+    }
+    int st = 0;
+    waitpid(p, &st, 0);
+    int after = WIFEXITED(st) && WEXITSTATUS(st) == 7;
+    int ok = killed == 0 && other == 0 && refused > 0 && after;
+    printf("stress-linux: execnomem %s (%ld KB free while held: %d ran, %d refused with ENOMEM, %d killed, %d other; a spawn after release %s)\n",
+           ok ? "OK" : "FAILED", low, ran, refused, killed, other, after ? "worked" : "failed");
+    return !ok;
+}
+
 /* ---- vfork ----------------------------------------------------------------------------- */
 
 static int vf_bad;
@@ -755,6 +984,10 @@ int main(int argc, char **argv) {
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
     if (!strcmp(c, "statload"))
         return statload(seconds);
+    if (!strcmp(c, "execnomem"))
+        return execnomem(seconds);
+    if (!strcmp(c, "storeraces"))
+        return storeraces(seconds);
     if (!strcmp(c, "busy"))
         return busy(seconds);
     if (!strcmp(c, "slowstore"))

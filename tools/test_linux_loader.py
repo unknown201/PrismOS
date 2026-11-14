@@ -39,7 +39,7 @@ STRESS_CASES = [
     ('exitbusy', 20, {}),
 ]
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
-STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10), ('statload', 20)]
+STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10), ('statload', 20), ('execnomem', 10), ('storeraces', 20)]
 LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')
 
 

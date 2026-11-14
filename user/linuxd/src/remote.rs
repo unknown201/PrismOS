@@ -461,7 +461,13 @@ fn reap_orphan(ino: u64) -> Result<(), i64> {
     let Some(owner) = ORPHANS.lock().get(&ino).copied() else { return Ok(()) };
     let store = store_of(owner);
     match store.stat(ino) {
-        Ok(stat) if stat.aliases.is_empty() && stat.has("linux") => { store.delete(ino).map_err(errno)?; }
+        // Gone between the stat and the delete (another descriptor's last close, or an
+        // unlink, reaped it first: store calls run with the process unlocked): done.
+        Ok(stat) if stat.aliases.is_empty() && stat.has("linux") => match store.delete(ino) {
+            Ok(_) => {}
+            Err(error) if error.not_found() => {}
+            Err(error) => return Err(errno(error)),
+        },
         Ok(_) => {}
         Err(error) if error.not_found() => {}
         Err(error) => return Err(errno(error)),
