@@ -479,6 +479,7 @@ fn run_deferred() {
             let Some(cell) = read_state().cell(kpid) else { continue };
             let Some(mut t) = cell.try_lock() else {
                 for &key in &keys {
+                    wake::trace(kpid, key, b'B');
                     cell.post_wake(key);
                 }
                 let back: Vec<(u64, u64)> = keys.iter().map(|&key| (kpid, key)).collect();
@@ -498,7 +499,9 @@ fn run_deferred() {
             let keys = (!keys.contains(&wake::KEY_ANY)).then_some(keys);
             let mut next = u64::MAX;
             let started = sys::now_us();
+            recheck_by().store(b'W', Ordering::Relaxed);
             recheck_keys(&mut t, sys::now_us(), &mut next, keys.as_deref(), false);
+            recheck_by().store(b'E', Ordering::Relaxed);
             after_settle(&cell, &mut t);
             t.attend_us += sys::now_us().saturating_sub(started);
             if next != u64::MAX {
@@ -667,7 +670,9 @@ fn after_settle(cell: &TaskCell, t: &mut Task) {
     if !posted.is_empty() {
         let mut next = u64::MAX;
         let keys = (!posted.contains(&wake::KEY_ANY)).then_some(posted);
+        let was = recheck_by().swap(b'M', Ordering::Relaxed);
         recheck_keys(t, sys::now_us(), &mut next, keys.as_deref(), false);
+        recheck_by().store(was, Ordering::Relaxed);
         if next != u64::MAX {
             wake::note_deadline(t.kpid, next);
         }
@@ -1186,11 +1191,31 @@ fn wait_deadline(w: &Wait) -> Option<u64> {
 /// the full pass made.
 static LAST_PASS: spin::Mutex<alloc::collections::BTreeMap<u64, (u64, Vec<u64>)>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
 
+/// Who runs the re-checks that follow (trace): b'W' the waker, b'E' the event thread,
+/// b'M' a holder draining the mailbox, b'A' a call's own kicks.
+static RECHECK_BY: [core::sync::atomic::AtomicU8; 256] = [const { core::sync::atomic::AtomicU8::new(b'E') }; 256];
+
+fn recheck_by() -> &'static core::sync::atomic::AtomicU8 {
+    &RECHECK_BY[(prism_rt::thread_block().thread_index as usize).min(255)]
+}
+
 /// The kicks the event thread's current full pass carries for the task it attends.
 static PASS_KICKED: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
 
 fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
+    {
+        let who = if full { b'F' } else { recheck_by().load(Ordering::Relaxed) as u8 };
+        match keys {
+            Some(k) if !k.is_empty() => {
+                for &key in k {
+                    wake::trace(t.kpid, key, who);
+                }
+            }
+            Some(_) => wake::trace(t.kpid, 0, who),
+            None => wake::trace(t.kpid, wake::KEY_ANY, who),
+        }
+    }
     if !full {
         LAST_PASS.lock().insert(t.kpid, (sys::now_us(), keys.map_or_else(|| alloc::vec![wake::KEY_ANY], |k| k.to_vec())));
     }
@@ -1233,7 +1258,8 @@ fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, fu
                 if who.len() < 6 {
                     let reg: Vec<&str> = reg.iter().map(|r| r.as_deref().unwrap_or("gone")).collect();
                     let last = LAST_PASS.lock().get(&t.kpid).map(|(at, keys)| alloc::format!("{} ms ago for {:x?}", now.saturating_sub(*at) / 1000, keys)).unwrap_or_else(|| String::from("never"));
-                    who.push(alloc::format!("{} pid {} (task {}) {} keys {:x?} {:?} parked {} ms, last targeted re-check {last}", t.name.rsplit('/').next().unwrap_or(""), t.pid, t.kpid, linux::name(t.threads[ti].regs.nr()), k, reg, now.saturating_sub(t.threads[ti].parked_at) / 1000));
+                    let trail = if reg.iter().any(|r| r.starts_with("unlisted")) { wake::trace_of(t.kpid, 3000) } else { String::new() };
+                    who.push(alloc::format!("{} pid {} (task {}) {} keys {:x?} {:?} parked {} ms, last targeted re-check {last}; trace{trail}", t.name.rsplit('/').next().unwrap_or(""), t.pid, t.kpid, linux::name(t.threads[ti].regs.nr()), k, reg, now.saturating_sub(t.threads[ti].parked_at) / 1000));
                 }
             }
             t.threads[ti].wait = None;

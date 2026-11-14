@@ -176,11 +176,42 @@ pub fn kick_task(kpid: u64) {
 }
 
 /// Object `key` changed and task `kpid` may wait on it.
+/// The last few thousand wake-up events (diagnostics for a wake-up only the full pass made):
+/// (uptime us, task, key or keys' first, what: see `trace`).
+static TRACE: Mutex<([(u64, u64, u64, u8); 4096], usize)> = Mutex::new(([(0, 0, 0, 0); 4096], 0));
+
+/// Record a wake-up event: b'S' kick to itself, b'D' kick deferred to the waker, b'P' kick to
+/// the event thread, b'W' re-check by the waker, b'E' by the event thread, b'M' from the
+/// mailbox, b'B' task busy (mailbox and event thread), b'Q' busy for the event thread
+/// (requeued for anything), b'F' a full pass.
+pub fn trace(kpid: u64, key: u64, what: u8) {
+    let mut t = TRACE.lock();
+    let i = t.1 % 4096;
+    t.0[i] = (prism_rt::sys::uptime_us(), kpid, key, what);
+    t.1 += 1;
+}
+
+/// The traced events of task `kpid` in the last `ms` milliseconds, oldest first.
+pub fn trace_of(kpid: u64, ms: u64) -> alloc::string::String {
+    let now = prism_rt::sys::uptime_us();
+    let t = TRACE.lock();
+    let mut out = alloc::string::String::new();
+    let n = t.1.min(4096);
+    for j in 0..n {
+        let (at, k, key, what) = t.0[(t.1 - n + j) % 4096];
+        if k == kpid && now.saturating_sub(at) <= ms * 1000 {
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" -{}ms {}{:x}", now.saturating_sub(at) / 1000, what as char, key));
+        }
+    }
+    out
+}
+
 pub fn kick_task_key(kpid: u64, key: u64) {
     if kpid == 0 {
         return;
     }
     if kpid == current() {
+        trace(kpid, key, b'S');
         STATS[0].fetch_add(1, Ordering::Relaxed);
         let mut k = SELF_KICK[me()].lock();
         if !k.contains(&key) {
@@ -198,6 +229,7 @@ pub fn kick_task_key(kpid: u64, key: u64) {
     // (`run_deferred`): through the event thread they waited up to 2.2 s for it on busy CPUs
     // (the frame-pipe stress case; the Reolink sockets unread for 10-73 s).
     if SERVING[me()].load(Ordering::Relaxed) {
+        trace(kpid, key, b'D');
         STATS[3].fetch_add(1, Ordering::Relaxed);
         let _ = DEFER_SINCE[me()].compare_exchange(0, prism_rt::sys::uptime_us(), Ordering::Relaxed, Ordering::Relaxed);
         let mut d = DEFERRED[me()].lock();
@@ -206,6 +238,7 @@ pub fn kick_task_key(kpid: u64, key: u64) {
         }
         return;
     }
+    trace(kpid, key, b'P');
     STATS[1].fetch_add(1, Ordering::Relaxed);
     {
         let mut p = PENDING.lock();
@@ -365,6 +398,9 @@ pub fn pending_deadlines() -> Vec<(u64, u64)> {
 /// Tasks the event thread could not attend (their cells were busy): back on the list,
 /// to be tried again on its next wake.
 pub fn requeue(kpids: &[u64]) {
+    for &k in kpids {
+        trace(k, KEY_ANY, b'Q');
+    }
     let mut p = PENDING.lock();
     for &k in kpids {
         if !p.contains(&(k, KEY_ANY)) {
