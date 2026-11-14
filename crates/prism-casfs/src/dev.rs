@@ -68,6 +68,15 @@ impl BlockDev for Timed {
         s.write_us += now_us() - t;
         r
     }
+    fn write_many(&mut self, writes: &[(u64, &[u8])]) -> Result<()> {
+        let t = now_us();
+        let r = self.inner.write_many(writes);
+        let mut s = self.stats.borrow_mut();
+        s.writes += writes.len() as u64;
+        s.write_blocks += writes.iter().map(|(_, b)| (b.len() / BLOCK) as u64).sum::<u64>();
+        s.write_us += now_us() - t;
+        r
+    }
     fn flush(&mut self) -> Result<()> {
         let t = now_us();
         let r = self.inner.flush();
@@ -82,6 +91,15 @@ pub trait BlockDev {
     fn blocks(&self) -> u64;
     fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<()>;
     fn write(&mut self, block: u64, buf: &[u8]) -> Result<()>;
+    /// Several writes that do not overlap, in any order on the device (a device that can
+    /// keep several requests in flight makes them at once): done when it returns, durable
+    /// only after a `flush`.
+    fn write_many(&mut self, writes: &[(u64, &[u8])]) -> Result<()> {
+        for (block, buf) in writes {
+            self.write(*block, buf)?;
+        }
+        Ok(())
+    }
     /// Everything written before this call is durable when it returns.
     fn flush(&mut self) -> Result<()>;
 }
@@ -196,6 +214,15 @@ impl BlockDev for CrashDev {
         let n = self.budget.take((buf.len() / BLOCK) as u64) as usize;
         if n > 0 {
             self.inner.write(block, &buf[..n * BLOCK])?;
+        }
+        Ok(())
+    }
+
+    /// A batch completes in reverse order (a device with several requests in flight keeps
+    /// no order), so a cut of power can leave any later write done and an earlier one not.
+    fn write_many(&mut self, writes: &[(u64, &[u8])]) -> Result<()> {
+        for (block, buf) in writes.iter().rev() {
+            self.write(*block, buf)?;
         }
         Ok(())
     }

@@ -866,6 +866,14 @@ pub mod blk {
     pub const STAGE: u64 = 8;
     /// Init only: persist the staged OS and configured store to the physical target.
     pub const INSTALL: u64 = 9;
+    /// Several writes in one request, made by the device at once (as many as its queue
+    /// takes): data[0] = partition, data[1] = n (at most MAX_VEC), then for each a pair
+    /// data[2 + 2i] = lba, data[3 + 2i] = sectors << 32 | sector offset into the frame;
+    /// cap[0] = a Frame holding them (physically contiguous, at most MAX_FRAME_SECTORS). The
+    /// writes must not overlap; their order on the device is not kept (a FLUSH after them
+    /// is the barrier). Reply 0 when all are done; blkd drops its copy of the cap.
+    pub const WRITE_VEC: u64 = 10;
+    pub const MAX_VEC: usize = 59;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;

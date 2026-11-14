@@ -729,10 +729,11 @@ impl Pool {
         let generation = self.sb.generation + 1;
         let slot = (generation % 2) as usize;
         let l = self.sb.layout;
-        for i in self.tree.alloc.changed_since(self.region_gen[slot]) {
-            let b = self.tree.alloc.block_bytes(i, &freed);
-            self.tree.dev.write(l.bitmap[slot] + i as u64, &b)?;
-        }
+        let blocks: Vec<(u64, Vec<u8>)> = self.tree.alloc.changed_since(self.region_gen[slot]).into_iter()
+            .map(|i| (l.bitmap[slot] + i as u64, self.tree.alloc.block_bytes(i, &freed)))
+            .collect();
+        let writes: Vec<(u64, &[u8])> = blocks.iter().map(|(b, d)| (*b, d.as_slice())).collect();
+        self.tree.dev.write_many(&writes)?;
         let t3 = clock();
         self.data.dev.flush()?;
         let t4 = clock();

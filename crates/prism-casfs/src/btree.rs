@@ -449,6 +449,9 @@ impl Tree {
         let mut out: Vec<(u64, Vec<u8>)> = Vec::new();
         let page = self.write_node(root, &mut out)?;
         out.sort_by_key(|(p, _)| *p);
+        // Runs of consecutive pages as one write each, all runs as one batch (the device
+        // makes them at once; the commit's flush comes after them all).
+        let mut runs: Vec<(u64, Vec<u8>)> = Vec::new();
         let mut i = 0;
         while i < out.len() {
             let mut j = i + 1;
@@ -459,9 +462,11 @@ impl Tree {
             for (_, b) in &out[i..j] {
                 buf.extend_from_slice(b);
             }
-            self.dev.write(out[i].0, &buf)?;
+            runs.push((out[i].0, buf));
             i = j;
         }
+        let writes: Vec<(u64, &[u8])> = runs.iter().map(|(p, b)| (*p, b.as_slice())).collect();
+        self.dev.write_many(&writes)?;
         self.dirty.clear();
         self.root = Some(Child::Page(page));
         Ok(page)

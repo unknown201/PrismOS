@@ -37,6 +37,10 @@ const MAX_SECTORS: usize = blk::MAX_FRAME_SECTORS;
 /// (0 write, 1 read, 2 flush) and size (up to 4 KiB, 64 KiB, 256 KiB, larger): count, total
 /// and longest microseconds. Printed and reset every 30 s.
 static mut STATS: [[(u64, u64, u64); 4]; 3] = [[(0, 0, 0); 4]; 3];
+/// WRITE_VEC requests and the writes they carried (for the 30 s line).
+static VEC_STATS: (core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64) = (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0));
+/// Requests of one WRITE_VEC on the queue at once (each takes three descriptors).
+const VEC_SLOTS: usize = 21;
 static mut STATS_SINCE: u64 = 0;
 
 fn note(kind: usize, bytes: usize, us: u64) {
@@ -75,7 +79,9 @@ fn report_stats() {
             }
         }
         *s = [[(0, 0, 0); 4]; 3];
-        dprintln!("blkd: device in 30 s (one request in flight): {line}");
+        let vecs = VEC_STATS.0.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let vec_writes = VEC_STATS.1.swap(0, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("blkd: device in 30 s ({vecs} vectored requests carrying {vec_writes} writes; the rest one at a time): {line}");
     }
 }
 
@@ -90,6 +96,8 @@ struct Disk {
     staged: Option<BTreeMap<u64, Box<[u8; 4096]>>>,
     /// The device offers VIRTIO_BLK_F_FLUSH.
     flush: bool,
+    /// Headers and statuses of the requests of a WRITE_VEC (32 bytes each).
+    slots: Option<DmaBuf>,
     meta_start: u64,
     meta_sectors: u64,
     esp_start: u64,
@@ -158,6 +166,88 @@ impl Disk {
                     return Ok(());
                 }
             }
+        }
+    }
+
+    /// Several writes from one physically contiguous frame (`blk::WRITE_VEC`), all on the
+    /// queue at once: `writes` are (lba, sectors, byte offset). Each request has its own
+    /// header and status in `slots`; the data goes straight from the frame (no copy).
+    /// Returns when every write has completed.
+    fn write_vec(&mut self, frame_pa: u64, writes: &[(u64, usize, usize)], mapped: &[u8]) -> Result<(), String> {
+        if self.staged.is_some() {
+            for &(lba, sectors, off) in writes {
+                let mut piece = mapped[off..off + sectors * SECTOR].to_vec();
+                self.io(true, lba, &mut piece)?;
+            }
+            return Ok(());
+        }
+        let q = self.q.as_mut().ok_or("no target disk")?;
+        let t = self.t.as_ref().ok_or("no target disk")?;
+        let slots = self.slots.as_ref().ok_or("no request slots")?;
+        for &(lba, sectors, _) in writes {
+            if sectors == 0 || lba + sectors as u64 > self.capacity {
+                return Err(String::from("beyond capacity"));
+            }
+        }
+        let started = prism_rt::sys::uptime_us();
+        // Each request: header (16 bytes) and status (1) in its slot of 32 bytes.
+        let mut pending: alloc::vec::Vec<(u16, usize)> = alloc::vec::Vec::new();
+        let mut next = 0;
+        let mut failed: Option<String> = None;
+        let area = slots.as_slice();
+        while next < writes.len() || !pending.is_empty() {
+            // Put on the queue what it takes.
+            while next < writes.len() {
+                let (lba, sectors, off) = writes[next];
+                let slot = next % VEC_SLOTS;
+                if pending.iter().any(|&(_, s)| s % VEC_SLOTS == slot) {
+                    break;
+                }
+                let h = &mut area[slot * 32..slot * 32 + 32];
+                h[0..4].copy_from_slice(&REQ_OUT.to_le_bytes());
+                h[4..8].fill(0);
+                h[8..16].copy_from_slice(&lba.to_le_bytes());
+                h[16] = 0xFF;
+                let base = slots.pa + (slot * 32) as u64;
+                let chain = [
+                    Buf { pa: base, len: 16, device_writes: false },
+                    Buf { pa: frame_pa + off as u64, len: (sectors * SECTOR) as u32, device_writes: false },
+                    Buf { pa: base + 16, len: 1, device_writes: true },
+                ];
+                match q.submit(&chain) {
+                    Some(head) => {
+                        pending.push((head, next));
+                        next += 1;
+                    }
+                    None => break,
+                }
+            }
+            q.kick();
+            if pending.is_empty() {
+                if next < writes.len() {
+                    return Err(String::from("queue full"));
+                }
+                break;
+            }
+            let _ = ipc::wait(self.ntf);
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
+            while let Some((h, _)) = q.pop_used() {
+                if let Some(i) = pending.iter().position(|&(head, _)| head == h) {
+                    let (_, w) = pending.remove(i);
+                    let status = area[(w % VEC_SLOTS) * 32 + 16];
+                    if status != 0 && failed.is_none() {
+                        failed = Some(alloc::format!("device status {status}"));
+                    }
+                }
+            }
+        }
+        let bytes: usize = writes.iter().map(|w| w.1 * SECTOR).sum();
+        note(0, bytes, prism_rt::sys::uptime_us() - started);
+        VEC_STATS.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        VEC_STATS.1.fetch_add(writes.len() as u64, core::sync::atomic::Ordering::Relaxed);
+        match failed {
+            Some(e) => Err(e),
+            None => Ok(()),
         }
     }
 
@@ -314,7 +404,9 @@ fn main(_arg: u64) {
         offered & 1 << 9 != 0, offered & 1 << 11 != 0, offered & 1 << 12 != 0, offered & 1 << 2 != 0, offered & 1 << 6 != 0, q.size);
     t.driver_ok();
     let req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer");
+    let slots = DmaBuf::new(1).expect("request slots");
     let mut disk = Disk {
+        slots: Some(slots),
         t: Some(t),
         q: Some(q),
         req: Some(req),
@@ -335,7 +427,7 @@ fn main(_arg: u64) {
 }
 
 fn serve_none(ep: CapSlot) -> ! {
-    let mut disk = Disk { t:None, q:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
+    let mut disk = Disk { slots: None, t:None, q:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
         meta_start:0, meta_sectors:0, esp_start:0, esp_sectors:0, data_start:0, data_sectors:0 };
     serve(&mut disk, ep);
 }
@@ -440,6 +532,57 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         }
                     }
                     None => Err(String::from("no frame")),
+                };
+                if let Some(frame) = frame {
+                    let _ = cap::delete(frame);
+                }
+                match r {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            blk::WRITE_VEC if !blk::allows(msg.badge(), msg.word(0)) => {
+                if let Some(&frame) = msg.caps().first() {
+                    let _ = cap::delete(frame);
+                }
+                ipc::Message::new(1).bytes(b"partition not granted")
+            }
+            blk::WRITE_VEC => {
+                let (start, len) = disk.partition(msg.word(0));
+                let n = (msg.word(1) as usize).min(blk::MAX_VEC);
+                let frame = msg.caps().first().copied();
+                let mut writes: alloc::vec::Vec<(u64, usize, usize)> = alloc::vec::Vec::with_capacity(n);
+                for i in 0..n {
+                    let (lba, packed) = (msg.word(2 + 2 * i), msg.word(3 + 2 * i));
+                    writes.push((lba, (packed >> 32) as usize, (packed & 0xFFFF_FFFF) as usize * SECTOR));
+                }
+                let r = match frame {
+                    None => Err(String::from("no frame")),
+                    Some(frame) => match mem::frame_info(frame) {
+                        Ok((pa, pages)) => {
+                            let bytes = (pages * 4096) as usize;
+                            if len == 0 || writes.iter().any(|&(lba, sectors, off)| sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba + sectors as u64 > len || off + sectors * SECTOR > bytes) {
+                                Err(String::from("out of range"))
+                            } else {
+                                for w in writes.iter_mut() {
+                                    w.0 += start;
+                                }
+                                // Mapped only for the staged RAM disk's copy; the device reads the
+                                // frame by its physical address.
+                                match mem::map_frame(frame, pages, Rights::READ) {
+                                    Ok(va) => {
+                                        // SAFETY: pages pages mapped at va until unmapped below.
+                                        let mapped = unsafe { core::slice::from_raw_parts(va as *const u8, bytes) };
+                                        let r = disk.write_vec(pa, &writes, mapped);
+                                        let _ = mem::unmap_from(0, va, pages);
+                                        r
+                                    }
+                                    Err(_) => Err(String::from("map frame")),
+                                }
+                            }
+                        }
+                        Err(_) => Err(String::from("not a frame")),
+                    },
                 };
                 if let Some(frame) = frame {
                     let _ = cap::delete(frame);
