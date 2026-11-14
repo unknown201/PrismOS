@@ -14,6 +14,51 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(0x10_0000);
+/// What a memory mount's objects hold (their backing, in bytes) against its limit, per
+/// (owner, namespace).
+#[derive(Debug)]
+pub struct Usage {
+    used: AtomicU64,
+    limit: AtomicU64,
+}
+static USAGE: Mutex<Vec<(u32, String, Arc<Usage>)>> = Mutex::new(Vec::new());
+
+impl Usage {
+    fn charge(&self, bytes: u64) -> Result<(), i64> {
+        let limit = self.limit.load(Ordering::Relaxed);
+        self.used
+            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |u| u.checked_add(bytes).filter(|&n| n <= limit))
+            .map(|_| ())
+            .map_err(|_| ENOSPC)
+    }
+    fn refund(&self, bytes: u64) {
+        self.used.fetch_sub(bytes, Ordering::AcqRel);
+    }
+}
+
+/// Sets the limit of a memory namespace (`name` is any name in it); a mount's `size=`.
+pub fn set_limit(owner: u32, name: &str, limit: u64) {
+    if let Some(u) = usage_of(owner, name) {
+        u.limit.store(limit, Ordering::Relaxed);
+    }
+}
+
+/// Bytes a memory namespace holds against its limit: (used, limit).
+pub fn usage(owner: u32, name: &str) -> Option<(u64, u64)> {
+    usage_of(owner, name).map(|u| (u.used.load(Ordering::Relaxed), u.limit.load(Ordering::Relaxed)))
+}
+
+fn usage_of(owner: u32, name: &str) -> Option<Arc<Usage>> {
+    let (ns, _) = name.strip_prefix('\u{1}')?.split_once(':')?;
+    let mut all = USAGE.lock();
+    if let Some((_, _, u)) = all.iter().find(|(o, n, _)| *o == owner && n == ns) {
+        return Some(u.clone());
+    }
+    let u = Arc::new(Usage { used: AtomicU64::new(0), limit: AtomicU64::new(u64::MAX) });
+    all.push((owner, String::from(ns), u.clone()));
+    Some(u)
+}
+
 /// Bytes written with write(2) to shared memory (memory mounts: Frigate's /tmp/cache), for
 /// linuxd's 30 s store line.
 pub static WRITTEN: AtomicU64 = AtomicU64::new(0);
@@ -32,7 +77,17 @@ pub struct Object {
     pub mode: u32,
     /// A directory of a memory mount.
     pub dir: bool,
+    /// A memory mount's object: its namespace's account.
+    usage: Option<Arc<Usage>>,
     data: Mutex<Data>,
+}
+
+impl Drop for Object {
+    fn drop(&mut self) {
+        if let Some(u) = &self.usage {
+            u.refund(self.data.lock().capacity);
+        }
+    }
 }
 
 /// A memory mount's name (`\u{1}<ns>:<path>`) in a directory below the mount's own: that
@@ -54,11 +109,12 @@ fn check_parent(names: &[(u32, String, Arc<Object>)], owner: u32, name: &str) ->
     }
 }
 
-fn new_object(mode: u32, dir: bool) -> Arc<Object> {
+fn new_object(owner: u32, name: &str, mode: u32, dir: bool) -> Arc<Object> {
     Arc::new(Object {
         ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
         mode: mode & 0o777,
         dir,
+        usage: usage_of(owner, name),
         data: Mutex::new(Data { len: 0, capacity: 0, extents: Vec::new() }),
     })
 }
@@ -95,7 +151,7 @@ pub fn open(owner: u32, name: &str, flags: u32, mode: u32) -> Result<Arc<Object>
         return Err(ENOENT);
     }
     check_parent(&names, owner, name)?;
-    let object = new_object(mode, false);
+    let object = new_object(owner, name, mode, false);
     names.push((owner, String::from(name), object.clone()));
     Ok(object)
 }
@@ -107,7 +163,7 @@ pub fn mkdir(owner: u32, name: &str, mode: u32) -> Result<(), i64> {
         return Err(EEXIST);
     }
     check_parent(&names, owner, name)?;
-    names.push((owner, String::from(name), new_object(mode, true)));
+    names.push((owner, String::from(name), new_object(owner, name, mode, true)));
     Ok(())
 }
 
@@ -214,14 +270,25 @@ pub fn has_names(owner: u32) -> bool {
 }
 
 impl Data {
-    fn resize(&mut self, len: u64) -> Result<(), i64> {
+    fn resize(&mut self, len: u64, usage: Option<&Usage>) -> Result<(), i64> {
         if len < self.len && self.extents.iter().any(|(_, f)| f.mapped()) {
             // SIGBUS and revoking pages in every process are not implemented.
             return Err(EBUSY);
         }
         let capacity = len.checked_add(4095).ok_or(ENOMEM)? & !4095;
         if capacity > self.capacity {
-            let extent = SharedFrame::new(capacity - self.capacity)?;
+            if let Some(u) = usage {
+                u.charge(capacity - self.capacity)?;
+            }
+            let extent = match SharedFrame::new(capacity - self.capacity) {
+                Ok(e) => e,
+                Err(e) => {
+                    if let Some(u) = usage {
+                        u.refund(capacity - self.capacity);
+                    }
+                    return Err(e);
+                }
+            };
             self.extents.push((self.capacity, extent));
             self.capacity = capacity;
         }
@@ -241,13 +308,28 @@ impl Data {
     /// Room for `end` bytes at least, for a file that grows by writes: the backing grows
     /// by its size so far (up to 4 MiB a step), not a page per append (a recording written
     /// 32 KiB at a time would otherwise be hundreds of extents, each a mapping of its own).
-    fn reserve(&mut self, end: u64) -> Result<(), i64> {
+    fn reserve(&mut self, end: u64, usage: Option<&Usage>) -> Result<(), i64> {
         if end <= self.capacity {
             return Ok(());
         }
         let need = end.checked_add(4095).ok_or(ENOMEM)? & !4095;
-        let step = (need - self.capacity).max(self.capacity.min(4 << 20));
-        let extent = SharedFrame::new(step)?;
+        let mut step = (need - self.capacity).max(self.capacity.min(4 << 20));
+        if let Some(u) = usage {
+            // The doubling step when it fits, else just what the write needs.
+            if u.charge(step).is_err() {
+                step = need - self.capacity;
+                u.charge(step)?;
+            }
+        }
+        let extent = match SharedFrame::new(step) {
+            Ok(e) => e,
+            Err(e) => {
+                if let Some(u) = usage {
+                    u.refund(step);
+                }
+                return Err(e);
+            }
+        };
         self.extents.push((self.capacity, extent));
         self.capacity += step;
         Ok(())
@@ -281,7 +363,7 @@ impl Object {
         if self.dir { S_IFDIR | self.mode } else { S_IFREG | self.mode }
     }
     pub fn resize(&self, len: u64) -> Result<(), i64> {
-        self.data.lock().resize(len)
+        self.data.lock().resize(len, self.usage.as_deref())
     }
     pub fn read(&self, offset: u64, out: &mut [u8]) -> usize {
         self.data.lock().read(offset, out)
@@ -295,8 +377,8 @@ impl Object {
         let end = offset.checked_add(bytes.len() as u64).ok_or(EINVAL)?;
         WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if end > d.len {
-            d.reserve(end)?;
-            d.resize(end)?;
+            d.reserve(end, self.usage.as_deref())?;
+            d.resize(end, self.usage.as_deref())?;
         }
         for (at, f) in &d.extents {
             let from = offset.max(*at);

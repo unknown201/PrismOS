@@ -292,11 +292,25 @@ pub fn descriptor_path(owner: u64, ino: u64, mounts: &[(String, String)]) -> Opt
 /// casd's cleaner gives it back before writes need it (by space pressure). Counted as used,
 /// Frigate saw 2.6 GiB free where 5.6 GiB was, and its storage maintainer, which deletes
 /// recordings when less than about an hour's worth is free, would have deleted early.
+/// statfs of a store mount: the pool's size and free space, within the caller's quota when
+/// it has one (total = the quota, free = what is left of it). Frigate's storage maintainer
+/// deletes its oldest recordings by what statfs says; with the pool's numbers alone it
+/// wrote on into EDQUOT (soak 99).
 pub fn filesystem_bytes() -> Result<(u64, u64), i64> {
     let info = s().info().map_err(errno)?;
     let total = info[4].saturating_mul(info[5]);
     let free = info[4].saturating_sub(info[3]).saturating_mul(info[5]).saturating_add(info[15]);
-    Ok((total, free.min(total)))
+    let (total, free) = (total, free.min(total));
+    let [used, quota, ..] = s().local.usage().map_err(errno)?;
+    Ok(within_quota(total, free, used, quota))
+}
+
+/// (total, free) of the pool limited by a byte quota (u64::MAX: none).
+pub fn within_quota(total: u64, free: u64, used: u64, quota: u64) -> (u64, u64) {
+    if quota == u64::MAX {
+        return (total, free);
+    }
+    (quota.min(total), free.min(quota.saturating_sub(used)))
 }
 
 fn parent(path: &str) -> &str {

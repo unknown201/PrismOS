@@ -132,6 +132,10 @@ pub struct SharedFrame {
     pub len: u64,
 }
 
+/// Bytes of shared memory alive (SharedFrame backings: /dev/shm, memory mounts, MAP_SHARED
+/// anonymous memory): /proc/meminfo's Shmem.
+pub static SHARED_BYTES: AtomicU64 = AtomicU64::new(0);
+
 impl SharedFrame {
     pub fn new(len: u64) -> Result<Self, i64> {
         let len = len.checked_add(PAGE_SIZE - 1).ok_or(ENOMEM)? & !(PAGE_SIZE - 1);
@@ -143,6 +147,7 @@ impl SharedFrame {
         mem::map_into(0, frame.0, va, Rights::RW, 0, len / PAGE_SIZE).map_err(|_| ENOMEM)?;
         // SAFETY: the newly allocated extent is mapped writable for its whole length.
         unsafe { core::ptr::write_bytes(va as *mut u8, 0, len as usize); }
+        SHARED_BYTES.fetch_add(len, Ordering::Relaxed);
         Ok(Self { frame, va, len })
     }
 
@@ -169,7 +174,11 @@ impl SharedFrame {
 }
 
 impl Drop for SharedFrame {
-    fn drop(&mut self) { site(S_WINDOW_DROP); let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE); }
+    fn drop(&mut self) {
+        site(S_WINDOW_DROP);
+        SHARED_BYTES.fetch_sub(self.len, Ordering::Relaxed);
+        let _ = mem::unmap_from(0, self.va, self.len / PAGE_SIZE);
+    }
 }
 
 pub struct Mm {

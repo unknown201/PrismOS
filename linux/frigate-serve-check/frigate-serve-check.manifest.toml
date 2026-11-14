@@ -12,5 +12,5 @@ name = "frigate-serve-check"
 binary = "frigate-check"
 rootfs = "frigate-check-rootfs.tar"
 args = "-B /app-probe.py serve"
-mounts = ["/config=/var/frigate-serve-check/config tags=frigate-serve-check", "/media/frigate=/var/frigate-serve-check/media tags=frigate-serve-check", "/tmp/cache=memory:cache"]
+mounts = ["/config=/var/frigate-serve-check/config tags=frigate-serve-check", "/media/frigate=/var/frigate-serve-check/media tags=frigate-serve-check", "/tmp/cache=memory:cache size=1G"]
 movable = false

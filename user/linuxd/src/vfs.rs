@@ -43,6 +43,10 @@ pub struct Vfs {
     pub mounts: Vec<(String, String)>,
     /// Tags given to files Linux programs create under a store target (`tags=` option).
     pub mount_tags: Vec<(String, Vec<String>)>,
+    /// Memory mounts' size limits in bytes: (namespace, limit), from `size=` (Docker's tmpfs
+    /// option; default MEMORY_DEFAULT_LIMIT). Past it a write fails with ENOSPC, so a
+    /// program that stops emptying its cache cannot take the machine's memory.
+    pub memory_limits: Vec<(String, u64)>,
 }
 
 pub const ROOT: usize = 0;
@@ -65,6 +69,25 @@ static IMAGES: spin::Mutex<Vec<(Arc<Bytes>, Arc<crate::mm::SharedFrame>)>> = spi
 /// tmpfs for Frigate's /tmp/cache. On the store, every recorded segment was written there,
 /// read back by the recording maintainer and written again under /media.
 pub const MEMORY_PREFIX: &str = "memory:";
+/// A memory mount's limit when the manifest gives no `size=`.
+pub const MEMORY_DEFAULT_LIMIT: u64 = 512 << 20;
+
+/// `size=` of a memory mount: bytes, or with a K, M or G suffix (powers of 1024).
+pub fn parse_size(s: &str) -> Option<u64> {
+    let (n, unit) = match s.char_indices().find(|(_, c)| !c.is_ascii_digit()) {
+        Some((i, _)) => (&s[..i], &s[i..]),
+        None => (s, ""),
+    };
+    let n: u64 = n.parse().ok()?;
+    let shift = match unit.trim_end_matches(['b', 'B', 'i']) {
+        "" => 0,
+        "k" | "K" => 10,
+        "m" | "M" => 20,
+        "g" | "G" => 30,
+        _ => return None,
+    };
+    n.checked_mul(1 << shift)
+}
 
 impl Vfs {
     /// The shared-memory name of `abs` (a normalized absolute path) when it is below a
@@ -91,6 +114,12 @@ impl Vfs {
         self.mounts.iter()
             .find(|(_, f)| f.strip_prefix(MEMORY_PREFIX) == Some(ns))
             .map(|(l, _)| if rest.is_empty() { l.clone() } else { alloc::format!("{l}/{rest}") })
+    }
+
+    /// The size limit of the memory namespace a name `memory_name` made belongs to.
+    pub fn memory_limit(&self, name: &str) -> u64 {
+        let ns = name.strip_prefix('\u{1}').and_then(|r| r.split_once(':')).map(|(ns, _)| ns).unwrap_or("");
+        self.memory_limits.iter().find(|(n, _)| n == ns).map(|(_, l)| *l).unwrap_or(MEMORY_DEFAULT_LIMIT)
     }
 
     /// The namespace of the memory mount at directory `abs`, if it is one.
@@ -216,6 +245,7 @@ impl Vfs {
     /// there.
     pub fn with_mounts(mounts: &[(String, String)]) -> Vfs {
         let mut tags = Vec::new();
+        let mut memory_limits = Vec::new();
         // Only what the manifest maps: a Linux program sees nothing of the machine's store
         // unless it declares a mount (`mounts = [...]`).
         let mounts: Vec<(String, String)> = if mounts.is_empty() {
@@ -227,6 +257,10 @@ impl Vfs {
                     let mut words = f.split_whitespace();
                     let raw = words.next().unwrap_or("");
                     let target = if raw.starts_with(crate::share::PREFIX) || raw.starts_with(MEMORY_PREFIX) { String::from(raw.trim_end_matches('/')) } else { alloc::format!("/{}", raw.trim_matches('/')) };
+                    if let Some(ns) = target.strip_prefix(MEMORY_PREFIX) {
+                        let size = f.split_whitespace().find_map(|w| w.strip_prefix("size=")).and_then(parse_size);
+                        memory_limits.push((String::from(ns), size.unwrap_or(MEMORY_DEFAULT_LIMIT)));
+                    }
                     for w in words {
                         if let Some(t) = w.strip_prefix("tags=") {
                             tags.push((target.clone(), t.split('+').filter(|t| !t.is_empty()).map(String::from).collect()));
@@ -236,7 +270,7 @@ impl Vfs {
                 })
                 .collect()
         };
-        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts, mount_tags: tags };
+        let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts, mount_tags: tags, memory_limits };
         for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
             let _ = v.mkdir_p(d);
         }

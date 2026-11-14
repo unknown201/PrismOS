@@ -11,4 +11,4 @@ rootfs = "python-probe-rootfs.tar"
 movable = false
 trace = false
 # The stress case memcache: /tmp/cache in shared memory, as Frigate's (linuxd memory mount).
-mounts = ["/tmp/cache=memory:cache"]
+mounts = ["/tmp/cache=memory:cache size=128M"]
