@@ -1381,7 +1381,10 @@ impl Server<'_> {
                 // is left, the next tick comes soon.
                 let mut ahead_left = false;
                 match self.pool.materialize_ahead(AHEAD_BUDGET) {
-                    Ok(_) => ahead_left = self.pool.has_dirty_data(),
+                    Ok(n) => {
+                        AHEAD_BYTES.fetch_add(n, core::sync::atomic::Ordering::Relaxed);
+                        ahead_left = self.pool.has_dirty_data();
+                    }
                     Err(e) => dprintln!("casd: materializing ahead: {e}"),
                 }
                 // Idle: nothing waiting to commit and no client request for a while, so
@@ -1515,7 +1518,9 @@ static WORK: spin::Mutex<([(u64, u64, u64); 64], u64, u64)> = spin::Mutex::new((
 const CLEAN_QUIET_MS: u64 = 2000;
 /// Written data chunked ahead of a commit per tick (bytes), and the tick's interval while
 /// some is left (ms; docs/proposals/2026-11-13-linuxd-waiting-core.md 5.2).
-const AHEAD_BUDGET: u64 = 4 << 20;
+const AHEAD_BUDGET: u64 = 1 << 20;
+/// Bytes materialized ahead since the last work line (the 30 s summary).
+static AHEAD_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const AHEAD_TICK_MS: u64 = 30;
 /// When casd last served a request other than its own tick (ms, `now_ms`).
 static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1540,7 +1545,8 @@ fn work_done(label: u64, us: u64) {
         }
         let c: [u64; 4] = core::array::from_fn(|i| prism_rt::mem::CALLS[i].swap(0, core::sync::atomic::Ordering::Relaxed));
         let slabs = prism_rt::mem::heap::small_slabs();
-        dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps; {} KiB of small-block slabs): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2], slabs.iter().sum::<usize>() * 64);
+        let ahead = AHEAD_BYTES.swap(0, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps; {} KiB of small-block slabs; {} KiB chunked ahead of commits): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2], slabs.iter().sum::<usize>() * 64, ahead >> 10);
         *w = ([(0, 0, 0); 64], 0, now);
     }
 }

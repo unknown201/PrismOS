@@ -110,7 +110,7 @@ pub fn allow(nr: u64) {
     // stat, fstat, lstat, lseek, access, rename, mkdir, unlink, statfs, fstatfs, mkdirat,
     // newfstatat, unlinkat, renameat, faccessat, renameat2, statx, faccessat2 too.
     ALLOW[me()].store(matches!(nr, SYS_READ | SYS_WRITE | SYS_PREAD64 | SYS_PWRITE64 | SYS_WRITEV | SYS_OPEN | SYS_OPENAT | SYS_FSYNC | SYS_FDATASYNC
-        | 4 | 5 | 6 | 8 | 21 | 82 | 83 | 87 | 137 | 138 | 258 | 262 | 263 | 264 | 269 | 316 | 332 | 439), Ordering::Relaxed);
+        | 4 | 5 | 6 | 8 | 21 | 82 | 83 | 87 | 137 | 138 | 217 | 258 | 262 | 263 | 264 | 269 | 316 | 332 | 439), Ordering::Relaxed);
 }
 
 pub fn disallow() {

@@ -716,9 +716,12 @@ fn exec_with(t: &mut Task, ti: usize, regs: &mut Regs, path: String, argv: Vec<S
     // died that way when memory ran short, and the camera stayed at 0 fps). With too
     // little free the caller gets ENOMEM and can try again.
     let need = prepared.frames_needed(backing.is_some());
-    if let Ok(free) = prism_rt::mem::pool_remaining()
-        && free < need + EXEC_SPARE_PAGES
-    {
+    // The smaller of linuxd's budget and the machine's free frames: the budget can show
+    // room the machine no longer has (soak 90: 65,706 pages in the budget, the copy failed
+    // at 36,164).
+    let budget = prism_rt::mem::pool_remaining().unwrap_or(u64::MAX);
+    let free = budget.min(prism_rt::sys::mem_stats().0);
+    if free < need + EXEC_SPARE_PAGES {
         dprintln!("linuxd: {}: execve {path}: {need} pages needed, {free} free: ENOMEM", t.name);
         return Err(ENOMEM);
     }

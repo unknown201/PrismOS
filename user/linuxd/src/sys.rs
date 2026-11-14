@@ -1768,7 +1768,31 @@ fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
 
 fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     let f = t.fd(fd)?;
-    let mut pos = f.pos as usize;
+    // A store folder's listing is the store's work: made with the task unlocked, the
+    // entries then written under the lock again (Frigate's API and recording maintainer
+    // list recording folders; each call held the process 220 ms on average with casd
+    // busy, soak 90). The position moves only if the descriptor still names that folder
+    // and nothing moved it meanwhile.
+    if let FdKind::RemoteDir(p) = &f.kind
+        && crate::storeop::may_defer()
+    {
+        let (path, before) = (p.clone(), f.pos);
+        return Err(crate::storeop::defer_unlocked(move || remote::readdir(&path).map(|l| (path, l)), move |t, r| answer(r.and_then(|(path, listing)| {
+            let mut v = alloc::vec![(String::from("."), DT_DIR, 0x1_0000), (String::from(".."), DT_DIR, 1)];
+            for (k, (is_dir, _, name)) in listing.into_iter().enumerate() {
+                v.push((name, if is_dir { DT_DIR } else { DT_REG }, 0x2_0000 + k as u64));
+            }
+            let (written, pos) = write_dirents(t, buf, len, &v, before as usize)?;
+            if let Ok(f) = t.fd_mut(fd)
+                && matches!(&f.kind, FdKind::RemoteDir(q) if *q == path)
+                && f.pos == before
+            {
+                f.pos = pos as u64;
+            }
+            Ok(written as i64)
+        }))));
+    }
+    let pos = f.pos as usize;
     // "." and ".." first, then the children.
     let entries: Vec<(String, u8, u64)> = match &f.kind {
         FdKind::Dir(dir) => {
@@ -1793,6 +1817,14 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         }
         _ => return Err(ENOTDIR),
     };
+    let (written, pos) = write_dirents(t, buf, len, &entries, pos)?;
+    t.fd_mut(fd)?.pos = pos as u64;
+    Ok(written as i64)
+}
+
+/// struct linux_dirent64 records of `entries` from `pos` on, as many as fit in `len` bytes
+/// at `buf`: (bytes written, the position after them).
+fn write_dirents(t: &mut Task, buf: u64, len: u64, entries: &[(String, u8, u64)], mut pos: usize) -> Result<(usize, usize), i64> {
     let out = t.mm.output_slice(buf, len)?;
     let mut written = 0usize;
     while pos < entries.len() {
@@ -1814,8 +1846,7 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         written += reclen;
         pos += 1;
     }
-    t.fd_mut(fd)?.pos = pos as u64;
-    Ok(written as i64)
+    Ok((written, pos))
 }
 
 static FILE_LOCKS: spin::Mutex<crate::file_locks::Table> = spin::Mutex::new(crate::file_locks::Table::new());
