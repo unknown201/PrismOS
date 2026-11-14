@@ -14,7 +14,10 @@ fn frigate_is_an_explicit_service_workload_with_private_persistent_mounts() {
     assert!(!m.autostart);
     assert!(!m.machine); // run_workload obtains auth::SERVICE, rather than the machine badge
     assert!(m.reads.is_empty() && m.writes.is_empty());
-    assert_eq!(m.components.len(), 1);
+    // Frigate (Linux) and the native recorder beside it (idle unless PRISM_RECORDER=1).
+    assert_eq!(m.components.len(), 2);
+    assert_eq!(m.components[1].name, "recorderd");
+    assert!(!m.components[1].movable);
     let c = &m.components[0];
     assert!(!c.movable);
     // A GPU node is preferred, not required: until the Linux NVIDIA interfaces qualify,
