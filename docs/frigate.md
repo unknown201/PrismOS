@@ -842,3 +842,19 @@ Open items:
 - A native service's failed allocation aborts it ("memory allocation of N bytes failed"):
   a Linux program with 8,000 mappings and 40 forked copies of them exhausted the 1 GiB
   test VM and linuxd stopped with it.
+
+## Open items (2026-11-14)
+
+- **Two machines sharing a pool key join silently.** VM 136, built from VM 135's
+  instructions with the same dev pool key, joined VM 135's machine across hosts on the LAN
+  within seconds of booting (`fabric: node prism-ca00 joined`): VM 135's casd backed up its
+  15 `backup` records to it (policy, principals, the gate's signing key, workload and
+  placement rows, the cameras network) and kept three of VM 136's records as backup copies.
+  Whether a join should need explicit admission (a node seen for the first time held until an
+  admin admits it) is a design question for the proposal; until then a clone must get its
+  own key (docs/vm135-setup.md).
+- **Port 8971 serves plain HTTP.** launch.py writes `listen 8971 ssl` only when
+  /etc/letsencrypt/live/frigate has a certificate; the workload has none and the runtime has
+  no openssl to make Frigate's self-signed one, so a TLS client on 8971 fails (curl exit 35).
+  A certificate for the workload (store-mounted, or made at start without openssl) fixes it.
+
