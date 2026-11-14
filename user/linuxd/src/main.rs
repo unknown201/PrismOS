@@ -1508,8 +1508,19 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 let attended = attend(cell, slot, now, full, summary, keys, &mut ended, &mut dead);
                 PASS_LOCK[2].fetch_add(sys::now_us().saturating_sub(attend_started), Ordering::Relaxed);
                 let Some(next) = attended else {
-                    // A handler has the task: it rechecks it when done; try again soon all
-                    // the same (its wake-up may have come after that handler looked).
+                    // A handler has the task. The wake-up goes to its mailbox: the next call
+                    // of the task to finish runs it before letting go (after_settle). A busy
+                    // process's threads, calling back to back, kept its lock taken for
+                    // seconds (soak 71: 1-2 s) and the event thread's deadlines and network
+                    // readiness for it waited all that time. Requeued as well, as a backstop.
+                    match keys {
+                        Some(ks) if !ks.is_empty() => {
+                            for &key in ks {
+                                cell.post_wake(key);
+                            }
+                        }
+                        _ => cell.post_wake(wake::KEY_ANY),
+                    }
                     busy.push(k);
                     continue;
                 };
