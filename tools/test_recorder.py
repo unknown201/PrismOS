@@ -51,13 +51,21 @@ def on_this_pc(clip, seconds, work):
 def with_frigate(options):
     """Stage R2: Frigate takes the recorder's segments. One fake camera (its main clip
     recorded natively, its sub clip decoded for detection); passes when Frigate's own
-    recordings directory and API hold the segments and no record FFmpeg ran."""
+    recordings directory and API hold the segments and no record FFmpeg ran.
+
+    `--measure native|ffmpeg` (stage R3): five fake cameras recorded by the native
+    recorder or by Frigate's own FFmpeg recorders; once segments are in Frigate's
+    recordings, the kernel's profiler runs for a minute and its lines go to
+    out/recorder-measure-<which>.txt."""
     import importlib.util as util
     spec = util.spec_from_file_location('fake_camera', ROOT / 'tools/fixtures/fake-camera.py')
     module = util.module_from_spec(spec)
     spec.loader.exec_module(module)
     serve_options = argparse.Namespace(bind='127.0.0.1', port=CAMERA_PORT, fps=20, user='admin', password='secret')
-    clips = {name: module.pictures(OUT / 'camera-bench' / f'{name}.mkv') for name in ('doorbell_main', 'doorbell_sub')}
+    names = ('doorbell_main', 'doorbell_sub', 'porch_main', 'porch_sub') if options.measure else ('doorbell_main', 'doorbell_sub')
+    clips = {name: module.pictures(OUT / 'camera-bench' / f'{name}.mkv') for name in names}
+    program = {None: 'frigate-rec-check', 'native': 'frigate-rec-bench', 'ffmpeg': 'frigate-ffrec-bench'}[options.measure]
+    marker = b'frigate-app: FFmpeg recorder segments in Frigate ' if options.measure == 'ffmpeg' else b'frigate-app: native recorder segments in Frigate '
     camera = module.serve(serve_options, clips)
     varsfile = OUT / 'ovmf-vars-recorder.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
@@ -102,14 +110,27 @@ def with_frigate(options):
             until(b'procd: workload webd at', 300)
             serial.sendall(b'\r')
             until(b'prism> ', 30)
-            serial.sendall(b'run frigate-rec-check\r')
-            data = until(b'frigate-app: native recorder segments in Frigate ', 600)
+            serial.sendall(f'run {program}\r'.encode())
+            data = until(marker, 900)
             data += until(b'\n', 10)
+            if options.measure:
+                serial.sendall(b'\r')
+                until(b'prism> ', 30)
+                serial.sendall(b'top prof start\r')
+                until(b'prism> ', 30)
+                time.sleep(60)
+                serial.sendall(b'top prof stop\r')
+                profile = until(b'prof: end', 90).decode(errors='replace')
+                lines = [l.split('prof: ', 1)[1].rstrip() for l in profile.splitlines() if 'prof: ' in l]
+                (OUT / f'recorder-measure-{options.measure}.txt').write_text(chr(10).join(lines), encoding='utf-8')
+                print(chr(10).join(lines[:60]), flush=True)
             text = data.decode(errors='replace')
             for line in text.splitlines():
                 if 'frigate-app: recorder' in line or 'recorderd:' in line or 'native recorder' in line:
                     print(line.strip()[:220], flush=True)
-            assert 'native recorder segments in Frigate OK' in text, "Frigate did not take the recorder's segments"
+            assert 'recorder segments in Frigate OK' in text, "Frigate did not take the recorder's segments"
+            if options.measure:
+                return
         finally:
             if serial:
                 serial.close()
@@ -130,8 +151,9 @@ def main():
     parser.add_argument('--smp', default='4')
     parser.add_argument('--audio', action='store_true', help='the fake camera also sends AAC, which the segments must hold')
     parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
+    parser.add_argument('--measure', choices=('native', 'ffmpeg'), help='five cameras in Frigate, a minute of the profiler (needs cargo xtask probe-boot --frigate)')
     options = parser.parse_args()
-    if options.frigate:
+    if options.frigate or options.measure:
         return with_frigate(options)
     camera = fake_camera(options.clip)
     stream = options.clip + ('?audio=1' if options.audio else '')

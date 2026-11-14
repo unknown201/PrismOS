@@ -152,3 +152,35 @@ behaves as upstream, so the same rootfs runs either way.
 | **R1** | `recorderd`: RTSP client on netd, spool on the store; run alone against one camera in QEMU | segments play; an hour without a gap over one frame at each cut; reconnect after the camera is unplugged |
 | **R2** | The Frigate overlay and the launcher's conf file; `PRISM_RECORDER=1` in the live fixture | recordings appear in Frigate's API and UI for all five cameras; the stress and regression suites stay green |
 | **R3** | Measurement and landing | `bench_cameras.py` case with paced streams: CPU per recorded stream, native against the FFmpeg path; then a VM 135 soak with `top prof`: linuxd's share, execs per minute, store bytes written per recorded byte |
+
+## 7. Where it stands (2026-11-14)
+
+R0 to R2 are done on the `native-recorder` branch, in the local VM against the fake camera
+(`tools/fixtures/fake-camera.py`): `tools/test_recorder.py` (the service; `--audio` with
+AAC), `tools/test_recorder.py --frigate` (Frigate takes the segments, no record FFmpeg),
+`tools/test_vlan.py` (29 cases; `vlan-mix` is a Linux component and two native ones on
+the LAN and a VLAN). The real `frigate` manifest carries `recorderd`; it records only
+with `PRISM_RECORDER=1` in `/config/prism.env`.
+
+R3, first measurement (`tools/test_recorder.py --measure native|ffmpeg`): five fake
+cameras in Frigate (three 2560x1920 H.264 and two 5120x1552 HEVC main streams recorded,
+their sub streams decoded for detection), WHPX, 8 CPUs, a minute of `top prof` once
+segments are in Frigate's recordings:
+
+| | FFmpeg recorders | native recorder |
+|---|---|---|
+| linuxd | 0.45 cores | 0.15 cores |
+| netd | 0.20 cores | 0.17 cores |
+| casd | 0.03 cores | 0.01 cores |
+| recorderd | | 0.01 cores |
+| Frigate's processes without the detector's | 0.39 cores | 0.28 cores |
+| all of the above | 1.09 cores | 0.63 cores |
+| time in the kernel | 4.7% | 2.8% |
+
+The detector's process is left out of the sum: it took 0.65 cores in the FFmpeg run and
+1.21 in the native one (ONNX Runtime's threads, which spin while they wait), which made
+the two runs' totals equal (1.74 and 1.84 cores busy). Why it differed is not known from
+these runs; the soak on the Frigate VM, where detection speed and frame rates are
+visible, has to show whether it is the measurement or an effect of the recorder. An
+earlier FFmpeg run in the same session lost 39% of its timer ticks (the PC was busy) and
+was thrown away. Still to do: that soak, with the real cameras.

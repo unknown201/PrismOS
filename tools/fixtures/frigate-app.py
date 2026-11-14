@@ -40,13 +40,28 @@ with open('/config/.procfs-open-file-check', 'w+') as file:
 os.unlink('/config/.procfs-open-file-check')
 print('frigate-app: upstream psutil process discovery OK', flush=True)
 mode = sys.argv[1] if len(sys.argv) > 1 else 'validate'
-if mode == 'recorder':
-    # One camera, the fake one on the PC (QEMU's user network: 10.0.2.2), recorded by the
-    # native recorder: the launcher is told so, writes the recorder's file and makes
-    # Frigate take segments from the spool.
+if mode in ('recorder', 'ffmpeg-record'):
+    # Cameras on the fake one on the PC (QEMU's user network: 10.0.2.2). `recorder`: the
+    # native recorder records them (the launcher is told so, writes the recorder's file
+    # and makes Frigate take segments from the spool); `ffmpeg-record`: Frigate records as
+    # upstream does, for the comparison. A number after the mode: that many cameras (1).
     os.environ['FRIGATE_RTSP_PASSWORD'] = 'secret'
-    os.environ['PRISM_RECORDER'] = '1'
+    if mode == 'recorder':
+        os.environ['PRISM_RECORDER'] = '1'
     camera = os.environ.get('PRISM_FAKE_CAMERA', '10.0.2.2:18554')
+    count = int(sys.argv[2]) if len(sys.argv) > 2 else 1
+    # Three doorbells to two porches, as the house has H.264 and HEVC main streams.
+    streams = [('porch_main', 'porch_sub') if i % 5 in (3, 4) else ('doorbell_main', 'doorbell_sub') for i in range(count)]
+    cameras = ''.join(f'''  {'test' if i == 0 else f'cam{i + 1}'}:
+    ffmpeg:
+      inputs:
+        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/{main}
+          roles:
+            - record
+        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/{sub}
+          roles:
+            - detect
+''' for i, (main, sub) in enumerate(streams))
     with open('/config/config.yml', 'w') as config:
         config.write(f'''mqtt:
   enabled: false
@@ -62,16 +77,8 @@ detect:
   height: 480
   fps: 5
 cameras:
-  test:
-    ffmpeg:
-      inputs:
-        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/doorbell_main
-          roles:
-            - record
-        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/doorbell_sub
-          roles:
-            - detect
-''')
+{cameras}''')
+    sys.argv[1:] = [mode]
 elif mode != 'live':
     with open('/config/config.yml', 'w') as config:
         config.write('mqtt:\n  enabled: false\ncameras: {}\ndetectors: {}\nauth:\n  enabled: false\n')
@@ -119,7 +126,7 @@ if mode == 'serve':
         print('frigate-app: HTTP API not available', flush=True)
     threading.Thread(target=check_api, daemon=True).start()
 
-if mode == 'recorder':
+if mode in ('recorder', 'ffmpeg-record'):
     def check_recorder():
         # Frigate is the launcher's child here, not this process: wait for its API.
         deadline = time.monotonic() + 600
@@ -135,7 +142,7 @@ if mode == 'recorder':
         started = time.monotonic()
         stored = []
         # Segments are 10 s; the maintainer looks every 5 s.
-        while time.monotonic() - started < 240 and len(stored) < 3:
+        while time.monotonic() - started < 240 and len(stored) < 3 * count:
             time.sleep(5)
             stored = []
             for root, _dirs, names in os.walk('/media/frigate/recordings'):
@@ -154,10 +161,11 @@ if mode == 'recorder':
         except (OSError, ValueError) as error:
             print(f'frigate-app: recorder: recordings summary failed: {error!r}', flush=True)
         sizes = sorted(os.path.getsize(p) for p in stored)
-        ok = len(stored) >= 3 and not cache and record_ffmpegs == 0 and bool(rows)
+        ok = len(stored) >= 3 * count and bool(rows) and (mode != 'recorder' or (not cache and record_ffmpegs == 0))
         print(f'frigate-app: recorder: {len(stored)} segment(s) in recordings (bytes {sizes[:4]}), {len(cache)} in the FFmpeg cache, '
               f'{record_ffmpegs} record FFmpeg(s), summary rows {len(rows)}', flush=True)
-        print(f'frigate-app: native recorder segments in Frigate {"OK" if ok else "INCOMPLETE"}', flush=True)
+        which = 'native recorder' if mode == 'recorder' else 'FFmpeg recorder'
+        print(f'frigate-app: {which} segments in Frigate {"OK" if ok else "INCOMPLETE"}', flush=True)
     threading.Thread(target=check_recorder, daemon=True).start()
 
 if mode == 'live':

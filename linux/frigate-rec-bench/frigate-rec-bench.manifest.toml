@@ -1,0 +1,25 @@
+# Recorder measurement (tools/test_recorder.py --measure): five fake cameras recorded by
+# the native recorder. Never part of the default boot or publisher.
+[program]
+name = "frigate-rec-bench"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-rec-bench"
+abi = "linux"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py recorder 5"
+mounts = ["/config=/var/frigate-rec-bench/config tags=frigate-rec-bench", "/media/frigate=/var/frigate-rec-bench/media tags=frigate-rec-bench", "/tmp/cache=memory:cache size=1G"]
+movable = false
+
+# The native recorder: the workload's principal, network and store tags; no linuxd.
+[[component]]
+name = "recorderd"
+binary = "recorderd"
+services = ["net", "store"]
+args = "config=/var/frigate-rec-bench/config media=/var/frigate-rec-bench/media tag=frigate-rec-bench"
+movable = false
