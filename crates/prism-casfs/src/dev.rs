@@ -9,6 +9,75 @@ use core::cell::RefCell;
 use crate::{BLOCK, Error, Result};
 
 /// A device addressed in 4 KiB blocks. `buf` is always a whole number of blocks.
+/// Device time and traffic (diagnostics, see `pool::Phases`): per device, reads and writes
+/// with their blocks and microseconds, and flushes.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoStats {
+    pub reads: u64,
+    pub read_blocks: u64,
+    pub read_us: u64,
+    pub writes: u64,
+    pub write_blocks: u64,
+    pub write_us: u64,
+    pub flushes: u64,
+    pub flush_us: u64,
+}
+
+/// The clock `Timed` devices read (microseconds; 0s until the host sets one).
+static CLOCK: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+pub fn set_clock(f: fn() -> u64) {
+    CLOCK.store(f as usize, core::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn now_us() -> u64 {
+    let f = CLOCK.load(core::sync::atomic::Ordering::Relaxed);
+    if f == 0 {
+        return 0;
+    }
+    // SAFETY: only `set_clock` stores here, and it stores a `fn() -> u64`.
+    let f: fn() -> u64 = unsafe { core::mem::transmute(f) };
+    f()
+}
+
+/// A device that counts its traffic and time into `stats`.
+pub struct Timed {
+    pub inner: alloc::boxed::Box<dyn BlockDev>,
+    pub stats: alloc::rc::Rc<core::cell::RefCell<IoStats>>,
+}
+
+impl BlockDev for Timed {
+    fn blocks(&self) -> u64 {
+        self.inner.blocks()
+    }
+    fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<()> {
+        let t = now_us();
+        let r = self.inner.read(block, buf);
+        let mut s = self.stats.borrow_mut();
+        s.reads += 1;
+        s.read_blocks += (buf.len() / BLOCK) as u64;
+        s.read_us += now_us() - t;
+        r
+    }
+    fn write(&mut self, block: u64, buf: &[u8]) -> Result<()> {
+        let t = now_us();
+        let r = self.inner.write(block, buf);
+        let mut s = self.stats.borrow_mut();
+        s.writes += 1;
+        s.write_blocks += (buf.len() / BLOCK) as u64;
+        s.write_us += now_us() - t;
+        r
+    }
+    fn flush(&mut self) -> Result<()> {
+        let t = now_us();
+        let r = self.inner.flush();
+        let mut s = self.stats.borrow_mut();
+        s.flushes += 1;
+        s.flush_us += now_us() - t;
+        r
+    }
+}
+
 pub trait BlockDev {
     fn blocks(&self) -> u64;
     fn read(&mut self, block: u64, buf: &mut [u8]) -> Result<()>;

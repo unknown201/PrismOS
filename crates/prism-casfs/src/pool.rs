@@ -302,12 +302,47 @@ struct Open {
     wrote: bool,
 }
 
+/// Where a request's time went (diagnostics: casd prints a slow request's): microseconds
+/// per phase, from the pool's clock (`Pool::clock`), and what the phases worked on.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Phases {
+    /// Taking the written bytes into the file's dirty extents.
+    pub write_us: u64,
+    pub commits: u64,
+    /// Dirty files turned into chunks and objects (chunking, hashing, sealing, the data
+    /// segments written), and how many files and bytes.
+    pub materialize_us: u64,
+    pub materialized_nodes: u64,
+    pub materialized_bytes: u64,
+    /// Dirty metadata pages written.
+    pub tree_us: u64,
+    pub tree_pages: u64,
+    pub bitmap_us: u64,
+    pub flush_data_us: u64,
+    pub flush_tree_us: u64,
+    pub superblock_us: u64,
+    /// The segment cleaner: time, segments emptied, bytes moved.
+    pub clean_us: u64,
+    pub cleaned_bytes: u64,
+}
+
+fn no_clock() -> u64 {
+    0
+}
+
 pub struct Pool {
     tree: Tree,
     data: Data,
     sb: Superblock,
     ilog: IntentLog,
     pub policy: CommitPolicy,
+    /// Microseconds of some monotonic clock, for `phases` (the host sets it; 0s by default).
+    pub clock: fn() -> u64,
+    /// Accumulated since the caller last reset it (`core::mem::take`).
+    pub phases: Phases,
+    /// The metadata and data devices' traffic and time (reset with `phases`).
+    pub io_meta: Rc<core::cell::RefCell<crate::dev::IoStats>>,
+    pub io_data: Rc<core::cell::RefCell<crate::dev::IoStats>>,
     region_gen: [u64; 2],
     handles: BTreeMap<u64, Open>,
     next_handle: u64,
@@ -434,11 +469,19 @@ impl Pool {
     }
 
     fn assemble(meta: Box<dyn BlockDev>, data: Box<dyn BlockDev>, sb: Superblock, region_gen: [u64; 2]) -> Pool {
+        let io_meta = Rc::new(core::cell::RefCell::new(crate::dev::IoStats::default()));
+        let io_data = Rc::new(core::cell::RefCell::new(crate::dev::IoStats::default()));
+        let meta: Box<dyn BlockDev> = Box::new(crate::dev::Timed { inner: meta, stats: io_meta.clone() });
+        let data: Box<dyn BlockDev> = Box::new(crate::dev::Timed { inner: data, stats: io_data.clone() });
         let l = sb.layout;
         let alloc = PageAlloc::new(l.pages_first, l.pages_count, sb.generation + 1);
         let tree = Tree::new(meta, alloc, sb.root, 2048);
         let free_segs = (0..sb.seg_count).collect();
         Pool {
+            clock: no_clock,
+            phases: Phases::default(),
+            io_meta,
+            io_data,
             tree,
             data: Data { dev: data, seg_blocks: sb.seg_blocks, seg_count: sb.seg_count },
             ilog: IntentLog::new(l.ilog_first, l.ilog_blocks, sb.generation),
@@ -635,11 +678,19 @@ impl Pool {
     /// Writes a new generation: dirty content becomes chunks and objects, dirty pages are
     /// written, then the bitmap and the superblock.
     pub fn commit(&mut self, why: Trigger) -> Result<()> {
+        let clock = self.clock;
+        let t0 = clock();
         let nodes: Vec<u64> = self.dirty.keys().copied().collect();
+        self.phases.commits += 1;
+        self.phases.materialized_nodes += nodes.len() as u64;
+        self.phases.materialized_bytes += self.dirty_bytes;
         for n in nodes {
             self.materialize(n)?;
         }
+        let t1 = clock();
+        self.phases.tree_pages += self.tree.dirty_pages() as u64;
         let root = self.tree.write_dirty()?;
+        let t2 = clock();
         let freed = self.tree.alloc.apply_pending();
         let generation = self.sb.generation + 1;
         let slot = (generation % 2) as usize;
@@ -648,14 +699,25 @@ impl Pool {
             let b = self.tree.alloc.block_bytes(i, &freed);
             self.tree.dev.write(l.bitmap[slot] + i as u64, &b)?;
         }
+        let t3 = clock();
         self.data.dev.flush()?;
+        let t4 = clock();
         self.tree.dev.flush()?;
+        let t5 = clock();
         let mut sb = self.sb.clone();
         sb.generation = generation;
         sb.root = root;
         sb.time = self.now;
         self.tree.dev.write(slot as u64, &sb.encode())?;
         self.tree.dev.flush()?;
+        let t6 = clock();
+        let p = &mut self.phases;
+        p.materialize_us += t1 - t0;
+        p.tree_us += t2 - t1;
+        p.bitmap_us += t3 - t2;
+        p.flush_data_us += t4 - t3;
+        p.flush_tree_us += t5 - t4;
+        p.superblock_us += t6 - t5;
         self.sb = sb;
         self.region_gen[slot] = generation;
         self.tree.alloc.release(&freed);
@@ -791,6 +853,16 @@ impl Pool {
     /// committed generation still reads the old copies. Returns (segments emptied, bytes
     /// moved); the caller commits.
     pub fn clean(&mut self, max: usize) -> Result<(u64, u64)> {
+        let t0 = (self.clock)();
+        let r = self.clean_inner(max);
+        self.phases.clean_us += (self.clock)() - t0;
+        if let Ok((_, bytes)) = r {
+            self.phases.cleaned_bytes += bytes;
+        }
+        r
+    }
+
+    fn clean_inner(&mut self, max: usize) -> Result<(u64, u64)> {
         let half = self.sb.seg_blocks / 2;
         let mut candidates: Vec<(u64, u64)> = Vec::new();
         for (key, v) in self.tree.prefix(&k(keys::SEGMENT))? {
@@ -1107,6 +1179,13 @@ impl Pool {
     }
 
     fn write_node(&mut self, node: u64, off: u64, data: &[u8]) -> Result<()> {
+        let t0 = (self.clock)();
+        let r = self.write_node_inner(node, off, data);
+        self.phases.write_us += (self.clock)() - t0;
+        r
+    }
+
+    fn write_node_inner(&mut self, node: u64, off: u64, data: &[u8]) -> Result<()> {
         if data.is_empty() {
             return Ok(());
         }
