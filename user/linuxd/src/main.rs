@@ -520,7 +520,14 @@ impl<'a> ParentMemory<'a> {
         let parent = if child.borrowed { None } else { parent };
         let child: *mut Task = child;
         let guard = parent.map(|p| {
+            let asked = sys::now_us();
+            wake::phase("vfork: waiting for the parent");
             let mut g = p.lock();
+            let waited = sys::now_us() - asked;
+            PARENT_WAIT[0].fetch_add(1, Ordering::Relaxed);
+            PARENT_WAIT[1].fetch_add(waited, Ordering::Relaxed);
+            PARENT_WAIT[2].fetch_max(waited, Ordering::Relaxed);
+            wake::phase("handling (on the parent's memory)");
             // SAFETY: `child` is the caller's locked task, alive and not otherwise touched
             // while this swap is made (and undone in `drop`).
             unsafe {
@@ -544,6 +551,11 @@ impl Drop for ParentMemory<'_> {
         }
     }
 }
+
+/// vfork children's borrows of their parents' memory: count, total and longest wait for
+/// the parent's lock (us; the 30 s summary). A child's call waits for whatever its parent
+/// is doing, and so does the serve thread handling it.
+static PARENT_WAIT: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// The parent cell of a vfork child (None for any other task).
 fn vfork_parent(t: &Task) -> Option<alloc::sync::Arc<TaskCell>> {
@@ -1819,6 +1831,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let fb: Vec<u64> = sys::FUTEX_BOUNCED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let ops: Vec<alloc::string::String> = fb[..16].iter().enumerate().filter(|(_, n)| **n > 0).map(|(op, n)| alloc::format!("op {op} x{n}")).collect();
             dprintln!("linuxd: futex calls passed on by the kernel in 30 s: {}; waits with a signal pending {}, with the word or timeout not mapped yet {}", ops.join(", "), fb[16], fb[17]);
+            let pw: Vec<u64> = PARENT_WAIT.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            dprintln!("linuxd: vfork children in 30 s: {} calls on their parent's memory, {} ms waiting for the parent's lock in all, longest {} ms", pw[0], pw[1] / 1000, pw[2] / 1000);
             let tb: Vec<u64> = state::TABLE_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             dprintln!("linuxd: the table in 30 s: writers waited up to {} ms, longest write hold {} ms ({}); {} /proc refreshes ({} ms in all, longest {} ms)",
                 tb[0] / 1000, tb[1] / 1000, if tb[2] == u64::MAX || tb[2] == 0 && tb[1] == 0 { "not a call" } else { linux::name(tb[2]) }, tb[4], tb[5] / 1000, tb[3] / 1000);
