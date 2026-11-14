@@ -1,0 +1,5 @@
+# Native SQLite benchmark (tools/build_sqlite.py, tools/test_linux_loader.py --sqlite-bench):
+# `run sqlite-bench <store folder> <seconds> [cases|all] [page]`. Never autostarted.
+[program]
+name = "sqlite-bench"
+services = ["store"]

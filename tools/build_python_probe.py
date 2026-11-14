@@ -77,6 +77,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--native', action='store_true', help='include Frigate image/config native libraries and upstream source')
     parser.add_argument('--sqlite', action='store_true', help='include the verified SQLite library from the cached upstream runtime')
+    parser.add_argument('--sqlite-bench', action='store_true', help='include out/sqlite/sqlite-bench (tools/build_sqlite.py), the POSIX twin of the native SQLite benchmark')
     options = parser.parse_args()
     cache = OUT / 'python-probe-debs'
     cache.mkdir(parents=True, exist_ok=True)
@@ -172,6 +173,10 @@ os.execve('/usr/bin/python3.11', ['python3.11', '-S', '-B', '/child.py'], {})
     files['share.py'] = (ROOT / 'tools/fixtures/python-share.py').read_bytes()
     files['share-bench.py'] = (ROOT / 'tools/fixtures/python-share-bench.py').read_bytes()
     files['sqlite.py'] = (ROOT / 'tools/fixtures/python-sqlite.py').read_bytes()
+    if options.sqlite_bench:
+        # Static: the same bench.c and SQLite 3.46 as user/sqlite-bench, on the unix VFS.
+        files['bin/sqlite-bench'] = (OUT / 'sqlite/sqlite-bench').read_bytes()
+        files['sqlite-bench.py'] = b"import os, sys\nos.execv('/bin/sqlite-bench', ['sqlite-bench'] + sys.argv[1:])\n"
     files['filemap.py'] = (ROOT / 'tools/fixtures/python-filemap.py').read_bytes()
     files['clock.py'] = (ROOT / 'tools/fixtures/python-clock.py').read_bytes()
     files['gpu-linux.py'] = (ROOT / 'tools/fixtures/python-gpu-linux.py').read_bytes()

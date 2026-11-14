@@ -135,12 +135,13 @@ def main():
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
+    parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
     options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan
+    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or bool(options.sqlite_bench)
     if options.share_bench:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
@@ -261,6 +262,19 @@ def main():
             if options.bench_io:
                 seconds, _, which = options.bench_io.partition(':')
                 cases = [(f'run python-probe -S -B /bench-io.py /bench {seconds} {which}'.rstrip(), b'bench-io: done')]
+            elif options.sqlite_bench:
+                # The same SQLite and bench.c three ways: native on the store (exclusive
+                # locking, which its VFS needs for WAL), then under linuxd with exclusive
+                # locking (like for like) and with normal locking (what Frigate runs).
+                seconds, _, which = options.sqlite_bench.partition(':')
+                which = which or 'all'
+                # A short POSIX run first: the store seeds the boot image's files (tens of
+                # MB) just after boot, which would land in the first measured case.
+                cases = [('run python-probe -S -B /sqlite-bench.py /bench 1 commit_wal exclusive', b'sqlite-bench: done'),
+                         (f'run sqlite-bench /var/sqlite-bench {seconds} {which}', b'sqlite-bench: done'),
+                         (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} exclusive', b'sqlite-bench: done'),
+                         (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
+                         (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
             elif options.stress:
                 serve_stream(STREAM_PORT)
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
@@ -310,7 +324,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:
