@@ -30,6 +30,11 @@ mixed      The camera load of framepipe at once with what linuxd's event thread 
            after S0 and S3: threads in 10 ms sleeps and polls (deadlines) and a reader in poll
            on a socket the PC writes every 100 ms (network readiness). The harness judges it
            by linuxd's "deadlines late up to" (200 ms); a socket gap over 0.6 s fails it here.
+exitbusy   A parent with 8000 mappings forks in a loop (each fork a long call) while 40 of its
+           earlier children end at random moments, beside getpid probes in other processes.
+           A child's end used to wait for its busy parent with linuxd's process table held,
+           and every Linux call of the node with it (soak 83: 782 ms). Fails if a probe's
+           getpid waits over 100 ms (STRESS_EXIT_LIMIT_MS) or a child is never reaped.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -490,7 +495,83 @@ def mixed(seconds):
     return ok, f"cameras: {result['cams'][1]}; timers: {tm[1]}; network: {result['net'][1]}"
 
 
-CASES = {'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def exitbusy(seconds):
+    import random
+    limit = float(os.environ.get('STRESS_EXIT_LIMIT_MS', '100')) / 1000
+    end = time.monotonic() + seconds
+    probes = []
+    for _ in range(4):
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r)
+            worst = 0.0
+            while time.monotonic() < end:
+                t = time.monotonic()
+                os.getpid()
+                worst = max(worst, time.monotonic() - t)
+                time.sleep(0.005)
+            os.write(w, struct.pack('<d', worst))
+            os._exit(0)
+        os.close(w)
+        probes.append((pid, r))
+    children = set()
+    for _ in range(40):
+        delay = random.uniform(0.5, max(1.0, seconds - 3))
+        pid = os.fork()
+        if pid == 0:
+            time.sleep(delay)
+            os._exit(7)
+        children.add(pid)
+    # The children first (each would carry every mapping otherwise). A fork's time is per mapping (Frigate's Python processes have thousands): 8000
+    # separate pages, each written, make every fork of this parent a long call.
+    import mmap
+    maps = []
+    for i in range(int(os.environ.get('STRESS_EXIT_MAPPINGS', '8000'))):
+        m = mmap.mmap(-1, 4096, prot=mmap.PROT_READ | mmap.PROT_WRITE if i % 2 else mmap.PROT_READ | mmap.PROT_WRITE | mmap.PROT_EXEC)
+        m[0] = 1
+        maps.append(m)
+    forks, reaped, bad = 0, 0, []
+    while time.monotonic() < end:
+        pid = os.fork()
+        if pid == 0:
+            os._exit(0)
+        forks += 1
+        os.waitpid(pid, 0)
+        while children:
+            try:
+                got, status = os.waitpid(-1, os.WNOHANG)
+            except ChildProcessError:
+                bad.append('ECHILD with children outstanding')
+                break
+            if got == 0:
+                break
+            if got in children:
+                children.discard(got)
+                reaped += 1
+                if os.WEXITSTATUS(status) != 7:
+                    bad.append(f'status {status:#x}')
+    deadline = time.monotonic() + 10
+    while children and time.monotonic() < deadline:
+        got, status = os.waitpid(-1, os.WNOHANG)
+        if got in children:
+            children.discard(got)
+            reaped += 1
+        elif got == 0:
+            time.sleep(0.05)
+    worst = []
+    for pid, r in probes:
+        d = os.read(r, 8)
+        worst.append(struct.unpack('<d', d)[0] if len(d) == 8 else 9.9)
+        os.waitpid(pid, 0)
+    w = max(worst)
+    if children:
+        bad.append(f'{len(children)} children never reaped')
+    ok = w <= limit and not bad
+    return ok, f'{forks} forks of a parent with {len(maps)} mappings, {reaped} of 40 children reaped, worst getpid {w * 1000:.0f} ms (limit {limit * 1000:.0f} ms){"; " + ", ".join(bad[:3]) if bad else ""}'
+
+
+CASES = {'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
@@ -499,5 +580,7 @@ if __name__ == '__main__':
     case = sys.argv[1]
     seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20
     ok, summary = CASES[case](seconds)
+    # The numbers first, on a line of their own: the harness stops reading at the verdict.
+    print(f'python-probe: stress {case}: {summary}', flush=True)
     print(f'python-probe: stress {case} {"OK" if ok else "FAILED: " + summary} ({summary})', flush=True)
     sys.exit(0 if ok else 1)

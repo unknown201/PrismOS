@@ -368,26 +368,54 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
         return;
     };
     let pcell = st.at(ps).unwrap();
-    let outcome = {
-        let mut p = pcell.lock();
-        p.children.retain(|&(c, _)| c != pid);
-        // A parent that ignores SIGCHLD (or asks for SA_NOCLDWAIT) does not collect children.
-        let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(&p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
-        if reaps {
-            p.zombies.push((pid, pgid, status));
-            wake::kick_task(p.kpid);
+    let exit = (pid, pgid, status, exit_code, exit_signal);
+    // The parent's lock is not waited for here, with the table held: a parent busy in a
+    // long call (Frigate's main process forking or reading /proc while one of its ffmpegs
+    // ended) held every Linux call of the node for that long (soak 83 on VM 135: an
+    // exit_group holding the table 782 ms). A busy parent gets the end in its mailbox.
+    let outcome = match pcell.try_lock() {
+        Some(mut p) => deliver_exit(&mut p, exit),
+        None => {
+            pcell.post_exit(exit);
+            wake::kick_task(pcell.kpid);
+            signal::Outcome::Done
         }
-        let info = SigInfo {
-            code: if exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
-            pid,
-            status: if exit_signal != 0 { exit_signal } else { exit_code & 0xff },
-            addr: 0,
-        };
-        signal::send(&mut p, None, signal::SIGCHLD, info)
     };
     state::bury(cell, slot);
     if let signal::Outcome::Terminate(sig) = outcome {
         terminate(st, ps, sig);
+    }
+}
+
+/// A child's end, to its parent (under the parent's lock): the zombie wait4 collects, and
+/// SIGCHLD.
+fn deliver_exit(p: &mut Task, (pid, pgid, status, exit_code, exit_signal): (u32, u32, i32, i32, i32)) -> signal::Outcome {
+    p.children.retain(|&(c, _)| c != pid);
+    // A parent that ignores SIGCHLD (or asks for SA_NOCLDWAIT) does not collect children.
+    let reaps = p.sigactions[signal::SIGCHLD as usize][0] != signal::SIG_IGN && signal::flags(p, signal::SIGCHLD) & signal::SA_NOCLDWAIT == 0;
+    if reaps {
+        p.zombies.push((pid, pgid, status));
+        wake::kick_task(p.kpid);
+    }
+    let info = SigInfo {
+        code: if exit_signal != 0 { signal::CLD_KILLED } else { signal::CLD_EXITED },
+        pid,
+        status: if exit_signal != 0 { exit_signal } else { exit_code & 0xff },
+        addr: 0,
+    };
+    signal::send(p, None, signal::SIGCHLD, info)
+}
+
+/// Children's ends posted while the task was busy (`finish`), delivered by its lock holder.
+fn deliver_exits(cell: &TaskCell, t: &mut Task) {
+    for exit in cell.take_exits() {
+        if let signal::Outcome::Terminate(sig) = deliver_exit(t, exit) {
+            // SIGCHLD's action ends the process (as `resume_thread` does for a signal).
+            t.exited = true;
+            t.exit_signal = sig as i32;
+            let _ = thread::process_destroy(t.process);
+            return;
+        }
     }
 }
 
@@ -606,6 +634,9 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         wake::phase("waiting for the task");
         let mut t = cell.lock();
         wake::phase("handling");
+        // Children's ends posted while another call held the task go in first: a wait4 or
+        // waitid now (WNOHANG too) sees every child that has ended.
+        deliver_exits(&cell, &mut t);
         if t.exited {
             if let Some(slot) = reserved {
                 state::release_slot(slot);
@@ -693,6 +724,10 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
 /// The syscall just handled woke a thread of its own task (a futex, a pipe between
 /// threads): finish those waits now, on this CPU, instead of through the event thread.
 pub fn after_settle(cell: &TaskCell, t: &mut Task) {
+    if t.exited {
+        return;
+    }
+    deliver_exits(cell, t);
     if t.exited {
         return;
     }

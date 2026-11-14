@@ -214,6 +214,10 @@ pub struct TaskCell {
     wakes: spin::Mutex<alloc::vec::Vec<u64>>,
     /// When the first of those was posted (uptime us; 0: none).
     wakes_since: core::sync::atomic::AtomicU64,
+    /// Children that ended while this task was busy (pid, pgid, wait status, exit code,
+    /// signal): its next lock holder delivers them (`main::deliver_exits`), not the ending
+    /// child's `finish`, which holds the table.
+    exits: spin::Mutex<alloc::vec::Vec<(u32, u32, i32, i32, i32)>>,
     task: UnsafeCell<Task>,
 }
 
@@ -235,6 +239,16 @@ impl TaskCell {
         }
     }
 
+    /// A child's end for this task while another thread holds it.
+    pub fn post_exit(&self, exit: (u32, u32, i32, i32, i32)) {
+        self.exits.lock().push(exit);
+    }
+
+    pub fn take_exits(&self) -> alloc::vec::Vec<(u32, u32, i32, i32, i32)> {
+        let mut e = self.exits.lock();
+        if e.is_empty() { alloc::vec::Vec::new() } else { core::mem::take(&mut *e) }
+    }
+
     /// Are wake-ups posted and not yet run?
     pub fn has_wakes(&self) -> bool {
         !self.wakes.lock().is_empty()
@@ -251,7 +265,7 @@ impl TaskCell {
 
     pub fn new(task: Task) -> TaskCell {
         TABLE_GEN.fetch_add(1, Ordering::Relaxed);
-        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), wakes: spin::Mutex::new(alloc::vec::Vec::new()), wakes_since: core::sync::atomic::AtomicU64::new(0), task: UnsafeCell::new(task) }
+        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), wakes: spin::Mutex::new(alloc::vec::Vec::new()), wakes_since: core::sync::atomic::AtomicU64::new(0), exits: spin::Mutex::new(alloc::vec::Vec::new()), task: UnsafeCell::new(task) }
     }
 
     /// The task, for its one holder at a time.
