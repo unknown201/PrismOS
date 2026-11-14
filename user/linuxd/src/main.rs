@@ -71,6 +71,11 @@ pub fn kick() {
 }
 
 fn main(_arg: u64) {
+    let info = prism_abi::ProgramInfo::current();
+    let args = core::str::from_utf8(&info.args[..info.args_len as usize]).unwrap_or("");
+    if args.split_whitespace().next() == Some(proto::INSTANCE_ARG) {
+        state::INSTANCE.store(true, Ordering::Relaxed);
+    }
     remote::act_as(0);
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
@@ -173,7 +178,19 @@ fn take_frame(frame: CapSlot, len: usize) -> Option<Vec<u8>> {
 }
 
 fn exec(msg: &ipc::Reply) -> Result<u32, String> {
-    let caps = msg.caps().to_vec();
+    let mut caps = msg.caps().to_vec();
+    // An instance makes its program's root process itself (EXEC_CREATE): the kernel then
+    // ends the program with the instance.
+    if msg.word(3) & proto::EXEC_CREATE != 0 {
+        if !state::instance() || state::STARTED.load(Ordering::Acquire) {
+            return Err(String::from("EXEC_CREATE: only a fresh linuxd instance starts its own program"));
+        }
+        let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+        thread::process_set_supervisor(process, slots::ARG0).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+        caps.insert(0, process);
+    } else if state::instance() {
+        return Err(String::from("a linuxd instance starts its program with EXEC_CREATE"));
+    }
     if caps.len() < 3 {
         return Err(String::from("EXEC needs process, console and ELF capabilities"));
     }
@@ -287,7 +304,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
-        nets: netsel::take_pending(kpid),
+        nets: netsel::take_pending(kpid).or_else(|| if state::instance() { netsel::take_pending(0) } else { None }),
         route_hint: 0,
         gpu,
         detect,
@@ -1230,7 +1247,10 @@ fn serve(ep: CapSlot) -> ! {
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             proto::EXEC => match exec(&msg) {
-                Ok(pid) => ipc::Message::new(0).word(pid as u64),
+                Ok(pid) => {
+                    state::STARTED.store(true, Ordering::Release);
+                    ipc::Message::new(0).word(pid as u64)
+                }
                 Err(e) => {
                     dprintln!("linuxd: exec failed: {e}");
                     ipc::Message::new(1).bytes(e.as_bytes())
