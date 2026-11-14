@@ -753,7 +753,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
 #[allow(clippy::too_many_arguments)]
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot], pool: CapSlot, node: &str) -> Result<LinuxSpawn, String> {
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(file_frame).transpose()?;
-    let shared = services.iter().any(|s| s == "linux-shared");
+    let shared = services.iter().any(|s| s == "linux-shared") || LINUX_SHARED.load(core::sync::atomic::Ordering::Relaxed);
     let (process, linuxd) = if shared {
         let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
         let _ = thread::process_set_name(process, binary);
@@ -1223,9 +1223,17 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
     fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
 }
 
+/// Every Linux program on the node-wide linuxd (procd started with `linux-shared`: A/B
+/// runs until S4.4).
+static LINUX_SHARED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
     assert_eq!(info.magic, PROGRAM_INFO_MAGIC);
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-shared")) {
+        LINUX_SHARED.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: Linux programs run under the node-wide linuxd (linux-shared)");
+    }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
     *NODE_FRAMES.lock() = mem::pool_remaining().unwrap_or(0);

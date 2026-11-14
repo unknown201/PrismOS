@@ -148,7 +148,11 @@ def run_local(args):
     spec = f'{args.seconds}' + (f':{args.cases}' if args.cases else '')
     p = subprocess.run([sys.executable, str(ROOT / 'tools/test_linux_loader.py'), '--python', '--bench-io', spec], cwd=ROOT, env=env)
     text = clean(LOCAL_LOG.read_bytes())
-    return text, 'local-slow' if args.slow else 'local', p.returncode
+    where = 'local-slow' if args.slow else 'local'
+    # PRISM_LINUX_SHARED=1: the node-wide linuxd instead of the program's own instance (A/B).
+    if os.environ.get('PRISM_LINUX_SHARED'):
+        where += '-shared'
+    return text, where, p.returncode
 
 
 def run_vm(args):
