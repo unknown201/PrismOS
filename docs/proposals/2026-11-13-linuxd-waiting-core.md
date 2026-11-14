@@ -1,0 +1,203 @@
+# linuxd: a waiting core that wakes the waiter, and one instance per program
+
+Status: proposal, revision 1, 2026-11-13. Nothing here is implemented. Written against the
+code as of commit 9443010. It is the "rebuild the waiting and locking core" step agreed on
+2026-11-13, done together with the per-program `linuxd` of Section 4.2 (*Isolation
+model*), ADR-018 and roadmap stage 4g, which this proposal does not restate.
+
+## 1. Why
+
+Frigate on PrismOS lost its Reolink recordings: netd's receive buffer for a camera stream
+stayed full for 10-73 s at a time (soaks 67 and 68, `netd: rtsp ... receive buffer full`).
+The camera was sending; ffmpeg was not reading, because it sat in `write()` on the pipe
+that carries raw frames to Frigate's capture process, and that process was not woken when
+ffmpeg wrote. The same bytes, read the same way from the PC, arrive intact (the external
+stream test); the network path is not at fault.
+
+The quick stress case `framepipe` (`test_linux_loader.py --stress`) reproduces it in 40 s:
+133-164 of about 1100 frames arrive more than 0.5 s late, the worst after 1.5 s, and
+linuxd's summary shows why: **kicks waited up to 2.2 s for the event thread**. Nothing is
+lost. A change to a pipe names the tasks waiting on it, and one thread, linuxd's event
+thread, then re-runs their parked calls. When every CPU is busy that thread waits its turn
+like any other, and every wake-up in the node waits with it.
+
+The rest of the soak findings have the same root:
+
+- **One thread re-runs every waiting call.** Every wake-up of every Linux program passes
+  through it; its latency is every program's latency, and its cost grew with the number of
+  parked threads (8-12 s of each 30 s for Frigate's main process before targeted wake-ups).
+- **Wake-ups name tasks, not threads, and registration is ambient.** A waiter list holds a
+  task id taken from "the task this linuxd thread is handling"; checking another task's
+  thread (a signal's check, from the sender's call) registered the wrong task (84848d9). A
+  wake-up re-checks the task's threads that may be concerned, by key.
+- **A safety net that is load-bearing.** The once-a-second full pass catches what a
+  wake-up missed, so a missed wake-up costs up to a second instead of failing loudly. Three
+  missing notification sources hid behind it (e433919, 84848d9 and the event thread's
+  latency here).
+- **One lock per process, held across calls to other services.** A store read or a netd
+  call under the task lock holds every other thread of the process; the event thread then
+  skips the busy task and comes back.
+
+## 2. The waiting model
+
+**Waiters belong to objects.** Every object a Linux call can wait for owns a wait queue:
+pipe, socket pair, Unix socket, eventfd, timerfd, TCP and UDP socket, epoll instance,
+signalfd, child exit (per process), signal arrival (per thread). A waiter is
+
+    Waiter { thread: ThreadRef, interest: bits, wait: WaitId }
+
+`ThreadRef` names the thread by its tid and its LThread generation (not the kernel thread
+index, which is reused since 44410af). `WaitId` is the thread's current wait, a counter
+bumped each time the thread parks.
+
+**Register under the object's lock.** A call that finds an object not ready adds its waiter
+in the same critical section, under the object's lock, in which it found it not ready.
+There is no window in which the object can change between the check and the registration,
+and the identity is the waiter's own, not an ambient "current task".
+
+**The waker wakes the thread.** A state change, under the object's lock, takes the waiters
+whose interest it satisfies. After dropping the object lock, the waking thread (a serve
+thread handling the writer's call, netd's event drain, a timer) **re-runs each woken
+thread's call itself**, on its own CPU, if it can take that thread's state; if the thread's
+process is busy in another call, it leaves the wake on the process's *pending wakes*, and
+the thread that holds the process releases it only after running them. No central thread
+sits on the path, and nothing waits for a scheduler slot of a thread that has nothing to do
+with the change.
+
+**A wait that ends deregisters everywhere.** poll, select and epoll_wait register one
+waiter per object. When the call completes (ready, timeout, signal, exit), it removes its
+waiters from every queue, each under that object's lock, and bumps its WaitId; a wake that
+arrives with a stale WaitId is dropped. A thread is never woken for a wait it has left.
+
+**Deadlines** live in one timer queue per instance (a heap of (deadline, ThreadRef,
+WaitId)), armed on the kernel timer; expiry is a wake like any other.
+
+**The full pass becomes an assertion.** It runs once a second in debug builds, re-checks
+nothing it does not have to, and counts any thread it would wake: the count must stay 0
+and any non-zero entry names the object. It is removed in S4.
+
+### 2.1 Signals and exit on a waiting thread
+
+- A signal for a thread (or a process signal routed to a thread) is a wake on the
+  thread's own signal queue: it ends the thread's wait like any other wake, the thread
+  deregisters from every queue, and the call returns `EINTR` or restarts (`SA_RESTART`,
+  `ERESTARTSYS` rules as today) before the handler frame is built.
+- A thread or process that exits while waiting deregisters from every queue first (it is
+  ended through the same "wait ends" path), then its LThread is freed. A wake that still
+  names it carries a ThreadRef whose generation no longer exists and is dropped; the
+  kernel's reuse of its thread index for a new thread cannot misdirect it, because a
+  ThreadRef is not an index.
+- A signal sent from another thread or process is delivered on the receiver's side: the
+  sender queues it and wakes the receiver's signal queue; the receiver's own check (never
+  the sender's call) decides, under the receiver's state, what completes. This removes the
+  cross-task checks of `signal::poke`.
+
+### 2.2 Futex waits
+
+Futex waits are already the kernel's (the SMP proposal, S6): a thread blocked in `futex`
+is parked in the kernel on the word's key and woken by `FUTEX_WAKE` without linuxd. They
+stay there. linuxd only sees a futex call that the kernel bounces (an unsupported
+operation, a timeout it must convert), and a signal for a thread blocked in a kernel futex
+wait, which interrupts that wait through the kernel (`futex_cancel` today) and then follows
+2.1. Futex words shared between processes of one program (shared mappings) are keyed by
+the kernel on the frame, so they keep working within an instance; nothing in linuxd's
+queues is involved.
+
+### 2.3 Epoll
+
+An epoll instance is itself an object with a wait queue and a **ready list**. Each item
+subscribes to its object's queue with a persistent *item waiter* (not a thread): a state
+change on the object puts the item on the instance's ready list (if not already there)
+and wakes the instance's thread waiters, as Linux's `ep_poll_callback` does.
+
+- `epoll_wait` collects from the ready list, re-checking each item's current readiness:
+  level-triggered items that are still ready stay on the list; `EPOLLET` items leave it
+  once reported, until the next edge; `EPOLLONESHOT` items are disarmed until
+  `EPOLL_CTL_MOD`. It parks only on an empty list, registered on the instance.
+- The item belongs to the open file description, as on Linux: `dup` and `fork` share it,
+  closing the last descriptor of the description removes it from every epoll set.
+- Nested epoll: an epoll item that is itself an epoll instance subscribes to that
+  instance's queue like any other object.
+- poll and select use the same queues with thread waiters (2), so a descriptor is waited
+  on the same way whatever call waits on it.
+
+### 2.4 Sockets: netd readiness reaches the waiter
+
+Today netd raises one network bit for all sockets and linuxd re-checks every task parked
+on the network. Instead each subscription names its socket: netd appends
+`(handle, readiness bits)` to a small ring in a frame shared with the subscriber (one per
+instance) and signals one notification; the instance's network thread drains the ring and
+wakes the socket object's queue. The bits are cached on the socket object, but a call
+always confirms with netd (or the data it brings back): a stale cache can cause a retry,
+never a missed wake. A full ring falls back to "every socket of this subscriber changed".
+
+## 3. Locks
+
+The per-process `TaskCell` lock splits into:
+
+| Lock | Holds | Held across IPC |
+|---|---|---|
+| process table (per instance) | pid map, process groups, sessions | never |
+| fd table (per process, read-mostly) | descriptor → open file description | never |
+| open file description / object (per object) | offset, flags, queue, buffers | never |
+| memory map (per process) | linuxd's record of the mappings | never |
+| signal state (per process and per thread) | dispositions, masks, queues | never |
+| thread state (per thread) | registers, wait, WaitId | never |
+
+**Order:** process table → fd table → object → wait queue; a thread's own state is taken
+alone (a waker takes a woken thread's state after dropping the object lock). **No lock is
+held across a call to netd, casd, gpud, procd or the kernel's IPC.** A call takes what it
+needs (the object reference, the arguments), drops its locks, makes the IPC, then retakes
+and revalidates through the open file description's generation (a descriptor closed or
+replaced meanwhile gives `EBADF` or the call's documented race result, as on Linux).
+
+## 4. One instance per program (ADR-018 steps 2-3)
+
+The instance is the only process that holds the program's Linux state, so the tables of
+Section 3 that are global today (pipes, socket pairs, eventfds, Unix socket names,
+`/dev/shm`, file locks, pids) become the instance's. procd starts the instance as the
+program's principal from its pool, with only: store, fabric and share capabilities badged
+for the principal without `DERIVE`; the workload's network endpoint(s); GPU-buffer if
+granted. `act_as` and the per-task owner go.
+
+### 4.1 What is shared, and with whom
+
+Nothing crosses instances.
+
+- **One program** (a workload's `exec` and everything it forks or execs: Frigate's Python
+  processes, its ffmpegs, go2rtc and nginx when Frigate's start script starts them) is one
+  instance. Inherited descriptors, pipes, socket pairs, Unix sockets, `/dev/shm` segments,
+  file locks and shared mappings work across its processes as on Linux.
+- **Two programs of one workload** started separately by procd (two entries of a manifest,
+  or a person's second `run`) are two instances: nothing is inherited between them, each has
+  its own `/dev/shm` and Unix socket namespace, and they talk over the internal network
+  (Section 5.7) or the store, like two hosts. A program that needs its helpers to share
+  memory or Unix sockets starts them itself, inside its instance.
+- **Two workloads** are two principals and two instances; the kernel keeps them apart
+  (Section 4.2 *Isolation model*).
+
+## 5. Staging
+
+Each stage keeps green: the regression (31 cases), fork-churn, the wake-up fixture, the
+stress suite (`--stress`) and the conformance suite once it exists. A stage that needs the
+stress suite red to start says which case it turns green.
+
+| Stage | Content | Turns green |
+|---|---|---|
+| **S0** | Per-thread waiters registered under the object lock, for pipes, socket pairs and eventfds; the waker re-runs the woken thread's call (pending wakes on a busy process); the event thread keeps deadlines, the network and the assertion pass | `framepipe` |
+| **S1** | Epoll ready lists; poll/select on the same queues; WaitId deregistration; signals as wakes (2.1) | epoll churn, signals-to-parked stress cases |
+| **S2** | netd's per-socket readiness ring; sockets on the same queues; the event thread is gone | socket-behind-pipe stress case |
+| **S3** | The lock split of Section 3; no lock across IPC | slow-store stress case |
+| **S4** | ADR-018 steps 2 and 3: badged capabilities, an instance per program, per-instance tables; the node-wide linuxd leaves `init`; the full pass is deleted | the isolation acceptance of roadmap 4g |
+| **S5** | ADR-018 step 4: dual-homed workloads, Frigate behind the gate | Frigate end to end |
+
+**S0 first** because it is the smallest change that removes the central thread from the
+path that broke recordings: the pipe, socket-pair and eventfd objects already have waiter
+lists (`wake::Waiters`), which become per-thread waiter queues, and the woken thread's
+call is re-run by the waker instead of being queued for the event thread. Sockets, epoll
+and the deadlines keep today's path until S1 and S2.
+
+## 6. Out of scope
+
+Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance
+work for its own sake: a stage is judged by the suites turning green, not by throughput.
