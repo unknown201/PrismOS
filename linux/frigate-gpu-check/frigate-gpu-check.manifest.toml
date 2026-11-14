@@ -35,4 +35,7 @@ rootfs = "frigate-check-rootfs.tar"
 args = "-B /app-probe.py live"
 mounts = ["/config=/var/frigate-gpu-check/config tags=frigate-gpu-check", "/media/frigate=/var/frigate-gpu-check/media tags=frigate-gpu-check", "/tmp/cache=memory:cache"]
 services = ["gpu-detect"]
+# The detection service is the node's own: without this the cluster may place the
+# workload on a node that has no GPU.
+requires = ["gpu"]
 movable = false
