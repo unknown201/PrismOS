@@ -143,7 +143,8 @@ pub fn send_to_linuxd(linuxd: prism_abi::CapSlot, process: prism_abi::CapSlot, s
             let (addr, _) = split_vlan(mode)?;
             match prism_netcfg::manifest::parse_address(addr) {
                 Ok(prism_netcfg::manifest::Address::Static { ip, prefix, gw }) => (ip, prefix, gw, 0),
-                _ => (0, 0, 0, 0),
+                // Its gateway may come with the lease: it can be the default route already.
+                _ => (0, 0, 0, route::DHCP),
             }
         };
         words.extend([ip as u64, prefix as u64, gw as u64, (flags | listen) as u64]);

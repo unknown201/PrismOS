@@ -643,3 +643,28 @@ rebuild.
 
 Still open: Frigate's own logging and watchdog stopped at 14:00 in soak 66 while its
 processes kept running (not yet looked at).
+
+## Two networks: the LAN and the camera VLAN (2026-11-13)
+
+The Reolinks and MQTT are on the LAN, 10.20.25.0/24 (VLAN 2, the VM's untagged network);
+the Amcrests are on 10.20.125.0/24, VLAN 5, which piper delivers tagged to VM 135. Frigate
+and frigate-live-check now list two networks instead of `network = "dhcp"`
+(docs/proposals/2026-11-13-vlan-networks.md, V5): `lan` by DHCP first, so the workload
+keeps its MAC, its lease and the default route, then `cameras` by DHCP. Each has its own
+interface and MAC (the second is kept in the row as `mac.cameras`); linuxd sends a
+connection to 10.20.125.x through the camera VLAN and everything else (the Reolinks, MQTT,
+DNS, the internet) through the LAN. A DHCP network counts as the default route before its
+lease arrives, so a camera lease that comes first never takes the default. Port 5000
+listens on the LAN (the first network) as before.
+
+Once per machine, before Frigate starts:
+
+```
+net define cameras vlan 5
+policy allow use network:cameras to svc:frigate
+policy allow use network:cameras to svc:frigate-live-check
+```
+
+Without the grant the workload does not start, and the refusal is in `user audit`. A
+workload with two networks restarts on failover instead of moving live (Frigate is not
+movable anyway).

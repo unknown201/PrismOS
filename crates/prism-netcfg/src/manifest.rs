@@ -139,6 +139,29 @@ pub fn finish(list: &mut [Network]) -> Result<(), String> {
     Ok(())
 }
 
+/// Every `[[network]]` table of a manifest, checked ([`finish`]). The tables run from their
+/// header to the next header; `#` comments are removed. (procd's manifest parser does the
+/// same as part of the whole manifest; this is for tools and tests.)
+pub fn parse_networks(text: &str) -> Result<Vec<Network>, String> {
+    let mut out: Vec<Network> = Vec::new();
+    let mut inside = false;
+    for raw in text.lines() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.starts_with('[') {
+            inside = line == "[[network]]";
+            if inside {
+                out.push(Network::default());
+            }
+            continue;
+        }
+        if inside && let Some((k, v)) = line.split_once('=') {
+            out.last_mut().unwrap().set(k, v)?;
+        }
+    }
+    finish(&mut out)?;
+    Ok(out)
+}
+
 /// The network a wildcard listener (`0.0.0.0`) is on: the one with `listen = true`, else
 /// `internal` if listed, else the first. None for an empty list.
 pub fn listen_index(list: &[Network]) -> Option<usize> {
@@ -224,6 +247,34 @@ mod tests {
         finish(&mut list).unwrap();
         assert_eq!(listen_index(&list), Some(0));
         assert_eq!(listen_index(&[]), None);
+    }
+
+    /// The Frigate manifests (V5): the LAN first (its MAC, lease and default route), then the
+    /// camera VLAN, both by DHCP; the VLAN comes from the machine's `cameras` definition.
+    #[test]
+    fn frigate_manifests() {
+        for text in [
+            include_str!("../../../linux/frigate/frigate.manifest.toml"),
+            include_str!("../../../linux/frigate-live-check/frigate-live-check.manifest.toml"),
+        ] {
+            assert!(!text.lines().any(|l| l.split('#').next().unwrap().trim().starts_with("network =")), "one form only");
+            let n = parse_networks(text).unwrap();
+            let names: Vec<&str> = n.iter().map(|n| n.name.as_str()).collect();
+            assert_eq!(names, ["lan", "cameras"]);
+            assert!(n.iter().all(|n| n.address == Some(Address::Dhcp)));
+            assert_eq!(listen_index(&n), Some(0), "Frigate's port 5000 is on the LAN");
+        }
+    }
+
+    #[test]
+    fn parse_tables() {
+        let text = "[program]\nname = \"x\"\nnetwork_note = 1\n[[network]]\nname = \"lan\" # c\n[[component]]\nname = \"y\"\n[[network]]\nname = \"cameras\"\naddress = \"static 10.0.0.2/24\"\n";
+        let n = parse_networks(text).unwrap();
+        assert_eq!(n.len(), 2);
+        assert_eq!(n[0].address, Some(Address::Dhcp));
+        assert_eq!(n[1].address, Some(Address::Static { ip: 0x0a00_0002, prefix: 24, gw: 0 }));
+        assert!(parse_networks("[[network]]\nname = \"a\"\n[[network]]\nname = \"a\"\n").is_err());
+        assert!(parse_networks("[program]\n").unwrap().is_empty());
     }
 
     #[test]

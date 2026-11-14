@@ -789,7 +789,7 @@ pub mod linux {
     /// A program's networks when it has several (VLAN proposal V4), sent by procd before
     /// its EXEC: data[0] = the process's kernel pid, data[1] = n (1..=6), then per network
     /// four words: IPv4 address, prefix length, gateway (0s for DHCP: asked of netd),
-    /// flags (prism-netcfg `route::LISTEN`, `route::INTERNAL`); bytes after them = the
+    /// flags (prism-netcfg `route::LISTEN`, `route::INTERNAL`, `route::DHCP`); bytes after them = the
     /// names, NUL separated; caps = the n endpoints, in manifest order. Repeated for more
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;

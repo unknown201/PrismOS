@@ -1,7 +1,9 @@
 //! Which of a workload's networks traffic uses (proposal Section 3.5):
 //!
 //! 1. the network whose subnet holds the destination, the longest prefix winning;
-//! 2. else the network with the default route: the first one with a gateway;
+//! 2. else the network with the default route: the first one with a gateway, where a
+//!    network that takes its address by DHCP counts as having one before its lease arrives
+//!    (a later network's lease must not make it the default for a moment);
 //! 3. else none (`ENETUNREACH`).
 //!
 //! A wildcard listener is on one network only: the one flagged [`LISTEN`], else the
@@ -11,6 +13,8 @@
 pub const LISTEN: u32 = 1 << 0;
 /// The cluster's internal network.
 pub const INTERNAL: u32 = 1 << 1;
+/// Its address (and gateway) come from DHCP.
+pub const DHCP: u32 = 1 << 2;
 
 /// One network's address as the workload holds it. `ip` 0: not configured yet (no lease).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -49,9 +53,10 @@ pub fn choose(nets: &[Iface], dst: u32) -> Option<usize> {
     best.map(|(i, _)| i).or_else(|| default_index(nets))
 }
 
-/// The network with the default route (and whose DNS servers a workload uses).
+/// The network with the default route (and whose DNS servers a workload uses): the first
+/// with a gateway, or that takes its address by DHCP (its gateway may not be known yet).
 pub fn default_index(nets: &[Iface]) -> Option<usize> {
-    nets.iter().position(|n| n.gw != 0)
+    nets.iter().position(|n| n.gw != 0 || n.flags & DHCP != 0)
 }
 
 /// The network holding the address `src` (a socket bound to it uses that network).
@@ -142,6 +147,27 @@ mod tests {
         ];
         assert_eq!(default_index(&n), Some(1));
         assert_eq!(choose(&n, ip(9, 9, 9, 9)), Some(1));
+    }
+
+    #[test]
+    fn a_later_lease_never_takes_the_default() {
+        // Frigate: lan and cameras both by DHCP; the cameras' lease (with a router) comes
+        // first.
+        let mut n = [
+            Iface { ip: 0, prefix: 0, gw: 0, flags: DHCP },
+            Iface { ip: ip(10, 20, 125, 77), prefix: 24, gw: ip(10, 20, 125, 1), flags: DHCP },
+        ];
+        assert_eq!(default_index(&n), Some(0));
+        assert_eq!(choose(&n, ip(1, 1, 1, 1)), Some(0), "never out through the camera VLAN");
+        assert_eq!(choose(&n, ip(10, 20, 125, 31)), Some(1), "the cameras stay on-link");
+        // Both leased.
+        n[0] = Iface { ip: ip(10, 20, 25, 40), prefix: 24, gw: ip(10, 20, 25, 1), flags: DHCP };
+        assert_eq!(default_index(&n), Some(0));
+        assert_eq!(choose(&n, ip(10, 20, 25, 9)), Some(0));
+        assert_eq!(choose(&n, ip(8, 8, 8, 8)), Some(0));
+        // A static network without a gateway before a DHCP one: the DHCP one is the default.
+        let m = [Iface { ip: ip(192, 168, 9, 2), prefix: 24, gw: 0, flags: 0 }, Iface { ip: 0, prefix: 0, gw: 0, flags: DHCP }];
+        assert_eq!(default_index(&m), Some(1));
     }
 
     #[test]

@@ -6,7 +6,21 @@ abi = "linux"
 singleton = true
 autostart = false
 machine = false
-network = "dhcp"
+
+# Two networks (VLAN proposal V5): the LAN (VLAN 2, the VM's untagged network: the Reolinks
+# and MQTT) and the camera VLAN (VLAN 5, delivered tagged: the Amcrests). The LAN is first,
+# so the workload keeps its MAC, its lease and the default route; the cameras' network is
+# used only for its own subnet. The VLAN id comes from the machine, not from here. Once per machine:
+#   net define cameras vlan 5
+#   policy allow use network:cameras to svc:frigate-live-check
+# Without the grant the workload does not start (the refusal is in `user audit`).
+[[network]]
+name = "lan"
+address = "dhcp"
+
+[[network]]
+name = "cameras"
+address = "dhcp"
 
 [[component]]
 name = "frigate-live-check"

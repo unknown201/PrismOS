@@ -1,7 +1,9 @@
 # VLANs and several networks per workload
 
-Status: V1 to V4 implemented on branch `vlan-networks` (2026-11-13); Section 8 records what
-the code settled. Section 7's questions are still open.
+Status: V1 to V4 on master; V5 for Frigate (its two manifests on `lan` + `cameras`) on branch
+`frigate-cameras` (2026-11-13). Section 8 records what the code settled. Section 7: the camera
+VLAN is 5 (the LAN is VLAN 2, untagged to the VM), Frigate takes its VLAN 5 address by DHCP,
+piper delivers VLAN 5 tagged to VM 135; question 4 (`lan` open by default) stands as drafted.
 Written against the V6 specification (Sections 4.2, 5.5 and 5.7), the one-machine proposal
 (W2, workload networks), the gateway proposal (G2, the internal network), ADR-018 (one
 `linuxd` per Linux program) and the code as of master on 2026-11-13.
@@ -220,7 +222,9 @@ VLAN and `accept` already give, no hardware VLAN filtering.
   the program's processes (fork and clone inherit it) and is never node-wide. `connect`,
   `sendto` and a UDP socket's first destination pick the network by Section 3.5's rules; a
   bound address picks its own network; a wildcard listener is on the listen network only;
-  DNS uses the first network with a gateway. Addresses from DHCP are asked of netd when
+  DNS uses the default network. The default network is the first with a gateway or that takes
+  its address by DHCP (route::DHCP), so a later network's DHCP lease never takes the default
+  route for a moment (V5). Addresses from DHCP are asked of netd when
   needed.
 - **Tests**: `cargo test -p prism-netcfg`; `tools/test_vlan.py` (one QEMU node, NIC dump):
   grant refusal and audit, two VLAN workloads talking, an untagged workload and the node
