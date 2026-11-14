@@ -1,0 +1,26 @@
+# Recorder fixture (tools/test_recorder.py --frigate): Frigate with the native recorder
+# beside it, against the fake camera on the PC (tools/fixtures/fake-camera.py). Never part
+# of the default boot or publisher.
+[program]
+name = "frigate-rec-check"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-rec-check"
+abi = "linux"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py recorder"
+mounts = ["/config=/var/frigate-rec-check/config tags=frigate-rec-check", "/media/frigate=/var/frigate-rec-check/media tags=frigate-rec-check", "/tmp/cache=memory:cache size=1G"]
+movable = false
+
+# The native recorder: the workload's principal, network and store tags; no linuxd.
+[[component]]
+name = "recorderd"
+binary = "recorderd"
+services = ["net", "store"]
+args = "config=/var/frigate-rec-check/config media=/var/frigate-rec-check/media tag=frigate-rec-check"
+movable = false

@@ -1,0 +1,324 @@
+//! One camera's recording session, without the socket: the bytes to send, the bytes that
+//! came, and the segments that come out. `recorderd` moves the bytes on PrismOS; the host
+//! example (`examples/record.rs`) does it with a TCP stream against a real camera.
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+
+use crate::rtp::{self, Depacketizer};
+use crate::rtsp::{self, Challenge, Item, Response, Url, Video};
+use crate::segment::{Assembler, Segment, Segmenter};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum State {
+    Describing,
+    SettingUp,
+    SettingUpAudio,
+    Starting,
+    Playing,
+}
+
+/// The request in flight (kept to send it again with credentials after a 401).
+#[derive(Clone)]
+struct Pending {
+    method: &'static str,
+    uri: String,
+    headers: Vec<(&'static str, String)>,
+    answered_challenge: bool,
+}
+
+pub struct Session {
+    url: Url,
+    state: State,
+    cseq: u32,
+    challenge: Option<Challenge>,
+    /// Requests made with the current nonce.
+    nonce_count: u32,
+    pending: Option<Pending>,
+    /// Where relative track URLs hang: the reply's `Content-Base`, or the request URL.
+    base: String,
+    session_id: String,
+    timeout: u32,
+    video: Option<Video>,
+    audio: Option<rtsp::Audio>,
+    /// AAC frames taken, and audio packets that were not what the camera described.
+    pub audio_frames: u64,
+    pub bad_audio: u64,
+    incoming: Vec<u8>,
+    depacketizer: Option<Depacketizer>,
+    assembler: Option<Assembler>,
+    segmenter: Option<Segmenter>,
+    /// Packets whose payload could not be used (lost fragments' leftovers), for the log.
+    pub bad_payloads: u64,
+    pub packets: u64,
+    segment_seconds: u32,
+}
+
+/// What a session cannot go on after. The connection is closed and made again.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Failed(pub String);
+
+impl Session {
+    /// None: not an `rtsp://` URL.
+    pub fn new(url: &str) -> Option<Session> {
+        let url = rtsp::parse_url(url)?;
+        Some(Session {
+            base: url.request.clone(),
+            url,
+            state: State::Describing,
+            cseq: 0,
+            challenge: None,
+            nonce_count: 0,
+            pending: None,
+            session_id: String::new(),
+            timeout: 60,
+            video: None,
+            audio: None,
+            audio_frames: 0,
+            bad_audio: 0,
+            incoming: Vec::new(),
+            depacketizer: None,
+            assembler: None,
+            segmenter: None,
+            bad_payloads: 0,
+            packets: 0,
+            segment_seconds: 10,
+        })
+    }
+
+    pub fn host(&self) -> &str {
+        &self.url.host
+    }
+
+    pub fn port(&self) -> u16 {
+        self.url.port
+    }
+
+    pub fn playing(&self) -> bool {
+        self.state == State::Playing
+    }
+
+    /// The video track, once the camera has described it.
+    pub fn video(&self) -> Option<&Video> {
+        self.video.as_ref()
+    }
+
+    /// The AAC track being copied, when the camera sends one.
+    pub fn audio(&self) -> Option<&rtsp::Audio> {
+        self.audio.as_ref()
+    }
+
+    /// Seconds between keep-alives: half the timeout the camera gave, 5 at least.
+    pub fn keep_alive_every(&self) -> u32 {
+        (self.timeout / 2).max(5)
+    }
+
+    fn send(&mut self, method: &'static str, uri: String, headers: Vec<(&'static str, String)>, answered_challenge: bool, out: &mut Vec<u8>) {
+        self.cseq += 1;
+        let mut all: Vec<(&str, String)> = headers.iter().map(|(n, v)| (*n, v.clone())).collect();
+        if let Some(challenge) = &self.challenge {
+            self.nonce_count += 1;
+            let client_nonce = format!("{:08x}", self.cseq.wrapping_mul(0x9e37_79b9));
+            all.push(("Authorization", rtsp::authorization(challenge, &self.url.user, &self.url.password, method, &uri, self.nonce_count, &client_nonce)));
+        }
+        if !self.session_id.is_empty() {
+            all.push(("Session", self.session_id.clone()));
+        }
+        let borrowed: Vec<(&str, &str)> = all.iter().map(|(n, v)| (*n, v.as_str())).collect();
+        out.extend_from_slice(&rtsp::request(method, &uri, self.cseq, &borrowed));
+        self.pending = Some(Pending { method, uri, headers, answered_challenge });
+    }
+
+    /// The first request, right after the connection is up.
+    pub fn start(&mut self, out: &mut Vec<u8>) {
+        self.state = State::Describing;
+        self.send("DESCRIBE", self.url.request.clone(), alloc::vec![("Accept", String::from("application/sdp"))], false, out);
+    }
+
+    /// A keep-alive, while playing (`keep_alive_every` seconds apart). Its reply is skipped.
+    pub fn keep_alive(&mut self, out: &mut Vec<u8>) {
+        if self.state == State::Playing {
+            let pending = self.pending.take();
+            self.send("OPTIONS", self.base.clone(), Vec::new(), true, out);
+            self.pending = pending;
+        }
+    }
+
+    /// The goodbye before closing a session that is up.
+    pub fn teardown(&mut self, out: &mut Vec<u8>) {
+        if !self.session_id.is_empty() {
+            self.send("TEARDOWN", self.base.clone(), Vec::new(), true, out);
+        }
+    }
+
+    /// Bytes from the connection. Requests to answer with go to `out`, finished segments
+    /// to `segments`.
+    pub fn received(&mut self, data: &[u8], out: &mut Vec<u8>, segments: &mut Vec<Segment>) -> Result<(), Failed> {
+        self.incoming.extend_from_slice(data);
+        let mut at = 0;
+        loop {
+            match rtsp::next_item(&self.incoming[at..]) {
+                Ok(Some((item, used))) => {
+                    match item {
+                        Item::Data { channel, payload } => {
+                            let range = at + payload.start..at + payload.end;
+                            if channel == 0 {
+                                self.packet(range, segments);
+                            } else if channel == 2 {
+                                self.audio_packet(range);
+                            }
+                        }
+                        Item::Response(r) => self.reply(r, out)?,
+                        Item::Request => {}
+                    }
+                    at += used;
+                }
+                Ok(None) => break,
+                Err(_) => return Err(Failed(String::from("the camera sent what is neither RTSP nor a packet"))),
+            }
+        }
+        self.incoming.drain(..at);
+        Ok(())
+    }
+
+    fn packet(&mut self, range: core::ops::Range<usize>, segments: &mut Vec<Segment>) {
+        let (Some(depacketizer), Some(assembler), Some(segmenter), Some(video)) = (&mut self.depacketizer, &mut self.assembler, &mut self.segmenter, &self.video) else { return };
+        let Some((header, payload)) = rtp::parse(&self.incoming[range]) else {
+            self.bad_payloads += 1;
+            return;
+        };
+        if header.payload_type != video.payload_type {
+            return;
+        }
+        self.packets += 1;
+        let mut frames = Vec::new();
+        if depacketizer.push(&header, payload, |unit| frames.extend(assembler.push(header.timestamp, unit))).is_err() {
+            self.bad_payloads += 1;
+        }
+        for frame in frames {
+            segments.extend(segmenter.push(frame, &assembler.sets));
+        }
+    }
+
+    fn audio_packet(&mut self, range: core::ops::Range<usize>) {
+        let (Some(audio), Some(segmenter)) = (&self.audio, &mut self.segmenter) else { return };
+        let Some((header, payload)) = rtp::parse(&self.incoming[range]) else {
+            self.bad_audio += 1;
+            return;
+        };
+        if header.payload_type != audio.payload_type {
+            return;
+        }
+        let mut frames = 0;
+        let taken = rtp::aac_frames(payload, audio.size_bits, audio.index_bits, |frame| {
+            segmenter.push_audio(frame);
+            frames += 1;
+        });
+        if taken.is_err() {
+            self.bad_audio += 1;
+        }
+        self.audio_frames += frames;
+    }
+
+    fn play(&mut self, out: &mut Vec<u8>) {
+        self.state = State::Starting;
+        self.send("PLAY", self.base.clone(), alloc::vec![("Range", String::from("npt=0.000-"))], true, out);
+    }
+
+    fn reply(&mut self, r: Response, out: &mut Vec<u8>) -> Result<(), Failed> {
+        // While playing, the only replies are to keep-alives.
+        if self.state == State::Playing {
+            return Ok(());
+        }
+        let Some(pending) = self.pending.take() else { return Ok(()) };
+        if r.status == 401 {
+            // Digest when offered (the password does not travel), Basic otherwise.
+            let offered: Vec<Challenge> = r.headers_named("WWW-Authenticate").filter_map(rtsp::parse_challenge).collect();
+            let challenge = offered.iter().find(|c| matches!(c, Challenge::Digest { .. })).or(offered.first()).cloned();
+            return match challenge {
+                Some(c) if !pending.answered_challenge && !self.url.user.is_empty() => {
+                    self.challenge = Some(c);
+                    self.nonce_count = 0;
+                    self.send(pending.method, pending.uri, pending.headers, true, out);
+                    Ok(())
+                }
+                Some(_) => Err(Failed(String::from("the camera refused the user name and password"))),
+                None => Err(Failed(String::from("the camera asks for an authentication this recorder does not speak"))),
+            };
+        }
+        if r.status != 200 && self.state == State::SettingUpAudio {
+            // The pictures are the recording: a camera that will not set its sound up
+            // is recorded without it.
+            self.audio = None;
+            if let Some(s) = &mut self.segmenter {
+                s.audio = None;
+            }
+            self.play(out);
+            return Ok(());
+        }
+        if r.status != 200 {
+            return Err(Failed(format!("{} answered {}", pending.method, r.status)));
+        }
+        match self.state {
+            State::Describing => {
+                let sdp = core::str::from_utf8(&r.body).map_err(|_| Failed(String::from("the session description is not text")))?;
+                let video = rtsp::parse_sdp(sdp).ok_or_else(|| Failed(String::from("no H.264 or H.265 video track in the session description")))?;
+                if let Some(base) = r.header("Content-Base").or(r.header("Content-Location")) {
+                    self.base = base.to_string();
+                }
+                let mut assembler = Assembler::new(video.codec);
+                for set in &video.parameter_sets {
+                    assembler.sets.take(video.codec, set);
+                }
+                self.depacketizer = Some(Depacketizer::new(video.codec));
+                let mut segmenter = Segmenter::new(video.codec);
+                segmenter.target = self.segment_seconds * crate::segment::TICKS_PER_SECOND;
+                self.audio = rtsp::parse_sdp_audio(sdp);
+                segmenter.audio = self.audio.as_ref().map(|a| a.track.clone());
+                self.segmenter = Some(segmenter);
+                self.assembler = Some(assembler);
+                let track = rtsp::track_url(&self.base, &video.control);
+                self.video = Some(video);
+                self.state = State::SettingUp;
+                self.send("SETUP", track, alloc::vec![("Transport", String::from("RTP/AVP/TCP;unicast;interleaved=0-1"))], true, out);
+            }
+            State::SettingUp => {
+                let (id, timeout) = rtsp::parse_session(r.header("Session").ok_or_else(|| Failed(String::from("SETUP gave no session")))?);
+                self.session_id = id;
+                self.timeout = timeout;
+                match self.audio.as_ref().map(|a| rtsp::track_url(&self.base, &a.control)) {
+                    Some(track) => {
+                        self.state = State::SettingUpAudio;
+                        self.send("SETUP", track, alloc::vec![("Transport", String::from("RTP/AVP/TCP;unicast;interleaved=2-3"))], true, out);
+                    }
+                    None => self.play(out),
+                }
+            }
+            State::SettingUpAudio => self.play(out),
+            State::Starting => self.state = State::Playing,
+            State::Playing => {}
+        }
+        Ok(())
+    }
+
+    /// The connection is gone: the segment in progress, cut at its last whole frame.
+    pub fn finish(&mut self) -> Option<Segment> {
+        let (assembler, segmenter) = (self.assembler.as_mut()?, self.segmenter.as_mut()?);
+        let mut done = None;
+        if let Some(frame) = assembler.flush() {
+            done = segmenter.push(frame, &assembler.sets);
+        }
+        // The last frame may itself have ended a segment: that one is the recording; a
+        // one-frame remainder is not worth a file.
+        done.or_else(|| segmenter.flush())
+    }
+
+    /// The segment length to cut at, in seconds (10 unless set).
+    pub fn set_segment_seconds(&mut self, seconds: u32) {
+        self.segment_seconds = seconds;
+        if let Some(s) = &mut self.segmenter {
+            s.target = seconds * crate::segment::TICKS_PER_SECOND;
+        }
+    }
+}

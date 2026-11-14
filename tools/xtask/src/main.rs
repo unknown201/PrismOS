@@ -32,7 +32,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "recorderd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -130,7 +130,7 @@ fn main() {
                 tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-gpu-check.manifest.toml", &fs::read(root.join("linux/frigate-gpu-check/frigate-gpu-check.manifest.toml")).unwrap());
-                for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check"] {
+                for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check", "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench"] {
                     tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
                 }
             }

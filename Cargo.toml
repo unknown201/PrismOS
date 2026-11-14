@@ -13,6 +13,7 @@ members = [
     "crates/prism-esp",
     "crates/prism-lockfree",
     "crates/prism-smb",
+    "crates/prism-rec",
     "crates/prism-netcfg",
     "crates/prism-detect",
     "user/prism-rt",
@@ -27,6 +28,7 @@ members = [
     "user/procd",
     "user/hello",
     "user/pkgd",
+    "user/recorderd",
     "user/blkd",
     "user/commands",
     "user/linuxd",
@@ -52,6 +54,7 @@ prism-web = { path = "crates/prism-web" }
 prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
 prism-smb = { path = "crates/prism-smb" }
+prism-rec = { path = "crates/prism-rec" }
 prism-netcfg = { path = "crates/prism-netcfg" }
 prism-detect = { path = "crates/prism-detect" }
 prism-elf = { path = "crates/prism-elf" }

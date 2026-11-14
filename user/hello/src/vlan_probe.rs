@@ -1,6 +1,7 @@
 //! `vlan-probe`: a test program for VLAN interfaces (VLAN proposal V2/V3, tools/test_vlan.py).
 //!
-//! `<tag> [listen] [connect <ip>...]`:
+//! `<tag> [second] [listen] [connect <ip>...]`:
+//! - `second`: use the program's second network (`slots::NETWORK2`) instead of its first.
 //! - `listen`: accept TCP on port 7 on its network and answer `pong`.
 //! - `connect`: every two seconds try each address's port 7 and report on the serial
 //!   console when what happens changes: `answered` (pong), `refused` (reset: the address is
@@ -35,8 +36,11 @@ fn parse_ipv4(s: &str) -> Option<u64> {
     (n == 4).then_some(v)
 }
 
+/// The network every call goes to: the first, unless `second` was given.
+static NETWORK: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(slots::ARG1);
+
 fn call(m: ipc::Message) -> Option<ipc::Reply> {
-    m.call(slots::ARG1).ok()
+    m.call(NETWORK.load(core::sync::atomic::Ordering::Relaxed)).ok()
 }
 
 /// A listener on port 7 (retried until netd takes it).
@@ -111,6 +115,9 @@ fn main(_: u64) {
         dprintln!("vlan-probe: usage: <tag> [listen] [connect <ip>...]");
         return;
     };
+    if rest.first() == Some(&"second") {
+        NETWORK.store(slots::NETWORK2, core::sync::atomic::Ordering::Relaxed);
+    }
     let l = rest.contains(&"listen").then(|| open_listener(tag, ntf));
     let targets: Vec<(&str, u64)> = rest
         .iter()

@@ -1,0 +1,17 @@
+# Recorder measurement (tools/test_recorder.py --measure): five fake cameras recorded by
+# Frigate's own FFmpeg recorders. Never part of the default boot or publisher.
+[program]
+name = "frigate-ffrec-bench"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "frigate-ffrec-bench"
+abi = "linux"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py ffmpeg-record 5"
+mounts = ["/config=/var/frigate-ffrec-bench/config tags=frigate-ffrec-bench", "/media/frigate=/var/frigate-ffrec-bench/media tags=frigate-ffrec-bench", "/tmp/cache=memory:cache size=1G"]
+movable = false

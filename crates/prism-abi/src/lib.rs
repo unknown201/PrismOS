@@ -487,6 +487,10 @@ pub mod slots {
     pub const FIRST_FREE: CapSlot = 16;
     /// A program's capability to `authd` (manifest service `auth`), granted before it starts.
     pub const AUTH: CapSlot = 16;
+    /// A native program's second network that is not the internal one (a `vif+=` of its
+    /// workload, such as the camera VLAN beside the LAN at `ARG1`; the internal network
+    /// stays at `ARG7`), granted by `procd` before it starts.
+    pub const NETWORK2: CapSlot = 17;
 }
 
 pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"

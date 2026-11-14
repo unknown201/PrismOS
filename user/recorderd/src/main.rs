@@ -1,0 +1,439 @@
+//! `recorderd`: records cameras without FFmpeg (docs/proposals/2026-11-14-native-recorder.md).
+//!
+//! For every camera in `<config>/prism-recorder.conf` (written by the Frigate launcher:
+//! `# written <unix seconds>`, then `name rtsp://user:password@host/path` per line) a
+//! thread holds the RTSP session of the main stream and writes each finished segment to
+//! `<media>/spool/<name>@<start>.mp4` on the store, where Frigate's recording maintainer
+//! takes it over with a rename. The file is read again every few seconds: cameras follow
+//! it, and without the file (the launcher removes it when Frigate records with FFmpeg)
+//! nothing is recorded. A file written before this start is another start's: the launcher
+//! writes it anew each time, and the workload's components start together.
+//!
+//! It runs as a component of the Frigate workload, so with that workload's service
+//! principal: its networks (the LAN at ARG1, the camera VLAN at NETWORK2) and its store tags.
+//! Arguments: `config=<store path> media=<store path> tag=<tag>`; `cam=<name>,<url>` (any
+//! number) names cameras directly instead of the file, for the check fixture.
+
+#![no_std]
+#![no_main]
+
+extern crate alloc;
+
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use prism_abi::{CapSlot, ProgramInfo, Rights, net, slots};
+use prism_rec::mp4;
+use prism_rec::segment::{Segment, TICKS_PER_SECOND};
+use prism_rec::session::Session;
+use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
+use prism_store::Store;
+
+prism_rt::entry!(main);
+
+const STORE: CapSlot = slots::ARG6;
+/// Notification bits of a camera thread: its timer, its connection.
+const BIT_TIMER: u64 = 1;
+const BIT_NET: u64 = 2;
+/// One bulk receive takes at most this much (netd's receive buffer is 128 KiB).
+const RECV_BYTES: usize = 128 << 10;
+/// A stream that sends nothing for this long is made again.
+const STALL_MS: u64 = 10_000;
+
+#[derive(Clone, PartialEq, Eq)]
+struct Camera {
+    name: String,
+    url: String,
+}
+
+struct Setup {
+    media: String,
+    tag: String,
+    /// The workload's networks: (endpoint, address, prefix length), the first one first.
+    networks: Vec<(CapSlot, u32, u32)>,
+}
+
+static SETUP: spin::Once<Setup> = spin::Once::new();
+/// The cameras to record, by thread: a thread whose camera here is no longer the one it
+/// records ends that session and takes the new one (None: nothing to record).
+static CAMERAS: spin::Mutex<Vec<Option<Camera>>> = spin::Mutex::new(Vec::new());
+
+fn camera_of(index: usize) -> Option<Camera> {
+    CAMERAS.lock().get(index).cloned().flatten()
+}
+/// Segments and bytes stored, connections made (the minute's line).
+static STORED: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+fn sleep(ntf: CapSlot, ms: u64) {
+    let _ = ipc::timer_set(ntf, ms, BIT_TIMER);
+    let _ = ipc::wait(ntf);
+}
+
+fn ipv4(s: &str) -> Option<u32> {
+    let mut ip = 0u32;
+    let mut n = 0;
+    for p in s.split('.') {
+        ip = ip << 8 | p.parse::<u8>().ok()? as u32;
+        n += 1;
+    }
+    (n == 4).then_some(ip)
+}
+
+fn dotted(ip: u32) -> String {
+    format!("{}.{}.{}.{}", ip >> 24, ip >> 16 & 255, ip >> 8 & 255, ip & 255)
+}
+
+/// An endpoint's address and prefix length, once its interface has one.
+fn network_info(ep: CapSlot) -> Option<(u32, u32)> {
+    let r = ipc::Message::new(net::INFO).call(ep).ok()?;
+    (r.label() == 0 && r.word(1) != 0).then(|| (r.word(1) as u32, r.word(2) as u32))
+}
+
+/// The network a connection to `ip` leaves through: the one whose subnet holds it, else
+/// the first (which has the default route).
+fn network_for(ip: u32) -> CapSlot {
+    let setup = SETUP.get().unwrap();
+    let mask = |prefix: u32| if prefix == 0 { 0 } else { u32::MAX << (32 - prefix.min(32)) };
+    setup.networks.iter().find(|(_, own, prefix)| ip & mask(*prefix) == own & mask(*prefix)).or(setup.networks.first()).map(|n| n.0).unwrap_or(slots::ARG1)
+}
+
+/// A name's address, asked on the first network (the LAN's DNS knows the cameras).
+fn resolve(host: &str, ntf: CapSlot) -> Result<u32, String> {
+    if let Some(ip) = ipv4(host) {
+        return Ok(ip);
+    }
+    let ep = SETUP.get().unwrap().networks.first().map(|n| n.0).unwrap_or(slots::ARG1);
+    let r = ipc::Message::new(net::DNS_QUERY).bytes(host.as_bytes()).call(ep).map_err(|e| format!("netd: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(format!("cannot look {host} up (no DNS server on the network?)"));
+    }
+    let id = r.word(0);
+    let deadline = sys::uptime_ms() + 10_000;
+    loop {
+        let r = ipc::Message::new(net::DNS_RESULT).word(id).call(ep).map_err(|e| format!("netd: {e:?}"))?;
+        match r.label() {
+            0 if r.word(0) > 0 => return Ok(r.word(1) as u32),
+            0 | 1 => return Err(format!("{host}: no such name")),
+            _ if sys::uptime_ms() > deadline => return Err(format!("{host}: the DNS server did not answer")),
+            _ => sleep(ntf, 50),
+        }
+    }
+}
+
+/// One TCP connection through netd, with a frame for bulk receives.
+struct Tcp {
+    ep: CapSlot,
+    h: u64,
+    frame: CapSlot,
+    va: u64,
+}
+
+impl Tcp {
+    /// Connect and wait until the connection is up (10 s).
+    fn open(ep: CapSlot, ip: u32, port: u16, ntf: CapSlot, frame: (CapSlot, u64)) -> Result<Tcp, String> {
+        let r = ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).call(ep).map_err(|e| format!("netd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(format!("cannot connect to {}:{port}", dotted(ip)));
+        }
+        let t = Tcp { ep, h: r.word(0), frame: frame.0, va: frame.1 };
+        if let Ok(c) = cap::copy(0, ntf, 0, Rights::SEND) {
+            let _ = ipc::Message::new(net::TCP_SUBSCRIBE).word(t.h).word(BIT_NET).cap(c).call(ep);
+        }
+        let deadline = sys::uptime_ms() + 10_000;
+        loop {
+            match ipc::Message::new(net::TCP_INFO).word(t.h).call(ep) {
+                Ok(r) if r.label() == 0 && r.word(0) & net::READY_SEND != 0 => return Ok(t),
+                Ok(r) if r.label() == 0 && r.word(0) & net::READY_ERROR == 0 && sys::uptime_ms() < deadline => sleep(ntf, 20),
+                _ => return Err(format!("{}:{port} does not answer", dotted(ip))),
+            }
+        }
+    }
+
+    fn send(&self, mut data: &[u8], ntf: CapSlot) -> Result<(), String> {
+        let deadline = sys::uptime_ms() + 5_000;
+        while !data.is_empty() {
+            let r = ipc::Message::new(net::TCP_SEND).word(self.h).bytes(&data[..data.len().min(net::MAX_BYTES - 16)]).call(self.ep).map_err(|e| format!("netd: {e:?}"))?;
+            if r.label() != 0 {
+                return Err(String::from("the connection broke while sending"));
+            }
+            let n = r.word(0) as usize;
+            if n == 0 {
+                if sys::uptime_ms() > deadline {
+                    return Err(String::from("the camera takes no data"));
+                }
+                sleep(ntf, 20);
+            }
+            data = &data[n..];
+        }
+        Ok(())
+    }
+
+    /// Everything netd holds for the connection, in one call: the bytes (empty: nothing
+    /// yet) and whether the camera closed.
+    fn recv(&self) -> Result<(&[u8], bool), String> {
+        let r = ipc::Message::new(net::TCP_RECV_FRAME).word(self.h).word(RECV_BYTES as u64).word(0).word(1).cap(self.frame).call(self.ep).map_err(|e| format!("netd: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(String::from("the connection broke"));
+        }
+        let n = (r.word(1) as usize).min(RECV_BYTES);
+        // SAFETY: the frame is RECV_BYTES long and mapped at `va` for this thread's life;
+        // netd wrote its first n bytes before it replied.
+        let data = unsafe { core::slice::from_raw_parts(self.va as *const u8, n) };
+        Ok((data, n == 0 && r.word(0) & 0xff == net::TCP_FINISHED))
+    }
+}
+
+impl Drop for Tcp {
+    fn drop(&mut self) {
+        let _ = ipc::Message::new(net::TCP_CLOSE).word(self.h).call(self.ep);
+    }
+}
+
+/// `YYYYmmddHHMMSS+0000` (Frigate's cache name format) for a Unix time in seconds.
+fn stamp(unix: u64) -> String {
+    let (days, rest) = (unix / 86_400, unix % 86_400);
+    // Days since 1970-01-01 to a civil date (Howard Hinnant's algorithm).
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let (day, month) = (doy - (153 * mp + 2) / 5 + 1, if mp < 10 { mp + 3 } else { mp - 9 });
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}{month:02}{day:02}{:02}{:02}{:02}+0000", rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// Write a finished segment to the spool: under a `.part` name first, then renamed, so a
+/// file named `.mp4` is whole.
+fn store_segment(camera: &Camera, segment: &Segment) -> Result<usize, String> {
+    let setup = SETUP.get().unwrap();
+    let bytes = mp4::write(segment).map_err(|e| format!("{e:?}"))?;
+    // The segment's first frame arrived its length ago (to the nearest second).
+    let length_ms = segment.ticks() * 1000 / TICKS_PER_SECOND as u64;
+    let start = (sys::wall_ms().saturating_sub(length_ms) + 500) / 1000;
+    let name = format!("{}/spool/{}@{}", setup.media, camera.name, stamp(start));
+    let store = Store(STORE);
+    let part = format!("{name}.part");
+    store.put(&[setup.tag.as_str()], Some(&part), true, &bytes).map_err(|e| format!("store: {e}"))?;
+    store.alias_move(&part, &format!("{name}.mp4"), true).map_err(|e| format!("store: {e}"))?;
+    STORED[0].fetch_add(1, Ordering::Relaxed);
+    STORED[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+    Ok(bytes.len())
+}
+
+/// One connection's life: from the first request until it fails or stalls.
+fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) -> Result<(), String> {
+    let mut session = Session::new(&camera.url).ok_or("not an rtsp:// URL")?;
+    let ip = resolve(session.host(), ntf)?;
+    let tcp = Tcp::open(network_for(ip), ip, session.port(), ntf, frame)?;
+    STORED[2].fetch_add(1, Ordering::Relaxed);
+    let mut out = Vec::new();
+    session.start(&mut out);
+    tcp.send(&out, ntf)?;
+    let (mut last_data, mut last_alive) = (sys::uptime_ms(), sys::uptime_ms());
+    let mut timer_pending = false;
+    let mut said_playing = false;
+    let mut segments = Vec::new();
+    loop {
+        // Take all there is; then sleep until netd says more came, a second at most.
+        loop {
+            let (data, finished) = tcp.recv()?;
+            if finished {
+                if let Some(s) = session.finish() {
+                    let _ = store_segment(camera, &s);
+                }
+                return Err(String::from("the camera closed the connection"));
+            }
+            if data.is_empty() {
+                break;
+            }
+            last_data = sys::uptime_ms();
+            out.clear();
+            if let Err(e) = session.received(data, &mut out, &mut segments) {
+                return Err(e.0);
+            }
+            if !out.is_empty() {
+                tcp.send(&out, ntf)?;
+            }
+            for s in segments.drain(..) {
+                if let Err(e) = store_segment(camera, &s) {
+                    dprintln!("recorderd: {}: a segment was not stored: {e}", camera.name);
+                }
+            }
+        }
+        if session.playing() && !said_playing {
+            said_playing = true;
+            dprintln!("recorderd: {}: recording {:?} from {}", camera.name, session.video().map(|v| v.codec), dotted(ip));
+        }
+        if camera_of(index).as_ref() != Some(camera) {
+            // No longer this thread's camera: what is recorded so far is kept.
+            if let Some(s) = session.finish() {
+                let _ = store_segment(camera, &s);
+            }
+            out.clear();
+            session.teardown(&mut out);
+            let _ = tcp.send(&out, ntf);
+            return Ok(());
+        }
+        let now = sys::uptime_ms();
+        if now.saturating_sub(last_data) > STALL_MS {
+            if let Some(s) = session.finish() {
+                let _ = store_segment(camera, &s);
+            }
+            return Err(format!("nothing arrived for {} s", STALL_MS / 1000));
+        }
+        if session.playing() && now.saturating_sub(last_alive) >= session.keep_alive_every() as u64 * 1000 {
+            last_alive = now;
+            out.clear();
+            session.keep_alive(&mut out);
+            tcp.send(&out, ntf)?;
+        }
+        if !timer_pending {
+            let _ = ipc::timer_set(ntf, 1000, BIT_TIMER);
+            timer_pending = true;
+        }
+        if ipc::wait(ntf).unwrap_or(0) & BIT_TIMER != 0 {
+            timer_pending = false;
+        }
+    }
+}
+
+extern "C" fn camera_thread(index: u64) -> ! {
+    let index = index as usize;
+    let ntf = ipc::notification_create().expect("notification");
+    let frame = mem::alloc_mapped((RECV_BYTES / 4096) as u64).expect("receive frame");
+    let mut backoff = 1_000;
+    loop {
+        let Some(camera) = camera_of(index) else {
+            sleep(ntf, 2_000);
+            backoff = 1_000;
+            continue;
+        };
+        let started = sys::uptime_ms();
+        match record(index, &camera, ntf, frame) {
+            Ok(()) => {
+                dprintln!("recorderd: {}: no longer recorded as configured before", camera.name);
+                backoff = 1_000;
+                continue;
+            }
+            Err(e) => dprintln!("recorderd: {}: {e}; again in {} s", camera.name, backoff / 1000),
+        }
+        // A session that held for a minute starts over at once the next time.
+        if sys::uptime_ms().saturating_sub(started) > 60_000 {
+            backoff = 1_000;
+        }
+        // Wait in steps, so a changed configuration is taken up soon.
+        let until = sys::uptime_ms() + backoff;
+        while sys::uptime_ms() < until && camera_of(index).as_ref() == Some(&camera) {
+            sleep(ntf, 1_000);
+        }
+        backoff = (backoff * 2).min(30_000);
+    }
+}
+
+/// The cameras of the launcher's file. None: no file, or one written before `since`
+/// (unix seconds): another start's.
+fn cameras_of(text: &str, since: u64) -> Option<Vec<Camera>> {
+    let written: u64 = text.lines().find_map(|l| l.trim().strip_prefix("# written "))?.trim().parse().ok()?;
+    if written < since {
+        return None;
+    }
+    Some(
+        text.lines()
+            .filter_map(|l| l.trim().split_once(char::is_whitespace))
+            .filter(|(name, _)| !name.starts_with('#'))
+            .map(|(name, url)| Camera { name: name.to_string(), url: url.trim().to_string() })
+            .collect(),
+    )
+}
+
+fn main(_arg: u64) {
+    let info = ProgramInfo::current();
+    let arg = |key: &str| info.args().split_whitespace().find_map(|a| a.strip_prefix(key).map(|v| v.to_string()));
+    let (Some(media), Some(tag)) = (arg("media="), arg("tag=")) else {
+        dprintln!("recorderd: arguments: media=<store path> tag=<tag> and config=<store path> or cam=<name>,<url>...");
+        return;
+    };
+    let ntf = ipc::notification_create().expect("notification");
+    let store = Store(STORE);
+    // Cameras named in the arguments (the check fixture), else the file the Frigate
+    // launcher writes when it starts.
+    let fixed: Vec<Camera> = info
+        .args()
+        .split_whitespace()
+        .filter_map(|a| a.strip_prefix("cam=")?.split_once(','))
+        .map(|(name, url)| Camera { name: name.to_string(), url: url.to_string() })
+        .collect();
+    let config = arg("config=").map(|c| format!("{c}/prism-recorder.conf"));
+    if fixed.is_empty() && config.is_none() {
+        dprintln!("recorderd: neither config= nor cam= given");
+        return;
+    }
+    // The launcher starts when this does (give or take the clocks' rounding).
+    let since = (sys::wall_ms() / 1000).saturating_sub(5);
+    // The workload's networks, once their interfaces have addresses (DHCP): 30 s at most.
+    let mut networks = Vec::new();
+    let deadline = sys::uptime_ms() + 30_000;
+    for ep in [slots::ARG1, slots::NETWORK2] {
+        loop {
+            match network_info(ep) {
+                Some((ip, prefix)) => {
+                    networks.push((ep, ip, prefix));
+                    break;
+                }
+                None if sys::uptime_ms() < deadline && ep == slots::ARG1 => sleep(ntf, 500),
+                None => break,
+            }
+        }
+    }
+    let _ = store.mkdir(&format!("{media}/spool"));
+    dprintln!("recorderd: network(s) {}", networks.iter().map(|n| format!("{}/{}", dotted(n.1), n.2)).collect::<Vec<_>>().join(" "));
+    SETUP.call_once(|| Setup { media, tag, networks });
+    let mut threads = 0;
+    let mut current: Option<Vec<Camera>> = None;
+    // The minute's line: what was stored.
+    let mut last = [0u64; 3];
+    let mut next_line = sys::uptime_ms() + 60_000;
+    loop {
+        // What to record now. A read that failed changes nothing.
+        let wanted = match &config {
+            _ if !fixed.is_empty() => Some(fixed.clone()),
+            Some(path) => match store.read_path(path) {
+                Ok(Some(bytes)) => Some(cameras_of(&String::from_utf8_lossy(&bytes), since).unwrap_or_default()),
+                Ok(None) => Some(Vec::new()),
+                Err(_) => None,
+            },
+            None => None,
+        };
+        if let Some(wanted) = wanted
+            && current.as_ref() != Some(&wanted)
+        {
+            dprintln!("recorderd: {} camera(s) to record: {}", wanted.len(), wanted.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" "));
+            {
+                let mut cameras = CAMERAS.lock();
+                let slots = wanted.len().max(cameras.len());
+                *cameras = (0..slots).map(|i| wanted.get(i).cloned()).collect();
+            }
+            while threads < wanted.len() {
+                if thread::spawn(camera_thread, threads as u64).is_err() {
+                    dprintln!("recorderd: no thread for camera {threads}");
+                    break;
+                }
+                threads += 1;
+            }
+            current = Some(wanted);
+        }
+        sleep(ntf, 5_000);
+        if sys::uptime_ms() >= next_line {
+            next_line += 60_000;
+            let now = [STORED[0].load(Ordering::Relaxed), STORED[1].load(Ordering::Relaxed), STORED[2].load(Ordering::Relaxed)];
+            if current.as_ref().is_some_and(|c| !c.is_empty()) || now[0] != last[0] {
+                dprintln!("recorderd: in 60 s: {} segment(s), {} KiB stored, {} connection(s) made", now[0] - last[0], (now[1] - last[1]) >> 10, now[2] - last[2]);
+            }
+            last = now;
+        }
+    }
+}
