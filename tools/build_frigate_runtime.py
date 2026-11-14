@@ -238,6 +238,9 @@ def write_rootfs(index, selected, seed=None):
                  # The PrismOS GPU detector plugin and its qualification check (docs/frigate-gpu.md).
                  ('opt/frigate/frigate/prism_gpu.py', ROOT / 'linux/frigate/runtime/prism_gpu.py'),
                  ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', ROOT / 'linux/frigate/runtime/prism_nvidia.py'),
+                 # The native detector: the node's GPU through detectd, ONNX on the CPU as the fallback.
+                 ('opt/frigate/frigate/prism_detect.py', ROOT / 'linux/frigate/runtime/prism_detect.py'),
+                 ('opt/frigate/frigate/detectors/plugins/prism_native.py', ROOT / 'linux/frigate/runtime/prism_native.py'),
                  ('opt/probe/qualify_gpu.py', ROOT / 'linux/frigate/qualify_gpu.py')]
         if seed is not None:
             # A development seed: the launcher copies opt/prism/seed/config into an empty /config.

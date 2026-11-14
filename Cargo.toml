@@ -19,6 +19,7 @@ members = [
     "user/prism-store",
     "user/init",
     "user/gpud",
+    "user/detectd",
     "user/console",
     "user/shell",
     "user/netd",

@@ -110,7 +110,8 @@ impl Detector {
             launches,
             independent,
             steps,
-            input: bytes_of(&plan, plan.input)?,
+            // The caller's input is the start of the shared region, whatever form it takes.
+            input: 0..plan.input_bytes,
             output: bytes_of(&plan, plan.output)?,
             input_shape: plan.values[plan.input].shape.clone(),
             output_shape: plan.values[plan.output].shape.clone(),
@@ -119,9 +120,15 @@ impl Detector {
         })
     }
 
-    /// The input tensor (little-endian f32, ONNX's order), to fill before `run`.
+    /// The input to fill before `run`: little-endian f32 in ONNX's order, or a frame's
+    /// bytes when the plan was made for them (`plan::Input`).
     pub fn input(&mut self) -> &mut [u8] {
         &mut self.io.bytes()[self.input.clone()]
+    }
+
+    /// Bytes of the input.
+    pub fn input_len(&self) -> usize {
+        self.input.len()
     }
 
     /// The output tensor of the last `run`.

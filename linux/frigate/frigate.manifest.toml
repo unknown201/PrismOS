@@ -29,7 +29,9 @@ binary = "frigate"
 rootfs = "frigate-rootfs.tar"
 # The CPython entry point is the PrismOS supervisor: go2rtc, nginx and Frigate (runtime/launch.py).
 args = "-B /prism-frigate.py"
-services = ["gpu-buffer"]
+# gpu-detect: object detection on the node's GPU through detectd (the prism_native
+# detector). Once per machine: policy allow use service:gpu-detect to svc:frigate
+services = ["gpu-buffer", "gpu-detect"]
 # The store mounts belong to svc:frigate; camera credentials and recordings stay private.
 # /tmp/cache (recording segments before they are moved to /media, ZeroMQ sockets, preview
 # frames) is kept in memory, as Docker's tmpfs for it: on the store every recorded byte was

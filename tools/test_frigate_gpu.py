@@ -7,6 +7,9 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('prism_gpu', ROOT / 'linux/frigate/runtime/prism_gpu.py')
 gpu = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gpu)
+spec = importlib.util.spec_from_file_location('prism_detect', ROOT / 'linux/frigate/runtime/prism_detect.py')
+detect = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(detect)
 
 
 class Options:
@@ -110,6 +113,63 @@ class GpuPolicyTests(unittest.TestCase):
         self.assertEqual(len(gpu.frame_hashes('# header\n' + row + '\n' + row)), 2)
         with self.assertRaises(gpu.GpuUnavailable):
             gpu.frame_hashes(row)
+
+
+class NativeDetection(unittest.TestCase):
+    """frigate.prism_detect against a stand-in for the system call."""
+
+    def service(self, shape=(1, 3, 4, 6), output=(1, 84, 5), fail=0):
+        import ctypes
+        calls = []
+
+        def syscall(operation, *args):
+            calls.append(operation)
+            if fail:
+                return -fail
+            if operation == detect.INFO:
+                words = (ctypes.c_uint64 * detect.INFO_WORDS).from_address(args[0])
+                frame = shape[1] * shape[2] * shape[3]
+                words[:] = [1, frame, 4 * output[0] * output[1] * output[2], *shape, *output, 0]
+                return 0
+            frame = (ctypes.c_uint8 * args[1]).from_address(args[0])
+            out = (ctypes.c_float * (args[3] // 4)).from_address(args[2])
+            # The "model": every output is the sum of the frame's bytes.
+            out[:] = [float(sum(frame))] * len(out)
+            return 1234
+
+        return syscall, calls
+
+    def test_frame_in_tensor_out(self):
+        import numpy as np
+        syscall, calls = self.service()
+        model = detect.NativeModel(syscall)
+        self.assertEqual((model.width, model.height, model.channels, model.output_shape), (6, 4, 3, (1, 84, 5)))
+        frame = np.arange(4 * 6 * 3, dtype=np.uint8).reshape(1, 4, 6, 3)
+        (out,) = model.run(None, {'images': frame})
+        self.assertEqual(out.shape, (1, 84, 5))
+        self.assertEqual(float(out[0, 0, 0]), float(frame.sum()))
+        self.assertEqual(model.gpu_us, 1234)
+        # A normalised [1, C, H, W] tensor is the same frame.
+        (again,) = model.run(None, {'images': (frame[0].transpose(2, 0, 1)[None] / 255.0).astype(np.float32)})
+        self.assertEqual(float(again[0, 0, 0]), float(frame.sum()))
+        self.assertEqual(calls, [detect.INFO, detect.RUN, detect.RUN])
+        with self.assertRaises(ValueError):
+            model.run(None, {'images': np.zeros((1, 5, 6, 3), np.uint8)})
+
+    def test_unavailable_says_why(self):
+        import errno
+        for code, text in [(errno.EACCES, 'gpu-detect'), (errno.ENODEV, 'model onnx detector'), (errno.ENOSYS, 'no detection service')]:
+            syscall, _ = self.service(fail=code)
+            with self.assertRaisesRegex(detect.DetectUnavailable, text):
+                detect.NativeModel(syscall)
+
+    def test_a_failed_frame_is_an_error_not_a_result(self):
+        import numpy as np
+        syscall, _ = self.service()
+        model = detect.NativeModel(syscall)
+        model._syscall = lambda *args: -5
+        with self.assertRaises(detect.DetectUnavailable):
+            model.run(None, {'images': np.zeros((1, 4, 6, 3), np.uint8)})
 
 
 if __name__ == '__main__':

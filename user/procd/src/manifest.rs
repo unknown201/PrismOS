@@ -261,7 +261,7 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu" || s == "gpu-buffer") {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu" || s == "gpu-buffer" || s == "gpu-detect") {
                 // A GPU context stays with its GPU. Everything else moves (W3): its services
                 // are granted again on the destination (the store is one for the machine,
                 // its network interface follows it, its own endpoint comes back empty), a

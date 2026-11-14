@@ -398,6 +398,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "detectd"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-commands",
+ "prism-detect",
+ "prism-rt",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

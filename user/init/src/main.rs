@@ -122,6 +122,7 @@ fn main(_arg: u64) {
     let share_ep = ipc::endpoint_create().expect("share endpoint");
     let fs_ep = ipc::endpoint_create().expect("fs endpoint");
     let gpu_ep = ipc::endpoint_create().expect("gpu endpoint");
+    let detect_ep = ipc::endpoint_create().expect("detect endpoint");
     let auth_ep = ipc::endpoint_create().expect("auth endpoint");
     *AUTHD.lock() = auth_ep;
 
@@ -296,6 +297,14 @@ fn main(_arg: u64) {
         // Firmware and CUDA kernels come from the store (a package may replace them).
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
+    // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
+    // GPU among them (its model comes from the store).
+    start_service(&archive, "detectd", "", &[
+        pool.clone(),
+        Grant(detect_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
+        Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+        Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
+    ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
     start_service(&archive, "sharefsd", "", &[
         pool.clone(),
@@ -338,6 +347,7 @@ fn main(_arg: u64) {
         // The ARG slots are full: the GPU service sits at the first free slot, authd next.
         Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
         Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        Grant(detect_ep, slots::FIRST_FREE + 2, Rights::SEND | Rights::GRANT),
     ]);
     // The web interface is not started here: it is a workload (webd.manifest.toml:
     // `singleton`, `autostart`), one instance for the machine, placed by procd's leader.

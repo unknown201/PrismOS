@@ -290,27 +290,42 @@ except between launches the planner knows are independent (12 of 260 here). Stil
 more positions or output channels per thread, a finer split, `Add` fused into the
 convolution, and whether the order without waits can be relied on.
 
-### How Frigate reaches it (designed, not built)
+### How Frigate reaches it (built 2026-11-14; not yet run with Frigate or on the card)
 
 The 2026-11-05 text proposed uploading the frame through the `gpu-buffer` bridge. That
 cannot work as written: each buffer context has a private GPU address space, which the
 compute channel that runs kernels does not map (by design). The interface is instead
-narrower than buffers:
+narrower than buffers, and Frigate runs on the GPU node (Josh's decision, 2026-11-14):
 
-- a native service holds the `gpu` capability, loads one model named by the machine's
-  configuration and answers one request: a frame of `H x W x 3` bytes in, the output
-  tensor out;
-- linuxd offers that to Linux processes whose component asks for `services =
-  ["gpu-detect"]` and whose owner has `policy allow use service:gpu-detect to
-  svc:frigate` (closed by default in authd, like `gpu-buffer`);
-- a Frigate plugin `prism_native` (beside `prism_nvidia`) sends the frame and hands the
-  tensor to upstream's `yolo-generic` post-processing; `onnx` on the CPU stays the
-  configured fallback.
+- **`detectd`** (`user/detectd`, started by init after gpud) holds the `gpu` capability
+  and answers `prism_abi::detect`: `INFO`, and `DETECT` with a frame capability holding
+  `H x W x 3` bytes, in which the output tensor comes back. The model is the machine's:
+  the one store object tagged `model onnx detector` (`store tag <target> detector` on a
+  model `detect check <url>` stored). It is planned and loaded at the first request; a
+  node without a card or a model answers `ENODEV` with the reason and tries again later.
+- **procd** hands detectd's endpoint to linuxd, never to a program, for a Linux component
+  that asks for `services = ["gpu-detect"]`. authd keeps `service:gpu-detect` closed by
+  default; the grant is `policy allow use service:gpu-detect to svc:frigate`. Such a
+  component stays on its node.
+- **linuxd** (`detect.rs`) offers the system call `prism_abi::linux::gpu_detect`: `INFO`
+  (frame size, shapes) and `RUN` (frame address, output address). It copies through one
+  frame per process. A program without the grant gets `EACCES`.
+- **Frigate** (`linux/frigate/runtime/prism_detect.py`, `prism_native.py`): the
+  `prism_native` detector sends the frame Frigate already holds (`input_tensor: nhwc`,
+  `input_dtype: int`) and gives the tensor to upstream's `yolo-generic` post-processing
+  unchanged. When the service is unavailable at start, or a frame fails later, it logs
+  why and continues with ONNX Runtime on the CPU from `model.path` (`fallback: false`
+  refuses instead). `linux/frigate/config.example.yml` has the configuration.
 
 Frigate never holds a GPU address, a kernel or the `gpu` capability, and needs no
 `gpu-buffer` grant for detection. FFmpeg decoding stays on the CPU until the NVDEC gate
 below; the camera benchmark measured decode at about 3% of the machine for five sub
 streams at 20 fps, so that gate is not on this path.
+
+Checked so far: the image boots in local QEMU with detectd started and no card; host
+tests drive the plugin's model class against a stand-in for the system call
+(`tools/test_frigate_gpu.py`). Not yet checked: the system call from a Linux process,
+detectd on the card, and Frigate's detections through it.
 
 ### Checking it
 

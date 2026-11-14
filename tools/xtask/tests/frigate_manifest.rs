@@ -24,6 +24,7 @@ fn frigate_is_an_explicit_service_workload_with_private_persistent_mounts() {
     assert_eq!(c.binary, "frigate");
     assert!(c.services.iter().any(|s| s == "linux"));
     assert!(c.services.iter().any(|s| s == "gpu-buffer"));
+    assert!(c.services.iter().any(|s| s == "gpu-detect"));
     assert!(!c.services.iter().any(|s| s == "gpu"));
     assert!(c.services.iter().any(|s| s == "rootfs=frigate-rootfs.tar"));
     assert!(

@@ -63,6 +63,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
     let act = match nr {
         SYS_CLONE if crate::process::is_thread_clone(nr, a[0]) => ret(crate::process::clone_thread(t, ti, regs, a)),
         prism_abi::linux::gpu_buffer::SYSCALL => ret(crate::gpu::syscall(t, a)),
+        prism_abi::linux::gpu_detect::SYSCALL => ret(crate::detect::syscall(t, a)),
         SYS_EXIT => {
             if t.threads.len() <= 1 {
                 t.exited = true;
