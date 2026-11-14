@@ -815,6 +815,23 @@ Open items:
 - linuxd hangs in the `mixed` stress case about 1 run in 10 (WHPX, 8 CPUs): its event
   thread stops printing, the guest and casd go on, no CPU reset. `PRISM_TEST_HANG_PROFILE=1`
   profiles a case that never finishes before QEMU is stopped.
+- linuxd sometimes never comes up: it starts, and its main thread never sees all eight
+  per-CPU serve threads make their endpoints ("linuxd: up" never printed; the shell then
+  hangs in the soak script's `top`). Soaks 82 and 85, 2 of 6 boots since perf-cameras
+  (kernel: woken and new threads placed on idle CPUs), none before. Logs
+  `out/serial-soak82-full.log`, `out/serial-soak85-noboot.log`.
+- linuxd's small-block slabs are never given back: 68 MiB kept after an hour of Frigate
+  (soak 84; casd 4 MiB). With the allocator's authors: return fully free slabs, or a cap
+  per size.
+- `timers` fails after `framepipe` in the same boot with and without the small-block
+  allocator (deadlines 128-355 ms against 200; 5 of 6 runs): deadlines are still the
+  event thread's (S2 of the waiting-core proposal).
+- The API waits on store calls made under its process's lock: newfstatat, fstat, lseek,
+  unlink on store paths take 270-530 ms each with casd 85-90% busy, and the process's
+  other threads (the API's) wait behind them. S3 made store open, read, write and fsync
+  unlocked; the stat family, unlink, rename and lseek of store files are next.
+- linuxd's BLAKE3 in soak 84's first report was a symbolisation of the wrong build (the
+  binary was rebuilt after the deploy): profile against the deployed commit's build.
 - A native service's failed allocation aborts it ("memory allocation of N bytes failed"):
   a Linux program with 8,000 mappings and 40 forked copies of them exhausted the 1 GiB
   test VM and linuxd stopped with it.
