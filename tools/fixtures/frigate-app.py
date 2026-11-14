@@ -40,7 +40,39 @@ with open('/config/.procfs-open-file-check', 'w+') as file:
 os.unlink('/config/.procfs-open-file-check')
 print('frigate-app: upstream psutil process discovery OK', flush=True)
 mode = sys.argv[1] if len(sys.argv) > 1 else 'validate'
-if mode != 'live':
+if mode == 'recorder':
+    # One camera, the fake one on the PC (QEMU's user network: 10.0.2.2), recorded by the
+    # native recorder: the launcher is told so, writes the recorder's file and makes
+    # Frigate take segments from the spool.
+    os.environ['FRIGATE_RTSP_PASSWORD'] = 'secret'
+    os.environ['PRISM_RECORDER'] = '1'
+    camera = os.environ.get('PRISM_FAKE_CAMERA', '10.0.2.2:18554')
+    with open('/config/config.yml', 'w') as config:
+        config.write(f'''mqtt:
+  enabled: false
+auth:
+  enabled: false
+record:
+  enabled: true
+  retain:
+    days: 1
+    mode: all
+detect:
+  width: 640
+  height: 480
+  fps: 5
+cameras:
+  test:
+    ffmpeg:
+      inputs:
+        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/doorbell_main
+          roles:
+            - record
+        - path: rtsp://admin:{{FRIGATE_RTSP_PASSWORD}}@{camera}/doorbell_sub
+          roles:
+            - detect
+''')
+elif mode != 'live':
     with open('/config/config.yml', 'w') as config:
         config.write('mqtt:\n  enabled: false\ncameras: {}\ndetectors: {}\nauth:\n  enabled: false\n')
 sys.argv = ['frigate', '--validate-config'] if mode == 'validate' else ['frigate']
@@ -86,6 +118,47 @@ if mode == 'serve':
                 time.sleep(1)
         print('frigate-app: HTTP API not available', flush=True)
     threading.Thread(target=check_api, daemon=True).start()
+
+if mode == 'recorder':
+    def check_recorder():
+        # Frigate is the launcher's child here, not this process: wait for its API.
+        deadline = time.monotonic() + 600
+        while time.monotonic() < deadline:
+            try:
+                if '0.16.2' in api('/version', 2).decode():
+                    break
+            except OSError:
+                pass
+            time.sleep(2)
+        else:
+            print('frigate-app: recorder: the API never answered', flush=True)
+        started = time.monotonic()
+        stored = []
+        # Segments are 10 s; the maintainer looks every 5 s.
+        while time.monotonic() - started < 240 and len(stored) < 3:
+            time.sleep(5)
+            stored = []
+            for root, _dirs, names in os.walk('/media/frigate/recordings'):
+                stored += [os.path.join(root, n) for n in names if n.endswith('.mp4')]
+        cache = [n for n in os.listdir('/tmp/cache') if n.endswith('.mp4') and not n.startswith('preview_')]
+        record_ffmpegs = 0
+        for process in psutil.process_iter():
+            try:
+                if process.name() == 'ffmpeg' and any('segment' == a for a in process.cmdline()):
+                    record_ffmpegs += 1
+            except psutil.Error:
+                pass
+        rows = []
+        try:
+            rows = api_json('/test/recordings/summary', 10)
+        except (OSError, ValueError) as error:
+            print(f'frigate-app: recorder: recordings summary failed: {error!r}', flush=True)
+        sizes = sorted(os.path.getsize(p) for p in stored)
+        ok = len(stored) >= 3 and not cache and record_ffmpegs == 0 and bool(rows)
+        print(f'frigate-app: recorder: {len(stored)} segment(s) in recordings (bytes {sizes[:4]}), {len(cache)} in the FFmpeg cache, '
+              f'{record_ffmpegs} record FFmpeg(s), summary rows {len(rows)}', flush=True)
+        print(f'frigate-app: native recorder segments in Frigate {"OK" if ok else "INCOMPLETE"}', flush=True)
+    threading.Thread(target=check_recorder, daemon=True).start()
 
 if mode == 'live':
     def check_live():

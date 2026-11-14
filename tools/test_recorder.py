@@ -48,13 +48,90 @@ def on_this_pc(clip, seconds, work):
     return [(int(m[1]), int(m[2])) for m in re.finditer(r': (\d+) pictures, [\d.]+ s, (\d+) bytes', out.stdout)]
 
 
+def with_frigate(options):
+    """Stage R2: Frigate takes the recorder's segments. One fake camera (its main clip
+    recorded natively, its sub clip decoded for detection); passes when Frigate's own
+    recordings directory and API hold the segments and no record FFmpeg ran."""
+    import importlib.util as util
+    spec = util.spec_from_file_location('fake_camera', ROOT / 'tools/fixtures/fake-camera.py')
+    module = util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    serve_options = argparse.Namespace(bind='127.0.0.1', port=CAMERA_PORT, fps=20, user='admin', password='secret')
+    clips = {name: module.pictures(OUT / 'camera-bench' / f'{name}.mkv') for name in ('doorbell_main', 'doorbell_sub')}
+    camera = module.serve(serve_options, clips)
+    varsfile = OUT / 'ovmf-vars-recorder.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(QEMU), *(['-accel', 'whpx'] if options.accel == 'whpx' else ['-cpu', 'Nehalem']), '-machine', 'q35', '-m', '16384', '-smp', '8',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
+            '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
+            '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "frigate-probe/boot.fat"}', '-device', 'ide-hd,drive=probe-boot,bootindex=0',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    with open(OUT / 'recorder-frigate-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        serial = None
+        try:
+            deadline = time.monotonic() + 30
+            while serial is None:
+                try:
+                    serial = socket.create_connection(('127.0.0.1', SERIAL), 1)
+                    serial.settimeout(.2)
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.1)
+
+            def until(marker, timeout):
+                data = b''
+                end = time.monotonic() + timeout
+                while marker not in data and time.monotonic() < end:
+                    try:
+                        chunk = serial.recv(65536)
+                        if not chunk:
+                            raise RuntimeError('QEMU serial closed')
+                        data += chunk
+                        log.write(chunk)
+                        log.flush()
+                    except socket.timeout:
+                        pass
+                assert marker in data, f'no {marker!r}:' + chr(10) + chr(10).join(l for l in data.decode(errors='replace').splitlines() if 'recorder' in l or 'frigate-app' in l or 'procd' in l)[-3000:]
+                return data
+
+            until(b'procd: workload webd at', 300)
+            serial.sendall(b'\r')
+            until(b'prism> ', 30)
+            serial.sendall(b'run frigate-rec-check\r')
+            data = until(b'frigate-app: native recorder segments in Frigate ', 600)
+            data += until(b'\n', 10)
+            text = data.decode(errors='replace')
+            for line in text.splitlines():
+                if 'frigate-app: recorder' in line or 'recorderd:' in line or 'native recorder' in line:
+                    print(line.strip()[:220], flush=True)
+            assert 'native recorder segments in Frigate OK' in text, "Frigate did not take the recorder's segments"
+        finally:
+            if serial:
+                serial.close()
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            camera.shutdown()
+    print("recorder: Frigate stored the native recorder's segments, with no record FFmpeg OK", flush=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--accel', choices=('whpx', 'tcg'), default='whpx')
     parser.add_argument('--clip', default='doorbell_main')
     parser.add_argument('--seconds', type=int, default=36, help='how long the recorder runs (three 10 s segments need 31)')
     parser.add_argument('--smp', default='4')
+    parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
     options = parser.parse_args()
+    if options.frigate:
+        return with_frigate(options)
     camera = fake_camera(options.clip)
     here = on_this_pc(options.clip, 25, OUT / 'rec-check-pc')
     assert len(here) >= 2, here

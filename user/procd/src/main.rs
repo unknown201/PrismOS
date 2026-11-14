@@ -506,9 +506,11 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     // holds its first network at ARG1 and the internal one at ARG7; Linux programs get them
     // all (linuxd routes by destination).
     let extra: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("vif+=")).collect();
-    let native_ok = extra.iter().all(|s| networks::is_internal(s)) && extra.len() <= 1 && internal_vif.is_none() && !services.iter().any(|s| s == "gpu");
+    // One further network of any kind (a workload's camera VLAN beside its LAN: the native
+    // recorder), as granted to the workload's principal like every network it lists.
+    let native_ok = extra.len() <= 1 && internal_vif.is_none() && !services.iter().any(|s| s == "gpu");
     let mut extra_vifs: Vec<(u64, CapSlot)> = Vec::new();
-    let mut failed = (!is_linux && !extra.is_empty() && !native_ok).then(|| String::from("a native program has one LAN network (and the internal one); more come later"));
+    let mut failed = (!is_linux && !extra.is_empty() && !native_ok).then(|| String::from("a native program has two networks at most (ARG1 and ARG7); more come later"));
     for spec in extra {
         if failed.is_some() {
             break;

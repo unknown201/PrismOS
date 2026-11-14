@@ -130,7 +130,7 @@ fn main() {
                 tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-gpu-check.manifest.toml", &fs::read(root.join("linux/frigate-gpu-check/frigate-gpu-check.manifest.toml")).unwrap());
-                for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check"] {
+                for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check", "frigate-rec-check"] {
                     tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
                 }
             }
