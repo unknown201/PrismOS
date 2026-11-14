@@ -6,6 +6,7 @@ import os
 import argparse
 import re
 from pathlib import Path
+import secrets
 import shutil
 import socket
 import struct
@@ -114,13 +115,33 @@ def main():
     parser.add_argument('--smp', default='2')
     parser.add_argument('--sqlite', action='store_true', help='require SQLite WAL on a persistent service-account mount')
     parser.add_argument('--share', action='store_true', help='require the cloud store share (SMB2/3 over the LAN) to list, read and take scratch writes')
+    parser.add_argument('--share-bench', action='store_true', help='benchmark share reads and writes through sharefsd against tools/smb_server.py on the host (port 14450)')
+    parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
     options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite
+    options.python |= options.native or options.sqlite or options.share_bench
+    if options.share_bench:
+        import sys
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import smb_server
+        bench_root = OUT / 'share-bench-root'
+        shutil.rmtree(bench_root, ignore_errors=True)
+        (bench_root / 'prismos-scratch').mkdir(parents=True)
+        (bench_root / 'sample').mkdir()
+        (bench_root / 'sample/hello.txt').write_bytes(b''.join(b'sample line %d of the share fixture' % i + bytes([10]) for i in range(100)))
+        # With --share-user the server takes only a named user, whose password reaches
+        # sharefsd from the host (fw_cfg), never from the manifest.
+        user, password = ('prismos', secrets.token_urlsafe(18)) if options.share_user else ('', '')
+        if user:
+            credentials = OUT / 'share-bench-credentials.txt'
+            credentials.write_text(f'10.0.2.2:14450/bench {user} {password}\n')
+            os.environ['PRISM_SHARE_CREDENTIALS'] = str(credentials)
+        smb_server.Server(bench_root, 'bench', user, password).start('127.0.0.1', 14450)
+        smb_server.serve_baseline('127.0.0.1', 14451)
     probe_directory = 'frigate-probe' if options.frigate else 'native-probe'
     with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'initrd.tar')) as archive:
         names = set(archive.getnames())
@@ -139,6 +160,11 @@ def main():
     # PRISM_TEST_QEMU_ARGS: extra QEMU arguments (diagnostics: `-d cpu_reset,guest_errors -D
     # out/qemu-debug.log -no-shutdown` records the CPU state when the guest resets).
     args += os.environ.get('PRISM_TEST_QEMU_ARGS', '').split()
+    # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
+    # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
+    # cloud store).
+    if os.environ.get('PRISM_SHARE_CREDENTIALS'):
+        args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
         args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / probe_directory / "boot.fat"}',
                  '-device', 'ide-hd,drive=probe-boot,bootindex=0']
@@ -207,6 +233,9 @@ def main():
                              ('run frigate-check', b'Your config file is valid.'))
             if options.share:
                 cases.append(('run share-check', b'python-probe: SMB share list, read and scratch write OK'))
+            if options.share_bench:
+                cases.append(('run share-local-check', b'python-probe: SMB share list, read and scratch write OK'))
+                cases.append(('run share-bench', b'python-probe: SMB share benchmark OK'))
             if options.sqlite:
                 cases.append(('run sqlite-check', b'python-probe: SQLite WAL connections, threads, fork and integrity OK'))
                 cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
@@ -259,7 +288,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
@@ -277,6 +306,12 @@ def main():
                 if command == 'run python-probe':
                     assert b'python-probe: CPython 3.11 interpreter and native extension OK' in data
                     assert b'python-probe: glibc fork/wait OK' in data
+                if command == 'run share-bench':
+                    import json
+                    line = data.rsplit(b'share-bench-json: ', 1)[1].split(b'\n', 1)[0]
+                    results = json.loads(line.decode().strip())
+                    (OUT / 'share-bench.json').write_text(json.dumps(results, indent=1, sort_keys=True))
+                    print(f'share-bench: {len(results)} measurements in out/share-bench.json', flush=True)
                 if command.endswith('/clock.py'):
                     # The RTC should match the host, rather than a hard-coded epoch.
                     # Read the remainder if the serial chunk ended at the marker.

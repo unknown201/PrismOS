@@ -557,7 +557,9 @@ pub mod net {
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 3) * 8;
 
     // TCP client sockets (Milestone 3).
-    /// Request: data[0] = ipv4, data[1] = port. Reply label 0: data[0] = handle.
+    /// Request: data[0] = ipv4, data[1] = port, optional data[2] = send buffer and data[3] =
+    /// receive buffer in KiB (0 or absent: 8 and 128; at most 1024). Reply label 0:
+    /// data[0] = handle.
     pub const TCP_CONNECT: u64 = 10;
     /// Request: data[0] = handle, bytes from data[1]. Reply label 0: data[0] = bytes queued
     /// (less than sent when the window is full; 0 = try again after a notification).
@@ -1432,6 +1434,10 @@ pub mod share {
     pub const FSTAT: u64 = 14;
     /// data[0] = handle.
     pub const FLUSH: u64 = 15;
+    /// From init, once: bytes = the host's share credentials, one `server/share user
+    /// password` per line (`user` may be `DOMAIN\user`). A mount that names no user
+    /// connects with the matching line. Reply 0 = taken, 1 = refused (already set).
+    pub const CREDENTIALS: u64 = 16;
 
     pub const OPEN_WRITE: u64 = 1;
     pub const OPEN_CREATE: u64 = 2;

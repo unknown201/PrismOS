@@ -192,6 +192,7 @@ pub struct Header {
 
 pub const FLAG_SERVER_TO_REDIR: u32 = 0x1;
 pub const FLAG_ASYNC: u32 = 0x2;
+pub const FLAG_RELATED: u32 = 0x4;
 pub const FLAG_SIGNED: u32 = 0x8;
 
 impl Header {
@@ -370,7 +371,12 @@ pub enum Pending {
     Echo,
     Logoff,
     TreeDisconnect,
+    /// CREATE and CLOSE compounded (`create_close_request`).
+    CreateClose,
 }
+
+/// The file id a related compound's later commands name: "the one the CREATE opened".
+const RELATED_FILE: FileId = FileId { persistent: u64::MAX, volatile: u64::MAX };
 
 /// One SMB2 connection's state. The transport sends what `*_request` returns (already
 /// framed for TCP) and hands the whole reply message (without the 4-byte transport
@@ -386,6 +392,8 @@ pub struct Session {
     credits: u32,
     pending: Option<(u64, u16, Pending)>,
     client_guid: [u8; 16],
+    /// A compound whose CREATE reply came alone: its result, while the CLOSE reply is read.
+    compound_create: Option<Result<Opened>>,
 }
 
 const CREDITS_WANTED: u16 = 64;
@@ -605,6 +613,10 @@ impl Session {
             return Err(Error::State("no tree"));
         }
         let h = self.start(cmd::CREATE, 1, Pending::Create)?;
+        Ok(Self::message(h, &Self::create_body(path, desired_access, attributes, share_access, disposition, options)))
+    }
+
+    fn create_body(path: &str, desired_access: u32, attributes: u32, share_access: u32, disposition: u32, options: u32) -> Vec<u8> {
         let name = utf16(&wire_path(path));
         let mut b = Vec::new();
         put_u16(&mut b, 57);
@@ -628,12 +640,16 @@ impl Session {
         } else {
             b.extend_from_slice(&name);
         }
-        Ok(Self::message(h, &b))
+        b
     }
 
     pub fn on_create(&mut self, reply: &[u8]) -> Result<Opened> {
         let (_, b) = self.take(reply, Pending::Create, &[])?;
-        if get_u16(&b, 0) != Some(89) || b.len() < 88 {
+        Self::opened(&b)
+    }
+
+    fn opened(b: &[u8]) -> Result<Opened> {
+        if get_u16(b, 0) != Some(89) || b.len() < 88 {
             return Err(Error::Malformed("create"));
         }
         Ok(Opened {
@@ -649,14 +665,89 @@ impl Session {
         })
     }
 
+    /// CREATE then CLOSE of what it opened, as one related compound: a file's attributes
+    /// (or a directory made, or a file deleted on close) in one round trip instead of two.
+    /// The CLOSE spends the next message id. `on_create_close` reads the reply, which the
+    /// server may also send as two messages (then it answers `Status(PENDING)` after the
+    /// first: read the next message and call it again).
+    pub fn create_close_request(&mut self, path: &str, desired_access: u32, attributes: u32, share_access: u32, disposition: u32, options: u32) -> Result<Vec<u8>> {
+        if self.tree_id == 0 {
+            return Err(Error::State("no tree"));
+        }
+        if self.credits < 2 {
+            return Err(Error::TooLarge);
+        }
+        let first = self.start(cmd::CREATE, 1, Pending::CreateClose)?;
+        let mut create = Vec::new();
+        first.encode(&mut create);
+        create.extend_from_slice(&Self::create_body(path, desired_access, attributes, share_access, disposition, options));
+        // Each compounded message starts 8-byte aligned; NextCommand is the distance.
+        while create.len() % 8 != 0 {
+            create.push(0);
+        }
+        let next = create.len() as u32;
+        create[20..24].copy_from_slice(&next.to_le_bytes());
+        let close = Header { message_id: first.message_id + 1, command: cmd::CLOSE, flags: FLAG_RELATED, ..first.clone() };
+        self.next_message_id += 1;
+        self.credits -= 1;
+        close.encode(&mut create);
+        create.extend_from_slice(&Self::close_body(RELATED_FILE));
+        self.compound_create = None;
+        Ok(frame(&create))
+    }
+
+    /// The CREATE's result (an error status if it failed: the CLOSE then fails with it).
+    pub fn on_create_close(&mut self, reply: &[u8]) -> Result<Opened> {
+        let Some((id, _, Pending::CreateClose)) = self.pending else { return Err(Error::Mismatch) };
+        let mut at = 0;
+        loop {
+            let msg = reply.get(at..).ok_or(Error::Malformed("compound"))?;
+            let h = Header::decode(msg)?;
+            let len = if h.next_command != 0 { h.next_command as usize } else { msg.len() };
+            let one = msg.get(..len).ok_or(Error::Malformed("compound"))?;
+            if h.flags & FLAG_SERVER_TO_REDIR == 0 {
+                return Err(Error::Mismatch);
+            }
+            if h.status == status::PENDING && h.flags & FLAG_ASYNC != 0 {
+                // Interim: the final reply for this message id follows.
+            } else if self.compound_create.is_none() && h.message_id == id && h.command == cmd::CREATE {
+                self.credits += h.credits as u32;
+                self.compound_create = Some(if h.status == status::SUCCESS { Self::opened(&one[HEADER_SIZE..]) } else { Err(Error::Status(h.status)) });
+            } else if self.compound_create.is_some() && h.message_id == id + 1 && h.command == cmd::CLOSE {
+                self.credits += h.credits as u32;
+                if self.credits == 0 {
+                    self.credits = 1;
+                }
+                self.pending = None;
+                let created = self.compound_create.take().unwrap();
+                return match (created, h.status) {
+                    (Ok(o), status::SUCCESS) => Ok(o),
+                    (Ok(_), s) => Err(Error::Status(s)),
+                    (Err(e), _) => Err(e),
+                };
+            } else {
+                return Err(Error::Mismatch);
+            }
+            if h.next_command == 0 {
+                // The rest comes in another message.
+                return Err(Error::Status(status::PENDING));
+            }
+            at += len;
+        }
+    }
+
     pub fn close_request(&mut self, id: FileId) -> Result<Vec<u8>> {
         let h = self.start(cmd::CLOSE, 1, Pending::Close)?;
+        Ok(Self::message(h, &Self::close_body(id)))
+    }
+
+    fn close_body(id: FileId) -> Vec<u8> {
         let mut b = Vec::new();
         put_u16(&mut b, 24);
         put_u16(&mut b, 0);
         put_u32(&mut b, 0);
         id.encode(&mut b);
-        Ok(Self::message(h, &b))
+        b
     }
 
     pub fn on_close(&mut self, reply: &[u8]) -> Result<()> {
@@ -1083,6 +1174,48 @@ mod tests {
         let req = s.query_directory_request(o.id, false).unwrap();
         let r = reply(Header { command: cmd::QUERY_DIRECTORY, status: status::NO_MORE_FILES, message_id: Header::decode(&req[4..]).unwrap().message_id, credits: 1, ..Default::default() }, &[9, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert!(s.on_query_directory(&r).unwrap().is_none());
+    }
+
+    #[test]
+    fn create_close_compound() {
+        let mut s = Session::new([0u8; 16]);
+        s.negotiated.dialect = dialect::SMB3_0_2;
+        s.session_id = 1;
+        s.tree_id = 1;
+        s.credits = 8;
+        let req = s.create_close_request("a/b.txt", access::FILE_READ_ATTRIBUTES, 0, access::SHARE_ALL, access::OPEN, 0).unwrap();
+        let msg = &req[4..];
+        let first = Header::decode(msg).unwrap();
+        assert_eq!((first.command, first.message_id), (cmd::CREATE, 0));
+        let next = first.next_command as usize;
+        assert!(next > 0 && next % 8 == 0);
+        let second = Header::decode(&msg[next..]).unwrap();
+        assert_eq!((second.command, second.message_id, second.flags), (cmd::CLOSE, 1, FLAG_RELATED));
+        assert_eq!(&msg[next + HEADER_SIZE + 8..next + HEADER_SIZE + 24], &[0xff; 16]);
+        assert_eq!(s.credits(), 6);
+        let mut create = Vec::new();
+        put_u16(&mut create, 89);
+        create.extend_from_slice(&[0u8; 87]);
+        create[48] = 42; // end of file
+        let close = [60u8, 0, 0, 0, 0, 0, 0, 0];
+        // Both replies in one message.
+        let mut both = reply(Header { command: cmd::CREATE, message_id: 0, credits: 1, ..Default::default() }, &create);
+        while both.len() % 8 != 0 {
+            both.push(0);
+        }
+        let n = both.len() as u32;
+        both[20..24].copy_from_slice(&n.to_le_bytes());
+        both.extend(reply(Header { command: cmd::CLOSE, message_id: 1, credits: 1, ..Default::default() }, &close));
+        assert_eq!(s.on_create_close(&both).unwrap().end_of_file, 42);
+        assert!(!s.outstanding());
+        assert_eq!(s.credits(), 8);
+        // The same as two messages, the CREATE failing.
+        s.create_close_request("missing", access::FILE_READ_ATTRIBUTES, 0, access::SHARE_ALL, access::OPEN, 0).unwrap();
+        let r = reply(Header { command: cmd::CREATE, message_id: 2, status: status::OBJECT_NAME_NOT_FOUND, credits: 1, ..Default::default() }, &[9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(s.on_create_close(&r).unwrap_err(), Error::Status(status::PENDING));
+        let r = reply(Header { command: cmd::CLOSE, message_id: 3, status: status::OBJECT_NAME_NOT_FOUND, credits: 1, ..Default::default() }, &[9, 0, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(s.on_create_close(&r).unwrap_err(), Error::Status(status::OBJECT_NAME_NOT_FOUND));
+        assert!(!s.outstanding());
     }
 
     #[test]

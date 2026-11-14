@@ -1720,7 +1720,10 @@ fn serve(ep: CapSlot) -> ! {
                         return Err(2);
                     }
                     if ip >> 24 == 127 && ip != 0x7f00_0001 { return Err(1); }
-                    let mut sock = new_tcp_socket(128, 8);
+                    // Buffer sizes (KiB) the caller asks for: bulk clients (sharefsd's SMB
+                    // reads and writes of a MiB) want a window that holds a whole request.
+                    let kib = |i: usize, default: usize| if msg.len() > i && msg.word(i) != 0 { (msg.word(i) as usize).clamp(default, 1024) } else { default };
+                    let mut sock = new_tcp_socket(kib(3, 128), kib(2, 8));
                     let local = *next_port;
                     *next_port = if *next_port >= 65000 { 49152 } else { *next_port + 1 };
                     let source = IpListenEndpoint { addr: (ip == 0x7f00_0001).then_some(IpAddress::Ipv4(Ipv4Address::LOCALHOST)), port: local };

@@ -31,6 +31,9 @@ const TIMEOUT_MS: u64 = 20_000;
 const READ_CHUNK: usize = 1 << 20;
 const RECV_FRAME_PAGES: u64 = (READ_CHUNK as u64 >> 12) + 4;
 const LISTING_FRESH_MS: u64 = 1000;
+/// netd's send and receive buffers for a share connection: a 1 MiB WRITE or READ reply
+/// fits in flight, instead of waiting on 8 KiB (the default send buffer) at a time.
+const SOCKET_KIB: u64 = 1024;
 
 // Linux errno values.
 const EIO: u64 = 5;
@@ -57,6 +60,9 @@ struct Conn {
     ntf: CapSlot,
     frame: CapSlot,
     frame_va: u64,
+    /// Requests larger than a message go to netd through this frame (TCP_SEND_FRAME).
+    send_frame: CapSlot,
+    send_va: u64,
     session: Session,
 }
 
@@ -65,6 +71,8 @@ impl Drop for Conn {
         let _ = ipc::Message::new(net::TCP_CLOSE).word(self.h).call(NET);
         let _ = mem::unmap_from(0, self.frame_va, RECV_FRAME_PAGES);
         let _ = cap::delete(self.frame);
+        let _ = mem::unmap_from(0, self.send_va, RECV_FRAME_PAGES);
+        let _ = cap::delete(self.send_frame);
         let _ = cap::delete(self.ntf);
     }
 }
@@ -74,8 +82,8 @@ fn net_call(m: ipc::Message) -> R<ipc::Reply> {
 }
 
 impl Conn {
-    fn connect(ip: u32) -> R<Conn> {
-        let r = net_call(ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(share::PORT as u64))?;
+    fn connect(ip: u32, port: u16) -> R<Conn> {
+        let r = net_call(ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).word(SOCKET_KIB).word(SOCKET_KIB))?;
         if r.label() != 0 {
             return Err(EHOSTUNREACH);
         }
@@ -88,11 +96,19 @@ impl Conn {
             return Err(EIO);
         }
         let (frame, frame_va) = mem::alloc_mapped(RECV_FRAME_PAGES).map_err(|_| EIO)?;
+        let (send_frame, send_va) = match mem::alloc_mapped(RECV_FRAME_PAGES) {
+            Ok(f) => f,
+            Err(_) => {
+                let _ = mem::unmap_from(0, frame_va, RECV_FRAME_PAGES);
+                let _ = cap::delete(frame);
+                return Err(EIO);
+            }
+        };
         // The client GUID only has to differ between connections of this node.
         let mut guid = [0u8; 16];
         guid[..8].copy_from_slice(&sys::uptime_us().to_le_bytes());
         guid[8..].copy_from_slice(&(ip as u64 ^ 0x5052_4953_4D4F_5331).to_le_bytes());
-        Ok(Conn { h, ntf, frame, frame_va, session: Session::new(guid) })
+        Ok(Conn { h, ntf, frame, frame_va, send_frame, send_va, session: Session::new(guid) })
     }
 
     fn wait(&self, deadline: u64) -> R<()> {
@@ -108,7 +124,31 @@ impl Conn {
     fn send_all(&self, data: &[u8]) -> R<()> {
         let deadline = sys::uptime_ms() + TIMEOUT_MS;
         let mut sent = 0;
+        // Small requests travel inline; large ones (WRITE) through the send frame, a frame
+        // load per call instead of a message (under a KiB) per call.
+        let frame_bytes = RECV_FRAME_PAGES as usize * 4096;
+        let mut staged = 0..0;
         while sent < data.len() {
+            if data.len() > net::MAX_BYTES {
+                if !staged.contains(&sent) {
+                    let end = (sent + frame_bytes).min(data.len());
+                    // SAFETY: the send frame is mapped read-write at send_va, frame_bytes long.
+                    let frame = unsafe { core::slice::from_raw_parts_mut(self.send_va as *mut u8, frame_bytes) };
+                    frame[..end - sent].copy_from_slice(&data[sent..end]);
+                    staged = sent..end;
+                }
+                let for_netd = cap::copy(0, self.send_frame, 0, Rights::READ | Rights::MAP).map_err(|_| EIO)?;
+                let r = net_call(ipc::Message::new(net::TCP_SEND_FRAME).word(self.h).word((staged.end - sent) as u64).word((sent - staged.start) as u64).cap(for_netd))?;
+                if r.label() != 0 {
+                    return Err(ECONNRESET);
+                }
+                let n = r.word(0) as usize;
+                if n == 0 {
+                    self.wait(deadline)?;
+                }
+                sent += n;
+                continue;
+            }
             let chunk = &data[sent..(sent + net::MAX_BYTES).min(data.len())];
             let r = net_call(ipc::Message::new(net::TCP_SEND).word(self.h).bytes(chunk))?;
             if r.label() != 0 {
@@ -236,6 +276,8 @@ fn fatal(e: u64) -> bool {
 
 struct Tree {
     ip: u32,
+    port: u16,
+    /// As the mount names it (`host` or `host:port`); the UNC path carries the host only.
     server: String,
     share: String,
     creds: Credentials,
@@ -250,7 +292,22 @@ struct Open {
     id: FileId,
     path: String,
     dir: bool,
+    /// STAT's words for this file, kept current by this client's writes (FSTAT answers
+    /// from here instead of opening the file again: two round trips).
+    attrs: [u64; 4],
+    /// Read-ahead: bytes of the file from `ahead_off`, fetched by a sequential reader's
+    /// small reads in one larger SMB READ. Dropped when this client writes the file.
+    ahead_off: u64,
+    ahead: Vec<u8>,
+    /// Where the file ended at the last short read (later reads at or past it are empty).
+    eof: Option<u64>,
+    /// Where the last read ended, and the read-ahead window for the next sequential one.
+    last_end: u64,
+    window: usize,
 }
+
+/// The first read-ahead window of a sequential reader; it doubles up to READ_CHUNK.
+const AHEAD_MIN: usize = 64 << 10;
 
 struct Listing {
     at_ms: u64,
@@ -261,6 +318,25 @@ struct Service {
     trees: Vec<Tree>,
     opens: Vec<Option<Open>>,
     listings: BTreeMap<(usize, String), Listing>,
+    /// The host's share credentials (server, share, login), from init once.
+    credentials: Vec<(String, String, Credentials)>,
+    credentials_set: bool,
+}
+
+/// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
+/// rest of the line, so it may hold spaces). Malformed lines are skipped.
+fn parse_credentials(text: &str) -> Vec<(String, String, Credentials)> {
+    let mut out = Vec::new();
+    for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
+        let mut f = line.splitn(3, ' ');
+        let (Some(target), Some(login), password) = (f.next(), f.next(), f.next().unwrap_or("")) else { continue };
+        let Some((server, share_name)) = target.trim_matches('/').split_once('/') else { continue };
+        let (domain, user) = login.split_once('\\').unwrap_or(("", login));
+        out.push((String::from(server), String::from(share_name.trim_matches('/')), Credentials {
+            user: String::from(user), domain: String::from(domain), password: String::from(password.trim()), workstation: String::from("prismos"),
+        }));
+    }
+    out
 }
 
 fn parse_ipv4(s: &str) -> Option<u32> {
@@ -306,8 +382,9 @@ impl Service {
             };
             let mut last = EIO;
             for creds in &attempts {
-                let mut c = Conn::connect(t.ip).inspect_err(|e| dprintln!("sharefsd: {}: cannot connect to port {}: errno {e}", t.server, share::PORT))?;
-                match c.setup(&t.server, &t.share, creds) {
+                let mut c = Conn::connect(t.ip, t.port).inspect_err(|e| dprintln!("sharefsd: {}: cannot connect to port {}: errno {e}", t.server, t.port))?;
+                let host = t.server.split(':').next().unwrap_or(&t.server);
+                match c.setup(host, &t.share, creds) {
                     Ok(()) => {
                         dprintln!("sharefsd: connected to \\\\{}\\{} (SMB {:x}, {}{})", t.server, t.share, c.session.negotiated.dialect,
                             if c.session.session_flags & 1 != 0 { "guest" } else if c.session.session_flags & 2 != 0 { "anonymous" } else { "user" },
@@ -340,7 +417,7 @@ impl Service {
         r
     }
 
-    /// `[user[:password]@]server/share`.
+    /// `[user[:password]@]server[:port]/share`.
     fn connect(&mut self, spec: &str) -> R<u64> {
         let spec = spec.trim_matches('/');
         let (creds, rest) = match spec.rsplit_once('@') {
@@ -356,11 +433,21 @@ impl Service {
         if share_name.is_empty() || share_name.contains('/') {
             return Err(EINVAL);
         }
+        // No user in the mount: the host's credential for this share, if it gave one.
+        let host_part = server.split(':').next().unwrap_or(server);
+        let creds = match self.credentials.iter().find(|(s, n, _)| (s == server || s == host_part) && n.eq_ignore_ascii_case(share_name)) {
+            Some((_, _, c)) if creds.user.is_empty() => c.clone(),
+            _ => creds,
+        };
         if let Some(i) = self.trees.iter().position(|t| t.server == server && t.share == share_name && t.creds.user == creds.user) {
             return Ok(i as u64);
         }
-        let ip = parse_ipv4(server).ok_or(EINVAL)?;
-        self.trees.push(Tree { ip, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0 });
+        let (host, port) = match server.split_once(':') {
+            Some((h, p)) => (h, p.parse::<u16>().map_err(|_| EINVAL)?),
+            None => (server, share::PORT),
+        };
+        let ip = parse_ipv4(host).ok_or(EINVAL)?;
+        self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0 });
         let i = self.trees.len() - 1;
         self.conn(i)?;
         Ok(i as u64)
@@ -381,9 +468,34 @@ impl Service {
         })
     }
 
+    /// CREATE and CLOSE in one round trip (a related compound): stat, mkdir and unlink.
+    fn create_close(&mut self, tree: usize, path: &str, desired: u32, attrs: u32, disposition: u32, options: u32) -> R<prism_smb::Opened> {
+        if self.conn(tree)?.session.credits() < 2 {
+            let o = self.create(tree, path, desired, attrs, disposition, options)?;
+            self.close(tree, o.id)?;
+            return Ok(o);
+        }
+        self.with(tree, |c| {
+            let req = c.session.create_close_request(path, desired, attrs, access::SHARE_ALL, disposition, options);
+            c.smb(req, |s, r| s.on_create_close(r))
+        })
+    }
+
     fn stat(&mut self, tree: usize, path: &str) -> R<[u64; 4]> {
-        let o = self.create(tree, path, access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, 0)?;
-        let _ = self.close(tree, o.id);
+        // A parent listed in the last second answers without a round trip (as `ls -l`
+        // and a recordings scan do: list, then stat each entry), absent names included.
+        if !path.is_empty() {
+            let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+            if let Some(l) = self.listings.get(&(tree, String::from(parent)))
+                && sys::uptime_ms().saturating_sub(l.at_ms) <= LISTING_FRESH_MS
+            {
+                return match l.entries.iter().find(|e| e.name == name) {
+                    Some(e) => Ok([e.is_directory() as u64, e.end_of_file, prism_smb::filetime_to_unix(e.last_write_time).0.max(0) as u64, e.attributes as u64]),
+                    None => Err(ENOENT),
+                };
+            }
+        }
+        let o = self.create_close(tree, path, access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, 0)?;
         Ok(describe(&o))
     }
 
@@ -406,12 +518,18 @@ impl Service {
             (desired, disposition, 0, access::ATTR_NORMAL)
         };
         let o = self.create(tree, path, desired, attrs, disposition, options)?;
+        if write {
+            self.forget_listing(tree, path);
+        }
         let generation = self.trees[tree].generation;
         let slot = self.opens.iter().position(|o| o.is_none()).unwrap_or_else(|| {
             self.opens.push(None);
             self.opens.len() - 1
         });
-        self.opens[slot] = Some(Open { tree, generation, id: o.id, path: String::from(path), dir: o.is_directory() });
+        self.opens[slot] = Some(Open {
+            tree, generation, id: o.id, path: String::from(path), dir: o.is_directory(), attrs: describe(&o),
+            ahead_off: 0, ahead: Vec::new(), eof: None, last_end: 0, window: AHEAD_MIN / 2,
+        });
         Ok([slot as u64 + 1, o.end_of_file, o.is_directory() as u64])
     }
 
@@ -432,7 +550,37 @@ impl Service {
         Ok(())
     }
 
-    /// Up to `len` bytes at `offset` into `out` (SMB reads of READ_CHUNK at most).
+    fn open_mut(&mut self, handle: u64) -> &mut Open {
+        self.opens[handle as usize - 1].as_mut().unwrap()
+    }
+
+    /// After this client changed `path`: what its opens remember of the file is stale.
+    fn changed(&mut self, tree: usize, path: &str, size: Option<u64>) {
+        let now = sys::wall_ms() / 1000;
+        for o in self.opens.iter_mut().flatten().filter(|o| o.tree == tree && o.path == path) {
+            o.ahead.clear();
+            o.eof = None;
+            o.attrs[2] = now;
+            if let Some(size) = size {
+                o.attrs[1] = size;
+            }
+        }
+        self.forget_listing(tree, path);
+    }
+
+    /// One SMB READ of up to `want` bytes at `offset`.
+    fn read_once(&mut self, tree: usize, id: FileId, offset: u64, want: usize) -> R<Vec<u8>> {
+        self.with(tree, |c| {
+            let req = c.session.read_request(id, offset, want as u32);
+            c.smb(req, |s, r| s.on_read(r))
+        })
+    }
+
+    /// Up to `len` bytes at `offset` into `out`. Reads of READ_CHUNK go straight to the
+    /// server; smaller sequential reads are served from a read-ahead buffer filled by
+    /// one READ of a window that doubles from AHEAD_MIN to READ_CHUNK, so a program
+    /// reading 4 or 64 KiB at a time costs a round trip per window instead of per call.
+    /// Random reads fetch only what they ask for.
     fn read(&mut self, handle: u64, offset: u64, len: usize, out: &mut [u8]) -> R<usize> {
         let (tree, id, dir) = self.open_of(handle)?;
         if dir {
@@ -440,20 +588,43 @@ impl Service {
         }
         let mut done = 0;
         while done < len {
-            let want = (len - done).min(READ_CHUNK);
-            let data = self.with(tree, |c| {
-                let req = c.session.read_request(id, offset + done as u64, want as u32);
-                c.smb(req, |s, r| s.on_read(r))
-            })?;
+            let pos = offset + done as u64;
+            let o = self.open_mut(handle);
+            if o.eof.is_some_and(|eof| pos >= eof) {
+                break;
+            }
+            if pos >= o.ahead_off && pos < o.ahead_off + o.ahead.len() as u64 {
+                let at = (pos - o.ahead_off) as usize;
+                let n = (len - done).min(o.ahead.len() - at);
+                out[done..done + n].copy_from_slice(&o.ahead[at..at + n]);
+                done += n;
+                continue;
+            }
+            let want = len - done;
+            if want >= READ_CHUNK {
+                let data = self.read_once(tree, id, pos, READ_CHUNK)?;
+                out[done..done + data.len()].copy_from_slice(&data);
+                done += data.len();
+                if data.len() < READ_CHUNK {
+                    self.open_mut(handle).eof = Some(pos + data.len() as u64);
+                    break;
+                }
+                continue;
+            }
+            let window = if pos == o.last_end { (o.window * 2).clamp(AHEAD_MIN, READ_CHUNK).max(want) } else { want };
+            o.window = window;
+            let data = self.read_once(tree, id, pos, window)?;
+            let o = self.open_mut(handle);
+            if data.len() < window {
+                o.eof = Some(pos + data.len() as u64);
+            }
             if data.is_empty() {
                 break;
             }
-            out[done..done + data.len()].copy_from_slice(&data);
-            done += data.len();
-            if data.len() < want {
-                break;
-            }
+            o.ahead_off = pos;
+            o.ahead = data;
         }
+        self.open_mut(handle).last_end = offset + done as u64;
         Ok(done)
     }
 
@@ -475,6 +646,9 @@ impl Service {
             }
             done += n;
         }
+        let o = self.open_mut(handle);
+        let (path, size) = (o.path.clone(), o.attrs[1].max(offset + done as u64));
+        self.changed(tree, &path, Some(size));
         Ok(done)
     }
 
@@ -515,8 +689,7 @@ impl Service {
         if !writable(path) {
             return Err(EROFS);
         }
-        let o = self.create(tree, path, access::LIST, access::ATTR_DIRECTORY, access::CREATE, access::OPT_DIRECTORY_FILE)?;
-        let _ = self.close(tree, o.id);
+        self.create_close(tree, path, access::LIST, access::ATTR_DIRECTORY, access::CREATE, access::OPT_DIRECTORY_FILE)?;
         self.forget_listing(tree, path);
         Ok(())
     }
@@ -526,8 +699,7 @@ impl Service {
             return Err(EROFS);
         }
         let options = access::OPT_DELETE_ON_CLOSE | if dir { access::OPT_DIRECTORY_FILE } else { access::OPT_NON_DIRECTORY_FILE };
-        let o = self.create(tree, path, access::DELETE | access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, options)?;
-        let r = self.close(tree, o.id);
+        let r = self.create_close(tree, path, access::DELETE | access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, options).map(|_| ());
         self.forget_listing(tree, path);
         r
     }
@@ -555,7 +727,10 @@ impl Service {
         self.with(tree, |c| {
             let req = c.session.truncate_request(id, size);
             c.smb(req, |s, r| s.on_set_info(r))
-        })
+        })?;
+        let path = self.open_mut(handle).path.clone();
+        self.changed(tree, &path, Some(size));
+        Ok(())
     }
 
     fn flush(&mut self, handle: u64) -> R<()> {
@@ -566,10 +741,11 @@ impl Service {
         })
     }
 
+    /// What the open said about the file, as this client's writes left it: no round trip.
+    /// (A change by another client shows at the next open, as with a cached `stat`.)
     fn fstat(&mut self, handle: u64) -> R<[u64; 4]> {
         let i = handle.checked_sub(1).ok_or(EBADF)? as usize;
-        let (tree, path) = self.opens.get(i).and_then(|o| o.as_ref()).map(|o| (o.tree, o.path.clone())).ok_or(EBADF)?;
-        self.stat(tree, &path)
+        self.opens.get(i).and_then(|o| o.as_ref()).map(|o| o.attrs).ok_or(EBADF)
     }
 }
 
@@ -676,6 +852,12 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
         }
         share::FSTAT => svc.fstat(w(0)).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
         share::FLUSH => svc.flush(w(0)).map(|_| ipc::Message::new(0)),
+        share::CREDENTIALS if !svc.credentials_set => {
+            svc.credentials = parse_credentials(&text(msg, 0)?);
+            svc.credentials_set = true;
+            dprintln!("sharefsd: {} share credentials from the host", svc.credentials.len());
+            Ok(ipc::Message::new(0))
+        }
         _ => Err(EINVAL),
     };
     for c in caps {
@@ -685,7 +867,7 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
 }
 
 fn main(_arg: u64) {
-    let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new() };
+    let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; writes only under {}/)", share::SCRATCH);
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {

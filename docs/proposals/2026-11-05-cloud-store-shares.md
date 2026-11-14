@@ -184,3 +184,75 @@ guest account. Nothing on the share was modified.
 Open after this: credential records (never in manifests), signing/encryption (R3),
 `mmap` of share files, a Samba fixture in the build container for CI, Frigate's
 `/media/frigate/archive` read-only mount once the share answers.
+
+## 9. Status (2026-11-14): test server, benchmark, fewer round trips, host credentials
+
+**Test server.** `tools/smb_server.py` is a small SMB2/3.0.2 server (Python, no
+dependencies) serving one host directory as one share, with exactly the commands the
+client sends, related compounds, and an optional named user whose NTLMv2 response it
+checks (an anonymous session is then refused at TREE_CONNECT, as Samba does with `valid
+users`). It replaces the Samba-in-the-build-container plan for CI:
+`cargo test -p prism-smb --test fixture` runs the codec against it (list, read, 3 MiB
+multi-credit writes, flush, truncate, rename, delete on close, compounds, a named user
+accepted and a wrong password refused). The guest reaches it through QEMU's user network
+as `share://10.0.2.2:14450/bench`: mounts now take `server:port`.
+
+**Benchmark.** `python tools/test_linux_loader.py --share-bench [--share-user]` (with
+`PRISM_TEST_PORTS=300 PRISM_TEST_ACCEL=whpx` on the shared build PC) starts the server
+and a plain-TCP baseline on the host, runs `share-local-check` (`python-share.py`
+against the server) and `share-bench` (`tools/fixtures/python-share-bench.py`, only
+inside `prismos-scratch/`, so it runs unchanged against the cloud store), and writes
+`out/share-bench.json`. A Linux program's view, QEMU WHPX, 2 vCPUs, other QEMUs running:
+
+| Measure | Before | After |
+| --- | --- | --- |
+| Plain TCP from a Linux program, same host (the ceiling) | read 17–32, write 9.5 MiB/s, RTT 0.46–0.49 ms | (same path) |
+| Sequential read, 1 MiB calls | 30.7 MiB/s | 31.3 MiB/s |
+| Sequential read, 64 KiB calls | 27.1 MiB/s | 28.7–30.8 MiB/s |
+| Sequential read, 4 KiB calls | 6.3 MiB/s | 14.9 MiB/s |
+| Python `open().read(8192)` loop | 9.6 MiB/s | 19.2 MiB/s |
+| Sequential write, 1 MiB / 64 KiB / 4 KiB calls | 9.1 / 8.9 / 2.6 MiB/s | 12.4 / 11.6 / 5.1 MiB/s |
+| `stat` (p50) | 1.21 ms | 0.75–0.81 ms |
+| `open` + `close` (p50) | 2.32 ms | 1.95–2.03 ms |
+| Open, read and close a 4 KiB file (p50) | 6.58 ms | 2.94–3.23 ms |
+| Create a 4 KiB file (p50) | 4.19 ms | 3.0–3.2 ms |
+| `unlink` (p50) | 1.45 ms | 0.92–0.97 ms |
+| Random 4 KiB `pread` / `pwrite` (p50) | 0.79 / 1.00 ms | 0.73 / 0.81 ms |
+| First listing (connect, negotiate, session, tree, list) | 116–124 ms | 9–12 ms (*) |
+
+(*) Not a client change: the benchmark now opens its plain-TCP baseline first, which
+warms the guest's path to the host; the share connection itself is about 4 round trips.
+
+Bulk transfers run at the QEMU user network's ceiling (the share path reads at or above
+what a plain Linux socket gets, because sharefsd talks to netd directly), so under QEMU
+the measure that matters is round trips per call, at about 0.7 ms each. What changed:
+
+- sharefsd: sequential reads smaller than 1 MiB are served from a per-open read-ahead
+  window that doubles from 64 KiB to 1 MiB (random reads fetch only what they ask for);
+  the end of file is remembered, so the last empty read costs nothing.
+- sharefsd: `fstat` answers from the open (attributes from CREATE, kept current by this
+  client's writes and truncates) instead of opening the file again; `stat` answers from
+  a directory listing fetched in the last second (the existing listing cache), absent
+  names included; stat, mkdir and unlink send CREATE and CLOSE as one related compound
+  (`Session::create_close_request`, one round trip instead of two).
+- sharefsd: requests larger than a message (WRITE) go to netd through a frame
+  (`TCP_SEND_FRAME`, a MiB per call instead of under a KiB), and the connection asks
+  netd for 1 MiB send and receive buffers (`TCP_CONNECT` data[2], data[3]; default 8 and
+  128 KiB, which on the LAN would cap writes at 8 KiB per round trip).
+
+**Credentials out of manifests.** The host passes `server/share user password` lines
+through fw_cfg (`-fw_cfg name=opt/prism/share-credentials,file=...`, the same path as the
+pool key); init hands them to sharefsd once (`share::CREDENTIALS`, refused after the
+first), and a mount that names no user connects with the matching line. Workloads never
+see them. `--share-user` tests this end to end (the server takes only `prismos`, with a
+random password written to `out/`); `PRISM_SHARE_CREDENTIALS=<file>` passes a file to
+any harness run, e.g. `--share` against the cloud store once it has a user for PrismOS.
+
+**Still open.** The cloud store refuses the anonymous tree connect (`valid users = root`):
+real-LAN numbers wait for a Samba user for PrismOS (Josh), given to the node through the
+fw_cfg file above (VM 135 would need the `args: -fw_cfg ...` line). `mmap` of share files
+(linuxd's mapped files hold a store handle; a share needs a handle sharefsd can keep after
+the fd closes); nothing on Frigate's path maps share files. Signing and encryption (R3).
+A write-behind buffer for small writes (4 KiB writes are one round trip each) was left
+out: it would move write errors to close and hold data on the node while a file stays
+open. Frigate's `/media/frigate/archive` read-only mount waits for the share to answer.

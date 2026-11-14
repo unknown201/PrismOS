@@ -1,0 +1,17 @@
+# Test: the share client against the host's test server (tools/smb_server.py through
+# QEMU's user network): list, read, the refused write outside the scratch directory, and
+# write, read back, truncate, rename and delete inside it (tools/fixtures/python-share.py).
+# tools/test_linux_loader.py --share-bench starts the server and runs it.
+[program]
+name = "share-local-check"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-local-check"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share.py /mnt/share sample/hello.txt"
+mounts = ["/mnt/share=share://10.0.2.2:14450/bench"]
+movable = false

@@ -1,0 +1,16 @@
+# Benchmark: share read/write throughput and latency through sharefsd
+# (tools/fixtures/python-share-bench.py). The mount is the host's test server
+# (tools/smb_server.py) through QEMU's user network; tools/bench_share.py starts both.
+[program]
+name = "share-bench"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-bench"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-bench.py /mnt/share 32"
+mounts = ["/mnt/share=share://10.0.2.2:14450/bench"]
+movable = false

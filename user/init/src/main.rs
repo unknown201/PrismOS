@@ -302,6 +302,16 @@ fn main(_arg: u64) {
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
+    // Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one
+    // `server/share user password` per line: manifests then mount `share://server/share`
+    // without a password in them. sharefsd takes them once; nothing else can read them back.
+    if let Some(text) = fw_cfg_file("opt/prism/share-credentials").filter(|t| !t.trim_ascii().is_empty()) {
+        let lines = text.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()).count();
+        match ipc::Message::new(prism_abi::share::CREDENTIALS).bytes(text.trim_ascii_end()).call(share_ep) {
+            Ok(r) if r.label() == 0 => dprintln!("init: share credentials from the host ({lines} entries)"),
+            _ => dprintln!("init: sharefsd refused the share credentials"),
+        }
+    }
     start_service(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
