@@ -33,6 +33,52 @@ const F_FLUSH: u64 = 1 << 9;
 /// Sectors per virtio request: the request buffer holds a 512-byte header plus this many.
 const MAX_SECTORS: usize = blk::MAX_FRAME_SECTORS;
 
+/// Device time per request (diagnostics: what more requests in flight could buy): by kind
+/// (0 write, 1 read, 2 flush) and size (up to 4 KiB, 64 KiB, 256 KiB, larger): count, total
+/// and longest microseconds. Printed and reset every 30 s.
+static mut STATS: [[(u64, u64, u64); 4]; 3] = [[(0, 0, 0); 4]; 3];
+static mut STATS_SINCE: u64 = 0;
+
+fn note(kind: usize, bytes: usize, us: u64) {
+    let size = if bytes <= 4096 { 0 } else if bytes <= 65536 { 1 } else if bytes <= 262144 { 2 } else { 3 };
+    // SAFETY: blkd serves on one thread.
+    unsafe {
+        let e = &mut (*core::ptr::addr_of_mut!(STATS))[kind][size];
+        e.0 += 1;
+        e.1 += us;
+        e.2 = e.2.max(us);
+    }
+}
+
+/// Every 30 s: the device's time per request, as blkd saw it.
+fn report_stats() {
+    let now = prism_rt::sys::uptime_us();
+    // SAFETY: as in `note`.
+    unsafe {
+        let since = &mut *core::ptr::addr_of_mut!(STATS_SINCE);
+        if *since == 0 {
+            *since = now;
+            return;
+        }
+        if now - *since < 30_000_000 {
+            return;
+        }
+        *since = now;
+        let s = &mut *core::ptr::addr_of_mut!(STATS);
+        let mut line = String::new();
+        for (k, name) in ["write", "read", "flush"].iter().enumerate() {
+            for (z, size) in ["<=4K", "<=64K", "<=256K", ">256K"].iter().enumerate() {
+                let (n, total, max) = s[k][z];
+                if n > 0 {
+                    line.push_str(&alloc::format!("{name} {size} {n} in {} ms avg, {} ms max; ", total / n / 1000, max / 1000));
+                }
+            }
+        }
+        *s = [[(0, 0, 0); 4]; 3];
+        dprintln!("blkd: device in 30 s (one request in flight): {line}");
+    }
+}
+
 struct Disk {
     t: Option<Transport>,
     q: Option<Virtqueue>,
@@ -93,6 +139,7 @@ impl Disk {
             Buf { pa: req.pa + 512, len: data.len() as u32, device_writes: !write },
             Buf { pa: req.pa + 16, len: 1, device_writes: true },
         ];
+        let started = prism_rt::sys::uptime_us();
         let head = q.submit(&chain).ok_or("queue full")?;
         q.kick();
         loop {
@@ -100,6 +147,7 @@ impl Disk {
             let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
             while let Some((h, _)) = q.pop_used() {
                 if h == head {
+                    note(if write { 0 } else { 1 }, data.len(), prism_rt::sys::uptime_us() - started);
                     let status = req.as_slice()[16];
                     if status != 0 {
                         return Err(alloc::format!("device status {status}"));
@@ -133,6 +181,7 @@ impl Disk {
             Buf { pa: req.pa, len: 16, device_writes: false },
             Buf { pa: req.pa + 16, len: 1, device_writes: true },
         ];
+        let started = prism_rt::sys::uptime_us();
         let head = q.submit(&chain).ok_or("queue full")?;
         q.kick();
         loop {
@@ -140,6 +189,7 @@ impl Disk {
             let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
             while let Some((h, _)) = q.pop_used() {
                 if h == head {
+                    note(2, 0, prism_rt::sys::uptime_us() - started);
                     let status = req.as_slice()[16];
                     return if status == 0 { Ok(()) } else { Err(alloc::format!("flush status {status}")) };
                 }
@@ -251,10 +301,17 @@ fn main(_arg: u64) {
         }
     };
     let capacity = t.device_cfg.r64(0);
+    let offered = t.device_features();
+    let queues = t.num_queues();
     let Some(q) = Virtqueue::new(&t, 0, 64) else {
         dprintln!("blkd: queue 0 unavailable");
         serve_none(slots::ARG0);
     };
+    // What the device offers (what several requests in flight, more queues or its write
+    // cache could give): flush (bit 9), write-cache config (11), multiqueue (12), segment
+    // limits (2), block size (6).
+    dprintln!("blkd: device offers flush {}, write-cache config {}, multiqueue {} ({queues} queue(s)), seg-max {}, blk-size {}; queue size {}, driver uses one request at a time",
+        offered & 1 << 9 != 0, offered & 1 << 11 != 0, offered & 1 << 12 != 0, offered & 1 << 2 != 0, offered & 1 << 6 != 0, q.size);
     t.driver_ok();
     let req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer");
     let mut disk = Disk {
@@ -410,6 +467,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                 ipc::Message::new(u64::MAX)
             }
         };
+        report_stats();
         msg = reply.reply_recv(ep).expect("reply_recv");
     }
 }
