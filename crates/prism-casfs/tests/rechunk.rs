@@ -173,3 +173,82 @@ fn small_writes_in_a_large_file_rechunk_a_little() {
     assert!(read_all(&mut p, id) == want);
     assert!(p.chunk_digests(id).unwrap().unwrap_or_default() == fresh_chunks(&want, 16 << 10));
 }
+
+/// A file overwritten in place commit after commit (a database's pages) moves to fixed
+/// 16 KiB pages after three such commits: then every chunk is one page of its content, and a
+/// 4 KiB write rewrites the page it touched, not a content-defined chunk around it.
+#[test]
+fn a_database_file_moves_to_pages() {
+    const PAGE: usize = 16 << 10;
+    let mut rng = Rng(99);
+    let (m, d) = (MemDev::new(16384), MemDev::new(131072));
+    let mut p = pool(&m, &d, 512 << 10);
+    let id = p.create(0, &["t"], Some("/db")).unwrap();
+    let size = 4 << 20;
+    let mut want = rng.bytes(size);
+    let h = p.open(id, w()).unwrap();
+    p.write(h, 0, &want).unwrap();
+    p.close(h).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    let page_write = |p: &mut Pool, want: &mut Vec<u8>, rng: &mut Rng| {
+        let at = (rng.below((size / 4096) as u64) * 4096) as usize;
+        let data = rng.bytes(4096);
+        want[at..at + 4096].copy_from_slice(&data);
+        let h = p.open(id, w()).unwrap();
+        p.write(h, at as u64, &data).unwrap();
+        p.close(h).unwrap();
+        p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    };
+    for _ in 0..3 {
+        page_write(&mut p, &mut want, &mut rng);
+    }
+    let pages = |p: &mut Pool, want: &[u8]| {
+        let list = p.chunk_digests(id).unwrap().unwrap_or_default();
+        assert_eq!(list.len(), want.len().div_ceil(PAGE), "not in pages");
+        for (i, (digest, len)) in list.iter().enumerate() {
+            let page = &want[i * PAGE..((i + 1) * PAGE).min(want.len())];
+            assert_eq!(*len as usize, page.len());
+            assert_eq!(*digest, *blake3::hash(page).as_bytes(), "page {i} is not the content's");
+        }
+    };
+    pages(&mut p, &want);
+    // From here a 4 KiB write rewrites one page (two when it straddles none: aligned here).
+    let before = p.flow;
+    for _ in 0..50 {
+        page_write(&mut p, &mut want, &mut rng);
+    }
+    let f = p.flow.since(&before);
+    println!("50 commits of one 4 KiB page write each: {} new chunk bytes ({} per write)", f.chunk_new, f.chunk_new / 50);
+    assert!(f.chunk_new <= 50 * PAGE as u64, "{} new chunk bytes", f.chunk_new);
+    pages(&mut p, &want);
+    assert!(read_all(&mut p, id) == want);
+    drop(p);
+    let mut q = Pool::mount_with(Box::new(m), Box::new(d), 9000, Some(SECRET)).unwrap();
+    assert!(read_all(&mut q, id) == want);
+}
+
+/// A file that grows (a log, a WAL) never moves to pages, however small its writes.
+#[test]
+fn an_appending_file_keeps_its_chunks() {
+    let mut rng = Rng(5);
+    let (m, d) = (MemDev::new(16384), MemDev::new(131072));
+    let mut p = pool(&m, &d, 512 << 10);
+    let id = p.create(0, &["t"], Some("/wal")).unwrap();
+    let mut want = rng.bytes(2 << 20);
+    let h = p.open(id, w()).unwrap();
+    p.write(h, 0, &want).unwrap();
+    p.close(h).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    for _ in 0..10 {
+        let data = rng.bytes(4096);
+        let at = want.len();
+        want.extend_from_slice(&data);
+        let h = p.open(id, w()).unwrap();
+        p.write(h, at as u64, &data).unwrap();
+        p.close(h).unwrap();
+        p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    }
+    assert_eq!(p.flow.paged_files, 0);
+    assert!(read_all(&mut p, id) == want);
+    assert!(p.chunk_digests(id).unwrap().unwrap_or_default() == fresh_chunks(&want, 512 << 10));
+}

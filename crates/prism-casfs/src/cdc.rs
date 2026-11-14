@@ -33,6 +33,10 @@ fn mask(n: u32) -> u64 {
 /// needed to decide (the data ran out before a cut or the maximum).
 pub fn cut(p: &ChunkProfile, data: &[u8], eof: bool) -> Option<usize> {
     let (min, avg, max) = (p.min as usize, p.avg as usize, p.max as usize);
+    if min == max {
+        // Fixed pages (a database file): every chunk exactly `max`, but the file's last.
+        return if data.len() >= max { Some(max) } else if eof { Some(data.len()) } else { None };
+    }
     if data.len() <= min {
         return if eof { Some(data.len()) } else { None };
     }

@@ -386,6 +386,50 @@ against 277 ms while recording. That is one pair each, and the second reused pla
 first had read. Repeated probes at fresh places decide whether several reads in flight
 (READ_VEC) are worth doing.
 
+## 5.5.1 Database files in fixed pages
+
+bench_io randwrite (4 KiB writes at random offsets, the way SQLite updates pages) writes
+31-32 times the bytes the program wrote, locally and on VM 135 (17.8 s worst write there).
+Ranged re-chunking (9828583) removed the whole-file cost of many writes in one commit, but
+a commit holding a few writes still rewrites each content-defined chunk a write touches:
+the pool's profile is 128 KiB minimum, 512 KiB average, so about 130 KiB per 4 KiB page.
+Content-defined boundaries buy nothing for a file updated in place.
+
+**Design.** Such a file moves to fixed pages: a chunk profile with min = average = max
+(`cdc::cut` then cuts every chunk at exactly that size), kept in the node's `chunk_avg`
+with a `PAGED` flag bit. Every page boundary is then an old boundary, so the ranged
+re-chunk rewrites exactly the pages a write touched and resynchronises at the next one.
+
+- *Detection.* A file of 1 MiB or more whose commits change at most 64 KiB inside it
+  without changing its size, three commits in a row, is switched (or at create, by a
+  `PAGED` chunk_avg from the client: a later hint for *.db / *.sqlite created by linuxd).
+  WAL and rollback journals grow and are truncated (size changes): never classified, and
+  dbappend's appends keep their path and fsync cost.
+- *Conversion and flapping.* At the switch the file is re-chunked once into pages (old
+  boundaries belong to another profile and are not resynchronised on). From then on it
+  stays paged: nothing switches it back, so it cannot flap.
+- *Page size.* Each stored chunk carries a 32-byte header and a 16-byte tag, in 4 KiB
+  blocks, and about 120 bytes of metadata (its record, digest index entry, list entry):
+
+  | page | device bytes per 4 KiB write | metadata per GiB of file |
+  |---|---|---|
+  | 4 KiB | 8 KiB (header and tag spill into a second block) | ~30 MiB |
+  | 16 KiB | 20 KiB | ~7.5 MiB |
+  | 64 KiB | 68 KiB | ~1.9 MiB |
+  | content-defined, today | ~130 KiB | - |
+
+  16 KiB: about 6x less than today per page write, a quarter of 4 KiB's metadata.
+- *Dedup and history.* Pages are chunks: identical pages dedup by hash as before, and
+  history versions keep their own chunk lists.
+- *Hot data.* Paged database files are the hottest data in the store: the first candidates
+  for 5.5's hot segments.
+
+**Checks.** tests/rechunk.rs extended to paged files (after random writes the list equals a
+fresh paged chunking of the content; every chunk but the last is exactly one page);
+switching only on in-place overwrites (an appending file never switches); the crash tests;
+bench_io randwrite, dbappend and the --sqlite regression before and after, locally and on
+VM 135.
+
 ## 5.6 The state of linuxd for the per-program instance (S4)
 
 Written 2026-11-14, when one instance per Linux program (ADR-018, section 4) passed to its own

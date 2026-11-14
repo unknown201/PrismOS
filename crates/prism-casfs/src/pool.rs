@@ -43,6 +43,15 @@ const LIST_RUN: usize = 80;
 /// thread; with a Linux node's processes all reading the same configuration, database
 /// and log files, four chunks (the old limit) missed almost every time.
 const CHUNK_CACHE_BYTES: usize = 64 << 20;
+/// A node's `chunk_avg` with this bit: fixed pages of the low bits' size (docs/proposals/
+/// 2026-11-13-linuxd-waiting-core.md 5.5.1). A file is moved to pages of `PAGE` after
+/// `PAGED_AFTER` commits in a row that changed at most `PAGED_MAX_CHANGE` inside it
+/// without changing its size (a database's pages; WAL and journals change size).
+pub const PAGED: u32 = 1 << 31;
+pub const PAGE: u32 = 16 << 10;
+const PAGED_AFTER: u8 = 3;
+const PAGED_MIN_FILE: u64 = 1 << 20;
+const PAGED_MAX_CHANGE: u64 = 64 << 10;
 pub const ROOT_FOLDER: u64 = 1;
 /// Tags whose holder together with `installed` is unique (proposal Section 5.2).
 pub const UNIQUE_KINDS: [&str; 8] = ["program:", "manifest:", "firmware:", "cuda:", "rootfs:", "ui:", "package:", "doc:"];
@@ -321,6 +330,8 @@ pub struct Flow {
     /// asked: [client reads, materialize re-reading a file's stored chunks, anything else].
     pub cache_hits: u64,
     pub miss_bytes: [u64; 3],
+    /// Files moved to fixed pages.
+    pub paged_files: u64,
 }
 
 impl Flow {
@@ -336,6 +347,7 @@ impl Flow {
             read: self.read - before.read,
             cache_hits: self.cache_hits - before.cache_hits,
             miss_bytes: core::array::from_fn(|i| self.miss_bytes[i] - before.miss_bytes[i]),
+            paged_files: self.paged_files - before.paged_files,
         }
     }
 }
@@ -391,6 +403,10 @@ pub struct Pool {
     pub ahead_open_ms: u64,
     /// Who is reading chunks now (Flow::miss_bytes' index).
     reader: usize,
+    /// Files changed by small overwrites in place, commit after commit (a database's
+    /// pages): how many such materializes in a row (`SMALL_CHUNKS_AFTER` switches the file
+    /// to small chunks).
+    overwrites: BTreeMap<u64, u8>,
     /// The metadata and data devices' traffic and time (reset with `phases`).
     pub io_meta: Rc<core::cell::RefCell<crate::dev::IoStats>>,
     pub io_data: Rc<core::cell::RefCell<crate::dev::IoStats>>,
@@ -558,6 +574,7 @@ impl Pool {
             ahead_open_bytes: 16 << 20,
             ahead_open_ms: 30_000,
             reader: 2,
+            overwrites: BTreeMap::new(),
             chunk_cache: Vec::new(),
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
@@ -1470,6 +1487,11 @@ impl Pool {
     }
 
     fn profile_of(&self, n: &NodeRec) -> ChunkProfile {
+        if n.chunk_avg & PAGED != 0 {
+            // Fixed pages: every chunk exactly this size (but the file's last).
+            let page = n.chunk_avg & !PAGED;
+            return ChunkProfile { min: page, avg: page, max: page };
+        }
         if n.chunk_avg == 0 { self.sb.profile } else { ChunkProfile::from_avg(n.chunk_avg).unwrap_or(self.sb.profile) }
     }
 
@@ -1600,8 +1622,29 @@ impl Pool {
             self.object_inline(&bytes)?
         } else {
             let base_inline = base == 0 || self.get_obj(base)?.inline;
-            let old = if base_inline { Vec::new() } else { self.chunk_list(base)? };
+            let mut old = if base_inline { Vec::new() } else { self.chunk_list(base)? };
             let ranges = self.changed_ranges(node);
+            // A file that keeps being changed by a few small writes inside it (a database)
+            // rewrites a whole chunk around every write: about 130 KiB per 4 KiB page with
+            // the pool's profile. After a few such commits in a row it moves to fixed pages
+            // for good (one full re-chunk: the old boundaries are another profile's).
+            let changed: u64 = ranges.iter().map(|(a, b)| b - a).sum();
+            let in_place = !base_inline && base_size >= PAGED_MIN_FILE && size == base_size && changed <= PAGED_MAX_CHANGE
+                && n.chunk_avg & PAGED == 0;
+            let mut profile = profile;
+            if in_place {
+                let k = self.overwrites.entry(node).or_insert(0);
+                *k += 1;
+                if *k >= PAGED_AFTER {
+                    self.overwrites.remove(&node);
+                    n.chunk_avg = PAGED | PAGE;
+                    profile = self.profile_of(&n);
+                    old.clear();
+                    self.flow.paged_files += 1;
+                }
+            } else {
+                self.overwrites.remove(&node);
+            }
             let list = self.rechunk(node, &old, &ranges, base_size, base_len, size, &profile)?;
             self.object_from_chunks(&list, size, digest)?
         };
