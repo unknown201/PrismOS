@@ -668,3 +668,42 @@ policy allow use network:cameras to svc:frigate-live-check
 Without the grant the workload does not start, and the refusal is in `user audit`. A
 workload with two networks restarts on failover instead of moving live (Frigate is not
 movable anyway).
+
+## Store calls off the serve threads, the load limit, and the camera VLAN (2026-11-13, evening)
+
+The frame-pipe stall was not one bug. The waker now runs the calls it wakes (S0 of
+`docs/proposals/2026-11-13-linuxd-waiting-core.md`, 62b71e1), a busy task's wake-ups go to
+a mailbox its next call runs (d00fed1), and the mailbox also runs after faults, interrupts
+and the event thread's attend. `/dev/stdin` and `/proc/self/fd/N` open what the descriptor
+refers to (a92eb7f): Frigate's ffmpegs reading `-i /dev/stdin` got the console, whose read
+answers EAGAIN, and retried it 130 times a second for ever.
+
+Store calls held both the program's lock and the per-CPU serve thread (casd serves one
+request at a time; a path resolve took up to 2.86 s): every thread of the process, and every
+Linux thread on that CPU, waited. Store-file reads, writes, fsync and opens now park the
+calling thread and run on one of two store workers, which complete the call under the task
+lock and resume the thread (S3, 24beec5). File positions are reserved per call, O_APPEND is
+placed by the store, a store wait is not interrupted (its signal is delivered at completion,
+which also mended a signal to a thread in a long write being lost). The C stress cases
+`slowstore`, `storerace` and `sigwrite` (`test_linux_loader.py --stress`) cover it.
+
+Five cameras still overload the node: the Reolink ffmpeg made 172,424 `recvfrom` calls in
+30 s (RTSP over TCP reads each RTP packet in pieces, every call through linuxd), and with
+every CPU busy it fell behind; the camera dropped data (soak 72: 75 buffer-full stalls, the
+worst 68 s; porch 0 fps; the API at 6.7 s). With the three Amcrests disabled for a test
+(soak 73, config restored byte for byte afterwards) both Reolinks held 5 fps for 25 minutes,
+the API answered in 0.1-1.7 s, porch recorded throughout, and doorbell's recording was
+restarted 4 times: casd spent 25.7 s of work on one write request (8.8 s on a delete), and
+doorbell's record ffmpeg, writing a segment, read nothing from its camera for 20 s. casd's
+write latency is the next functional item; the per-call cost of small socket reads (five
+cameras on 8 vCPUs) the next performance item. linuxd's deadlines still wait for its event
+thread on busy CPUs (the `mixed` stress case: 352-937 ms late); serving them from the serve
+threads does not help (they wait their turn too), so it needs either the kernel to enforce
+the timeout or linuxd's spinlocks made blocking so its threads can run above the programs.
+
+Frigate now has two networks (1ee7318): `lan` (VLAN 2, the VM's untagged network; it kept
+MAC 02:75:ff:93:25:87 and 10.20.25.169) and `cameras` (VLAN 5, tagged; MAC
+02:50:40:09:19:2b, DHCP 10.20.125.217), after `net define cameras vlan 5` and `policy allow
+use network:cameras to svc:frigate-live-check` (and `svc:frigate`). The Amcrests (garage,
+door, deck) connect over `cameras`; the Reolinks, MQTT, DNS and port 5000 stay on `lan`
+(`net` lists every connection with its peer, 8c87f3f).
