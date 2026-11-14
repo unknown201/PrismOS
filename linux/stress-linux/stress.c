@@ -7,7 +7,7 @@
  *            parent's calling thread waits until the child's exec or end, its other threads
  *            run on meanwhile, and a signal for it is taken after it returns; vfork + _exit,
  *            vfork + execve, posix_spawn (clone on a stack of its own), a child killed
- *            before it execs; exit statuses and pids through waitpid. A child blocked 500 ms
+ *            before it execs; exit statuses and pids through waitpid. A child blocked 1.5 s
  *            in a pipe read holds nothing of the parent (its other thread's getpid stays
  *            under 50 ms) and the bytes it reads land in the parent's memory.
  * busy       8 threads calling getpid() back to back (no lock between them, so the task's
@@ -490,7 +490,7 @@ static volatile int vf_probing;
 
 static void *vf_pipe_writer(void *arg) {
     (void)arg;
-    double end = now() + 0.5;
+    double end = now() + 1.5; /* past linuxd's once-a-second pass over every task */
     vf_probing = 1;
     while (now() < end) {
         double t = now();

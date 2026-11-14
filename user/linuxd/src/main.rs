@@ -304,10 +304,17 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
 }
 
 /// Tasks whose process died behind our back (killed through `procd`) are released.
+/// Has the task's kernel process died behind our back (no threads left)? Never for a
+/// vfork child before exec: its own process is empty by design, its thread runs in the
+/// parent's (it ends through its exit or a signal, or with its parent: `finish`).
+fn process_gone(t: &Task) -> bool {
+    t.vfork.is_none() && thread::process_info(t.process).map(|(threads, _)| threads == 0).unwrap_or(true)
+}
+
 fn reclaim_dead(st: &mut State) {
     for slot in 0..st.tasks.len() {
         let dead = match st.at(slot) {
-            Some(c) => thread::process_info(c.lock().process).map(|(threads, _)| threads == 0).unwrap_or(true),
+            Some(c) => process_gone(&c.lock()),
             None => false,
         };
         if dead {
@@ -375,7 +382,10 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
     // this scan, at every exit of one of Frigate's many ffmpeg children).
     let child_slots: Vec<usize> = (0..st.tasks.len()).filter(|&i| st.at(i).is_some_and(|c| c.ppid.load(core::sync::atomic::Ordering::Acquire) == pid)).collect();
     for cs in child_slots {
-        if how == "killed" {
+        // A vfork child still on this task's memory had its thread in this task's process:
+        // it ends with it (an exit leaves no child of ours running on freed memory).
+        let in_vfork = st.at(cs).is_some_and(|c| c.try_lock().is_some_and(|ct| ct.vfork.as_ref().is_some_and(|v| v.parent_kpid == cell.kpid)));
+        if how == "killed" || in_vfork {
             finish(st, cs, "killed");
         } else if let Some(c) = st.at(cs) {
             c.ppid.store(1, core::sync::atomic::Ordering::Release);
@@ -1588,7 +1598,7 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, key
     if t.exporting {
         return Some(next);
     }
-    if full && thread::process_info(t.process).map(|(threads, _)| threads == 0).unwrap_or(true) {
+    if full && process_gone(&t) {
         dead.push((slot, cell.kpid));
         return Some(next);
     }
