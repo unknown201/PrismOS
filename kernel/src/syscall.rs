@@ -464,7 +464,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let me = crate::cpu::current();
             let mut killed = 0;
             for p in &all {
-                p.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
+                // The caller's own process is marked last: a marked process's threads die
+                // where they arrive (`queue_here`), and the caller moves to each CPU.
+                if !(whole_self && Arc::ptr_eq(p, &proc_)) {
+                    p.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
                 let threads: alloc::vec::Vec<Arc<Thread>> =
                     p.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.owner() == me).collect();
                 for t in threads.iter().filter(|t| !Arc::ptr_eq(t, cur)) {
@@ -493,6 +497,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 p.space.lock().release_tables();
             }
             if whole_self {
+                proc_.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
                 proc_.parked.lock().clear();
                 sched::exit_current();
                 return Ok(Outcome::Blocked);

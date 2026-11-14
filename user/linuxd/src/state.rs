@@ -110,7 +110,9 @@ pub fn end_instance_if_done() {
     }
     drop(st);
     prism_rt::dprintln!("linuxd: instance: the program has ended");
-    let _ = prism_rt::thread::process_destroy(0);
+    let r = prism_rt::thread::process_destroy(0);
+    // Only reached when the kernel refused: the instance stays, and says why.
+    prism_rt::dprintln!("linuxd: instance: cannot end itself: {r:?}");
 }
 
 // --- the graveyard ---------------------------------------------------------------------------
