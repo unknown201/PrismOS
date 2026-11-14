@@ -31,9 +31,13 @@ import time
 
 FRAME = 640 * 480 * 3 // 2
 LATE = 0.5
-CAMERAS = int(os.environ.get('STRESS_CAMERAS', '8'))
-# 1: the writer goes as fast as the pipe lets it (both ends block in turn all the time).
-FAST = int(os.environ.get('STRESS_FAST', '1'))
+CAMERAS = int(os.environ.get('STRESS_CAMERAS', '4'))
+# Frames per second of each camera (Frigate's detect stream: 5). A writer faster than its
+# reader makes backpressure, which a stamped frame counts as lateness: not what this tests.
+FPS = float(os.environ.get('STRESS_FPS', '5'))
+# Seconds a noise thread pauses between its calls: Frigate's busy threads, not a flood
+# (1 ms in 150 threads saturated every CPU with linuxd serving getpid and stat).
+NOISE_PAUSE = float(os.environ.get('STRESS_NOISE_PAUSE', '0.01'))
 
 
 def noise(stop):
@@ -41,7 +45,7 @@ def noise(stop):
     while not stop.is_set():
         os.getpid()
         os.stat('/')
-        time.sleep(0.001)
+        time.sleep(NOISE_PAUSE)
 
 
 def writer(seconds):
@@ -50,14 +54,14 @@ def writer(seconds):
         threading.Thread(target=noise, args=(stop,), daemon=True).start()
     out = sys.stdout.buffer
     pad = b'w' * (FRAME - 16)
-    end = time.monotonic() + seconds
+    start = time.monotonic()
+    end = start + seconds
     n = 0
     while time.monotonic() < end:
         out.write(struct.pack('<dQ', time.monotonic(), n) + pad)
         out.flush()
         n += 1
-        if FAST == 0:
-            time.sleep(0.02)
+        time.sleep(max(0.0, start + n / FPS - time.monotonic()))
     stop.set()
 
 
@@ -117,6 +121,8 @@ def camera(seconds, result, index):
 
 
 def framepipe(seconds):
+    # Every CPU busy, as on piper: pairs of processes streaming through pipes.
+    load = background(seconds + 5)
     # Each camera in a process of its own, as Frigate's capture processes are.
     pids = []
     for i in range(CAMERAS):
@@ -140,6 +146,7 @@ def framepipe(seconds):
             data += chunk
         os.waitpid(pid, 0)
         out.append(struct.unpack('<QQd', data) if len(data) == 24 else (0, 0, 0.0))
+    reap(load)
     frames = sum(f for f, _, _ in out)
     late = sum(l for _, l, _ in out)
     worst = max(w for _, _, w in out)
