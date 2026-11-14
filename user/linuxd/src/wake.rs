@@ -199,6 +199,7 @@ pub fn kick_task_key(kpid: u64, key: u64) {
     // (the frame-pipe stress case; the Reolink sockets unread for 10-73 s).
     if SERVING[me()].load(Ordering::Relaxed) {
         STATS[3].fetch_add(1, Ordering::Relaxed);
+        let _ = DEFER_SINCE[me()].compare_exchange(0, prism_rt::sys::uptime_us(), Ordering::Relaxed, Ordering::Relaxed);
         let mut d = DEFERRED[me()].lock();
         if !d.contains(&(kpid, key)) {
             d.push((kpid, key));
@@ -208,9 +209,7 @@ pub fn kick_task_key(kpid: u64, key: u64) {
     STATS[1].fetch_add(1, Ordering::Relaxed);
     {
         let mut p = PENDING.lock();
-        if p.is_empty() {
-            KICK_SINCE.store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
-        }
+        let _ = KICK_SINCE.compare_exchange(0, prism_rt::sys::uptime_us(), Ordering::Relaxed, Ordering::Relaxed);
         if !p.contains(&(kpid, key)) {
             p.push((kpid, key));
         }
@@ -229,16 +228,24 @@ pub fn serving(on: bool) {
 
 /// The wake-ups this thread deferred (task, key).
 pub fn take_deferred() -> Vec<(u64, u64)> {
+    let since = DEFER_SINCE[me()].swap(0, Ordering::Relaxed);
+    if since != 0 {
+        WAKE_LATENCY[0].fetch_max(prism_rt::sys::uptime_us().saturating_sub(since), Ordering::Relaxed);
+    }
     core::mem::take(&mut *DEFERRED[me()].lock())
 }
+
+static DEFER_SINCE: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+
+/// The longest a wake-up waited in the summary period (us), from the kick to the woken
+/// task's re-check, by path: run by the waker, from a busy task's mailbox, through the
+/// event thread; and how late a deadline ran (us). The stress suite's pass criterion.
+pub static WAKE_LATENCY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
 /// Wake-ups for the event thread after all (the task was busy, or too many rounds).
 pub fn to_event_thread(list: &[(u64, u64)]) {
     {
         let mut p = PENDING.lock();
-        if p.is_empty() {
-            KICK_SINCE.store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
-        }
         for &e in list {
             if !p.contains(&e) {
                 p.push(e);
@@ -323,9 +330,11 @@ pub struct Due {
 
 pub fn take(bits: u64) -> Due {
     let mut pending = core::mem::take(&mut *PENDING.lock());
-    if !pending.is_empty() {
-        let waited = prism_rt::sys::uptime_us().saturating_sub(KICK_SINCE.load(Ordering::Relaxed));
+    let since = KICK_SINCE.swap(0, Ordering::Relaxed);
+    if since != 0 {
+        let waited = prism_rt::sys::uptime_us().saturating_sub(since);
         KICK_WAIT_MAX.fetch_max(waited, Ordering::Relaxed);
+        WAKE_LATENCY[2].fetch_max(waited, Ordering::Relaxed);
     }
     if bits & crate::BIT_NET != 0 {
         STATS[4].fetch_add(1, Ordering::Relaxed);

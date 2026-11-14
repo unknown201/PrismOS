@@ -1453,6 +1453,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 any_task = true;
                 let k = cell.kpid;
                 let deadline_due = deadlines.get(&k).is_some_and(|&d| d <= now);
+                if deadline_due && let Some(&d) = deadlines.get(&k) {
+                    wake::WAKE_LATENCY[3].fetch_max(now.saturating_sub(d), Ordering::Relaxed);
+                }
                 let wanted = full || due.tasks.contains(&k) || deadline_due;
                 if !wanted {
                     continue;
@@ -1513,6 +1516,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}; kicks waited for the event thread up to {} ms",
                 TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed),
                 wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed), wake::KICK_WAIT_MAX.swap(0, Ordering::Relaxed) / 1000);
+            let lat: Vec<u64> = wake::WAKE_LATENCY.iter().map(|c| c.swap(0, Ordering::Relaxed) / 1000).collect();
+            dprintln!("linuxd: wake-up latency in 30 s: run by the waker up to {} ms, from a busy task's mailbox up to {} ms, through the event thread up to {} ms; deadlines late up to {} ms", lat[0], lat[1], lat[2], lat[3]);
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));
