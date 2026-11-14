@@ -209,6 +209,9 @@ pub struct TaskCell {
     pub ppid: core::sync::atomic::AtomicU32,
     busy: AtomicBool,
     waiters: Waiters,
+    /// Wake-ups (keys, see `wake::kick_task_key`) that found the task busy: the thread
+    /// holding it runs them before it lets go (`after_settle`).
+    wakes: spin::Mutex<alloc::vec::Vec<u64>>,
     task: UnsafeCell<Task>,
 }
 
@@ -221,9 +224,22 @@ unsafe impl Send for TaskCell {}
 pub static TABLE_GEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 impl TaskCell {
+    /// A wake-up for this task while another thread holds it.
+    pub fn post_wake(&self, key: u64) {
+        let mut w = self.wakes.lock();
+        if !w.contains(&key) {
+            w.push(key);
+        }
+    }
+
+    /// The wake-ups posted while it was held (empty: none).
+    pub fn take_wakes(&self) -> alloc::vec::Vec<u64> {
+        core::mem::take(&mut *self.wakes.lock())
+    }
+
     pub fn new(task: Task) -> TaskCell {
         TABLE_GEN.fetch_add(1, Ordering::Relaxed);
-        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), task: UnsafeCell::new(task) }
+        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), wakes: spin::Mutex::new(alloc::vec::Vec::new()), task: UnsafeCell::new(task) }
     }
 
     /// The task, for its one holder at a time.

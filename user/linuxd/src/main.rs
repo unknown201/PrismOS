@@ -73,10 +73,10 @@ fn main(_arg: u64) {
     let ntf = ipc::notification_create().expect("event notification");
     EVENT_NTF.store(ntf, Ordering::Relaxed);
     let event = thread::spawn(event_thread, ntf as u64).expect("event thread");
-    // linuxd's own threads run above the Linux programs they serve (8): at the same
-    // priority the event thread, which wakes every parked Linux thread, was time-sliced
-    // against Frigate's decoders and detector, and its passes took seconds (an accept
-    // on :5001 waited up to 11 s, soak 49).
+    // linuxd's threads run at the Linux programs' priority (8). Above it, a thread
+    // spinning on one of linuxd's spinlocks never lets a preempted holder on its CPU run:
+    // all of linuxd at 10 starved the programs (soaks 56-60), and the event thread alone
+    // at 9 wedged every CPU in the frame-pipe stress case.
     if let Err(e) = thread::set_priority(event, SUPERVISOR_PRIORITY) {
         dprintln!("linuxd: event thread priority: {e:?}");
     }
@@ -443,9 +443,70 @@ fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action
 fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
     let kpid = msg.badge() >> 16;
     wake::enter(kpid);
+    wake::serving(true);
     let r = handle_syscall_in(msg);
     wake::leave();
+    // The reply is built in the IPC buffer: re-running woken calls may make IPC of its own.
+    ipc::keep_message(run_deferred);
+    wake::serving(false);
     r
+}
+
+/// Run the wake-ups this serve thread's call made (S0 of the waiting-core proposal): each
+/// woken task's threads waiting on what changed are re-checked here, on this CPU, not by
+/// the event thread. A task busy in another call gets them in its mailbox (its holder runs
+/// them before letting go) and, should that holder have looked already, the event thread.
+fn run_deferred() {
+    let mut rounds = 0;
+    loop {
+        let list = wake::take_deferred();
+        if list.is_empty() {
+            return;
+        }
+        rounds += 1;
+        if rounds > 32 {
+            wake::to_event_thread(&list);
+            return;
+        }
+        let mut by: alloc::collections::BTreeMap<u64, Vec<u64>> = alloc::collections::BTreeMap::new();
+        for &(k, key) in &list {
+            let e = by.entry(k).or_default();
+            if !e.contains(&key) {
+                e.push(key);
+            }
+        }
+        for (kpid, keys) in by {
+            let Some(cell) = read_state().cell(kpid) else { continue };
+            let Some(mut t) = cell.try_lock() else {
+                for &key in &keys {
+                    cell.post_wake(key);
+                }
+                let back: Vec<(u64, u64)> = keys.iter().map(|&key| (kpid, key)).collect();
+                wake::to_event_thread(&back);
+                continue;
+            };
+            if t.exited || t.exporting {
+                continue;
+            }
+            wake::enter(kpid);
+            let mut keys = keys;
+            for key in cell.take_wakes() {
+                if !keys.contains(&key) {
+                    keys.push(key);
+                }
+            }
+            let keys = (!keys.contains(&wake::KEY_ANY)).then_some(keys);
+            let mut next = u64::MAX;
+            let started = sys::now_us();
+            recheck_keys(&mut t, sys::now_us(), &mut next, keys.as_deref(), false);
+            after_settle(&cell, &mut t);
+            t.attend_us += sys::now_us().saturating_sub(started);
+            if next != u64::MAX {
+                wake::note_deadline(kpid, next);
+            }
+            wake::leave();
+        }
+    }
 }
 
 fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
@@ -484,7 +545,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         let (act, ended) = {
             let mut t = cell.lock();
             let r = settle(&mut t, index, &mut regs, act);
-            after_settle(&mut t);
+            after_settle(&cell, &mut t);
             r
         };
         if let Some(how) = ended {
@@ -549,7 +610,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         remote::act_as(t.owner);
         let act = if is_fork { process::fork(reserved, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
         let (act, ended) = settle(&mut t, index, &mut regs, act);
-        after_settle(&mut t);
+        after_settle(&cell, &mut t);
         (reply_for(&act, &regs), ended)
     };
     // A child built by a fork goes into the table now, with no task lock held, and
@@ -597,9 +658,19 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
 
 /// The syscall just handled woke a thread of its own task (a futex, a pipe between
 /// threads): finish those waits now, on this CPU, instead of through the event thread.
-fn after_settle(t: &mut Task) {
+fn after_settle(cell: &TaskCell, t: &mut Task) {
     if t.exited {
         return;
+    }
+    // Wake-ups other calls posted while this one held the task (`run_deferred`).
+    let posted = cell.take_wakes();
+    if !posted.is_empty() {
+        let mut next = u64::MAX;
+        let keys = (!posted.contains(&wake::KEY_ANY)).then_some(posted);
+        recheck_keys(t, sys::now_us(), &mut next, keys.as_deref(), false);
+        if next != u64::MAX {
+            wake::note_deadline(t.kpid, next);
+        }
     }
     let mut rounds = 0;
     while rounds < 4 && let Some(keys) = wake::take_self() {
@@ -1435,7 +1506,7 @@ extern "C" fn event_thread(ntf: u64) -> ! {
         if summary {
             LAST_SUMMARY.store(now, Ordering::Relaxed);
             let s: Vec<u64> = wake::STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: wake-ups in 30 s: {} inline, {} named, {} every task, {} net passes", s[0], s[1], s[2], s[4]);
+            dprintln!("linuxd: wake-ups in 30 s: {} inline, {} named, {} run by the waker, {} every task, {} net passes", s[0], s[1], s[3], s[2], s[4]);
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();

@@ -194,6 +194,17 @@ pub fn kick_task_key(kpid: u64, key: u64) {
         }
         return;
     }
+    // A serve thread runs the wake-ups its call made itself, once the call's task is let go
+    // (`run_deferred`): through the event thread they waited up to 2.2 s for it on busy CPUs
+    // (the frame-pipe stress case; the Reolink sockets unread for 10-73 s).
+    if SERVING[me()].load(Ordering::Relaxed) {
+        STATS[3].fetch_add(1, Ordering::Relaxed);
+        let mut d = DEFERRED[me()].lock();
+        if !d.contains(&(kpid, key)) {
+            d.push((kpid, key));
+        }
+        return;
+    }
     STATS[1].fetch_add(1, Ordering::Relaxed);
     {
         let mut p = PENDING.lock();
@@ -202,6 +213,36 @@ pub fn kick_task_key(kpid: u64, key: u64) {
         }
         if !p.contains(&(kpid, key)) {
             p.push((kpid, key));
+        }
+    }
+    signal();
+}
+
+/// This thread serves a Linux call: its kicks are deferred to it (`take_deferred`).
+static SERVING: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
+static DEFERRED: [Mutex<Vec<(u64, u64)>>; MAX_THREADS] = [const { Mutex::new(Vec::new()) }; MAX_THREADS];
+
+/// This thread starts (true) or stops serving a call whose kicks it runs itself.
+pub fn serving(on: bool) {
+    SERVING[me()].store(on, Ordering::Relaxed);
+}
+
+/// The wake-ups this thread deferred (task, key).
+pub fn take_deferred() -> Vec<(u64, u64)> {
+    core::mem::take(&mut *DEFERRED[me()].lock())
+}
+
+/// Wake-ups for the event thread after all (the task was busy, or too many rounds).
+pub fn to_event_thread(list: &[(u64, u64)]) {
+    {
+        let mut p = PENDING.lock();
+        if p.is_empty() {
+            KICK_SINCE.store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
+        }
+        for &e in list {
+            if !p.contains(&e) {
+                p.push(e);
+            }
         }
     }
     signal();
