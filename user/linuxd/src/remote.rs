@@ -388,6 +388,21 @@ pub fn read_frame(ino: u64, off: u64, len: usize, frame: CapSlot) -> Result<usiz
 /// `off` = u64::MAX appends. Returns bytes written.
 /// Bytes programs wrote to the store (write and pwrite; not mapped files), for the 30 s line.
 pub static WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The same, since linuxd started (/proc/prism-io).
+pub static WRITTEN_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// /proc/prism-io: bytes programs wrote, and where casd put them (read when opened).
+pub fn io_report() -> String {
+    let mut t = alloc::format!(
+        "programs_wrote_store {}\nprograms_wrote_memory {}\nshmem {}\n",
+        WRITTEN_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        crate::shm::WRITTEN_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        crate::mm::SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed));
+    if let Ok(c) = s().local.io_stats() {
+        t.push_str(&c);
+    }
+    t
+}
 
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     if share::is_share_ino(ino) {
@@ -395,6 +410,7 @@ pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
         return share::write(ino, position, data);
     }
     WRITTEN.fetch_add(data.len() as u64, core::sync::atomic::Ordering::Relaxed);
+    WRITTEN_TOTAL.fetch_add(data.len() as u64, core::sync::atomic::Ordering::Relaxed);
     let position = if off == u64::MAX { fstat(ino)?.size } else { off };
     s().write(addr(ino), off, data).map_err(errno)?;
     crate::filemap::overlay_write(ino, position, data);

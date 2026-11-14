@@ -11,4 +11,5 @@ rootfs = "python-probe-rootfs.tar"
 movable = false
 trace = false
 # The stress case memcache: /tmp/cache in shared memory, as Frigate's (linuxd memory mount).
-mounts = ["/tmp/cache=memory:cache size=128M"]
+# /bench: the I/O benchmark's own store folder (tools/bench_io.py), never another workload's.
+mounts = ["/tmp/cache=memory:cache size=128M", "/bench=/var/python-probe/bench tags=python-probe"]

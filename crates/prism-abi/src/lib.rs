@@ -1078,6 +1078,9 @@ pub mod store {
     pub const SYNC_SET: u64 = 46;
     /// Machine-only: commit all pending store changes (live installation boundary).
     pub const DURABLE: u64 = 47;
+    /// Where bytes went since casd started, as `key value` lines (diagnostics: linuxd's
+    /// /proc/prism-io, tools/bench_io.py reads it at each case's start and end).
+    pub const IO_STATS: u64 = 48;
     pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).

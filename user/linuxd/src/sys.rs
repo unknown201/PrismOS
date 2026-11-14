@@ -1383,6 +1383,11 @@ fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
         }
         return Ok(new as i64);
     }
+    // /proc/prism-io is made when opened (tools/bench_io.py reads it around each case).
+    if path == "/proc/prism-io" {
+        let report = remote::io_report();
+        t.vfs.put_file("/proc/prism-io", report.as_bytes());
+    }
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
         let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, flags, mode & !t.umask)?;

@@ -1080,6 +1080,15 @@ impl Server<'_> {
                 Ok(Out::default())
             }
             s::DURABLE => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
+            s::IO_STATS => {
+                let f = self.pool.flow;
+                let io: [u64; 4] = core::array::from_fn(|i| IO_TOTAL[i].load(core::sync::atomic::Ordering::Relaxed) * 4096);
+                let t = alloc::format!(
+                    "casd_clients_wrote {}\ncasd_chunks_new {}\ncasd_chunks_dup {}\ncasd_freed {}\ncasd_cleaner_moved {}\ncasd_clients_read {}\ncasd_cache_hits {}\ncasd_miss_client {}\ncasd_miss_materialize {}\ncasd_miss_other {}\ndata_dev_wrote {}\ndata_dev_read {}\nmeta_dev_wrote {}\nmeta_dev_read {}\n",
+                    f.written, f.chunk_new, f.chunk_dup, f.chunk_freed, f.cleaned_bytes, f.read, f.cache_hits, f.miss_bytes[0], f.miss_bytes[1], f.miss_bytes[2],
+                    io[0], io[1], io[2], io[3]);
+                Ok(with_bytes(&[], t.into_bytes()))
+            }
             s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {
@@ -1521,6 +1530,8 @@ const CLEAN_QUIET_MS: u64 = 2000;
 const AHEAD_BUDGET: u64 = 1 << 20;
 /// Bytes materialized ahead since the last work line (the 30 s summary).
 static AHEAD_BYTES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// Device blocks since casd started: data written, read; metadata written, read.
+static IO_TOTAL: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
 const AHEAD_TICK_MS: u64 = 30;
 /// When casd last served a request other than its own tick (ms, `now_ms`).
 static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1600,8 +1611,9 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             // The devices' traffic since the last reset (the last request's and any cleaner
             // pass or tick between), kept for the 30 s byte summary.
             let (d, m) = (*pool.io_data.borrow(), *pool.io_meta.borrow());
-            for (a, v) in io_acc.iter_mut().zip([d.write_blocks, d.read_blocks, m.write_blocks, m.read_blocks]) {
+            for (i, (a, v)) in io_acc.iter_mut().zip([d.write_blocks, d.read_blocks, m.write_blocks, m.read_blocks]).enumerate() {
                 *a += v;
+                IO_TOTAL[i].fetch_add(v, core::sync::atomic::Ordering::Relaxed);
             }
         }
         *pool.io_meta.borrow_mut() = Default::default();

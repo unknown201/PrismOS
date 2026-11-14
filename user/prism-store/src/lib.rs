@@ -667,6 +667,12 @@ impl Store {
         Ok(String::from_utf8_lossy(&bytes(&r, 0)).into_owned())
     }
 
+    /// Where bytes went in casd since it started (`key value` lines; s::IO_STATS).
+    pub fn io_stats(&self) -> R<String> {
+        let r = self.call(ipc::Message::new(s::IO_STATS))?;
+        Ok(String::from_utf8_lossy(&bytes(&r, 0)).into_owned())
+    }
+
     /// What the caller keeps in this store and may keep: (bytes, byte quota, nodes, node
     /// quota, open handles); quotas are u64::MAX when there is none.
     pub fn usage(&self) -> R<[u64; 5]> {

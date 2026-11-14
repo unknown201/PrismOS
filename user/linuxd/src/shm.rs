@@ -62,6 +62,7 @@ fn usage_of(owner: u32, name: &str) -> Option<Arc<Usage>> {
 /// Bytes written with write(2) to shared memory (memory mounts: Frigate's /tmp/cache), for
 /// linuxd's 30 s store line.
 pub static WRITTEN: AtomicU64 = AtomicU64::new(0);
+pub static WRITTEN_TOTAL: AtomicU64 = AtomicU64::new(0);
 static NAMES: Mutex<Vec<(u32, String, Arc<Object>)>> = Mutex::new(Vec::new());
 
 #[derive(Debug)]
@@ -376,6 +377,7 @@ impl Object {
         }
         let end = offset.checked_add(bytes.len() as u64).ok_or(EINVAL)?;
         WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        WRITTEN_TOTAL.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if end > d.len {
             d.reserve(end, self.usage.as_deref())?;
             d.resize(end, self.usage.as_deref())?;
