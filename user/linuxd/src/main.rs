@@ -31,6 +31,7 @@ mod signal;
 mod share;
 mod shm;
 mod state;
+mod storeop;
 mod sys;
 mod task;
 mod vfs;
@@ -78,6 +79,7 @@ fn main(_arg: u64) {
     // spinning on one of linuxd's spinlocks never lets a preempted holder on its CPU run:
     // all of linuxd at 10 starved the programs (soaks 56-60), and the event thread alone
     // at 9 wedged every CPU in the frame-pipe stress case.
+    storeop::start(SUPERVISOR_PRIORITY);
     if let Err(e) = thread::set_priority(event, SUPERVISOR_PRIORITY) {
         dprintln!("linuxd: event thread priority: {e:?}");
     }
@@ -424,6 +426,8 @@ fn reply_for(act: &Action, regs: &Regs) -> ipc::Message<'static> {
 /// `act` is how its syscall ended; the returned action is what the reply carries.
 fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action {
     let interrupted = match &act {
+        // A store call in flight is not interrupted: its signals wait for the result.
+        Action::Park(Wait::Store) => return act,
         Action::Ret(v) => {
             regs.0[R_RAX] = *v as u64;
             None
@@ -449,8 +453,12 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
     wake::serving(true);
     let r = handle_syscall_in(msg);
     wake::leave();
-    // The reply is built in the IPC buffer: re-running woken calls may make IPC of its own.
-    ipc::keep_message(run_deferred);
+    // The reply is built in the IPC buffer: what follows makes IPC of its own. Store files
+    // this call closed are closed first (as this task's owner), then woken calls run.
+    ipc::keep_message(|| {
+        storeop::run_drops();
+        run_deferred();
+    });
     wake::serving(false);
     r
 }
@@ -459,7 +467,7 @@ fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
 /// woken task's threads waiting on what changed are re-checked here, on this CPU, not by
 /// the event thread. A task busy in another call gets them in its mailbox (its holder runs
 /// them before letting go) and, should that holder have looked already, the event thread.
-fn run_deferred() {
+pub fn run_deferred() {
     let mut rounds = 0;
     loop {
         let list = wake::take_deferred();
@@ -614,7 +622,18 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         };
         t.threads[ti].in_syscall = true;
         remote::act_as(t.owner);
+        storeop::allow(nr);
         let act = if is_fork { process::fork(reserved, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
+        storeop::disallow();
+        // A store call left for a store worker (storeop.rs): the thread parks, and this
+        // serve thread goes back to the other calls of its CPU.
+        let act = match storeop::is_deferred(&act).then(storeop::take).flatten() {
+            Some(op) => {
+                storeop::submit(t.kpid, index, t.owner, op);
+                Action::Park(Wait::Store)
+            }
+            None => act,
+        };
         let (act, ended) = settle(&mut t, index, &mut regs, act);
         after_settle(&cell, &mut t);
         (reply_for(&act, &regs), ended)
@@ -639,7 +658,7 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
         Wait::Stdin { .. } => Some(now + 50_000),
         Wait::FileLock { .. } => Some(now + 10_000),
         Wait::Futex { deadline, .. } | Wait::Socket { deadline } | Wait::Epoll { deadline } | Wait::Poll { deadline } | Wait::Sigset { deadline, .. } => *deadline,
-        Wait::Child | Wait::Suspend { .. } => None,
+        Wait::Child | Wait::Suspend { .. } | Wait::Store => None,
     };
     if let Some(d) = deadline {
         wake::note_deadline(t.kpid, d);
@@ -664,7 +683,7 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
 
 /// The syscall just handled woke a thread of its own task (a futex, a pipe between
 /// threads): finish those waits now, on this CPU, instead of through the event thread.
-fn after_settle(cell: &TaskCell, t: &mut Task) {
+pub fn after_settle(cell: &TaskCell, t: &mut Task) {
     if t.exited {
         return;
     }
@@ -747,6 +766,13 @@ fn finish_by_kpid(kpid: u64, how: &str) {
 /// The kernel interrupted a running thread for us (`ForeignInterrupt`): deliver what is
 /// pending, or let it continue unchanged.
 fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
+    let kpid = msg.badge() >> 16;
+    let r = handle_interrupt_in(msg);
+    ipc::keep_message(|| drain_mailbox(kpid));
+    r
+}
+
+fn handle_interrupt_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let mut regs = Regs::from_msg(msg);
@@ -766,7 +792,33 @@ fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
     reply
 }
 
+/// Wake-ups posted to `kpid`'s mailbox while a fault or an interrupt held it: run now, if
+/// the task can be taken (else its holder runs them). Faults hold a task as calls do (a
+/// 460 KB frame copied into fresh pages faults page after page), but only a call's end ran
+/// the mailbox: a wake-up posted meanwhile waited for the task's next call (329 ms in the
+/// frame-pipe stress case).
+fn drain_mailbox(kpid: u64) {
+    let Some(cell) = read_state().cell(kpid) else { return };
+    if !cell.has_wakes() {
+        return;
+    }
+    let Some(mut t) = cell.try_lock() else { return };
+    if t.exited {
+        return;
+    }
+    wake::enter(kpid);
+    after_settle(&cell, &mut t);
+    wake::leave();
+}
+
 fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
+    let kpid = msg.badge() >> 16;
+    let r = handle_fault_in(msg);
+    ipc::keep_message(|| drain_mailbox(kpid));
+    r
+}
+
+fn handle_fault_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     let badge = msg.badge();
     let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
     let (vector, code, addr, rip) = (msg.word(FAULT_VECTOR), msg.word(FAULT_CODE), msg.word(FAULT_ADDR), msg.word(R_RIP));
@@ -1062,6 +1114,8 @@ fn check_thread_inner(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Opti
         }
     };
     match w {
+        // Completed by its store worker, never by a re-check.
+        Wait::Store => None,
         Wait::Sleep(d) => {
             if now >= d {
                 Some(0)
@@ -1383,6 +1437,8 @@ fn attend(cell: &TaskCell, slot: usize, now: u64, full: bool, summary: bool, key
         }
         own = (!more.contains(&wake::KEY_ANY)).then_some(more);
     }
+    // Wake-ups other calls posted while the event thread had the task.
+    after_settle(cell, &mut t);
     t.attend_us += sys::now_us().saturating_sub(recheck_started);
     wake::leave();
     if summary && !t.exited {

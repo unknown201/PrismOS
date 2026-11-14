@@ -235,6 +235,11 @@ impl TaskCell {
         }
     }
 
+    /// Are wake-ups posted and not yet run?
+    pub fn has_wakes(&self) -> bool {
+        !self.wakes.lock().is_empty()
+    }
+
     /// The wake-ups posted while it was held (empty: none).
     pub fn take_wakes(&self) -> alloc::vec::Vec<u64> {
         let since = self.wakes_since.swap(0, Ordering::Relaxed);

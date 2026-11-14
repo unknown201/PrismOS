@@ -276,7 +276,8 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_RENAMEAT => ret(renameat(t, a[0], a[1], a[2], a[3])),
         SYS_CHMOD => ret(chmod(t, a[0], a[1] as u32)),
         SYS_FCHMOD => ret(fchmod(t, a[0], a[1] as u32)),
-        SYS_FSYNC | SYS_FDATASYNC => ret(t.fd(a[0]).and_then(|f| match f.kind {
+        SYS_FSYNC | SYS_FDATASYNC => ret(t.fd(a[0]).map(|f| f.kind.clone()).and_then(|kind| match kind {
+            FdKind::Remote(ino, _) if crate::storeop::may_defer() => crate::storeop::defer_sync(t, a[0], ino),
             FdKind::Remote(ino, _) if crate::share::is_share_ino(ino) => crate::share::flush(ino).map(|_| 0),
             FdKind::Remote(ino, _) => crate::filemap::flush_inode(ino).map(|_| 0),
             _ => Ok(0),
@@ -868,6 +869,9 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         }
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
         FdKind::Remote(ino, _) => {
+            if crate::storeop::may_defer() && t.mm.check(buf, len) {
+                return Action::Ret(-crate::storeop::defer_read(t, fd, ino, pos, buf, len as usize, true).unwrap_or(-EBADF).abs());
+            }
             let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
                 Err(e) => return Action::Ret(-e),
@@ -928,6 +932,12 @@ fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     if matches!(f.kind, FdKind::Shm(_)) && f.flags & O_ACCMODE == O_WRONLY { return Err(EBADF); }
     let kind = f.kind.clone();
     let pos = at.unwrap_or(f.pos);
+    if let FdKind::Remote(ino, _) = kind
+        && crate::storeop::may_defer()
+        && t.mm.check(buf, len)
+    {
+        return Err(crate::storeop::defer_read(t, fd, ino, pos, buf, len as usize, at.is_none())?);
+    }
     let out = t.mm.output_slice(buf, len)?;
     let k = match kind {
         FdKind::Remote(ino, _) => remote::read(ino, pos, out)?,
@@ -987,6 +997,9 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
                 return Err(EBADF);
             }
             let off = if flags & O_APPEND != 0 { u64::MAX } else { at.unwrap_or(pos) };
+            if crate::storeop::may_defer() {
+                return Err(crate::storeop::defer_write(t, fd, ino, off, data, at.is_none())?);
+            }
             let k = remote::write(ino, off, data)?;
             if at.is_none() {
                 let new_pos = if off == u64::MAX { remote::fstat(ino).map(|s| s.size).unwrap_or(0) } else { off + k as u64 };
@@ -1180,6 +1193,25 @@ fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> 
 }
 
 fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
+    // Unlocked (storeop.rs): the whole open, folder or file, is the store's work.
+    if crate::storeop::may_defer() {
+        let mut oflags = 0;
+        if flags & O_CREAT != 0 {
+            oflags |= remote::OPEN_CREATE;
+        }
+        if flags & O_TRUNC != 0 && flags & O_ACCMODE != O_RDONLY {
+            oflags |= remote::OPEN_TRUNC;
+        }
+        if flags & O_EXCL != 0 {
+            oflags |= remote::OPEN_EXCL;
+        }
+        if flags & O_ACCMODE != O_RDONLY {
+            oflags |= remote::OPEN_WRITE;
+        }
+        let mut tags = alloc::vec![String::from("linux"), alloc::format!("linux:{}", t.name)];
+        tags.extend(t.vfs.tags_for(rel));
+        return Err(crate::storeop::defer_open(rel, flags, oflags, tags));
+    }
     let existing = remote::stat(rel);
     let is_dir = existing.as_ref().map(|s| s.is_dir).unwrap_or(false);
     if flags & O_DIRECTORY != 0 || is_dir {
@@ -1291,6 +1323,10 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
 pub fn close(t: &mut Task, fd: u64) -> R {
     let f = t.fds.get_mut(fd as usize).and_then(|f| f.take()).ok_or(EBADF)?;
     if let Some(file) = lock_identity(t.pid, &f.kind) { FILE_LOCKS.lock().close(t.pid, file); }
+    // A store file's pin (the store's close, when it is the last) goes once the task is let go.
+    if matches!(f.kind, FdKind::Remote(..)) {
+        crate::storeop::defer_drop(f.kind.clone());
+    }
     match f.kind {
         FdKind::Socket(s) => crate::net::close_socket(t, s),
         FdKind::Local(p, e) => crate::local::release(p, e),

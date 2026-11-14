@@ -57,6 +57,10 @@ pub enum Wait {
     Suspend { old_mask: u64 },
     /// rt_sigtimedwait: until one of `set` is pending (written to `info` when non-zero).
     Sigset { set: u64, info: u64, deadline: Option<u64> },
+    /// A store call made by a store worker (storeop.rs), which resumes the thread with its
+    /// result. Not interrupted by a signal (as disk I/O on Linux): the signal waits for the
+    /// call to complete.
+    Store,
 }
 
 /// sigaltstack(2) state of a thread: (ss_sp, ss_size, disabled).

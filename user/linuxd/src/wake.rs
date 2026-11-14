@@ -274,6 +274,11 @@ pub fn kick_task_key(kpid: u64, key: u64) {
 static SERVING: [AtomicBool; MAX_THREADS] = [const { AtomicBool::new(false) }; MAX_THREADS];
 static DEFERRED: [Mutex<Vec<(u64, u64)>>; MAX_THREADS] = [const { Mutex::new(Vec::new()) }; MAX_THREADS];
 
+/// Is this thread serving a call (its kicks and store closes wait for the end of it)?
+pub fn serving_now() -> bool {
+    SERVING[me()].load(Ordering::Relaxed)
+}
+
 /// This thread starts (true) or stops serving a call whose kicks it runs itself.
 pub fn serving(on: bool) {
     SERVING[me()].store(on, Ordering::Relaxed);
