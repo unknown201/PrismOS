@@ -45,7 +45,9 @@ memcache   Frigate's /tmp/cache in memory (python-probe's manifest: /tmp/cache=m
            through the writer's /proc/<pid>/fd links (psutil's open_files), lists, reads back
            and deletes the finished ones; preview frame directories are made, listed, read by
            another process, renamed and removed with shutil.rmtree (descriptor-relative
-           calls). The memory comes back after the deletes.
+           calls). The memory comes back after the deletes. The mount's size (size=128M in
+           python-probe's manifest) holds: statvfs reports it, a write past it fails with
+           ENOSPC, and a delete gives the room back.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -627,9 +629,11 @@ def memcache(seconds):
     import shutil
     bad = []
     def mem_free_kb():
+        # Shared memory alive (linuxd's Shmem): what the mount's files hold, not the
+        # Python heap (MemFree counts both).
         for line in open('/proc/meminfo'):
-            if line.startswith('MemFree:'):
-                return int(line.split()[1])
+            if line.startswith('Shmem:'):
+                return -int(line.split()[1])
         return -1
     if not any(' /tmp/cache tmpfs ' in line for line in open('/proc/self/mounts')):
         return False, '/tmp/cache is not a memory mount here (python-probe manifest)'
@@ -712,12 +716,45 @@ def memcache(seconds):
     if os.listdir('/tmp/cache') or len(os.listdir('/tmp/preview_copy')) != 50:
         bad.append(f'after rmtree: {os.listdir("/tmp/cache")}, copy {len(os.listdir("/tmp/preview_copy"))}')
     shutil.rmtree('/tmp/preview_copy')
+    # The size limit: statvfs says 128 MiB; filling fails with ENOSPC near it; an unlink
+    # gives the room back.
+    st = os.statvfs('/tmp/cache')
+    if st.f_blocks * st.f_frsize != 128 << 20:
+        bad.append(f'statvfs total {st.f_blocks * st.f_frsize} bytes, not 128 MiB')
+    filled, hit = 0, None
+    chunk = bytes(1 << 20)
+    with open('/tmp/cache/fill', 'wb', buffering=0) as f:
+        while filled < 256 << 20:
+            try:
+                filled += f.write(chunk)
+            except OSError as e:
+                hit = e.errno
+                break
+    if hit != 28 or not (100 << 20) <= filled <= 128 << 20:
+        bad.append(f'filled {filled >> 20} MiB, then errno {hit} (want ENOSPC near 128 MiB)')
+    st = os.statvfs('/tmp/cache')
+    if st.f_bavail * st.f_frsize > 8 << 20:
+        bad.append(f'statvfs free {st.f_bavail * st.f_frsize >> 20} MiB with the mount full')
+    os.unlink('/tmp/cache/fill')
+    with open('/tmp/cache/after', 'wb', buffering=0) as f:
+        for _ in range(64):
+            f.write(chunk)
+    os.unlink('/tmp/cache/after')
+    st = os.statvfs('/tmp/cache')
+    if st.f_bavail * st.f_frsize != 128 << 20:
+        bad.append(f'statvfs free {st.f_bavail * st.f_frsize >> 20} MiB after the deletes')
+    # /proc/meminfo is refreshed by linuxd now and then: give it a few seconds.
     free1 = mem_free_kb()
+    for _ in range(10):
+        if free1 >= free0 - 16 * 1024:
+            break
+        time.sleep(0.5)
+        free1 = mem_free_kb()
     # Each segment's 6 MiB came back (a writer's last ones were 72 MiB together).
     if free1 < free0 - 16 * 1024:
-        bad.append(f'MemFree {free0} KB before, {free1} KB after deleting everything')
+        bad.append(f'Shmem {-free0} KB before, {-free1} KB after deleting everything')
     ok = not bad and done == segments
-    return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; MemFree {free0} -> {free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
+    return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; Shmem {-free0} -> {-free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
 
 
 CASES = {'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}

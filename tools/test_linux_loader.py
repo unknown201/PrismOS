@@ -119,6 +119,7 @@ def main():
     parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
+    parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
     options.python |= options.stress
@@ -242,7 +243,10 @@ def main():
             if options.sqlite:
                 cases.append(('run sqlite-check', b'python-probe: SQLite WAL connections, threads, fork and integrity OK'))
                 cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
-            if options.stress:
+            if options.bench_io:
+                seconds, _, which = options.bench_io.partition(':')
+                cases = [(f'run python-probe -S -B /bench-io.py /bench {seconds} {which}'.rstrip(), b'bench-io: done')]
+            elif options.stress:
                 serve_stream(STREAM_PORT)
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
                 # effect on a later case, without the rest).
@@ -291,7 +295,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))

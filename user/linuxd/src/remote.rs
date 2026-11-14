@@ -292,11 +292,25 @@ pub fn descriptor_path(owner: u64, ino: u64, mounts: &[(String, String)]) -> Opt
 /// casd's cleaner gives it back before writes need it (by space pressure). Counted as used,
 /// Frigate saw 2.6 GiB free where 5.6 GiB was, and its storage maintainer, which deletes
 /// recordings when less than about an hour's worth is free, would have deleted early.
+/// statfs of a store mount: the pool's size and free space, within the caller's quota when
+/// it has one (total = the quota, free = what is left of it). Frigate's storage maintainer
+/// deletes its oldest recordings by what statfs says; with the pool's numbers alone it
+/// wrote on into EDQUOT (soak 99).
 pub fn filesystem_bytes() -> Result<(u64, u64), i64> {
     let info = s().info().map_err(errno)?;
     let total = info[4].saturating_mul(info[5]);
     let free = info[4].saturating_sub(info[3]).saturating_mul(info[5]).saturating_add(info[15]);
-    Ok((total, free.min(total)))
+    let (total, free) = (total, free.min(total));
+    let [used, quota, ..] = s().local.usage().map_err(errno)?;
+    Ok(within_quota(total, free, used, quota))
+}
+
+/// (total, free) of the pool limited by a byte quota (u64::MAX: none).
+pub fn within_quota(total: u64, free: u64, used: u64, quota: u64) -> (u64, u64) {
+    if quota == u64::MAX {
+        return (total, free);
+    }
+    (quota.min(total), free.min(quota.saturating_sub(used)))
 }
 
 fn parent(path: &str) -> &str {
@@ -374,6 +388,21 @@ pub fn read_frame(ino: u64, off: u64, len: usize, frame: CapSlot) -> Result<usiz
 /// `off` = u64::MAX appends. Returns bytes written.
 /// Bytes programs wrote to the store (write and pwrite; not mapped files), for the 30 s line.
 pub static WRITTEN: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The same, since linuxd started (/proc/prism-io).
+pub static WRITTEN_TOTAL: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// /proc/prism-io: bytes programs wrote, and where casd put them (read when opened).
+pub fn io_report() -> String {
+    let mut t = alloc::format!(
+        "programs_wrote_store {}\nprograms_wrote_memory {}\nshmem {}\n",
+        WRITTEN_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        crate::shm::WRITTEN_TOTAL.load(core::sync::atomic::Ordering::Relaxed),
+        crate::mm::SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed));
+    if let Ok(c) = s().local.io_stats() {
+        t.push_str(&c);
+    }
+    t
+}
 
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     if share::is_share_ino(ino) {
@@ -381,6 +410,7 @@ pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
         return share::write(ino, position, data);
     }
     WRITTEN.fetch_add(data.len() as u64, core::sync::atomic::Ordering::Relaxed);
+    WRITTEN_TOTAL.fetch_add(data.len() as u64, core::sync::atomic::Ordering::Relaxed);
     let position = if off == u64::MAX { fstat(ino)?.size } else { off };
     s().write(addr(ino), off, data).map_err(errno)?;
     crate::filemap::overlay_write(ino, position, data);

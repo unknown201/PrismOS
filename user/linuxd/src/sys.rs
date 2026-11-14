@@ -679,6 +679,23 @@ fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
     if mounted && crate::storeop::may_defer() {
         return Err(crate::storeop::defer_unlocked(remote::filesystem_bytes, move |t, r| answer(r.and_then(|(total, free)| write_statfs(t, output, true, total, free)))));
     }
+    // A memory mount: its size limit and what it holds (tmpfs's statfs).
+    if !mounted && !by_fd {
+        let path = t.mm.cstr(what)?;
+        if let Some(abs) = local_path(t, AT_FDCWD as u64, &path)? {
+            let name = match t.vfs.memory_name(&abs) {
+                Some(n) => n.ok(),
+                None => t.vfs.memory_mount_at(&abs).map(|ns| alloc::format!("\u{1}{ns}:")),
+            };
+            if let Some(name) = name {
+                let owner = prism_abi::auth::principal_of(t.owner);
+                let limit = t.vfs.memory_limit(&name);
+                crate::shm::set_limit(owner, &name, limit);
+                let (used, limit) = crate::shm::usage(owner, &name).unwrap_or((0, limit));
+                return write_statfs(t, output, false, limit, limit.saturating_sub(used));
+            }
+        }
+    }
     let (total, free) = if mounted { remote::filesystem_bytes()? } else {
         let (free, total) = prism_rt::mem::pool_info().map_err(|_| EIO)?;
         (total * 4096, free * 4096)
@@ -1229,7 +1246,9 @@ fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     let Some(path) = local_path(t, dirfd, path)? else { return Ok(None) };
     // A file of a memory mount (`memory:<ns>`) is a shared-memory object of its own namespace.
     if let Some(name) = t.vfs.memory_name(&path) {
-        return name.map(Some);
+        let name = name?;
+        crate::shm::set_limit(prism_abi::auth::principal_of(t.owner), &name, t.vfs.memory_limit(&name));
+        return Ok(Some(name));
     }
     Ok(crate::shm::name(&path)?.map(String::from))
 }
@@ -1363,6 +1382,11 @@ fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
             *nf = Fd::new(nf.kind.clone(), fl, 0);
         }
         return Ok(new as i64);
+    }
+    // /proc/prism-io is made when opened (tools/bench_io.py reads it around each case).
+    if path == "/proc/prism-io" {
+        let report = remote::io_report();
+        t.vfs.put_file("/proc/prism-io", report.as_bytes());
     }
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
     if let Some(name) = shm_name(t, dirfd, &path)? {

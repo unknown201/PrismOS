@@ -284,7 +284,7 @@ fn vfs_in(r: &mut R) -> Result<Vfs, String> {
         }
         mount_tags.push((p, tags));
     }
-    Ok(Vfs { nodes, mounts, mount_tags })
+    Ok(Vfs { nodes, mounts, mount_tags, memory_limits: Vec::new() })
 }
 
 fn siginfo_out(w: &mut W, (sig, si): &(u64, SigInfo)) {

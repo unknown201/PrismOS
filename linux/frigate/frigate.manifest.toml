@@ -34,7 +34,7 @@ services = ["gpu-buffer"]
 # /tmp/cache (recording segments before they are moved to /media, ZeroMQ sockets, preview
 # frames) is kept in memory, as Docker's tmpfs for it: on the store every recorded byte was
 # written there, read back and written again.
-mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/tmp/cache=memory:cache"]
+mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/tmp/cache=memory:cache size=1G"]
 movable = false
 latency_class = "batch"
 # Placement: a node with the GPU is preferred (the detector and FFmpeg use it once the
