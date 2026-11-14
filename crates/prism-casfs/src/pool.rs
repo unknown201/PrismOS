@@ -302,6 +302,33 @@ struct Open {
     wrote: bool,
 }
 
+/// Where written bytes go, counted since the mount: what clients wrote, what of it became
+/// new chunks or another reference to a stored one, what deletes and overwrites freed, and
+/// what the cleaner moved to empty segments (its write amplification).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Flow {
+    pub written: u64,
+    pub chunk_new: u64,
+    pub chunk_dup: u64,
+    pub chunk_freed: u64,
+    pub cleaned_bytes: u64,
+    pub cleaned_segments: u64,
+}
+
+impl Flow {
+    /// What happened between `before` and `self`.
+    pub fn since(&self, before: &Flow) -> Flow {
+        Flow {
+            written: self.written - before.written,
+            chunk_new: self.chunk_new - before.chunk_new,
+            chunk_dup: self.chunk_dup - before.chunk_dup,
+            chunk_freed: self.chunk_freed - before.chunk_freed,
+            cleaned_bytes: self.cleaned_bytes - before.cleaned_bytes,
+            cleaned_segments: self.cleaned_segments - before.cleaned_segments,
+        }
+    }
+}
+
 /// Where a request's time went (diagnostics: casd prints a slow request's): microseconds
 /// per phase, from the pool's clock (`Pool::clock`), and what the phases worked on.
 #[derive(Clone, Copy, Debug, Default)]
@@ -342,6 +369,8 @@ pub struct Pool {
     pub clock: fn() -> u64,
     /// Accumulated since the caller last reset it (`core::mem::take`).
     pub phases: Phases,
+    /// Bytes through the pool since it was mounted (never reset; callers take differences).
+    pub flow: Flow,
     /// The metadata and data devices' traffic and time (reset with `phases`).
     pub io_meta: Rc<core::cell::RefCell<crate::dev::IoStats>>,
     pub io_data: Rc<core::cell::RefCell<crate::dev::IoStats>>,
@@ -505,6 +534,7 @@ impl Pool {
             commits: [0; TRIGGERS],
             ilog_writes: 0,
             cleaned: (0, 0),
+            flow: Flow::default(),
             chunk_cache: Vec::new(),
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
@@ -1014,6 +1044,8 @@ impl Pool {
         let emptied = if complete { segs.len() as u64 } else { 0 };
         self.cleaned.0 += emptied;
         self.cleaned.1 += bytes;
+        self.flow.cleaned_segments += emptied;
+        self.flow.cleaned_bytes += bytes;
         if bytes > 0 {
             let now = self.now;
             self.last_change.get_or_insert(now);
@@ -1029,6 +1061,7 @@ impl Pool {
             let c = get_u64(&v, 0);
             let mut r = self.get_chunk(c)?;
             r.refs += 1;
+            self.flow.chunk_dup += raw.len() as u64;
             self.tree.put(&k1(keys::CHUNK, c), &r.encode())?;
             return Ok(c);
         }
@@ -1042,6 +1075,7 @@ impl Pool {
         };
         let blocks = chunk_blocks(stored.len());
         let at = self.reserve(blocks)?;
+        self.flow.chunk_new += raw.len() as u64;
         self.data.write_chunk(at, &hid, &stored, raw.len(), flags)?;
         let c = self.next(CTR_CHUNK);
         self.tree.put(&k1(keys::CHUNK, c), &ChunkRec { digest, block: at, len: raw.len() as u32, refs: 1 }.encode())?;
@@ -1058,6 +1092,7 @@ impl Pool {
         }
         self.tree.del(&k1(keys::CHUNK, c))?;
         self.tree.del(&ks(keys::CHUNKDIGEST, &r.digest))?;
+        self.flow.chunk_freed += r.len as u64;
         self.chunk_cache.retain(|(n, _)| *n != c);
         let seg = (r.block - 1) / self.sb.seg_blocks;
         self.segment_live(seg, -(chunk_blocks(self.stored_len(r.len as usize)) as i64))
@@ -1784,6 +1819,7 @@ impl Pool {
             return Err(Error::BadHandle);
         }
         let (node, flags) = (o.node, o.flags);
+        self.flow.written += data.len() as u64;
         let at = if flags.append { self.size(node)? } else { off };
         self.write_node(node, at, data)?;
         self.handles.get_mut(&h.0).unwrap().wrote = true;

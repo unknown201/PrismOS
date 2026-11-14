@@ -44,6 +44,8 @@ const VEC_SLOTS: usize = 21;
 /// Depth probes made (each reads other places).
 static PROBES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static mut STATS_SINCE: u64 = 0;
+/// Bytes by kind (as STATS) in the 30 s.
+static mut BYTES: [u64; 3] = [0; 3];
 
 fn note(kind: usize, bytes: usize, us: u64) {
     let size = if bytes <= 4096 { 0 } else if bytes <= 65536 { 1 } else if bytes <= 262144 { 2 } else { 3 };
@@ -53,6 +55,7 @@ fn note(kind: usize, bytes: usize, us: u64) {
         e.0 += 1;
         e.1 += us;
         e.2 = e.2.max(us);
+        (*core::ptr::addr_of_mut!(BYTES))[kind] += bytes as u64;
     }
 }
 
@@ -83,7 +86,8 @@ fn report_stats() {
         *s = [[(0, 0, 0); 4]; 3];
         let vecs = VEC_STATS.0.swap(0, core::sync::atomic::Ordering::Relaxed);
         let vec_writes = VEC_STATS.1.swap(0, core::sync::atomic::Ordering::Relaxed);
-        dprintln!("blkd: device in 30 s ({vecs} vectored requests carrying {vec_writes} writes; the rest one at a time): {line}");
+        let b = core::mem::take(&mut *core::ptr::addr_of_mut!(BYTES));
+        dprintln!("blkd: device in 30 s (wrote {} KiB, read {} KiB; {vecs} vectored requests carrying {vec_writes} writes; the rest one at a time): {line}", b[0] >> 10, b[1] >> 10);
     }
 }
 

@@ -1872,8 +1872,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             // kernel holds those waits), with what their word holds now.
             let _ = prism_rt::thread::futex_report(20);
             let store = prism_store::take_latency_report();
-            if !store.is_empty() {
-                dprintln!("linuxd: store calls in 30 s: {store}");
+            let (to_store, to_memory) = (crate::remote::WRITTEN.swap(0, Ordering::Relaxed), crate::shm::WRITTEN.swap(0, Ordering::Relaxed));
+            if !store.is_empty() || to_memory > 0 {
+                dprintln!("linuxd: programs wrote {} KiB to the store, {} KiB to shared memory and memory mounts in 30 s; store calls: {store}", to_store >> 10, to_memory >> 10);
             }
         }
         if !ended.is_empty() || !dead.is_empty() {

@@ -1525,7 +1525,8 @@ const AHEAD_TICK_MS: u64 = 30;
 /// When casd last served a request other than its own tick (ms, `now_ms`).
 static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn work_done(label: u64, us: u64) {
+/// Counts a request; true when this one ended a 30 s summary (printed).
+fn work_done(label: u64, us: u64) -> bool {
     let now = prism_rt::sys::uptime_us();
     let mut w = WORK.lock();
     let i = (label as usize).min(63);
@@ -1548,7 +1549,9 @@ fn work_done(label: u64, us: u64) {
         let ahead = AHEAD_BYTES.swap(0, core::sync::atomic::Ordering::Relaxed);
         dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps; {} KiB of small-block slabs; {} KiB chunked ahead of commits): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2], slabs.iter().sum::<usize>() * 64, ahead >> 10);
         *w = ([(0, 0, 0); 64], 0, now);
+        return true;
     }
+    false
 }
 
 fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
@@ -1557,6 +1560,10 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
     let mut next = (msg.badge(), parse(&msg));
     // Who is who: empty until this node's authd sends the table (people are then guests).
     let mut acc = Access::default();
+    // Device blocks (data written, read; metadata written, read) and the pool's byte flow at
+    // the last 30 s byte summary.
+    let mut io_acc = [0u64; 4];
+    let mut flow_at = pool.flow;
     // What every owner keeps, counted once; kept up to date by every change from here on.
     match pool.usage_by_owner() {
         Ok(u) => acc.set_usage(u),
@@ -1589,12 +1596,30 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             LAST_CLIENT_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
         }
         pool.phases = Default::default();
+        {
+            // The devices' traffic since the last reset (the last request's and any cleaner
+            // pass or tick between), kept for the 30 s byte summary.
+            let (d, m) = (*pool.io_data.borrow(), *pool.io_meta.borrow());
+            for (a, v) in io_acc.iter_mut().zip([d.write_blocks, d.read_blocks, m.write_blocks, m.read_blocks]) {
+                *a += v;
+            }
+        }
         *pool.io_meta.borrow_mut() = Default::default();
         *pool.io_data.borrow_mut() = Default::default();
         let started = prism_rt::sys::uptime_us();
         let r = Server { pool: &mut *pool, acc: &mut acc, c }.handle(req);
         let took = prism_rt::sys::uptime_us().saturating_sub(started);
-        work_done(label, took);
+        if work_done(label, took) {
+            // Where the bytes went (docs/proposals/2026-11-13-linuxd-waiting-core.md 5.5):
+            // the device's writes against what clients wrote is the store's amplification.
+            let f = pool.flow.since(&flow_at);
+            let kib = |blocks: u64| blocks * 4;
+            dprintln!("casd: bytes in 30 s: clients wrote {} KiB; chunks new {} KiB, already stored {} KiB, freed {} KiB; cleaner moved {} KiB emptying {} segment(s); data device wrote {} KiB, read {} KiB; metadata device wrote {} KiB, read {} KiB",
+                f.written >> 10, f.chunk_new >> 10, f.chunk_dup >> 10, f.chunk_freed >> 10, f.cleaned_bytes >> 10, f.cleaned_segments,
+                kib(io_acc[0]), kib(io_acc[1]), kib(io_acc[2]), kib(io_acc[3]));
+            flow_at = pool.flow;
+            io_acc = [0; 4];
+        }
         // A request over a second says where its time went (on piper one write took 25.7 s).
         if took >= 1_000_000 {
             let (p, m, d) = (pool.phases, *pool.io_meta.borrow(), *pool.io_data.borrow());
