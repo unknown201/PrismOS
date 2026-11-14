@@ -192,7 +192,7 @@ checks the resulting bitstreams with ffprobe. Provider enumeration, `ffmpeg -hwa
 and GPU detection alone do not pass this check. Stream-copy recording needs no encoder;
 NVENC is qualified for paths that actually transcode.
 
-## A native detector (proposed 2026-11-05)
+## A native detector (proposed 2026-11-05, in progress since 2026-11-13)
 
 Josh asked whether Frigate can use a GPU detector, with `onnx` on the CPU as the backup.
 Every upstream GPU detector (`onnx` with the CUDA or TensorRT provider, `openvino` on a
@@ -201,28 +201,99 @@ cuBLAS or TensorRT, hundreds of driver entry points plus module loading, streams
 events, all closed. Providing that API from gpud is the long gate listed below and not a
 near-term path.
 
-What PrismOS can do instead is what the LLM milestone did: run the network itself on
-gpud's compute path with kernels compiled by `cargo xtask cuda`. YOLOv9-s at 320x320 is a
-convolutional graph of a few operator kinds: `Conv` (+ SiLU), `Concat`/`Split`, `Add`,
-`MaxPool` (the SPP block), `Resize` (nearest upsample), `Reshape`/`Transpose`, `Softmax`
-(the DFL head) and a final `Conv`, ending in a `[1, 84, 2100]` tensor Frigate's
-`yolo-generic` post-processing already understands. A native detector is therefore:
+What PrismOS does instead is what the LLM milestone did: run the network itself on gpud's
+compute path with kernels compiled by `cargo xtask cuda`.
 
-1. An ONNX reader (protobuf, weights as FP32) and a planner that turns the graph into a
-   list of launches with pre-allocated VRAM tensors: in `gpud` (as the LLM runner is) or in
-   a `detectd` service holding a `gpu` capability.
-2. Kernels: im2col + GEMM convolution (or direct 3x3), fused SiLU, concat/copy, max pool,
-   nearest resize, softmax, with a CPU reference (ONNX Runtime in the fixture) to compare
-   every layer's output on a fixed frame.
-3. A Frigate plugin `prism_native` (beside `prism_nvidia`): uploads the 320x320x3 input
-   through the existing `gpu-buffer` bridge, runs the plan, downloads 84x2100 floats;
-   `onnx` on the CPU stays configured as the fallback detector.
+### The model
 
-Estimate: three to five days of work, verified layer by layer against the CPU results and
-then by Frigate's own detections on the live cameras; expected inference time on the RTX
-2060 in the single-digit milliseconds against 50 to 150 ms on the CPU. FFmpeg decoding
-stays on the CPU until the NVDEC gate below; the detect streams are the cameras'
-sub-streams, so that cost is modest.
+`yolov9-s-320.onnx` as Frigate's `yolo-generic` export writes it is 653 nodes: 186 `Conv`
+(3x3 and 1x1, stride 1 or 2, six of them grouped; batch normalisation already folded in),
+179 `Sigmoid`/`Mul` pairs that are SiLU, 44 `Add`, 33 `Concat`, 10 `Split`, 5
+`AveragePool` (2x2), 3 `MaxPool` (5x5, the SPP block), 2 `Resize` (nearest, 2x) and a
+box-decoding head (`Reshape`, `Transpose`, `Softmax`, a 1x1 `Conv`, `Sub`/`Add`/`Div`/`Mul`
+with constants, a last `Sigmoid`) ending in the `[1, 84, 2100]` tensor Frigate's
+post-processing reads. About 3.3 billion multiply-adds per frame.
+
+### What is built
+
+- **`crates/prism-detect`** (host and PrismOS, no device code). `onnx.rs` reads the file:
+  a bounds-checked protobuf reader for nodes, attributes and raw initializers; the file is
+  untrusted. `plan.rs` turns the graph into a `Plan`: a constant blob, an activation
+  arena, an input/output region and a list of launches whose arguments are offsets into
+  those three. Every shape is static, so every address and grid is decided on the CPU and
+  a model cannot make a kernel touch memory outside the regions (a host test recomputes
+  each launch's reach for the real model and for mutated files).
+  - Images are stored channels-last, possibly as a run of channels of a wider image
+    (`stride`, first channel). A `Split` along the channels is a view; a value that feeds
+    a `Concat` is computed directly in the `Concat`'s buffer; SiLU is fused into the
+    convolution. 653 nodes become **260 launches** (186 convolutions, 48 elementwise, 8
+    pools, 7 copies, 11 others).
+  - Sizes: 27.8 MiB of constants (weights re-laid as `[oc / 4][ky][kx][ic][4]`), 51 MiB
+    of activations (no reuse yet), 1.9 MiB shared with the caller.
+- **`gpu/kernels/yolo.cu`**: ten kernels, none with a stack. `conv` computes four output
+  channels per thread and splits the sum over input channels among up to 32 lanes of a
+  warp (`__shfl_xor_sync` adds them): without the split a 10x10 layer with 256 input
+  channels is one serial 2,304-step loop per thread and takes as long as a 40x40 one.
+- **`tools/check_detector.py`** runs the plan with the same kernel source on a development
+  GPU (CuPy) and compares every named value of the graph with ONNX Runtime on the CPU:
+  305 values, worst relative error 4.8e-5. `--pattern --reference <file>` writes ONNX
+  Runtime's output for a fixed input.
+- **`detect check <url|model-name> [<reference url>] [<runs>]`** (`user/commands`,
+  services `gpu`, `net`, `store`): loads the model (store or HTTP, as `llm` does), plans
+  it, uploads constants, maps the input/output frame into the GPU, runs the launch list
+  and reports milliseconds per inference (on the card, and as the caller sees it) and the
+  difference from the reference. This is the hardware check; it has **not run on the RTX
+  2060 yet**.
+- gpud: a launch list batch is 512 launches (was 256), so a frame is one submission.
+
+On the development PC's card (not the 2060) the 260 launches take about 2 ms of GPU time
+beyond the cost of queueing them. gpud measured about 10 µs per launch for the LLM, so
+about 2.6 ms of a frame on PrismOS is launch overhead before any tuning (fusing `Add`
+into the convolution and dropping `WAIT_FOR_IDLE` between independent launches are the
+obvious next steps if the 2060's numbers ask for them).
+
+### How Frigate reaches it (designed, not built)
+
+The 2026-11-05 text proposed uploading the frame through the `gpu-buffer` bridge. That
+cannot work as written: each buffer context has a private GPU address space, which the
+compute channel that runs kernels does not map (by design). The interface is instead
+narrower than buffers:
+
+- a native service holds the `gpu` capability, loads one model named by the machine's
+  configuration and answers one request: a frame of `H x W x 3` bytes in, the output
+  tensor out;
+- linuxd offers that to Linux processes whose component asks for `services =
+  ["gpu-detect"]` and whose owner has `policy allow use service:gpu-detect to
+  svc:frigate` (closed by default in authd, like `gpu-buffer`);
+- a Frigate plugin `prism_native` (beside `prism_nvidia`) sends the frame and hands the
+  tensor to upstream's `yolo-generic` post-processing; `onnx` on the CPU stays the
+  configured fallback.
+
+Frigate never holds a GPU address, a kernel or the `gpu` capability, and needs no
+`gpu-buffer` grant for detection. FFmpeg decoding stays on the CPU until the NVDEC gate
+below; the camera benchmark measured decode at about 3% of the machine for five sub
+streams at 20 fps, so that gate is not on this path.
+
+### Checking it
+
+```sh
+# host: plan, compare with ONNX Runtime on a local GPU, write the reference
+cargo run -q -p prism-detect --example plan -- model.onnx out/detect
+python tools/check_detector.py model.onnx out/detect --profile 12
+python tools/check_detector.py model.onnx out/detect --pattern --reference out/detect/reference.bin
+PRISM_DETECT_MODEL=model.onnx cargo test -p prism-detect
+# on the GPU node (after `cargo xtask cuda` and a deploy that carries cuda/yolo.cubin)
+detect check http://<host>/models/yolov9-s-320.onnx http://<host>/models/reference.bin
+```
+
+### Limits
+
+- gpud never frees VRAM and has one compute channel for every native client: each
+  `detect check` leaves about 80 MiB behind until the node restarts, and a launch list
+  blocks other GPU clients (the LLM) while it runs. A resident service loads once.
+- The plan allocates every activation separately (51 MiB); lifetimes would allow reuse.
+- One model shape: a single `[1, C, H, W]` float input, batch 1, the operators above.
+  Anything else is refused with the node that is not supported.
 
 ## Remaining driver and release gates
 

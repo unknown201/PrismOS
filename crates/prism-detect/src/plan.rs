@@ -75,11 +75,23 @@ pub const UNARY_SILU: u64 = 1;
 pub const POOL_MAX: u64 = 0;
 pub const POOL_AVG: u64 = 1;
 
-/// Where a tensor lives: a byte offset into the constant blob or the activation arena.
+/// Where a tensor lives: a byte offset into the constant blob, the activation arena, or the
+/// input/output region (the model's input and output: memory the caller shares with the card).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Loc {
     Const(u64),
     Act(u64),
+    Io(u64),
+}
+
+impl Loc {
+    fn plus(self, bytes: u64) -> Loc {
+        match self {
+            Loc::Const(o) => Loc::Const(o + bytes),
+            Loc::Act(o) => Loc::Act(o + bytes),
+            Loc::Io(o) => Loc::Io(o + bytes),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +126,8 @@ pub struct Plan {
     pub consts: Vec<u8>,
     /// Bytes of the activation arena.
     pub act_bytes: u64,
+    /// Bytes of the input/output region.
+    pub io_bytes: u64,
     pub steps: Vec<Step>,
     pub values: Vec<Value>,
     /// Indices into `values`.
@@ -135,11 +149,7 @@ impl T {
 
     /// The address a kernel is given: an image's first channel is folded in.
     fn at(&self) -> Arg {
-        let off = self.image.map_or(0, |(_, off)| off as u64 * 4);
-        Arg::At(match self.loc {
-            Loc::Const(o) => Loc::Const(o + off),
-            Loc::Act(o) => Loc::Act(o + off),
-        })
+        Arg::At(self.loc.plus(self.image.map_or(0, |(_, off)| off as u64 * 4)))
     }
 
     /// Floats per position (an image), or 0.
@@ -185,6 +195,9 @@ struct Planner<'m, 'a> {
     joined: BTreeMap<usize, (Loc, usize)>,
     consts: Vec<u8>,
     act_bytes: u64,
+    io_bytes: u64,
+    /// The model's output: computed in the input/output region.
+    result: &'a str,
     steps: Vec<Step>,
     values: Vec<Value>,
     by_name: BTreeMap<&'a str, T>,
@@ -192,8 +205,8 @@ struct Planner<'m, 'a> {
 }
 
 impl<'m, 'a> Planner<'m, 'a> {
-    fn new(model: &'m Model<'a>, init: BTreeMap<&'a str, usize>, shapes: BTreeMap<&'a str, Vec<usize>>, place: BTreeMap<&'a str, (usize, usize)>, dry: bool) -> Self {
-        Planner { model, init, dry, shapes, place, joined: BTreeMap::new(), consts: Vec::new(), act_bytes: 0, steps: Vec::new(), values: Vec::new(), by_name: BTreeMap::new(), node: 0 }
+    fn new(model: &'m Model<'a>, init: BTreeMap<&'a str, usize>, shapes: BTreeMap<&'a str, Vec<usize>>, place: BTreeMap<&'a str, (usize, usize)>, result: &'a str, dry: bool) -> Self {
+        Planner { model, init, dry, shapes, place, joined: BTreeMap::new(), consts: Vec::new(), act_bytes: 0, io_bytes: 0, result, steps: Vec::new(), values: Vec::new(), by_name: BTreeMap::new(), node: 0 }
     }
 
     fn fail<X>(&self, why: &str) -> Result<X> {
@@ -211,6 +224,15 @@ impl<'m, 'a> Planner<'m, 'a> {
             return Err(String::from("activations exceed the arena limit"));
         }
         Ok(Loc::Act(at))
+    }
+
+    fn alloc_io(&mut self, floats: usize) -> Result<Loc> {
+        if floats == 0 || floats > MAX_ELEMENTS {
+            return Err(String::from("tensor too large"));
+        }
+        let at = self.io_bytes;
+        self.io_bytes = (at + floats as u64 * 4).div_ceil(ALIGN) * ALIGN;
+        Ok(Loc::Io(at))
     }
 
     fn add_const(&mut self, floats: usize, fill: impl FnOnce(&mut [f32])) -> Result<Loc> {
@@ -236,7 +258,8 @@ impl<'m, 'a> Planner<'m, 'a> {
 
     /// A new value in ONNX's element order.
     fn output(&mut self, name: &'a str, shape: Vec<usize>) -> Result<T> {
-        let t = T::plain(self.alloc_act(elements(&shape)?)?, shape);
+        let floats = elements(&shape)?;
+        let t = T::plain(if name == self.result { self.alloc_io(floats)? } else { self.alloc_act(floats)? }, shape);
         self.define(name, t.clone());
         Ok(t)
     }
@@ -638,13 +661,12 @@ impl<'m, 'a> Planner<'m, 'a> {
             let mut shape = x.shape.clone();
             shape[axis] = size;
             let chunk = size * inner;
-            match x.loc {
+            if outer == 1 && name != self.result {
                 // One contiguous run: the output is a view of the input.
-                Loc::Act(base) if outer == 1 => self.define(name, T::plain(Loc::Act(base + at as u64 * 4), shape)),
-                _ => {
-                    let y = self.output(name, shape)?;
-                    self.push(Kernel::Gather, outer * chunk, vec![y.at(), x.at(), imm(outer), imm(chunk), imm(chunk), imm(0), imm(stride), imm(at)]);
-                }
+                self.define(name, T::plain(x.loc.plus(at as u64 * 4), shape));
+            } else {
+                let y = self.output(name, shape)?;
+                self.push(Kernel::Gather, outer * chunk, vec![y.at(), x.at(), imm(outer), imm(chunk), imm(chunk), imm(0), imm(stride), imm(at)]);
             }
             at += chunk;
         }
@@ -857,8 +879,9 @@ fn placement<'a>(m: &Model<'a>, shapes: &BTreeMap<&'a str, Vec<usize>>, input: &
     place
 }
 
-/// Plan `model`: its single input must be a `[1, C, H, W]` float tensor, which the plan
-/// expects in ONNX's order at `values[input]`; the output is in ONNX's order too.
+/// Plan `model`: its single input must be a `[1, C, H, W]` float tensor. The plan reads it
+/// (`values[input]`) from the start of the input/output region and leaves the output
+/// (`values[output]`) there too, both in ONNX's order.
 pub fn plan(model: &Model) -> Result<Plan> {
     let mut init = BTreeMap::new();
     for (i, t) in model.initializers.iter().enumerate() {
@@ -874,19 +897,30 @@ pub fn plan(model: &Model) -> Result<Plan> {
     let input_shape: Vec<usize> = input.dims.iter().map(|&d| d as usize).collect();
     let silu = find_silu(model);
     // Shapes first: where a value is computed depends on the Concat that reads it later.
-    let mut dry = Planner::new(model, init.clone(), BTreeMap::new(), BTreeMap::new(), true);
-    dry.output(input.name, input_shape.clone())?;
-    dry.run(&silu)?;
-    let shapes: BTreeMap<&str, Vec<usize>> = dry.by_name.iter().map(|(&k, t)| (k, t.shape.clone())).collect();
-    let place = placement(model, &shapes, input.name);
-    let mut p = Planner::new(model, init, shapes, place, false);
-    p.output(input.name, input_shape)?;
-    p.run(&silu)?;
-    let out = p.plain(output.name)?;
-    if out != p.tensor(output.name)? {
-        p.define(output.name, out);
+    let mut shapes = BTreeMap::new();
+    let mut place = BTreeMap::new();
+    for dry in [true, false] {
+        let mut p = Planner::new(model, init.clone(), shapes, place, output.name, dry);
+        // The input is the first thing in the input/output region.
+        let t = T::plain(p.alloc_io(elements(&input_shape)?)?, input_shape.clone());
+        p.define(input.name, t);
+        p.run(&silu)?;
+        // The output in ONNX's order in the input/output region: there already, or copied.
+        let out = p.plain(output.name)?;
+        if !matches!(out.loc, Loc::Io(_)) {
+            let count = elements(&out.shape)?;
+            let y = T::plain(p.alloc_io(count)?, out.shape.clone());
+            p.push(Kernel::Gather, count, vec![y.at(), out.at(), imm(1), imm(count), imm(count), imm(0), imm(count), imm(0)]);
+            p.define(output.name, y);
+        }
+        if dry {
+            shapes = p.by_name.iter().map(|(&k, t)| (k, t.shape.clone())).collect();
+            place = placement(model, &shapes, input.name);
+            continue;
+        }
+        let find = |name: &str| p.values.iter().rposition(|v| v.name == name).ok_or_else(|| alloc::format!("{name} is never computed"));
+        let (input, output) = (find(input.name)?, find(output.name)?);
+        return Ok(Plan { consts: p.consts, act_bytes: p.act_bytes.max(ALIGN), io_bytes: p.io_bytes, steps: p.steps, values: p.values, input, output });
     }
-    let find = |name: &str| p.values.iter().rposition(|v| v.name == name).ok_or_else(|| alloc::format!("{name} is never computed"));
-    let (input, output) = (find(input.name)?, find(output.name)?);
-    Ok(Plan { consts: p.consts, act_bytes: p.act_bytes.max(ALIGN), steps: p.steps, values: p.values, input, output })
+    unreachable!()
 }

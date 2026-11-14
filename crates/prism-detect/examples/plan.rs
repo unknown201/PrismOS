@@ -11,6 +11,7 @@ fn loc(l: Loc) -> String {
     match l {
         Loc::Const(o) => format!("[\"c\",{o}]"),
         Loc::Act(o) => format!("[\"a\",{o}]"),
+        Loc::Io(o) => format!("[\"i\",{o}]"),
     }
 }
 
@@ -24,7 +25,7 @@ fn main() {
     let model = prism_detect::onnx::parse(&bytes).unwrap_or_else(|e| panic!("parse: {e}"));
     let plan = prism_detect::plan::plan(&model).unwrap_or_else(|e| panic!("plan: {e}"));
     let mut j = String::new();
-    write!(j, "{{\"block\":{},\"act_bytes\":{},\"const_bytes\":{},\"input\":{},\"output\":{},\n\"steps\":[\n", prism_detect::plan::BLOCK, plan.act_bytes, plan.consts.len(), plan.input, plan.output).unwrap();
+    write!(j, "{{\"block\":{},\"act_bytes\":{},\"io_bytes\":{},\"const_bytes\":{},\"input\":{},\"output\":{},\n\"steps\":[\n", prism_detect::plan::BLOCK, plan.act_bytes, plan.io_bytes, plan.consts.len(), plan.input, plan.output).unwrap();
     for (i, s) in plan.steps.iter().enumerate() {
         let a: Vec<String> = s
             .args

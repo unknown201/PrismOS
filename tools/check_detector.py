@@ -2,12 +2,14 @@
 
     cargo run -q -p prism-detect --example plan -- model.onnx out/detect
     python tools/check_detector.py model.onnx out/detect [--image frame.npy] [--time 200]
+    python tools/check_detector.py model.onnx out/detect --pattern --reference out/detect/reference.bin
 
 Runs the launch list of `plan.json` with the kernels of gpu/kernels/yolo.cu (compiled by
 CuPy for the local card: the same source `cargo xtask cuda` compiles for the RTX 2060),
 then compares every named value of the graph with ONNX Runtime on the CPU. This checks
 the planner and the kernels' arithmetic. It does not exercise gpud: launches on PrismOS
-are checked there (`detect check`).
+are checked there: `detect check <model> <reference url>` runs the model on the same
+`--pattern` input and compares its output with the `--reference` file written here.
 
 Needs: onnx, onnxruntime, numpy, cupy (with NVRTC for the local driver).
 """
@@ -29,6 +31,8 @@ def main():
     parser.add_argument('model')
     parser.add_argument('plan_dir')
     parser.add_argument('--image', help='.npy float32 input of the model\'s shape (default: seeded noise in 0..1)')
+    parser.add_argument('--pattern', action='store_true', help='the fixed input of `detect check` on PrismOS')
+    parser.add_argument('--reference', help='write ONNX Runtime\'s output (raw little-endian float32) to this file')
     parser.add_argument('--time', type=int, default=0, help='also time this many inferences')
     parser.add_argument('--profile', type=int, default=0, help='time each launch and list this many of the slowest')
     parser.add_argument('--tolerance', type=float, default=2e-3, help='largest allowed error, relative to the value range')
@@ -43,6 +47,8 @@ def main():
         plan = json.load(f)
     consts = cp.asarray(np.fromfile(os.path.join(args.plan_dir, 'consts.bin'), dtype=np.float32))
     act = cp.zeros(plan['act_bytes'] // 4, dtype=cp.float32)
+    io = cp.zeros(plan['io_bytes'] // 4, dtype=cp.float32)
+    regions = {'c': consts, 'a': act, 'i': io}
     with open(args.kernels, encoding='utf-8') as f:
         module = cp.RawModule(code=f.read(), options=('--std=c++14',))
     kernels = {}
@@ -50,7 +56,7 @@ def main():
     def at(arg):
         region, offset = arg
         assert offset % 4 == 0
-        return (consts if region == 'c' else act)[offset // 4:]
+        return regions[region][offset // 4:]
 
     launches = []
     for step in plan['steps']:
@@ -72,7 +78,12 @@ def main():
 
     model = onnx.load(args.model)
     shape = plan['values'][plan['input']]['shape']
-    if args.image:
+    if args.pattern:
+        # user/commands/src/detect.rs `pattern`: element i from a multiplicative hash.
+        i = np.arange(int(np.prod(shape)), dtype=np.uint32)
+        image = (((i * np.uint32(2654435761)) >> np.uint32(8)) & np.uint32(0xFFFF)).astype(np.float32) / np.float32(65535.0)
+        image = image.reshape(shape)
+    elif args.image:
         image = np.load(args.image).astype(np.float32).reshape(shape)
     else:
         image = np.random.default_rng(1).random(shape, dtype=np.float32)
@@ -91,6 +102,8 @@ def main():
     wanted = [o.name for o in session.get_outputs()]
     reference = dict(zip(wanted, session.run(wanted, {model.graph.input[0].name: image})))
 
+    if args.reference:
+        reference[plan['values'][plan['output']]['name']].astype('<f4').tofile(args.reference)
     worst = (0.0, None)
     failed = 0
     for v in plan['values']:

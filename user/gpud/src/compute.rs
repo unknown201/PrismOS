@@ -22,8 +22,9 @@ use crate::dma::{Dma, get32, get64, put32};
 use crate::gsp::Gsp;
 use crate::rm::TURING_COMPUTE_A;
 
-/// Launches per list before the arenas wrap.
-const SLOTS: usize = 256;
+/// Launches per list before the arenas wrap (a detection model is one batch: 260 launches
+/// for YOLOv9-s).
+const SLOTS: usize = 512;
 /// The copy engine answers on subchannel 4: from Volta on the host maps subchannels to
 /// engines itself (0 graphics, 1 compute, 4 copy), and a SET_OBJECT of the copy class
 /// faults the channel (seen on the 2060), so none is pushed.

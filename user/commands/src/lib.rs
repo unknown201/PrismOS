@@ -11,6 +11,7 @@
 extern crate alloc;
 pub mod gpu_buffer_test;
 
+pub mod detect;
 pub mod llm;
 
 use alloc::string::String;

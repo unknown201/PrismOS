@@ -121,14 +121,14 @@ impl Tensor<'_> {
         if self.data_type != FLOAT || self.raw.len() != self.elements()?.checked_mul(4).ok_or("tensor size overflows")? {
             return Err(alloc::format!("tensor {} is not raw float32 of its declared size", self.name));
         }
-        Ok(self.raw.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(self.raw.as_chunks::<4>().0.iter().map(|c| f32::from_le_bytes(*c)).collect())
     }
 
     pub fn int64s(&self) -> Result<Vec<i64>> {
         if self.data_type != INT64 || self.raw.len() != self.elements()?.checked_mul(8).ok_or("tensor size overflows")? {
             return Err(alloc::format!("tensor {} is not raw int64 of its declared size", self.name));
         }
-        Ok(self.raw.chunks_exact(8).map(|c| i64::from_le_bytes(c.try_into().unwrap())).collect())
+        Ok(self.raw.as_chunks::<8>().0.iter().map(|c| i64::from_le_bytes(*c)).collect())
     }
 }
 
