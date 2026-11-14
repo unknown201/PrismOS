@@ -136,8 +136,9 @@ fn release_handle(ep: CapSlot, h: u64) -> (bool, usize) {
 /// Never more than one `fetch` (BULK_BYTES) is held, so a program that does not read
 /// still fills netd's buffer and closes the sender's window.
 static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), alloc::collections::VecDeque<u8>>> = spin::Mutex::new(BTreeMap::new());
-/// Fetches and the bytes they brought (diagnostics: bytes per round trip).
-pub static FETCHES: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+/// Fetches from netd, the bytes they brought, and reads served from the read-ahead buffer
+/// (diagnostics: bytes per round trip; printed in linuxd's 30 s summary).
+pub static FETCHES: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// Take everything netd holds for connection `h` (up to BULK_BYTES) in one call: the
 /// first `len` bytes go to the program's buffer at `buf` when `to` names one, the rest is
@@ -203,9 +204,16 @@ fn take_ahead(t: &mut Task, ep: CapSlot, h: u64, buf: u64, len: u64) -> Result<u
     if n == 0 {
         return Ok(0);
     }
-    let bytes: Vec<u8> = q.drain(..n).collect();
-    drop(m);
-    t.mm.write_bytes(buf, &bytes)?;
+    // Straight from the buffer's two halves into the program's memory: a Vec per read put
+    // every recvfrom (about 4,500 a second per camera stream) through linuxd's one heap.
+    let (a, b) = q.as_slices();
+    let first = a.len().min(n);
+    t.mm.write_bytes(buf, &a[..first])?;
+    if first < n {
+        t.mm.write_bytes(buf + first as u64, &b[..n - first])?;
+    }
+    q.drain(..n);
+    FETCHES[2].fetch_add(1, Ordering::Relaxed);
     Ok(n)
 }
 
@@ -1519,19 +1527,24 @@ fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u
 
 fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
     let n = n.min(256);
-    let s = match t.mm.slice(fds, n * 8) {
-        Ok(s) => s.to_vec(),
+    // On the stack: FFmpeg polls before every read of a camera stream (thousands of times a
+    // second per stream), and linuxd's one heap is shared by every serve thread.
+    let mut s = [0u8; 256 * 8];
+    match t.mm.slice(fds, n * 8) {
+        Ok(src) => s[..src.len()].copy_from_slice(src),
         Err(e) => return Action::Ret(-e),
-    };
+    }
     let mut ready = 0;
-    let mut hot: Vec<(i32, u32)> = Vec::new();
+    let mut hot = [(0i32, 0u32); 6];
+    let mut hot_n = 0;
     for i in 0..n as usize {
         let fd = i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().unwrap());
         let want = u16::from_le_bytes(s[i * 8 + 4..i * 8 + 6].try_into().unwrap()) as u32;
         let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64, want) & (want | EPOLLERR | EPOLLHUP | 0x20) };
         let _ = t.mm.write_bytes(fds + (i * 8 + 6) as u64, &(revents as u16).to_le_bytes());
-        if revents != 0 && hot.len() < 6 {
-            hot.push((fd, revents));
+        if revents != 0 && hot_n < hot.len() {
+            hot[hot_n] = (fd, revents);
+            hot_n += 1;
         }
         if revents != 0 {
             ready += 1;
@@ -1546,7 +1559,7 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
     }
     t.ready_streak += 1;
     if t.ready_streak >= 4096 && t.ready_streak.is_power_of_two() {
-        let what: Vec<alloc::string::String> = hot.iter().map(|(fd, bits)| alloc::format!("fd {fd} bits {bits:#x}")).collect();
+        let what: Vec<alloc::string::String> = hot[..hot_n].iter().map(|(fd, bits)| alloc::format!("fd {fd} bits {bits:#x}")).collect();
         prism_rt::dprintln!("linuxd: {} pid {}: poll ready at once {} times in a row: {}", t.name, t.pid, t.ready_streak, what.join(", "));
     }
     Action::Ret(ready)
