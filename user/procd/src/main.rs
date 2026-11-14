@@ -177,31 +177,16 @@ fn under_process_limit(badge: u64) -> Result<(), String> {
 
 /// May `badge` run this program, and which of its services may it use? Returns the
 /// services to grant (`principal=` added, refused ones left out, required ones refusing
-/// the run) and notes for the person.
+/// the run; `manifest::grant_services` has the rules, including optional services).
 fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
+    let out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
     if badge == 0 {
-        return Ok(out);
+        // The machine may use everything: an optional service is simply there.
+        return Ok(out.iter().map(|s| String::from(s.strip_suffix('?').unwrap_or(s))).collect());
     }
     prism_rt::auth::check(AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
-    let mut refused = Vec::new();
-    out.retain(|s| {
-        if !GATED.contains(&s.as_str()) {
-            return true;
-        }
-        match prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")) {
-            Ok(_) => true,
-            Err(_) => {
-                refused.push(s.clone());
-                false
-            }
-        }
-    });
-    // A program that cannot reach the device or the machine service it is for does not
-    // start (the others it simply goes without).
-    if let Some(s) = refused.iter().find(|s| MACHINE_SERVICES.contains(&s.as_str())) {
-        return Err(alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"));
-    }
+    let mut out = manifest::grant_services(&out, &GATED, &MACHINE_SERVICES, |s| prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")).is_ok())
+        .map_err(|s| alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"))?;
     out.push(alloc::format!("principal={badge}"));
     Ok(out)
 }
