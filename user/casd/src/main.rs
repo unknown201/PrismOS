@@ -1525,7 +1525,8 @@ fn work_done(label: u64, us: u64) {
             }
         }
         let c: [u64; 4] = core::array::from_fn(|i| prism_rt::mem::CALLS[i].swap(0, core::sync::atomic::Ordering::Relaxed));
-        dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2]);
+        let slabs = prism_rt::mem::heap::small_slabs();
+        dprintln!("casd: work in 30 s (one thread, busy {}%; {} maps, {} unmaps; {} KiB of small-block slabs): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1), c[0], c[1] + c[2], slabs.iter().sum::<usize>() * 64);
         *w = ([(0, 0, 0); 64], 0, now);
     }
 }
