@@ -386,6 +386,41 @@ against 277 ms while recording. That is one pair each, and the second reused pla
 first had read. Repeated probes at fresh places decide whether several reads in flight
 (READ_VEC) are worth doing.
 
+## 5.6 The state of linuxd for the per-program instance (S4)
+
+Written 2026-11-14, when one instance per Linux program (ADR-018, section 4) passed to its own
+thread. What one node-wide linuxd does today, and what changes with many instances:
+
+- **Waiting and wake-ups (S0-S3).** Per-CPU serve threads take calls; a busy task's
+  wake-ups go to its mailbox, run by its next call or after faults and interrupts (S0);
+  ends of children go to an exit mailbox; store calls (open, read, write, fsync, the stat
+  family, getdents, mmap fills) run unlocked on two store workers (S3) and finish under the
+  task lock. Deadlines are still the event thread's (S2 open: `timers` and `mixed` are known
+  stress failures). All of it is per linuxd and works unchanged per instance.
+- **The process table.** 94 fixed slots per linuxd (`mm::MAX_TASKS`): one 1 TiB mirror
+  window each between 33 TiB and the program-info pages. Frigate needs more than 64 with a
+  recording backlog. Per program this is per instance; the address-space layout, not the
+  table, is the limit, and a program needing more needs smaller mirror windows.
+- **vfork.** A child borrows its parent's memory through a route table (`state::route`)
+  until it execs or ends; the parent's calling thread waits (`Wait::Vfork`). Per instance.
+- **The image cache.** One copy of each program image and library per linuxd (5.3, keyed
+  by the store's bytes). With one instance per program, ffmpeg's text is shared by that
+  program's processes only: Frigate's ffmpegs still share, but two programs running ffmpeg
+  each hold a copy. Sharing across programs needs the cache in a common service (casd's
+  frames, or a page-cache service handing read-only frames to every instance).
+- **Open file descriptions** are shared across fork, dup and SCM_RIGHTS within a linuxd
+  (5.4). Passing a descriptor between programs (SCM_RIGHTS across instances) needs the
+  description to travel with a store handle; today it cannot.
+- **Shared memory and memory mounts** (/dev/shm, `memory:<ns>` with its size limit) are
+  linuxd's frames, per owner principal. Per program they are per instance, which matches
+  Linux's per-container tmpfs; a POSIX name shared by two programs would need a broker.
+- **Store metadata.** linuxd caches nothing of the store's metadata yet (every stat and
+  lookup is a casd call; a missing name costs a call each time). A stat or negative-lookup
+  cache, once added, must be invalidated across instances: by casd change notices, since
+  another instance (or another node) may create, rename or unlink.
+- **Counters and /proc.** /proc is per instance (each sees its own processes); the store's
+  byte counters (/proc/prism-io) are casd's, the same for all.
+
 ## 6. Out of scope
 
 Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance
