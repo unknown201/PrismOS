@@ -1,0 +1,17 @@
+[package]
+name = "sqlite-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "SQLite 3.46 built natively (a VFS on the store, no linuxd) and its benchmark; tools/build_sqlite.py builds the C part"
+
+[[bin]]
+name = "sqlite-bench"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-store.workspace = true

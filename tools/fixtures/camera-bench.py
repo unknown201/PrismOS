@@ -280,7 +280,7 @@ def case_pipe(frames=400):
 def run_ffmpeg(args, read_frames=False):
     start = time.perf_counter()
     cpu = cpu_seconds()
-    process = subprocess.Popen([FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin'] + args,
+    process = subprocess.Popen([FFMPEG, '-hide_banner', '-loglevel', 'fatal', '-nostats', '-nostdin'] + args,
                                stdout=subprocess.PIPE if read_frames else subprocess.DEVNULL, bufsize=FRAME if read_frames else -1)
     frames = 0
     if read_frames:
@@ -297,6 +297,17 @@ def case_decode(clip='porch_sub.mkv', threads='0', loops='4'):
     packets = int(os.environ.get('BENCH_FRAMES', '0'))
     _, took, cpu, code = run_ffmpeg(['-threads', threads, '-stream_loop', loops, '-i', path, '-an', '-f', 'null', '-'])
     say('decode', clip=clip, threads=threads, loops=int(loops) + 1, seconds=took, cpu_s=cpu, exit=code)
+
+
+def case_scaled(clip='porch_sub.mkv', loops='4', pipe='0'):
+    """Every frame decoded and scaled to the detect size; pipe=1 also sends each one through
+    a pipe to this process (Frigate's capture path) instead of discarding it in FFmpeg.
+    The difference between the two is what moving frames through linuxd costs."""
+    path = fetch(clip)
+    out = ['-f', 'rawvideo', '-pix_fmt', 'yuv420p', 'pipe:'] if pipe == '1' else ['-pix_fmt', 'yuv420p', '-f', 'null', '-']
+    frames, took, cpu, code = run_ffmpeg(['-threads', '2', '-stream_loop', loops, '-i', path, '-an', '-vf', 'scale=640:480', '-threads', '2'] + out,
+                                         read_frames=pipe == '1')
+    say('scaled', clip=clip, pipe=int(pipe), frames=frames, seconds=took, cpu_s=cpu, fps=frames / took if frames else 0, exit=code)
 
 
 def detect_args(path, fps, realtime=False, loops='4'):
@@ -388,7 +399,7 @@ def case_cameras(count='5', fps='5', seconds='20', clip='porch_sub.mkv'):
     cpu = cpu_seconds()
     start = time.perf_counter()
     for i in range(int(count)):
-        process = subprocess.Popen([FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostdin'] + detect_args(path, fps, realtime=True, loops='-1'),
+        process = subprocess.Popen([FFMPEG, '-hide_banner', '-loglevel', 'error', '-nostats', '-nostdin'] + detect_args(path, fps, realtime=True, loops='-1'),
                                    stdout=subprocess.PIPE, bufsize=FRAME)
         processes.append(process)
         threading.Thread(target=reader, args=(i, process), daemon=True).start()
@@ -410,7 +421,7 @@ if __name__ == '__main__':
             sys.argv += response.read().decode().split()
     case = sys.argv[1] if len(sys.argv) > 1 else 'sys'
     # Downloads and imports first, so that the profile started at `ready` is the case's own.
-    if case in ('decode', 'detect', 'cameras'):
+    if case in ('decode', 'detect', 'cameras', 'scaled'):
         fetch(next((a for a in sys.argv[2:] if a.endswith('.mkv')), 'porch_sub.mkv'))
     print(f'camera-bench: {case} ready', flush=True)
     time.sleep(1.5)

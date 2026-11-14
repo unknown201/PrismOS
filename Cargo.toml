@@ -33,6 +33,7 @@ members = [
     "user/commands",
     "user/linuxd",
     "user/sharefsd",
+    "user/sqlite-bench",
     "user/casd",
     "user/webd",
     "user/authd",

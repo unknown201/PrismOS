@@ -1549,6 +1549,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "sqlite-bench"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-rt",
+ "prism-store",
+]
+
+[[package]]
 name = "stable_deref_trait"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
