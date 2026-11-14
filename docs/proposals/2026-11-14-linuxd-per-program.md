@@ -1,0 +1,134 @@
+# linuxd: one instance per program (S4), design and stage order
+
+Status: design note, revision 1, 2026-11-14. Nothing here is implemented. Written against
+master b06df95 (after 2b3a152 and 5.6 of the waiting-core proposal). It is stage S4 of
+`2026-11-13-linuxd-waiting-core.md` (ADR-018 steps 2 and 3, roadmap 4g) and does not restate
+Section 4.2 *Isolation model* or ADR-018; it says how today's code gets there and in what
+order.
+
+Note: the *Isolation model* paragraph of Section 4.2, ADR-018 and the 4g row are in the
+main checkout's working tree (`docs/PrismOS-Specification-V6.md`, uncommitted), not yet on
+master.
+
+## 1. Where the code is today
+
+| Piece | Today | What makes it node-wide |
+|---|---|---|
+| Start | `init` starts one `linuxd` service (`user/init/src/main.rs`) with netd's endpoint at ARG1, the store and fabric endpoints at ARG2/ARG3 **with DERIVE**, sharefsd at ARG4 | One supervisor, machine authority |
+| Identity | `remote::act_as(badge)` sets the serving thread's owner before each task's call; `remote::caps_for` mints store and fabric copies per owner (cached, 64 at most) | Ambient identity per thread, DERIVE |
+| Spawn | `procd::spawn_linux` creates the FOREIGN_ABI root process, sets **linuxd's** endpoint as its supervisor, sends `linux::EXEC` with the process, console, ELF, rootfs, net/gpu/detect caps and the owner badge | procd tracks the root Linux process, not a supervisor |
+| Budget | `spawn_linux` ignores the principal's pool: every frame linuxd maps into a Linux process comes from linuxd's (the machine's) pool | Budgets do not apply |
+| Namespaces | `/dev/shm`, memory mounts, Unix names keyed by principal (`shm::drop_owner`, `unix::has_names`); `/proc` filters by principal; pids, pipes, file locks, the 94-slot table, the vfork route table, the image cache are one per linuxd | Separation by bookkeeping |
+| Lists, moves | `ps` asks `linux::LIST` of the one linuxd; `EXPORT`/`IMPORT` for migration go to it | One address |
+
+Everything else (serve threads per CPU, mailboxes, store workers, the event thread, the
+mirror, open file descriptions, vfork) is per linuxd already and works unchanged per
+instance (5.6).
+
+## 2. Design
+
+**The instance is a native process of the program's principal.** procd loads the linuxd
+ELF (store `program:linuxd`, else the ramdisk) with `loader::spawn`, as for any native
+program, charged to `pool_for(badge)`, and grants it:
+
+| Slot | Capability | Rights |
+|---|---|---|
+| MEMORY_POOL | the principal's pool | as native programs |
+| ARG0 | a fresh endpoint, the instance's own (procd keeps a SEND copy) | RECV, SEND, GRANT |
+| ARG1 | the program's network endpoint (its vif, else `outbound_cap(badge)`); never netd's main endpoint | SEND, GRANT |
+| ARG2 | store, minted with the badge | SEND, GRANT, no DERIVE |
+| ARG3 | fabric, minted with the badge | SEND, GRANT, no DERIVE |
+| ARG4 | sharefsd, only when a mount names `share://` | SEND, GRANT |
+| ARG5 | console | SEND, GRANT |
+| ARG6, ARG7 | gpud (gpu-buffer), detectd (gpu-detect), only when granted | SEND, GRANT |
+
+Then procd sends `linux::EXEC` to ARG0 with what it sends today minus the process
+capability; `NETWORKS` (several networks) goes first, as today. The instance creates the
+root FOREIGN_ABI process itself, as fork already does (`process.rs`), points it at its own
+per-CPU endpoints, and starts it. procd's `Proc.cap` is the **instance's** process
+capability: `ps`, `kill`, `stop`, exit tracking, the process limit and migration address
+the instance.
+
+**Identity is the instance's.** `act_as`, `caps_for`, the `CAPS` table and every
+`principal_of(t.owner)` key go: the store, fabric and share calls use the fixed slots.
+`Task.owner` stays only as the badge the instance was started with (gpu permits, logs).
+
+**Budget.** The instance's frames, and so every frame it maps into its Linux processes,
+come from the principal's pool. An instance over its budget fails its own `mmap`, `fork`
+or exec with ENOMEM (the 28a5bce path) and nothing else on the node notices.
+
+**Life.** The instance ends (ThreadExit of its threads, so its kernel exit notification
+fires) when the last task of its program has ended and been reaped; procd sees the
+program end as for a native one. procd kills a program by destroying the instance.
+
+**The kernel takes the program down with its instance.** Today destroying linuxd would
+drop its process capabilities, but the Linux processes' threads hold their process alive
+and stay blocked on a supervisor endpoint nobody receives on. New: a process created with
+`ProcFlags::FOREIGN_ABI` records its creator (a `Weak<Process>`); when the creator is
+destroyed (`ProcDestroy`) or its last thread dies, the kernel destroys the foreign
+processes it created. This is what makes `kill` of an instance, and a crashed instance,
+end the program, with no orphaned threads or frames. Native processes are unaffected.
+
+**Threads per instance.** Each instance starts the event thread, the store workers, the
+fallback serve thread and one serve thread per CPU (64 at most). On a 16-CPU node that is
+about 20 threads per program, each with a 256 KiB stack allocated up front
+(`USER_STACK_SIZE`, `thread::spawn`): about 5 MiB of stacks per instance, charged to the
+program. First version keeps per-CPU serving (it is what S0-S3 are measured with); if
+instance start-up or memory says so, a small program starts with fewer serve threads and
+grows on demand.
+
+**What becomes the instance's by construction.** Pids and the 94-slot table, the vfork
+route table, pipes, socket pairs, Unix socket names, `/dev/shm` and memory mounts, file
+locks, `/proc`. The 2b3a152 rule (names die with the instance) holds with no code: the
+instance's death is the namespace's. `shm::drop_owner`, the principal keys of `shm` and
+`unix`, and the `/proc` principal filter are deleted.
+
+**What is lost, and what is kept.**
+
+- *The image cache across programs* (5.3). Per instance, Frigate's ffmpegs still share one
+  copy (one program); nginx and Frigate share nothing anyway. Two programs running the same
+  large binary each hold a copy. Kept for later: read-only image frames from a common
+  holder (casd's frames or a page-cache service), keyed by the bytes as now. Measured in the
+  acceptance: free frames at Frigate's steady state before and after.
+- *linuxd's own text per instance* (about 0.6 MiB: `loader::spawn` copies the image). Shared
+  read-only text frames are a loader change for every program, later.
+- *SCM_RIGHTS and shared memory between programs*: gone (ADR-018 says so).
+- *Store metadata*: linuxd caches none, so nothing to invalidate. A future stat or
+  negative-lookup cache must follow casd change notices (5.6).
+
+**Migration.** `EXPORT` goes to the instance's endpoint. On the target, procd spawns an
+empty instance for the principal (same grants), then sends `IMPORT` to it. The blob format
+is unchanged; the `owner` it carries must equal the instance's.
+
+**The full pass.** S4's table deletes it. It is load-bearing until S2 (deadlines off the
+event thread), which is parked with the bring-up thread. S4 keeps it as is; deletion
+waits for S2.
+
+## 3. Stage order
+
+Each stage keeps green: the regression, fork-churn, the wake-up fixture and `--stress`
+(with today's known `timers` and `mixed` failures), and is measured with
+`test_linux_loader.py --bench-io` (`tools/bench_io.py local`) against the same build in the
+other mode where both exist.
+
+| Stage | Content | Check |
+|---|---|---|
+| **S4.0** | linuxd runs in two modes from one binary: `service` (today, from init) and `instance` (one program, fixed identity, creates its root process, exits with its program). The identity code goes behind one function so both modes share every call path | Regression in service mode unchanged |
+| **S4.1** | Kernel: foreign processes die with their creator (destroy and last thread). Kernel test: destroy a supervisor, its foreign children's threads are gone and their frames refunded | New kernel case; regression |
+| **S4.2** | procd spawns an instance per Linux program (grants of Section 2, pool, EXEC to the instance), tracks the instance; `ps` asks each instance's `LIST`; `kill` destroys it. A `linux-shared` service word keeps a program on the node-wide linuxd for A/B runs | Regression, stress and bench-io in both modes on one build |
+| **S4.3** | Migration through instances (EXPORT from the instance, IMPORT into a fresh one) | The two-node move case |
+| **S4.4** | The node-wide linuxd leaves `init`; `act_as`, `caps_for`, DERIVE on store and fabric, the principal keys of shm/unix/procfs and the `linux-shared` word are deleted | Regression, stress, bench-io |
+| **S4.5** | Roadmap 4g acceptance: two Linux workloads of different principals cannot signal each other or see each other's pids; one over its memory budget fails alone; killing one instance leaves the other serving | New QEMU cases |
+
+Not in S4: the full pass's deletion (after S2), the cross-program image cache, dual-homed
+workloads and Frigate behind the gate (S5).
+
+## 4. Numbers to take
+
+- **Reads and writes** (`--bench-io`, every case, casd counters beside): master before
+  S4.2, then S4.2 per-instance against `linux-shared` on the same build. The store path is
+  the same badged capability either way, so the expectation is no change; a difference
+  points at serve-thread or pool effects.
+- **Start-up**: `run` to first syscall, per program, both modes.
+- **Memory**: an idle instance's frames (`top`), and free frames with the Frigate probe
+  volume up, both modes.
