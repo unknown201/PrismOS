@@ -117,7 +117,7 @@ other mode where both exist.
 | **S4.1** | Kernel: foreign processes die with their creator (destroy and last thread). Kernel test: destroy a supervisor, its foreign children's threads are gone and their frames refunded | New kernel case; regression |
 | **S4.2** | procd spawns an instance per Linux program (grants of Section 2, pool, EXEC to the instance), tracks the instance; `ps` asks each instance's `LIST`; `kill` destroys it. A `linux-shared` service word keeps a program on the node-wide linuxd for A/B runs | Regression, stress and bench-io in both modes on one build |
 | **S4.3** | Migration through instances (EXPORT from the instance, IMPORT into a fresh one) | The two-node move case |
-| **S4.4** | The node-wide linuxd leaves `init`; `act_as`, `caps_for`, DERIVE on store and fabric, the principal keys of shm/unix/procfs and the `linux-shared` word are deleted | Regression, stress, bench-io |
+| **S4.4** | **Gate: store file locks work across instances first** (4.8). The node-wide linuxd leaves `init`; `act_as`, `caps_for`, DERIVE on store and fabric, the principal keys of shm/unix/procfs and the `linux-shared` word are deleted | Regression, stress, bench-io |
 | **S4.5** | Roadmap 4g acceptance: two Linux workloads of different principals cannot signal each other or see each other's pids; one over its memory budget fails alone; killing one instance leaves the other serving | New QEMU cases |
 
 Not in S4: the full pass's deletion (after S2), the cross-program image cache, dual-homed
@@ -186,6 +186,17 @@ thread first, so I will ask then.
 
 **4.7 Boundaries.** I will ask before changing storeop, memory mounts, casd or blkd. The
 `linux-shared` switch stays in the regression, stress and test_vlan until S4.4.
+
+**4.8 Gate on S4.4: file locks across instances.** Per-instance lock tables mean two
+programs no longer exclude each other on one store file. For SQLite opened from two
+programs, that is silent corruption. S4.0-S4.3 may ship that way because `linux-shared`
+still exists, but S4.4 does not land until one of these is true:
+(a) casd holds store file locks (flock and fcntl ranges, keyed by node and released when
+the holder's handle or instance goes), the bring-up thread's lane, which I ask for through
+the coordinator when S4.2 lands (two stages before S4.4); or (b) linuxd refuses, with an
+honest error (`EAGAIN` on the lock, logged with both programs), a lock on a store file
+that another instance has open with locks held. A QEMU case covers it: two programs, one
+SQLite file, concurrent writers, `PRAGMA integrity_check` clean.
 
 ## 5. Numbers to take
 
