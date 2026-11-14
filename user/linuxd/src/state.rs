@@ -332,6 +332,57 @@ static STATE_WAITERS: Waiters = Waiters::new();
 pub struct ReadGuard(ManuallyDrop<spin::RwLockReadGuard<'static, State>>);
 pub struct WriteGuard(ManuallyDrop<spin::RwLockWriteGuard<'static, State>>, u64);
 
+/// vfork children's threads run in their parents' kernel processes, so their calls,
+/// faults and interrupts arrive under the parent's kernel pid: (parent kpid, thread index)
+/// -> the child's kernel pid.
+static ROUTES: spin::Mutex<alloc::collections::BTreeMap<(u64, u32), u64>> = spin::Mutex::new(alloc::collections::BTreeMap::new());
+static ROUTED: AtomicUsize = AtomicUsize::new(0);
+
+/// The task a kernel thread (by its process's kernel pid and its index) belongs to.
+pub fn route(kpid: u64, index: u32) -> u64 {
+    if ROUTED.load(Ordering::Acquire) == 0 {
+        return kpid;
+    }
+    ROUTES.lock().get(&(kpid, index)).copied().unwrap_or(kpid)
+}
+
+pub fn add_route(parent_kpid: u64, index: u32, child_kpid: u64) {
+    if ROUTES.lock().insert((parent_kpid, index), child_kpid).is_none() {
+        ROUTED.fetch_add(1, Ordering::AcqRel);
+    }
+}
+
+/// The route of a vfork child's thread goes once that thread has died or is dying (the
+/// index may be given to another thread of the parent).
+pub fn remove_route(parent_kpid: u64, index: u32) -> bool {
+    let gone = ROUTES.lock().remove(&(parent_kpid, index)).is_some();
+    if gone {
+        ROUTED.fetch_sub(1, Ordering::AcqRel);
+    }
+    gone
+}
+
+/// vfork children that exec'd or ended: their parents' waiting threads are released.
+static RELEASED: spin::Mutex<alloc::vec::Vec<u32>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+/// The vfork child `pid` no longer runs on its parent's memory: wake the parent.
+pub fn vfork_release(pid: u32, parent_kpid: u64) {
+    RELEASED.lock().push(pid);
+    crate::wake::kick_task(parent_kpid);
+}
+
+/// Has the vfork child `pid` been released (taken once)?
+pub fn take_released(pid: u32) -> bool {
+    let mut r = RELEASED.lock();
+    match r.iter().position(|&p| p == pid) {
+        Some(i) => {
+            r.swap_remove(i);
+            true
+        }
+        None => false,
+    }
+}
+
 /// The table's holds (diagnostics; linuxd's 30 s summary): [0] longest wait for the write
 /// lock, [1] longest write hold, [2] the Linux call that held it (u64::MAX: not a call),
 /// [3] longest /proc refresh (a read hold that every writer, and so every reader after

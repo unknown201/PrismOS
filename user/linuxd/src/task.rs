@@ -61,6 +61,9 @@ pub enum Wait {
     /// result. Not interrupted by a signal (as disk I/O on Linux): the signal waits for the
     /// call to complete.
     Store,
+    /// vfork: the calling thread waits until the child execs or ends (its result is the
+    /// child's pid). A signal waits too.
+    Vfork { child: u32 },
 }
 
 /// sigaltstack(2) state of a thread: (ss_sp, ss_size, disabled).
@@ -237,6 +240,21 @@ pub struct Task {
     pub exe: Arc<crate::bytes::Bytes>,
     /// The badge of the person (or the machine, 0) the program acts for in the store.
     pub owner: u64,
+    /// A vfork child that has not exec'd or ended: its thread runs in its parent's kernel
+    /// process, on the parent's memory (docs/proposals/2026-11-13-linuxd-waiting-core.md
+    /// 5.1). Its own kernel process stays empty until execve.
+    pub vfork: Option<Vfork>,
+    /// The parent's memory record is in `mm` right now (`main::ParentMemory`): a nested
+    /// borrow (a re-check inside a call) leaves it as it is.
+    pub borrowed: bool,
+}
+
+/// What a vfork child shares: the parent's cell (locked, and its memory record swapped
+/// in, for each of the child's calls, faults and interrupts) and the parent's kernel pid
+/// (the child thread's calls arrive under it: `state::route`).
+pub struct Vfork {
+    pub parent: Arc<crate::state::TaskCell>,
+    pub parent_kpid: u64,
 }
 
 impl Task {

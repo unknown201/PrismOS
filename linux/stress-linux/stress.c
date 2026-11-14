@@ -2,6 +2,14 @@
  * a process's threads): `run stress-linux <case> <seconds>`, one line per case,
  * "stress-linux: <case> OK ..." or "stress-linux: <case> FAILED ...".
  *
+ * vfork      vfork and posix_spawn as Linux has them (the child on the parent's memory until
+ *            it execs or ends): the child's writes, even a new mapping, are the parent's; the
+ *            parent's calling thread waits until the child's exec or end, its other threads
+ *            run on meanwhile, and a signal for it is taken after it returns; vfork + _exit,
+ *            vfork + execve, posix_spawn (clone on a stack of its own), a child killed
+ *            before it execs; exit statuses and pids through waitpid. A child blocked 500 ms
+ *            in a pipe read holds nothing of the parent (its other thread's getpid stays
+ *            under 50 ms) and the bytes it reads land in the parent's memory.
  * busy       8 threads calling getpid() back to back (no lock between them, so the task's
  *            lock in linuxd is almost always taken, as Frigate's busy processes kept theirs
  *            for 1-2 s on piper) beside 4 threads in 10 ms nanosleep and 4 in 10 ms poll:
@@ -37,6 +45,8 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/mman.h>
+#include <spawn.h>
 #include <sys/uio.h>
 
 static volatile int stop;
@@ -443,9 +453,220 @@ static int storecalls(int seconds) {
     return sc_bad;
 }
 
+/* ---- vfork ----------------------------------------------------------------------------- */
+
+static int vf_bad;
+static volatile long vf_shared;
+static volatile long vf_ticks;
+static volatile double vf_signal_at;
+static char *vf_self;
+
+static void vf_fail(const char *what) {
+    if (!vf_bad)
+        printf("stress-linux: vfork FAILED: %s\n", what);
+    vf_bad = 1;
+}
+
+static void *vf_ticker(void *arg) {
+    (void)arg;
+    while (!stop) {
+        vf_ticks++;
+        struct timespec d = {0, 1000 * 1000};
+        nanosleep(&d, 0);
+    }
+    return 0;
+}
+
+static void vf_on_usr1(int sig) {
+    (void)sig;
+    vf_signal_at = now();
+}
+
+static pthread_t vf_main;
+static int vf_pipe[2];
+static volatile char vf_buf[8];
+static volatile double vf_getpid_worst;
+static volatile int vf_probing;
+
+static void *vf_pipe_writer(void *arg) {
+    (void)arg;
+    double end = now() + 0.5;
+    vf_probing = 1;
+    while (now() < end) {
+        double t = now();
+        getpid();
+        double d = now() - t;
+        if (d > vf_getpid_worst)
+            vf_getpid_worst = d;
+        struct timespec p = {0, 2 * 1000 * 1000};
+        nanosleep(&p, 0);
+    }
+    vf_probing = 0;
+    if (write(vf_pipe[1], "ok", 2) != 2)
+        return 0;
+    return 0;
+}
+
+static void *vf_signaller(void *arg) {
+    (void)arg;
+    struct timespec d = {0, 50 * 1000 * 1000};
+    nanosleep(&d, 0);
+    pthread_kill(vf_main, SIGUSR1);
+    return 0;
+}
+
+static int vf_status(pid_t pid) {
+    int st = 0;
+    if (waitpid(pid, &st, 0) != pid)
+        return -1;
+    return st;
+}
+
+static int vforkcase(int seconds) {
+    (void)seconds;
+    vf_main = pthread_self();
+    pthread_t ticker;
+    pthread_create(&ticker, 0, vf_ticker, 0);
+
+    /* 1. vfork + _exit on the parent's stack: the child's write is the parent's. */
+    vf_shared = 0;
+    pid_t p = vfork();
+    if (p == 0) {
+        vf_shared = 42;
+        _exit(3);
+    }
+    if (p < 0)
+        vf_fail("vfork");
+    if (vf_shared != 42)
+        vf_fail("the child's write is not the parent's (memory not shared)");
+    int st = vf_status(p);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 3)
+        vf_fail("vfork + _exit status");
+
+    /* 2. A mapping the child makes is the parent's. */
+    static volatile char *vf_page;
+    vf_page = 0;
+    p = vfork();
+    if (p == 0) {
+        char *m = mmap(0, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (m != MAP_FAILED) {
+            m[0] = 'v';
+            vf_page = m;
+        }
+        _exit(0);
+    }
+    vf_status(p);
+    if (!vf_page || vf_page[0] != 'v')
+        vf_fail("a mapping the child made is not the parent's");
+
+    /* 3. The parent's other threads run while the calling thread waits; a signal for the
+     *    waiting thread is taken after vfork returns. */
+    signal(SIGUSR1, vf_on_usr1);
+    vf_signal_at = 0;
+    pthread_t signaller;
+    pthread_create(&signaller, 0, vf_signaller, 0);
+    long ticks0 = vf_ticks;
+    double t0 = now();
+    p = vfork();
+    if (p == 0) {
+        struct timespec d = {0, 300 * 1000 * 1000};
+        nanosleep(&d, 0);
+        _exit(5);
+    }
+    double released = now();
+    long ticks = vf_ticks - ticks0;
+    pthread_join(signaller, 0);
+    if (released - t0 < 0.25)
+        vf_fail("vfork returned before the child ended");
+    if (ticks < 20)
+        vf_fail("the parent's other thread did not run while vfork waited");
+    struct timespec d = {0, 20 * 1000 * 1000};
+    nanosleep(&d, 0);
+    if (vf_signal_at == 0)
+        vf_fail("the signal for the waiting thread was lost");
+    else if (vf_signal_at < released - 0.001)
+        vf_fail("the signal ran while vfork waited");
+    st = vf_status(p);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 5)
+        vf_fail("vfork + sleep + _exit status");
+
+    /* 4. vfork + execve of this program (it exits 7). */
+    p = vfork();
+    if (p == 0) {
+        char *args[] = {vf_self, "exit7", 0};
+        execve(vf_self, args, 0);
+        _exit(99);
+    }
+    st = vf_status(p);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 7)
+        vf_fail("vfork + execve status");
+
+    /* 5. posix_spawn: clone(CLONE_VM | CLONE_VFORK) on a stack of its own. */
+    for (int i = 0; i < 20; i++) {
+        char *args[] = {vf_self, "exit7", 0};
+        pid_t sp;
+        if (posix_spawn(&sp, vf_self, 0, 0, args, 0) != 0) {
+            vf_fail("posix_spawn");
+            break;
+        }
+        st = vf_status(sp);
+        if (!WIFEXITED(st) || WEXITSTATUS(st) != 7) {
+            vf_fail("posix_spawn status");
+            break;
+        }
+    }
+
+    /* 6. A child killed before it execs releases the parent. */
+    p = vfork();
+    if (p == 0) {
+        kill(getpid(), SIGKILL);
+        _exit(98);
+    }
+    st = vf_status(p);
+    if (!WIFSIGNALED(st) || WTERMSIG(st) != SIGKILL)
+        vf_fail("a child killed before exec");
+
+    /* 7. A child blocked in a read before exec: the parent's other thread runs its calls
+     *    meanwhile, and the bytes read are the parent's. */
+    if (pipe(vf_pipe) != 0)
+        vf_fail("pipe");
+    vf_buf[0] = 0;
+    vf_getpid_worst = 0;
+    pthread_t writer;
+    pthread_create(&writer, 0, vf_pipe_writer, 0);
+    p = vfork();
+    if (p == 0) {
+        ssize_t n = read(vf_pipe[0], (char *)vf_buf, 2);
+        _exit(n == 2 ? 4 : 1);
+    }
+    pthread_join(writer, 0);
+    st = vf_status(p);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 4)
+        vf_fail("a child's blocking read before exit");
+    else if (vf_buf[0] != 'o' || vf_buf[1] != 'k')
+        vf_fail("the bytes a vfork child read are not in the parent's memory");
+    if (vf_getpid_worst > 0.05) {
+        char why[96];
+        snprintf(why, sizeof why, "getpid of the parent's other thread took %.0f ms while the child read", vf_getpid_worst * 1000);
+        vf_fail(why);
+    }
+
+    stop = 1;
+    pthread_join(ticker, 0);
+    if (!vf_bad)
+        printf("stress-linux: vfork OK (shared memory and mappings, other threads ran %ld ticks while waiting, signal after release, execve, 20 posix_spawns, kill, a blocking read with getpid beside it at worst %.1f ms)\n", ticks, vf_getpid_worst * 1000);
+    return vf_bad;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
+    vf_self = "/proc/self/exe";
+    (void)argv;
     const char *c = argc > 1 ? argv[1] : "busy";
+    if (!strcmp(c, "exit7"))
+        return 7;
+    if (!strcmp(c, "vfork"))
+        return vforkcase(argc > 2 ? atoi(argv[2]) : 10);
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
     if (!strcmp(c, "busy"))
         return busy(seconds);

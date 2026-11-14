@@ -292,6 +292,8 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         zombies: Vec::new(),
         exe: Arc::new(elf.into()),
         owner,
+        vfork: None,
+        borrowed: false,
     })));
     drop(st);
     thread::start(tcap).map_err(|e| alloc::format!("start: {e:?}"))?;
@@ -340,6 +342,24 @@ pub fn finish(st: &mut State, slot: usize, how: &str) {
             t.exit_signal = signal::SIGKILL as i32;
         }
         t.exited = true;
+        // A vfork child that ends before it execs: its parent's thread goes on, and its own
+        // thread (in the parent's process) ends: with the reply to its exit when that is
+        // what ended it, with REPLY_KILL when parked, through an interrupt when running.
+        // Its route goes now in every case (an exit's reply sends no message after it, and
+        // the parent may give the index to a new thread at once): an interrupt still to
+        // come reaches the parent's task, which has no such thread and answers REPLY_KILL.
+        if let Some(v) = t.vfork.take() {
+            state::vfork_release(t.pid, v.parent_kpid);
+            if let Some(th) = t.threads.first() {
+                state::remove_route(v.parent_kpid, th.index);
+                if th.wait.is_some() {
+                    let _ = ipc::Message::new(REPLY_KILL);
+                    let _ = thread::foreign_resume(th.cap);
+                } else if how != "exited" {
+                    let _ = thread::foreign_interrupt(th.cap);
+                }
+            }
+        }
         if t.trace || how != "exited" {
             dprintln!("linuxd: {} pid {} {how} (code {}, signal {}, {} syscalls)", t.name, t.pid, t.exit_code, t.exit_signal, t.syscalls);
         }
@@ -455,7 +475,7 @@ fn reply_for(act: &Action, regs: &Regs) -> ipc::Message<'static> {
 fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action {
     let interrupted = match &act {
         // A store call in flight is not interrupted: its signals wait for the result.
-        Action::Park(Wait::Store) => return act,
+        Action::Park(Wait::Store | Wait::Vfork { .. }) => return act,
         Action::Ret(v) => {
             regs.0[R_RAX] = *v as u64;
             None
@@ -475,8 +495,69 @@ fn with_signals(t: &mut Task, ti: usize, regs: &mut Regs, act: Action) -> Action
     }
 }
 
+/// A vfork child's call, fault or interrupt runs on its parent's memory: the parent's
+/// cell is locked and its memory record swapped into the child for as long as this guard
+/// lives (child's lock first, then the parent's; nothing locks a child while holding its
+/// parent). A no-op for any other task.
+pub struct ParentMemory<'a> {
+    guard: Option<state::TaskGuard<'a>>,
+    child: *mut Task,
+}
+
+impl<'a> ParentMemory<'a> {
+    pub fn borrow(parent: Option<&'a alloc::sync::Arc<TaskCell>>, child: &mut Task) -> ParentMemory<'a> {
+        // Already borrowed by an enclosing call (a re-check or a signal inside it).
+        let parent = if child.borrowed { None } else { parent };
+        let child: *mut Task = child;
+        let guard = parent.map(|p| {
+            let mut g = p.lock();
+            // SAFETY: `child` is the caller's locked task, alive and not otherwise touched
+            // while this swap is made (and undone in `drop`).
+            unsafe {
+                core::mem::swap(&mut (*child).mm, &mut g.mm);
+                (*child).borrowed = true;
+            }
+            g
+        });
+        ParentMemory { guard, child }
+    }
+}
+
+impl Drop for ParentMemory<'_> {
+    fn drop(&mut self) {
+        if let Some(g) = &mut self.guard {
+            // SAFETY: as in `borrow`; the caller's task outlives this guard.
+            unsafe {
+                core::mem::swap(&mut (*self.child).mm, &mut g.mm);
+                (*self.child).borrowed = false;
+            }
+        }
+    }
+}
+
+/// The parent cell of a vfork child (None for any other task).
+fn vfork_parent(t: &Task) -> Option<alloc::sync::Arc<TaskCell>> {
+    t.vfork.as_ref().map(|v| v.parent.clone())
+}
+
+/// The task a kernel thread's message is for: (its task's kernel pid, the badge's kernel
+/// pid, thread index), through the vfork routes (a vfork child's thread runs in its
+/// parent's process).
+fn target(badge: u64) -> (u64, u64, u32) {
+    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
+    (state::route(kpid, index), kpid, index)
+}
+
+/// A message from a thread whose task is gone: a vfork child's route goes with it.
+fn gone(original: u64, routed: u64, index: u32) -> ipc::Message<'static> {
+    if routed != original {
+        state::remove_route(original, index);
+    }
+    ipc::Message::new(REPLY_KILL)
+}
+
 fn handle_syscall(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let kpid = msg.badge() >> 16;
+    let kpid = target(msg.badge()).0;
     wake::enter(kpid);
     wake::serving(true);
     let r = handle_syscall_in(msg);
@@ -552,8 +633,8 @@ pub fn run_deferred() {
 }
 
 fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let badge = msg.badge();
-    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
+    let (kpid, original_kpid, index) = target(msg.badge());
+    let _ = original_kpid;
     let mut regs = Regs::from_msg(msg);
     let nr = regs.nr();
     wake::doing(nr);
@@ -565,7 +646,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         let mut st = write_state();
         wake::phase("holding the table");
         let Some(slot) = st.slot_of(kpid) else {
-            dprintln!("linuxd: syscall from unknown process {kpid}; killed");
+            dprintln!("linuxd: syscall {nr} from unknown process {kpid} (badge kpid {original_kpid}, thread {index}); killed");
             return ipc::Message::new(REPLY_KILL);
         };
         let cell = st.at(slot).unwrap();
@@ -602,7 +683,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
     let proc_fds = {
         let st = read_state();
         let Some(cell) = st.cell(kpid) else {
-            dprintln!("linuxd: syscall from unknown process {kpid}; killed");
+            dprintln!("linuxd: syscall {nr} from unknown process {kpid} (badge kpid {original_kpid}, thread {index}); killed");
             return ipc::Message::new(REPLY_KILL);
         };
         drop(st);
@@ -662,7 +743,36 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         t.threads[ti].in_syscall = true;
         remote::act_as(t.owner);
         storeop::allow(nr);
-        let act = if is_fork { process::fork(reserved, &mut t, ti, &regs) } else { sys::dispatch(&mut t, ti, &mut regs) };
+        // A vfork child runs on its parent's memory, the call's end (signal frames) too;
+        // its execve reads the arguments there and loads the image into its own process.
+        let parent = vfork_parent(&t);
+        if parent.is_some() {
+            // Its store calls are made here, on the borrowed memory: a store worker would
+            // complete a read into the child's own, empty memory record.
+            storeop::disallow();
+        }
+        let mut memory = ParentMemory::borrow(parent.as_ref(), &mut t);
+        let act = if parent.is_some() && nr == linux::SYS_EXECVE {
+            let args = process::exec_args(&mut t, regs.args());
+            drop(memory);
+            memory = ParentMemory::borrow(None, &mut t);
+            match args {
+                Ok(args) => process::execve_vfork(&mut t, ti, &mut regs, args),
+                Err(e) => Action::Ret(-e),
+            }
+        } else if parent.is_some() && (nr == 322 || nr == linux::SYS_CLONE || is_fork) {
+            // execveat, a thread, or a process of its own, from a vfork child: not supported
+            // (glibc's fexecve falls back to execve of /proc/self/fd/N). Said once per program,
+            // to see if anything real does it.
+            if !t.hist.contains_key(&(nr as u16)) {
+                dprintln!("linuxd: {} pid {}: {} in a vfork child before exec: ENOSYS", t.name, t.pid, linux::name(nr));
+            }
+            Action::Ret(-linux::ENOSYS)
+        } else if is_fork {
+            process::fork(reserved, &cell, &mut t, ti, &regs)
+        } else {
+            sys::dispatch(&mut t, ti, &mut regs)
+        };
         storeop::disallow();
         // A store call left for a store worker (storeop.rs): the thread parks, and this
         // serve thread goes back to the other calls of its CPU.
@@ -682,6 +792,7 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         };
         let (act, ended) = settle(&mut t, index, &mut regs, act);
         after_settle(&cell, &mut t);
+        drop(memory);
         (reply_for(&act, &regs), ended)
     };
     // A child built by a fork goes into the table now, with no task lock held, and
@@ -704,7 +815,7 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
         Wait::Stdin { .. } => Some(now + 50_000),
         Wait::FileLock { .. } => Some(now + 10_000),
         Wait::Futex { deadline, .. } | Wait::Socket { deadline } | Wait::Epoll { deadline } | Wait::Poll { deadline } | Wait::Sigset { deadline, .. } => *deadline,
-        Wait::Child | Wait::Suspend { .. } | Wait::Store => None,
+        Wait::Child | Wait::Suspend { .. } | Wait::Store | Wait::Vfork { .. } => None,
     };
     if let Some(d) = deadline {
         wake::note_deadline(t.kpid, d);
@@ -816,24 +927,26 @@ fn finish_by_kpid(kpid: u64, how: &str) {
 /// The kernel interrupted a running thread for us (`ForeignInterrupt`): deliver what is
 /// pending, or let it continue unchanged.
 fn handle_interrupt(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let kpid = msg.badge() >> 16;
+    let kpid = target(msg.badge()).0;
     let r = handle_interrupt_in(msg);
     ipc::keep_message(|| drain_mailbox(kpid));
     r
 }
 
 fn handle_interrupt_in(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let badge = msg.badge();
-    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
+    let (kpid, original_kpid, index) = target(msg.badge());
     let mut regs = Regs::from_msg(msg);
     let (reply, ended) = {
         let st = read_state();
-        let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+        let Some(cell) = st.cell(kpid) else { return gone(original_kpid, kpid, index) };
         drop(st);
         let mut t = cell.lock();
         let Some(ti) = t.thread_by_index(index) else { return ipc::Message::new(REPLY_KILL) };
         remote::act_as(t.owner);
+        let parent = vfork_parent(&t);
+        let memory = ParentMemory::borrow(parent.as_ref(), &mut t);
         let act = with_signals(&mut t, ti, &mut regs, Action::Regs);
+        drop(memory);
         (reply_for(&act, &regs), matches!(act, Action::Kill))
     };
     if ended {
@@ -862,19 +975,18 @@ fn drain_mailbox(kpid: u64) {
 }
 
 fn handle_fault(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let kpid = msg.badge() >> 16;
+    let kpid = target(msg.badge()).0;
     let r = handle_fault_in(msg);
     ipc::keep_message(|| drain_mailbox(kpid));
     r
 }
 
 fn handle_fault_in(msg: &ipc::Reply) -> ipc::Message<'static> {
-    let badge = msg.badge();
-    let (kpid, index) = (badge >> 16, (badge & 0xFFFF) as u32);
+    let (kpid, original_kpid, index) = target(msg.badge());
     let (vector, code, addr, rip) = (msg.word(FAULT_VECTOR), msg.word(FAULT_CODE), msg.word(FAULT_ADDR), msg.word(R_RIP));
     let mut regs = Regs::from_msg(msg);
     let st = read_state();
-    let Some(cell) = st.cell(kpid) else { return ipc::Message::new(REPLY_KILL) };
+    let Some(cell) = st.cell(kpid) else { return gone(original_kpid, kpid, index) };
     drop(st);
     let mut t = cell.lock();
     // Found before its end and locked after it: its process and frames may be gone and
@@ -883,6 +995,9 @@ fn handle_fault_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         return ipc::Message::new(REPLY_KILL);
     }
     remote::act_as(t.owner);
+    // A vfork child faults on its parent's memory.
+    let parent = vfork_parent(&t);
+    let _memory = ParentMemory::borrow(parent.as_ref(), &mut t);
     t.faults += 1;
     // A task faulting at a power-of-ten count says where (a fault answered "run again"
     // that never stops is a CPU at 100 % and a program that goes nowhere).
@@ -1142,6 +1257,9 @@ pub fn resume_thread(t: &mut Task, ti: usize, v: i64) {
 /// Can thread `ti`'s wait complete now? Returns the syscall result if so; `next` collects the
 /// earliest deadline to wake for otherwise.
 pub fn check_thread(t: &mut Task, ti: usize, now: u64) -> Option<i64> {
+    // A parked vfork child's call completes on its parent's memory (a read's bytes go there).
+    let parent = vfork_parent(t);
+    let _memory = ParentMemory::borrow(parent.as_ref(), t);
     let mut unused = u64::MAX;
     check_thread_next(t, ti, now, &mut unused)
 }
@@ -1166,6 +1284,8 @@ fn check_thread_inner(t: &mut Task, ti: usize, now: u64, next: &mut u64) -> Opti
     match w {
         // Completed by its store worker, never by a re-check.
         Wait::Store => None,
+        // The child exec'd or ended: vfork returns its pid.
+        Wait::Vfork { child } => crate::state::take_released(child).then_some(child as i64),
         Wait::Sleep(d) => {
             if now >= d {
                 Some(0)
@@ -1314,6 +1434,13 @@ fn recheck_by() -> &'static core::sync::atomic::AtomicU8 {
 static PASS_KICKED: spin::Mutex<Vec<u64>> = spin::Mutex::new(Vec::new());
 
 fn recheck_keys(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
+    // Parked calls of a vfork child complete on its parent's memory, signal frames too.
+    let parent = vfork_parent(t);
+    let _memory = ParentMemory::borrow(parent.as_ref(), t);
+    recheck_keys_in(t, now, next, keys, full);
+}
+
+fn recheck_keys_in(t: &mut Task, now: u64, next: &mut u64, keys: Option<&[u64]>, full: bool) {
     remote::act_as(t.owner);
     {
         let who = if full { b'F' } else { recheck_by().load(Ordering::Relaxed) as u8 };

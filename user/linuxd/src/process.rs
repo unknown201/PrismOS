@@ -23,6 +23,7 @@ use crate::{State, TaskCell, loader, net, remote, sys, terminate};
 
 // clone(2)
 const CLONE_VM: u64 = 0x100;
+const CLONE_VFORK: u64 = 0x4000;
 const CLONE_THREAD: u64 = 0x1_0000;
 const CLONE_SETTLS: u64 = 0x8_0000;
 const CLONE_PARENT_SETTID: u64 = 0x10_0000;
@@ -218,7 +219,15 @@ pub fn is_fork(nr: u64, flags: u64) -> bool {
 /// fork/vfork/clone: the child is built here, under the parent's lock alone (the page
 /// tables of a large parent take a while; the table stays free for everyone else), and
 /// `insert_children` puts it in the table and starts it once the parent's lock is gone.
-pub fn fork(reserved: Option<usize>, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
+/// Is this fork a vfork: plain `vfork`, or `clone` with CLONE_VM and CLONE_VFORK for a new
+/// process (glibc's posix_spawn, CPython's `_posixsubprocess`)? The child runs on the
+/// parent's memory until it execs or ends (`Task::vfork`).
+fn is_vfork(regs: &Regs) -> bool {
+    let flags = regs.args()[0];
+    regs.nr() == SYS_VFORK || (regs.nr() == SYS_CLONE && flags & CLONE_VM != 0 && flags & CLONE_VFORK != 0 && flags & CLONE_THREAD == 0)
+}
+
+pub fn fork(reserved: Option<usize>, cell: &Arc<TaskCell>, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
     let Some(new_slot) = reserved else { return Action::Ret(-EAGAIN) };
     let pid = crate::state::next_pid();
     crate::wake::phase("fork: creating the process");
@@ -230,7 +239,8 @@ pub fn fork(reserved: Option<usize>, parent: &mut Task, ti: usize, regs: &Regs) 
         }
     };
     let started = sys::now_us();
-    let child = match make_child(parent, new_slot, pid, ti, process, regs) {
+    let vfork = is_vfork(regs);
+    let child = match make_child(parent, new_slot, pid, ti, process, regs, vfork.then(|| cell.clone())) {
         Ok(c) => c,
         Err(e) => {
             let _ = thread::process_destroy(process);
@@ -245,7 +255,18 @@ pub fn fork(reserved: Option<usize>, parent: &mut Task, ti: usize, regs: &Regs) 
     }
     parent.children.push((pid, child.pgid));
     let tcap = child.threads[0].cap;
+    if vfork {
+        // The child's thread runs in this process: its calls arrive under our kernel pid.
+        crate::state::add_route(parent.kpid, child.threads[0].index, child.kpid);
+        if parent.trace {
+            dprintln!("linuxd: {} pid {}: vfork child pid {} (kernel pid {}) runs as thread {} of kernel pid {}", parent.name, parent.pid, pid, child.kpid, child.threads[0].index, parent.kpid);
+        }
+    }
     PENDING.lock().push(PendingChild { slot: new_slot, task: child, tcap });
+    if vfork {
+        // This thread waits for the child to exec or end (`state::vfork_release`).
+        return Action::Park(Wait::Vfork { child: pid });
+    }
     Action::Ret(pid as i64)
 }
 
@@ -271,7 +292,7 @@ pub fn insert_children() {
     }
 }
 
-fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs) -> Result<Task, i64> {
+fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs, vfork: Option<Arc<TaskCell>>) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
     thread::process_set_supervisor(process, slots::ARG0).map_err(|_| EAGAIN)?;
     crate::wake::phase("fork: supervisors");
@@ -280,7 +301,9 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     let console = cap::copy(0, parent.console, 0, Rights::SEND).map_err(|_| EAGAIN)?;
     let net = if parent.net != 0 { cap::copy(0, parent.net, 0, Rights::SEND | Rights::GRANT).unwrap_or(0) } else { 0 };
     crate::wake::phase("fork: memory");
-    let mm = match parent.mm.fork(slot, process) {
+    // A vfork child's memory is its parent's (borrowed per call); its own record stays
+    // empty, for its own process, until execve fills it.
+    let mm = match if vfork.is_some() { Ok(crate::mm::Mm::new(slot, process)) } else { parent.mm.fork(slot, process) } {
         Ok(m) => m,
         Err(e) => {
             let _ = cap::delete(console);
@@ -297,7 +320,9 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     let a = regs.args();
     let (flags, stack, ptid, ctid, tls) = if regs.nr() == SYS_CLONE { (a[0], a[1], a[2], a[3], a[4]) } else { (0, 0, 0, 0, 0) };
     let mut mm = mm;
-    if flags & CLONE_CHILD_SETTID != 0 && mm.write_u32(ctid, pid).is_err() {
+    let shared = vfork.is_some();
+    let child_memory = if shared { &mut parent.mm } else { &mut mm };
+    if flags & CLONE_CHILD_SETTID != 0 && child_memory.write_u32(ctid, pid).is_err() {
         dprintln!("linuxd: {}: fork could not set the child's tid at {ctid:#x}", parent.name);
     }
     if flags & CLONE_PARENT_SETTID != 0 {
@@ -305,7 +330,8 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     }
     crate::wake::phase("fork: thread");
     let rsp = if stack != 0 { stack } else { regs.0[R_RSP] };
-    let (tcap, index) = new_thread(process, regs.0[R_RIP], rsp, parent.priority)?;
+    // A vfork child's thread runs in the parent's process, on its page tables.
+    let (tcap, index) = new_thread(if shared { parent.process } else { process }, regs.0[R_RIP], rsp, parent.priority)?;
     let mut child_regs = *regs;
     child_regs.0[R_RAX] = 0;
     child_regs.0[R_RSP] = rsp;
@@ -328,6 +354,8 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         sid: parent.sid,
         name: parent.name.clone(),
         owner: parent.owner,
+        vfork: vfork.map(|parent_cell| crate::task::Vfork { parent: parent_cell, parent_kpid: parent.kpid }),
+        borrowed: false,
         process,
         console,
         net,
@@ -616,10 +644,66 @@ pub fn execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Action {
 /// Positive errors are errno values returned to the caller; a negative one means the address
 /// space was already torn down.
 fn do_execve(t: &mut Task, ti: usize, regs: &mut Regs, a: [u64; 6]) -> Result<(), i64> {
+    let (path, argv, envp) = exec_args(t, a)?;
+    exec_with(t, ti, regs, path, argv, envp)
+}
+
+/// execve's path, argv and envp, from the program's memory (a vfork child reads them from
+/// its parent's, borrowed: `main::ParentMemory`).
+pub fn exec_args(t: &mut Task, a: [u64; 6]) -> Result<(String, Vec<String>, Vec<String>), i64> {
     let path = t.mm.cstr(a[0])?;
     if t.trace { dprintln!("linuxd: {}: execve path {path}", t.name); }
     let argv = read_strv(t, a[1])?;
     let envp = read_strv(t, a[2])?;
+    Ok((path, argv, envp))
+}
+
+/// execve in a vfork child, its arguments read from the parent's memory: the image goes
+/// into the child's own kernel process (empty until now), whose main thread starts with
+/// the new registers; the thread that ran in the parent's process ends with this call's
+/// reply, and the parent's waiting thread is released. Nothing of the parent's memory is
+/// copied or unmapped.
+pub fn execve_vfork(t: &mut Task, ti: usize, regs: &mut Regs, args: (String, Vec<String>, Vec<String>)) -> Action {
+    let (path, argv, envp) = args;
+    match exec_with(t, ti, regs, path, argv, envp) {
+        Ok(()) => {}
+        Err(e) if e > 0 => return Action::Ret(-e),
+        Err(_) => {
+            t.exited = true;
+            t.exit_signal = SIGKILL;
+            return Action::Kill;
+        }
+    }
+    let Some(v) = t.vfork.take() else { return Action::Regs };
+    let old = (t.threads[ti].index, t.threads[ti].cap);
+    let started = new_thread(t.process, regs.0[R_RIP], regs.0[R_RSP], t.priority).and_then(|(tcap, index)| {
+        load_registers(tcap, regs)?;
+        Ok((tcap, index))
+    });
+    crate::state::remove_route(v.parent_kpid, old.0);
+    crate::state::vfork_release(t.pid, v.parent_kpid);
+    match started {
+        Ok((tcap, index)) => {
+            t.threads[ti].index = index;
+            t.threads[ti].cap = tcap;
+            let _ = cap::delete(old.1);
+            if thread::start(tcap).is_err() {
+                t.exited = true;
+                t.exit_signal = SIGKILL;
+            }
+        }
+        Err(_) => {
+            // The old image is gone and the new one has no thread: nothing to return to.
+            t.exited = true;
+            t.exit_signal = SIGKILL;
+        }
+    }
+    // The calling thread (in the parent's process) is no longer the task's: it ends with
+    // the reply (`settle` finds no thread of this index).
+    Action::Kill
+}
+
+fn exec_with(t: &mut Task, ti: usize, regs: &mut Regs, path: String, argv: Vec<String>, envp: Vec<String>) -> Result<(), i64> {
     let image = read_file(t, &path)?;
     let backing = file_backing(t, &path);
     let elf = prism_elf::linux::Image::parse(&image).map_err(|_| ENOEXEC)?;

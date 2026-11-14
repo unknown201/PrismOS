@@ -220,7 +220,7 @@ fn poke(t: &mut Task, ti: usize) -> Outcome {
         return Outcome::Done;
     };
     // A store call in flight: the signal stays pending until its worker resumes the thread.
-    if matches!(w, Wait::Store) {
+    if matches!(w, Wait::Store | Wait::Vfork { .. }) {
         return Outcome::Done;
     }
     // sigtimedwait takes the signal as its result rather than running a handler.

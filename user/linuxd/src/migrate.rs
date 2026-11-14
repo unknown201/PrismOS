@@ -771,6 +771,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 sid,
                 name,
                 owner,
+                vfork: None,
+                borrowed: false,
                 process,
                 console,
                 net,
