@@ -2,7 +2,8 @@
 //! supervised Linux processes, never the machine's native services or other users.
 use alloc::string::String;
 use alloc::vec::Vec;
-use crate::{State, linux::*, task::{FdKind, Task}, vfs::{Kind, ROOT}};
+use alloc::sync::Arc;
+use crate::{TaskCell, linux::*, task::{FdKind, Task}, vfs::{Kind, ROOT}};
 
 fn in_proc(path: &str) -> bool { path == "/proc" || path.starts_with("/proc/") }
 
@@ -61,17 +62,20 @@ fn escaped_mount(path: &str) -> String {
     path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012")
 }
 
-pub fn refresh(st: &State, viewer: usize, want_fds: bool, scope: u32) {
+/// `cells`: the table's tasks, taken from it under a short read hold and walked here with
+/// the table let go. Built under the read lock, a refresh (a syscall per task, its mappings,
+/// a store lookup per store descriptor) held it up to 1.38 s on VM 135 (soak 83), and with
+/// a writer waiting, every Linux call of the node stood behind it.
+pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, scope: u32) {
     // Under the table's write lock: no task is waited for. One busy in a call keeps the
     // entries it had; waiting for it held every Linux syscall and the event thread behind
     // this refresh for as long as that call took (seconds, with Frigate's psutil reading
     // /proc all the time: soak 50).
     let (owner, pid) = {
-        let c = st.at(viewer).unwrap();
-        (prism_abi::auth::principal_of(c.owner), c.pid)
+        (prism_abi::auth::principal_of(vcell.owner), vcell.pid)
     };
     let mut busy: Vec<u32> = Vec::new();
-    let snapshots: Vec<_> = st.tasks.iter().flatten()
+    let snapshots: Vec<_> = cells.iter()
         .filter(|c| prism_abi::auth::principal_of(c.owner) == owner && (scope == SCOPE_ALL || c.pid == scope))
         .filter_map(|c| {
             let Some(t) = c.try_lock() else {
@@ -127,7 +131,6 @@ pub fn refresh(st: &State, viewer: usize, want_fds: bool, scope: u32) {
             cmdline.push('\0');
             Some((t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline))
         }).collect();
-    let vcell = st.at(viewer).unwrap();
     // The viewer busy elsewhere (another of its threads in a call): its /proc stays as it
     // was this time.
     let Some(mut viewer_task) = vcell.try_lock() else { return };
