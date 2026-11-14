@@ -72,6 +72,9 @@ Per segment: no exec, no `/proc` scan, the bytes written once.
 - Names are Frigate's cache names, `<camera>@<YYYYmmddHHMMSS+0000>.mp4`, in
   `/media/frigate/spool/`, on the same store mount as the recordings so that keeping a
   segment is a rename.
+- The spool is bounded by the recorder: once a minute it deletes all but a camera's newest
+  30 files (five minutes). Frigate's cleanup knows only the segments it took, so a Frigate
+  that stopped taking them would otherwise let the spool fill the workload's quota.
 - Audio: AAC is copied when the camera sends it (`MPEG4-GENERIC`, mode AAC-hbr: a second
   `mp4a` track, frames taken from the packets as they are; Josh's choice). Nothing is
   transcoded, so a camera with another audio codec, or none, is recorded with pictures

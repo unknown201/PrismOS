@@ -149,6 +149,7 @@ def main():
     parser.add_argument('--clip', default='doorbell_main')
     parser.add_argument('--seconds', type=int, default=36, help='how long the recorder runs (three 10 s segments need 31)')
     parser.add_argument('--smp', default='4')
+    parser.add_argument('--trim', action='store_true', help='nobody takes the segments: after 100 s the spool holds the newest two and those since')
     parser.add_argument('--audio', action='store_true', help='the fake camera also sends AAC, which the segments must hold')
     parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
     parser.add_argument('--measure', choices=('native', 'ffmpeg'), help='five cameras in Frigate, a minute of the profiler (needs cargo xtask probe-boot --frigate)')
@@ -206,10 +207,10 @@ def main():
 
             until(b'procd: workload webd at', 300 if options.accel == 'tcg' else 90)
             command('')
-            command(f'run recorder-check media=/var/recorder-check tag=recorder-check cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}',
+            command(f'run recorder-check media=/var/recorder-check tag=recorder-check {'keep=2 ' if options.trim else ''}cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}',
                     b'recorderd: test: recording', 90)
             print('recorder: the session is up in the guest', flush=True)
-            time.sleep(options.seconds)
+            time.sleep(100 if options.trim else options.seconds)
             listing = command('store ls /var/recorder-check/spool')
             print(listing.strip()[-900:], flush=True)
             command('stop recorder-check', b'stopp', 30)
@@ -226,6 +227,11 @@ def main():
     assert not [n for n in names if n.endswith('.part')], f'an unfinished file is visible: {names}'
     # `store ls` prints sizes to a tenth of a KiB or MiB: the PC's first two segments, so rounded.
     sizes = sorted(float(m[1]) * (1024 if m[2] == 'MiB' else 1) for m in re.finditer(r'([\d.]+) (KiB|MiB)\s+test@\d{14}\+0000\.mp4', listing))
+    if options.trim:
+        # Trimmed to two at 60 s; four more by 100 s. Untrimmed there would be nine or ten.
+        assert 3 <= len(names) <= 7, f'{len(names)} segment(s) in a spool that keeps two: {names}'
+        print(f'recorder: the spool was trimmed to its newest segments ({len(names)} left of about ten) OK', flush=True)
+        return
     assert len(names) >= 3, f'{len(names)} segment(s) on the store after {options.seconds} s: {names}'
     expect = sorted(size / 1024 for _, size in here[:2])
     assert all(any(abs(e - got) <= max(0.06, got * 0.011) for got in sizes) for e in expect), f'segment sizes on the store {sizes} KiB, on this PC {expect} KiB'

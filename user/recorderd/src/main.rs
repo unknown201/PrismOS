@@ -6,13 +6,14 @@
 //! `<media>/spool/<name>@<start>.mp4` on the store, where Frigate's recording maintainer
 //! takes it over with a rename. The file is read again every few seconds: cameras follow
 //! it, and without the file (the launcher removes it when Frigate records with FFmpeg)
-//! nothing is recorded. A file written before this start is another start's: the launcher
+//! nothing is recorded. The spool is bounded here (`trim_spool`). A file written before this start is another start's: the launcher
 //! writes it anew each time, and the workload's components start together.
 //!
 //! It runs as a component of the Frigate workload, so with that workload's service
 //! principal: its networks (the LAN at ARG1, the camera VLAN at NETWORK2) and its store tags.
 //! Arguments: `config=<store path> media=<store path> tag=<tag>`; `cam=<name>,<url>` (any
-//! number) names cameras directly instead of the file, for the check fixture.
+//! number) names cameras directly instead of the file, and `keep=<n>` sets how many of a
+//! camera's segments the spool keeps, for the check fixture.
 
 #![no_std]
 #![no_main]
@@ -334,6 +335,32 @@ extern "C" fn camera_thread(index: u64) -> ! {
     }
 }
 
+/// A camera's segments the spool keeps at most (five minutes): Frigate takes each within
+/// seconds, and its own cleanup knows only what it took.
+const SPOOL_KEEP: usize = 30;
+
+/// Bound the spool: of each camera's files there (names sort by time) the newest
+/// `SPOOL_KEEP` stay, older ones are deleted. Without this a Frigate that stopped taking
+/// segments would let them fill the workload's quota. Returns how many were deleted.
+fn trim_spool(store: &Store, media: &str, keep: usize) -> usize {
+    let Ok(mut entries) = store.list(&format!("{media}/spool")) else { return 0 };
+    entries.retain(|e| !e.folder && e.name.contains('@'));
+    entries.sort_by(|a, b| b.name.cmp(&a.name));
+    let (mut deleted, mut camera, mut seen) = (0, String::new(), 0);
+    for e in &entries {
+        let name = e.name.split('@').next().unwrap_or("");
+        if name != camera {
+            camera = name.to_string();
+            seen = 0;
+        }
+        seen += 1;
+        if seen > keep && store.delete(e.id).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
 /// The cameras of the launcher's file. None: no file, or one written before `since`
 /// (unix seconds): another start's.
 fn cameras_of(text: &str, since: u64) -> Option<Vec<Camera>> {
@@ -358,6 +385,7 @@ fn main(_arg: u64) {
         return;
     };
     let ntf = ipc::notification_create().expect("notification");
+    let keep = arg("keep=").and_then(|k| k.parse().ok()).unwrap_or(SPOOL_KEEP);
     let store = Store(STORE);
     // Cameras named in the arguments (the check fixture), else the file the Frigate
     // launcher writes when it starts.
@@ -429,6 +457,10 @@ fn main(_arg: u64) {
         sleep(ntf, 5_000);
         if sys::uptime_ms() >= next_line {
             next_line += 60_000;
+            let trimmed = trim_spool(&store, &SETUP.get().unwrap().media, keep);
+            if trimmed != 0 {
+                dprintln!("recorderd: {trimmed} segment(s) nobody took deleted from the spool (it keeps {keep} per camera)");
+            }
             let now = [STORED[0].load(Ordering::Relaxed), STORED[1].load(Ordering::Relaxed), STORED[2].load(Ordering::Relaxed)];
             if current.as_ref().is_some_and(|c| !c.is_empty()) || now[0] != last[0] {
                 dprintln!("recorderd: in 60 s: {} segment(s), {} KiB stored, {} connection(s) made", now[0] - last[0], (now[1] - last[1]) >> 10, now[2] - last[2]);
