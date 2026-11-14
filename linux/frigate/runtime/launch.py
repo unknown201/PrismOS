@@ -258,6 +258,45 @@ def run_go2rtc_config():
             target.write('api:\n  origin: "*"\nlog:\n  format: text\n')
 
 
+RECORDER_CONF = os.path.join(CONFIG_DIR, 'prism-recorder.conf')
+RECORDER_SPOOL = '/media/frigate/spool'
+
+
+def prepare_recorder(config, enabled):
+    """The native recorder (`recorderd`, a component of this workload): its cameras, one
+    `name url` line each with the credentials filled in as Frigate would, and the
+    environment that makes Frigate take finished segments from its spool instead of
+    running a record FFmpeg (the overlay in tools/build_frigate_runtime.py). Without it
+    the file is removed, so a recorder left from another start records nothing."""
+    if not enabled:
+        try:
+            os.unlink(RECORDER_CONF)
+        except OSError:
+            pass
+        return
+    variables = {k: v for k, v in os.environ.items() if k.startswith('FRIGATE_')}
+    everywhere = bool((config.get('record') or {}).get('enabled'))
+    lines = []
+    for name, camera in (config.get('cameras') or {}).items():
+        camera = camera or {}
+        if not (camera.get('record') or {}).get('enabled', everywhere) or camera.get('enabled') is False:
+            continue
+        for source in (camera.get('ffmpeg') or {}).get('inputs') or []:
+            if 'record' in (source.get('roles') or []):
+                try:
+                    lines.append(f"{name} {str(source['path']).format(**variables)}")
+                except (KeyError, IndexError, ValueError) as error:
+                    log(f'recorder: camera {name}: its record path cannot be filled in ({error!r})')
+                break
+    os.makedirs(RECORDER_SPOOL, exist_ok=True)
+    descriptor = os.open(RECORDER_CONF + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
+        out.write(''.join(line + '\n' for line in lines))
+    os.replace(RECORDER_CONF + '.new', RECORDER_CONF)
+    os.environ['PRISM_RECORDER_SPOOL'] = RECORDER_SPOOL
+    log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {RECORDER_SPOOL}')
+
+
 def main():
     # The seed may carry /config/prism.env: it must be in place before the environment is read.
     seed_config()
@@ -267,6 +306,10 @@ def main():
         config = frigate_config()
     except Exception as error:  # a broken config is Frigate's to report
         log(f'configuration not readable here ({error!r}); Frigate validates it')
+    try:
+        prepare_recorder(config, 'recorder' in sys.argv[1:] or os.environ.get('PRISM_RECORDER') == '1')
+    except OSError as error:
+        log(f'recorder configuration failed: {error}')
     try:
         render_nginx(config)
     except OSError as error:

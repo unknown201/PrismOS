@@ -217,6 +217,90 @@ def assemble(index):
     return selected
 
 
+# The native recorder's hand-over (docs/proposals/2026-11-14-native-recorder.md, 3.3):
+# upstream files with a few lines changed, each change active only when the launcher set
+# PRISM_RECORDER_SPOOL. Every (old, new) must match upstream exactly once: an upstream that
+# moved fails the build here, not Frigate at run time.
+RECORDER_PATCHES = {
+    'opt/frigate/frigate/config/camera/camera.py': [
+        # No record output from FFmpeg: an input whose only role is record starts no process.
+        ('        if "record" in ffmpeg_input.roles and self.record.enabled:\n',
+         '        if "record" in ffmpeg_input.roles and self.record.enabled and not os.environ.get("PRISM_RECORDER_SPOOL"):\n'),
+    ],
+    'opt/frigate/frigate/record/maintainer.py': [
+        ('logger = logging.getLogger(__name__)\n',
+         'logger = logging.getLogger(__name__)\n\n'
+         '# PrismOS: finished segments come from the native recorder\'s spool (on the recordings\'\n'
+         '# own mount), each a complete MP4 with its index first.\n'
+         'PRISM_SPOOL = os.environ.get("PRISM_RECORDER_SPOOL")\n'
+         'SEGMENT_DIR = PRISM_SPOOL or CACHE_DIR\n\n\n'
+         'def prism_segment_properties(path: str) -> dict[str, Any]:\n'
+         '    """A spool segment\'s duration from its own header (no ffprobe process)."""\n'
+         '    try:\n'
+         '        with open(path, "rb") as segment:\n'
+         '            head = segment.read(8192)\n'
+         '        at = head.index(b"mvhd")\n'
+         '        if head[at + 4] == 0:\n'
+         '            timescale = int.from_bytes(head[at + 16 : at + 20], "big")\n'
+         '            ticks = int.from_bytes(head[at + 20 : at + 24], "big")\n'
+         '        else:\n'
+         '            timescale = int.from_bytes(head[at + 24 : at + 28], "big")\n'
+         '            ticks = int.from_bytes(head[at + 28 : at + 36], "big")\n'
+         '        return {"duration": ticks / timescale if timescale else 0}\n'
+         '    except (OSError, ValueError):\n'
+         '        return {"duration": 0}\n'),
+        ('            for d in os.listdir(CACHE_DIR)\n            if os.path.isfile(os.path.join(CACHE_DIR, d))\n',
+         '            for d in os.listdir(SEGMENT_DIR)\n            if os.path.isfile(os.path.join(SEGMENT_DIR, d))\n'),
+        # A file named .mp4 in the spool is complete: no process holds it open.
+        ('        for process in psutil.process_iter():\n',
+         '        for process in [] if PRISM_SPOOL else psutil.process_iter():\n'),
+        ('            cache_path = os.path.join(CACHE_DIR, cache)\n',
+         '            cache_path = os.path.join(SEGMENT_DIR, cache)\n'),
+        ('            segment_info = await get_video_properties(\n                self.config.ffmpeg, cache_path, get_duration=True\n            )\n',
+         '            segment_info = (\n'
+         '                prism_segment_properties(cache_path)\n'
+         '                if PRISM_SPOOL\n'
+         '                else await get_video_properties(\n'
+         '                    self.config.ffmpeg, cache_path, get_duration=True\n'
+         '                )\n'
+         '            )\n'),
+        # Keeping a spool segment is a rename on the recordings' mount, not a remux.
+        ('            if not os.path.exists(file_path):\n                start_frame = datetime.datetime.now().timestamp()\n',
+         '            if PRISM_SPOOL and not os.path.exists(file_path):\n'
+         '                segment_size = round(float(os.path.getsize(cache_path)) / pow(2, 20), 2)\n'
+         '                os.replace(cache_path, file_path)\n'
+         '                rand_id = "".join(\n'
+         '                    random.choices(string.ascii_lowercase + string.digits, k=6)\n'
+         '                )\n'
+         '                return {\n'
+         '                    Recordings.id.name: f"{start_time.timestamp()}-{rand_id}",\n'
+         '                    Recordings.camera.name: camera,\n'
+         '                    Recordings.path.name: file_path,\n'
+         '                    Recordings.start_time.name: start_time.timestamp(),\n'
+         '                    Recordings.end_time.name: end_time.timestamp(),\n'
+         '                    Recordings.duration.name: duration,\n'
+         '                    Recordings.motion.name: segment_info.motion_count,\n'
+         '                    Recordings.objects.name: segment_info.active_object_count,\n'
+         '                    Recordings.regions.name: segment_info.region_count,\n'
+         '                    Recordings.dBFS.name: segment_info.average_dBFS,\n'
+         '                    Recordings.segment_size.name: segment_size,\n'
+         '                }\n'
+         '            if not os.path.exists(file_path):\n                start_frame = datetime.datetime.now().timestamp()\n'),
+    ],
+}
+
+
+def patched(name, data):
+    """An upstream file with the recorder's changes."""
+    text = data.decode('utf-8')
+    for old, new in RECORDER_PATCHES[name]:
+        if text.count(old) != 1:
+            raise ValueError(f'{name}: upstream changed where the recorder patches it ({old.strip()[:60]!r} found {text.count(old)} times)')
+        text = text.replace(old, new)
+    compile(text, name, 'exec')
+    return text.encode('utf-8')
+
+
 def write_rootfs(index, selected, seed=None):
     target = OUT / 'runtime-rootfs.tar'
     with tarfile.open(target, 'w', format=tarfile.GNU_FORMAT) as archive:
@@ -224,6 +308,11 @@ def write_rootfs(index, selected, seed=None):
             source = OUT / 'content' / index[actual]['content']
             member = tarfile.TarInfo(name)
             member.mode = index[actual]['mode']
+            if name in RECORDER_PATCHES:
+                data = patched(name, source.read_bytes())
+                member.size = len(data)
+                archive.addfile(member, io.BytesIO(data))
+                continue
             member.size = source.stat().st_size
             with source.open('rb') as data:
                 archive.addfile(member, data)
