@@ -36,6 +36,7 @@ STRESS_CASES = [
     ('sockpipe', 30, {}),
     ('epollchurn', 30, {}),
     ('sigparked', 20, {}),
+    ('exitbusy', 20, {}),
 ]
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
 STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20)]
@@ -133,6 +134,9 @@ def main():
             '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
             '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    # PRISM_TEST_QEMU_ARGS: extra QEMU arguments (diagnostics: `-d cpu_reset,guest_errors -D
+    # out/qemu-debug.log -no-shutdown` records the CPU state when the guest resets).
+    args += os.environ.get('PRISM_TEST_QEMU_ARGS', '').split()
     if options.native:
         args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / probe_directory / "boot.fat"}',
                  '-device', 'ide-hd,drive=probe-boot,bootindex=0']
@@ -171,6 +175,19 @@ def main():
                         pass
                     if failure_deadline is not None and time.monotonic() >= failure_deadline:
                         raise AssertionError(data.decode(errors='replace')[-5000:])
+                if marker not in data and os.environ.get('PRISM_TEST_HANG_PROFILE'):
+                    # A case that never finished: where the CPUs are (the kernel's profiler)
+                    # and what runs, before QEMU goes (diagnostics for a hung linuxd).
+                    for line, wait in ((b'top prof start', 10), (b'top prof stop', 15), (b'ps', 5)):
+                        serial.sendall(line + bytes([13]))
+                        end = time.monotonic() + wait
+                        while time.monotonic() < end:
+                            try:
+                                chunk = serial.recv(65536)
+                                if chunk:
+                                    log.write(chunk); log.flush()
+                            except socket.timeout:
+                                pass
                 assert marker in data, data.decode(errors='replace')[-5000:]
                 return data
 
