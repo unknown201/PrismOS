@@ -39,7 +39,7 @@ STRESS_CASES = [
     ('exitbusy', 20, {}),
 ]
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
-STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20)]
+STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10)]
 LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')
 
 
@@ -210,10 +210,13 @@ def main():
                 cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
             if options.stress:
                 serve_stream(STREAM_PORT)
+                # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
+                # effect on a later case, without the rest).
+                chosen = [c for c in os.environ.get('PRISM_TEST_STRESS', '').split(',') if c]
                 cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
-                         for case, seconds, _ in STRESS_CASES]
+                         for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
                 cases += [(f'run stress-linux {case} {seconds}', f'stress-linux: {case} OK'.encode())
-                          for case, seconds in STRESS_C_CASES]
+                          for case, seconds in STRESS_C_CASES if not chosen or case in chosen]
             elif options.python:
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
