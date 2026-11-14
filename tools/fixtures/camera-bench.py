@@ -171,6 +171,81 @@ def case_streams(count='5', pps='400', seconds='15', port=15998):
         mib=sum(r[1] for r in results) >> 20, worst_gap_ms=max(r[2] for r in results) * 1000, behind_s=took - seconds)
 
 
+def guard_load(kind, stop_fd):
+    """One process of the load the camera streams run beside in Frigate: `mixed` keeps
+    linuxd's other paths busy (pipes, /proc, short sleeps, eventfd through epoll), `store`
+    writes recording-sized files to the store. Runs until `stop_fd` is readable; returns
+    its loop count through the exit pipe."""
+    n = 0
+    stop = select.poll()
+    stop.register(stop_fd, select.POLLIN)
+    if kind == 'mixed':
+        r, w = os.pipe()
+        event = os.eventfd(0, os.EFD_NONBLOCK)
+        ep = select.epoll()
+        ep.register(event, select.EPOLLIN)
+        while not stop.poll(0):
+            os.write(w, b'x' * 512)
+            os.read(r, 512)
+            with open('/proc/self/status', 'rb') as f:
+                f.read()
+            os.stat('/proc/cpuinfo')
+            os.eventfd_write(event, 1)
+            ep.poll(0)
+            os.eventfd_read(event)
+            if n % 8 == 0:
+                time.sleep(0.001)
+            n += 1
+    else:
+        directory = '/tmp/cache' if os.access('/tmp/cache', os.W_OK) else '/dev/shm'
+        path = f'{directory}/guard-{os.getpid()}.bin'
+        block = bytes(256 << 10)
+        while not stop.poll(0):
+            with open(path, 'wb') as f:
+                for i in range(8):
+                    f.write(block)
+                    if i % 4 == 3:
+                        os.fsync(f.fileno())
+            n += 1
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return n
+
+
+def case_guard(count='12', pps='400', seconds='15', mixed='4', store='2'):
+    """The regression guard for soak 80 (2026-11-14): camera-shaped streams read beside
+    linuxd's other work. Twelve readers are more than linuxd keeps bulk frames for; the
+    `mixed` and `store` processes use the same supervisor threads and heap. A build whose
+    socket reads contend there falls behind or lets the other work starve: both are in
+    the result line (behind_s, worst_gap_ms; loops of the load per second)."""
+    stop_r, stop_w = os.pipe()
+    children = []
+    for kind, n in (('mixed', int(mixed)), ('store', int(store))):
+        for _ in range(n):
+            r, w = os.pipe()
+            child = os.fork()
+            if child == 0:
+                os.close(r)
+                os.close(stop_w)
+                os.write(w, struct.pack('<Q', guard_load(kind, stop_r)))
+                os._exit(0)
+            os.close(w)
+            children.append((kind, child, r))
+    time.sleep(1)
+    start = time.perf_counter()
+    case_streams(count, pps, seconds)
+    took = time.perf_counter() - start
+    os.write(stop_w, b'x')
+    loops = {'mixed': 0, 'store': 0}
+    for kind, child, r in children:
+        data = os.read(r, 8)
+        os.waitpid(child, 0)
+        loops[kind] += struct.unpack('<Q', data)[0] if len(data) == 8 else 0
+    say('guard', streams=count, pps=pps, mixed_loops_per_s=loops['mixed'] / took, store_files_per_s=loops['store'] / took)
+
+
 def case_pipe(frames=400):
     r, w = os.pipe()
     child = os.fork()

@@ -347,7 +347,8 @@ def main():
             for case in [c.strip() for c in options.cases.split(';') if c.strip()]:
                 name = case.split()[0]
                 CURRENT_CASE[0] = case
-                guest.send(f'run net-check -c {fetcher}')
+                # The guard writes to the store: the fixture with Frigate's mounts.
+                guest.send(f'run {"frigate-check" if name == "guard" else "net-check"} -c {fetcher}')
                 guest.until(f'camera-bench: {name} ready'.encode(), 120)
                 if not options.no_prof:
                     guest.send('top prof start')
@@ -357,7 +358,8 @@ def main():
                     guest.send('top prof stop')
                     profile = guest.until(b'prof: end', 60)
                 text = data.decode(errors='replace')
-                line = next((l.split('camera-bench: ', 1)[1].strip() for l in text.splitlines() if f'camera-bench: {name} ' in l and ' done' not in l), '(no result line)')
+                line = ' | '.join(l.split('camera-bench: ', 1)[1].strip() for l in text.splitlines()
+                                  if 'camera-bench: ' in l and ' done' not in l and ' ready' not in l) or '(no result line)'
                 print(f'\n== {case}\n  {line}', flush=True)
                 for l in text.splitlines():
                     if 'Traceback' in l or 'Error' in l:
