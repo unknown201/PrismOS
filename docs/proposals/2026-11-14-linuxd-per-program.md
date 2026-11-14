@@ -234,6 +234,43 @@ SQLite file, concurrent writers, `PRAGMA integrity_check` clean.
 8. *Image cache in the budget.* See point 1. `/proc/meminfo`'s image-cache line is the
    program's.
 
+**4.10 Store file locks: the client interface linuxd will call** (casd builds it; agreed
+2026-11-14). Today linuxd keeps POSIX record locks (fcntl F_SETLK, F_SETLKW, F_GETLK) in one
+table per linuxd, owned by the Linux pid, and `flock` is accepted and does nothing. With
+casd's locks, every lock on a *store* file goes to casd and linuxd's table keeps only
+private (rootfs) and `/dev/shm` files.
+
+Requests on the store endpoint, on an open handle (the instance's one handle per node,
+`remote::Pin`):
+
+| Request | Words | Reply |
+|---|---|---|
+| `LOCK` | handle, owner, start, end (u64::MAX = to end of file, open-ended as `l_len = 0`), kind (0 read, 1 write, 2 unlock), flags (`WAIT` 1, `TEST` 2) | 0: granted (`TEST`: no conflict). `EAGAIN`: conflict, with kind, start, end of one conflicting lock and `same_client` (1 when it is the caller's own handle, then also its owner). `PENDING` (only with `WAIT`): ticket |
+| `LOCK_POLL` | ticket | 0 granted, `PENDING`, or `ECANCELED` |
+| `LOCK_CANCEL` | ticket | 0 (the waiter left: a signal, a timeout, its exit) |
+| `LOCK_NOTIFY` | cap = a notification, word = bit | 0. casd signals it when any of this client's tickets resolves; linuxd then polls its tickets |
+| `LOCK_RELEASE` | handle, owner | 0. Every lock of `owner` on that handle (POSIX: any close of the file by that process, or its exit) |
+
+- Owners are the client's: casd keys a lock by (handle, owner), so owners never collide
+  across instances. linuxd uses the Linux pid for POSIX locks. For `flock` and OFD locks,
+  which come later, it uses an open file description's id with the top bit set.
+- Within one owner, POSIX rules apply: a new lock replaces, merges with or splits that
+  owner's overlapping ranges, and unlock may split a range. Different owners conflict when
+  their ranges overlap and either is a write lock.
+- All of a handle's locks go when the handle closes, and all of a client's when the client
+  dies. Pending tickets of a dead client are dropped. casd answers `EDEADLK` for a `WAIT`
+  that would close a cycle it can see, or never does (Linux may miss cycles too).
+- A conflict's owner pid goes back to the program only when `same_client`; otherwise
+  `l_pid` is 0, since another program's pid means nothing here.
+
+**Shared writable mappings across instances (4.9.2), on the same interface.** When an
+instance maps a store file `MAP_SHARED` and writable, it first takes a `LOCK` write lock
+at a reserved offset (the last byte, `u64::MAX - 1`, owner = an instance-wide token, no
+`WAIT`). It holds that lock while any of its processes maps the file that way. A second
+instance's attempt conflicts. Its `mmap` then fails with `EBUSY`, and linuxd logs it once
+per program, naming the file. Within one program nothing changes. This needs no extra casd
+request, and it lands with the locks, before S4.4.
+
 ## 5. Numbers to take
 
 - **Reads and writes** (`--bench-io`, every case, casd counters beside): master before
