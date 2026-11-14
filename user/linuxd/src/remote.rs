@@ -287,9 +287,16 @@ pub fn descriptor_path(owner: u64, ino: u64, mounts: &[(String, String)]) -> Opt
     None
 }
 
+/// statfs of the store: (total, free) bytes. Free counts the dead data in sealed segments
+/// too (`store info`'s reclaimable): on Linux a deleted file's space is free at once, and
+/// casd's cleaner gives it back before writes need it (by space pressure). Counted as used,
+/// Frigate saw 2.6 GiB free where 5.6 GiB was, and its storage maintainer, which deletes
+/// recordings when less than about an hour's worth is free, would have deleted early.
 pub fn filesystem_bytes() -> Result<(u64, u64), i64> {
     let info = s().info().map_err(errno)?;
-    Ok((info[4].saturating_mul(info[5]), info[4].saturating_sub(info[3]).saturating_mul(info[5])))
+    let total = info[4].saturating_mul(info[5]);
+    let free = info[4].saturating_sub(info[3]).saturating_mul(info[5]).saturating_add(info[15]);
+    Ok((total, free.min(total)))
 }
 
 fn parent(path: &str) -> &str {
