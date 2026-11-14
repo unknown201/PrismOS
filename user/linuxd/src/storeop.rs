@@ -126,10 +126,14 @@ pub fn may_defer() -> bool {
 /// `Err(E_DEFER)`.
 pub fn defer_write(t: &mut Task, fd: u64, ino: u64, off: u64, data: &[u8], set_pos: bool) -> Result<i64, i64> {
     let kind = t.fd(fd)?.kind.clone();
-    let reserved = (set_pos && off != u64::MAX).then(|| off + data.len() as u64);
-    if let Some(end) = reserved {
-        t.fd_mut(fd)?.pos = end;
-    }
+    // The range is taken from the shared position in one step (not from the position read
+    // earlier in the call): another process of the description may have moved it.
+    let (off, reserved) = if set_pos && off != u64::MAX {
+        let start = t.fd(fd)?.reserve(data.len() as u64);
+        (start, Some(start + data.len() as u64))
+    } else {
+        (off, None)
+    };
     *OPS[me()].lock() = Some(StoreOp::Write { fd, kind, ino, off, data: data.to_vec(), reserved });
     Ok(E_DEFER)
 }
@@ -137,10 +141,12 @@ pub fn defer_write(t: &mut Task, fd: u64, ino: u64, off: u64, data: &[u8], set_p
 /// Leave a read for after the lock: its range is reserved now.
 pub fn defer_read(t: &mut Task, fd: u64, ino: u64, pos: u64, buf: u64, len: usize, set_pos: bool) -> Result<i64, i64> {
     let kind = t.fd(fd)?.kind.clone();
-    let reserved = set_pos.then(|| pos + len as u64);
-    if let Some(end) = reserved {
-        t.fd_mut(fd)?.pos = end;
-    }
+    let (pos, reserved) = if set_pos {
+        let start = t.fd(fd)?.reserve(len as u64);
+        (start, Some(start + len as u64))
+    } else {
+        (pos, None)
+    };
     *OPS[me()].lock() = Some(StoreOp::Read { fd, kind, ino, pos, buf, len, reserved });
     Ok(E_DEFER)
 }
@@ -211,9 +217,9 @@ pub fn run(op: &StoreOp) -> Done {
 fn settle_pos(t: &mut Task, fd: u64, ino: u64, reserved: u64, to: u64) {
     if let Ok(f) = t.fd_mut(fd)
         && matches!(f.kind, FdKind::Remote(i, _) if i == ino)
-        && f.pos == reserved
     {
-        f.pos = to;
+        // Only if nothing moved it since (another descriptor of the description too).
+        let _ = f.move_pos(reserved, to);
     }
 }
 
@@ -233,7 +239,7 @@ pub fn complete(t: &mut Task, op: StoreOp, done: Done) -> Action {
                             if let Ok(f) = t.fd_mut(fd)
                                 && matches!(f.kind, FdKind::Remote(i, _) if i == ino)
                             {
-                                f.pos = size;
+                                f.set_pos(size);
                             }
                         }
                         None => {}

@@ -251,7 +251,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
 
     let mut fds = Vec::new();
     for _ in 0..3 {
-        fds.push(Some(Fd { kind: FdKind::Console, flags: 0, pos: 0 }));
+        fds.push(Some(Fd::new(FdKind::Console, 0, 0)));
     }
     let cwd = vfs.lookup("/").unwrap_or(vfs::ROOT);
     st.tasks[slot] = Some(alloc::sync::Arc::new(TaskCell::new(Task {

@@ -484,8 +484,8 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
                 Some(f) => {
                     w.u64(1);
                     fd_kind(&mut w, &f.kind);
-                    w.u64(f.flags as u64);
-                    w.u64(f.pos);
+                    w.u64(f.flags() as u64);
+                    w.u64(f.pos());
                 }
             }
         }
@@ -718,7 +718,8 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                     }
                     _ => FdKind::TimerFd(r.n()?),
                 };
-                fds.push(Some(Fd { kind, flags: r.u64()? as u32, pos: r.u64()? }));
+                let (flags, pos) = (r.u64()? as u32, r.u64()?);
+                fds.push(Some(Fd::new(kind, flags, pos)));
             }
             let mut socks: Vec<Option<(u8, u64, u64, u32)>> = Vec::new();
             for _ in 0..r.n()? {

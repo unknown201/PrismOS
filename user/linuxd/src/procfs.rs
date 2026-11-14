@@ -125,7 +125,7 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
                     FdKind::Pipe(pipe, _) => alloc::format!("pipe:[{pipe}]"),
                     _ => String::from("anon_inode:[prism]"),
                 };
-                Some((fd, path, alloc::format!("pos:\t{}\nflags:\t{:o}\n", file.pos, file.flags)))
+                Some((fd, path, alloc::format!("pos:\t{}\nflags:\t{:o}\n", file.pos(), file.flags())))
             }).collect() } else { Vec::new() };
             let mut cmdline = t.argv.join("\0");
             cmdline.push('\0');

@@ -925,7 +925,7 @@ fn recvfrom_dgram(t: &mut Task, fd: u64, si: usize, buf: u64, len: u64, flags: u
         }
         Ok(None) => {
             rearm(t, fd, EPOLLIN);
-            if flags & 0x40 != 0 || t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+            if flags & 0x40 != 0 || t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) {
                 Action::Ret(-EAGAIN)
             } else {
                 Action::Park(Wait::Socket { deadline: None })
@@ -1004,7 +1004,7 @@ fn accept(t: &mut Task, _ti: usize, fd: u64, addr: u64, lenp: u64, flags: u64) -
     match res {
         Ok(Some(v)) => Action::Ret(v),
         Ok(None) => {
-            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+            if t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) {
                 Action::Ret(-EAGAIN)
             } else {
                 Action::Park(Wait::Socket { deadline: None })
@@ -1077,7 +1077,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
     match res {
         Ok(Some(v)) => Action::Ret(v),
         Ok(None) => {
-            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+            if t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) {
                 // The handshake's end must show as a fresh writability edge: Go registers
                 // the socket with EPOLLET before connecting and waits for exactly that.
                 rearm(t, fd, EPOLLOUT);
@@ -1087,7 +1087,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
             }
         }
         // A blocking connect woken while still opening waits again.
-        Err(EALREADY) if !t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) => Action::Park(Wait::Socket { deadline: None }),
+        Err(EALREADY) if !t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) => Action::Park(Wait::Socket { deadline: None }),
         Err(EALREADY) => {
             rearm(t, fd, EPOLLOUT);
             Action::Ret(-EALREADY)
@@ -1131,7 +1131,7 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         Ok(Some(n)) => Action::Ret(n),
         Ok(None) => {
             rearm(t, fd, EPOLLIN);
-            if t.fd(fd).map(|f| f.flags & O_NONBLOCK != 0).unwrap_or(true) {
+            if t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) {
                 Action::Ret(-EAGAIN)
             } else {
                 Action::Park(Wait::Socket { deadline: None })
@@ -1166,7 +1166,7 @@ pub fn is_stream(t: &Task, fd: u64) -> bool {
 }
 
 fn pair_nonblocking(t: &Task, fd: u64) -> bool {
-    match t.fd(fd) { Ok(f) => match &f.kind { FdKind::Unix(socket) => socket.nonblocking(), _ => f.flags & O_NONBLOCK != 0 }, Err(_) => true }
+    match t.fd(fd) { Ok(f) => match &f.kind { FdKind::Unix(socket) => socket.nonblocking(), _ => f.flags() & O_NONBLOCK != 0 }, Err(_) => true }
 }
 
 fn unix_read(t: &mut Task, fd: u64, buf: u64, len: u64, flags: u64) -> Action {
@@ -1334,7 +1334,7 @@ fn recvmsg_into(t: &mut Task, fd: u64, msg: u64, flags: u64) -> Result<Option<i6
         let written = crate::local::fds_to_cmsg(t, fds, control, controllen);
         if flags & 0x4000_0000 != 0 {
             for (i, f) in t.fds.iter_mut().enumerate() {
-                if !old.get(i).copied().unwrap_or(false) && let Some(f) = f { f.flags |= O_CLOEXEC; }
+                if !old.get(i).copied().unwrap_or(false) && let Some(f) = f { f.or_flags(O_CLOEXEC); }
             }
         }
         t.mm.write_u64(msg + 40, written)?;

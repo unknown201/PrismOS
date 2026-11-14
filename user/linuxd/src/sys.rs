@@ -242,7 +242,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             for fd in first..=end {
                 if t.fds.get(fd as usize).is_some_and(|f| f.is_some()) {
                     if flags & 4 != 0 {
-                        if let Some(f) = t.fds[fd as usize].as_mut() { f.flags |= O_CLOEXEC; }
+                        if let Some(f) = t.fds[fd as usize].as_mut() { f.or_flags(O_CLOEXEC); }
                     } else {
                         let _ = close(t, fd);
                     }
@@ -391,19 +391,19 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     if flags & MAP_ANONYMOUS == 0 {
         let f = t.fd(fd as u64)?;
         if let FdKind::Shm(object) = &f.kind {
-            if f.flags & O_ACCMODE == O_WRONLY || (flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && f.flags & O_ACCMODE != O_RDWR) { return Err(EACCES); }
+            if f.flags() & O_ACCMODE == O_WRONLY || (flags & MAP_SHARED != 0 && prot & PROT_WRITE != 0 && f.flags() & O_ACCMODE != O_RDWR) { return Err(EACCES); }
             let object = object.clone();
             return object.map(&mut t.mm, if flags & MAP_FIXED != 0 { Some(addr) } else { None }, len, off, prot, flags & MAP_SHARED != 0).map(|v| v as i64);
         }
         if flags & MAP_SHARED != 0 {
             if let FdKind::Remote(ino, _) = f.kind {
-                if f.flags & O_ACCMODE == O_WRONLY || prot & PROT_WRITE != 0 && f.flags & O_ACCMODE != O_RDWR { return Err(EACCES); }
-                let writable = f.flags & O_ACCMODE == O_RDWR;
+                if f.flags() & O_ACCMODE == O_WRONLY || prot & PROT_WRITE != 0 && f.flags() & O_ACCMODE != O_RDWR { return Err(EACCES); }
+                let writable = f.flags() & O_ACCMODE == O_RDWR;
                 return crate::filemap::map(&mut t.mm, ino, writable,
                     if flags & MAP_FIXED != 0 { Some(addr) } else { None }, off, len, prot).map(|v| v as i64);
             }
             if prot & PROT_WRITE != 0 { return Err(ENOSYS); }
-            if f.flags & O_ACCMODE == O_WRONLY { return Err(EACCES); }
+            if f.flags() & O_ACCMODE == O_WRONLY { return Err(EACCES); }
             let node = match f.kind { FdKind::Node(n) if matches!(t.vfs.nodes[n].kind, Kind::File) => n, _ => return Err(ENOSYS) };
             if !off.is_multiple_of(4096) { return Err(EINVAL); }
             let rounded = len.checked_add(4095).ok_or(EINVAL)? & !4095;
@@ -830,8 +830,8 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         Err(e) => return Action::Ret(-e),
     };
     let kind = f.kind.clone();
-    let pos = f.pos;
-    let flags = f.flags;
+    let pos = f.pos();
+    let flags = f.flags();
     if matches!(kind, FdKind::Shm(_)) && flags & O_ACCMODE == O_WRONLY { return Action::Ret(-EBADF); }
     match kind {
         FdKind::Console => {
@@ -927,7 +927,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             match remote::read(ino, pos, out) {
                 Ok(k) => {
                     if let Ok(f) = t.fd_mut(fd) {
-                        f.pos += k as u64;
+                        f.add_pos(k as u64);
                     }
                     Action::Ret(k as i64)
                 }
@@ -957,7 +957,7 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             match fd_node_read(t, &kind, pos, out) {
                 Ok(k) => {
                     if let Ok(f) = t.fd_mut(fd) {
-                        f.pos += k as u64;
+                        f.add_pos(k as u64);
                     }
                     Action::Ret(k as i64)
                 }
@@ -977,9 +977,9 @@ pub fn console_read(con: prism_abi::CapSlot, max: usize) -> Option<Vec<u8>> {
 
 fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     let f = t.fd(fd)?;
-    if matches!(f.kind, FdKind::Shm(_) | FdKind::Remote(..)) && f.flags & O_ACCMODE == O_WRONLY { return Err(EBADF); }
+    if matches!(f.kind, FdKind::Shm(_) | FdKind::Remote(..)) && f.flags() & O_ACCMODE == O_WRONLY { return Err(EBADF); }
     let kind = f.kind.clone();
-    let pos = at.unwrap_or(f.pos);
+    let pos = at.unwrap_or(f.pos());
     if let FdKind::Remote(ino, _) = kind
         && crate::storeop::may_defer()
         && t.mm.check(buf, len)
@@ -992,14 +992,14 @@ fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
         _ => fd_node_read(t, &kind, pos, out)?,
     };
     if at.is_none() {
-        t.fd_mut(fd)?.pos += k as u64;
+        t.fd_mut(fd)?.add_pos(k as u64);
     }
     Ok(k as i64)
 }
 
 fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
     let f = t.fd(fd)?;
-    let (kind, flags, pos) = (f.kind.clone(), f.flags, f.pos);
+    let (kind, flags, pos) = (f.kind.clone(), f.flags(), f.pos());
     match kind {
         FdKind::Console => {
             console_write(t.console, data);
@@ -1008,7 +1008,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
         FdKind::Shm(object) => {
             if flags & O_ACCMODE == O_RDONLY { return Err(EBADF); }
             let (n, end) = object.write(at.unwrap_or(pos), data, flags & O_APPEND != 0)?;
-            if at.is_none() { t.fd_mut(fd)?.pos = end; }
+            if at.is_none() { t.fd_mut(fd)?.set_pos(end); }
             Ok(n as i64)
         }
         FdKind::Node(n) => match &t.vfs.nodes[n].kind {
@@ -1026,7 +1026,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
                 }
                 bytes[p..p + data.len()].copy_from_slice(data);
                 if at.is_none() {
-                    t.fd_mut(fd)?.pos = (p + data.len()) as u64;
+                    t.fd_mut(fd)?.set_pos((p + data.len()) as u64);
                 }
                 Ok(data.len() as i64)
             }
@@ -1051,7 +1051,7 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
             let k = remote::write(ino, off, data)?;
             if at.is_none() {
                 let new_pos = if off == u64::MAX { remote::fstat(ino).map(|s| s.size).unwrap_or(0) } else { off + k as u64 };
-                t.fd_mut(fd)?.pos = new_pos;
+                t.fd_mut(fd)?.set_pos(new_pos);
             }
             Ok(k as i64)
         }
@@ -1076,7 +1076,7 @@ fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
         Ok(f) => f,
         Err(e) => return Action::Ret(-e),
     };
-    let (kind, nonblock) = (f.kind.clone(), f.flags & O_NONBLOCK != 0);
+    let (kind, nonblock) = (f.kind.clone(), f.flags() & O_NONBLOCK != 0);
     let r = match kind {
         FdKind::Unix(_) => match crate::net::write(t, fd, data) {
             Err(EAGAIN) if !crate::unix::nonblocking(t, fd) => return Action::Park(Wait::Socket { deadline: None }),
@@ -1314,9 +1314,13 @@ fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
         && let Ok(f) = t.fd(n)
         && !matches!(f.kind, FdKind::Console)
     {
+        // dup takes the references the object needs; the descriptor then gets an open file
+        // description of its own (position, status flags), as an open does: its
+        // O_NONBLOCK must not change the original's.
         let new = dup(t, n, None, 0)? as u64;
         if let Ok(nf) = t.fd_mut(new) {
-            nf.flags = (nf.flags & !(O_NONBLOCK | O_CLOEXEC)) | (flags & (O_NONBLOCK | O_CLOEXEC));
+            let fl = (nf.flags() & !(O_NONBLOCK | O_CLOEXEC)) | (flags & (O_NONBLOCK | O_CLOEXEC));
+            *nf = Fd::new(nf.kind.clone(), fl, 0);
         }
         return Ok(new as i64);
     }
@@ -1397,17 +1401,21 @@ fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
         && whence == 2
         && crate::storeop::may_defer()
     {
-        let (ino, kind, before) = (*ino, f.kind.clone(), f.pos);
+        let (ino, kind, before) = (*ino, f.kind.clone(), f.pos());
         return Err(crate::storeop::defer_unlocked(move || { let _keep = &kind; remote::fstat(ino).map(|s| s.size) }, move |t, r| answer(r.and_then(|size| {
-            let new = size as i64 + off;
+            // Writes through the description are made after their range is taken (S3):
+            // the store's size can lag behind a position already past it. The end is then
+            // that position (Linux's size never lags its writes), so a seek to the end
+            // never moves into a range another write has taken.
+            let end = if before > size { before } else { size };
+            let new = end as i64 + off;
             if new < 0 {
                 return Err(EINVAL);
             }
             if let Ok(f) = t.fd_mut(fd)
                 && matches!(f.kind, FdKind::Remote(i, _) if i == ino)
-                && f.pos == before
             {
-                f.pos = new as u64;
+                let _ = f.move_pos(before, new as u64);
             }
             Ok(new)
         }))));
@@ -1421,7 +1429,7 @@ fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
         FdKind::RemoteDir(_) => 0,
         _ => return Err(ESPIPE),
     };
-    let cur = f.pos as i64;
+    let cur = f.pos() as i64;
     let new = match whence {
         0 => off,
         1 => cur + off,
@@ -1431,7 +1439,7 @@ fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
     if new < 0 {
         return Err(EINVAL);
     }
-    t.fd_mut(fd)?.pos = new as u64;
+    t.fd_mut(fd)?.set_pos(new as u64);
     Ok(new)
 }
 
@@ -1740,7 +1748,7 @@ fn linkat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64, flags: u64) 
 fn truncate(t: &mut Task, by_fd: bool, what: u64, len: u64) -> R {
     if (len as i64) < 0 { return Err(EINVAL); }
     if by_fd && let FdKind::Shm(object) = &t.fd(what)?.kind {
-        if t.fd(what)?.flags & O_ACCMODE != O_RDWR { return Err(EBADF); }
+        if t.fd(what)?.flags() & O_ACCMODE != O_RDWR { return Err(EBADF); }
         object.resize(len)?;
         return Ok(0);
     }
@@ -1790,7 +1798,7 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     if let FdKind::RemoteDir(p) = &f.kind
         && crate::storeop::may_defer()
     {
-        let (path, before) = (p.clone(), f.pos);
+        let (path, before) = (p.clone(), f.pos());
         return Err(crate::storeop::defer_unlocked(move || remote::readdir(&path).map(|l| (path, l)), move |t, r| answer(r.and_then(|(path, listing)| {
             let mut v = alloc::vec![(String::from("."), DT_DIR, 0x1_0000), (String::from(".."), DT_DIR, 1)];
             for (k, (is_dir, _, name)) in listing.into_iter().enumerate() {
@@ -1799,14 +1807,14 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
             let (written, pos) = write_dirents(t, buf, len, &v, before as usize)?;
             if let Ok(f) = t.fd_mut(fd)
                 && matches!(&f.kind, FdKind::RemoteDir(q) if *q == path)
-                && f.pos == before
+                && f.pos() == before
             {
-                f.pos = pos as u64;
+                f.set_pos(pos as u64);
             }
             Ok(written as i64)
         }))));
     }
-    let pos = f.pos as usize;
+    let pos = f.pos() as usize;
     // "." and ".." first, then the children.
     let entries: Vec<(String, u8, u64)> = match &f.kind {
         FdKind::Dir(dir) => {
@@ -1832,7 +1840,7 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         _ => return Err(ENOTDIR),
     };
     let (written, pos) = write_dirents(t, buf, len, &entries, pos)?;
-    t.fd_mut(fd)?.pos = pos as u64;
+    t.fd_mut(fd)?.set_pos(pos as u64);
     Ok(written as i64)
 }
 
@@ -1898,10 +1906,10 @@ fn record_lock(t: &mut Task, fd: u64, cmd: u64, arg: u64) -> Action {
         let start = i64::from_le_bytes(data[8..16].try_into().unwrap());
         let length = i64::from_le_bytes(data[16..24].try_into().unwrap());
         if !(0..=2).contains(&kind) || (cmd == 5 && kind == 2) { return Err(EINVAL); }
-        if cmd != 5 && ((kind == 0 && f.flags & O_ACCMODE == O_WRONLY) || (kind == 1 && f.flags & O_ACCMODE == O_RDONLY)) { return Err(EBADF); }
+        if cmd != 5 && ((kind == 0 && f.flags() & O_ACCMODE == O_WRONLY) || (kind == 1 && f.flags() & O_ACCMODE == O_RDONLY)) { return Err(EBADF); }
         let base = match whence {
             0 => 0,
-            1 => f.pos,
+            1 => f.pos(),
             2 => match &f.kind {
                 FdKind::Remote(ino, _) => remote::fstat(*ino)?.size,
                 FdKind::Node(n) => t.vfs.nodes[*n].data.len() as u64,
@@ -1942,25 +1950,25 @@ fn fcntl(t: &mut Task, fd: u64, cmd: u32, arg: u64) -> R {
         F_DUPFD_CLOEXEC => {
             dup_min(t, fd, arg, O_CLOEXEC)
         }
-        F_GETFD => Ok((t.fd(fd)?.flags & O_CLOEXEC != 0) as i64),
+        F_GETFD => Ok((t.fd(fd)?.flags() & O_CLOEXEC != 0) as i64),
         F_SETFD => {
             let f = t.fd_mut(fd)?;
             if arg as u32 & FD_CLOEXEC != 0 {
-                f.flags |= O_CLOEXEC;
+                f.or_flags(O_CLOEXEC);
             } else {
-                f.flags &= !O_CLOEXEC;
+                f.and_flags(!O_CLOEXEC);
             }
             Ok(0)
         }
         F_GETFL => {
             let f = t.fd(fd)?;
-            let fl = if let FdKind::Unix(socket) = &f.kind { (f.flags & !O_NONBLOCK) | if socket.nonblocking() { O_NONBLOCK } else { 0 } } else { f.flags };
+            let fl = if let FdKind::Unix(socket) = &f.kind { (f.flags() & !O_NONBLOCK) | if socket.nonblocking() { O_NONBLOCK } else { 0 } } else { f.flags() };
             Ok((fl & !O_CLOEXEC) as i64)
         }
         F_SETFL => {
             if let FdKind::Unix(socket) = &t.fd(fd)?.kind { socket.set_nonblocking(arg as u32 & O_NONBLOCK != 0); }
             let f = t.fd_mut(fd)?;
-            f.flags = (f.flags & (O_ACCMODE | O_CLOEXEC)) | (arg as u32 & (O_NONBLOCK | O_APPEND));
+            f.set_flags((f.flags() & (O_ACCMODE | O_CLOEXEC)) | (arg as u32 & (O_NONBLOCK | O_APPEND)));
             Ok(0)
         }
         _ => Ok(0),
@@ -1979,7 +1987,10 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
         if n >= 1024 { return Err(EBADF); }
         if n == fd { return Ok(n as i64); }
     }
-    let (kind, fl) = (f.kind.clone(), f.flags & !O_CLOEXEC);
+    // The new descriptor shares the open file description (position, status flags), as on
+    // Linux; close-on-exec is its own (dup: off; F_DUPFD_CLOEXEC, dup3(O_CLOEXEC): on).
+    let new = f.dup(flags & O_CLOEXEC != 0);
+    let kind = new.kind.clone();
     match kind {
         FdKind::Socket(s) => crate::net::socket_dup(t, s),
         FdKind::Local(p, e) => crate::local::retain(p, e),
@@ -1988,7 +1999,7 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
         _ => {}
     }
     match to {
-        None => Ok(t.alloc_fd(kind, fl | flags)? as i64),
+        None => Ok(t.place_fd(new)? as i64),
         Some(n) => {
             if n == fd {
                 return Ok(n as i64);
@@ -2000,7 +2011,7 @@ fn dup(t: &mut Task, fd: u64, to: Option<u64>, flags: u32) -> R {
                 t.fds.push(None);
             }
             let _ = close(t, n);
-            t.fds[n as usize] = Some(Fd { kind, flags: fl | flags, pos: 0 });
+            t.fds[n as usize] = Some(new);
             Ok(n as i64)
         }
     }
@@ -2050,18 +2061,18 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
             let on = u32::from_le_bytes(t.mm.slice(arg, 4)?.try_into().unwrap()) != 0;
             let f = t.fd_mut(fd)?;
             if on {
-                f.flags |= O_NONBLOCK;
+                f.or_flags(O_NONBLOCK);
             } else {
-                f.flags &= !O_NONBLOCK;
+                f.and_flags(!O_NONBLOCK);
             }
             Ok(0)
         }
         (_, FIOCLEX) | (_, FIONCLEX) => {
             let f = t.fd_mut(fd)?;
             if req == FIOCLEX {
-                f.flags |= O_CLOEXEC;
+                f.or_flags(O_CLOEXEC);
             } else {
-                f.flags &= !O_CLOEXEC;
+                f.and_flags(!O_CLOEXEC);
             }
             Ok(0)
         }
@@ -2088,14 +2099,14 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let (out_fd, in_fd, off_ptr, count) = (a[0], a[1], a[2], a[3]);
     let off = if off_ptr != 0 { Some(t.mm.read_u64(off_ptr)?) } else { None };
     let f = t.fd(in_fd)?;
-    let pos = off.unwrap_or(f.pos);
+    let pos = off.unwrap_or(f.pos());
     if let (FdKind::Remote(ino, _), Ok(FdKind::Socket(_))) = (&f.kind, t.fd(out_fd).map(|o| &o.kind)) {
         let ino = *ino;
         let written = crate::net::sendfile_store(t, out_fd, ino, pos, count)?;
         if off_ptr != 0 {
             t.mm.write_u64(off_ptr, pos + written as u64)?;
         } else {
-            t.fd_mut(in_fd)?.pos = pos + written as u64;
+            t.fd_mut(in_fd)?.set_pos(pos + written as u64);
         }
         return Ok(written);
     }
@@ -2118,7 +2129,7 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     if off_ptr != 0 {
         t.mm.write_u64(off_ptr, pos + written as u64)?;
     } else {
-        t.fd_mut(in_fd)?.pos = pos + written as u64;
+        t.fd_mut(in_fd)?.set_pos(pos + written as u64);
     }
     Ok(written)
 }

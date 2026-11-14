@@ -754,18 +754,42 @@ static int storeraces(int seconds) {
     }
     int st = 0;
     waitpid(writer_child, &st, 0);
-    /* On Linux the position belongs to the open file description, shared across fork, and
-     * every byte lands. linuxd copies the position into a forked child's descriptor (a
-     * known gap, as O_NONBLOCK per description): reported, not failed on, until open file
-     * descriptions are shared. */
+    /* The position belongs to the open file description, shared across fork: every byte
+     * lands. */
     struct stat s;
     long shared_size = fstat(shared, &s) == 0 ? (long)s.st_size : -1;
+    if (shared_size != mine + 200) {
+        char why[96];
+        snprintf(why, sizeof why, "%ld of %ld bytes written through one description landed", shared_size, mine + 200);
+        sr_fail(why, 0);
+    }
+    /* dup shares the position and the status flags; close-on-exec is each descriptor's. */
+    int d2 = dup(shared);
+    if (d2 < 0 || lseek(shared, 5, SEEK_SET) != 5 || lseek(d2, 0, SEEK_CUR) != 5)
+        sr_fail("a dup'd descriptor does not share the position", errno);
+    if (d2 >= 0) {
+        fcntl(shared, F_SETFL, fcntl(shared, F_GETFL) | O_NONBLOCK);
+        if (!(fcntl(d2, F_GETFL) & O_NONBLOCK))
+            sr_fail("O_NONBLOCK set through one descriptor is not the other's", 0);
+        fcntl(d2, F_SETFD, FD_CLOEXEC);
+        if (fcntl(shared, F_GETFD) & FD_CLOEXEC)
+            sr_fail("close-on-exec set on a dup reached the original", 0);
+        close(d2);
+    }
     close(shared);
 
-    /* A process killed while its stats are in flight. */
+    /* A process killed while its stats, or its writes, are in flight (the call's result is
+     * dropped with the task, nothing of it touched after). */
     for (int i = 0; i < 10; i++) {
         pid_t k = fork();
         if (k == 0) {
+            if (i % 2) {
+                static char wbuf[1 << 20];
+                int wf = open("/data/race-w", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+                for (;;)
+                    if (write(wf, wbuf, sizeof wbuf) < 0)
+                        lseek(wf, 0, SEEK_SET);
+            }
             struct stat ks;
             for (;;)
                 stat("/data/race-r1", &ks);
@@ -786,7 +810,7 @@ static int storeraces(int seconds) {
     pthread_join(reopener, 0);
     pthread_join(unlinker, 0);
     pthread_join(renamer, 0);
-    printf("stress-linux: storeraces %s (%ld fstats, %ld opens, %ld stats racing; lseek+write %ld here and 200 in a child: %ld of %ld bytes landed, shared positions being a known gap; 10 kills mid-stat%s%s)\n",
+    printf("stress-linux: storeraces %s (%ld fstats, %ld opens, %ld stats racing; lseek+write %ld here and 200 in a child: %ld of %ld bytes landed; dup sharing; 10 kills mid-stat or mid-write%s%s)\n",
            sr_bad ? "FAILED" : "OK", fstats, opens, stats, mine, shared_size, mine + 200, sr_bad ? "; " : "", sr_bad ? sr_what : "");
     return sr_bad;
 }

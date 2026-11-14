@@ -757,7 +757,7 @@ fn exec_with(t: &mut Task, ti: usize, regs: &mut Regs, path: String, argv: Vec<S
     }
     t.exe = image;
     for fd in 0..t.fds.len() {
-        if t.fds[fd].as_ref().is_some_and(|f| f.flags & O_CLOEXEC != 0) {
+        if t.fds[fd].as_ref().is_some_and(|f| f.flags() & O_CLOEXEC != 0) {
             let _ = sys::close(t, fd as u64);
         }
     }

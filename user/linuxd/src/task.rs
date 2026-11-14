@@ -115,11 +115,88 @@ pub enum Action {
     Park(Wait),
 }
 
+/// What an open made, shared by every descriptor dup'd, inherited (fork) or passed
+/// (SCM_RIGHTS) from it, as Linux's open file description: the position and the status
+/// flags (access mode, O_APPEND, O_NONBLOCK). Close-on-exec is the descriptor's own.
+/// (docs/proposals/2026-11-13-linuxd-waiting-core.md 5.4: a parent and child writing one
+/// file through a copied position overwrote each other.)
+pub struct OpenFile {
+    pos: core::sync::atomic::AtomicU64,
+    flags: core::sync::atomic::AtomicU32,
+}
+
+/// A descriptor: the open file description it names, and its own close-on-exec flag.
+/// Cloning it (fork, dup) shares the description.
 #[derive(Clone)]
 pub struct Fd {
     pub kind: FdKind,
-    pub flags: u32,
-    pub pos: u64,
+    cloexec: bool,
+    desc: Arc<OpenFile>,
+}
+
+impl Fd {
+    /// A new open file description (open, socket, pipe ...) with `flags` (O_CLOEXEC goes to
+    /// the descriptor).
+    pub fn new(kind: FdKind, flags: u32, pos: u64) -> Fd {
+        use core::sync::atomic::{AtomicU32, AtomicU64};
+        Fd { kind, cloexec: flags & crate::linux::O_CLOEXEC != 0, desc: Arc::new(OpenFile { pos: AtomicU64::new(pos), flags: AtomicU32::new(flags & !crate::linux::O_CLOEXEC) }) }
+    }
+
+    /// Another descriptor of the same open file description (dup, F_DUPFD): close-on-exec
+    /// its own.
+    pub fn dup(&self, cloexec: bool) -> Fd {
+        Fd { kind: self.kind.clone(), cloexec, desc: self.desc.clone() }
+    }
+
+    pub fn pos(&self) -> u64 {
+        self.desc.pos.load(core::sync::atomic::Ordering::Acquire)
+    }
+
+    pub fn set_pos(&self, pos: u64) {
+        self.desc.pos.store(pos, core::sync::atomic::Ordering::Release);
+    }
+
+    /// Move the position from `from` to `to` if nothing moved it meanwhile.
+    pub fn move_pos(&self, from: u64, to: u64) -> bool {
+        self.desc.pos.compare_exchange(from, to, core::sync::atomic::Ordering::AcqRel, core::sync::atomic::Ordering::Acquire).is_ok()
+    }
+
+    /// The description's status flags, with O_CLOEXEC when this descriptor has it.
+    pub fn flags(&self) -> u32 {
+        self.desc.flags.load(core::sync::atomic::Ordering::Acquire) | if self.cloexec { crate::linux::O_CLOEXEC } else { 0 }
+    }
+
+    /// Status flags go to the description (every descriptor of it sees them), O_CLOEXEC to
+    /// this descriptor.
+    pub fn set_flags(&mut self, flags: u32) {
+        self.cloexec = flags & crate::linux::O_CLOEXEC != 0;
+        self.desc.flags.store(flags & !crate::linux::O_CLOEXEC, core::sync::atomic::Ordering::Release);
+    }
+
+    pub fn set_cloexec(&mut self, on: bool) {
+        self.cloexec = on;
+    }
+
+    pub fn or_flags(&mut self, flags: u32) {
+        let f = self.flags() | flags;
+        self.set_flags(f);
+    }
+
+    pub fn and_flags(&mut self, mask: u32) {
+        let f = self.flags() & mask;
+        self.set_flags(f);
+    }
+
+    /// Take `n` bytes at the position and move it past them, in one step: two processes
+    /// sharing the description (fork, dup) get ranges of their own, as Linux's position
+    /// lock gives them. Returns where the range starts.
+    pub fn reserve(&self, n: u64) -> u64 {
+        self.desc.pos.fetch_add(n, core::sync::atomic::Ordering::AcqRel)
+    }
+
+    pub fn add_pos(&self, n: u64) {
+        self.desc.pos.fetch_add(n, core::sync::atomic::Ordering::AcqRel);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -259,6 +336,12 @@ pub struct Vfork {
 
 impl Task {
     pub fn alloc_fd(&mut self, kind: FdKind, flags: u32) -> Result<usize, i64> {
+        self.place_fd(Fd::new(kind, flags, 0))
+    }
+
+    /// The lowest free descriptor number for `fd` (a new open file description, or one
+    /// shared by dup).
+    pub fn place_fd(&mut self, fd: Fd) -> Result<usize, i64> {
         let i = match self.fds.iter().position(|f| f.is_none()) {
             Some(i) => i,
             None => {
@@ -269,7 +352,7 @@ impl Task {
                 self.fds.len() - 1
             }
         };
-        self.fds[i] = Some(Fd { kind, flags, pos: 0 });
+        self.fds[i] = Some(fd);
         Ok(i)
     }
 
