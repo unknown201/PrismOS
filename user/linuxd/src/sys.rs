@@ -1213,8 +1213,33 @@ fn open_remote(t: &mut Task, rel: &str, flags: u32) -> R {
     Ok(fd as i64)
 }
 
+/// The descriptor a path names on Linux by way of /proc: `/dev/stdin`, `/dev/stdout`,
+/// `/dev/stderr`, `/dev/fd/N`, `/proc/self/fd/N`.
+fn fd_path(path: &str) -> Option<u64> {
+    match path {
+        "/dev/stdin" => Some(0),
+        "/dev/stdout" => Some(1),
+        "/dev/stderr" => Some(2),
+        _ => path.strip_prefix("/dev/fd/").or_else(|| path.strip_prefix("/proc/self/fd/")).and_then(|n| n.parse().ok()),
+    }
+}
+
 fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
+    // Opening a descriptor by its /proc name opens what it refers to: FFmpeg reading
+    // `-i /dev/stdin` fed by a pipe got the console device instead, whose read answers
+    // EAGAIN for ever (Frigate's ffmpeg retried it every few ms and never saw a frame).
+    // The new descriptor takes this open's O_NONBLOCK and O_CLOEXEC, as a reopen does.
+    if let Some(n) = fd_path(&path)
+        && let Ok(f) = t.fd(n)
+        && !matches!(f.kind, FdKind::Console)
+    {
+        let new = dup(t, n, None, 0)? as u64;
+        if let Ok(nf) = t.fd_mut(new) {
+            nf.flags = (nf.flags & !(O_NONBLOCK | O_CLOEXEC)) | (flags & (O_NONBLOCK | O_CLOEXEC));
+        }
+        return Ok(new as i64);
+    }
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
         if flags & O_DIRECTORY != 0 { return Err(ENOTDIR); }

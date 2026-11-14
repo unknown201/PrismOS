@@ -57,4 +57,29 @@ os.write(wait_w, b'Q')
 assert os.waitpid(child, 0)[1] == 0
 assert child not in pids()
 assert not os.path.exists('/proc/%d/stat' % child)
+
+# /dev/stdin, /dev/fd/N and /proc/self/fd/N open what the descriptor refers to (FFmpeg
+# reads `-i /dev/stdin` from the pipe Frigate feeds; it got the console, EAGAIN for ever).
+import time
+r, w = os.pipe()
+child = os.fork()
+if child == 0:
+    os.dup2(r, 0)
+    os.close(r)
+    os.close(w)
+    got = b''
+    with open('/dev/stdin', 'rb', buffering=0) as stdin:
+        got += stdin.read(5)
+    fd = os.open('/proc/self/fd/0', os.O_RDONLY)
+    got += os.read(fd, 5)
+    os.close(fd)
+    fd = os.open('/dev/fd/0', os.O_RDONLY)
+    got += os.read(fd, 5)
+    os._exit(0 if got == b'hello' + b'world' + b'again' else 3)
+os.close(r)
+for chunk in (b'hello', b'world', b'again'):
+    os.write(w, chunk)
+    time.sleep(0.2)
+os.close(w)
+assert os.waitpid(child, 0)[1] == 0, '/dev/stdin did not read the pipe'
 print('python-probe: process discovery, fork lifetime and proc links OK', flush=True)
