@@ -707,3 +707,33 @@ MAC 02:75:ff:93:25:87 and 10.20.25.169) and `cameras` (VLAN 5, tagged; MAC
 use network:cameras to svc:frigate-live-check` (and `svc:frigate`). The Amcrests (garage,
 door, deck) connect over `cameras`; the Reolinks, MQTT, DNS and port 5000 stay on `lan`
 (`net` lists every connection with its peer, 8c87f3f).
+
+## The store under recording load (2026-11-13, night)
+
+S3 deferred fsync answered 4095 instead of being parked (403ab21): SQLite failed with
+SQLITE_IOERR_FSYNC once in each of soaks 74 and 75. A read-only check run as the workload
+(`run frigate-live-check -B /db-check.py` with Frigate stopped; `db-check.py` opens the
+database with `mode=ro`) found it intact: quick_check and integrity_check ok, 40 recordings,
+12 previews. (`run <workload> <args>` also sets the workload's desired arguments: put them
+back with `run frigate-live-check -B /app-probe.py live`.) The C stress case `storecalls`
+now checks every deferred store call's result and errno; it also found a write-only
+descriptor's read returning the file and fsync of a pipe answering 0 (1980f4c).
+
+casd times every request by phase and prints any over a second (fd17890), and
+`prism-casfs/tests/recording.rs` runs Frigate's recording pattern on an in-memory pool:
+there the worst request is 15 ms, so the store's logic is not slow. On piper the time went
+to the device and to the cleaner: blkd keeps one request in flight (2.5-13 MB/s writes,
+about 40 ms per metadata write, at times 2 s per small write on the host's side), and the
+segment cleaner, run on every tick with nothing dirty, moved 12-16 MB in 1-2 s tick after
+tick while every request waited behind it (casd has one thread). It now runs while clients
+are quiet, 2 MiB at a time (05c1474), and by space pressure while busy (cdb8867: 2-16 MiB a
+tick below a quarter free, and a free segment made from dead data before a write when none
+is left): an NVR never leaves casd quiet, and deleted recordings leave segments part-live
+(shared with clips and the database) that only the cleaner gives back. `recording_never_fills`
+writes six times a small pool's capacity with no idle gaps: with the pressure path it never
+runs out, without it writes fail with NoSpace. Soak 77: slow store requests fell from 64 in
+5 minutes to 21 in 25, the pool grew from 2.2 to 4.4 GiB (about 1.4 MB/s for five cameras),
+and the Reolink recording restarts that remain are reader throughput (porch's buffer full for
+3-15 s while ffmpeg read flat out), not the store. `store info` prints the reclaimable dead
+data (2bdef15). Write-behind for recordings and several requests in flight in blkd are the
+performance items that would hide the device's latency from writers.
