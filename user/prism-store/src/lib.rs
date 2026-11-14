@@ -645,9 +645,9 @@ impl Store {
         self.call(ipc::Message::new(s::VERIFY).word(id)).map(|_| ())
     }
 
-    pub fn info(&self) -> R<[u64; 15]> {
+    pub fn info(&self) -> R<[u64; 16]> {
         let r = self.call(ipc::Message::new(s::INFO))?;
-        let mut w = [0u64; 15];
+        let mut w = [0u64; 16];
         for (i, x) in w.iter_mut().enumerate() {
             *x = r.word(i);
         }

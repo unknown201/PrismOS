@@ -271,6 +271,7 @@ fn info(o: &mut Out) -> Result<(), String> {
     let _ = write!(o, "metadata {} of {} pages ({} of {})\r\n", i[1], i[2], size(i[1] * 4096), size(i[2] * 4096));
     let _ = write!(o, "commits  explicit {} sync {} quiet {} pressure {} age {}; intent-log writes {} (since casd started)\r\n", i[6], i[7], i[8], i[9], i[10], i[11]);
     let _ = write!(o, "cleaner  {} segment(s) emptied, {} moved; chunks are {}\r\n", i[12], size(i[13]), if i[14] == 1 { "encrypted at rest" } else { "not encrypted" });
+    let _ = write!(o, "reclaim  {} of dead data in sealed segments (the cleaner gives it back)\r\n", size(i[15]));
     Ok(())
 }
 

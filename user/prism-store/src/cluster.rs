@@ -249,7 +249,7 @@ impl Cluster {
         self.local.mkdir(path)
     }
 
-    pub fn info(&self) -> R<[u64; 15]> {
+    pub fn info(&self) -> R<[u64; 16]> {
         self.local.info()
     }
 
