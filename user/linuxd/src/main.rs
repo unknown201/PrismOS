@@ -70,7 +70,19 @@ pub fn kick() {
     wake::kick_all();
 }
 
+/// When this linuxd started (an instance's start-up is reported with its program's start).
+static STARTED_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// An instance's own cost when its program starts or turns busy: threads and pages mapped
+/// in linuxd itself (stacks, heap, image), not in the program's processes.
+fn report_instance(what: &str) {
+    if let Ok((threads, pages)) = thread::process_info(slots::SELF_PROCESS) {
+        dprintln!("linuxd: instance: {what}: {threads} threads, {} KiB of its own, {} ms after start", pages * 4, sys::now_us().saturating_sub(STARTED_US.load(Ordering::Relaxed)) / 1000);
+    }
+}
+
 fn main(_arg: u64) {
+    STARTED_US.store(sys::now_us(), Ordering::Relaxed);
     let info = prism_abi::ProgramInfo::current();
     let args = core::str::from_utf8(&info.args[..info.args_len as usize]).unwrap_or("");
     if args.split_whitespace().next() == Some(proto::INSTANCE_ARG) {
@@ -199,6 +211,7 @@ fn grow_serving() {
         attach_supervisors(*p);
     }
     dprintln!("linuxd: instance: busy, serving on {cpus} CPUs ({} processes)", processes.len());
+    report_instance("serving on every CPU");
 }
 
 /// CPUs that get a supervisor endpoint of their own.
@@ -1326,6 +1339,9 @@ fn serve(ep: CapSlot) -> ! {
             proto::EXEC => match exec(&msg) {
                 Ok(pid) => {
                     state::STARTED.store(true, Ordering::Release);
+                    if state::instance() {
+                        report_instance("program started");
+                    }
                     ipc::Message::new(0).word(pid as u64)
                 }
                 Err(e) => {
