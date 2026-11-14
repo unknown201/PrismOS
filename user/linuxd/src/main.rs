@@ -613,10 +613,16 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         // The view is built from the table, not written to it (only the viewer's own /proc,
         // under its lock): a shared hold. Under the write lock, each open under /proc (ffmpeg
         // and psutil open many) stood every other Linux syscall behind a 0.4-1.4 s rebuild.
-        let st = read_state();
-        if let Some(slot) = st.slot_of(kpid) {
+        // The table is held only to take the cells; the walk runs with it let go.
+        let (cells, viewer) = {
+            let st = read_state();
+            let viewer = st.slot_of(kpid).and_then(|slot| st.at(slot));
+            let cells: Vec<alloc::sync::Arc<TaskCell>> = st.tasks.iter().flatten().cloned().collect();
+            (cells, viewer)
+        };
+        if let Some(viewer) = viewer {
             let started = sys::now_us();
-            procfs::refresh(&st, slot, fds, scope);
+            procfs::refresh(&cells, &viewer, fds, scope);
             state::note_refresh(sys::now_us() - started);
         }
     }
