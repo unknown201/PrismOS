@@ -418,6 +418,46 @@ software that is recompiled against PrismOS. No fork; `posix_spawn` only.
 
 The primary compatibility path, built in Milestone 4 (nginx). **Implemented 2026-10-31.**
 
+**Isolation model: one `linuxd` per Linux program (decided 2026-11-12; not built yet).**
+A Linux program must have the same boundary as a native one: its own service account, its
+own capabilities and nothing ambient. The supervisor is therefore part of the program, not a
+machine service. `procd` starts one `linuxd` instance for each Linux program it runs (a
+workload, or a program a person starts), as the parent of that program's `FOREIGN_ABI`
+processes, and that instance supervises that program and its `fork`/`clone` descendants and
+nothing else. Each Linux program so has a Linux "kernel" of its own, and the PrismCore
+kernel, not `linuxd`'s bookkeeping, keeps two Linux programs apart. The rules:
+
+- **Identity.** The instance runs as the program's principal (`svc:nginx`, `svc:frigate`, or
+  the person who started it). `procd` mints its store, fabric, network, share and GPU-buffer
+  capabilities with that badge and without `DERIVE`, exactly as for a native program
+  (Section 5.9). No instance holds an unbadged store or fabric capability, netd's substrate
+  endpoint or gpud's privileged endpoint, and there is no `act_as`: an instance has one
+  identity for its whole life. A singleton always runs as its own service principal, however
+  it was started (`run <name> @node` included).
+- **Policy.** `procd` checks `use service:net`, `use service:store`, `use service:share` and
+  `use service:gpu-buffer` for a Linux program as it does for a native one, and grants a
+  network endpoint only when the manifest declares a network or `net`.
+- **Budgets.** The instance and every frame it maps into its processes are charged to the
+  principal's `MemoryPool`; the principal's process limit counts its Linux processes and
+  threads. One program cannot take memory or task slots from another.
+- **Namespaces.** Pids, process groups, sessions, `/proc`, `/dev/shm`, Unix sockets, file
+  locks and pipes are per instance. A signal can only name a process of the same program.
+  Two Linux programs talk over the network (the internal network, Section 5.7) or the store,
+  never through a shared supervisor.
+- **Network.** A Linux workload may hold an internal interface for the connections it
+  accepts (`accept = ["gate"]`) and a LAN interface for the connections it makes (Frigate's
+  cameras); a web interface is reached through the gate, not on the LAN.
+- **Supervision.** `procd` tracks the instance as the program's process: `ps`, `kill`,
+  `stop`, exit tracking and migration address the instance, which reports and carries its
+  own tree. An instance that dies takes its Linux processes with it and is restarted by the
+  workload leader like any other workload.
+
+Until this is built, the text below describes the first implementation: one `linuxd` service
+per node supervising every Linux program, acting for each through capabilities it mints
+itself. Its gaps against these rules are listed in Section 5.5. New Linux-personality work
+is written for the per-program model (no new node-wide tables, no new use of `linuxd`'s
+machine capabilities). ADR-018.
+
 - A `Process` created with `ProcFlags::FOREIGN_ABI` never has its `syscall` instructions
   interpreted. The kernel copies the thread's registers (rax, the six argument registers,
   rip, rsp, rbp, rbx, r12 to r15, fs base, and rcx/r11 for signal frames) into the thread's
@@ -855,6 +895,19 @@ The milestone path does not yet implement signing or deduplication. The ramdisk 
   936-byte IPC chunks (the bulk shared-frame path is still the open item from 3a),
   wall-clock time starts at a fixed 2026-10-31 epoch (no RTC), `EPOLLET` is emulated, and
   foreign processes are pinned to the node that started them (`movable = false`).
+- **Linux isolation gaps (found 2026-11-12, closed by the per-program `linuxd` of Section
+  4.2 and ADR-018).** One `linuxd` per node supervises every Linux program, so: `kill`,
+  `tgkill` and the process-group calls name any Linux process on the node, whoever owns it
+  (`user/linuxd/src/process.rs`); `linuxd` holds the store and fabric endpoints with
+  `DERIVE`, netd's substrate endpoint and gpud's privileged endpoint, and picks whom it acts
+  for with a per-thread `act_as` (`user/linuxd/src/remote.rs`); Linux processes are charged
+  to the machine's memory pool and share 64 task slots; every Linux program gets a network
+  endpoint and a store view without a `use service:` check; a singleton started with
+  `@node` runs as whoever typed it, not as its service principal; a Linux workload cannot
+  hold an internal and a LAN interface, so Frigate's unauthenticated port is on the LAN;
+  `sharefsd` checks no badge and takes credentials from the manifest. Shared memory, Unix
+  sockets and `/proc` are already scoped by principal, and the store decides by the owner's
+  badge.
 - `pkgd` creates a fresh notification per fetch. With one shared notification the first
   fetch after boot timed out while sending on both VMs; the per-fetch notification removed
   the symptom, but the root cause (a stale or early timer bit) was not pinned down.
@@ -1499,6 +1552,7 @@ near-term milestones.
 | **3e** | CasFS: the store as the one storage interface | `prism-casfs` (pool format), `casd` on `prism-meta` + `prism-data`, the `store` protocol and command; packages, programs, firmware, models and Linux files as tagged nodes; `linuxd` mounts by alias prefix or tag query. Section 5.7, proposal `docs/proposals/2026-11-01-casfs.md`. | **Done** 2026-11-01 (C1-C3): 24 host tests including a power-cut test; on QEMU the ramdisk seeds 94 tagged nodes, `procd` runs `program:<name> installed`, nginx serves `/www` and lists models through `/www/models=?model`, webd uploads round-trip, all nodes verify across a reboot; on VM 126 the 1.1 GiB model stores in 60 s and loads in 4.2 s (C2) |
 | **4e** | Threads and processes | `clone` threads with TLS and tid words, `fork` by copying the address space into a second `FOREIGN_ABI` process, `execve`, `wait4`, `kill`, `socketpair` with `SCM_RIGHTS`; nginx in `master_process on` mode with forked workers; `ps` counts a program's children; `kill` ends the tree. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` (4 pthreads with a mutex, fork + wait status, `execve` of `/proc/self/exe`, `kill` of a child, `ECHILD`) passes; `run nginx` starts a master and two workers (`nginx (+2 children)`, 3 threads in `ps`), serves 200/404 over the LAN, and `kill` of the master ends all three |
 | **4f** | Signals, pipes, timers, process groups | Signal frames and the SSE-saving trampoline, per-thread masks, `sigsuspend`/`sigtimedwait`/`sigaltstack`, `SA_RESTART`, faults as signals, `alarm`/`setitimer`/`timerfd`, `pipe2`, `setpgid`/`setsid` and group-directed `kill`/`wait4`; kernel `ForeignInterrupt` and per-thread FPU state. | **Done** 2026-10-31 on QEMU and both VMs: `run fork-linux` passes its 16 checks (SIGCHLD, `alarm` interrupting a read, `SA_RESTART`, an alternate stack, a signal landing in a spinning thread with its floating-point sum intact, sigsuspend, sigtimedwait, a caught `SIGSEGV`, pipes, `SIGPIPE`, process groups, timerfd); `run busybox` runs a shell script with pipelines, `$(...)`, a background job, `trap` and `kill`; `run nginx -s reload` replaces the workers and `run nginx -s quit` ends master and workers while the page keeps being served in between |
+| **4g** | One `linuxd` per Linux program | Section 4.2 *Isolation model*, ADR-018: owner-scoped signals and service principals on every start path; per-owner capabilities and pools passed by `procd`, no `DERIVE` or substrate authority in `linuxd`; an instance per program spawned by `procd`; internal plus LAN interfaces for Linux workloads. Acceptance: two Linux workloads of different principals cannot signal each other, see each other's pids or exhaust each other's memory; a workload over its budget fails alone; killing one instance leaves the other serving; Frigate's interface answers only through the gate. | Planned (decided 2026-11-12); takes precedence over further Linux workload ports |
 | **5a** | CAS and manifests | `casd`, BLAKE3 digests, signed `manifest.toml`, flattened dependency rule, `wasmd` with `wasmi`. | Planned |
 | **5b** | MicroVMs | `VCpu` objects, `vmmd`, virtio device models, stock Linux guest (for workloads that need a Linux kernel; not the GPU path). | Planned |
 | **5d-0** | GPU discovery (`gpud`) | PCI discovery, BAR0 as device memory, GFW boot wait, `BOOT_0`/chipset, VRAM size, VBIOS image chain and BIT table, `gpu` shell command. Section 4.3. | **Done** 2026-10-31 on the RTX 2060 (moved from the docker VM to VM 126): `gpu` reports TU106, BOOT_0 0x166000a1, GFW boot done, 6144 MiB of VRAM, BARs at 0x81000000/0x7000000000/0x7010000000, VBIOS 90.06.2E.40.1F; `gpu bios` lists PC-AT, EFI, two FWSEC and the NBSI image (319 KB) and 17 BIT tokens with the falcon data pointer; nodes without a card answer every `gpu` command with the reason |
@@ -1720,6 +1774,37 @@ masks, frames, `sigreturn`, restarts, the SSE-saving trampoline page) is persona
 Building those frames exposed that the kernel never saved the FPU state across context
 switches; it now does (`fxsave64`/`fxrstor64` per thread), which every multi-threaded
 program needed anyway.
+
+### ADR-018: One `linuxd` instance per Linux program
+
+**Context.** ADR-017 made `linuxd` one service per node. It then supervises programs of
+different service principals (nginx, Frigate) and of different people in one address space,
+with machine-wide store, fabric and network authority and a memory mirror of all of them.
+The 2026-11-12 review found that this leaves Linux programs with a weaker boundary than
+native ones: signals cross owners, budgets do not apply, and one supervisor bug reaches
+every Linux program and the machine's own records.
+
+**Decision.** The supervisor belongs to the program. `procd` starts a `linuxd` instance per
+Linux program, as that program's principal, holding only capabilities badged for it and
+drawing on its memory pool; the instance is the parent and supervisor of the program's
+`FOREIGN_ABI` processes and of nothing else (Section 4.2, *Isolation model*). The kernel
+mechanism of ADR-017 is unchanged: a supervisor endpoint per process already exists.
+
+**Consequences.** The kernel enforces the boundary between two Linux programs; a
+compromised `linuxd` is a compromised program, not a compromised node. Cross-owner signals,
+shared task slots and the `act_as` identity switch disappear by construction. Each program
+costs one more process and its private data (the `linuxd` text can be shared read-only
+frames later); `procd`, `ps`, `kill` and migration address many instances; two Linux
+programs can no longer share a Unix socket or shared memory, and use the internal network
+instead. A real Linux kernel per program remains the MicroVM tier (Section 4.3), for
+programs that need one.
+
+**Order of work.** (1) Owner checks on signals and process-group calls in today's `linuxd`,
+and singletons always as their service principal. (2) `procd` mints the owner's store,
+fabric and share capabilities and passes them and the owner's pool in `EXEC`; `linuxd`
+keeps them per task, loses `DERIVE` and the substrate endpoint, and `act_as` goes. (3)
+`procd` spawns an instance per program and the node-wide `linuxd` service is removed from
+`init`. (4) Dual-homed Linux workloads, and Frigate behind the gate.
 
 ### ADR-016: Manifest-driven placement with fixed, hint and auto modes
 **Context.** Placement must be hintable or fixed per application, and every decision must
