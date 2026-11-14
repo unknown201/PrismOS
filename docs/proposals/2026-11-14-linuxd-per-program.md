@@ -280,3 +280,21 @@ request, and it lands with the locks, before S4.4.
 - **Start-up**: `run` to first syscall, per program, both modes.
 - **Memory**: an idle instance's frames (`top`), and free frames with the Frigate probe
   volume up, both modes.
+
+## 6. Measured (local QEMU under WHPX, 2026-11-14)
+
+- **A quiet instance** (hello-linux, 4 CPUs): 6 threads, 4.6 MiB mapped in linuxd itself
+  (this includes the mirror of the program's own pages), the program's first instruction 32
+  ms after the instance started. Twenty quiet programs cost about 90 MiB.
+- **Reads and writes** (bench-io, one build, `linux-shared` vs instance; three alternating
+  runs of the small-call cases, 8 s each): meta 529-594 vs 545-591 ops/s, randread 8.0-9.6k vs
+  8.6-9.0k, randwrite 0.98-1.10k vs 0.80-1.08k, warmread 3.4-4.0k vs 3.5-3.7k. There is no
+  difference beyond run-to-run noise. The single full runs' -18 to -24% were noise, and
+  lowering the busy threshold to 200 calls/s changed nothing. Sequential writes are faster in
+  an instance in every run (151-175 vs 291-430 ops/s of 1 MiB, p99 16-68 ms vs 17-19 ms),
+  and so are the frigate case (+22 to +77%) and mixed (+26 to +41%). The cause is not
+  established. My guess is that the program's store calls no longer share serve threads and
+  store workers with the rest of the node's Linux work.
+- **Suites in instance mode:** the `--python` regression (31 cases), the stress suite (`mixed`
+  shows only its known S2 deadline failure; one-off misses of `mixed` and `steal` passed on
+  rerun) and `--isolation`.
