@@ -1,0 +1,16 @@
+# Benchmark: share read/write throughput and latency through sharefsd
+# (tools/fixtures/python-share-bench.py) against the cloud store (credentials from the host,
+# PRISM_SHARE_CREDENTIALS); writes only inside prismos-scratch/ and removes them.
+[program]
+name = "share-bench-lan"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-bench-lan"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-bench.py /mnt/share 32"
+mounts = ["/mnt/share=share://10.20.25.5/skydrive"]
+movable = false

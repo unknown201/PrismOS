@@ -256,3 +256,20 @@ the fd closes); nothing on Frigate's path maps share files. Signing and encrypti
 A write-behind buffer for small writes (4 KiB writes are one round trip each) was left
 out: it would move write errors to close and hold data on the node while a file stays
 open. Frigate's `/media/frigate/archive` read-only mount waits for the share to answer.
+
+**Cloud store (2026-11-14, later).** Samba user `prismos` on the host (10.20.25.5),
+added to `[skydrive]`'s `valid users` (`/etc/samba/smb.conf.before-prismos` is the
+previous file); its password is in `D:\Projects\secrets\prismos-smb.txt` on the build
+PC, outside the repository. `PRISM_SHARE_CREDENTIALS=D:\Projects\secrets\prismos-smb.txt
+python tools/test_linux_loader.py --share --share-bench-lan --only share` passes
+share-check (listing, `config/frigate/config.yaml`, the refused write outside the scratch
+directory, scratch writes) and benchmarks the share (QEMU WHPX on the build PC, over the LAN):
+sequential reads 37 / 29 / 14 MiB/s with 1 MiB / 64 KiB / 4 KiB calls (Python's 8 KiB
+loop 21.5 MiB/s), sequential writes 15 / 13.6 / 3.8 MiB/s, stat 0.90 ms, open+close
+2.4 ms, open-read-close of a 4 KiB file 3.0 ms, create 3.7 ms, unlink 1.0 ms, a listing
+of 200 files 11 ms. The guest's network (QEMU's user network) is still the limit there.
+
+The first run found what the test server had let through: Samba refuses a
+QUERY_DIRECTORY whose 1 MiB reply buffer is charged one credit (INVALID_PARAMETER); the
+client now charges a credit per 64 KiB, and the test server refuses an undercharged
+READ, WRITE or QUERY_DIRECTORY as Samba does.

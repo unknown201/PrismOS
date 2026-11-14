@@ -230,3 +230,36 @@ fn host_throughput() {
     }
     println!("host codec: ECHO round trip {:.0} us", t.elapsed().as_secs_f64() * 1e6 / n as f64);
 }
+
+/// Against a real server: `PRISM_SMB_LIVE="host share user password"` (diagnostics).
+#[test]
+#[ignore = "needs a real SMB server"]
+fn live_server() {
+    let spec = std::env::var("PRISM_SMB_LIVE").expect("PRISM_SMB_LIVE");
+    let f: Vec<&str> = spec.splitn(4, ' ').collect();
+    let creds = Credentials { user: f[2].into(), password: f[3].into(), workstation: "prismos".into(), ..Default::default() };
+    let tcp = TcpStream::connect((f[0], 445)).unwrap();
+    let mut c = Client { tcp, s: Session::new([7; 16]) };
+    let r = c.s.negotiate_request();
+    c.exchange(r, |s, b| s.on_negotiate(b).map(|_| ())).unwrap();
+    println!("negotiated {:?}", c.s.negotiated);
+    let r = c.s.session_setup_request();
+    let auth = c.exchange(r, |s, b| s.session_setup_finish(b, &creds, [3; 8], prism_smb::unix_to_filetime(1_763_000_000, 0))).unwrap();
+    c.exchange(Ok(auth), |s, b| s.on_session_setup(b)).unwrap();
+    let r = c.s.tree_connect_request(f[0], f[1]);
+    println!("tree {:?}", c.exchange(r, |s, b| s.on_tree_connect(b)));
+    println!("credits {}", c.s.credits());
+    let o = c.open("", access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, access::OPEN, 0);
+    println!("open root: {:?}", o.as_ref().map(|o| o.attributes));
+    if let Ok(o) = o { c.close(o.id); }
+    let r = c.s.create_close_request("", access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::SHARE_ALL, access::OPEN, 0);
+    println!("create_close root: {:?}", c.exchange(r, |s, b| s.on_create_close(b)).map(|o| o.attributes));
+    let r = c.s.create_close_request("config", access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::SHARE_ALL, access::OPEN, 0);
+    println!("create_close config: {:?}", c.exchange(r, |s, b| s.on_create_close(b)).map(|o| o.attributes));
+    let o = c.open("", access::LIST, access::OPEN, access::OPT_DIRECTORY_FILE);
+    println!("open root dir: {:?}", o.as_ref().map(|o| o.attributes));
+    if let Ok(o) = o {
+        let r = c.s.query_directory_request(o.id, true);
+        println!("list: {:?}", c.exchange(r, |s, b| s.on_query_directory(b)).map(|v| v.map(|v| v.len())));
+    }
+}

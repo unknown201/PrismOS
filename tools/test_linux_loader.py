@@ -116,6 +116,7 @@ def main():
     parser.add_argument('--sqlite', action='store_true', help='require SQLite WAL on a persistent service-account mount')
     parser.add_argument('--share', action='store_true', help='require the cloud store share (SMB2/3 over the LAN) to list, read and take scratch writes')
     parser.add_argument('--share-bench', action='store_true', help='benchmark share reads and writes through sharefsd against tools/smb_server.py on the host (port 14450)')
+    parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
@@ -123,7 +124,7 @@ def main():
     options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite or options.share_bench
+    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan
     if options.share_bench:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
@@ -233,6 +234,8 @@ def main():
                              ('run frigate-check', b'Your config file is valid.'))
             if options.share:
                 cases.append(('run share-check', b'python-probe: SMB share list, read and scratch write OK'))
+            if options.share_bench_lan:
+                cases.append(('run share-bench-lan', b'python-probe: SMB share benchmark OK'))
             if options.share_bench:
                 cases.append(('run share-local-check', b'python-probe: SMB share list, read and scratch write OK'))
                 cases.append(('run share-bench', b'python-probe: SMB share benchmark OK'))
@@ -288,7 +291,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
@@ -306,11 +309,11 @@ def main():
                 if command == 'run python-probe':
                     assert b'python-probe: CPython 3.11 interpreter and native extension OK' in data
                     assert b'python-probe: glibc fork/wait OK' in data
-                if command == 'run share-bench':
+                if command.startswith('run share-bench'):
                     import json
                     line = data.rsplit(b'share-bench-json: ', 1)[1].split(b'\n', 1)[0]
                     results = json.loads(line.decode().strip())
-                    (OUT / 'share-bench.json').write_text(json.dumps(results, indent=1, sort_keys=True))
+                    (OUT / (command.split()[1] + '.json')).write_text(json.dumps(results, indent=1, sort_keys=True))
                     print(f'share-bench: {len(results)} measurements in out/share-bench.json', flush=True)
                 if command.endswith('/clock.py'):
                     # The RTC should match the host, rather than a hard-coded epoch.

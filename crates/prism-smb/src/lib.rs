@@ -844,8 +844,15 @@ impl Session {
 
     /// List a directory open `id`; `restart` begins again from the first entry.
     pub fn query_directory_request(&mut self, id: FileId, restart: bool) -> Result<Vec<u8>> {
-        let out_len = self.negotiated.max_transact.clamp(65536, 1 << 20);
-        let h = self.start(cmd::QUERY_DIRECTORY, 1, Pending::QueryDirectory)?;
+        // A reply buffer over 64 KiB is charged a credit per 64 KiB (2.1 and later; servers
+        // refuse an undercharged request with INVALID_PARAMETER), within the credits held.
+        let out_len = if self.negotiated.dialect >= dialect::SMB2_1 {
+            self.negotiated.max_transact.clamp(65536, 1 << 20).min(self.credits.max(1) * 65536)
+        } else {
+            65536
+        };
+        let charge = self.charge_for(out_len as usize);
+        let h = self.start(cmd::QUERY_DIRECTORY, charge, Pending::QueryDirectory)?;
         let pattern = utf16("*");
         let mut b = Vec::new();
         put_u16(&mut b, 33);

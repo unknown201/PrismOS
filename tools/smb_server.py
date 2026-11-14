@@ -144,6 +144,7 @@ class Connection:
         self.user = ''
         self.challenge = b''
         self.balance = 1  # credits the client holds
+        self.dialect = 0
 
     # --- framing ---
 
@@ -240,6 +241,13 @@ class Connection:
         }.get(command)
         if handler is None:
             return self.error(req, NOT_SUPPORTED)
+        # As Samba: from 2.1 on, a request moving more than 64 KiB is charged a credit per
+        # 64 KiB, and an undercharged one is refused.
+        size = {READ: lambda: struct.unpack_from('<I', body, 4)[0], WRITE: lambda: struct.unpack_from('<I', body, 4)[0],
+                QUERY_DIRECTORY: lambda: struct.unpack_from('<I', body, 28)[0]}.get(command)
+        charge = struct.unpack_from('<H', req, 6)[0]
+        if size and self.dialect >= 0x0210 and max(1, charge) < (size() + 65535) // 65536:
+            return self.error(req, INVALID_PARAMETER)
         try:
             handler(req, body)
         except OSError as exc:
@@ -249,6 +257,7 @@ class Connection:
         count = struct.unpack_from('<H', body, 2)[0]
         dialects = struct.unpack_from('<%dH' % count, body, 36)
         dialect = max(d for d in dialects if d in (0x0202, 0x0210, 0x0300, 0x0302))
+        self.dialect = dialect
         now = filetime(time.time())
         out = struct.pack('<HHHH16sIIIIQQHHI', 65, 1, dialect, 0, self.server.guid, 0x4 if dialect >= 0x0210 else 0,
                           MAX_IO, MAX_IO, MAX_IO, now, 0, 128, 0, 0) + b'\0'
