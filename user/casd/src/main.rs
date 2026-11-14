@@ -1375,6 +1375,15 @@ impl Server<'_> {
                 if let Err(e) = self.pool.tick() {
                     dprintln!("casd: commit failed: {e}");
                 }
+                // Written data is chunked ahead of the commit, a few MiB per tick, with the
+                // queue served between ticks: a commit's materialize (1.2 s with five
+                // cameras recording) held every stat and lookup behind it. While anything
+                // is left, the next tick comes soon.
+                let mut ahead_left = false;
+                match self.pool.materialize_ahead(AHEAD_BUDGET) {
+                    Ok(_) => ahead_left = self.pool.has_dirty_data(),
+                    Err(e) => dprintln!("casd: materializing ahead: {e}"),
+                }
                 // Idle: nothing waiting to commit and no client request for a while, so
                 // compact a little (CLEAN_BUDGET) of the segment most worth it. Every
                 // request waits for a pass (one thread): unbounded passes of 1-1.5 s, tick
@@ -1388,7 +1397,8 @@ impl Server<'_> {
                     Ok(_) => {}
                     Err(e) => dprintln!("casd: cleaner: {e}"),
                 }
-                Ok(words(&[self.pool.next_deadline().unwrap_or(u64::MAX)]))
+                let next = self.pool.next_deadline().unwrap_or(u64::MAX);
+                Ok(words(&[if ahead_left { next.min(AHEAD_TICK_MS) } else { next }]))
             }
             s::UNLOCK => Ok(with_bytes(&[], b"already unlocked".to_vec())),
             s::CLEAN => {
@@ -1503,6 +1513,10 @@ static WORK: spin::Mutex<([(u64, u64, u64); 64], u64, u64)> = spin::Mutex::new((
 /// How long clients must have been quiet before the cleaner runs with space to spare (ms;
 /// under pressure it runs anyway: `Pool::maintain`).
 const CLEAN_QUIET_MS: u64 = 2000;
+/// Written data chunked ahead of a commit per tick (bytes), and the tick's interval while
+/// some is left (ms; docs/proposals/2026-11-13-linuxd-waiting-core.md 5.2).
+const AHEAD_BUDGET: u64 = 4 << 20;
+const AHEAD_TICK_MS: u64 = 30;
 /// When casd last served a request other than its own tick (ms, `now_ms`).
 static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 

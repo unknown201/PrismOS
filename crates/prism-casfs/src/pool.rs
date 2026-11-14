@@ -324,6 +324,8 @@ pub struct Phases {
     /// The segment cleaner: time, segments emptied, bytes moved.
     pub clean_us: u64,
     pub cleaned_bytes: u64,
+    /// Bytes materialized ahead of commits (`materialize_ahead`).
+    pub ahead_bytes: u64,
 }
 
 fn no_clock() -> u64 {
@@ -673,6 +675,38 @@ impl Pool {
         } else {
             self.commit(why)
         }
+    }
+
+    /// Materializes dirty files ahead of the next commit, a bounded step at a time: at most
+    /// about `budget` bytes of written data per call (one file at least), so the host can
+    /// serve its queue between steps and the commit is left with little (a recording that
+    /// keeps growing is chunked as it grows: materialize keeps a file's chunks before its
+    /// first change). Nothing becomes durable here: the new chunks are reachable from the
+    /// next commit's tree, as the commit's own are. Files kept with history are left to the
+    /// commit (a step would record a partial version). Returns the bytes taken.
+    pub fn materialize_ahead(&mut self, budget: u64) -> Result<u64> {
+        let mut done = 0u64;
+        let nodes: Vec<u64> = self.dirty.keys().copied().collect();
+        for n in nodes {
+            if done >= budget {
+                break;
+            }
+            let Some(d) = self.dirty.get(&n) else { continue };
+            let pending: u64 = d.extents.values().map(|v| v.len() as u64).sum();
+            if pending == 0 || history_depth(&self.node_tags(n)?).is_some() {
+                continue;
+            }
+            self.materialize(n)?;
+            self.dirty_bytes = self.dirty_bytes.saturating_sub(pending);
+            self.phases.ahead_bytes += pending;
+            done += pending;
+        }
+        Ok(done)
+    }
+
+    /// Is there written data a step of `materialize_ahead` could take?
+    pub fn has_dirty_data(&self) -> bool {
+        self.dirty.values().any(|d| !d.extents.is_empty())
     }
 
     /// Writes a new generation: dirty content becomes chunks and objects, dirty pages are
