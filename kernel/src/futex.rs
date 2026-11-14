@@ -11,10 +11,18 @@
 //! and a wait by a thread with a signal pending for it (the supervisor delivers the
 //! signal; it answers EAGAIN and the thread comes back here). A wait never parks in the
 //! supervisor any more, so there is one list of waiters, this one.
+//!
+//! The waiters are kept in buckets by their word's key, each behind its own lock: a wait
+//! or a wake looks at the few waiters that share its bucket. They were one vector behind
+//! one lock: every wake scanned (and shifted) all the node's waiters, about 600 with
+//! Frigate running, and CPU 0's tick scanned them all every millisecond for deadlines
+//! while every other CPU's futex call waited for that lock (22.7 us per futex call in
+//! soak 81's profile). The tick now takes no lock at all until the earliest deadline is
+//! due (`NEXT_DUE`).
 
 use alloc::sync::Arc;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use spin::Mutex;
 
@@ -51,13 +59,29 @@ struct Waiter {
     since: u64,
 }
 
-static WAITERS: Mutex<Vec<Waiter>> = Mutex::new(Vec::new());
+const BUCKETS: usize = 256;
+static WAITERS: [Mutex<Vec<Waiter>>; BUCKETS] = [const { Mutex::new(Vec::new()) }; BUCKETS];
+/// Waiters in all buckets.
+static PARKED: AtomicUsize = AtomicUsize::new(0);
+/// The earliest deadline any waiter has, or earlier (never later): the tick looks at the
+/// buckets only once this has come. `u64::MAX`: no waiter has a deadline.
+static NEXT_DUE: AtomicU64 = AtomicU64::new(u64::MAX);
+/// When the tick next looks at every bucket anyway, for entries of threads that died.
+static NEXT_SWEEP: AtomicU64 = AtomicU64::new(0);
+const SWEEP_US: u64 = 1_000_000;
 /// Waits parked here, wake-ups delivered, timeouts (diagnostics).
 pub static STATS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 
-/// Threads parked in a futex wait right now (usize::MAX when the list is busy).
+/// Threads parked in a futex wait right now.
 pub fn waiting() -> usize {
-    WAITERS.try_lock().map_or(usize::MAX, |w| w.len())
+    PARKED.load(Ordering::Relaxed)
+}
+
+/// The bucket of a word's key (words of one process differ in their low address bits;
+/// the multiplier spreads those and the process over the buckets).
+fn bucket(key: (u64, u64)) -> &'static Mutex<Vec<Waiter>> {
+    let h = (key.0 ^ key.1 >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    &WAITERS[(h >> 56) as usize % BUCKETS]
 }
 
 /// A word's identity: a private futex is (process, address); a shared one is the
@@ -151,7 +175,7 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
             // word followed by a wake is either seen here (EAGAIN) or wakes us.
             sched::block_current(ThreadState::BlockedFutex);
             {
-                let mut w = WAITERS.lock();
+                let mut w = bucket(key).lock();
                 if t.interrupt_pending.load(Ordering::Relaxed) {
                     // A signal is due: the supervisor delivers it around this call
                     // (answering EAGAIN) and the program comes back.
@@ -170,6 +194,12 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
                     return done(EAGAIN);
                 }
                 w.push(Waiter { key, bitset, thread: t.clone(), deadline, addr, val, since: now });
+                PARKED.fetch_add(1, Ordering::Relaxed);
+            }
+            // After the waiter is in its bucket: the tick either sees this, or finds the
+            // waiter when it looks (it clears `NEXT_DUE` before it looks).
+            if let Some(d) = deadline {
+                NEXT_DUE.fetch_min(d, Ordering::AcqRel);
             }
             STATS[0].fetch_add(1, Ordering::Relaxed);
             Some(Outcome::Blocked)
@@ -195,12 +225,14 @@ pub fn wake(key: (u64, u64), max: u32, bitset: u32) -> u64 {
         return 0;
     }
     let woken: Vec<Arc<Thread>> = {
-        let mut w = WAITERS.lock();
+        let mut w = bucket(key).lock();
         let mut out = Vec::new();
         let mut i = 0;
         while i < w.len() && (out.len() as u32) < max {
             if w[i].key == key && w[i].bitset & bitset != 0 {
+                // In arrival order, as before: the longest waiter of a word is woken first.
                 let x = w.remove(i);
+                PARKED.fetch_sub(1, Ordering::Relaxed);
                 if x.thread.state() == ThreadState::BlockedFutex {
                     out.push(x.thread);
                 }
@@ -223,11 +255,12 @@ pub fn wake(key: (u64, u64), max: u32, bitset: u32) -> u64 {
 /// address-space locks. Returns how many waits are that old.
 pub fn report(min_age_us: u64) -> u64 {
     let now = uptime_us();
-    let old: Vec<((u64, u64), u64, u32, u64, Arc<Thread>, u32)> = {
-        let w = WAITERS.lock();
-        w.iter().filter(|x| now.saturating_sub(x.since) >= min_age_us)
-            .map(|x| (x.key, x.addr, x.val, x.since, x.thread.clone(), x.bitset)).collect()
-    };
+    let mut old: Vec<((u64, u64), u64, u32, u64, Arc<Thread>, u32)> = Vec::new();
+    for b in &WAITERS {
+        let w = b.lock();
+        old.extend(w.iter().filter(|x| now.saturating_sub(x.since) >= min_age_us)
+            .map(|x| (x.key, x.addr, x.val, x.since, x.thread.clone(), x.bitset)));
+    }
     for (key, addr, val, since, thread, bitset) in old.iter().take(24) {
         let word = if key.0 == 0 {
             Some(key.1)
@@ -265,12 +298,19 @@ pub fn wake_in(process: &Arc<crate::obj::Process>, addr: u64, max: u32) -> u64 {
 /// A signal is to be delivered to `t`: its wait ends with EINTR (the program retries
 /// after the handler). True when it was waiting here.
 pub fn interrupt(t: &Arc<Thread>) -> bool {
-    let found = {
-        let mut w = WAITERS.lock();
+    // Its bucket is not known from the thread: every bucket is looked at (a signal is
+    // rare beside waits and wakes, and a bucket holds a few entries).
+    let mut found = false;
+    for b in &WAITERS {
+        let mut w = b.lock();
         let before = w.len();
         w.retain(|x| !Arc::ptr_eq(&x.thread, t));
-        w.len() != before
-    };
+        if w.len() != before {
+            PARKED.fetch_sub(before - w.len(), Ordering::Relaxed);
+            found = true;
+            break;
+        }
+    }
     if found && t.state() == ThreadState::BlockedFutex {
         sched::complete(t, EINTR as u64, 0);
     }
@@ -278,29 +318,52 @@ pub fn interrupt(t: &Arc<Thread>) -> bool {
 }
 
 /// From the timer tick (one CPU): waits past their deadline end with ETIMEDOUT; entries
-/// of dead threads go.
+/// of dead threads go. Nothing is locked or looked at until the earliest deadline is due
+/// (or, once a second, for the dead).
 pub fn on_tick() {
     let now = uptime_us();
-    let expired: Vec<Arc<Thread>> = {
-        // Interrupt context: never spin on the lock (the interrupted code on this CPU
-        // may hold it); the next tick looks again.
-        let Some(mut w) = WAITERS.try_lock() else { return };
-        if w.iter().all(|x| x.deadline.is_none_or(|d| d > now) && x.thread.state() == ThreadState::BlockedFutex) {
-            return;
+    let sweep = now >= NEXT_SWEEP.load(Ordering::Relaxed);
+    if now < NEXT_DUE.load(Ordering::Acquire) && !sweep {
+        return;
+    }
+    if sweep {
+        NEXT_SWEEP.store(now + SWEEP_US, Ordering::Relaxed);
+    }
+    // Cleared before the buckets are looked at: a wait that adds itself from here on
+    // lowers it again itself; one that was added before is found below.
+    NEXT_DUE.store(u64::MAX, Ordering::Release);
+    let mut next = u64::MAX;
+    let mut expired: Vec<Arc<Thread>> = Vec::new();
+    for b in &WAITERS {
+        // Interrupt context: never spin on a lock (the interrupted code on this CPU may
+        // hold it); the next tick looks again.
+        let Some(mut w) = b.try_lock() else {
+            next = now;
+            continue;
+        };
+        if w.is_empty() {
+            continue;
         }
-        let mut out = Vec::new();
+        let before = w.len();
         w.retain(|x| {
             if x.thread.state() != ThreadState::BlockedFutex {
                 return false;
             }
-            if x.deadline.is_some_and(|d| d <= now) {
-                out.push(x.thread.clone());
-                return false;
+            match x.deadline {
+                Some(d) if d <= now => {
+                    expired.push(x.thread.clone());
+                    false
+                }
+                Some(d) => {
+                    next = next.min(d);
+                    true
+                }
+                None => true,
             }
-            true
         });
-        out
-    };
+        PARKED.fetch_sub(before - w.len(), Ordering::Relaxed);
+    }
+    NEXT_DUE.fetch_min(next, Ordering::AcqRel);
     STATS[2].fetch_add(expired.len() as u64, Ordering::Relaxed);
     for th in &expired {
         sched::complete(th, ETIMEDOUT as u64, 0);

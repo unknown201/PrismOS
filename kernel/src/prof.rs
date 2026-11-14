@@ -203,7 +203,7 @@ pub fn sample(frame: &TrapFrame) {
 
 fn kind_name(kind: usize) -> String {
     match kind {
-        k if k & 0x400 != 0 => alloc::format!("linux syscall {} (to its supervisor)", k & 0x1ff),
+        k if k & 0x400 != 0 => alloc::format!("linux syscall {} (entry)", k & 0x1ff),
         k if k & 0x200 != 0 => match prism_abi::Syscall::from_u64((k & 0xff) as u64) {
             Some(s) => alloc::format!("{s:?}"),
             None => alloc::format!("syscall {}", k & 0xff),
