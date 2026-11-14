@@ -12,3 +12,4 @@ binary = "python-probe"
 rootfs = "python-probe-rootfs.tar"
 args = "-S -B /isolation.py load"
 movable = false
+linux_instance = true

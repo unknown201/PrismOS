@@ -298,3 +298,13 @@ request, and it lands with the locks, before S4.4.
 - **Suites in instance mode:** the `--python` regression (31 cases), the stress suite (`mixed`
   shows only its known S2 deadline failure; one-off misses of `mixed` and `steal` passed on
   rerun) and `--isolation`.
+
+## 7. The default until S4.4
+
+The node-wide linuxd stays the default until S4.4 and until each principal's memory limit
+fits its program. Frigate on VM 135 needs `user limit svc:frigate memory` (about 8000
+MiB) first, because the default for a service principal is a quarter of the node. A node
+runs every Linux program in its own instance when the host sets `opt/prism/linux-instance`
+(fw_cfg; `PRISM_LINUX_INSTANCE=1` for test_linux_loader, test_vlan and bench_io). A single
+program does so when its manifest says `linux_instance = true`, as the isolation cases'
+manifests do. The service word `linux-shared` still forces the node-wide linuxd.

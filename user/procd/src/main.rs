@@ -743,16 +743,17 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
     }
 }
 
-/// Start a Linux program (spec Section 4.2). By default in a linuxd instance of its own
-/// (ADR-018), which creates the program's process; with the `linux-shared` service word
-/// (A/B runs until S4.4) under the node-wide linuxd: create the FOREIGN_ABI process, make
+/// Start a Linux program (spec Section 4.2). In a linuxd instance of its own (ADR-018),
+/// which creates the program's process, when the node runs Linux programs that way
+/// (`linux-instance`) or the program asks for it (its manifest's `linux_instance = true`);
+/// otherwise, until S4.4, under the node-wide linuxd: create the FOREIGN_ABI process, make
 /// `linuxd` its supervisor and hand it the ELF, the root file system and the console. We
 /// keep the process (or instance) capability, so exit tracking, `ps` and `kill` work as for
 /// native programs. The program acts in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot], pool: CapSlot, node: &str) -> Result<LinuxSpawn, String> {
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(file_frame).transpose()?;
-    let shared = services.iter().any(|s| s == "linux-shared") || LINUX_SHARED.load(core::sync::atomic::Ordering::Relaxed);
+    let shared = linux_shared(services);
     let (process, linuxd) = if shared {
         let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
         let _ = thread::process_set_name(process, binary);
@@ -1222,16 +1223,26 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
     fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
 }
 
-/// Every Linux program on the node-wide linuxd (procd started with `linux-shared`: A/B
-/// runs until S4.4).
-static LINUX_SHARED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Every Linux program in a linuxd instance of its own (procd started with
+/// `linux-instance`). Off by default until S4.4 and until the principals' memory limits fit
+/// their programs (Frigate's on VM 135): Linux programs then run under the node-wide linuxd
+/// unless their manifest asks for an instance.
+static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Whether a Linux program with these services runs under the node-wide linuxd.
+fn linux_shared(services: &[String]) -> bool {
+    if services.iter().any(|s| s == "linux-shared") {
+        return true;
+    }
+    !(LINUX_INSTANCE.load(core::sync::atomic::Ordering::Relaxed) || services.iter().any(|s| s == "linux-instance"))
+}
 
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
     assert_eq!(info.magic, PROGRAM_INFO_MAGIC);
-    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-shared")) {
-        LINUX_SHARED.store(true, core::sync::atomic::Ordering::Relaxed);
-        dprintln!("procd: Linux programs run under the node-wide linuxd (linux-shared)");
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-instance")) {
+        LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
     }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
@@ -1640,7 +1651,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         let is_linux = tr.services.iter().any(|s| s == "linux");
         // A Linux program arrives in a fresh linuxd instance of its principal (unless this
         // node runs Linux programs on the node-wide linuxd).
-        let instance = if is_linux && !tr.services.iter().any(|s| s == "linux-shared") && !LINUX_SHARED.load(core::sync::atomic::Ordering::Relaxed) {
+        let instance = if is_linux && !linux_shared(&tr.services) {
             let badge = badge_of(&tr.services);
             let made = under_process_limit(badge).and_then(|_| pool_for(badge)).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority));
             match made {

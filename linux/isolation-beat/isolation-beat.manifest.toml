@@ -12,3 +12,4 @@ binary = "python-probe"
 rootfs = "python-probe-rootfs.tar"
 args = "-S -B /isolation.py beat 90"
 movable = false
+linux_instance = true
