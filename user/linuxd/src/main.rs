@@ -587,7 +587,9 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         // and psutil open many) stood every other Linux syscall behind a 0.4-1.4 s rebuild.
         let st = read_state();
         if let Some(slot) = st.slot_of(kpid) {
+            let started = sys::now_us();
             procfs::refresh(&st, slot, fds, scope);
+            state::note_refresh(sys::now_us() - started);
         }
     }
     let (reply, ended) = {
@@ -1637,6 +1639,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let fb: Vec<u64> = sys::FUTEX_BOUNCED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let ops: Vec<alloc::string::String> = fb[..16].iter().enumerate().filter(|(_, n)| **n > 0).map(|(op, n)| alloc::format!("op {op} x{n}")).collect();
             dprintln!("linuxd: futex calls passed on by the kernel in 30 s: {}; waits with a signal pending {}, with the word or timeout not mapped yet {}", ops.join(", "), fb[16], fb[17]);
+            let tb: Vec<u64> = state::TABLE_STATS.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
+            dprintln!("linuxd: the table in 30 s: writers waited up to {} ms, longest write hold {} ms ({}); {} /proc refreshes ({} ms in all, longest {} ms)",
+                tb[0] / 1000, tb[1] / 1000, if tb[2] == u64::MAX || tb[2] == 0 && tb[1] == 0 { "not a call" } else { linux::name(tb[2]) }, tb[4], tb[5] / 1000, tb[3] / 1000);
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));

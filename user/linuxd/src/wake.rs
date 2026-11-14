@@ -26,6 +26,11 @@ static SINCE: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREA
 /// The syscall each thread handles (for the same diagnostics).
 static DOING: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
 
+/// The Linux call this thread is handling (u64::MAX: none), for diagnostics.
+pub fn current_nr() -> u64 {
+    DOING[me()].load(Ordering::Relaxed)
+}
+
 pub fn doing(nr: u64) {
     DOING[me()].store(nr, Ordering::Relaxed);
 }

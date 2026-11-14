@@ -25,7 +25,7 @@ use alloc::vec::Vec;
 use core::cell::UnsafeCell;
 use core::mem::ManuallyDrop;
 use core::ops::{Deref, DerefMut};
-use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use prism_abi::CapSlot;
 use prism_rt::ipc;
@@ -316,7 +316,20 @@ static WRITERS_WAITING: AtomicUsize = AtomicUsize::new(0);
 static STATE_WAITERS: Waiters = Waiters::new();
 
 pub struct ReadGuard(ManuallyDrop<spin::RwLockReadGuard<'static, State>>);
-pub struct WriteGuard(ManuallyDrop<spin::RwLockWriteGuard<'static, State>>);
+pub struct WriteGuard(ManuallyDrop<spin::RwLockWriteGuard<'static, State>>, u64);
+
+/// The table's holds (diagnostics; linuxd's 30 s summary): [0] longest wait for the write
+/// lock, [1] longest write hold, [2] the Linux call that held it (u64::MAX: not a call),
+/// [3] longest /proc refresh (a read hold that every writer, and so every reader after
+/// it, waits for), [4] refreshes, [5] their total, all in microseconds.
+pub static TABLE_STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+
+/// Note a /proc refresh's time under the read lock.
+pub fn note_refresh(us: u64) {
+    TABLE_STATS[3].fetch_max(us, Ordering::Relaxed);
+    TABLE_STATS[4].fetch_add(1, Ordering::Relaxed);
+    TABLE_STATS[5].fetch_add(us, Ordering::Relaxed);
+}
 
 impl Deref for ReadGuard {
     type Target = State;
@@ -348,6 +361,10 @@ impl DerefMut for WriteGuard {
 
 impl Drop for WriteGuard {
     fn drop(&mut self) {
+        let held = crate::sys::now_us().saturating_sub(self.1);
+        if TABLE_STATS[1].fetch_max(held, Ordering::Relaxed) < held {
+            TABLE_STATS[2].store(crate::wake::current_nr(), Ordering::Relaxed);
+        }
         // SAFETY: as for `ReadGuard`.
         unsafe { ManuallyDrop::drop(&mut self.0) };
         STATE_WAITERS.wake_all();
@@ -385,6 +402,7 @@ pub fn try_read_state() -> Option<ReadGuard> {
 
 /// The table, owned: every task is the caller's to touch.
 pub fn write_state() -> WriteGuard {
+    let asked = crate::sys::now_us();
     WRITERS_WAITING.fetch_add(1, Ordering::AcqRel);
     let mut got = None;
     acquire(&STATE_WAITERS, || {
@@ -396,5 +414,7 @@ pub fn write_state() -> WriteGuard {
     });
     WRITERS_WAITING.fetch_sub(1, Ordering::AcqRel);
     // Readers that stood back for this writer wake when it lets the lock go.
-    WriteGuard(ManuallyDrop::new(got.expect("write lock")))
+    let now = crate::sys::now_us();
+    TABLE_STATS[0].fetch_max(now - asked, Ordering::Relaxed);
+    WriteGuard(ManuallyDrop::new(got.expect("write lock")), now)
 }
