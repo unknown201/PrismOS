@@ -108,6 +108,8 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
             for (path, target) in &t.vfs.mounts {
                 if let Some(remote) = target.strip_prefix(crate::share::PREFIX) {
                     mounts.push_str(&alloc::format!("//{} {} cifs rw 0 0\n", escaped_mount(remote), escaped_mount(path)));
+                } else if target.starts_with(crate::vfs::MEMORY_PREFIX) {
+                    mounts.push_str(&alloc::format!("tmpfs {} tmpfs rw 0 0\n", escaped_mount(path)));
                 } else {
                     mounts.push_str(&alloc::format!("casfs {} casfs rw 0 0\n", escaped_mount(path)));
                 }
@@ -121,7 +123,13 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
                     FdKind::RemoteDir(path) => alloc::format!("store-dir:[{path}]"),
                     FdKind::Socket(socket) => alloc::format!("socket:[{socket}]"),
                     FdKind::Unix(socket) => alloc::format!("socket:[{}]", socket.id),
-                    FdKind::Shm(object) => alloc::format!("shm:[{}]", object.ino),
+                    // psutil's open_files (Frigate's recording maintainer: is ffmpeg still
+                    // writing this segment?) needs the path.
+                    FdKind::Shm(object) => match crate::shm::name_of(prism_abi::auth::principal_of(t.owner), object) {
+                        Some(name) if name.starts_with('\u{1}') => t.vfs.memory_path(&name).unwrap_or_else(|| alloc::format!("shm:[{}]", object.ino)),
+                        Some(name) => alloc::format!("/dev/shm/{name}"),
+                        None => alloc::format!("shm:[{}]", object.ino),
+                    },
                     FdKind::Pipe(pipe, _) => alloc::format!("pipe:[{pipe}]"),
                     _ => String::from("anon_inode:[prism]"),
                 };

@@ -38,6 +38,7 @@ STRESS_CASES = [
     ('sigparked', 20, {}),
     ('exitbusy', 20, {}),
     ('images', 60, {}),
+    ('memcache', 30, {}),
 ]
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
 STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10), ('statload', 20), ('execnomem', 10), ('storeraces', 20), ('childend', 30)]

@@ -39,6 +39,13 @@ images     One copy of each program image and library (linuxd's image cache, /pr
            "Cached"): 200 exec and exit rounds of this Python leave the cache where the first
            ones put it (no growth per exec), and 8 Pythons at once each write and read back
            their own state many times (writable data stays private to each process).
+memcache   Frigate's /tmp/cache in memory (python-probe's manifest: /tmp/cache=memory:cache, a
+           linuxd memory mount): an exec'd writer (ffmpeg's role) appends segments 32 KiB at a
+           time and rewrites each one's header at the end; the parent sees the segment in use
+           through the writer's /proc/<pid>/fd links (psutil's open_files), lists, reads back
+           and deletes the finished ones; preview frame directories are made, listed, read by
+           another process, renamed and removed with shutil.rmtree (descriptor-relative
+           calls). The memory comes back after the deletes.
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -596,11 +603,131 @@ def images(seconds):
     return ok, f'cache {first} KB after the first execs, {after} KB after 200 more; {8 - bad} of 8 concurrent pythons kept their own state'
 
 
-CASES = {'images': images, 'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def memcache_writer(segments, size):
+    # ffmpeg's segment muxer: a placeholder header, the data in 32 KiB writes, then the
+    # header written again at the start; the next segment is opened before this is closed.
+    for k in range(segments):
+        path = f'/tmp/cache/cam@{k:04d}.mp4'
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+        os.write(fd, bytes(64))
+        chunk = 32 << 10
+        for at in range(64, size, chunk):
+            n = min(chunk, size - at)
+            os.write(fd, bytes([(k + at // chunk) & 0xFF]) * n)
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.write(fd, f'seg{k:04d}'.encode().ljust(64, b'.'))
+        sys.stdout.write(f'{k}\n')
+        sys.stdout.flush()
+        # Kept open until the parent has seen it in use.
+        sys.stdin.readline()
+        os.close(fd)
+
+
+def memcache(seconds):
+    import shutil
+    bad = []
+    def mem_free_kb():
+        for line in open('/proc/meminfo'):
+            if line.startswith('MemFree:'):
+                return int(line.split()[1])
+        return -1
+    if not any(' /tmp/cache tmpfs ' in line for line in open('/proc/self/mounts')):
+        return False, '/tmp/cache is not a memory mount here (python-probe manifest)'
+    for name in os.listdir('/tmp/cache'):
+        p = os.path.join('/tmp/cache', name)
+        shutil.rmtree(p) if os.path.isdir(p) else os.unlink(p)
+    free0 = mem_free_kb()
+    segments, size = 12, 6 << 20
+    w = subprocess.Popen([sys.executable, '-S', '-B', '/stress.py', 'memcache-writer', str(segments), str(size)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+    done = 0
+    for k in range(segments):
+        if w.stdout.readline().strip() != str(k):
+            bad.append(f'writer stopped at {k}')
+            break
+        name = f'cam@{k:04d}.mp4'
+        # psutil.Process.open_files(): the writer's descriptors that link to a cache file.
+        links = []
+        for fd in os.listdir(f'/proc/{w.pid}/fd'):
+            try:
+                links.append(os.readlink(f'/proc/{w.pid}/fd/{fd}'))
+            except OSError:
+                pass
+        if f'/tmp/cache/{name}' not in links:
+            bad.append(f'{name} open in the writer but its fd links are {sorted(l for l in links if "shm" in l or "cache" in l)}')
+        files = [d for d in os.listdir('/tmp/cache') if os.path.isfile(os.path.join('/tmp/cache', d)) and d.endswith('.mp4')]
+        if name not in files:
+            bad.append(f'{name} not listed: {files}')
+        w.stdin.write('\n')
+        w.stdin.flush()
+        # The finished ones (not the one in use): read back whole, then deleted.
+        if k > 0:
+            prev = f'/tmp/cache/cam@{k - 1:04d}.mp4'
+            with open(prev, 'rb') as f:
+                data = f.read()
+            want_head = f'seg{k - 1:04d}'.encode().ljust(64, b'.')
+            if len(data) != size or data[:64] != want_head or data[64 + (32 << 10)] != ((k - 1 + 1) & 0xFF):
+                bad.append(f'{prev}: {len(data)} bytes, head {data[:8]!r}')
+            if os.stat(prev).st_size != size:
+                bad.append(f'{prev}: stat size {os.stat(prev).st_size}')
+            os.unlink(prev)
+            done += 1
+    w.wait()
+    for name in os.listdir('/tmp/cache'):
+        os.unlink(os.path.join('/tmp/cache', name))
+        done += 1
+    if any(n.startswith('\x01') or 'cam@' in n for n in os.listdir('/dev/shm')):
+        bad.append(f'/dev/shm lists the memory mount: {os.listdir("/dev/shm")}')
+    # Preview frames: a directory of small files, read by another process, moved, removed.
+    pdir = '/tmp/cache/preview_frames'
+    os.makedirs(pdir, exist_ok=True)
+    os.makedirs(pdir, exist_ok=True)
+    for i in range(50):
+        with open(f'{pdir}/preview_cam-{i:03d}.webp', 'wb') as f:
+            f.write(bytes([i]) * 3000)
+    try:
+        open('/tmp/cache/missing/x', 'wb')
+        bad.append('a file made in a missing directory')
+    except FileNotFoundError:
+        pass
+    try:
+        os.rmdir(pdir)
+        bad.append('rmdir of a full directory')
+    except OSError:
+        pass
+    if not os.path.isdir(pdir) or sorted(os.listdir(pdir)) != [f'preview_cam-{i:03d}.webp' for i in range(50)]:
+        bad.append(f'preview listing: {sorted(os.listdir(pdir))[:3]}')
+    if [e.name for e in os.scandir('/tmp/cache') if e.is_dir()] != ['preview_frames']:
+        bad.append(f'/tmp/cache dirs: {[(e.name, e.is_dir()) for e in os.scandir("/tmp/cache")]}')
+    code = 'import os,sys; d=sys.argv[1]; sys.exit(0 if sum(len(open(os.path.join(d,n),"rb").read()) for n in os.listdir(d)) == 150000 else 3)'
+    if subprocess.run([sys.executable, '-S', '-c', code, pdir]).returncode != 0:
+        bad.append('another process does not read the preview frames')
+    os.makedirs(f'{pdir}/sub/deeper')
+    os.rename(f'{pdir}/preview_cam-000.webp', f'{pdir}/sub/deeper/moved.webp')
+    os.rename(pdir, '/tmp/cache/preview_old')
+    if not os.path.exists('/tmp/cache/preview_old/sub/deeper/moved.webp') or os.path.exists(pdir):
+        bad.append('a directory rename did not move its contents')
+    # Frigate's move_preview_frames at shutdown: copied out of the mount, then removed.
+    shutil.copytree('/tmp/cache/preview_old', '/tmp/preview_copy')
+    shutil.rmtree('/tmp/cache/preview_old')
+    if os.listdir('/tmp/cache') or len(os.listdir('/tmp/preview_copy')) != 50:
+        bad.append(f'after rmtree: {os.listdir("/tmp/cache")}, copy {len(os.listdir("/tmp/preview_copy"))}')
+    shutil.rmtree('/tmp/preview_copy')
+    free1 = mem_free_kb()
+    # Each segment's 6 MiB came back (a writer's last ones were 72 MiB together).
+    if free1 < free0 - 16 * 1024:
+        bad.append(f'MemFree {free0} KB before, {free1} KB after deleting everything')
+    ok = not bad and done == segments
+    return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; MemFree {free0} -> {free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
+
+
+CASES = {'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
         writer(float(sys.argv[2]))
+        sys.exit(0)
+    if sys.argv[1] == 'memcache-writer':
+        memcache_writer(int(sys.argv[2]), int(sys.argv[3]))
         sys.exit(0)
     case = sys.argv[1]
     seconds = float(sys.argv[2]) if len(sys.argv) > 2 else 20

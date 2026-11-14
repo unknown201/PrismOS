@@ -30,8 +30,11 @@ rootfs = "frigate-rootfs.tar"
 # The CPython entry point is the PrismOS supervisor: go2rtc, nginx and Frigate (runtime/launch.py).
 args = "-B /prism-frigate.py"
 services = ["gpu-buffer"]
-# Both mounts belong to svc:frigate; camera credentials and recordings stay private.
-mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/tmp/cache=/var/frigate/cache tags=frigate"]
+# The store mounts belong to svc:frigate; camera credentials and recordings stay private.
+# /tmp/cache (recording segments before they are moved to /media, ZeroMQ sockets, preview
+# frames) is kept in memory, as Docker's tmpfs for it: on the store every recorded byte was
+# written there, read back and written again.
+mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/tmp/cache=memory:cache"]
 movable = false
 latency_class = "batch"
 # Placement: a node with the GPU is preferred (the detector and FFmpeg use it once the

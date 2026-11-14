@@ -329,6 +329,14 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_MBIND => ret(Err(ENOSYS)),
         // Go's os.Process probes pidfd_open and waitid(P_PID, WNOWAIT) and falls back to wait4.
         SYS_PIDFD_OPEN | SYS_WAITID => ret(Err(ENOSYS)),
+        // Extended attributes: none anywhere (as a file system without them answers;
+        // shutil.copystat lists them and accepts ENODATA/ENOTSUP, not ENOSYS).
+        // utimensat: times are not kept (stat reports the store's mtime or now); the file
+        // must exist (shutil.copystat sets the copy's times after copying).
+        280 => ret(if a[1] == 0 { t.fd(a[0]).map(|_| 0) } else { access(t, a[0], a[1]) }),
+        188..=190 => ret(Err(EOPNOTSUPP)),
+        191..=193 => ret(Err(61)),
+        194..=196 => ret(Ok(0)),
         _ => {
             prism_rt::dprintln!("linuxd: {}: unsupported syscall {nr} ({})", t.name, name(nr));
             ret(Err(ENOSYS))
@@ -1199,6 +1207,19 @@ fn dir_of(t: &Task, dirfd: u64, path: &str) -> Result<usize, i64> {
 
 fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     if !path.starts_with('/') && t.fd(dirfd).is_ok_and(|f| matches!(f.kind, FdKind::RemoteDir(_))) { return Ok(None); }
+    // Relative to a memory mount's directory (shutil.rmtree works through its descriptors).
+    if !path.starts_with('/')
+        && dirfd as i32 as i64 != AT_FDCWD
+        && let Ok(f) = t.fd(dirfd)
+        && let FdKind::Shm(object) = &f.kind
+    {
+        if !object.dir {
+            return Err(ENOTDIR);
+        }
+        let name = crate::shm::name_of(prism_abi::auth::principal_of(t.owner), object).ok_or(ENOENT)?;
+        let dir = t.vfs.memory_path(&name).ok_or(ENOENT)?;
+        return Ok(Some(crate::unix::normalize(&alloc::format!("{dir}/{path}"))));
+    }
     let base = dir_of(t, dirfd, path)?;
     let absolute = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", t.vfs.path_of(base), path) };
     Ok(Some(crate::unix::normalize(&absolute)))
@@ -1206,6 +1227,10 @@ fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
 
 fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     let Some(path) = local_path(t, dirfd, path)? else { return Ok(None) };
+    // A file of a memory mount (`memory:<ns>`) is a shared-memory object of its own namespace.
+    if let Some(name) = t.vfs.memory_name(&path) {
+        return name.map(Some);
+    }
     Ok(crate::shm::name(&path)?.map(String::from))
 }
 
@@ -1341,8 +1366,9 @@ fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     }
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
-        if flags & O_DIRECTORY != 0 { return Err(ENOTDIR); }
         let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, flags, mode & !t.umask)?;
+        if flags & O_DIRECTORY != 0 && !object.dir { return Err(ENOTDIR); }
+        if object.dir && (flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0) { return Err(EISDIR); }
         return Ok(t.alloc_fd(FdKind::Shm(object), flags)? as i64);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
@@ -1490,7 +1516,7 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
     let kind = t.fd(fd)?.kind.clone();
     match kind {
         FdKind::Console => write_stat(t, addr, S_IFCHR | 0o620, 0, 1),
-        FdKind::Shm(object) => write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino),
+        FdKind::Shm(object) => write_stat(t, addr, object.mode_bits(), object.len(), object.ino),
         FdKind::Node(n) | FdKind::Dir(n) => stat_node(t, n, addr),
         // The descriptor's store file stays open for the call (its pin is in `kind`, dropped
         // after the call: a close or dup2 over it meanwhile answers with the file the call
@@ -1546,7 +1572,7 @@ fn stat_path(t: &mut Task, dirfd: u64, path: u64, addr: u64, follow: bool) -> R 
     if let Some((ino, mode)) = unix_inode(t, dirfd, &path)? { return write_stat(t, addr, S_IFSOCK | mode, 0, ino); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
         let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
-        return write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino);
+        return write_stat(t, addr, object.mode_bits(), object.len(), object.ino);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         if crate::storeop::may_defer() {
@@ -1574,7 +1600,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
     let path = t.mm.cstr(a[1])?;
     let (mode, size, ino) = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         match t.fd(a[0])?.kind.clone() {
-            FdKind::Shm(object) => (S_IFREG | object.mode, object.len(), object.ino),
+            FdKind::Shm(object) => (object.mode_bits(), object.len(), object.ino),
             FdKind::Unix(socket) => (S_IFSOCK | 0o777, 0, socket.id),
             FdKind::Node(n) | FdKind::Dir(n) => (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2),
             FdKind::Console => (S_IFCHR | 0o620, 0, 1),
@@ -1592,7 +1618,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
         (S_IFSOCK | mode, 0, ino)
     } else if let Some(name) = shm_name(t, a[0], &path)? {
         let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
-        (S_IFREG | object.mode, object.len(), object.ino)
+        (object.mode_bits(), object.len(), object.ino)
     } else if let Some(rel) = remote_path(t, a[0], &path)? {
         let s = remote::stat(&rel)?;
         (if s.is_dir { S_IFDIR | 0o755 } else { S_IFREG | 0o644 }, if s.is_dir { 4096 } else { s.size }, 0x1_0000 + s.ino)
@@ -1682,6 +1708,12 @@ fn chdir(t: &mut Task, path: u64) -> R {
 fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(EEXIST); }
+    if let Some(abs) = local_path(t, dirfd, &path)?
+        && let Some(name) = t.vfs.memory_name(&abs)
+    {
+        crate::shm::mkdir(prism_abi::auth::principal_of(t.owner), &name?, mode & !t.umask)?;
+        return Ok(0);
+    }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
         if crate::storeop::may_defer() {
             return Err(crate::storeop::defer_unlocked(move || remote::mkdir(&rel).map(|_| 0), |_, r| answer(r)));
@@ -1706,8 +1738,12 @@ fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
         return Ok(0);
     }
     if let Some(name) = shm_name(t, dirfd, &path)? {
-        if flags & AT_REMOVEDIR != 0 { return Err(ENOTDIR); }
-        crate::shm::unlink(prism_abi::auth::principal_of(t.owner), &name)?;
+        if flags & AT_REMOVEDIR != 0 {
+            // A memory mount's directory (/dev/shm has none: ENOTDIR there).
+            crate::shm::rmdir(prism_abi::auth::principal_of(t.owner), &name)?;
+        } else {
+            crate::shm::unlink(prism_abi::auth::principal_of(t.owner), &name)?;
+        }
         return Ok(0);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
@@ -1835,8 +1871,17 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         FdKind::Dir(dir) => {
             let mut v = alloc::vec![(String::from("."), DT_DIR, *dir as u64 + 2), (String::from(".."), DT_DIR, 1)];
             v.extend(crate::unix::listing(prism_abi::auth::principal_of(t.owner), &t.vfs.path_of(*dir)).into_iter().map(|(name, ino)| (name, 12, ino)));
-            if t.vfs.path_of(*dir) == "/dev/shm" {
-                v.extend(crate::shm::listing(prism_abi::auth::principal_of(t.owner)).into_iter().map(|(name, ino)| (name, DT_REG, ino)));
+            let dir_path = t.vfs.path_of(*dir);
+            if let Some(ns) = t.vfs.memory_mount_at(&dir_path) {
+                // A memory mount lists its namespace's objects.
+                let top = alloc::format!("\u{1}{ns}:");
+                v.extend(crate::shm::children(prism_abi::auth::principal_of(t.owner), &top).into_iter()
+                    .map(|(name, dir, ino)| (name, if dir { DT_DIR } else { DT_REG }, ino)));
+                v
+            } else if dir_path == "/dev/shm" {
+                // Only /dev/shm's own names (not memory mounts' objects).
+                v.extend(crate::shm::listing(prism_abi::auth::principal_of(t.owner)).into_iter()
+                    .filter(|(name, _)| !name.starts_with('\u{1}')).map(|(name, ino)| (name, DT_REG, ino)));
                 v
             } else {
             for (name, idx) in &t.vfs.nodes[*dir].children {
@@ -1849,6 +1894,15 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
             let mut v = alloc::vec![(String::from("."), DT_DIR, 0x1_0000), (String::from(".."), DT_DIR, 1)];
             for (k, (is_dir, _, name)) in remote::readdir(p)?.into_iter().enumerate() {
                 v.push((name, if is_dir { DT_DIR } else { DT_REG }, 0x2_0000 + k as u64));
+            }
+            v
+        }
+        FdKind::Shm(object) if object.dir => {
+            // A memory mount's directory (removed meanwhile: empty).
+            let owner = prism_abi::auth::principal_of(t.owner);
+            let mut v = alloc::vec![(String::from("."), DT_DIR, object.ino), (String::from(".."), DT_DIR, 1)];
+            if let Some(name) = crate::shm::name_of(owner, object) {
+                v.extend(crate::shm::children(owner, &name).into_iter().map(|(n, dir, ino)| (n, if dir { DT_DIR } else { DT_REG }, ino)));
             }
             v
         }
@@ -2135,6 +2189,12 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
         FdKind::Remote(ino, _) => {
             let mut buf = alloc::vec![0u8; (count as usize).min(64 * 1024)];
             let k = remote::read(ino, pos, &mut buf)?;
+            buf.truncate(k);
+            buf
+        }
+        FdKind::Shm(ref object) if !object.dir => {
+            let mut buf = alloc::vec![0u8; (count as usize).min(1 << 20)];
+            let k = object.read(pos, &mut buf);
             buf.truncate(k);
             buf
         }

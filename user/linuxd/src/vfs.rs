@@ -60,6 +60,45 @@ static ROOTFS_CACHE: spin::Mutex<RootfsCache> = spin::Mutex::new(None);
 /// its own file system holding those very bytes: the cache gives nothing it could not read.
 static IMAGES: spin::Mutex<Vec<(Arc<Bytes>, Arc<crate::mm::SharedFrame>)>> = spin::Mutex::new(Vec::new());
 
+/// A mount target `memory:<name>`: the directory's files are kept in memory, shared by
+/// every process of the program (the shared-memory namespace, as /dev/shm), as Docker's
+/// tmpfs for Frigate's /tmp/cache. On the store, every recorded segment was written there,
+/// read back by the recording maintainer and written again under /media.
+pub const MEMORY_PREFIX: &str = "memory:";
+
+impl Vfs {
+    /// The shared-memory name of `abs` (a normalized absolute path) when it is below a
+    /// memory mount: Some(Ok(name)); None for any other path (the mount's directory itself
+    /// too, which is an ordinary directory of this view).
+    pub fn memory_name(&self, abs: &str) -> Option<Result<String, i64>> {
+        for (l, f) in &self.mounts {
+            let Some(ns) = f.strip_prefix(MEMORY_PREFIX) else { continue };
+            let Some(rest) = abs.strip_prefix(l.as_str()).and_then(|r| r.strip_prefix('/')) else { continue };
+            if rest.is_empty() {
+                return None;
+            }
+            if rest.len() > 4095 {
+                return Some(Err(36));
+            }
+            return Some(Ok(alloc::format!("\u{1}{ns}:{rest}")));
+        }
+        None
+    }
+
+    /// The path of a memory mount's object `name` (`memory_name`'s inverse) in this view.
+    pub fn memory_path(&self, name: &str) -> Option<String> {
+        let (ns, rest) = name.strip_prefix('\u{1}')?.split_once(':')?;
+        self.mounts.iter()
+            .find(|(_, f)| f.strip_prefix(MEMORY_PREFIX) == Some(ns))
+            .map(|(l, _)| if rest.is_empty() { l.clone() } else { alloc::format!("{l}/{rest}") })
+    }
+
+    /// The namespace of the memory mount at directory `abs`, if it is one.
+    pub fn memory_mount_at(&self, abs: &str) -> Option<String> {
+        self.mounts.iter().find(|(l, f)| l == abs && f.starts_with(MEMORY_PREFIX)).map(|(_, f)| String::from(&f[MEMORY_PREFIX.len()..]))
+    }
+}
+
 pub fn is_cached(data: &Arc<Bytes>) -> bool {
     IMAGES.lock().iter().any(|(d, _)| Arc::ptr_eq(d, data))
 }
@@ -187,7 +226,7 @@ impl Vfs {
                 .map(|(l, f)| {
                     let mut words = f.split_whitespace();
                     let raw = words.next().unwrap_or("");
-                    let target = if raw.starts_with(crate::share::PREFIX) { String::from(raw.trim_end_matches('/')) } else { alloc::format!("/{}", raw.trim_matches('/')) };
+                    let target = if raw.starts_with(crate::share::PREFIX) || raw.starts_with(MEMORY_PREFIX) { String::from(raw.trim_end_matches('/')) } else { alloc::format!("/{}", raw.trim_matches('/')) };
                     for w in words {
                         if let Some(t) = w.strip_prefix("tags=") {
                             tags.push((target.clone(), t.split('+').filter(|t| !t.is_empty()).map(String::from).collect()));
@@ -200,6 +239,12 @@ impl Vfs {
         let mut v = Vfs { nodes: alloc::vec![Node::new(Kind::Dir, 0o755)], mounts, mount_tags: tags };
         for d in ["/dev", "/proc", "/proc/self", "/sys", "/tmp", "/etc", "/var", "/var/log", "/var/run", "/var/tmp", "/run", "/root", "/usr", "/bin"] {
             let _ = v.mkdir_p(d);
+        }
+        // A memory mount's directory is an ordinary directory here; its files are the
+        // program's shared memory (`memory_name`).
+        let memory: Vec<String> = v.mounts.iter().filter(|(_, f)| f.starts_with(MEMORY_PREFIX)).map(|(l, _)| l.clone()).collect();
+        for d in memory {
+            let _ = v.mkdir_p(&d);
         }
         let _ = v.mkdir_p("/dev/shm");
         // CPU topology for hwloc/TBB/OpenVINO (they abort discovery without it): every
@@ -435,6 +480,10 @@ impl Vfs {
             }
         }
         let (n, f) = best?;
+        // Memory mounts are not the store's.
+        if f.starts_with(MEMORY_PREFIX) {
+            return None;
+        }
         let rest = parts[n..].join("/");
         Some(if f == "/" { alloc::format!("/{rest}") } else if rest.is_empty() { String::from(f) } else { alloc::format!("{f}/{rest}") })
     }

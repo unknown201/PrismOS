@@ -1,5 +1,9 @@
 //! POSIX shared-memory files, scoped to the caller's service/person principal.
 //! Names retain objects until unlink; descriptors and VMAs retain unlinked backing.
+//!
+//! A memory mount (`memory:<ns>`, vfs::MEMORY_PREFIX) keeps its files here too, named
+//! `\u{1}<ns>:<path>`; its directories are objects of their own (`Object::dir`), and a
+//! file or directory can be made only in a directory that exists.
 
 use crate::linux::*;
 use crate::mm::{self, Mm, SharedFrame};
@@ -10,6 +14,9 @@ use core::sync::atomic::{AtomicU64, Ordering};
 use spin::Mutex;
 
 static NEXT_INO: AtomicU64 = AtomicU64::new(0x10_0000);
+/// Bytes written with write(2) to shared memory (memory mounts: Frigate's /tmp/cache), for
+/// linuxd's 30 s store line.
+pub static WRITTEN: AtomicU64 = AtomicU64::new(0);
 static NAMES: Mutex<Vec<(u32, String, Arc<Object>)>> = Mutex::new(Vec::new());
 
 #[derive(Debug)]
@@ -23,7 +30,37 @@ struct Data {
 pub struct Object {
     pub ino: u64,
     pub mode: u32,
+    /// A directory of a memory mount.
+    pub dir: bool,
     data: Mutex<Data>,
+}
+
+/// A memory mount's name (`\u{1}<ns>:<path>`) in a directory below the mount's own: that
+/// directory's name.
+fn parent_of(name: &str) -> Option<&str> {
+    if !name.starts_with('\u{1}') {
+        return None;
+    }
+    name.rfind('/').map(|i| &name[..i])
+}
+
+/// `name` may be made: its directory exists (the mount's own always does).
+fn check_parent(names: &[(u32, String, Arc<Object>)], owner: u32, name: &str) -> Result<(), i64> {
+    let Some(parent) = parent_of(name) else { return Ok(()) };
+    match names.iter().find(|(o, n, _)| *o == owner && n == parent) {
+        Some((_, _, d)) if d.dir => Ok(()),
+        Some(_) => Err(ENOTDIR),
+        None => Err(ENOENT),
+    }
+}
+
+fn new_object(mode: u32, dir: bool) -> Arc<Object> {
+    Arc::new(Object {
+        ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
+        mode: mode & 0o777,
+        dir,
+        data: Mutex::new(Data { len: 0, capacity: 0, extents: Vec::new() }),
+    })
 }
 
 pub fn name(path: &str) -> Result<Option<&str>, i64> {
@@ -57,17 +94,51 @@ pub fn open(owner: u32, name: &str, flags: u32, mode: u32) -> Result<Arc<Object>
     if flags & O_CREAT == 0 {
         return Err(ENOENT);
     }
-    let object = Arc::new(Object {
-        ino: NEXT_INO.fetch_add(1, Ordering::Relaxed),
-        mode: mode & 0o777,
-        data: Mutex::new(Data {
-            len: 0,
-            capacity: 0,
-            extents: Vec::new(),
-        }),
-    });
+    check_parent(&names, owner, name)?;
+    let object = new_object(mode, false);
     names.push((owner, String::from(name), object.clone()));
     Ok(object)
+}
+
+/// mkdir in a memory mount.
+pub fn mkdir(owner: u32, name: &str, mode: u32) -> Result<(), i64> {
+    let mut names = NAMES.lock();
+    if names.iter().any(|(o, n, _)| *o == owner && n == name) {
+        return Err(EEXIST);
+    }
+    check_parent(&names, owner, name)?;
+    names.push((owner, String::from(name), new_object(mode, true)));
+    Ok(())
+}
+
+/// rmdir in a memory mount: an empty directory only.
+pub fn rmdir(owner: u32, name: &str) -> Result<(), i64> {
+    let mut names = NAMES.lock();
+    let index = names.iter().position(|(o, n, _)| *o == owner && n == name).ok_or(ENOENT)?;
+    if !names[index].2.dir {
+        return Err(ENOTDIR);
+    }
+    let inside = alloc::format!("{name}/");
+    if names.iter().any(|(o, n, _)| *o == owner && n.starts_with(inside.as_str())) {
+        return Err(ENOTEMPTY);
+    }
+    names.remove(index);
+    Ok(())
+}
+
+/// The entries directly in `dir` (a memory mount's directory name, or `\u{1}<ns>:` for
+/// the mount's own): (name, is a directory, inode).
+pub fn children(owner: u32, dir: &str) -> Vec<(String, bool, u64)> {
+    let prefix = if dir.ends_with(':') { String::from(dir) } else { alloc::format!("{dir}/") };
+    NAMES.lock().iter()
+        .filter(|(o, _, _)| *o == owner)
+        .filter_map(|(_, n, f)| n.strip_prefix(prefix.as_str()).filter(|r| !r.is_empty() && !r.contains('/')).map(|r| (String::from(r), f.dir, f.ino)))
+        .collect()
+}
+
+/// The name `object` has (the first, if linked under several), while it has one.
+pub fn name_of(owner: u32, object: &Arc<Object>) -> Option<String> {
+    NAMES.lock().iter().find(|(o, _, f)| *o == owner && Arc::ptr_eq(f, object)).map(|(_, n, _)| n.clone())
 }
 
 pub fn unlink(owner: u32, name: &str) -> Result<(), i64> {
@@ -76,6 +147,9 @@ pub fn unlink(owner: u32, name: &str) -> Result<(), i64> {
         .iter()
         .position(|(o, n, _)| *o == owner && n == name)
         .ok_or(ENOENT)?;
+    if names[index].2.dir {
+        return Err(EISDIR);
+    }
     names.remove(index);
     Ok(())
 }
@@ -91,6 +165,10 @@ pub fn link(owner: u32, old: &str, new: &str) -> Result<(), i64> {
     if names.iter().any(|(o, n, _)| *o == owner && n == new) {
         return Err(EEXIST);
     }
+    if object.dir {
+        return Err(EPERM);
+    }
+    check_parent(&names, owner, new)?;
     names.push((owner, String::from(new), object));
     Ok(())
 }
@@ -99,7 +177,30 @@ pub fn rename(owner: u32, old: &str, new: &str) -> Result<(), i64> {
     let mut names = NAMES.lock();
     let object = names.iter().find(|(o, n, _)| *o == owner && n == old).map(|(_, _, f)| f.clone()).ok_or(ENOENT)?;
     if old == new || names.iter().any(|(o, n, f)| *o == owner && n == new && Arc::ptr_eq(f, &object)) { return Ok(()); }
+    check_parent(&names, owner, new)?;
+    if let Some((_, _, target)) = names.iter().find(|(o, n, _)| *o == owner && n == new) {
+        let inside = alloc::format!("{new}/");
+        match (object.dir, target.dir) {
+            (false, true) => return Err(EISDIR),
+            (true, false) => return Err(ENOTDIR),
+            (true, true) if names.iter().any(|(o, n, _)| *o == owner && n.starts_with(inside.as_str())) => return Err(ENOTEMPTY),
+            _ => {}
+        }
+    }
+    if object.dir && new.starts_with(alloc::format!("{old}/").as_str()) {
+        // Into itself.
+        return Err(EINVAL);
+    }
     names.retain(|(o, n, _)| *o != owner || (n != old && n != new));
+    if object.dir {
+        // The directory's contents move with it.
+        let inside = alloc::format!("{old}/");
+        for (o, n, _) in names.iter_mut() {
+            if *o == owner && let Some(rest) = n.strip_prefix(inside.as_str()) {
+                *n = alloc::format!("{new}/{rest}");
+            }
+        }
+    }
     names.push((owner, String::from(new), object));
     Ok(())
 }
@@ -137,6 +238,21 @@ impl Data {
         Ok(())
     }
 
+    /// Room for `end` bytes at least, for a file that grows by writes: the backing grows
+    /// by its size so far (up to 4 MiB a step), not a page per append (a recording written
+    /// 32 KiB at a time would otherwise be hundreds of extents, each a mapping of its own).
+    fn reserve(&mut self, end: u64) -> Result<(), i64> {
+        if end <= self.capacity {
+            return Ok(());
+        }
+        let need = end.checked_add(4095).ok_or(ENOMEM)? & !4095;
+        let step = (need - self.capacity).max(self.capacity.min(4 << 20));
+        let extent = SharedFrame::new(step)?;
+        self.extents.push((self.capacity, extent));
+        self.capacity += step;
+        Ok(())
+    }
+
     fn read(&self, offset: u64, out: &mut [u8]) -> usize {
         let end = self.len.min(offset.saturating_add(out.len() as u64));
         if offset >= end {
@@ -160,6 +276,10 @@ impl Object {
     pub fn len(&self) -> u64 {
         self.data.lock().len
     }
+    /// st_mode: a regular file or a memory mount's directory.
+    pub fn mode_bits(&self) -> u32 {
+        if self.dir { S_IFDIR | self.mode } else { S_IFREG | self.mode }
+    }
     pub fn resize(&self, len: u64) -> Result<(), i64> {
         self.data.lock().resize(len)
     }
@@ -173,7 +293,9 @@ impl Object {
             return Ok((0, offset));
         }
         let end = offset.checked_add(bytes.len() as u64).ok_or(EINVAL)?;
+        WRITTEN.fetch_add(bytes.len() as u64, Ordering::Relaxed);
         if end > d.len {
+            d.reserve(end)?;
             d.resize(end)?;
         }
         for (at, f) in &d.extents {
