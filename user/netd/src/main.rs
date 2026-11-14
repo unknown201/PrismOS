@@ -1768,27 +1768,39 @@ fn serve(ep: CapSlot) -> ! {
                     None => ipc::Message::new(1),
                 }
             }
-            net::TCP_RECV_FRAME => {
+            net::TCP_RECV_FRAME => 'reply: {
                 let (h, max, off) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2) as usize);
                 let frame = msg.caps().first().copied();
+                // data[3] != 0: the caller wants the readiness after the read as well.
+                let with_bits = msg.len() >= 4 && msg.word(3) != 0;
+                let ready_bits = |s: &tcp::Socket| {
+                    (if s.can_recv() { net::READY_RECV } else { 0 })
+                        | (if s.can_send() { net::READY_SEND } else { 0 })
+                        | (if s.is_open() { net::READY_OPEN } else { 0 })
+                        | (if peer_finished(s) { net::READY_FINISHED } else { 0 })
+                        | (if matches!(s.state(), tcp::State::Closed) { net::READY_ERROR } else { 0 })
+                };
+                // Nothing to receive: answered from the socket, without mapping the caller's
+                // frame (linuxd asks this way for every poll of a connection it holds no
+                // bytes of; a map and an unmap each time cost more than the poll).
+                let empty = with_conn_recv(my_net, h, |s| {
+                    (if s.can_recv() { None } else { Some((peer_finished(s), if with_bits { ready_bits(s) } else { 0 })) }, 0)
+                });
+                if let Some(Some((finished, bits))) = empty {
+                    if let Some(f) = frame {
+                        let _ = cap::delete(f);
+                    }
+                    break 'reply ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(0);
+                }
                 let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::RW).ok().map(|va| (va, pages))));
                 let reply = match mapped {
                     Some((va, pages)) if off < (pages * 4096) as usize => {
                         let len = ((pages * 4096) as usize - off).min(max);
                         // SAFETY: pages writable pages mapped at va until unmapped below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
-                        // data[3] != 0: the caller wants the readiness after the read as well.
-                        let with_bits = msg.len() >= 4 && msg.word(3) != 0;
                         let r = with_conn_recv(my_net, h, |s| {
                             let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
-                            let mut bits = 0;
-                            if with_bits {
-                                bits = (if s.can_recv() { net::READY_RECV } else { 0 })
-                                    | (if s.can_send() { net::READY_SEND } else { 0 })
-                                    | (if s.is_open() { net::READY_OPEN } else { 0 })
-                                    | (if peer_finished(s) { net::READY_FINISHED } else { 0 })
-                                    | (if matches!(s.state(), tcp::State::Closed) { net::READY_ERROR } else { 0 });
-                            }
+                            let bits = if with_bits { ready_bits(s) } else { 0 };
                             ((n == 0 && peer_finished(s), n, bits), n)
                         });
                         let _ = mem::unmap_from(0, va, pages);
