@@ -54,5 +54,6 @@ fn main() {
     for s in &plan.steps {
         *counts.entry(s.kernel.name()).or_insert(0) += 1;
     }
-    println!("{} nodes -> {} launches {:?}; constants {} KiB, activations {} KiB", model.nodes.len(), plan.steps.len(), counts, plan.consts.len() >> 10, plan.act_bytes >> 10);
+    let waits = plan.independent_of_next().iter().filter(|&&free| !free).count();
+    println!("{} nodes -> {} launches {:?}, {waits} of them wait for the one before; constants {} KiB, activations {} KiB", model.nodes.len(), plan.steps.len(), counts, plan.consts.len() >> 10, plan.act_bytes >> 10);
 }
