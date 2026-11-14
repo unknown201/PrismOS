@@ -322,10 +322,26 @@ Frigate never holds a GPU address, a kernel or the `gpu` capability, and needs n
 below; the camera benchmark measured decode at about 3% of the machine for five sub
 streams at 20 fps, so that gate is not on this path.
 
-Checked so far: the image boots in local QEMU with detectd started and no card; host
-tests drive the plugin's model class against a stand-in for the system call
-(`tools/test_frigate_gpu.py`). Not yet checked: the system call from a Linux process,
-detectd on the card, and Frigate's detections through it.
+Checked: the image boots in local QEMU with detectd started and no card; host tests
+drive the plugin's model class against a stand-in for the system call
+(`tools/test_frigate_gpu.py`); and on the RTX 2060 (2026-11-14) a bare Linux process,
+`linux/detect-probe`, sent 50 frames through the system call, linuxd and detectd:
+
+```text
+prism> store tag #820 detector
+prism> run detect-probe 50
+detectd: node #820: 260 launches of 11 kernels; 27849 KiB of constants and 52512 KiB of activations in VRAM, 989 KiB shared; planned in 54 ms, loaded in 1426 ms
+detect-probe: model input [1, 3, 320, 320] as 307200 bytes, output [1, 84, 2100, 0] as 705600 bytes
+detect-probe: 50 frames: 14258 us each on the GPU, 15811 us each for the caller (best 11434); output sum 1247621527 largest 334635 (thousandths)
+```
+
+ONNX Runtime's output for the same byte frame sums to 1247621487 with the same largest
+value (`check_detector.py --pattern --reference` on a plan made with `--bytes`). The
+system call adds about 1.5 ms to a frame (two copies of the frame and the tensor, two
+IPC hops). The average on the card is above `detect check`'s 10.1 ms here: VM 126 has two
+vCPUs and gpud waits for the card by polling, so it competes with linuxd and the console
+for them ("every CPU busy" on the console during the run). To be measured again once the
+VM has the cores Frigate needs. Not yet checked: Frigate's detections through the plugin.
 
 ### Checking it
 
