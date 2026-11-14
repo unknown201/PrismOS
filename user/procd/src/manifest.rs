@@ -151,6 +151,7 @@ impl Manifest {
                     "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
                     "services" => {
                         for service in parse_array(value) {
+                            service_name(&service)?;
                             if !program_services.contains(&service) { program_services.push(service); }
                         }
                     },
@@ -179,6 +180,7 @@ impl Manifest {
                         "requires" => c.requires = parse_array(value),
                         "services" => {
                             for service in parse_array(value) {
+                                service_name(&service)?;
                                 if !c.services.contains(&service) { c.services.push(service); }
                             }
                         },
@@ -286,6 +288,16 @@ fn parse_array(v: &str) -> Vec<String> {
         return Vec::new();
     };
     inner.split(',').filter_map(parse_string).filter(|s| !s.is_empty()).collect()
+}
+
+/// A service as a manifest may write it: a name of lower-case letters, digits and hyphens,
+/// with at most one trailing `?` (optional, see `grant_services`).
+fn service_name(service: &str) -> Result<(), String> {
+    let name = service.strip_suffix('?').unwrap_or(service);
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(alloc::format!("`{service}` is not a service name"));
+    }
+    Ok(())
 }
 
 /// Which of a program's services its owner gets. `gated` services need the policy's leave

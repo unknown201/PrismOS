@@ -23,7 +23,7 @@ fn frigate_is_an_explicit_service_workload_with_private_persistent_mounts() {
     assert_eq!(c.prefer, ["gpu"]);
     assert_eq!(c.binary, "frigate");
     assert!(c.services.iter().any(|s| s == "linux"));
-    assert!(c.services.iter().any(|s| s == "gpu-buffer"));
+    assert!(c.services.iter().any(|s| s == "gpu-buffer?"));
     assert!(c.services.iter().any(|s| s == "gpu-detect?"));
     assert!(!c.services.iter().any(|s| s == "gpu"));
     assert!(c.services.iter().any(|s| s == "rootfs=frigate-rootfs.tar"));
@@ -75,4 +75,17 @@ fn an_optional_service_is_granted_when_allowed_and_left_out_otherwise() {
     let m = manifest::Manifest::parse("frigate", include_str!("../../../linux/frigate/frigate.manifest.toml")).unwrap();
     let granted = manifest::grant_services(&m.components[0].services, &gated, &machine, |s| s == "gpu-buffer").unwrap();
     assert!(granted.iter().any(|s| s == "gpu-buffer") && !granted.iter().any(|s| s.starts_with("gpu-detect")));
+    // Neither GPU service granted: it starts all the same (the detector uses the CPU).
+    let granted = manifest::grant_services(&m.components[0].services, &gated, &machine, |_| false).unwrap();
+    assert!(!granted.iter().any(|s| s.starts_with("gpu")));
+    // Only a plain name with at most one mark is a service.
+    for bad in ["gpu-detect??", "?", "gpu detect", "GPU", "gpu-detect?x"] {
+        let text = format!("[program]
+abi = \"linux\"
+[[component]]
+name = \"probe\"
+services = [\"{bad}\"]
+");
+        assert!(manifest::Manifest::parse("probe", &text).is_err(), "{bad:?} parsed as a service");
+    }
 }

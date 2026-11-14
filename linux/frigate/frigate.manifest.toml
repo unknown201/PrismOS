@@ -32,7 +32,7 @@ args = "-B /prism-frigate.py"
 # gpu-detect: object detection on the node's GPU through detectd (the prism_native
 # detector). Optional (the `?`): with `policy allow use service:gpu-detect to svc:frigate`
 # Frigate detects on the GPU, without it the detector falls back to the CPU.
-services = ["gpu-buffer", "gpu-detect?"]
+services = ["gpu-buffer?", "gpu-detect?"]
 # The store mounts belong to svc:frigate; camera credentials and recordings stay private.
 # /tmp/cache (recording segments before they are moved to /media, ZeroMQ sockets, preview
 # frames) is kept in memory, as Docker's tmpfs for it: on the store every recorded byte was
