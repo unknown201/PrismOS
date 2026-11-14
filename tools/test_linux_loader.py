@@ -345,6 +345,21 @@ def main():
                     stamp = int(data.rsplit(b'python-probe: machine realtime and absolute waits OK ', 1)[1].split()[0])
                     assert abs(time.time() - stamp) < 600, 'Linux realtime differs from the machine clock'
                 print(command, 'OK', flush=True)
+            # PRISM_TEST_THEN='ps;sleep 5;ps': shell commands typed after the cases, each
+            # given a few seconds, their output in the serial log (diagnostics).
+            for line in [c for c in os.environ.get('PRISM_TEST_THEN', '').split(';') if c]:
+                if line.startswith('sleep '):
+                    time.sleep(float(line.split()[1]))
+                    continue
+                serial.sendall(line.encode() + bytes([13]))
+                end = time.monotonic() + 3
+                while time.monotonic() < end:
+                    try:
+                        chunk = serial.recv(65536)
+                        if chunk:
+                            log.write(chunk); log.flush()
+                    except socket.timeout:
+                        pass
             if options.keep:
                 print(f'keeping QEMU up for {options.keep}s (serial {SERIAL})', flush=True)
                 time.sleep(options.keep)

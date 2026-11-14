@@ -318,7 +318,7 @@ pub fn insert_children() {
 fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs, vfork: Option<Arc<TaskCell>>) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
     let why = |what: &'static str| { let (n, p) = (parent.name.clone(), parent.pid); move |e| { refused(&alloc::format!("{n} pid {p}: fork refused (EAGAIN): {what} {e:?}")); EAGAIN } };
-    thread::process_set_supervisor(process, slots::ARG0).map_err(why("process_set_supervisor"))?;
+    thread::process_set_supervisor(process, crate::syscall_fallback()).map_err(why("process_set_supervisor"))?;
     crate::wake::phase("fork: supervisors");
     crate::attach_supervisors(process);
     let kpid = thread::process_kernel_pid(process).map_err(why("process_kernel_pid"))?;

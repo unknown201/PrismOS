@@ -668,7 +668,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             let process = thread::process_create(ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
             built.push((slot, alloc::vec![process]));
             let _ = thread::process_set_name(process, &name);
-            thread::process_set_supervisor(process, slots::ARG0).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+            thread::process_set_supervisor(process, crate::syscall_fallback()).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
             crate::attach_supervisors(process);
             let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
             let mut m = mm::Mm::new(slot, process);
