@@ -1,0 +1,14 @@
+# Roadmap 4g isolation acceptance (ADR-018): its own principal, so its own linuxd instance.
+[program]
+name = "isolation-hog"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /isolation.py hog"
+movable = false
