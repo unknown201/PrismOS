@@ -113,6 +113,9 @@ def main():
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
             '-display', 'none', '-no-reboot']
+    # PRISM_LINUX_SHARED=1: Linux programs under the node-wide linuxd (A/B until S4.4).
+    if os.environ.get('PRISM_LINUX_SHARED'):
+        args += ['-fw_cfg', 'name=opt/prism/linux-shared,string=1']
     log = open(OUT / 'vlan-serial.log', 'wb')
     errors = open(OUT / 'vlan-qemu.log', 'wb')
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
