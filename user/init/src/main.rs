@@ -331,7 +331,10 @@ fn main(_arg: u64) {
         Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "procd", "", &[
+    // A/B runs of the per-program linuxd (ADR-018, until S4.4): the host's
+    // `opt/prism/linux-shared` puts every Linux program on the node-wide linuxd.
+    let procd_args = if fw_cfg_file("opt/prism/linux-shared").is_some() { "linux-shared" } else { "" };
+    start_service(&archive, "procd", procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on

@@ -180,6 +180,10 @@ def main():
     # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
     # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
     # cloud store).
+    # PRISM_LINUX_SHARED=1: every Linux program under the node-wide linuxd (A/B against the
+    # per-program instances, until S4.4).
+    if os.environ.get('PRISM_LINUX_SHARED'):
+        args += ['-fw_cfg', 'name=opt/prism/linux-shared,string=1']
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
