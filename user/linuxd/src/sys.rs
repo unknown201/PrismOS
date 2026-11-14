@@ -1304,7 +1304,22 @@ fn fd_path(path: &str) -> Option<u64> {
     }
 }
 
+/// The slowest open of the last 30 s under a task lock (microseconds, path, result): the
+/// longest task holder in soaks 92-93 (68-93 ms on average); the 30 s summary says which.
+pub static SLOWEST_OPEN: spin::Mutex<(u64, String, i64)> = spin::Mutex::new((0, String::new(), 0));
+
 fn openat(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
+    let started = now_us();
+    let r = openat_in(t, dirfd, path, flags, mode);
+    let took = now_us().saturating_sub(started);
+    if took > SLOWEST_OPEN.lock().0 {
+        let p = t.mm.cstr(path).unwrap_or_default();
+        *SLOWEST_OPEN.lock() = (took, p, match r { Ok(v) => v, Err(e) => -e });
+    }
+    r
+}
+
+fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
     // Opening a descriptor by its /proc name opens what it refers to: FFmpeg reading
     // `-i /dev/stdin` fed by a pipe got the console device instead, whose read answers

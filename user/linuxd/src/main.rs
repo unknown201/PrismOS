@@ -1845,6 +1845,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 })
             };
             dprintln!("linuxd: children's ends waiting for their parents: {pending}, the oldest {} ms", oldest / 1000);
+            let (open_us, open_path, open_r) = core::mem::take(&mut *sys::SLOWEST_OPEN.lock());
+            if open_us > 0 {
+                dprintln!("linuxd: slowest open in 30 s: {} ms, {open_path} ({open_r})", open_us / 1000);
+            }
             let (images, image_pages) = vfs::image_cache();
             dprintln!("linuxd: program images: {images} cached, {} MiB", image_pages / 256);
             let slabs = prism_rt::mem::heap::small_slabs();
