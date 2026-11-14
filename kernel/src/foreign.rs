@@ -89,6 +89,7 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
     }
     // The supervisor sees the thread now; a requested interrupt is moot.
     t.interrupt_pending.store(false, Ordering::Relaxed);
+    crate::prof::linux_call(t, frame.rax);
     if !fill_registers(t, frame, SYSCALL) {
         crate::kprintln!("{}: foreign syscall {} with no IPC buffer; thread killed", t.name(), frame.rax);
         sched::exit_current();
@@ -215,6 +216,7 @@ pub fn on_supervisor_reply(t: &Arc<Thread>) {
         call.1.take()
     };
     let parked = t.ipc_buffer().is_some_and(|b| b.label == REPLY_PARK);
+    crate::prof::linux_reply(t, parked);
     on_reply(t);
     if parked && let Some((label, data)) = early {
         let Some(dst) = t.ipc_buffer() else { return };

@@ -271,6 +271,7 @@ pub fn note_kernel_entry(kind: u64) {
     let me = current() as usize;
     ENTRY_KIND[me].store(kind, Ordering::Relaxed);
     ENTRY_AT[me].store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
+    crate::prof::enter(kind);
 }
 
 fn describe_entry(cpu: usize, now: u64) -> alloc::string::String {

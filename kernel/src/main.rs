@@ -22,6 +22,7 @@ mod migrate;
 mod mm;
 mod obj;
 mod panic;
+mod prof;
 mod root;
 mod sched;
 mod syscall;
