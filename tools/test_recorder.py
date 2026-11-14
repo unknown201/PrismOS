@@ -1,0 +1,140 @@
+"""The native recorder in QEMU against a fake camera (native recorder proposal, stage R1).
+
+    cargo xtask build
+    cargo build -p prism-rec --example record
+    python tools/test_recorder.py [--accel whpx|tcg] [--clip doorbell_main] [--seconds 36]
+
+Starts tools/fixtures/fake-camera.py on this PC (a clip from out/camera-bench over RTSP
+with Digest authentication), boots the image, runs `recorder-check` against it, and
+compares the segments it put on the store with the ones the same code writes on the PC
+from the same camera (examples/record.rs): three segments, ten seconds apart, of the PC's
+sizes (as far as `store ls` prints them). Never deploys or uploads.
+"""
+import argparse
+import importlib.util
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+SERIAL = int(os.environ.get('RECORDER_SERIAL', 14856))
+CAMERA_PORT = int(os.environ.get('RECORDER_CAMERA_PORT', 18554))
+
+
+def fake_camera(clip):
+    spec = importlib.util.spec_from_file_location('fake_camera', ROOT / 'tools/fixtures/fake-camera.py')
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    options = argparse.Namespace(bind='127.0.0.1', port=CAMERA_PORT, fps=20, user='admin', password='secret')
+    path = OUT / 'camera-bench' / f'{clip}.mkv'
+    assert path.exists(), f'no {path}: capture the clips first (tools/bench_cameras.py says how)'
+    return module.serve(options, {clip: module.pictures(path)})
+
+
+def on_this_pc(clip, seconds, work):
+    """The same camera recorded by the same code here: [(pictures, bytes)] per segment."""
+    exe = ROOT / 'target/debug/examples/record.exe'
+    assert exe.exists(), 'cargo build -p prism-rec --example record'
+    shutil.rmtree(work, ignore_errors=True)
+    out = subprocess.run([str(exe), f'rtsp://admin:secret@127.0.0.1:{CAMERA_PORT}/{clip}', str(seconds), str(work)], capture_output=True, text=True, timeout=seconds + 30)
+    assert out.returncode == 0, out.stdout + out.stderr
+    return [(int(m[1]), int(m[2])) for m in re.finditer(r': (\d+) pictures, [\d.]+ s, (\d+) bytes', out.stdout)]
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('--accel', choices=('whpx', 'tcg'), default='whpx')
+    parser.add_argument('--clip', default='doorbell_main')
+    parser.add_argument('--seconds', type=int, default=36, help='how long the recorder runs (three 10 s segments need 31)')
+    parser.add_argument('--smp', default='4')
+    options = parser.parse_args()
+    camera = fake_camera(options.clip)
+    here = on_this_pc(options.clip, 25, OUT / 'rec-check-pc')
+    assert len(here) >= 2, here
+    print(f'recorder: on this PC: {here}', flush=True)
+
+    varsfile = OUT / 'ovmf-vars-recorder.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(QEMU), *(['-accel', 'whpx'] if options.accel == 'whpx' else ['-cpu', 'Nehalem']), '-machine', 'q35', '-m', '2048', '-smp', options.smp,
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
+            '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
+            '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    with open(OUT / 'recorder-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        serial = None
+        try:
+            deadline = time.monotonic() + 30
+            while serial is None:
+                try:
+                    serial = socket.create_connection(('127.0.0.1', SERIAL), 1)
+                    serial.settimeout(.2)
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(.1)
+
+            def until(marker, timeout):
+                data = b''
+                end = time.monotonic() + timeout
+                while marker not in data and time.monotonic() < end:
+                    try:
+                        chunk = serial.recv(65536)
+                        if not chunk:
+                            raise RuntimeError('QEMU serial closed')
+                        data += chunk
+                        log.write(chunk)
+                        log.flush()
+                    except socket.timeout:
+                        pass
+                assert marker in data, f'no {marker!r}:\n' + data.decode(errors='replace')[-3000:]
+                return data
+
+            def command(line, marker=b'prism> ', timeout=30):
+                serial.sendall(line.encode() + b'\r')
+                return until(marker, timeout).decode(errors='replace')
+
+            until(b'procd: workload webd at', 300 if options.accel == 'tcg' else 90)
+            command('')
+            command(f'run recorder-check media=/var/recorder-check tag=recorder-check cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{options.clip}',
+                    b'recorderd: test: recording', 90)
+            print('recorder: the session is up in the guest', flush=True)
+            time.sleep(options.seconds)
+            listing = command('store ls /var/recorder-check/spool')
+            print(listing.strip()[-900:], flush=True)
+            command('stop recorder-check', b'stopp', 30)
+        finally:
+            if serial:
+                serial.close()
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+            camera.shutdown()
+    names = re.findall(r'(test@\d{14}\+0000\.(?:mp4|part))', listing)
+    assert not [n for n in names if n.endswith('.part')], f'an unfinished file is visible: {names}'
+    # `store ls` prints sizes to a tenth of a KiB or MiB: the PC's first two segments, so rounded.
+    sizes = sorted(float(m[1]) * (1024 if m[2] == 'MiB' else 1) for m in re.finditer(r'([\d.]+) (KiB|MiB)\s+test@\d{14}\+0000\.mp4', listing))
+    assert len(names) >= 3, f'{len(names)} segment(s) on the store after {options.seconds} s: {names}'
+    expect = sorted(size / 1024 for _, size in here[:2])
+    assert all(any(abs(e - got) <= max(0.06, got * 0.011) for got in sizes) for e in expect), f'segment sizes on the store {sizes} KiB, on this PC {expect} KiB'
+    # Names ten seconds apart (a second's rounding either way): every segment was cut at
+    # the camera's key frame at 10 s.
+    stamps = sorted(int(n[5:19]) for n in names)
+    steps = [(b // 100 * 60 + b % 100) - (a // 100 * 60 + a % 100) for a, b in zip(stamps, stamps[1:])]
+    assert all(9 <= s <= 11 for s in steps), f'segments not 10 s apart: {names}'
+    print(f'recorder: {len(names)} segments on the store, 10 s apart, of the sizes this PC wrote OK', flush=True)
+
+
+if __name__ == '__main__':
+    main()

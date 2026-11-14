@@ -182,8 +182,7 @@ impl Session {
             self.bad_payloads += 1;
         }
         for frame in frames {
-            let changed = core::mem::take(&mut assembler.sets_changed);
-            segments.extend(segmenter.push(frame, &assembler.sets, changed));
+            segments.extend(segmenter.push(frame, &assembler.sets));
         }
     }
 
@@ -250,7 +249,7 @@ impl Session {
         let (assembler, segmenter) = (self.assembler.as_mut()?, self.segmenter.as_mut()?);
         let mut done = None;
         if let Some(frame) = assembler.flush() {
-            done = segmenter.push(frame, &assembler.sets, false);
+            done = segmenter.push(frame, &assembler.sets);
         }
         // The last frame may itself have ended a segment: that one is the recording; a
         // one-frame remainder is not worth a file.

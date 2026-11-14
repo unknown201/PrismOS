@@ -28,6 +28,7 @@ members = [
     "user/procd",
     "user/hello",
     "user/pkgd",
+    "user/recorderd",
     "user/blkd",
     "user/commands",
     "user/linuxd",

@@ -1,0 +1,17 @@
+# Diagnostic: the native recorder alone (tools/test_recorder.py): cameras come in its
+# arguments (`run recorder-check media=/var/recorder-check tag=recorder-check cam=<name>,<url>`),
+# segments go to /var/recorder-check/spool under its own service principal.
+[program]
+name = "recorder-check"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+reads = ["recorder-check"]
+writes = ["recorder-check"]
+
+[[component]]
+name = "recorder-check"
+binary = "recorderd"
+services = ["net", "store"]
+movable = false

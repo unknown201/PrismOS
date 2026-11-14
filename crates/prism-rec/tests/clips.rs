@@ -169,13 +169,12 @@ fn record(codec: Codec, raw: &[u8], sizes: &[usize], frame_ticks: u32, target_se
                 errors += 1;
             }
             for frame in frames {
-                let changed = core::mem::take(&mut assembler.sets_changed);
-                segments.extend(segmenter.push(frame, &assembler.sets, changed));
+                segments.extend(segmenter.push(frame, &assembler.sets));
             }
         }
     }
     if let Some(frame) = assembler.flush() {
-        segments.extend(segmenter.push(frame, &assembler.sets, false));
+        segments.extend(segmenter.push(frame, &assembler.sets));
     }
     segments.extend(segmenter.flush());
     Outcome { segments, frames_in: sizes.len(), errors }

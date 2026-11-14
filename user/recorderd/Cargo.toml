@@ -1,0 +1,19 @@
+[package]
+name = "recorderd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Records cameras without FFmpeg: RTSP main streams to MP4 segments on the store"
+
+[[bin]]
+name = "recorderd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-store.workspace = true
+prism-rec.workspace = true
+spin.workspace = true

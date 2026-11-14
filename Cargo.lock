@@ -1243,6 +1243,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "recorderd"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-rec",
+ "prism-rt",
+ "prism-store",
+ "spin 0.10.1",
+]
+
+[[package]]
 name = "rfc6979"
 version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"

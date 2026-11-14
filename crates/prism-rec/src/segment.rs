@@ -51,16 +51,13 @@ pub struct Frame {
 pub struct Assembler {
     codec: Codec,
     pub sets: ParameterSets,
-    /// Set when a parameter set changed since the last frame was handed out: the next
-    /// segment must not share a header with the pictures before.
-    pub sets_changed: bool,
     current: Option<Frame>,
     has_slice: bool,
 }
 
 impl Assembler {
     pub fn new(codec: Codec) -> Assembler {
-        Assembler { codec, sets: ParameterSets::default(), sets_changed: false, current: None, has_slice: false }
+        Assembler { codec, sets: ParameterSets::default(), current: None, has_slice: false }
     }
 
     /// Feed one NAL unit. Returns the frame it completed, if any (the one before it).
@@ -72,9 +69,7 @@ impl Assembler {
         }
         match kind {
             Kind::VideoParameterSet | Kind::SequenceParameterSet | Kind::PictureParameterSet => {
-                if self.sets.take(self.codec, nal) {
-                    self.sets_changed = true;
-                }
+                self.sets.take(self.codec, nal);
                 return done;
             }
             Kind::KeySlice | Kind::Slice => self.has_slice = true,
@@ -144,16 +139,18 @@ impl Segmenter {
         Segmenter { codec, target: 10 * TICKS_PER_SECOND, max_bytes: 24 << 20, current: None, last_timestamp: 0, last_duration: TICKS_PER_SECOND / 20 }
     }
 
-    /// Feed one frame with the parameter sets in force (`sets_changed`: they differ from
-    /// those of the frames before, see `Assembler`). Returns the segment this frame ended.
-    pub fn push(&mut self, frame: Frame, sets: &ParameterSets, sets_changed: bool) -> Option<Segment> {
+    /// Feed one frame with the parameter sets in force. Returns the segment this frame
+    /// ended. A key frame whose parameter sets are not the segment's starts a new one (a
+    /// file has one header); sets that changed and changed back before the frame (a stream
+    /// that repeats them in two spellings) are the same sets.
+    pub fn push(&mut self, frame: Frame, sets: &ParameterSets) -> Option<Segment> {
         let mut done = None;
         if let Some(seg) = &mut self.current {
             let step = frame.timestamp.wrapping_sub(self.last_timestamp);
             // RTP timestamps of a camera stream go forward; a step "back" is a huge one here.
             let broken = step == 0 || step > BREAK_TICKS;
             let long_enough = frame.timestamp.wrapping_sub(seg.start) >= self.target;
-            let cut = broken || (frame.key && (long_enough || sets_changed)) || seg.data.len() + frame.data.len() > self.max_bytes;
+            let cut = broken || (frame.key && (long_enough || seg.sets != *sets)) || seg.data.len() + frame.data.len() > self.max_bytes;
             let duration = if broken { self.last_duration } else { step };
             seg.samples.last_mut().expect("a segment has a first sample").duration = duration;
             self.last_duration = duration;
