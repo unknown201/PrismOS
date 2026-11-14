@@ -343,6 +343,35 @@ vCPUs and gpud waits for the card by polling, so it competes with linuxd and the
 for them ("every CPU busy" on the console during the run). To be measured again once the
 VM has the cores Frigate needs. Not yet checked: Frigate's detections through the plugin.
 
+### Under load: the wait for the card (2026-11-14, evening)
+
+The first Frigate run on VM 126 (8 vCPUs, 12 GiB, all five cameras streaming; the run
+itself was not valid, see below) showed what `detect check` on an idle node could not: a
+frame through detectd took 45 to 62 ms on the card's clock instead of 12. gpud waited for
+the card by looking at the semaphore and yielding, and with every CPU busy each yield
+cost a turn of the other service threads at its priority (linuxd's, mostly). The wait now
+looks for 30 ms on its CPU before it starts yielding (`SPIN_US` in `chan.rs`; a long job
+such as a model upload yields as before). Measured with `detect-probe 200`:
+
+| VM 126, 8 vCPUs | On the card | For the Linux caller |
+|---|---|---|
+| Idle, yielding wait | 11.7 ms | 13.2 ms |
+| Idle, spinning wait | 10.3 ms | 11.8 ms |
+| Every CPU at 100% (eight `busybox dd bs=1` loops), spinning wait | 10.3 ms | 11.8 ms |
+
+The 45 to 62 ms was under Frigate's own load, which could not be repeated without the
+cameras; the same eight-loop load was not measured on the yielding build. gpud still has
+no interrupt from the card: a frame occupies one CPU for its ten milliseconds.
+
+That Frigate run, for the record: `frigate-gpu-check` was placed on the GPU node (it needs
+`requires = ["gpu"]`: `gpu-detect` alone does not steer placement), all five cameras
+streamed (about 25 fps in all), and `prism_native` brought detectd's model up. But the
+workload's supervisor was started twice (the leader was on the other node of a two-node
+cluster and its remote start of a 2 GiB rootfs appears to have timed out and been
+repeated; the procd fix belongs to the Frigate bring-up thread), the two fought over the
+recording files, Frigate's stats froze after about two minutes and it reported no
+detections. There is no Frigate-level detector figure yet.
+
 ### Checking it
 
 ```sh
