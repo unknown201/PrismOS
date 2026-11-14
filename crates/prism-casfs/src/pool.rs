@@ -1481,6 +1481,106 @@ impl Pool {
         r
     }
 
+    /// The byte ranges of a dirty file that differ from its base: the written extents, and
+    /// everything past the base's surviving bytes (truncated, then grown). Sorted, merged.
+    fn changed_ranges(&self, node: u64) -> Vec<(u64, u64)> {
+        let Some(d) = self.dirty.get(&node) else { return Vec::new() };
+        let mut r: Vec<(u64, u64)> = d.extents.iter().map(|(s, v)| (*s, s + v.len() as u64)).filter(|(a, b)| a < b).collect();
+        let kept = d.base_len.min(d.size);
+        if d.size > kept {
+            r.push((kept, d.size));
+        }
+        r.sort_unstable();
+        let mut out: Vec<(u64, u64)> = Vec::new();
+        for (a, b) in r {
+            match out.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => out.push((a, b)),
+            }
+        }
+        out
+    }
+
+    /// A dirty file's new chunk list, re-chunking only around what changed: the base's
+    /// chunks are kept up to the old chunk holding a change, the content is chunked from
+    /// there, and the base's chunks are taken again from the first cut that falls on one of
+    /// their content-defined boundaries with nothing changed between it and the next change.
+    /// A cut depends only on the bytes since the previous cut, so the list is exactly what
+    /// chunking the whole file would give (tests/rechunk.rs), while a few 4 KiB writes in a
+    /// large file re-chunk a few chunks instead of everything after the first of them (a
+    /// database's pages: 63 MB of random writes made 2 GB of new chunks).
+    #[allow(clippy::too_many_arguments)]
+    fn rechunk(&mut self, node: u64, old: &[(u64, u32)], ranges: &[(u64, u64)], base_size: u64, base_len: u64, size: u64,
+               profile: &ChunkProfile) -> Result<Vec<(u64, u32)>> {
+        // Where each old chunk starts, and which old ends are content-defined cuts still
+        // valid in the new file: within the surviving base bytes, and not the last chunk
+        // (its end was the old end of file) unless the file still ends there.
+        let mut starts = Vec::with_capacity(old.len());
+        let mut e = 0u64;
+        for &(_, l) in old {
+            starts.push(e);
+            e += l as u64;
+        }
+        let kept = base_len.min(size);
+        let valid_end = |k: usize| -> bool {
+            let end = starts[k] + old[k].1 as u64;
+            end <= kept && (k + 1 < old.len() || (end == base_size && end == size))
+        };
+        let mut ends = BTreeMap::new();
+        for k in 0..old.len() {
+            if valid_end(k) {
+                ends.insert(starts[k] + old[k].1 as u64, k + 1);
+            }
+        }
+        let mut list: Vec<(u64, u32)> = Vec::new();
+        let mut at = 0u64;
+        let mut k = 0usize; // the old chunk that starts at `at`, while `at` is an old boundary
+        let mut r = 0usize; // the first changed range not yet behind `at`
+        while at < size {
+            // The base's chunks while they end before the next change.
+            let next_change = ranges.get(r).map_or(u64::MAX, |x| x.0);
+            while k < old.len() && starts[k] == at && starts[k] + old[k].1 as u64 <= next_change && valid_end(k) {
+                self.ref_chunk(old[k].0)?;
+                list.push(old[k]);
+                at += old[k].1 as u64;
+                k += 1;
+            }
+            if at >= size {
+                break;
+            }
+            // Chunk the content from `at` until a cut lands on a base boundary past the
+            // changes it has covered, with no change starting before it.
+            let mut buf: Vec<u8> = Vec::new();
+            let mut buf_at = at;
+            loop {
+                if buf.len() < profile.max as usize && buf_at + (buf.len() as u64) < size {
+                    let want = (profile.max as usize * 2).min((size - buf_at) as usize) - buf.len();
+                    let more = self.read_node(node, buf_at + buf.len() as u64, want)?;
+                    buf.extend_from_slice(&more);
+                }
+                let eof = buf_at + buf.len() as u64 >= size;
+                let len = cdc::cut(profile, &buf, eof).ok_or(Error::Corrupt("chunker"))?;
+                let c = self.put_chunk(&buf[..len])?;
+                list.push((c, len as u32));
+                buf.drain(..len);
+                at += len as u64;
+                buf_at = at;
+                while r < ranges.len() && ranges[r].1 <= at {
+                    r += 1;
+                }
+                if at >= size {
+                    break;
+                }
+                let inside_change = ranges.get(r).is_some_and(|x| x.0 < at);
+                if !inside_change && let Some(&j) = ends.get(&at) {
+                    k = j;
+                    break;
+                }
+            }
+        }
+        Ok(list)
+    }
+
     fn materialize_inner(&mut self, node: u64) -> Result<()> {
         let Some(d) = self.dirty.get(&node) else { return Ok(()) };
         let (base, base_size, base_len, size, lo, writer) = (d.base, d.base_size, d.base_len, d.size, d.lo, d.writer);
@@ -1488,7 +1588,6 @@ impl Pool {
             Some(h) if d.hashed == size => Some(*h.finalize().as_bytes()),
             _ => None,
         };
-        let hi = d.extents.iter().next_back().map_or(0, |(s, v)| s + v.len() as u64);
         let unchanged = lo == u64::MAX && size == base_size;
         let mut n = self.get_node(node)?;
         if unchanged {
@@ -1502,51 +1601,8 @@ impl Pool {
         } else {
             let base_inline = base == 0 || self.get_obj(base)?.inline;
             let old = if base_inline { Vec::new() } else { self.chunk_list(base)? };
-            // Keep base chunks that end at or before the first change, except the last one
-            // (its end was forced by the end of the file, not by content).
-            let limit = lo.min(base_len);
-            let mut keep = 0;
-            let mut start = 0u64;
-            while keep + 1 < old.len() && start + old[keep].1 as u64 <= limit {
-                start += old[keep].1 as u64;
-                keep += 1;
-            }
-            let mut ends = BTreeMap::new();
-            let mut e = 0u64;
-            for (i, &(_, l)) in old.iter().enumerate() {
-                e += l as u64;
-                ends.insert(e, i + 1);
-            }
-            let can_resync = base_len == base_size && size == base_size;
-            let mut list: Vec<(u64, u32)> = old[..keep].to_vec();
-            for &(c, _) in &list {
-                self.ref_chunk(c)?;
-            }
-            let mut at = start;
-            let mut buf: Vec<u8> = Vec::new();
-            let mut buf_at = at;
-            while at < size {
-                if buf.len() < profile.max as usize && buf_at + (buf.len() as u64) < size {
-                    let want = (profile.max as usize * 2).min((size - buf_at) as usize) - buf.len();
-                    let more = self.read_node(node, buf_at + buf.len() as u64, want)?;
-                    buf.extend_from_slice(&more);
-                }
-                let eof = buf_at + buf.len() as u64 >= size;
-                let len = cdc::cut(&profile, &buf, eof).ok_or(Error::Corrupt("chunker"))?;
-                let c = self.put_chunk(&buf[..len])?;
-                list.push((c, len as u32));
-                buf.drain(..len);
-                at += len as u64;
-                buf_at = at;
-                if can_resync && at >= hi
-                    && let Some(&i) = ends.get(&at) {
-                        for &(c, l) in &old[i..] {
-                            self.ref_chunk(c)?;
-                            list.push((c, l));
-                        }
-                        break;
-                    }
-            }
+            let ranges = self.changed_ranges(node);
+            let list = self.rechunk(node, &old, &ranges, base_size, base_len, size, &profile)?;
             self.object_from_chunks(&list, size, digest)?
         };
         self.dirty.remove(&node);
