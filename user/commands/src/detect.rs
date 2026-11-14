@@ -10,14 +10,30 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use prism_abi::gpu;
 use prism_detect::plan::{Arg, BLOCK, Loc, Plan};
 use prism_detect::{onnx, plan};
 
 use crate::llm::gpu::{Frame, Gpu, Launch};
 
+/// Which launches wait for the one before them.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Waits {
+    /// Every launch (what any launch list did before the flags existed).
+    All,
+    /// Only where the plan says the next launch depends on this run of launches.
+    Dependent,
+    /// None: wrong results unless the card runs launches in order anyway (a measurement).
+    None,
+}
+
 pub struct Detector {
     gpu: Gpu,
     launches: Vec<Launch>,
+    /// Per launch: the next one does not depend on it (`Plan::independent_of_next`).
+    independent: Vec<bool>,
+    /// Per launch: kernel name and blocks, for a profile.
+    pub steps: Vec<(&'static str, u32)>,
     io: Frame,
     input: Range<usize>,
     output: Range<usize>,
@@ -73,6 +89,8 @@ impl Detector {
                 .collect();
             launches.push(Launch::new(kernel, [s.grid, 1, 1], [BLOCK, 1, 1], &params));
         }
+        let independent = plan.independent_of_next();
+        let steps = plan.steps.iter().map(|s| (s.kernel.name(), s.grid)).collect();
         let summary = alloc::format!(
             "{} launches of {} kernels; {} KiB of constants and {} KiB of activations in VRAM, {} KiB shared; planned in {planned_ms} ms, loaded in {} ms",
             launches.len(),
@@ -85,6 +103,8 @@ impl Detector {
         Ok(Detector {
             gpu,
             launches,
+            independent,
+            steps,
             input: bytes_of(&plan, plan.input)?,
             output: bytes_of(&plan, plan.output)?,
             input_shape: plan.values[plan.input].shape.clone(),
@@ -107,6 +127,27 @@ impl Detector {
     /// One inference; returns the microseconds the card took.
     pub fn run(&mut self) -> Result<u64, String> {
         self.gpu.launch(&self.launches)
+    }
+
+    /// How the following runs are submitted. Returns the launches that still wait.
+    pub fn submit_as(&mut self, waits: Waits, keep_caches: bool) -> usize {
+        let last = self.launches.len().saturating_sub(1);
+        let mut waiting = 0;
+        for (i, l) in self.launches.iter_mut().enumerate() {
+            let no_wait = i < last && (waits == Waits::None || (waits == Waits::Dependent && self.independent[i]));
+            waiting += !no_wait as usize;
+            // The first launch of a list always invalidates: its kernel may be new to the card.
+            l.flags = if no_wait { gpu::LAUNCH_NO_WAIT } else { 0 } | if keep_caches && i > 0 { gpu::LAUNCH_KEEP_CACHES } else { 0 };
+        }
+        waiting
+    }
+
+    /// Launch `step` alone `times` times in one list (each waiting for the one before):
+    /// microseconds for the list. The model's activations are overwritten in place.
+    pub fn repeat(&mut self, step: usize, times: usize) -> Result<u64, String> {
+        let mut l = self.launches[step].clone();
+        l.flags = 0;
+        self.gpu.launch(&alloc::vec![l; times])
     }
 }
 

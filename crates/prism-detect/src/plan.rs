@@ -118,6 +118,69 @@ pub struct Step {
     pub node: usize,
 }
 
+impl Step {
+    /// What the launch touches: (argument, floats from that address, written), as
+    /// gpu/kernels/yolo.cu reads and writes for these parameters. Argument 0 is the
+    /// destination. A strided destination counts whole, from its first to its last float.
+    pub fn reach(&self) -> Vec<(usize, u64, bool)> {
+        let a: Vec<u64> = self.args.iter().map(|a| if let Arg::Imm(v) = a { *v } else { 0 }).collect();
+        let (low, high) = (|v: u64| v & 0xFFFF_FFFF, |v: u64| v >> 32);
+        let reach: Vec<u64> = match self.kernel {
+            Kernel::Conv => {
+                let (icg, positions_in, oc, positions_out, cfg) = (a[4], a[5] * a[6], a[7], a[8] * a[9], a[10]);
+                let (k, groups, quads) = (cfg & 0xff, cfg >> 48, oc.div_ceil(4));
+                vec![(positions_out - 1) * high(a[11]) + oc, (positions_in - 1) * low(a[11]) + icg * groups, quads * k * k * icg * 4, quads * 4]
+            }
+            Kernel::Unary => vec![(a[2] / a[4] - 1) * a[5] + a[4], a[2]],
+            Kernel::Binary => vec![(a[3] / a[5] - 1) * a[6] + a[5], a[3], a[3]],
+            Kernel::Gather => vec![(a[2] - 1) * a[4] + a[5] + a[3], (a[2] - 1) * a[6] + a[7] + a[3]],
+            Kernel::Transpose | Kernel::Softmax => {
+                let n = a[2..if self.kernel == Kernel::Softmax { 5 } else { 6 }].iter().product();
+                vec![n, n]
+            }
+            Kernel::Pool => vec![(a[5] * a[6] - 1) * high(a[8]) + a[2], (a[3] * a[4] - 1) * low(a[8]) + a[2]],
+            Kernel::Upsample => vec![(a[3] * a[5] * a[4] * a[5] - 1) * high(a[6]) + a[2], (a[3] * a[4] - 1) * low(a[6]) + a[2]],
+            Kernel::ToImage => vec![(a[3] - 1) * a[4] + a[2], a[2] * a[3]],
+            Kernel::ToPlain => vec![a[2] * a[3], (a[3] - 1) * a[4] + a[2]],
+            Kernel::ImageU8 => vec![a[2], a[2].div_ceil(4)],
+        };
+        reach.into_iter().enumerate().map(|(i, floats)| (i, floats, i == 0)).collect()
+    }
+
+    /// The byte ranges the launch reads and writes: (region, start, end, written).
+    fn ranges(&self) -> Vec<(u8, u64, u64, bool)> {
+        self.reach()
+            .into_iter()
+            .filter_map(|(arg, floats, written)| match self.args[arg] {
+                Arg::At(Loc::Const(o)) => Some((0, o, o + floats * 4, written)),
+                Arg::At(Loc::Act(o)) => Some((1, o, o + floats * 4, written)),
+                Arg::At(Loc::Io(o)) => Some((2, o, o + floats * 4, written)),
+                Arg::Imm(_) => None,
+            })
+            .collect()
+    }
+}
+
+impl Plan {
+    /// For each step, whether the next step may run without waiting for it: the steps are
+    /// cut into runs in which no launch writes what another reads or writes.
+    pub fn independent_of_next(&self) -> Vec<bool> {
+        let mut out = alloc::vec![false; self.steps.len()];
+        let mut run: Vec<(u8, u64, u64, bool)> = Vec::new();
+        for (i, s) in self.steps.iter().enumerate() {
+            let mine = s.ranges();
+            let clash = mine.iter().any(|a| run.iter().any(|b| a.0 == b.0 && a.1 < b.2 && b.1 < a.2 && (a.3 || b.3)));
+            if clash {
+                run.clear();
+            } else if i > 0 {
+                out[i - 1] = true;
+            }
+            run.extend(mine);
+        }
+        out
+    }
+}
+
 /// A named value of the graph the plan computes (for checking a layer against a reference).
 #[derive(Clone, Debug)]
 pub struct Value {

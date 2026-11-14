@@ -1228,6 +1228,12 @@ pub mod gpu {
     /// for the one before. Reply: data[0] = microseconds for the whole list.
     pub const LAUNCH_LIST: u64 = 15;
     pub const LAUNCH_ENTRY: usize = 128;
+    /// Flags in the high bits of an entry's parameter count. NO_WAIT: the next launch may
+    /// start before this one has finished (the client says they do not depend on each
+    /// other). KEEP_CACHES: the launch does not invalidate the shader, texture and constant
+    /// caches (for launches after the first of a list that loads no new kernel).
+    pub const LAUNCH_NO_WAIT: u32 = 1 << 31;
+    pub const LAUNCH_KEEP_CACHES: u32 = 1 << 30;
     pub const LAUNCH_MAX_PARAMS: usize = 12;
     pub const MAX_BYTES: usize = 400;
     /// Restricted native buffer broker. Only an unbadged, privileged GPU endpoint

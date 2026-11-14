@@ -183,33 +183,9 @@ fn fuses_views_and_places() {
     assert_eq!((cfg & 0xff, cfg >> 24 & 0xff, cfg >> 32 & 0xff, cfg >> 40 & 0xff, cfg >> 48), (3, 1, 0, 0, 1));
 }
 
-/// The largest float index each pointer argument of a launch reaches, by kernel: what
-/// gpu/kernels/yolo.cu reads and writes for these parameters.
-fn extents(kernel: Kernel, a: &[u64]) -> Vec<(usize, u64)> {
-    match kernel {
-        Kernel::Conv => {
-            let (icg, ih, iw, oc, oh, ow, cfg, strides) = (a[4], a[5], a[6], a[7], a[8], a[9], a[10], a[11]);
-            let (k, groups) = (cfg & 0xff, cfg >> 48);
-            let quads = oc.div_ceil(4);
-            vec![(0, (oh * ow - 1) * (strides >> 32) + oc), (1, (ih * iw - 1) * (strides & 0xFFFF_FFFF) + icg * groups), (2, quads * k * k * icg * 4), (3, quads * 4)]
-        }
-        Kernel::Unary => vec![(0, (a[2] / a[4] - 1) * a[5] + a[4]), (1, a[2])],
-        Kernel::Binary => vec![(0, (a[3] / a[5] - 1) * a[6] + a[5]), (1, a[3]), (2, a[3])],
-        Kernel::Gather => vec![(0, (a[2] - 1) * a[4] + a[5] + a[3]), (1, (a[2] - 1) * a[6] + a[7] + a[3])],
-        Kernel::Transpose => vec![(0, a[2] * a[3] * a[4] * a[5]), (1, a[2] * a[3] * a[4] * a[5])],
-        Kernel::Softmax => vec![(0, a[2] * a[3] * a[4]), (1, a[2] * a[3] * a[4])],
-        Kernel::Pool => vec![(0, (a[5] * a[6] - 1) * (a[8] >> 32) + a[2]), (1, (a[3] * a[4] - 1) * (a[8] & 0xFFFF_FFFF) + a[2])],
-        Kernel::Upsample => vec![(0, (a[3] * a[5] * a[4] * a[5] - 1) * (a[6] >> 32) + a[2]), (1, (a[3] * a[4] - 1) * (a[6] & 0xFFFF_FFFF) + a[2])],
-        Kernel::ToImage => vec![(0, (a[3] - 1) * a[4] + a[2]), (1, a[2] * a[3])],
-        Kernel::ToPlain => vec![(0, a[2] * a[3]), (1, (a[3] - 1) * a[4] + a[2])],
-        Kernel::ImageU8 => vec![(0, a[2]), (1, a[2].div_ceil(4))],
-    }
-}
-
 fn assert_in_bounds(p: &Plan) {
     for (i, s) in p.steps.iter().enumerate() {
-        let raw: Vec<u64> = s.args.iter().map(|a| if let Arg::Imm(v) = a { *v } else { 0 }).collect();
-        for (arg, floats) in extents(s.kernel, &raw) {
+        for (arg, floats, _) in s.reach() {
             let Arg::At(loc) = s.args[arg] else { panic!("step {i}: argument {arg} of {:?} is not an address", s.kernel) };
             let (at, region) = match loc {
                 Loc::Const(o) => (o, p.consts.len() as u64),
@@ -220,6 +196,14 @@ fn assert_in_bounds(p: &Plan) {
         }
         assert!(s.grid >= 1);
     }
+}
+
+#[test]
+fn runs_of_independent_launches() {
+    let p = planned(&block());
+    // to_image, conv, conv, pool, gather, binary, to_plain, softmax, binary: the pool and
+    // the gather both only read the second convolution's result.
+    assert_eq!(p.independent_of_next(), [false, false, false, true, false, false, false, false, false]);
 }
 
 #[test]

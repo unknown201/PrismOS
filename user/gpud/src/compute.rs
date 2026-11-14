@@ -39,6 +39,8 @@ pub struct Launch {
     pub grid: [u32; 3],
     pub block: [u32; 3],
     pub params: Vec<u64>,
+    /// `LAUNCH_NO_WAIT` and `LAUNCH_KEEP_CACHES` of the client's entry.
+    pub flags: u32,
 }
 
 impl Launch {
@@ -52,7 +54,7 @@ impl Launch {
                 u64::from_le_bytes(w)
             })
             .collect();
-        Launch { kernel, grid, block, params }
+        Launch { kernel, grid, block, params, flags: 0 }
     }
 
     /// The client's launch list (`gpu::LAUNCH_LIST` entries).
@@ -64,12 +66,14 @@ impl Launch {
             if kernel >= kernels {
                 return Err(alloc::format!("launch {i}: kernel {kernel} not loaded"));
             }
-            let n = (get32(e, 28) as usize).min(prism_abi::gpu::LAUNCH_MAX_PARAMS);
+            let flags = get32(e, 28) & (prism_abi::gpu::LAUNCH_NO_WAIT | prism_abi::gpu::LAUNCH_KEEP_CACHES);
+            let n = ((get32(e, 28) & 0xFF) as usize).min(prism_abi::gpu::LAUNCH_MAX_PARAMS);
             out.push(Launch {
                 kernel,
                 grid: [get32(e, 4), get32(e, 8), get32(e, 12)],
                 block: [get32(e, 16), get32(e, 20), get32(e, 24)],
                 params: (0..n).map(|p| get64(e, 32 + p * 8)).collect(),
+                flags,
             });
         }
         Ok(out)
@@ -237,7 +241,7 @@ impl Rm {
                     r[o..o + len].copy_from_slice(&p.to_le_bytes()[..len]);
                 }
                 let root_va = roots_va + slot as u64 * 4096;
-                let q = qmd(k, l.grid, l.block, root_va, 4096);
+                let q = qmd(k, l.grid, l.block, root_va, 4096, l.flags & prism_abi::gpu::LAUNCH_KEEP_CACHES == 0);
                 for (i, w) in q.iter().enumerate() {
                     qmds.write_u32(slot * 256 + i * 4, *w);
                 }
@@ -247,9 +251,11 @@ impl Rm {
                     (qmd_va >> 8) as u32,
                     mthd(SUBC, 0x02BC, 1), // SEND_SIGNALING_PCAS_B: INVALIDATE | SCHEDULE
                     3,
-                    mthd(SUBC, 0x0110, 1), // WAIT_FOR_IDLE: the next launch sees this one's writes
-                    0,
                 ]);
+                if l.flags & prism_abi::gpu::LAUNCH_NO_WAIT == 0 {
+                    // WAIT_FOR_IDLE: the next launch sees this one's writes.
+                    words.extend([mthd(SUBC, 0x0110, 1), 0]);
+                }
             }
             total += self.run_push(g, &words, "launch list")?;
         }
@@ -319,12 +325,14 @@ impl Rm {
 
 /// The QMD v2.2 for one launch (field positions from clc3c0qmd.h; identical in Turing's
 /// v2.3).
-fn qmd(k: &Kernel, grid: [u32; 3], block: [u32; 3], root_va: u64, root_len: u64) -> [u32; 64] {
+fn qmd(k: &Kernel, grid: [u32; 3], block: [u32; 3], root_va: u64, root_len: u64, invalidate: bool) -> [u32; 64] {
     {
         let mut q = [0u32; 64];
         bits(&mut q, 134, 134, 1); // SM_GLOBAL_CACHING_ENABLE
-        for b in 186..=191 {
-            bits(&mut q, b, b, 1); // invalidate texture/shader/instruction/constant caches
+        if invalidate {
+            for b in 186..=191 {
+                bits(&mut q, b, b, 1); // invalidate texture/shader/instruction/constant caches
+            }
         }
         bits(&mut q, 378, 378, 1); // API_VISIBLE_CALL_LIMIT_NO_CHECK
         bits(&mut q, 415, 384, grid[0] as u64); // CTA_RASTER_WIDTH
