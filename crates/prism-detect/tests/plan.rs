@@ -202,6 +202,7 @@ fn extents(kernel: Kernel, a: &[u64]) -> Vec<(usize, u64)> {
         Kernel::Upsample => vec![(0, (a[3] * a[5] * a[4] * a[5] - 1) * (a[6] >> 32) + a[2]), (1, (a[3] * a[4] - 1) * (a[6] & 0xFFFF_FFFF) + a[2])],
         Kernel::ToImage => vec![(0, (a[3] - 1) * a[4] + a[2]), (1, a[2] * a[3])],
         Kernel::ToPlain => vec![(0, a[2] * a[3]), (1, (a[3] - 1) * a[4] + a[2])],
+        Kernel::ImageU8 => vec![(0, a[2]), (1, a[2].div_ceil(4))],
     }
 }
 
@@ -219,6 +220,20 @@ fn assert_in_bounds(p: &Plan) {
         }
         assert!(s.grid >= 1);
     }
+}
+
+#[test]
+fn byte_frames() {
+    let bytes = block();
+    let p = plan::plan_for(&onnx::parse(&bytes).unwrap(), plan::Input::Bytes { scale: 0.5 }).unwrap();
+    // The frame is read from the start of the shared region and scaled into an image the
+    // first convolution reads directly.
+    assert_eq!(kernels(&p)[..2], [Kernel::ImageU8, Kernel::Conv]);
+    assert_eq!(p.steps[0].args[1], Arg::At(Loc::Io(0)));
+    assert_eq!(p.steps[0].args[3], Arg::Imm(0.5f32.to_bits() as u64));
+    assert_eq!(p.input_bytes, 3 * 6 * 10);
+    assert_eq!(planned(&bytes).input_bytes, 3 * 6 * 10 * 4);
+    assert_in_bounds(&p);
 }
 
 #[test]

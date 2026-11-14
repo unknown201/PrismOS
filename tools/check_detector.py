@@ -63,6 +63,9 @@ def main():
         k = kernels.setdefault(step['kernel'], module.get_function(step['kernel']))
         wide = WIDE.get(step['kernel'], ())
         params = tuple(at(a) if isinstance(a, list) else np.uint64(a) if i in wide else np.uint32(a) for i, a in enumerate(step['args']))
+        if step['kernel'] == 'image_u8':
+            # A float parameter, carried as its bits.
+            params = params[:3] + (np.uint32(step['args'][3]).view(np.float32),)
         launches.append((k, (step['grid'],), (plan['block'],), params))
 
     def value(v):
@@ -88,8 +91,16 @@ def main():
     else:
         image = np.random.default_rng(1).random(shape, dtype=np.float32)
 
+    if plan['bytes_input']:
+        # The plan takes the frame as [H, W, C] bytes; the reference gets the same values.
+        frame8 = np.round(image[0].transpose(1, 2, 0) * 255).astype(np.uint8)
+        image = (frame8.astype(np.float32) * np.float32(1.0 / 255.0)).transpose(2, 0, 1)[None]
+
     def run(frame):
-        value(plan['values'][plan['input']])[...] = cp.asarray(frame)
+        if plan['bytes_input']:
+            io.view(cp.uint8)[:frame8.size] = cp.asarray(frame8.reshape(-1))
+        else:
+            value(plan['values'][plan['input']])[...] = cp.asarray(frame)
         for k, grid, block, params in launches:
             k(grid, block, params)
 

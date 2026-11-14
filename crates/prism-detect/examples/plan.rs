@@ -16,16 +16,19 @@ fn loc(l: Loc) -> String {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let bytes_input = args.iter().any(|a| a == "--bytes");
+    args.retain(|a| a != "--bytes");
     if args.len() != 3 {
-        eprintln!("usage: plan <model.onnx> <out dir>");
+        eprintln!("usage: plan <model.onnx> <out dir> [--bytes]   (--bytes: the input is a [H, W, C] byte frame scaled by 1/255)");
         std::process::exit(2);
     }
     let bytes = std::fs::read(&args[1]).expect("read model");
     let model = prism_detect::onnx::parse(&bytes).unwrap_or_else(|e| panic!("parse: {e}"));
-    let plan = prism_detect::plan::plan(&model).unwrap_or_else(|e| panic!("plan: {e}"));
+    let how = if bytes_input { prism_detect::plan::Input::Bytes { scale: 1.0 / 255.0 } } else { prism_detect::plan::Input::Floats };
+    let plan = prism_detect::plan::plan_for(&model, how).unwrap_or_else(|e| panic!("plan: {e}"));
     let mut j = String::new();
-    write!(j, "{{\"block\":{},\"act_bytes\":{},\"io_bytes\":{},\"const_bytes\":{},\"input\":{},\"output\":{},\n\"steps\":[\n", prism_detect::plan::BLOCK, plan.act_bytes, plan.io_bytes, plan.consts.len(), plan.input, plan.output).unwrap();
+    write!(j, "{{\"block\":{},\"act_bytes\":{},\"io_bytes\":{},\"bytes_input\":{bytes_input},\"const_bytes\":{},\"input\":{},\"output\":{},\n\"steps\":[\n", prism_detect::plan::BLOCK, plan.act_bytes, plan.io_bytes, plan.consts.len(), plan.input, plan.output).unwrap();
     for (i, s) in plan.steps.iter().enumerate() {
         let a: Vec<String> = s
             .args

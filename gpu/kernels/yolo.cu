@@ -226,3 +226,10 @@ extern "C" __global__ void to_plain(float *dst, const float *src, unsigned c, un
     if (ch >= c) return;
     dst[i] = src[(size_t)pos * sstride + ch];
 }
+
+// Bytes (a camera frame, [H][W][C]) to a float image of the same order: dst = src * scale.
+extern "C" __global__ void image_u8(float *dst, const unsigned char *src, unsigned n, float scale)
+{
+    unsigned i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = (float)src[i] * scale;
+}

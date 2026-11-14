@@ -48,10 +48,11 @@ pub enum Kernel {
     Upsample,
     ToImage,
     ToPlain,
+    ImageU8,
 }
 
 impl Kernel {
-    pub const ALL: [Kernel; 10] = [Kernel::Conv, Kernel::Unary, Kernel::Binary, Kernel::Gather, Kernel::Transpose, Kernel::Softmax, Kernel::Pool, Kernel::Upsample, Kernel::ToImage, Kernel::ToPlain];
+    pub const ALL: [Kernel; 11] = [Kernel::Conv, Kernel::Unary, Kernel::Binary, Kernel::Gather, Kernel::Transpose, Kernel::Softmax, Kernel::Pool, Kernel::Upsample, Kernel::ToImage, Kernel::ToPlain, Kernel::ImageU8];
 
     /// The function's name in `cuda/yolo.cubin`.
     pub fn name(self) -> &'static str {
@@ -66,6 +67,7 @@ impl Kernel {
             Kernel::Upsample => "upsample",
             Kernel::ToImage => "to_image",
             Kernel::ToPlain => "to_plain",
+            Kernel::ImageU8 => "image_u8",
         }
     }
 }
@@ -85,6 +87,12 @@ pub enum Loc {
 }
 
 impl Loc {
+    fn offset(self) -> u64 {
+        match self {
+            Loc::Const(o) | Loc::Act(o) | Loc::Io(o) => o,
+        }
+    }
+
     fn plus(self, bytes: u64) -> Loc {
         match self {
             Loc::Const(o) => Loc::Const(o + bytes),
@@ -120,6 +128,16 @@ pub struct Value {
     pub image: Option<(usize, usize)>,
 }
 
+/// How the caller supplies the model's input.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Input {
+    /// Little-endian f32 in ONNX's order (`[1, C, H, W]`).
+    Floats,
+    /// One byte per value, `[H, W, C]` (a camera frame as Frigate holds it); each becomes
+    /// `byte * scale` (1/255 for a model that expects 0..1).
+    Bytes { scale: f32 },
+}
+
 #[derive(Debug)]
 pub struct Plan {
     /// Constants as little-endian f32, to be placed at one address.
@@ -130,6 +148,8 @@ pub struct Plan {
     pub io_bytes: u64,
     pub steps: Vec<Step>,
     pub values: Vec<Value>,
+    /// Bytes the caller writes at the start of the input/output region before a run.
+    pub input_bytes: usize,
     /// Indices into `values`.
     pub input: usize,
     pub output: usize,
@@ -883,6 +903,12 @@ fn placement<'a>(m: &Model<'a>, shapes: &BTreeMap<&'a str, Vec<usize>>, input: &
 /// (`values[input]`) from the start of the input/output region and leaves the output
 /// (`values[output]`) there too, both in ONNX's order.
 pub fn plan(model: &Model) -> Result<Plan> {
+    plan_for(model, Input::Floats)
+}
+
+/// As [`plan`], with the input supplied as `how` says (always at the start of the
+/// input/output region).
+pub fn plan_for(model: &Model, how: Input) -> Result<Plan> {
     let mut init = BTreeMap::new();
     for (i, t) in model.initializers.iter().enumerate() {
         init.insert(t.name, i);
@@ -902,8 +928,22 @@ pub fn plan(model: &Model) -> Result<Plan> {
     for dry in [true, false] {
         let mut p = Planner::new(model, init.clone(), shapes, place, output.name, dry);
         // The input is the first thing in the input/output region.
-        let t = T::plain(p.alloc_io(elements(&input_shape)?)?, input_shape.clone());
-        p.define(input.name, t);
+        let count = elements(&input_shape)?;
+        let input_bytes = match how {
+            Input::Floats => {
+                let t = T::plain(p.alloc_io(count)?, input_shape.clone());
+                p.define(input.name, t);
+                count * 4
+            }
+            Input::Bytes { scale } => {
+                let bytes = Loc::Io(p.alloc_io(count.div_ceil(4))?.offset());
+                let (c, h, w) = (input_shape[1], input_shape[2], input_shape[3]);
+                let t = p.scratch_image(c, h, w)?;
+                p.push(Kernel::ImageU8, count, vec![t.at(), Arg::At(bytes), imm(count), Arg::Imm(scale.to_bits() as u64)]);
+                p.define(input.name, t);
+                count
+            }
+        };
         p.run(&silu)?;
         // The output in ONNX's order in the input/output region: there already, or copied.
         let out = p.plain(output.name)?;
@@ -920,7 +960,7 @@ pub fn plan(model: &Model) -> Result<Plan> {
         }
         let find = |name: &str| p.values.iter().rposition(|v| v.name == name).ok_or_else(|| alloc::format!("{name} is never computed"));
         let (input, output) = (find(input.name)?, find(output.name)?);
-        return Ok(Plan { consts: p.consts, act_bytes: p.act_bytes.max(ALIGN), io_bytes: p.io_bytes, steps: p.steps, values: p.values, input, output });
+        return Ok(Plan { consts: p.consts, act_bytes: p.act_bytes.max(ALIGN), io_bytes: p.io_bytes, input_bytes, steps: p.steps, values: p.values, input, output });
     }
     unreachable!()
 }
