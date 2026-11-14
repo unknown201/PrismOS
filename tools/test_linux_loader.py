@@ -4,6 +4,7 @@ Run build_linux_loader_probe.py and cargo xtask build first. Never deploys or up
 """
 import os
 import argparse
+import re
 from pathlib import Path
 import shutil
 import socket
@@ -19,8 +20,30 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 SERIAL = 14655
 
 
-# The quick stress cases and how long each runs (seconds).
-STRESS_CASES = [('framepipe', 40), ('sockpipe', 30), ('epollchurn', 30), ('sigparked', 20)]
+# The quick stress cases, how long each runs (seconds), and the limits (ms) on linuxd's
+# own wake-up latency (its 30 s summary, `wake-up latency in 30 s`) the case must keep:
+# the pass criterion where end-to-end timing under emulation would measure CPU share.
+STRESS_CASES = [
+    ('framepipe', 40, {'waker': 200, 'mailbox': 200, 'event': 200}),
+    ('timers', 40, {'deadlines': 200}),
+    ('netready', 30, {}),
+    ('sockpipe', 30, {}),
+    ('epollchurn', 30, {}),
+    ('sigparked', 20, {}),
+]
+LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')
+
+
+def check_latency(case, data, limits):
+    """The worst of linuxd's latency summaries printed during the case, against its limits."""
+    if not limits:
+        return
+    seen = [dict(zip(('waker', 'mailbox', 'event', 'deadlines'), map(int, m))) for m in LATENCY_LINE.findall(data)]
+    assert seen, f'stress {case}: no linuxd latency summary during the case (run it longer than 30 s)'
+    worst = {k: max(s[k] for s in seen) for k in seen[0]}
+    over = {k: worst[k] for k, limit in limits.items() if worst[k] > limit}
+    print(f'stress {case}: linuxd wake-up latency {worst} ms')
+    assert not over, f'stress {case}: wake-ups waited longer than allowed: {over} ms (limits {limits})'
 STREAM_PORT = 15999
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
@@ -37,6 +60,15 @@ def serve_stream(port):
     def one(conn):
         with conn:
             total = struct.unpack('<Q', conn.recv(8, socket.MSG_WAITALL))[0]
+            if total >> 63:
+                # Paced messages (stress case netready): 64 bytes every 100 ms.
+                try:
+                    for _ in range(total & ((1 << 63) - 1)):
+                        conn.sendall(b'p' * 64)
+                        time.sleep(0.1)
+                except OSError:
+                    pass
+                return
             # Keep-alives from the reader: drained and dropped, until the reader closes.
             drained = threading.Thread(target=lambda: [None for _ in iter(lambda: conn.recv(4096), b'')], daemon=True)
             drained.start()
@@ -154,7 +186,7 @@ def main():
             if options.stress:
                 serve_stream(STREAM_PORT)
                 cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
-                         for case, seconds in STRESS_CASES]
+                         for case, seconds, _ in STRESS_CASES]
             elif options.python:
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
@@ -196,6 +228,9 @@ def main():
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
                 data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                if '/stress.py' in command:
+                    case = command.split()[-2]
+                    check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))
                 if command == 'run frigate-live-check':
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')
