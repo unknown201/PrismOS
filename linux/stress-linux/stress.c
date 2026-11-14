@@ -16,6 +16,12 @@
  *            process times getpid every 2 ms: no getpid over 50 ms. linuxd made those
  *            store calls with the process locked, so its other threads (Frigate's API)
  *            waited 270-530 ms behind each stat while casd was busy.
+ * childend   Every child's end reaches its parent: the parent, kept busy by a thread making
+ *            store calls (so ends go to its mailbox), reaps only with waitpid(WNOHANG)
+ *            between non-blocking reads; children that exit by themselves, vfork+exec
+ *            children killed by a third process, forked children killed by it while the
+ *            parent is mid-call. A child not reaped within 1 s of its end fails (soak 89:
+ *            a camera process polled wait4 for ever for a child linuxd had ended).
  * storeraces What the store calls made with the process unlocked make possible, with the
  *            store kept busy (statload's writer) so every call's window is wide: fstat of a
  *            descriptor closed and reopened under it; lseek from the end racing writes on
@@ -551,6 +557,109 @@ static int statload(int seconds) {
     return !ok;
 }
 
+/* ---- childend -------------------------------------------------------------------------- */
+
+static void *ce_busy(void *arg) {
+    (void)arg;
+    struct stat st;
+    while (!stop)
+        stat("/data/childend", &st);
+    return 0;
+}
+
+static int childend(int seconds) {
+    (void)seconds;
+    int fd = open("/data/childend", O_WRONLY | O_CREAT, 0600);
+    if (fd >= 0)
+        close(fd);
+    pthread_t busy;
+    pthread_create(&busy, 0, ce_busy, 0);
+    /* The killer: a third process that SIGKILLs the pids it is sent, 50 ms later. */
+    int kp[2];
+    if (pipe(kp) != 0)
+        return 1;
+    pid_t killer = fork();
+    if (killer == 0) {
+        close(kp[1]);
+        pid_t victim;
+        while (read(kp[0], &victim, sizeof victim) == sizeof victim) {
+            struct timespec d = {0, 50 * 1000 * 1000};
+            nanosleep(&d, 0);
+            kill(victim, SIGKILL);
+        }
+        _exit(0);
+    }
+    close(kp[0]);
+    int idle[2];
+    if (pipe(idle) != 0)
+        return 1;
+    fcntl(idle[0], F_SETFL, O_NONBLOCK);
+    int rounds = 0, late = 0, wrong = 0;
+    double worst = 0;
+    for (int i = 0; i < 30; i++) {
+        int kind = i % 3;
+        pid_t c;
+        double ends;
+        if (kind == 0) {
+            c = fork();
+            if (c == 0) {
+                struct timespec d = {0, 50 * 1000 * 1000};
+                nanosleep(&d, 0);
+                _exit(3);
+            }
+            ends = now() + 0.05;
+        } else if (kind == 1) {
+            c = vfork();
+            if (c == 0) {
+                char *args[] = {"/proc/self/exe", "sleepms", "2000", 0};
+                execve("/proc/self/exe", args, 0);
+                _exit(99);
+            }
+            if (write(kp[1], &c, sizeof c) != sizeof c)
+                return 1;
+            ends = now() + 0.05;
+        } else {
+            c = fork();
+            if (c == 0) {
+                for (;;) {
+                    struct timespec d = {0, 10 * 1000 * 1000};
+                    nanosleep(&d, 0);
+                }
+            }
+            if (write(kp[1], &c, sizeof c) != sizeof c)
+                return 1;
+            ends = now() + 0.05;
+        }
+        /* Reap with WNOHANG only, a non-blocking read between polls. */
+        int st = 0;
+        pid_t got = 0;
+        char b;
+        while ((got = waitpid(c, &st, WNOHANG)) == 0 && now() < ends + 1.0) {
+            if (read(idle[0], &b, 1) < 0 && errno != EAGAIN)
+                wrong++;
+        }
+        double took = now() - ends;
+        if (took > worst)
+            worst = took;
+        if (got != c) {
+            late++;
+            printf("stress-linux: childend: child %d (kind %d) not reaped 1 s after its end\n", (int)c, kind);
+            waitpid(c, &st, 0);
+        } else if (kind == 0 ? !(WIFEXITED(st) && WEXITSTATUS(st) == 3) : !(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL)) {
+            wrong++;
+        }
+        rounds++;
+    }
+    close(kp[1]);
+    waitpid(killer, 0, 0);
+    stop = 1;
+    pthread_join(busy, 0);
+    int ok = late == 0 && wrong == 0;
+    printf("stress-linux: childend %s (%d children: exits, vfork+exec killed by a third process, killed mid-call; %d not reaped within 1 s, %d wrong statuses, slowest reap %.0f ms after the end)\n",
+           ok ? "OK" : "FAILED", rounds, late, wrong, worst * 1000);
+    return !ok;
+}
+
 /* ---- storeraces ------------------------------------------------------------------------ */
 
 static int sr_bad;
@@ -979,6 +1088,11 @@ int main(int argc, char **argv) {
     const char *c = argc > 1 ? argv[1] : "busy";
     if (!strcmp(c, "exit7"))
         return 7;
+    if (!strcmp(c, "sleepms") && argc > 2) {
+        struct timespec d = {atoi(argv[2]) / 1000, (atoi(argv[2]) % 1000) * 1000 * 1000};
+        nanosleep(&d, 0);
+        return 0;
+    }
     if (!strcmp(c, "vfork"))
         return vforkcase(argc > 2 ? atoi(argv[2]) : 10);
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
@@ -988,6 +1102,8 @@ int main(int argc, char **argv) {
         return execnomem(seconds);
     if (!strcmp(c, "storeraces"))
         return storeraces(seconds);
+    if (!strcmp(c, "childend"))
+        return childend(seconds);
     if (!strcmp(c, "busy"))
         return busy(seconds);
     if (!strcmp(c, "slowstore"))
