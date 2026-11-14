@@ -806,18 +806,41 @@ pub fn create_thread(
     ipc_frame: Arc<crate::obj::FrameObj>,
 ) -> Result<Arc<Thread>, Error> {
     use core::sync::atomic::Ordering;
-    let index = process.next_thread_index.fetch_add(1, Ordering::Relaxed) as u64;
-    if index >= MAX_THREADS_PER_PROCESS {
-        return Err(Error::OutOfSlots);
-    }
     if entry >= USER_END || stack_top > USER_END {
         return Err(Error::InvalidArgument);
     }
+    // A gone thread's index first (see `free_thread_indices`).
+    let reused = process.free_thread_indices.lock().pop();
+    let index = match reused {
+        Some(i) => i as u64,
+        None => {
+            let i = process.next_thread_index.fetch_add(1, Ordering::Relaxed) as u64;
+            if i >= MAX_THREADS_PER_PROCESS {
+                return Err(Error::OutOfSlots);
+            }
+            i
+        }
+    };
     let ipc_vaddr = IPC_BUFFER_BASE + index * PAGE_SIZE;
-    process
-        .space
-        .lock()
-        .map(ipc_vaddr, &ipc_frame, 0, 1, Rights::RW)?;
+    if reused.is_some() {
+        // The gone thread's IPC page is still mapped there: out, and out of every CPU's
+        // TLB, before the new page goes in (its table stays: the page is mapped again).
+        let (gone, l4) = {
+            let mut space = process.space.lock();
+            let gone = space.unmap(ipc_vaddr, 1).unwrap_or_default();
+            (gone, space.l4().as_u64())
+        };
+        if !gone.is_empty() {
+            crate::cpu::shootdown(l4);
+        }
+        drop(gone);
+    }
+    if let Err(e) = process.space.lock().map(ipc_vaddr, &ipc_frame, 0, 1, Rights::RW) {
+        if reused.is_some() {
+            process.free_thread_indices.lock().push(index as u32);
+        }
+        return Err(e.into());
+    }
     // Thread block header: self pointer and index.
     {
         let block = ipc_frame.virt().as_mut_ptr::<prism_abi::ThreadBlock>();

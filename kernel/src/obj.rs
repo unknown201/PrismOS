@@ -270,6 +270,11 @@ pub struct Process {
     pub caps: crate::cpu::Lock<CapTable>,
     pub threads: Mutex<Vec<Weak<Thread>>>,
     pub next_thread_index: AtomicU32,
+    /// Indices of threads that are gone (nothing refers to them any more), for new
+    /// threads: an index was never reused, so a process could create 256 threads in its
+    /// life, and Frigate's long-lived processes, starting short-lived threads all along,
+    /// ran out ("can't start new thread" from its recording maintainer).
+    pub free_thread_indices: Mutex<Vec<u32>>,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
     /// The supervisor used instead while a thread runs on each CPU (index = CPU), so a
     /// syscall can be served on the CPU it was made on. `supervisor` covers the rest.
@@ -298,6 +303,7 @@ impl Process {
             caps: crate::cpu::Lock::new(CapTable::new()),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
+            free_thread_indices: Mutex::new(Vec::new()),
             supervisor: Mutex::new(None),
             supervisors: Mutex::new(Vec::new()),
             live_threads: AtomicU32::new(0),
@@ -429,6 +435,18 @@ pub struct SchedState {
 // dereferenced by the scheduler with interrupts disabled on the single CPU.
 unsafe impl Send for SchedState {}
 unsafe impl Sync for SchedState {}
+
+impl Drop for Thread {
+    /// The last reference is gone: its index (and IPC page address) may serve a new thread
+    /// of the process (`create_thread` replaces the page).
+    fn drop(&mut self) {
+        if self.ipc_vaddr != 0
+            && let Some(p) = &self.process
+        {
+            p.free_thread_indices.lock().push(self.index);
+        }
+    }
+}
 
 pub struct Thread {
     pub tid: u64,

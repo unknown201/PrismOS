@@ -145,11 +145,22 @@ pub fn clone_thread(t: &mut Task, ti: usize, regs: &Regs, a: [u64; 6]) -> Result
     if stack == 0 || !t.mm.check(stack - 8, 8) {
         return Err(EINVAL);
     }
-    if t.threads.len() >= 64 {
+    // The kernel's limit (prism_abi::MAX_THREADS_PER_PROCESS) less a margin; 64 here
+    // was below what five cameras take in Frigate's processes.
+    if t.threads.len() >= 240 {
+        prism_rt::dprintln!("linuxd: {} pid {}: clone refused: {} threads", t.name, t.pid, t.threads.len());
         return Err(EAGAIN);
     }
     let tid = crate::state::next_pid();
-    let (tcap, index) = new_thread(t.process, regs.0[R_RIP], stack, t.priority)?;
+    let (tcap, index) = new_thread(t.process, regs.0[R_RIP], stack, t.priority).inspect_err(|e| {
+        prism_rt::dprintln!("linuxd: {} pid {}: clone failed ({e}) with {} threads", t.name, t.pid, t.threads.len());
+    })?;
+    // A thread of ours the kernel no longer has may still hold this index (indices are
+    // reused now): the new one takes its place below (in place: callers hold positions).
+    let stale = t.thread_by_index(index);
+    if let Some(i) = stale {
+        prism_rt::dprintln!("linuxd: {} pid {}: thread index {index} reused while tid {} was still listed", t.name, t.pid, t.threads[i].tid);
+    }
     // The child returns from the syscall like the parent, on its own stack, with 0 in rax.
     let mut child = *regs;
     child.0[R_RAX] = 0;
@@ -166,7 +177,13 @@ pub fn clone_thread(t: &mut Task, ti: usize, regs: &Regs, a: [u64; 6]) -> Result
     }
     let mut th = LThread::new(index, tid, tcap, t.threads[ti].sigmask);
     th.clear_child_tid = if flags & CLONE_CHILD_CLEARTID != 0 { ctid } else { 0 };
-    t.threads.push(th);
+    match stale {
+        Some(i) => {
+            let _ = prism_rt::cap::delete(t.threads[i].cap);
+            t.threads[i] = th;
+        }
+        None => t.threads.push(th),
+    }
     thread::start(tcap).map_err(|_| EAGAIN)?;
     Ok(tid as i64)
 }

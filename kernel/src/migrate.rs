@@ -308,6 +308,9 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
             return Err(Error::InvalidArgument);
         }
         p.next_thread_index.store(index as u32, core::sync::atomic::Ordering::Relaxed);
+        // The thread keeps its index: not one a gone thread left (`create_thread` takes
+        // those first).
+        p.free_thread_indices.lock().clear();
         let ipc = FrameObj::alloc(1, 1).ok_or(Error::OutOfMemory)?;
         let t = crate::syscall::create_thread(p, frame.rip, frame.rsp, 0, ipc)?;
         {

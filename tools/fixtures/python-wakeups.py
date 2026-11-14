@@ -135,6 +135,51 @@ if status != 0:
 elif took > FRAMES * 0.25:
     late.append(f'{FRAMES} frames through a pipe took {took:.1f} s')
 
+# 6. A child's exit (SIGCHLD in the parent re-checks the parent's parked threads, from the
+# child's side) must leave a parked pipe reader of the parent registered: then another
+# process writes, and the reader wakes at once, not at the full pass.
+for round_ in range(3):
+    r, w = os.pipe()
+    got = threading.Event()
+    def exit_reader():
+        os.read(r, 1)
+        got.set()
+    threading.Thread(target=exit_reader, daemon=True).start()
+    time.sleep(0.5)
+    pid = os.fork()
+    if pid == 0:
+        os._exit(0)
+    os.waitpid(pid, 0)
+    time.sleep(0.3)
+    pid = os.fork()
+    if pid == 0:
+        os.write(w, b'c')
+        os._exit(0)
+    started = time.monotonic()
+    os.waitpid(pid, 0)
+    if not got.wait(5):
+        late.append('pipe reader never woke after a child exited')
+    else:
+        check(f'pipe reader after a child exited (round {round_})', started)
+
+# 7. Many short-lived threads over a process's life (Frigate's recording maintainer starts
+# them all along): the kernel reuses a gone thread's index, so this goes past 256.
+try:
+    for i in range(400):
+        th = threading.Thread(target=lambda: None)
+        th.start()
+        th.join()
+    # And many at once, past the 64 linuxd allowed.
+    stop = threading.Event()
+    many = [threading.Thread(target=stop.wait, daemon=True) for _ in range(100)]
+    for th in many:
+        th.start()
+    stop.set()
+    for th in many:
+        th.join()
+except RuntimeError as e:
+    late.append(f'thread {i} of 400: {e}')
+
 if late:
     print('python-probe: targeted wake-ups FAILED: ' + '; '.join(late[:6]), flush=True)
     sys.exit(1)
