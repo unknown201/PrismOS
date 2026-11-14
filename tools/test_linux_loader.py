@@ -19,6 +19,8 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 SERIAL = 14655
 
 
+# The quick stress cases and how long each runs (seconds).
+STRESS_CASES = [('framepipe', 40)]
 STREAM_PORT = 15999
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
@@ -70,7 +72,9 @@ def main():
     parser.add_argument('--sqlite', action='store_true', help='require SQLite WAL on a persistent service-account mount')
     parser.add_argument('--share', action='store_true', help='require the cloud store share (SMB2/3 over the LAN) to list, read and take scratch writes')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
+    parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
+    options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
     options.python |= options.native or options.sqlite
@@ -147,7 +151,10 @@ def main():
             if options.sqlite:
                 cases.append(('run sqlite-check', b'python-probe: SQLite WAL connections, threads, fork and integrity OK'))
                 cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
-            if options.python:
+            if options.stress:
+                cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
+                         for case, seconds in STRESS_CASES]
+            elif options.python:
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
                 cases.append(('stop gpu-linux-denied', b'gpu-linux-denied: stopping'))
@@ -187,7 +194,7 @@ def main():
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command else 3600 if options.live else 1200 if options.frigate else 90 if options.native or options.sqlite or options.share else 30)
                 if command == 'run frigate-live-check':
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')
