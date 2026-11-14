@@ -16,6 +16,10 @@
  *            through one descriptor (positions move once per call), a sibling closing the
  *            descriptor mid-write and opening another file in its number, a fork and a
  *            process exiting during a write.
+ * storecalls Every store call linuxd defers (read, write, pread64, pwrite64, writev, fsync,
+ *            fdatasync, open, close) answers as Linux does, on success and on failure:
+ *            results, errno, file positions and contents; fsync of a read-only file and of
+ *            a directory succeeds, of a pipe fails with EINVAL. (fsync once returned 4095.)
  * sigwrite   A signal to a thread in a long store write must run its handler (and the
  *            write return its full count). Fails on today's linuxd, with or without the
  *            store calls unlocked: the signal is queued and never delivered.
@@ -33,6 +37,7 @@
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/uio.h>
 
 static volatile int stop;
 
@@ -360,6 +365,84 @@ static int sigwrite(int seconds) {
     return bad;
 }
 
+/* ---- storecalls ------------------------------------------------------------------------ */
+
+static int sc_bad;
+
+/* `got` must equal `want`, and when `want` is -1, errno must be `err`. */
+static void expect(const char *what, long got, long want, int err) {
+    int e = errno;
+    if (got != want || (want == -1 && e != err)) {
+        printf("stress-linux: storecalls FAILED: %s answered %ld (errno %d), want %ld (errno %d)\n", what, got, got == -1 ? e : 0, want, want == -1 ? err : 0);
+        sc_bad = 1;
+    }
+}
+
+static int storecalls(int seconds) {
+    (void)seconds;
+    char buf[256], back[256];
+    for (int i = 0; i < 256; i++)
+        buf[i] = (char)i;
+    unlink("/data/calls");
+    int fd = open("/data/calls", O_RDWR | O_CREAT | O_EXCL, 0600);
+    expect("open O_CREAT|O_EXCL", fd >= 0 ? 0 : -1, 0, 0);
+    errno = 0;
+    expect("open O_CREAT|O_EXCL again", open("/data/calls", O_RDWR | O_CREAT | O_EXCL, 0600), -1, EEXIST);
+    expect("open of a missing file", open("/data/no-such-file", O_RDONLY), -1, ENOENT);
+    expect("write", write(fd, buf, 100), 100, 0);
+    expect("position after write", lseek(fd, 0, SEEK_CUR), 100, 0);
+    expect("pwrite", pwrite(fd, buf + 100, 10, 200), 10, 0);
+    expect("position after pwrite", lseek(fd, 0, SEEK_CUR), 100, 0);
+    struct iovec iov[2] = {{buf + 100, 8}, {buf + 108, 12}};
+    expect("writev", writev(fd, iov, 2), 20, 0);
+    expect("position after writev", lseek(fd, 0, SEEK_CUR), 120, 0);
+    expect("fsync", fsync(fd), 0, 0);
+    expect("fdatasync", fdatasync(fd), 0, 0);
+    expect("lseek to 0", lseek(fd, 0, SEEK_SET), 0, 0);
+    memset(back, 0, sizeof back);
+    expect("read", read(fd, back, 120), 120, 0);
+    if (memcmp(back, buf, 120) != 0) {
+        printf("stress-linux: storecalls FAILED: read back other bytes than written\n");
+        sc_bad = 1;
+    }
+    expect("position after read", lseek(fd, 0, SEEK_CUR), 120, 0);
+    memset(back, 0, sizeof back);
+    expect("pread", pread(fd, back, 10, 200), 10, 0);
+    if (memcmp(back, buf + 100, 10) != 0) {
+        printf("stress-linux: storecalls FAILED: pread read other bytes than pwrite wrote\n");
+        sc_bad = 1;
+    }
+    expect("position after pread", lseek(fd, 0, SEEK_CUR), 120, 0);
+    expect("lseek to the end", lseek(fd, 0, SEEK_END), 210, 0);
+    expect("read at the end", read(fd, back, 10), 0, 0);
+    expect("close", close(fd), 0, 0);
+    expect("read of a closed descriptor", read(fd, back, 1), -1, EBADF);
+    expect("fsync of a closed descriptor", fsync(fd), -1, EBADF);
+
+    int ro = open("/data/calls", O_RDONLY);
+    expect("open read-only", ro >= 0 ? 0 : -1, 0, 0);
+    expect("fsync of a read-only file", fsync(ro), 0, 0);
+    expect("write to a read-only descriptor", write(ro, buf, 1), -1, EBADF);
+    close(ro);
+    int wo = open("/data/calls", O_WRONLY);
+    expect("read of a write-only descriptor", read(wo, back, 1), -1, EBADF);
+    close(wo);
+    int dir = open("/data", O_RDONLY | O_DIRECTORY);
+    expect("open a directory", dir >= 0 ? 0 : -1, 0, 0);
+    expect("fsync of a directory", fsync(dir), 0, 0);
+    close(dir);
+    int p[2];
+    if (pipe(p) == 0) {
+        expect("fsync of a pipe", fsync(p[0]), -1, EINVAL);
+        close(p[0]);
+        close(p[1]);
+    }
+    expect("unlink", unlink("/data/calls"), 0, 0);
+    if (!sc_bad)
+        printf("stress-linux: storecalls OK (read, write, pread, pwrite, writev, fsync, fdatasync, open, close: results, errno, positions, contents)\n");
+    return sc_bad;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     const char *c = argc > 1 ? argv[1] : "busy";
@@ -370,6 +453,8 @@ int main(int argc, char **argv) {
         return slowstore(seconds);
     if (!strcmp(c, "storerace"))
         return storerace(seconds);
+    if (!strcmp(c, "storecalls"))
+        return storecalls(seconds);
     if (!strcmp(c, "sigwrite"))
         return sigwrite(seconds);
     printf("stress-linux: unknown case %s\n", c);

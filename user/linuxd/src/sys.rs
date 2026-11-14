@@ -282,6 +282,9 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             FdKind::Remote(ino, _) if crate::storeop::may_defer() => crate::storeop::defer_sync(t, a[0], ino).and_then(Err),
             FdKind::Remote(ino, _) if crate::share::is_share_ino(ino) => crate::share::flush(ino).map(|_| 0),
             FdKind::Remote(ino, _) => crate::filemap::flush_inode(ino).map(|_| 0),
+            // Pipes, sockets, eventfds and the like have nothing to make durable: EINVAL, as
+            // on Linux (it answered 0).
+            FdKind::Pipe(..) | FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::EventFd(_) | FdKind::Epoll(_) | FdKind::TimerFd(_) => Err(EINVAL),
             _ => Ok(0),
         })),
         SYS_CHOWN | SYS_FCHOWN | SYS_FLOCK => ret(Ok(0)),
@@ -871,6 +874,10 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         }
         FdKind::Epoll(_) => Action::Ret(-EINVAL),
         FdKind::Remote(ino, _) => {
+            // A write-only descriptor reads nothing (as on Linux; it returned the file's bytes).
+            if flags & O_ACCMODE == O_WRONLY {
+                return Action::Ret(-EBADF);
+            }
             if crate::storeop::may_defer() && t.mm.check(buf, len) {
                 return Action::Ret(-crate::storeop::defer_read(t, fd, ino, pos, buf, len as usize, true).unwrap_or(-EBADF).abs());
             }
@@ -931,7 +938,7 @@ pub fn console_read(con: prism_abi::CapSlot, max: usize) -> Option<Vec<u8>> {
 
 fn pread(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
     let f = t.fd(fd)?;
-    if matches!(f.kind, FdKind::Shm(_)) && f.flags & O_ACCMODE == O_WRONLY { return Err(EBADF); }
+    if matches!(f.kind, FdKind::Shm(_) | FdKind::Remote(..)) && f.flags & O_ACCMODE == O_WRONLY { return Err(EBADF); }
     let kind = f.kind.clone();
     let pos = at.unwrap_or(f.pos);
     if let FdKind::Remote(ino, _) = kind
