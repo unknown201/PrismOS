@@ -264,6 +264,35 @@ before it execs; a child that mmaps before exec (promotion); fork-churn and the
 subprocess-heavy Python case. Measured by the map/unmap counters per 30 s before and
 after.
 
+## 5.2 casd answers while it commits
+
+With the task locks out of the way (S3), the store's own queue is the wait: casd serves
+one request at a time, and a commit runs inside one. On VM 135 with five cameras
+recording, commits fire every few seconds (the policy: 250 ms quiet, 5 s age or 32 MiB
+dirty; an fsync, delete or tag past the intent log's 4 MiB) and each spends about 1.2 s in
+**materialize**: for every dirty file, re-read its new data, cut it into content-defined
+chunks, hash and encrypt each chunk and write it to the data device. A stat, a lookup or a
+directory listing arriving meanwhile waits for all of it (287 ms on average for
+newfstatat in soak 84, with casd 86-91% busy). blkd serves one request at a time below
+that (queue depth 1), so every device write of a commit is a round trip on its own.
+
+**First step (under a day): materialize ahead, in bounded steps.** `Pool::materialize_ahead
+(budget)` materializes dirty files a few MiB at a time on casd's tick while anything is
+dirty, and casd serves its queue between steps. Materialize already keeps a file's
+chunks before its first change, so a recording that keeps growing is chunked as it grows
+instead of all at once, and the commit itself is left with the last few chunks, the tree,
+the bitmap and the superblock. A metadata request then waits for one step at most, not a
+commit. Nothing changes for durability: chunks written ahead are reachable only from the
+next commit's tree, as today's are; a crash before it leaves them for the cleaner. Host
+test: the recording pattern of `crates/prism-casfs/tests/recording.rs` with the commit's
+materialize time and the longest step measured.
+
+**Later, in order of cost:** commit as a resumable job (its tree, bitmap and flushes as
+steps too, client requests that need durability answered when it completes); blkd with
+several requests in flight and casd's writes made as one batch per step; a second casd
+thread for read-only metadata over the last committed tree (a snapshot by generation),
+which is what makes lookups independent of writes altogether.
+
 ## 6. Out of scope
 
 Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance

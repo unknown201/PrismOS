@@ -93,8 +93,17 @@ fn main(_arg: u64) {
         let _ = thread::set_priority(serve, SUPERVISOR_PRIORITY);
     }
     // Every CPU's endpoint exists before the first process (which gets them all).
+    let waiting_since = sys::now_us();
+    let mut said = false;
     while (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
         prism_rt::sys::yield_now();
+        // Start-up that never finished (2 of 6 boots on VM 135 after perf-cameras): which
+        // CPUs' pinned serve threads have not run yet.
+        if !said && sys::now_us().saturating_sub(waiting_since) > 5_000_000 {
+            said = true;
+            let missing: Vec<u32> = (0..cpus).filter(|&c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0).collect();
+            dprintln!("linuxd: start-up waiting 5 s for the serve threads of CPUs {missing:?}");
+        }
     }
     dprintln!("linuxd: up (Linux x86_64 personality, build {}, {cpus} CPUs)", option_env!("PRISM_BUILD").unwrap_or("dev"));
     // The fallback endpoint (EXEC, LIST, migration, a process's calls before its CPU
