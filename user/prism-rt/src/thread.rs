@@ -27,7 +27,8 @@ pub fn process_set_exit_notification(process: CapSlot, ntf: CapSlot, bits: u64) 
 
 /// (live threads, mapped pages) of a process.
 pub fn process_info(process: CapSlot) -> Result<(u64, u64)> {
-    let (r, pages) = syscall1_2(Syscall::ProcGetInfo, process as u64);
+    // The second word picks the variant (1: the kernel pid): 0, never what rsi held.
+    let (r, pages) = syscall2_2(Syscall::ProcGetInfo, process as u64, 0);
     check(r).map(|threads| (threads, pages))
 }
 
