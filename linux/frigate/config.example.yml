@@ -19,3 +19,21 @@ model:
   labelmap_path: /labelmap/coco-80.txt
   width: 320
   height: 320
+
+# The native detector (docs/frigate-gpu.md, "A native detector") instead of the above:
+# the node's GPU through the detection service, ONNX Runtime on the CPU when it is not
+# available. Needs `policy allow use service:gpu-detect to svc:frigate` and the model in
+# the store tagged `model onnx detector`; FFmpeg decodes on the CPU (no hwaccel_args).
+#
+# detectors:
+#   gpu:
+#     type: prism_native
+# model:
+#   path: /config/model_cache/yolov9-s-320.onnx
+#   model_type: yolo-generic
+#   input_tensor: nhwc
+#   input_pixel_format: rgb
+#   input_dtype: int
+#   labelmap_path: /labelmap/coco-80.txt
+#   width: 320
+#   height: 320

@@ -1,0 +1,5 @@
+[program]
+name = "detect"
+kind = "command"
+services = ["gpu", "net", "store"]
+requires = ["gpu"]

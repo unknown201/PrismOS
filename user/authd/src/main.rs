@@ -13,7 +13,7 @@
 //!   (`auth@<node>`, through the fabric), so logging out ends it everywhere.
 //! - **Policy** is one node tagged `policy`: lines `allow|deny <verb> <what> to <who>,...`.
 //!   Open by default: a verb and thing no rule mentions is allowed, except the services
-//!   that reach hardware or the machine itself (`service:gpu`, `service:gpu-buffer`, `service:svc`,
+//!   that reach hardware or the machine itself (`service:gpu`, `service:gpu-buffer`, `service:gpu-detect`, `service:svc`,
 //!   `service:ramdisk`, `service:endpoint`, `service:login`) and the networks an admin
 //!   defined (`network:<name>` but `network:lan` and `network:internal`), which need a rule. `admin`
 //!   needs the `role:admin` tag; admins are never limited.
@@ -68,7 +68,7 @@ const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
-const CLOSED: [&str; 6] = ["service:gpu", "service:gpu-buffer", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
+const CLOSED: [&str; 7] = ["service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
 
 /// Whether `what` needs a rule: the CLOSED services, and every network an admin defined (a
 /// VLAN is a security boundary); the LAN and the internal network are open like today.

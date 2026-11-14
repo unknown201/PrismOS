@@ -265,6 +265,8 @@ pub struct Task {
     pub route_hint: u32,
     /// A manifest-authorized GPU permit, bound lazily per process. Never a guest cap.
     pub gpu: Option<crate::gpu::Access>,
+    /// A manifest-authorized permit to detect objects on the GPU (`detectd`).
+    pub detect: Option<crate::detect::Access>,
     pub mm: Mm,
     pub vfs: Vfs,
     pub fds: Vec<Option<Fd>>,
@@ -376,6 +378,7 @@ impl Task {
     pub fn release(&mut self) {
         crate::sys::release_file_locks(self.pid);
         self.gpu = None;
+        self.detect = None;
         for t in &self.threads {
             let _ = cap::delete(t.cap);
         }

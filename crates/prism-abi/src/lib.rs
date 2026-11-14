@@ -781,7 +781,11 @@ pub mod linux {
     /// Append a privileged gpud endpoint after the optional network endpoint.
     /// Only trusted linuxd receives it; foreign processes get scoped buffer handles.
     pub const EXEC_GPU_BUFFER: u64 = 4;
+    /// `detectd`'s endpoint follows (after the GPU buffer endpoint when both are given):
+    /// the program may use the `gpu_detect` system call.
+    pub const EXEC_GPU_DETECT: u64 = 8;
     pub mod gpu_buffer;
+    pub mod gpu_detect;
     /// Reply: bytes = one line per Linux process.
     pub const LIST: u64 = 0x101;
     /// Moving a Linux program to another node (One-machine W3). Request: data[0] = kernel
@@ -1228,6 +1232,12 @@ pub mod gpu {
     /// for the one before. Reply: data[0] = microseconds for the whole list.
     pub const LAUNCH_LIST: u64 = 15;
     pub const LAUNCH_ENTRY: usize = 128;
+    /// Flags in the high bits of an entry's parameter count. NO_WAIT: the next launch may
+    /// start before this one has finished (the client says they do not depend on each
+    /// other). KEEP_CACHES: the launch does not invalidate the shader, texture and constant
+    /// caches (for launches after the first of a list that loads no new kernel).
+    pub const LAUNCH_NO_WAIT: u32 = 1 << 31;
+    pub const LAUNCH_KEEP_CACHES: u32 = 1 << 30;
     pub const LAUNCH_MAX_PARAMS: usize = 12;
     pub const MAX_BYTES: usize = 400;
     /// Restricted native buffer broker. Only an unbadged, privileged GPU endpoint
@@ -1257,6 +1267,25 @@ pub mod gpu {
         pub const POOL_LIMIT: u64 = 512 << 20;
         pub const MAX_TRANSFER: u64 = 16 << 20;
     }
+}
+
+/// Object detection service (`detectd`, docs/frigate-gpu.md): one model on the node's GPU.
+/// Reply label 0 is success; any other label is a Linux errno with bytes saying why
+/// (ENODEV: no GPU, or no model tagged `model onnx detector` in the store).
+pub mod detect {
+    /// Reply: data[0] = VERSION, [1] = input bytes (a frame, [H][W][C], one byte per
+    /// value), [2] = byte offset of the output in a DETECT frame (the first page after the
+    /// input), [3] = output bytes (little-endian f32, ONNX's order), [4..8] = the model's
+    /// input shape [1, C, H, W], [8..12] = the output's shape, zero padded.
+    pub const INFO: u64 = 1;
+    /// Request: cap[0] = a Frame holding the input at byte 0, large enough for the output
+    /// at its offset. The output is there when the reply arrives; data[0] = microseconds
+    /// the card took.
+    pub const DETECT: u64 = 2;
+    pub const VERSION: u64 = 1;
+    pub const MAX_BYTES: usize = 200;
+    /// The largest frame a client makes for one request.
+    pub const MAX_FRAME: usize = 64 << 20;
 }
 
 /// Package manager protocol (`pkgd`, spec Section 5.6).

@@ -1,0 +1,18 @@
+[package]
+name = "detectd"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS object detection service: one model on the node's GPU, a frame in and a tensor out"
+
+[[bin]]
+name = "detectd"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt.workspace = true
+prism-abi.workspace = true
+prism-detect.workspace = true
+prism-commands = { path = "../commands" }

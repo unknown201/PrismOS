@@ -40,6 +40,7 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   gpu [info]|rd <off>|wr <off> <val>|bios|fw|boot|chan|run  the node's GPU (gpud); boot GSP-RM, chan = compute channel, run = kernels\r\n\
   gpu render rt|tri [<w> <h> [<param>]] [<name>]  ray trace or rasterise on the GPU into /www/<name>.bmp (nginx: /data/<name>.bmp)\r\n\
   llm test|fetch <url>   a language model on the GPU (gpud client protocol; model streamed into VRAM)\r\n\
+  detect check <model>   an object detection model (ONNX) on the GPU, timed and checked\r\n\
   clear           clear the screen\r\n\
   yield           give up the CPU once\r\n\
   fault           dereference a null pointer (the kernel kills this process)\r\n\

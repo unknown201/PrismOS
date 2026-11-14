@@ -1,0 +1,12 @@
+# The gpu_detect system call from a bare Linux process (linux/detect-probe/main.rs, built by
+# tools/build_detect_probe.py). `run detect-probe [runs]` as someone who may use
+# service:gpu-detect (the console may; for an account: policy allow use service:gpu-detect to <who>).
+[program]
+name = "detect-probe"
+abi = "linux"
+
+[[component]]
+name = "detect-probe"
+binary = "detect-probe"
+services = ["gpu-detect"]
+movable = false

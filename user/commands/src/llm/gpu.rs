@@ -11,16 +11,19 @@ use prism_rt::{cap, ipc, mem};
 pub const GPUD: CapSlot = slots::ARG7;
 
 /// One kernel launch for a launch list.
+#[derive(Clone)]
 pub struct Launch {
     pub kernel: u32,
     pub grid: [u32; 3],
     pub block: [u32; 3],
     pub params: Vec<u64>,
+    /// `gpu::LAUNCH_NO_WAIT`, `gpu::LAUNCH_KEEP_CACHES`.
+    pub flags: u32,
 }
 
 impl Launch {
     pub fn new(kernel: u32, grid: [u32; 3], block: [u32; 3], params: &[u64]) -> Launch {
-        Launch { kernel, grid, block, params: params.to_vec() }
+        Launch { kernel, grid, block, params: params.to_vec(), flags: 0 }
     }
 }
 
@@ -122,7 +125,7 @@ impl Gpu {
                 e[16 + d * 4..20 + d * 4].copy_from_slice(&l.block[d].to_le_bytes());
             }
             let n = l.params.len().min(gpu::LAUNCH_MAX_PARAMS);
-            e[28..32].copy_from_slice(&(n as u32).to_le_bytes());
+            e[28..32].copy_from_slice(&(n as u32 | l.flags).to_le_bytes());
             for (p, v) in l.params.iter().take(n).enumerate() {
                 e[32 + p * 8..40 + p * 8].copy_from_slice(&v.to_le_bytes());
             }

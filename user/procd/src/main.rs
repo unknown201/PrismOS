@@ -46,12 +46,14 @@ const STORE: CapSlot = slots::ARG7;
 const GPUD: CapSlot = slots::FIRST_FREE;
 /// `authd`: who a badge is, what they may run and use, their limits.
 const AUTHD: CapSlot = slots::FIRST_FREE + 1;
+/// `detectd`: handed to linuxd for a Linux workload granted `gpu-detect`, never to a program.
+const DETECTD: CapSlot = slots::FIRST_FREE + 2;
 
 /// Services closed by default (authd): without them a program cannot do its job.
-const MACHINE_SERVICES: [&str; 6] = ["gpu", "gpu-buffer", "svc", "ramdisk", "endpoint", "login"];
+const MACHINE_SERVICES: [&str; 7] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 13] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "auth", "endpoint", "ramdisk", "login"];
+const GATED: [&str; 14] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -175,31 +177,16 @@ fn under_process_limit(badge: u64) -> Result<(), String> {
 
 /// May `badge` run this program, and which of its services may it use? Returns the
 /// services to grant (`principal=` added, refused ones left out, required ones refusing
-/// the run) and notes for the person.
+/// the run; `manifest::grant_services` has the rules, including optional services).
 fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, String> {
-    let mut out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
+    let out: Vec<String> = services.iter().filter(|s| !s.starts_with("principal=")).cloned().collect();
     if badge == 0 {
-        return Ok(out);
+        // The machine may use everything: an optional service is simply there.
+        return Ok(out.iter().map(|s| String::from(s.strip_suffix('?').unwrap_or(s))).collect());
     }
     prism_rt::auth::check(AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
-    let mut refused = Vec::new();
-    out.retain(|s| {
-        if !GATED.contains(&s.as_str()) {
-            return true;
-        }
-        match prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")) {
-            Ok(_) => true,
-            Err(_) => {
-                refused.push(s.clone());
-                false
-            }
-        }
-    });
-    // A program that cannot reach the device or the machine service it is for does not
-    // start (the others it simply goes without).
-    if let Some(s) = refused.iter().find(|s| MACHINE_SERVICES.contains(&s.as_str())) {
-        return Err(alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"));
-    }
+    let mut out = manifest::grant_services(&out, &GATED, &MACHINE_SERVICES, |s| prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")).is_ok())
+        .map_err(|s| alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"))?;
     out.push(alloc::format!("principal={badge}"));
     Ok(out)
 }
@@ -455,6 +442,9 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     if services.iter().any(|s| s == "gpu-buffer") && !services.iter().any(|s| s == "linux") {
         return Err(String::from("gpu-buffer currently requires a Linux workload"));
     }
+    if services.iter().any(|s| s == "gpu-detect") && !services.iter().any(|s| s == "linux") {
+        return Err(String::from("gpu-detect currently requires a Linux workload"));
+    }
     let node = TABLE.lock().node.clone();
     // A console handed over as a capability (the web interface) beats the name lookup.
     let (con, owned) = match console {
@@ -707,6 +697,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     let elf_frame = frame_with(elf)?;
     let trace = services.iter().any(|s| s == "trace");
     let gpu_buffer = services.iter().any(|s| s == "gpu-buffer");
+    let gpu_detect = services.iter().any(|s| s == "gpu-detect");
     // argv: the program name, then the manifest/command-line words.
     let mut argv: Vec<&str> = alloc::vec![binary];
     argv.extend(args.split_whitespace());
@@ -741,7 +732,8 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         .word(rootfs.as_ref().map(|d| d.len).unwrap_or(0) as u64)
         .word(priority.min(11))
         .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | (if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
-            | (if gpu_buffer { prism_abi::linux::EXEC_GPU_BUFFER } else { 0 }))
+            | (if gpu_buffer { prism_abi::linux::EXEC_GPU_BUFFER } else { 0 })
+            | (if gpu_detect { prism_abi::linux::EXEC_GPU_DETECT } else { 0 }))
         .word(badge)
         .bytes(blob.as_bytes())
         .cap(process)
@@ -754,6 +746,9 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         m = m.cap(net);
     }
     if gpu_buffer { m = m.cap(GPUD); }
+    if gpu_detect {
+        m = m.cap(DETECTD);
+    }
     let r = m.call(LINUXD);
     let _ = cap::delete(elf_frame);
     let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;

@@ -310,6 +310,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
             return Err(String::from("already moving"));
         }
         if t.gpu.is_some() { return Err(String::from("GPU buffer authority cannot move between nodes yet")); }
+        if t.detect.is_some() {
+            return Err(String::from("a program that detects on this node's GPU does not move"));
+        }
         if crate::sys::has_file_locks(t.pid) || t.threads.iter().any(|th| matches!(th.wait, Some(crate::task::Wait::FileLock { .. }))) {
             return Err(String::from("file-lock workloads cannot move between nodes yet"));
         }
@@ -781,6 +784,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
                 nets: None,
                 route_hint: 0,
                 gpu: None,
+                detect: None,
                 mm: m,
                 vfs,
                 fds,

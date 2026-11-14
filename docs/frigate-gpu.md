@@ -192,7 +192,7 @@ checks the resulting bitstreams with ffprobe. Provider enumeration, `ffmpeg -hwa
 and GPU detection alone do not pass this check. Stream-copy recording needs no encoder;
 NVENC is qualified for paths that actually transcode.
 
-## A native detector (proposed 2026-11-05)
+## A native detector (proposed 2026-11-05, in progress since 2026-11-13)
 
 Josh asked whether Frigate can use a GPU detector, with `onnx` on the CPU as the backup.
 Every upstream GPU detector (`onnx` with the CUDA or TensorRT provider, `openvino` on a
@@ -201,28 +201,168 @@ cuBLAS or TensorRT, hundreds of driver entry points plus module loading, streams
 events, all closed. Providing that API from gpud is the long gate listed below and not a
 near-term path.
 
-What PrismOS can do instead is what the LLM milestone did: run the network itself on
-gpud's compute path with kernels compiled by `cargo xtask cuda`. YOLOv9-s at 320x320 is a
-convolutional graph of a few operator kinds: `Conv` (+ SiLU), `Concat`/`Split`, `Add`,
-`MaxPool` (the SPP block), `Resize` (nearest upsample), `Reshape`/`Transpose`, `Softmax`
-(the DFL head) and a final `Conv`, ending in a `[1, 84, 2100]` tensor Frigate's
-`yolo-generic` post-processing already understands. A native detector is therefore:
+What PrismOS does instead is what the LLM milestone did: run the network itself on gpud's
+compute path with kernels compiled by `cargo xtask cuda`.
 
-1. An ONNX reader (protobuf, weights as FP32) and a planner that turns the graph into a
-   list of launches with pre-allocated VRAM tensors: in `gpud` (as the LLM runner is) or in
-   a `detectd` service holding a `gpu` capability.
-2. Kernels: im2col + GEMM convolution (or direct 3x3), fused SiLU, concat/copy, max pool,
-   nearest resize, softmax, with a CPU reference (ONNX Runtime in the fixture) to compare
-   every layer's output on a fixed frame.
-3. A Frigate plugin `prism_native` (beside `prism_nvidia`): uploads the 320x320x3 input
-   through the existing `gpu-buffer` bridge, runs the plan, downloads 84x2100 floats;
-   `onnx` on the CPU stays configured as the fallback detector.
+### The model
 
-Estimate: three to five days of work, verified layer by layer against the CPU results and
-then by Frigate's own detections on the live cameras; expected inference time on the RTX
-2060 in the single-digit milliseconds against 50 to 150 ms on the CPU. FFmpeg decoding
-stays on the CPU until the NVDEC gate below; the detect streams are the cameras'
-sub-streams, so that cost is modest.
+`yolov9-s-320.onnx` as Frigate's `yolo-generic` export writes it is 653 nodes: 186 `Conv`
+(3x3 and 1x1, stride 1 or 2, six of them grouped; batch normalisation already folded in),
+179 `Sigmoid`/`Mul` pairs that are SiLU, 44 `Add`, 33 `Concat`, 10 `Split`, 5
+`AveragePool` (2x2), 3 `MaxPool` (5x5, the SPP block), 2 `Resize` (nearest, 2x) and a
+box-decoding head (`Reshape`, `Transpose`, `Softmax`, a 1x1 `Conv`, `Sub`/`Add`/`Div`/`Mul`
+with constants, a last `Sigmoid`) ending in the `[1, 84, 2100]` tensor Frigate's
+post-processing reads. About 3.3 billion multiply-adds per frame.
+
+### What is built
+
+- **`crates/prism-detect`** (host and PrismOS, no device code). `onnx.rs` reads the file:
+  a bounds-checked protobuf reader for nodes, attributes and raw initializers; the file is
+  untrusted. `plan.rs` turns the graph into a `Plan`: a constant blob, an activation
+  arena, an input/output region and a list of launches whose arguments are offsets into
+  those three. Every shape is static, so every address and grid is decided on the CPU and
+  a model cannot make a kernel touch memory outside the regions (a host test recomputes
+  each launch's reach for the real model and for mutated files).
+  - Images are stored channels-last, possibly as a run of channels of a wider image
+    (`stride`, first channel). A `Split` along the channels is a view; a value that feeds
+    a `Concat` is computed directly in the `Concat`'s buffer; SiLU is fused into the
+    convolution. 653 nodes become **260 launches** (186 convolutions, 48 elementwise, 8
+    pools, 7 copies, 11 others).
+  - Sizes: 27.8 MiB of constants (weights re-laid as `[oc / 4][ky][kx][ic][4]`), 51 MiB
+    of activations (no reuse yet), 1.9 MiB shared with the caller.
+- **`gpu/kernels/yolo.cu`**: ten kernels, none with a stack. `conv` computes four output
+  channels per thread and splits the sum over input channels among up to 32 lanes of a
+  warp (`__shfl_xor_sync` adds them): without the split a 10x10 layer with 256 input
+  channels is one serial 2,304-step loop per thread and takes as long as a 40x40 one.
+- **`tools/check_detector.py`** runs the plan with the same kernel source on a development
+  GPU (CuPy) and compares every named value of the graph with ONNX Runtime on the CPU:
+  305 values, worst relative error 4.8e-5. `--pattern --reference <file>` writes ONNX
+  Runtime's output for a fixed input.
+- **`detect check <url|model-name> [<reference url>] [<runs>]`** (`user/commands`,
+  services `gpu`, `net`, `store`): loads the model (store or HTTP, as `llm` does), plans
+  it, uploads constants, maps the input/output frame into the GPU, runs the launch list
+  and reports milliseconds per inference (on the card, and as the caller sees it) and the
+  difference from the reference. This is the hardware check.
+- gpud: a launch list batch is 512 launches (was 256), so a frame is one submission; an
+  entry may say the next launch need not wait for it, and that it invalidates no caches.
+
+### Measured on the RTX 2060 (2026-11-14, VM 126: 2 vCPUs, 4 GiB)
+
+```text
+prism> detect check yolov9-s-320.onnx http://10.20.25.101/models/yolov9-s-320.reference.bin 300
+260 launches of 10 kernels; 27849 KiB of constants and 52512 KiB of activations in VRAM, 1889 KiB shared; planned in 51 ms, loaded in 74 ms
+input [1, 3, 320, 320], output [1, 84, 2100]; 300 inferences: 20.51 ms each on the GPU (best 19.39), 21.70 ms each as the caller sees it (best 20.48)
+reference: largest difference 0.0006 of a range of 334.7 (1.69e-6): PASS
+```
+
+| Detector | Per inference |
+|---|---|
+| Native, RTX 2060 (this) | 20.5 ms on the card, 21.7 ms as the caller sees it |
+| ONNX Runtime, CPU, 8 fast cores (local VM, after e82381e) | 18 ms |
+| ONNX Runtime, CPU, VM 135 (Xeon X5650) | 72 ms quiet, up to 450 ms under load |
+
+The output was right on the first run on the card, and the time does not depend on what
+the CPUs are doing. That first figure was with one output position per convolution thread.
+
+**Where the time went (`detect profile`, same day).** Not in launching: the cheapest launch
+takes 3 µs, so 260 launches are under 1 ms, and launch by launch the frame is 19.2 ms of
+which 18.7 ms is the 186 convolutions. (The first reading of the 20.5 ms, a fixed cost
+per launch, was wrong; the profile was built to check it.) The 2060 is busy throughout,
+where the development PC's card had idle cores: a thread that sums 36 products for one
+output position is mostly setup, and every position loads every weight again.
+
+`conv4` computes four adjacent positions of a row per thread and loads each weight once
+for the four. Per frame on the card, all against the reference at 5e-6 or better:
+
+| Convolution threads | Waiting after every launch | No waits, caches kept |
+|---|---|---|
+| 1 position, split down to 32 products (the first build) | 20.5 ms | 17.8 ms |
+| 1 position, never split | 15.0 ms | 10.7 ms |
+| **4 positions, split down to 32 products (now the default)** | **10.1 ms** | **7.9 ms** |
+| 4 positions, split down to 128 products | 15.3 ms | 10.4 ms |
+| 4 positions, never split | 28.8 ms | 12.3 ms |
+
+So the native detector is at 10.1 ms a frame on the RTX 2060, against 18 ms for ONNX
+Runtime on eight fast cores and 72 to 450 ms on VM 135's CPU. Submitting the list without
+`WAIT_FOR_IDLE` between launches gave correct results in every run (the card ran them in
+order) and 7.9 ms, but nothing yet says the order is guaranteed, so lists keep the waits
+except between launches the planner knows are independent (12 of 260 here). Still open:
+more positions or output channels per thread, a finer split, `Add` fused into the
+convolution, and whether the order without waits can be relied on.
+
+### How Frigate reaches it (built 2026-11-14; not yet run with Frigate or on the card)
+
+The 2026-11-05 text proposed uploading the frame through the `gpu-buffer` bridge. That
+cannot work as written: each buffer context has a private GPU address space, which the
+compute channel that runs kernels does not map (by design). The interface is instead
+narrower than buffers, and Frigate runs on the GPU node (Josh's decision, 2026-11-14):
+
+- **`detectd`** (`user/detectd`, started by init after gpud) holds the `gpu` capability
+  and answers `prism_abi::detect`: `INFO`, and `DETECT` with a frame capability holding
+  `H x W x 3` bytes, in which the output tensor comes back. The model is the machine's:
+  the one store object tagged `model onnx detector` (`store tag <target> detector` on a
+  model `detect check <url>` stored). It is planned and loaded at the first request; a
+  node without a card or a model answers `ENODEV` with the reason and tries again later.
+- **procd** hands detectd's endpoint to linuxd, never to a program, for a Linux component
+  that asks for `services = ["gpu-detect"]`. authd keeps `service:gpu-detect` closed by
+  default; the grant is `policy allow use service:gpu-detect to svc:frigate`. Such a
+  component stays on its node.
+- **linuxd** (`detect.rs`) offers the system call `prism_abi::linux::gpu_detect`: `INFO`
+  (frame size, shapes) and `RUN` (frame address, output address). It copies through one
+  frame per process. A program without the grant gets `EACCES`.
+- **Frigate** (`linux/frigate/runtime/prism_detect.py`, `prism_native.py`): the
+  `prism_native` detector sends the frame Frigate already holds (`input_tensor: nhwc`,
+  `input_dtype: int`) and gives the tensor to upstream's `yolo-generic` post-processing
+  unchanged. When the service is unavailable at start, or a frame fails later, it logs
+  why and continues with ONNX Runtime on the CPU from `model.path` (`fallback: false`
+  refuses instead). `linux/frigate/config.example.yml` has the configuration.
+
+Frigate never holds a GPU address, a kernel or the `gpu` capability, and needs no
+`gpu-buffer` grant for detection. FFmpeg decoding stays on the CPU until the NVDEC gate
+below; the camera benchmark measured decode at about 3% of the machine for five sub
+streams at 20 fps, so that gate is not on this path.
+
+Checked: the image boots in local QEMU with detectd started and no card; host tests
+drive the plugin's model class against a stand-in for the system call
+(`tools/test_frigate_gpu.py`); and on the RTX 2060 (2026-11-14) a bare Linux process,
+`linux/detect-probe`, sent 50 frames through the system call, linuxd and detectd:
+
+```text
+prism> store tag #820 detector
+prism> run detect-probe 50
+detectd: node #820: 260 launches of 11 kernels; 27849 KiB of constants and 52512 KiB of activations in VRAM, 989 KiB shared; planned in 54 ms, loaded in 1426 ms
+detect-probe: model input [1, 3, 320, 320] as 307200 bytes, output [1, 84, 2100, 0] as 705600 bytes
+detect-probe: 50 frames: 14258 us each on the GPU, 15811 us each for the caller (best 11434); output sum 1247621527 largest 334635 (thousandths)
+```
+
+ONNX Runtime's output for the same byte frame sums to 1247621487 with the same largest
+value (`check_detector.py --pattern --reference` on a plan made with `--bytes`). The
+system call adds about 1.5 ms to a frame (two copies of the frame and the tensor, two
+IPC hops). The average on the card is above `detect check`'s 10.1 ms here: VM 126 has two
+vCPUs and gpud waits for the card by polling, so it competes with linuxd and the console
+for them ("every CPU busy" on the console during the run). To be measured again once the
+VM has the cores Frigate needs. Not yet checked: Frigate's detections through the plugin.
+
+### Checking it
+
+```sh
+# host: plan, compare with ONNX Runtime on a local GPU, write the reference
+cargo run -q -p prism-detect --example plan -- model.onnx out/detect
+python tools/check_detector.py model.onnx out/detect --profile 12
+python tools/check_detector.py model.onnx out/detect --pattern --reference out/detect/reference.bin
+PRISM_DETECT_MODEL=model.onnx cargo test -p prism-detect
+# on the GPU node (after `cargo xtask cuda` and a deploy that carries cuda/yolo.cubin)
+detect check http://<host>/models/yolov9-s-320.onnx http://<host>/models/reference.bin
+```
+
+### Limits
+
+- gpud never frees VRAM and has one compute channel for every native client: each
+  `detect check` leaves about 80 MiB behind until the node restarts, and a launch list
+  blocks other GPU clients (the LLM) while it runs. A resident service loads once.
+- The plan allocates every activation separately (51 MiB); lifetimes would allow reuse.
+- One model shape: a single `[1, C, H, W]` float input, batch 1, the operators above.
+  Anything else is refused with the node that is not supported.
 
 ## Remaining driver and release gates
 

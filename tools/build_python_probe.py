@@ -144,6 +144,8 @@ def main():
         files['inference.py'] = (ROOT / 'tools/fixtures/python-frigate-inference.py').read_bytes()
         files['opt/probe/frigate/prism_gpu.py'] = (ROOT / 'linux/frigate/runtime/prism_gpu.py').read_bytes()
         files['opt/probe/frigate/detectors/plugins/prism_nvidia.py'] = (ROOT / 'linux/frigate/runtime/prism_nvidia.py').read_bytes()
+        files['opt/probe/frigate/prism_detect.py'] = (ROOT / 'linux/frigate/runtime/prism_detect.py').read_bytes()
+        files['opt/probe/frigate/detectors/plugins/prism_native.py'] = (ROOT / 'linux/frigate/runtime/prism_native.py').read_bytes()
         files['opt/probe/qualify_gpu.py'] = (ROOT / 'linux/frigate/qualify_gpu.py').read_bytes()
     files['probe.py'] = b"""import os, sys, _hashlib
 assert sum(range(100)) == 4950

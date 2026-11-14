@@ -84,8 +84,9 @@ pub fn cache_name(source: &str) -> &str {
     source.rsplit('/').next().unwrap_or(source)
 }
 
-/// Open the model: the store when it holds the object, else the network (stored on the way).
-fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, String> {
+/// Open the model: the store when it holds the object, else the network (stored on the way,
+/// tagged `model`, its `format` and `model:<name>`).
+fn open_source(source: &str, format: &str, note: &mut dyn FnMut(String)) -> Result<Source, String> {
     let name = cache_name(source);
     if let Some(id) = find_model(name) {
         let st = store().stat(id).map_err(|e| e.msg)?;
@@ -98,7 +99,7 @@ fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, Str
     }
     let s = Stream::get(source)?;
     let tag = alloc::format!("model:{name}");
-    let id = match store().create(&["model", "gguf", &tag], Some(&alloc::format!("~/models/{name}")), true) {
+    let id = match store().create(&["model", format, &tag], Some(&alloc::format!("~/models/{name}")), true) {
         Ok(id) => Some((id, 0)),
         Err(e) => {
             note(alloc::format!("not storing ({e})"));
@@ -107,6 +108,31 @@ fn open_source(source: &str, note: &mut dyn FnMut(String)) -> Result<Source, Str
     };
     note(alloc::format!("{source}: {} MiB over the network{}", s.content_length.unwrap_or(0) >> 20, if id.is_some() { ", storing as an object" } else { "" }));
     Ok(Source::Http(s, id))
+}
+
+/// A whole model file in memory (a URL, or the name of a stored model), for formats that
+/// are parsed on the CPU: the detector's ONNX files.
+pub fn read_whole(source: &str, format: &str, mut note: impl FnMut(String)) -> Result<Vec<u8>, String> {
+    let mut s = open_source(source, format, &mut note)?;
+    let staging = Gpu::frame(CHUNK as u64)?;
+    let mut out = Vec::new();
+    loop {
+        let mut filled = 0;
+        while filled < CHUNK {
+            let n = s.read_into(&staging, filled, CHUNK - filled)?;
+            if n == 0 {
+                break;
+            }
+            filled += n;
+        }
+        out.extend_from_slice(&staging.bytes()[..filled]);
+        s.chunk_done(&staging, filled)?;
+        if filled < CHUNK {
+            break;
+        }
+    }
+    s.finish(cache_name(source), &mut note);
+    Ok(out)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -179,7 +205,7 @@ impl Model {
     /// called with megabytes so far and with notes.
     pub fn load(gpu: &mut Gpu, source: &str, mut progress: impl FnMut(Result<u64, String>)) -> Result<Model, String> {
         let t0 = prism_rt::sys::uptime_ms();
-        let mut s = open_source(source, &mut |s| progress(Err(s)))?;
+        let mut s = open_source(source, "gguf", &mut |s| progress(Err(s)))?;
         let staging = Gpu::frame(CHUNK as u64)?;
         // The first chunk, whole: the header, metadata and tensor table must fit in it.
         let mut have = 0usize;

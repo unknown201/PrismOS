@@ -1,0 +1,38 @@
+# Live camera fixture on a GPU node: frigate-live-check with the native detector
+# (docs/frigate-gpu.md): the seeded configuration selects `prism_native`, which reaches the
+# node's GPU through detectd. Never part of the default boot or publisher. Once per machine:
+#   net define cameras vlan 5
+#   policy allow use network:cameras to svc:frigate-gpu-check
+#   policy allow use service:gpu-detect to svc:frigate-gpu-check
+#   store tag <the model `detect check` stored> detector
+# Without the grants the workload does not start (the refusal is in `user audit`).
+[program]
+name = "frigate-gpu-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+# Two networks (VLAN proposal V5): the LAN (VLAN 2, the VM's untagged network: the Reolinks
+# and MQTT) and the camera VLAN (VLAN 5, delivered tagged: the Amcrests). The LAN is first,
+# so the workload keeps its MAC, its lease and the default route; the cameras' network is
+# used only for its own subnet. The VLAN id comes from the machine, not from here. Once per machine:
+#   net define cameras vlan 5
+#   policy allow use network:cameras to svc:frigate-gpu-check
+# Without the grant the workload does not start (the refusal is in `user audit`).
+[[network]]
+name = "lan"
+address = "dhcp"
+
+[[network]]
+name = "cameras"
+address = "dhcp"
+
+[[component]]
+name = "frigate-gpu-check"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py live"
+mounts = ["/config=/var/frigate-gpu-check/config tags=frigate-gpu-check", "/media/frigate=/var/frigate-gpu-check/media tags=frigate-gpu-check", "/tmp/cache=memory:cache"]
+services = ["gpu-detect"]
+movable = false

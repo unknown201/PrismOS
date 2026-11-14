@@ -15,6 +15,7 @@ mod bytes;
 mod eventfd;
 mod file_locks;
 mod filemap;
+mod detect;
 mod gpu;
 mod linux;
 mod loader;
@@ -186,6 +187,13 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized GPU buffer endpoint")?;
         Some(gpu::Access::authorized(endpoint, owner))
     } else { None };
+    let detect = if flags & proto::EXEC_GPU_DETECT != 0 {
+        let index = 3 + usize::from(rootfs_len > 0) + usize::from(flags & proto::EXEC_NET != 0) + usize::from(flags & proto::EXEC_GPU_BUFFER != 0);
+        let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized detection endpoint")?;
+        Some(detect::Access::authorized(endpoint))
+    } else {
+        None
+    };
     let mut scratch = [0u8; 1024];
     let n = msg.bytes_at(5, &mut scratch);
     let mut fields = scratch[..n].split(|&b| b == 0).map(|f| String::from(core::str::from_utf8(f).unwrap_or("")));
@@ -269,6 +277,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         nets: netsel::take_pending(kpid),
         route_hint: 0,
         gpu,
+        detect,
         mm: m,
         vfs,
         fds,

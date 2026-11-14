@@ -151,6 +151,7 @@ impl Manifest {
                     "name" => m.name = parse_string(value).unwrap_or_else(|| String::from(program)),
                     "services" => {
                         for service in parse_array(value) {
+                            service_name(&service)?;
                             if !program_services.contains(&service) { program_services.push(service); }
                         }
                     },
@@ -179,6 +180,7 @@ impl Manifest {
                         "requires" => c.requires = parse_array(value),
                         "services" => {
                             for service in parse_array(value) {
+                                service_name(&service)?;
                                 if !c.services.contains(&service) { c.services.push(service); }
                             }
                         },
@@ -261,7 +263,7 @@ impl Manifest {
             if c.name.is_empty() {
                 return Err(String::from("component without a name"));
             }
-            if c.placement == Placement::Fixed || c.services.iter().any(|s| s == "gpu" || s == "gpu-buffer") {
+            if c.placement == Placement::Fixed || c.services.iter().any(|s| matches!(s.strip_suffix('?').unwrap_or(s), "gpu" | "gpu-buffer" | "gpu-detect")) {
                 // A GPU context stays with its GPU. Everything else moves (W3): its services
                 // are granted again on the destination (the store is one for the machine,
                 // its network interface follows it, its own endpoint comes back empty), a
@@ -286,4 +288,36 @@ fn parse_array(v: &str) -> Vec<String> {
         return Vec::new();
     };
     inner.split(',').filter_map(parse_string).filter(|s| !s.is_empty()).collect()
+}
+
+/// A service as a manifest may write it: a name of lower-case letters, digits and hyphens,
+/// with at most one trailing `?` (optional, see `grant_services`).
+fn service_name(service: &str) -> Result<(), String> {
+    let name = service.strip_suffix('?').unwrap_or(service);
+    if name.is_empty() || !name.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-') {
+        return Err(alloc::format!("`{service}` is not a service name"));
+    }
+    Ok(())
+}
+
+/// Which of a program's services its owner gets. `gated` services need the policy's leave
+/// (`allowed`). One the owner may not use is left out, except that a program does not
+/// start without a `machine` service it lists (the device or machine service it is for):
+/// `Err` names it. A service written with a trailing `?` is optional: granted when the
+/// policy allows it, left out otherwise, whatever kind it is; the program finds out when
+/// it asks (a Linux program gets EACCES from the service's system call).
+pub fn grant_services(services: &[String], gated: &[&str], machine: &[&str], allowed: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    for s in services {
+        let (name, optional) = match s.strip_suffix('?') {
+            Some(name) => (name, true),
+            None => (s.as_str(), false),
+        };
+        if !gated.contains(&name) || allowed(name) {
+            out.push(String::from(name));
+        } else if !optional && machine.contains(&name) {
+            return Err(String::from(name));
+        }
+    }
+    Ok(out)
 }

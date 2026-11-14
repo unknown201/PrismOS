@@ -386,6 +386,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         nets: parent.nets.clone(),
         route_hint: 0,
         gpu: parent.gpu.as_ref().map(crate::gpu::Access::fork),
+        detect: parent.detect.as_ref().map(crate::detect::Access::fork),
         mm,
         vfs: parent.vfs.clone(),
         fds: parent.fork_fds(),

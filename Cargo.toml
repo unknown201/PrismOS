@@ -14,10 +14,12 @@ members = [
     "crates/prism-lockfree",
     "crates/prism-smb",
     "crates/prism-netcfg",
+    "crates/prism-detect",
     "user/prism-rt",
     "user/prism-store",
     "user/init",
     "user/gpud",
+    "user/detectd",
     "user/console",
     "user/shell",
     "user/netd",
@@ -51,6 +53,7 @@ prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
 prism-smb = { path = "crates/prism-smb" }
 prism-netcfg = { path = "crates/prism-netcfg" }
+prism-detect = { path = "crates/prism-detect" }
 prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
 prism-virtio = { path = "crates/prism-virtio" }
