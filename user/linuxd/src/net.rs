@@ -44,14 +44,18 @@ static OUTBOUND: AtomicU32 = AtomicU32::new(0);
 /// A frame for bulk socket transfers (TCP_RECV_FRAME, TCP_SEND_FRAME, sendfile), mapped
 /// here and kept: one request per read instead of one per `net::MAX_BYTES`.
 const BULK_BYTES: usize = 256 << 10;
-static BULK: spin::Mutex<Option<(CapSlot, u64)>> = spin::Mutex::new(None);
+/// Kept frames: a serve thread takes the first one free. With one, every camera stream
+/// read at the same time as another allocated, mapped and unmapped a frame of its own.
+const BULK_FRAMES: usize = 8;
+static BULK: [spin::Mutex<Option<(CapSlot, u64)>>; BULK_FRAMES] = [const { spin::Mutex::new(None) }; BULK_FRAMES];
 
-/// Runs `f` with the bulk frame (its cap and bytes); with a frame of its own while another
-/// thread holds the shared one.
+/// Runs `f` with a bulk frame (its cap and bytes); with a frame of its own while other
+/// threads hold all the kept ones.
 fn with_bulk<T>(f: impl FnOnce(CapSlot, &mut [u8]) -> Result<T, i64>) -> Result<T, i64> {
     let pages = (BULK_BYTES / 4096) as u64;
     // SAFETY (both slices): BULK_BYTES mapped read-write at va while the frame is in use.
-    if let Some(mut g) = BULK.try_lock() {
+    for slot in &BULK {
+        let Some(mut g) = slot.try_lock() else { continue };
         if g.is_none() {
             *g = Some(mem::alloc_mapped(pages).map_err(|_| ENOMEM)?);
         }
@@ -104,8 +108,8 @@ fn retain_handle(ep: CapSlot, h: u64) {
     *HANDLE_REFS.lock().entry((ep, h)).or_insert(1) += 1;
 }
 
-/// Drop one task's reference; true when it was the last.
-fn release_handle(ep: CapSlot, h: u64) -> bool {
+/// Drop one task's reference: (it was the last, bytes read ahead that nobody will read).
+fn release_handle(ep: CapSlot, h: u64) -> (bool, usize) {
     let mut m = HANDLE_REFS.lock();
     let last = match m.get_mut(&(ep, h)) {
         Some(n) if *n > 1 => {
@@ -118,19 +122,62 @@ fn release_handle(ep: CapSlot, h: u64) -> bool {
         }
         None => true,
     };
-    if last {
-        RX_AHEAD.lock().remove(&(ep, h));
-    }
-    last
+    let unread = if last { RX_AHEAD.lock().remove(&(ep, h)).map_or(0, |q| q.len()) } else { 0 };
+    (last, unread)
 }
 
-/// Bytes already taken from netd for small reads, per connection handle (shared by the
-/// tasks that share the handle after `fork`, as the socket buffer is on Linux). FFmpeg's
-/// RTSP client reads replies one byte at a time; one IPC round trip per byte was slow
-/// enough under load to trip its 5 s socket timeout.
+/// Bytes already taken from netd, per connection handle (shared by the tasks that share
+/// the handle after `fork`, as the socket buffer is on Linux): the receive buffer on this
+/// side of the IPC. A read or a poll that finds it empty takes everything netd holds for
+/// the connection in one call (`fetch`); reads and polls are then served from here until
+/// it is empty again. FFmpeg's RTSP client reads a camera stream as poll, 4 header bytes,
+/// poll, the packet: five round trips to netd for every packet before, each one a trip to
+/// netd's CPU and back, which is where a node's CPUs went with a few cameras streaming.
+/// Never more than one `fetch` (BULK_BYTES) is held, so a program that does not read
+/// still fills netd's buffer and closes the sender's window.
 static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), alloc::collections::VecDeque<u8>>> = spin::Mutex::new(BTreeMap::new());
-/// Reads smaller than this fetch a whole netd message ahead.
-const AHEAD_READ: u64 = 1024;
+/// Fetches and the bytes they brought (diagnostics: bytes per round trip).
+pub static FETCHES: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// Take everything netd holds for connection `h` (up to BULK_BYTES) in one call: the
+/// first `len` bytes go to the program's buffer at `buf` when `to` names one, the rest is
+/// kept in the read-ahead buffer. Returns (bytes given to the program, bytes taken from
+/// netd, the connection's state and readiness after the read: `net::TCP_*` in the low
+/// byte, `net::READY_*` above it).
+fn fetch(ep: CapSlot, h: u64, to: Option<(&mut Task, u64, u64)>) -> Result<(usize, usize, u64), i64> {
+    with_bulk(|frame, b| {
+        let r = ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(BULK_BYTES as u64).word(0).word(1).cap(frame).call(ep).map_err(|_| EIO)?;
+        if r.label() != 0 {
+            return Err(ECONNRESET);
+        }
+        let n = (r.word(1) as usize).min(BULK_BYTES);
+        FETCHES[0].fetch_add(1, Ordering::Relaxed);
+        FETCHES[1].fetch_add(n as u64, Ordering::Relaxed);
+        let mut give = 0;
+        let mut failed = None;
+        if let Some((t, buf, len)) = to {
+            give = n.min(len as usize);
+            if let Err(e) = t.mm.write_bytes(buf, &b[..give]) {
+                // Taken from netd already: kept for the next read rather than lost.
+                give = 0;
+                failed = Some(e);
+            }
+        }
+        if give < n {
+            RX_AHEAD.lock().entry((ep, h)).or_default().extend(&b[give..n]);
+        }
+        match failed {
+            Some(e) => Err(e),
+            None => Ok((give, n, r.word(0))),
+        }
+    })
+}
+
+/// A task with bytes read ahead of one of its connections (they do not travel with a
+/// moving task; it moves once its program has read them).
+pub fn has_read_ahead(t: &Task) -> bool {
+    t.sockets.iter().flatten().any(|s| matches!(s.state, SockState::Connected(h) if !s.dgram && ahead_len(s.ep, h) > 0))
+}
 
 /// A new connection under (endpoint slot, handle): nothing read ahead under that key
 /// belongs to it. Both numbers are reused (a capability slot freed by a closed socket,
@@ -238,12 +285,14 @@ impl Socket {
 
     pub fn close(&mut self) {
         if let Some(h) = self.handle()
-            && release_handle(self.ep, h)
+            && let (true, unread) = release_handle(self.ep, h)
         {
             if self.dgram {
                 let _ = ipc::Message::new(net::UDP_CLOSE).word(h & !UDP_TAG).call(self.ep);
             } else {
-                let _ = ipc::Message::new(net::TCP_CLOSE).word(h).call(self.ep);
+                // Bytes read ahead that the program never took are unread bytes to netd
+                // (it resets such a connection, as Linux does).
+                let _ = ipc::Message::new(net::TCP_CLOSE).word(h).word((unread > 0) as u64).call(self.ep);
             }
             if self.ep != NETD {
                 let _ = cap::delete(self.ep);
@@ -554,8 +603,11 @@ fn read_sockaddr(t: &mut Task, addr: u64, len: u64) -> Result<(u32, u16), i64> {
     Ok((ip, port))
 }
 
-/// poll(2)-style readiness bits of any fd.
-fn ready_bits(t: &Task, fd: u64) -> u32 {
+/// poll(2)-style readiness bits of any fd. `want` is what the caller asked about: a
+/// connection asked only whether it can be read is answered from the read-ahead buffer
+/// when that holds bytes, and otherwise by taking what netd holds (`fetch`), so that the
+/// read that follows needs no call of its own.
+fn ready_bits(t: &Task, fd: u64, want: u32) -> u32 {
     let Ok(f) = t.fd(fd) else { return 0x20 }; // POLLNVAL
     match &f.kind {
         FdKind::Socket(si) => {
@@ -578,11 +630,20 @@ fn ready_bits(t: &Task, fd: u64) -> u32 {
                         None => EPOLLERR,
                     }
                 }
-                SockState::Connected(h) => match info(s.ep, h) {
-                    Some(i) => {
-                        let bits = i[0];
+                SockState::Connected(h) => match {
+                    let buffered = ahead_len(s.ep, h) > 0;
+                    if want & EPOLLOUT != 0 {
+                        info(s.ep, h).map(|i| i[0] | if buffered { net::READY_RECV } else { 0 })
+                    } else if buffered {
+                        // Errors and a peer's close are reported once the bytes are read.
+                        return EPOLLIN;
+                    } else {
+                        fetch(s.ep, h, None).ok().map(|(_, n, state)| state >> 8 | if n > 0 { net::READY_RECV } else { 0 })
+                    }
+                } {
+                    Some(bits) => {
                         let mut r = 0;
-                        if bits & net::READY_RECV != 0 || ahead_len(s.ep, h) > 0 {
+                        if bits & net::READY_RECV != 0 {
                             r |= EPOLLIN;
                         }
                         if bits & net::READY_SEND != 0 {
@@ -1025,63 +1086,13 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
     if ahead > 0 {
         return Ok(Some(ahead as i64));
     }
-    if len < AHEAD_READ {
-        // A small read: take a whole message from netd and keep the rest for the next one.
-        let mut scratch = [0u8; net::MAX_BYTES];
-        let r = ipc::Message::new(net::TCP_RECV).word(h).word(net::MAX_BYTES as u64).call(ep).map_err(|_| EIO)?;
-        if r.label() != 0 {
-            return Err(ECONNRESET);
-        }
-        let n = r.bytes_at(1, &mut scratch[..]);
-        if n == 0 {
-            return Ok((r.word(0) == net::TCP_FINISHED).then_some(0));
-        }
-        let give = n.min(len as usize);
-        t.mm.write_bytes(buf, &scratch[..give])?;
-        if give < n {
-            RX_AHEAD.lock().entry((ep, h)).or_default().extend(&scratch[give..n]);
-        }
-        return Ok(Some(give as i64));
+    // Nothing buffered: everything netd holds, in one call; what the caller has no room
+    // for waits here for its next read (or poll).
+    let (give, n, state) = fetch(ep, h, Some((t, buf, len)))?;
+    if n == 0 {
+        return Ok((state & 0xff == net::TCP_FINISHED).then_some(0));
     }
-    if len as usize > net::MAX_BYTES {
-        // Through the bulk frame: netd takes no more than `want` from the socket.
-        let want = (len as usize).min(BULK_BYTES);
-        return with_bulk(|frame, b| {
-            let r = ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(want as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
-            if r.label() != 0 {
-                return Err(ECONNRESET);
-            }
-            let n = (r.word(1) as usize).min(want);
-            if n == 0 {
-                return Ok((r.word(0) == net::TCP_FINISHED).then_some(0));
-            }
-            t.mm.write_bytes(buf, &b[..n])?;
-            Ok(Some(n as i64))
-        });
-    }
-    let mut got = 0u64;
-    let mut scratch = [0u8; net::MAX_BYTES];
-    while got < len {
-        // Ask for no more than fits: netd takes what it returns from the socket.
-        let want = ((len - got) as usize).min(net::MAX_BYTES);
-        let r = ipc::Message::new(net::TCP_RECV).word(h).word(want as u64).call(ep).map_err(|_| EIO)?;
-        if r.label() != 0 {
-            return Err(ECONNRESET);
-        }
-        let n = r.bytes_at(1, &mut scratch[..]).min(want);
-        if n == 0 {
-            if got == 0 && r.word(0) == net::TCP_FINISHED {
-                return Ok(Some(0));
-            }
-            break;
-        }
-        t.mm.write_bytes(buf + got, &scratch[..n])?;
-        got += n as u64;
-        if n < net::MAX_BYTES {
-            break;
-        }
-    }
-    if got == 0 { Ok(None) } else { Ok(Some(got as i64)) }
+    Ok(Some(give as i64))
 }
 
 pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
@@ -1471,7 +1482,7 @@ fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u
     };
     let mut out: Vec<(u32, u64)> = Vec::new();
     for (k, (fd, interest)) in fds.iter().enumerate() {
-        let bits = ready_bits(t, *fd) & (interest | EPOLLERR | EPOLLHUP);
+        let bits = ready_bits(t, *fd, *interest) & (interest | EPOLLERR | EPOLLHUP);
         let ep = t.epolls[ei].as_mut().unwrap();
         let Some(item) = ep.items.get_mut(k) else { continue };
         let report = if interest & EPOLLET != 0 { bits != 0 && bits != item.last } else { bits != 0 };
@@ -1517,7 +1528,7 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
     for i in 0..n as usize {
         let fd = i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().unwrap());
         let want = u16::from_le_bytes(s[i * 8 + 4..i * 8 + 6].try_into().unwrap()) as u32;
-        let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64) & (want | EPOLLERR | EPOLLHUP | 0x20) };
+        let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64, want) & (want | EPOLLERR | EPOLLHUP | 0x20) };
         let _ = t.mm.write_bytes(fds + (i * 8 + 6) as u64, &(revents as u16).to_le_bytes());
         if revents != 0 && hot.len() < 6 {
             hot.push((fd, revents));
@@ -1566,7 +1577,7 @@ fn select(t: &mut Task, nfds: u64, rfds: u64, wfds: u64, efds: u64, deadline: Op
         if !want_r && !want_w {
             continue;
         }
-        let bits = ready_bits(t, fd as u64);
+        let bits = ready_bits(t, fd as u64, if want_w { EPOLLIN | EPOLLOUT } else { EPOLLIN });
         if bits & 0x20 != 0 {
             return Action::Ret(-EBADF);
         }

@@ -1777,14 +1777,24 @@ fn serve(ep: CapSlot) -> ! {
                         let len = ((pages * 4096) as usize - off).min(max);
                         // SAFETY: pages writable pages mapped at va until unmapped below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
+                        // data[3] != 0: the caller wants the readiness after the read as well.
+                        let with_bits = msg.len() >= 4 && msg.word(3) != 0;
                         let r = with_conn_recv(my_net, h, |s| {
                             let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
-                            ((n == 0 && peer_finished(s), n), n)
+                            let mut bits = 0;
+                            if with_bits {
+                                bits = (if s.can_recv() { net::READY_RECV } else { 0 })
+                                    | (if s.can_send() { net::READY_SEND } else { 0 })
+                                    | (if s.is_open() { net::READY_OPEN } else { 0 })
+                                    | (if peer_finished(s) { net::READY_FINISHED } else { 0 })
+                                    | (if matches!(s.state(), tcp::State::Closed) { net::READY_ERROR } else { 0 });
+                            }
+                            ((n == 0 && peer_finished(s), n, bits), n)
                         });
                         let _ = mem::unmap_from(0, va, pages);
                         kick();
                         match r {
-                            Some((finished, n)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).word(n as u64),
+                            Some((finished, n, bits)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(n as u64),
                             None => ipc::Message::new(1),
                         }
                     }
@@ -1828,6 +1838,8 @@ fn serve(ep: CapSlot) -> ! {
             }
             net::TCP_CLOSE => {
                 let h = msg.word(0) as usize;
+                // data[1] != 0: the caller holds bytes of this connection its program never read.
+                let unread = msg.len() >= 2 && msg.word(1) != 0;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
                 if let Some(Net { tcp, sockets, .. }) = net_of(node, vifs, my_net)
@@ -1857,7 +1869,7 @@ fn serve(ep: CapSlot) -> ! {
                             // Bytes the program never read make it a reset, as on Linux: a
                             // camera streaming into a socket nobody reads kept its session (and
                             // its place under the camera's session limit) for ever in FIN-WAIT-2.
-                            if s.recv_queue() > 0 {
+                            if s.recv_queue() > 0 || unread {
                                 s.abort();
                             } else {
                                 s.close();

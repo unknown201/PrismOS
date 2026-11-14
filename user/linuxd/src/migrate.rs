@@ -329,6 +329,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         if t.threads.iter().any(|th| th.wait.is_none()) {
             return Err(String::from("busy (a thread is running)"));
         }
+        if crate::net::has_read_ahead(&t) {
+            return Err(String::from("busy (bytes read ahead of a connection wait for the program)"));
+        }
     }
     let now = sys::now_us();
     // Shared objects first: socket pairs (and the pairs passed through them), pipes, images.
