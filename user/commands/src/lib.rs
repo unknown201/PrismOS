@@ -97,7 +97,8 @@ pub fn net_info(con: &Console) {
     if let Ok(r) = ipc::Message::new(net::VIFS).call(slots::ARG1)
         && r.label() == 0
     {
-        let mut b = [0u8; 600];
+        // Interfaces, then each connection (`tcp <net> <handle> <state> ... <peer>`).
+        let mut b = [0u8; 3800];
         let n = r.bytes_at(0, &mut b);
         for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
             let f: Vec<&str> = line.split(' ').collect();

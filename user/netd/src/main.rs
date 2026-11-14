@@ -2191,7 +2191,8 @@ fn serve(ep: CapSlot) -> ! {
                             continue;
                         }
                         let k = n.sockets.get::<tcp::Socket>(c.handle);
-                        out.push_str(&alloc::format!("tcp {name} {i} {} rx={} tx={}\n", k.state(), k.recv_queue(), k.send_queue()));
+                        let peer = k.remote_endpoint().map(|e| alloc::format!(" {e}")).unwrap_or_default();
+                        out.push_str(&alloc::format!("tcp {name} {i} {} rx={} tx={}{peer}\n", k.state(), k.recv_queue(), k.send_queue()));
                     }
                 }
                 ipc::Message::new(0).bytes(out.as_bytes())
