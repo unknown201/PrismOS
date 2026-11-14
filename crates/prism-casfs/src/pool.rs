@@ -856,6 +856,69 @@ impl Pool {
         self.clean_budget(max, u64::MAX)
     }
 
+    /// Free data segments, of all of them.
+    pub fn free_segments(&self) -> (u64, u64) {
+        (self.free_segs.len() as u64, self.sb.seg_count)
+    }
+
+    /// Space the cleaner could recover: the dead blocks of sealed segments (bytes).
+    pub fn reclaimable(&mut self) -> Result<u64> {
+        let mut dead = 0;
+        for (_, v) in self.tree.prefix(&k(keys::SEGMENT))? {
+            let (live, sealed) = (get_u64(&v, 0), v[8] != 0);
+            if sealed {
+                dead += self.sb.seg_blocks.saturating_sub(live);
+            }
+        }
+        Ok(dead * crate::BLOCK as u64)
+    }
+
+    /// Background compaction, called on the host's tick: how much the cleaner moves now
+    /// depends on how little space is free. With plenty free it cleans only when `idle` (no
+    /// client waiting); below a quarter free it cleans even while busy, and more the less
+    /// is left, in bounded steps so no request waits behind a whole pass. A recorder that
+    /// never pauses (an NVR: every old segment deleted as a new one is written) leaves
+    /// segments part-live that only the cleaner recovers; cleaning only when idle let the
+    /// pool fill with dead data. Commits when it moved anything (emptied segments are free
+    /// from then on). Returns (segments emptied, bytes moved).
+    pub fn maintain(&mut self, idle: bool) -> Result<(u64, u64)> {
+        let (free, total) = self.free_segments();
+        let pct = free * 100 / total.max(1);
+        let budget: u64 = if pct < 5 {
+            16 << 20
+        } else if pct < 10 {
+            8 << 20
+        } else if pct < 25 || idle {
+            2 << 20
+        } else {
+            0
+        };
+        if budget == 0 {
+            return Ok((0, 0));
+        }
+        let r = self.clean_budget(1, budget)?;
+        if r.1 > 0 || r.0 > 0 {
+            self.commit(Trigger::Explicit)?;
+        }
+        Ok(r)
+    }
+
+    /// Before a write: at least `min` free segments while the cleaner can make them (a write
+    /// never fails for space that dead data holds). Each step cleans a whole segment and
+    /// commits; it stops when nothing more can be recovered.
+    pub fn ensure_free(&mut self, min: u64) -> Result<()> {
+        let mut tries = 0;
+        while (self.free_segs.len() as u64) < min && tries < 64 {
+            let (n, bytes) = self.clean_budget(1, u64::MAX)?;
+            self.commit(Trigger::Explicit)?;
+            if n == 0 && bytes == 0 {
+                break;
+            }
+            tries += 1;
+        }
+        Ok(())
+    }
+
     /// The cleaner with a budget: it stops once it has moved `budget` bytes, leaving the
     /// rest of a segment for the next call (the segment stays a candidate, with fewer live
     /// blocks). casd's single thread serves every store request, so a cleaner pass is time

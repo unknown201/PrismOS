@@ -1363,6 +1363,8 @@ impl Server<'_> {
                 out.push(i.cleaned_segments);
                 out.push(i.cleaned_bytes);
                 out.push(i.encrypted as u64);
+                // Dead data in sealed segments, which only the cleaner gives back.
+                out.push(self.pool.reclaimable().unwrap_or(0));
                 Ok(words(&out))
             }
             s::INSTALLED => match self.pool.installed(q.text.trim()).map_err(errno)? {
@@ -1377,19 +1379,14 @@ impl Server<'_> {
                 // compact a little (CLEAN_BUDGET) of the segment most worth it. Every
                 // request waits for a pass (one thread): unbounded passes of 1-1.5 s, tick
                 // after tick while cameras recorded, held a segment write 20 s on piper.
+                // Under space pressure (`Pool::maintain`) it cleans while busy too, more the
+                // less is free: a recorder that never pauses would otherwise fill the pool
+                // with dead data.
                 let quiet = now_ms().saturating_sub(LAST_CLIENT_MS.load(core::sync::atomic::Ordering::Relaxed)) >= CLEAN_QUIET_MS;
-                if quiet && self.pool.next_deadline().is_none() {
-                    match self.pool.clean_budget(1, CLEAN_BUDGET) {
-                        Ok((_, 0)) => {}
-                        Ok((n, bytes)) => {
-                            if let Err(e) = self.pool.commit(prism_casfs::Trigger::Explicit) {
-                                dprintln!("casd: commit after cleaning failed: {e}");
-                            } else if n > 0 {
-                                dprintln!("casd: cleaner emptied {n} segment(s), moved {} KiB", bytes >> 10);
-                            }
-                        }
-                        Err(e) => dprintln!("casd: cleaner: {e}"),
-                    }
+                match self.pool.maintain(quiet && self.pool.next_deadline().is_none()) {
+                    Ok((n, bytes)) if n > 0 => dprintln!("casd: cleaner emptied {n} segment(s), moved {} KiB", bytes >> 10),
+                    Ok(_) => {}
+                    Err(e) => dprintln!("casd: cleaner: {e}"),
                 }
                 Ok(words(&[self.pool.next_deadline().unwrap_or(u64::MAX)]))
             }
@@ -1503,9 +1500,8 @@ impl Server<'_> {
 /// other requests from work.
 static WORK: spin::Mutex<([(u64, u64, u64); 64], u64, u64)> = spin::Mutex::new(([(0, 0, 0); 64], 0, 0));
 
-/// The cleaner's work per idle tick (bytes moved), and how long clients must have been
-/// quiet before it runs at all (ms).
-const CLEAN_BUDGET: u64 = 2 << 20;
+/// How long clients must have been quiet before the cleaner runs with space to spare (ms;
+/// under pressure it runs anyway: `Pool::maintain`).
 const CLEAN_QUIET_MS: u64 = 2000;
 /// When casd last served a request other than its own tick (ms, `now_ms`).
 static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
@@ -1560,6 +1556,13 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
         });
         pool.set_time(now_ms());
         let label = req.label;
+        // A write needs a free segment for what it adds: if dead data holds the space, the
+        // cleaner makes some first (rare: the tick keeps ahead of it under pressure).
+        if matches!(label, s::WRITE | s::WRITE_FRAME | s::CREATE) && pool.free_segments().0 < 2 {
+            if let Err(e) = pool.ensure_free(2) {
+                dprintln!("casd: making space: {e}");
+            }
+        }
         if label != s::TICK {
             LAST_CLIENT_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
         }
