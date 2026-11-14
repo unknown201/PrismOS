@@ -832,6 +832,13 @@ Open items:
   unlocked; the stat family, unlink, rename and lseek of store files are next.
 - linuxd's BLAKE3 in soak 84's first report was a symbolisation of the wrong build (the
   binary was rebuilt after the deploy): profile against the deployed commit's build.
+- Frigate's camera watchdog does not catch an exception from restarting the detect
+  ffmpeg: an OSError there (exec refused with ENOMEM, as linuxd now answers when memory
+  is short, 28a5bce) ends the watchdog thread, and the camera stays down. Linux behaves
+  the same; the cure is enough memory (one copy of each program image, 61a5e26). Its
+  capture loop also refreshes the "last frame" time on every failed read, so the
+  watchdog's 20 s no-frames check never fires while it spins; it leaves only when
+  `poll()` says the ffmpeg ended.
 - A native service's failed allocation aborts it ("memory allocation of N bytes failed"):
   a Linux program with 8,000 mappings and 40 forked copies of them exhausted the 1 GiB
   test VM and linuxd stopped with it.

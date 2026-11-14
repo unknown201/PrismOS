@@ -316,6 +316,29 @@ oldest first. **Checks:** two processes of one binary map the same physical fram
 text (`MemQuery`); a write to .data in one is not seen in the other; exec/exit churn
 leaves the cache's frame count bounded by its entries; mprotect and mmap over image
 ranges behave as before; free frames at Frigate's steady state before and after.
+**Who may map an entry:** only a process whose exec or mmap resolved, through its own
+file system, to a file holding those very bytes (the cache is keyed by them, not by a
+name); the cache gives no process frames of a file it could not open and read itself.
+Built as 61a5e26 (keyed by the bytes' identity in the shared root-file-system cache).
+
+## 5.4 Open file descriptions shared, as on Linux
+
+linuxd keeps a file's position and status flags in each descriptor, and copies them
+into a forked child's descriptors and into dup's. On Linux both belong to the open file
+description, shared by every descriptor that came from one open (dup, fork, SCM_RIGHTS):
+a parent and child writing one log file through it never overwrite each other, and
+O_NONBLOCK set by one is seen by the other. `storeraces` shows the loss: of 400 bytes
+written through one description by a parent (lseek to the end, write) and its child,
+358-360 land.
+
+**Design.** An `OpenFile { file: FdKind, flags: AtomicU32, pos: Mutex<u64> }` behind an
+`Arc`; a descriptor is (`Arc<OpenFile>`, its own close-on-exec flag). open makes a new
+one; dup, fcntl(F_DUPFD), fork and SCM_RIGHTS clone the Arc. read, write and lseek take
+the position lock for the call (as Linux's f_pos lock), a store call deferred unlocked
+(S3) reserves its range under it and settles under it; fcntl(F_SETFL) changes the shared
+flags. The file (pin, socket, pipe end) is released when the last Arc goes. **Checks:**
+storeraces fails on a lost byte; dup'd descriptors share position and O_NONBLOCK; fork
+children share both; close-on-exec stays per descriptor.
 
 ## 6. Out of scope
 
