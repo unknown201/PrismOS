@@ -640,10 +640,15 @@ pub mod net {
     /// arriving with connections gets its TCP table (VIF_IMPORT) before the interface
     /// answers anything, so no segment of theirs meets an empty table and a reset.
     pub const VIF_PAUSED: u64 = 0x100;
+    /// With a mode: the interface's 802.1Q VLAN in bits 16..27 (1..=4094; 0 = the untagged
+    /// LAN). Its frames are tagged on the wire and it receives only frames of that VLAN
+    /// (VLAN proposal V2). Refused with VIF_INTERNAL.
+    pub const VIF_VLAN_SHIFT: u64 = 16;
+    pub const VIF_VLAN_MASK: u64 = 0xfff << VIF_VLAN_SHIFT;
     /// Request (badge 0): data[0] = vif id. The last user gone, its sockets are closed and
     /// the interface removed.
     pub const VIF_DOWN: u64 = 32;
-    /// Reply bytes: one line per interface `name mac ipv4/prefix users`.
+    /// Reply bytes: one line per interface `name mac ipv4/prefix users [vlan=<id>]`.
     pub const VIFS: u64 = 33;
     /// Request (badge 0): data[0] = vif id, data[1] = 1 pause / 0 resume. A paused interface
     /// neither receives nor answers (its workload is moving to another node).

@@ -40,6 +40,8 @@ pub const NET_HDR_LEN: usize = 12;
 pub const QUEUE_SIZE: u16 = 128;
 pub const BUF_LEN: usize = 2048;
 pub const MTU: usize = 1514;
+/// The largest frame sent: MTU plus an 802.1Q tag (vlan.rs).
+pub const WIRE_MAX: usize = MTU + 4;
 
 // Common configuration structure offsets.
 const C_DEVICE_FEATURE_SELECT: usize = 0;
@@ -409,7 +411,7 @@ impl Nic {
     pub fn tx_send(&mut self, len: usize, f: impl FnOnce(&mut [u8])) -> bool {
         self.tx_reclaim();
         let Some(id) = self.tx.free.pop() else { return false };
-        let total = NET_HDR_LEN + len.min(MTU);
+        let total = NET_HDR_LEN + len.min(WIRE_MAX);
         {
             let buf = self.tx.buffer(id);
             buf[..NET_HDR_LEN].fill(0);

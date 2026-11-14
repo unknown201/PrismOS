@@ -22,6 +22,8 @@ extern crate alloc;
 mod internal;
 mod loopback;
 mod virtio;
+mod vlan;
+use vlan::deliver_looped;
 use prism_virtio::pci;
 
 use alloc::collections::VecDeque;
@@ -269,7 +271,7 @@ impl Net {
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = sys::uptime_ms() ^ u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
         let mut looped = Vec::new();
-        let mut iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[] }, now());
+        let mut iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[], vlan: 0 }, now());
         iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8))); });
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = dhcp.then(|| sockets.add(dhcpv4::Socket::new()));
@@ -390,6 +392,8 @@ struct Vif {
     rx: VecDeque<Vec<u8>>,
     /// On the cluster's internal network (G2): never on the LAN.
     internal: Option<internal::Internal>,
+    /// Its 802.1Q VLAN (0: the untagged LAN; vlan.rs).
+    vlan: u16,
 }
 
 struct Stack {
@@ -470,6 +474,7 @@ struct QueueDevice<'a> {
     nic: &'a mut virtio::Nic,
     looped: &'a mut Vec<Vec<u8>>,
     local: &'a [[u8; 6]],
+    vlan: u16,
 }
 
 enum RxToken<'a> {
@@ -481,6 +486,7 @@ struct TxToken<'a> {
     nic: &'a mut virtio::Nic,
     looped: &'a mut Vec<Vec<u8>>,
     local: &'a [[u8; 6]],
+    vlan: u16,
 }
 
 fn capabilities() -> DeviceCapabilities {
@@ -510,7 +516,7 @@ impl phy::Device for NicDevice<'_> {
             return None;
         }
         if let Some(f) = self.node_rx.pop_front() {
-            return Some((RxToken::Owned(f), TxToken { nic: self.nic, looped: self.looped, local: self.local }));
+            return Some((RxToken::Owned(f), TxToken { nic: self.nic, looped: self.looped, local: self.local, vlan: 0 }));
         }
         loop {
             let (id, frame) = self.nic.rx_pop()?;
@@ -519,22 +525,16 @@ impl phy::Device for NicDevice<'_> {
                 self.nic.rx_done(id);
                 continue;
             }
-            if !self.vifs.is_empty() && len >= 14 {
-                let dst = [frame[0], frame[1], frame[2], frame[3], frame[4], frame[5]];
-                let group = dst[0] & 1 != 0;
-                let mut theirs = false;
-                for v in self.vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()) {
-                    if group || v.net.mac == dst {
-                        if v.rx.len() >= VIF_RX_QUEUE {
-                            v.rx.pop_front();
-                        }
-                        v.rx.push_back(frame.to_vec());
-                        theirs = !group;
-                    }
-                }
-                if theirs {
+            // VLANs (vlan.rs): the node's stack only ever sees untagged frames.
+            match vlan::from_wire(frame, self.vifs) {
+                vlan::Rx::Node => {}
+                vlan::Rx::Taken => {
                     self.nic.rx_done(id);
                     continue;
+                }
+                vlan::Rx::NodeOwned(f) => {
+                    self.nic.rx_done(id);
+                    return Some((RxToken::Owned(f), TxToken { nic: self.nic, looped: self.looped, local: self.local, vlan: 0 }));
                 }
             }
             // Two disjoint borrows of the same NIC are needed by smoltcp's token model; the
@@ -542,12 +542,12 @@ impl phy::Device for NicDevice<'_> {
             // SAFETY: rx and tx state inside Nic are independent and both tokens are
             // consumed before `receive` can be called again.
             let nic2: &mut virtio::Nic = unsafe { &mut *(self.nic as *mut virtio::Nic) };
-            return Some((RxToken::Nic(self.nic, id, len), TxToken { nic: nic2, looped: self.looped, local: self.local }));
+            return Some((RxToken::Nic(self.nic, id, len), TxToken { nic: nic2, looped: self.looped, local: self.local, vlan: 0 }));
         }
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<Self::TxToken<'_>> {
-        if self.nic.tx_available() { Some(TxToken { nic: self.nic, looped: self.looped, local: self.local }) } else { None }
+        if self.nic.tx_available() { Some(TxToken { nic: self.nic, looped: self.looped, local: self.local, vlan: 0 }) } else { None }
     }
 }
 
@@ -570,11 +570,11 @@ impl phy::Device for QueueDevice<'_> {
             return None;
         }
         let f = self.rx.pop_front()?;
-        Some((RxToken::Owned(f), TxToken { nic: self.nic, looped: self.looped, local: self.local }))
+        Some((RxToken::Owned(f), TxToken { nic: self.nic, looped: self.looped, local: self.local, vlan: self.vlan }))
     }
 
     fn transmit(&mut self, _t: Instant) -> Option<Self::TxToken<'_>> {
-        if self.nic.tx_available() { Some(TxToken { nic: self.nic, looped: self.looped, local: self.local }) } else { None }
+        if self.nic.tx_available() { Some(TxToken { nic: self.nic, looped: self.looped, local: self.local, vlan: self.vlan }) } else { None }
     }
 }
 
@@ -599,59 +599,33 @@ impl phy::TxToken for TxToken<'_> {
     where
         F: FnOnce(&mut [u8]) -> R,
     {
-        let (looped, local) = (self.looped, self.local);
+        let (looped, local, vid) = (self.looped, self.local, self.vlan);
         let mut frame = vec![0u8; len];
         let out = f(&mut frame);
         match loopback::outbound(&mut frame) {
-            loopback::Route::Reflect => { looped.push(frame); return out; }
+            loopback::Route::Reflect => { looped.extend(vlan::looped(frame, vid)); return out; }
             loopback::Route::Drop => return out,
             loopback::Route::Wire => {}
         }
         let group = len >= 14 && frame[0] & 1 != 0;
         let for_us = len >= 14 && local.iter().any(|m| m[..] == frame[..6]);
         // A frame for another interface of this node goes to it here, not on the wire (it
-        // would only fill the NIC's ring); a broadcast goes both ways.
+        // would only fill the NIC's ring); a broadcast goes both ways. Either way it stays
+        // on its VLAN (vlan.rs).
         if !for_us {
-            self.nic.tx_send(len, |b| b.copy_from_slice(&frame));
+            vlan::send(self.nic, &frame, vid);
         }
         if group || for_us {
-            looped.push(frame);
+            looped.extend(vlan::looped(frame, vid));
         }
         out
     }
 }
 
-/// Hand frames sent by one interface of this node to the others they are for.
-fn deliver_looped(looped: &mut Vec<Vec<u8>>, node_mac: [u8; 6], node_rx: &mut VecDeque<Vec<u8>>, vifs: &mut [Vif]) -> bool {
-    let any = !looped.is_empty();
-    for f in looped.drain(..) {
-        let (dst, src) = (&f[..6], &f[6..12]);
-        let group = dst[0] & 1 != 0;
-        if (group && src != node_mac) || dst == node_mac {
-            node_rx.push_back(f.clone());
-        }
-        for v in vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()) {
-            if ((group && src != v.net.mac) || dst == v.net.mac) && v.rx.len() < VIF_RX_QUEUE {
-                v.rx.push_back(f.clone());
-            }
-        }
-    }
-    any
-}
-
-/// A gratuitous ARP for `ip` from `mac`: the LAN learns where the address is now.
-fn announce(nic: &mut virtio::Nic, mac: [u8; 6], ip: Ipv4Address) {
-    let ip = ip.octets();
-    nic.tx_send(60, |b| {
-        b.fill(0);
-        b[..6].fill(0xff);
-        b[6..12].copy_from_slice(&mac);
-        b[12..14].copy_from_slice(&[0x08, 0x06]);
-        b[14..22].copy_from_slice(&[0, 1, 0x08, 0, 6, 4, 0, 1]);
-        b[22..28].copy_from_slice(&mac);
-        b[28..32].copy_from_slice(&ip);
-        b[38..42].copy_from_slice(&ip);
-    });
+/// A gratuitous ARP for `ip` from `mac`: the LAN (or the interface's VLAN) learns where
+/// the address is now.
+fn announce(nic: &mut virtio::Nic, mac: [u8; 6], ip: Ipv4Address, vid: u16) {
+    vlan::send(nic, &vlan::garp(mac, ip.octets()), vid);
 }
 
 // --- poll thread -------------------------------------------------------------------------------
@@ -699,13 +673,13 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
             i.out.push(internal::garp(v.net.mac, ip.address()));
         }
     }
-    for net in core::iter::once(&mut *node).chain(vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()).map(|v| &mut v.net)) {
+    for (net, vid) in core::iter::once((&mut *node, 0)).chain(vifs.iter_mut().filter(|v| !v.paused && v.internal.is_none()).map(|v| (&mut v.net, v.vlan))) {
         if net.announce > 0
             && let Some(ip) = net.ip
             && nic.tx_available()
         {
             net.announce -= 1;
-            announce(nic, net.mac, ip.address());
+            announce(nic, net.mac, ip.address(), vid);
         }
     }
 
@@ -786,7 +760,7 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
 /// One workload interface's poll: a LAN one through the NIC, an internal one through its
 /// queues (internal.rs).
 fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local: &[[u8; 6]], ts: Instant) {
-    let Vif { rx, net, internal, .. } = v;
+    let Vif { rx, net, internal, vlan, .. } = v;
     match internal {
         Some(i) => {
             let mut dev = internal::Device { rx, out: &mut i.out };
@@ -798,7 +772,7 @@ fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local
             });
         }
         None => {
-            let mut dev = QueueDevice { rx, nic, looped, local };
+            let mut dev = QueueDevice { rx, nic, looped, local, vlan: *vlan };
             net.iface.poll(ts, &mut dev, &mut net.sockets);
         }
     }
@@ -1383,6 +1357,7 @@ fn import_tcp(net: &mut Net, blob: &[u8]) -> Result<usize, &'static str> {
 
 /// `VIF_UP`: bring up (or share) the interface with this MAC. Returns its id.
 fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32, name: &str) -> Result<u64, &'static str> {
+    let (mode, vid) = vlan::split_mode(mode)?;
     let paused = mode & net::VIF_PAUSED != 0;
     let mode = mode & !net::VIF_PAUSED;
     // An internal interface: its MAC and address follow from its principal (`ip` here).
@@ -1412,6 +1387,9 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
         if v.paused {
             return Err("the interface is moving away from this node");
         }
+        if v.vlan != vid {
+            return Err("the MAC is up on another VLAN");
+        }
         v.users += 1;
         return Ok(v.id);
     }
@@ -1437,8 +1415,8 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
     }
     let id = st.next_vif;
     st.next_vif += 1;
-    let kind = if internal.is_some() { " (internal)" } else { "" };
-    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), internal });
+    let kind = if internal.is_some() { String::from(" (internal)") } else if vid != 0 { alloc::format!(" (vlan {vid})") } else { String::new() };
+    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), internal, vlan: vid });
     dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up{kind}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     Ok(id)
 }
@@ -2192,8 +2170,9 @@ fn serve(ep: CapSlot) -> ! {
                 for v in &st.vifs {
                     let m = v.net.mac;
                     let ip = v.net.ip.map(|c| alloc::format!("{c}")).unwrap_or_else(|| String::from("-"));
+                    let tag = if v.vlan != 0 { alloc::format!(" vlan={}", v.vlan) } else { String::new() };
                     out.push_str(&alloc::format!(
-                        "{} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {ip} {}\n",
+                        "{} {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} {ip} {}{tag}\n",
                         v.name, m[0], m[1], m[2], m[3], m[4], m[5], v.users
                     ));
                 }

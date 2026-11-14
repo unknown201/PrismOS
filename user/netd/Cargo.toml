@@ -16,6 +16,7 @@ prism-rt.workspace = true
 prism-abi.workspace = true
 spin.workspace = true
 prism-virtio.workspace = true
+prism-netcfg.workspace = true
 blake3 = { version = "1", default-features = false }
 chacha20poly1305 = { version = "0.10", default-features = false }
 smoltcp = { version = "0.14", default-features = false, features = [
