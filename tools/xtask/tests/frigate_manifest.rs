@@ -17,7 +17,10 @@ fn frigate_is_an_explicit_service_workload_with_private_persistent_mounts() {
     assert_eq!(m.components.len(), 1);
     let c = &m.components[0];
     assert!(!c.movable);
-    assert_eq!(c.requires, ["linux-nvdec", "linux-nvenc", "linux-onnx-cuda"]);
+    // A GPU node is preferred, not required: until the Linux NVIDIA interfaces qualify,
+    // Frigate decodes and detects on the CPU wherever it is placed.
+    assert!(c.requires.is_empty());
+    assert_eq!(c.prefer, ["gpu"]);
     assert_eq!(c.binary, "frigate");
     assert!(c.services.iter().any(|s| s == "linux"));
     assert!(c.services.iter().any(|s| s == "gpu-buffer"));

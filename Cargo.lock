@@ -1897,6 +1897,7 @@ dependencies = [
  "blake3",
  "fatfs",
  "gpt",
+ "prism-netcfg",
  "prism-tar",
 ]
 
