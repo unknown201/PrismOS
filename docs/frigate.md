@@ -779,3 +779,42 @@ netd's CPU; AVX state is not kept across thread switches (irrelevant on piper's 
 worth 2-3x for the detector on newer CPUs); the GPU gates of docs/frigate-gpu.md. These
 numbers are from WHPX on a Ryzen 9950X3D, where an IPI costs more than under KVM: the
 ratios need a VM 135 soak to confirm.
+
+## On VM 135 after perf-cameras: the heap, the table, vfork (2026-11-14)
+
+Soaks 80-83 on VM 135 (8 vCPUs of piper's Xeon X5650, 12 GiB), five cameras over the VLAN:
+
+- **The heap.** With socket reads batched (perf-cameras) the read-ahead path allocated on
+  every poll and recvfrom (about 22,000 of each a second), and linuxd's heap was one
+  spin-locked first-fit list: a quarter of the node's samples were in it, getpid averaged
+  6 ms (soak 80). Fixed without allocations on that path (198bb3b, 9a1901a: per-connection
+  buffers allocated once, 16 bulk frames of 64 KiB; netd maps nothing for an empty
+  receive, abaa1e2). linuxd went from 42% to 19% of the machine (soak 81).
+- **The process table.** Every Linux call had the same worst time (about 1.68 s) because
+  every call takes linuxd's table briefly, and the table prefers writers. An exiting
+  child's `finish` held the table for writing while it waited for its busy parent's lock
+  (782 ms in soak 83), and a /proc refresh walked every task under the read lock (up to
+  1.38 s). Fixes: a child's end goes to a busy parent's mailbox; the /proc view is built
+  from cells taken under a short read hold. The 30 s summary prints the table's holds
+  ("the table in 30 s").
+- **vfork.** About three quarters of linuxd's map and unmap calls (soak 83: fork 46-54k,
+  teardown 23-27k, munmap 25-31k per 30 s) are vfork and clone(CLONE_VM) children copied
+  as full forks and thrown away at their exec. Real vfork semantics are the next change
+  (docs/proposals/2026-11-13-linuxd-waiting-core.md).
+- **Futex.** No futex call reaches linuxd under this load ("futex calls passed on by the
+  kernel in 30 s"); the profiler's "linux syscall 202 (to its supervisor)" line counts
+  the kernel's own.
+- **casd.** With more of each camera stream arriving, recording writes are real: commit
+  "materialize" averages 1.2 s per slow request (soak 81), casd 57-87% busy.
+
+Open items:
+
+- Soak 82 did not boot: authd never printed its accounts and the shell never started
+  (linuxd and procd up). Serial log `out/serial-soak82-full.log`. Once; the same build plus
+  one commit booted normally. A second occurrence makes it a bug to chase.
+- linuxd hangs in the `mixed` stress case about 1 run in 10 (WHPX, 8 CPUs): its event
+  thread stops printing, the guest and casd go on, no CPU reset. `PRISM_TEST_HANG_PROFILE=1`
+  profiles a case that never finishes before QEMU is stopped.
+- A native service's failed allocation aborts it ("memory allocation of N bytes failed"):
+  a Linux program with 8,000 mappings and 40 forked copies of them exhausted the 1 GiB
+  test VM and linuxd stopped with it.

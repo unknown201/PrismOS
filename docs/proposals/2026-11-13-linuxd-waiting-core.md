@@ -208,6 +208,62 @@ lists (`wake::Waiters`), which become per-thread waiter queues, and the woken th
 call is re-run by the waker instead of being queued for the event thread. Sockets, epoll
 and the deadlines keep today's path until S1 and S2.
 
+## 5.1 vfork that shares the parent's memory
+
+Measured on VM 135 (soak 83, linuxd's map/unmap counters by site, per 30 s): fork 46-54k
+calls, teardown 23-27k, munmap 25-31k, out of 50-63k maps and 50-60k unmaps in all. Frigate
+starts its FFmpegs and helpers through `subprocess` (CPython's `_posixsubprocess`:
+`clone(CLONE_VM | CLONE_VFORK)` on a stack of its own) and glibc's `posix_spawn` (the
+same); linuxd treats both as a full fork, copies every mapping of a large Python process,
+and tears the copy down at the child's exec a few milliseconds later. vfork 0.48 s and
+exec 0.5-1.2 s on average on that VM.
+
+**Semantics** (Linux's): the child shares the parent's address space until it execs or
+ends; it has its own pid, a copy of the descriptor table (shared with CLONE_FILES), a copy
+of the signal dispositions and its own pending set and mask. Only the calling thread of the
+parent waits, until the child execs or ends (or is killed); the parent's other threads run
+on. A signal for the waiting thread is held until it is released. Plain `vfork` runs the
+child on the parent's stack, which is why the parent thread must not run meanwhile; the
+`clone` form gives the child a stack of its own. True `fork` is unchanged.
+
+**Design.**
+
+- At vfork, linuxd creates the child's kernel process at once, **empty** (no mappings),
+  and gives the child task that process's kernel pid, as any task has. The child's
+  thread, however, is created in the **parent's** kernel process, with the child's
+  registers (its own stack for `clone`, the parent's for `vfork`), so it runs on the
+  parent's page tables.
+- **Routing.** The kernel badges a foreign thread's calls by its kernel process, so the
+  child's calls arrive under the parent's kernel pid with an unknown thread index. A
+  route table `(parent kpid, thread index) -> child kpid`, consulted first in
+  `handle_syscall_in`, `handle_fault_in` and `handle_interrupt_in`, sends them to the
+  child's task.
+- **The child's memory record** is a borrowed view of the parent's (`Mm::borrowed`):
+  reads and writes of the program's memory (paths, argv, `write_bytes`) go through the
+  parent's mirror; nothing is unmapped when the view goes. A child call that would
+  change the address space (mmap, munmap, mprotect, brk) is rare after vfork and not
+  done by `_posixsubprocess` or `posix_spawn`: it **promotes** the child to a real fork
+  first (the copy made then, its thread moved into its own process), so behaviour stays
+  Linux's either way.
+- **The parent's calling thread** parks in `Wait::Vfork { child }`; signals for it wait
+  (as `Wait::Store`). It is released, with the child's pid as the result, when the
+  child's thread leaves the parent's process: at execve, at exit or exit_group, or when
+  the child is killed.
+- **execve in the child** loads the new image into the child's own (still empty) kernel
+  process, creates its main thread there, destroys the thread in the parent's process,
+  drops the route and releases the parent. Nothing of the parent is copied or unmapped.
+- **exit before exec** destroys the thread in the parent's process, finishes the child
+  task as any other (its empty process destroyed, the borrowed view dropped without
+  unmapping), and releases the parent.
+
+**Tests** (QEMU, conformance and stress): `posix_spawn` and `subprocess.run` results,
+exit statuses and descriptors (CLOEXEC, dup2 in the child); plain `vfork` + `_exit`
+and `vfork` + `execve` on the parent's stack; the parent's other threads running while
+one waits; a signal to the waiting thread delivered after release; the child killed
+before it execs; a child that mmaps before exec (promotion); fork-churn and the
+subprocess-heavy Python case. Measured by the map/unmap counters per 30 s before and
+after.
+
 ## 6. Out of scope
 
 Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance
