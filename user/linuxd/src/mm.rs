@@ -20,7 +20,10 @@ pub const SLOT_SIZE: u64 = 0x0100_0000_0000;
 /// program-info and IPC pages near 128 TiB. (The mirrors used to start at 16 TiB, where
 /// frames linuxd maps for itself could land on slot 0's pages.)
 pub const MIRROR_BASE: u64 = 0x2100_0000_0000;
-pub const MAX_TASKS: usize = 64;
+/// Processes of the program at once (a slot of mirror space each): as many as fit below
+/// the program-info pages. 64 was too few for Frigate: its recording maintainer starts an
+/// ffmpeg per waiting segment of every camera at once (soak 98: forks refused).
+pub const MAX_TASKS: usize = 94;
 /// The largest physically contiguous run an anonymous mapping asks for (pages): 2 MiB.
 const ANON_CHUNK: u64 = 512;
 const _: () = assert!(MIRROR_BASE + MAX_TASKS as u64 * SLOT_SIZE <= prism_abi::INIT_STACK_TOP - (1 << 30));

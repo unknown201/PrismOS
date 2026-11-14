@@ -119,6 +119,23 @@ pub fn dispatch(st: &mut State, slot: usize, ti: usize, regs: &mut Regs) -> Acti
     act
 }
 
+/// Says why a fork or thread create was refused: at most one line a second, with how many
+/// were refused since the last line.
+fn refused(why: &str) {
+    use core::sync::atomic::{AtomicU64, Ordering};
+    static LAST_MS: AtomicU64 = AtomicU64::new(0);
+    static SINCE: AtomicU64 = AtomicU64::new(0);
+    let now = prism_rt::sys::uptime_us() / 1000;
+    let last = LAST_MS.load(Ordering::Relaxed);
+    if last != 0 && now.saturating_sub(last) < 1000 {
+        SINCE.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    LAST_MS.store(now.max(1), Ordering::Relaxed);
+    let more = SINCE.swap(0, Ordering::Relaxed);
+    prism_rt::dprintln!("linuxd: {why}{}", if more > 0 { alloc::format!(" ({more} more refused since the last line)") } else { String::new() });
+}
+
 // --- threads ---------------------------------------------------------------------------------
 
 /// Create a suspended kernel thread in `process` at the task's priority. Returns its
@@ -128,7 +145,7 @@ pub fn new_thread(process: CapSlot, rip: u64, rsp: u64, priority: u64) -> Result
     let r = thread::create_indexed(process, rip, rsp, 0, ipc_frame);
     // The kernel keeps the frame alive as the thread's IPC page.
     let _ = cap::delete(ipc_frame);
-    let (tcap, index) = r.map_err(|e| { prism_rt::dprintln!("linuxd: thread create refused (EAGAIN): {e:?}"); EAGAIN })?;
+    let (tcap, index) = r.map_err(|e| { refused(&alloc::format!("thread create refused (EAGAIN): {e:?}")); EAGAIN })?;
     let _ = thread::set_priority(tcap, priority);
     Ok((tcap, index))
 }
@@ -231,7 +248,7 @@ fn is_vfork(regs: &Regs) -> bool {
 
 pub fn fork(reserved: Option<usize>, cell: &Arc<TaskCell>, parent: &mut Task, ti: usize, regs: &Regs) -> Action {
     let Some(new_slot) = reserved else {
-        prism_rt::dprintln!("linuxd: {} pid {}: fork refused (EAGAIN): no free task slot", parent.name, parent.pid);
+        refused(&alloc::format!("{} pid {}: fork refused (EAGAIN): no free task slot", parent.name, parent.pid));
         return Action::Ret(-EAGAIN);
     };
     let pid = crate::state::next_pid();
@@ -239,7 +256,7 @@ pub fn fork(reserved: Option<usize>, cell: &Arc<TaskCell>, parent: &mut Task, ti
     let process = match thread::process_create(ProcFlags::FOREIGN_ABI) {
         Ok(p) => p,
         Err(e) => {
-            prism_rt::dprintln!("linuxd: {} pid {}: fork refused (EAGAIN): process_create {:?}", parent.name, parent.pid, e);
+            refused(&alloc::format!("{} pid {}: fork refused (EAGAIN): process_create {:?}", parent.name, parent.pid, e));
             crate::state::release_slot(new_slot);
             return Action::Ret(-EAGAIN);
         }
@@ -300,7 +317,7 @@ pub fn insert_children() {
 
 fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapSlot, regs: &Regs, vfork: Option<Arc<TaskCell>>) -> Result<Task, i64> {
     let _ = thread::process_set_name(process, &parent.name);
-    let why = |what: &'static str| { let (n, p) = (parent.name.clone(), parent.pid); move |e| { prism_rt::dprintln!("linuxd: {n} pid {p}: fork refused (EAGAIN): {what} {e:?}"); EAGAIN } };
+    let why = |what: &'static str| { let (n, p) = (parent.name.clone(), parent.pid); move |e| { refused(&alloc::format!("{n} pid {p}: fork refused (EAGAIN): {what} {e:?}")); EAGAIN } };
     thread::process_set_supervisor(process, slots::ARG0).map_err(why("process_set_supervisor"))?;
     crate::wake::phase("fork: supervisors");
     crate::attach_supervisors(process);
