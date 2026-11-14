@@ -277,7 +277,9 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_CHMOD => ret(chmod(t, a[0], a[1] as u32)),
         SYS_FCHMOD => ret(fchmod(t, a[0], a[1] as u32)),
         SYS_FSYNC | SYS_FDATASYNC => ret(t.fd(a[0]).map(|f| f.kind.clone()).and_then(|kind| match kind {
-            FdKind::Remote(ino, _) if crate::storeop::may_defer() => crate::storeop::defer_sync(t, a[0], ino),
+            // Deferred: answered as `Err(E_DEFER)` like every deferral (an `Ok` here returned
+            // 4095 to the program: SQLite's fsync failed with SQLITE_IOERR_FSYNC).
+            FdKind::Remote(ino, _) if crate::storeop::may_defer() => crate::storeop::defer_sync(t, a[0], ino).and_then(Err),
             FdKind::Remote(ino, _) if crate::share::is_share_ino(ino) => crate::share::flush(ino).map(|_| 0),
             FdKind::Remote(ino, _) => crate::filemap::flush_inode(ino).map(|_| 0),
             _ => Ok(0),

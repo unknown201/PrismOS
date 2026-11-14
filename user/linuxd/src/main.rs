@@ -632,7 +632,14 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
                 storeop::submit(t.kpid, index, t.owner, op);
                 Action::Park(Wait::Store)
             }
-            None => act,
+            None => {
+                // A store call left by a path that did not answer "deferred" (a bug): never
+                // run by a later call.
+                if storeop::take().is_some() {
+                    dprintln!("linuxd: {}: a store call was left behind by {}; dropped", t.name, linux::name(nr));
+                }
+                act
+            }
         };
         let (act, ended) = settle(&mut t, index, &mut regs, act);
         after_settle(&cell, &mut t);
