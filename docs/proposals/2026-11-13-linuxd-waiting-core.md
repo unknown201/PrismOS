@@ -151,6 +151,17 @@ needs (the object reference, the arguments), drops its locks, makes the IPC, the
 and revalidates through the open file description's generation (a descriptor closed or
 replaced meanwhile gives `EBADF` or the call's documented race result, as on Linux).
 
+**The heap is a lock too.** prism-rt's global allocator was one spin-locked first-fit list
+shared by every thread of a service. Under five cameras on VM 135 (soak 80, 2026-11-13) a
+quarter of all CPU samples were in it: every serve thread allocated on every poll and read
+(FFmpeg makes about 4,500 of each a second per stream), and getpid averaged 6 ms because
+serve threads waited for the heap, not for work. Taking the allocations off the socket path
+(198bb3b, 9a1901a) took linuxd from 42% to 19% of the machine. The longer-term answer is an
+allocator that does not serialise threads: size classes with a free list each (behind its
+own lock or per thread), refilled in slabs, with only large blocks on a shared list, and no
+allocation on a per-call hot path of the serve threads (fixed buffers on the stack or per
+object, allocated once).
+
 ## 4. One instance per program (ADR-018 steps 2-3)
 
 The instance is the only process that holds the program's Linux state, so the tables of
