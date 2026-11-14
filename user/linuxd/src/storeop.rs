@@ -51,7 +51,8 @@ const SLOTS: usize = 256;
 pub enum StoreOp {
     /// `off` u64::MAX appends. `reserved`: the position this call moved the descriptor to
     /// (None: pwrite, or an append, whose position follows the size).
-    Write { fd: u64, kind: FdKind, ino: u64, off: u64, data: Vec<u8>, reserved: Option<u64> },
+    /// `sync`: the descriptor has O_SYNC/O_DSYNC: durable before the call returns.
+    Write { fd: u64, kind: FdKind, ino: u64, off: u64, data: Vec<u8>, reserved: Option<u64>, sync: bool },
     /// `reserved`: as for a write (None: pread).
     Read { fd: u64, kind: FdKind, ino: u64, pos: u64, buf: u64, len: usize, reserved: Option<u64> },
     /// open/openat of a store path: what `open_remote` asks the store, then a descriptor
@@ -126,6 +127,7 @@ pub fn may_defer() -> bool {
 /// `Err(E_DEFER)`.
 pub fn defer_write(t: &mut Task, fd: u64, ino: u64, off: u64, data: &[u8], set_pos: bool) -> Result<i64, i64> {
     let kind = t.fd(fd)?.kind.clone();
+    let sync = t.fd(fd)?.flags() & O_DSYNC != 0;
     // The range is taken from the shared position in one step (not from the position read
     // earlier in the call): another process of the description may have moved it.
     let (off, reserved) = if set_pos && off != u64::MAX {
@@ -134,7 +136,7 @@ pub fn defer_write(t: &mut Task, fd: u64, ino: u64, off: u64, data: &[u8], set_p
     } else {
         (off, None)
     };
-    *OPS[me()].lock() = Some(StoreOp::Write { fd, kind, ino, off, data: data.to_vec(), reserved });
+    *OPS[me()].lock() = Some(StoreOp::Write { fd, kind, ino, off, data: data.to_vec(), reserved, sync });
     Ok(E_DEFER)
 }
 
@@ -178,7 +180,10 @@ pub fn is_deferred(act: &Action) -> bool {
 pub fn run(op: &StoreOp) -> Done {
     match op {
         StoreOp::Unlocked { .. } => Done::Synced(Err(EIO)),
-        StoreOp::Write { ino, off, data, .. } => Done::Wrote(remote::write(*ino, *off, data).and_then(|k| {
+        StoreOp::Write { ino, off, data, sync, .. } => Done::Wrote(remote::write(*ino, *off, data).and_then(|k| {
+            if *sync {
+                remote::fsync(*ino)?;
+            }
             let size = if *off == u64::MAX { remote::fstat(*ino).map(|s| s.size)? } else { 0 };
             Ok((k, size))
         })),
@@ -207,7 +212,7 @@ pub fn run(op: &StoreOp) -> Done {
         StoreOp::Sync { ino, .. } => Done::Synced(if crate::share::is_share_ino(*ino) {
             crate::share::flush(*ino).map(|_| ())
         } else {
-            crate::filemap::flush_inode(*ino).map(|_| ())
+            remote::fsync(*ino)
         }),
     }
 }
@@ -227,7 +232,7 @@ fn settle_pos(t: &mut Task, fd: u64, ino: u64, reserved: u64, to: u64) {
 /// bytes read into the program's memory.
 pub fn complete(t: &mut Task, op: StoreOp, done: Done) -> Action {
     match (op, done) {
-        (StoreOp::Write { fd, kind, ino, off, data, reserved }, Done::Wrote(r)) => {
+        (StoreOp::Write { fd, kind, ino, off, data, reserved, .. }, Done::Wrote(r)) => {
             defer_drop(kind);
             match r {
                 Ok((k, size)) => {

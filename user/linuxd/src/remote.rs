@@ -417,6 +417,24 @@ pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
     Ok(data.len())
 }
 
+/// fsync/fdatasync of a store file: its mapped pages go to casd, then casd makes
+/// everything written so far durable (its intent log written and the device flushed, or
+/// a commit). It answered after the first step alone until 2026-11-14: SQLite's fsync
+/// returned with its data in casd's memory, lost to a power cut within ~5 s.
+pub fn fsync(ino: u64) -> Result<(), i64> {
+    if share::is_share_ino(ino) {
+        return share::flush(ino);
+    }
+    crate::filemap::flush_inode(ino)?;
+    s().fsync(addr(ino)).map_err(errno)
+}
+
+/// sync(), syncfs(), fsync of a store directory: everything written to the store so far
+/// durable (casd's durability is the whole pool's).
+pub fn sync_all() -> Result<(), i64> {
+    s().fsync(0).map_err(errno)
+}
+
 pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
     if share::is_share_ino(ino) {
         return share::truncate(ino, size);
