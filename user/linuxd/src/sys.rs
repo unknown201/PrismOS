@@ -654,10 +654,17 @@ fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
             false
         }
     };
+    if mounted && crate::storeop::may_defer() {
+        return Err(crate::storeop::defer_unlocked(remote::filesystem_bytes, move |t, r| answer(r.and_then(|(total, free)| write_statfs(t, output, true, total, free)))));
+    }
     let (total, free) = if mounted { remote::filesystem_bytes()? } else {
         let (free, total) = prism_rt::mem::pool_info().map_err(|_| EIO)?;
         (total * 4096, free * 4096)
     };
+    write_statfs(t, output, mounted, total, free)
+}
+
+fn write_statfs(t: &mut Task, output: u64, mounted: bool, total: u64, free: u64) -> R {
     let out = t.mm.output_slice(output, 120)?;
     out.fill(0);
     for (offset, value) in [(0, if mounted { 0x7072_6973u64 } else { 0x0102_1994 }),
@@ -665,6 +672,14 @@ fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
         out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
     Ok(0)
+}
+
+/// A deferred store call's result as the syscall's answer.
+fn answer(r: R) -> i64 {
+    match r {
+        Ok(v) => v,
+        Err(e) => -e,
+    }
 }
 
 fn write_timespec(t: &mut Task, addr: u64, sec: u64, nsec: u64) -> R {
@@ -1360,11 +1375,35 @@ pub fn close(t: &mut Task, fd: u64) -> R {
 
 fn lseek(t: &mut Task, fd: u64, off: i64, whence: u32) -> R {
     let f = t.fd(fd)?;
+    // A store file's size is asked for only when the seek is from the end (SEEK_SET and
+    // SEEK_CUR asked the store every time), and then with the task unlocked: the new
+    // position is set afterwards, if the descriptor still names that file and nothing
+    // moved its position meanwhile.
+    if let FdKind::Remote(ino, _) = &f.kind
+        && whence == 2
+        && crate::storeop::may_defer()
+    {
+        let (ino, kind, before) = (*ino, f.kind.clone(), f.pos);
+        return Err(crate::storeop::defer_unlocked(move || { let _keep = &kind; remote::fstat(ino).map(|s| s.size) }, move |t, r| answer(r.and_then(|size| {
+            let new = size as i64 + off;
+            if new < 0 {
+                return Err(EINVAL);
+            }
+            if let Ok(f) = t.fd_mut(fd)
+                && matches!(f.kind, FdKind::Remote(i, _) if i == ino)
+                && f.pos == before
+            {
+                f.pos = new as u64;
+            }
+            Ok(new)
+        }))));
+    }
     let size = match &f.kind {
         FdKind::Shm(object) => object.len() as i64,
         FdKind::Node(n) => t.vfs.nodes[*n].data.len() as i64,
         FdKind::Dir(n) => t.vfs.nodes[*n].children.len() as i64,
-        FdKind::Remote(ino, _) => remote::fstat(*ino)?.size as i64,
+        FdKind::Remote(ino, _) if whence == 2 => remote::fstat(*ino)?.size as i64,
+        FdKind::Remote(..) => 0,
         FdKind::RemoteDir(_) => 0,
         _ => return Err(ESPIPE),
     };
@@ -1416,10 +1455,15 @@ fn fstat(t: &mut Task, fd: u64, addr: u64) -> R {
         FdKind::Console => write_stat(t, addr, S_IFCHR | 0o620, 0, 1),
         FdKind::Shm(object) => write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino),
         FdKind::Node(n) | FdKind::Dir(n) => stat_node(t, n, addr),
+        // The descriptor's store file stays open for the call (its pin is in `kind`, dropped
+        // after the call: a close or dup2 over it meanwhile answers with the file the call
+        // was made on, as on Linux).
+        FdKind::Remote(ino, _) if crate::storeop::may_defer() => Err(crate::storeop::defer_unlocked(move || { let _keep = &kind; remote::fstat(ino) }, move |t, r| answer(r.and_then(|s| write_remote_stat(t, addr, &s))))),
         FdKind::Remote(ino, _) => {
             let s = remote::fstat(ino)?;
             write_remote_stat(t, addr, &s)
         }
+        FdKind::RemoteDir(p) if crate::storeop::may_defer() => Err(crate::storeop::defer_unlocked(move || remote::stat(&p), move |t, r| answer(r.and_then(|s| write_remote_stat(t, addr, &s))))),
         FdKind::RemoteDir(p) => {
             let s = remote::stat(&p)?;
             write_remote_stat(t, addr, &s)
@@ -1468,6 +1512,9 @@ fn stat_path(t: &mut Task, dirfd: u64, path: u64, addr: u64, follow: bool) -> R 
         return write_stat(t, addr, S_IFREG | object.mode, object.len(), object.ino);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
+        if crate::storeop::may_defer() {
+            return Err(crate::storeop::defer_unlocked(move || remote::stat(&rel), move |t, r| answer(r.and_then(|s| write_remote_stat(t, addr, &s)))));
+        }
         let s = remote::stat(&rel)?;
         return write_remote_stat(t, addr, &s);
     }
@@ -1536,6 +1583,9 @@ fn access(t: &mut Task, dirfd: u64, path: u64) -> R {
         return Ok(0);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
+        if crate::storeop::may_defer() {
+            return Err(crate::storeop::defer_unlocked(move || remote::stat(&rel).map(|_| 0), |_, r| answer(r)));
+        }
         remote::stat(&rel)?;
         return Ok(0);
     }
@@ -1596,6 +1646,9 @@ fn mkdirat(t: &mut Task, dirfd: u64, path: u64, mode: u32) -> R {
     let path = t.mm.cstr(path)?;
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(EEXIST); }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
+        if crate::storeop::may_defer() {
+            return Err(crate::storeop::defer_unlocked(move || remote::mkdir(&rel).map(|_| 0), |_, r| answer(r)));
+        }
         remote::mkdir(&rel)?;
         return Ok(0);
     }
@@ -1621,7 +1674,11 @@ fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
         return Ok(0);
     }
     if let Some(rel) = remote_path(t, dirfd, &path)? {
-        remote::unlink(&rel, flags & AT_REMOVEDIR != 0)?;
+        let dir = flags & AT_REMOVEDIR != 0;
+        if crate::storeop::may_defer() {
+            return Err(crate::storeop::defer_unlocked(move || remote::unlink(&rel, dir).map(|_| 0), |_, r| answer(r)));
+        }
+        remote::unlink(&rel, dir)?;
         return Ok(0);
     }
     let base = dir_of(t, dirfd, &path)?;
@@ -1640,6 +1697,9 @@ fn renameat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64) -> R {
     }
     match (remote_path(t, fromfd, &from)?, remote_path(t, tofd, &to)?) {
         (Some(f), Some(d)) => {
+            if crate::storeop::may_defer() {
+                return Err(crate::storeop::defer_unlocked(move || remote::rename(&f, &d).map(|_| 0), |_, r| answer(r)));
+            }
             remote::rename(&f, &d)?;
             return Ok(0);
         }

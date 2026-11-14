@@ -59,6 +59,27 @@ pub enum StoreOp {
     Open { rel: String, flags: u32, oflags: u64, tags: Vec<String> },
     /// fsync/fdatasync of a store file (kept open by `kind`).
     Sync { kind: FdKind, ino: u64 },
+    /// Any other store call (stat, unlink, rename, mkdir, statfs, lseek's size): `run`
+    /// makes it with no lock held, `done` finishes the call under the task lock with its
+    /// result (writes it into the program's memory, moves a position) and gives the
+    /// syscall's answer.
+    Unlocked { run: UnlockedRun, done: UnlockedDone },
+}
+
+pub type UnlockedRun = alloc::boxed::Box<dyn FnOnce() -> alloc::boxed::Box<dyn core::any::Any + Send> + Send>;
+pub type UnlockedDone = alloc::boxed::Box<dyn FnOnce(&mut Task, alloc::boxed::Box<dyn core::any::Any + Send>) -> i64 + Send>;
+
+/// Leave a store call for after the lock: `run` makes it (no task, no lock: only what it
+/// captured), `done` finishes the call under the task lock again. The handler answers
+/// `Err(E_DEFER)` with what this returns.
+pub fn defer_unlocked<T: Send + 'static>(run: impl FnOnce() -> T + Send + 'static, done: impl FnOnce(&mut Task, T) -> i64 + Send + 'static) -> i64 {
+    let run: UnlockedRun = alloc::boxed::Box::new(move || alloc::boxed::Box::new(run()) as alloc::boxed::Box<dyn core::any::Any + Send>);
+    let done: UnlockedDone = alloc::boxed::Box::new(move |t: &mut Task, r: alloc::boxed::Box<dyn core::any::Any + Send>| match r.downcast::<T>() {
+        Ok(r) => done(t, *r),
+        Err(_) => -EIO,
+    });
+    *OPS[me()].lock() = Some(StoreOp::Unlocked { run, done });
+    E_DEFER
 }
 
 /// What an open found: a folder (by its path) or a file and its pin.
@@ -86,7 +107,10 @@ fn me() -> usize {
 /// The call this thread handles may leave its store call for after the lock (read, write
 /// and their p- and v- forms).
 pub fn allow(nr: u64) {
-    ALLOW[me()].store(matches!(nr, SYS_READ | SYS_WRITE | SYS_PREAD64 | SYS_PWRITE64 | SYS_WRITEV | SYS_OPEN | SYS_OPENAT | SYS_FSYNC | SYS_FDATASYNC), Ordering::Relaxed);
+    // stat, fstat, lstat, lseek, access, rename, mkdir, unlink, statfs, fstatfs, mkdirat,
+    // newfstatat, unlinkat, renameat, faccessat, renameat2, statx, faccessat2 too.
+    ALLOW[me()].store(matches!(nr, SYS_READ | SYS_WRITE | SYS_PREAD64 | SYS_PWRITE64 | SYS_WRITEV | SYS_OPEN | SYS_OPENAT | SYS_FSYNC | SYS_FDATASYNC
+        | 4 | 5 | 6 | 8 | 21 | 82 | 83 | 87 | 137 | 138 | 258 | 262 | 263 | 264 | 269 | 316 | 332 | 439), Ordering::Relaxed);
 }
 
 pub fn disallow() {
@@ -147,6 +171,7 @@ pub fn is_deferred(act: &Action) -> bool {
 /// The store call itself, with no lock held.
 pub fn run(op: &StoreOp) -> Done {
     match op {
+        StoreOp::Unlocked { .. } => Done::Synced(Err(EIO)),
         StoreOp::Write { ino, off, data, .. } => Done::Wrote(remote::write(*ino, *off, data).and_then(|k| {
             let size = if *off == u64::MAX { remote::fstat(*ino).map(|s| s.size)? } else { 0 };
             Ok((k, size))
@@ -322,6 +347,26 @@ extern "C" fn worker(ntf: u64) -> ! {
         crate::remote::act_as(job.owner);
         crate::wake::enter(job.kpid);
         crate::wake::serving(true);
+        if let StoreOp::Unlocked { run: call, done } = job.op {
+            let result = call();
+            if let Some(cell) = crate::state::read_state().cell(job.kpid) {
+                let mut t = cell.lock();
+                if let Some(ti) = t.thread_by_index(job.index)
+                    && !t.exited
+                    && matches!(t.threads[ti].wait, Some(crate::task::Wait::Store))
+                {
+                    t.threads[ti].wait = None;
+                    let v = done(&mut t, result);
+                    crate::resume_thread(&mut t, ti, v);
+                    crate::after_settle(&cell, &mut t);
+                }
+            }
+            crate::wake::leave();
+            run_drops();
+            crate::run_deferred();
+            crate::wake::serving(false);
+            continue;
+        }
         let done = run(&job.op);
         let cell = crate::state::read_state().cell(job.kpid);
         if let Some(cell) = cell {

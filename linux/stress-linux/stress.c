@@ -10,6 +10,12 @@
  *            before it execs; exit statuses and pids through waitpid. A child blocked 1.5 s
  *            in a pipe read holds nothing of the parent (its other thread's getpid stays
  *            under 50 ms) and the bytes it reads land in the parent's memory.
+ * statload   Store metadata calls with the store kept busy (a thread writing and fsyncing
+ *            32 MiB in 1 MiB writes): one thread stats, seeks to the end of, creates
+ *            and unlinks files on the store in a loop while another thread of the same
+ *            process times getpid every 2 ms: no getpid over 50 ms. linuxd made those
+ *            store calls with the process locked, so its other threads (Frigate's API)
+ *            waited 270-530 ms behind each stat while casd was busy.
  * busy       8 threads calling getpid() back to back (no lock between them, so the task's
  *            lock in linuxd is almost always taken, as Frigate's busy processes kept theirs
  *            for 1-2 s on piper) beside 4 threads in 10 ms nanosleep and 4 in 10 ms poll:
@@ -46,6 +52,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <spawn.h>
 #include <sys/uio.h>
 
@@ -453,6 +460,84 @@ static int storecalls(int seconds) {
     return sc_bad;
 }
 
+/* ---- statload ------------------------------------------------------------------------- */
+
+static long sl_calls;
+static int sl_bad;
+
+static void *sl_meta(void *arg) {
+    (void)arg;
+    char name[64];
+    struct stat st;
+    long i = 0;
+    while (!stop) {
+        snprintf(name, sizeof name, "/data/statload-%ld", i++ % 8);
+        int fd = open(name, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0) {
+            sl_bad = 1;
+            break;
+        }
+        if (write(fd, "statload", 8) != 8 || lseek(fd, 0, SEEK_END) != 8 || lseek(fd, 2, SEEK_SET) != 2)
+            sl_bad = 2;
+        if (fstat(fd, &st) != 0 || st.st_size != 8)
+            sl_bad = 3;
+        close(fd);
+        if (stat(name, &st) != 0 || st.st_size != 8)
+            sl_bad = 4;
+        if (unlink(name) != 0 || stat(name, &st) == 0)
+            sl_bad = 5;
+        sl_calls += 6;
+    }
+    return 0;
+}
+
+/* The store kept busy in 1 MiB writes, an fsync every 32 MiB: casd commits while the
+ * metadata calls queue behind, and no single write copies much under the task's lock. */
+static void *sl_writer(void *arg) {
+    (void)arg;
+    size_t chunk = 1 << 20;
+    char *buf = malloc(chunk);
+    if (!buf)
+        return 0;
+    memset(buf, 'w', chunk);
+    while (!stop) {
+        int fd = open("/data/statload-big", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        if (fd < 0)
+            break;
+        for (int i = 0; i < 32 && !stop; i++)
+            if (write(fd, buf, chunk) != (ssize_t)chunk)
+                break;
+        fsync(fd);
+        close(fd);
+        store_rounds++;
+    }
+    free(buf);
+    return 0;
+}
+
+static int statload(int seconds) {
+    pthread_t writer, meta;
+    pthread_create(&writer, 0, sl_writer, 0);
+    pthread_create(&meta, 0, sl_meta, 0);
+    double end = now() + seconds, worst = 0;
+    while (now() < end) {
+        double t = now();
+        getpid();
+        double d = now() - t;
+        if (d > worst)
+            worst = d;
+        struct timespec p = {0, 2 * 1000 * 1000};
+        nanosleep(&p, 0);
+    }
+    stop = 1;
+    pthread_join(meta, 0);
+    pthread_join(writer, 0);
+    int ok = worst <= 0.05 && !sl_bad && sl_calls > 0;
+    printf("stress-linux: statload %s (%ld store metadata calls, %ld 32 MiB store writes, worst getpid of another thread %.0f ms%s)\n",
+           ok ? "OK" : "FAILED", sl_calls, store_rounds, worst * 1000, sl_bad ? ", a metadata call answered wrongly" : "");
+    return !ok;
+}
+
 /* ---- vfork ----------------------------------------------------------------------------- */
 
 static int vf_bad;
@@ -668,6 +753,8 @@ int main(int argc, char **argv) {
     if (!strcmp(c, "vfork"))
         return vforkcase(argc > 2 ? atoi(argv[2]) : 10);
     int seconds = argc > 2 ? atoi(argv[2]) : 20;
+    if (!strcmp(c, "statload"))
+        return statload(seconds);
     if (!strcmp(c, "busy"))
         return busy(seconds);
     if (!strcmp(c, "slowstore"))
