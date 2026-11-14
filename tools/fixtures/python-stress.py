@@ -26,6 +26,9 @@ timers     Threads in short sleeps and timed polls over the saturating backgroun
            linuxd's "deadlines late up to" (200 ms); oversleep is reported.
 netready   A reader parked in poll on a socket the PC writes to every 100 ms (socket
            readiness, the event thread's other duty): no gap over 0.6 s.
+busytimers One process whose threads call back to back (its task lock almost always taken,
+           as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
+           same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
 """
 import os
 import struct
@@ -421,7 +424,41 @@ def netready(seconds):
     return gaps == 0, f'{got // 64} messages; {gaps} gaps over 0.6 s (sent every 0.1 s), worst {worst:.2f} s'
 
 
-CASES = {'framepipe': framepipe, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def busytimers(seconds):
+    import select
+    stop = threading.Event()
+
+    def hammer():
+        while not stop.is_set():
+            os.getpid()
+            os.stat('/')
+    for _ in range(8):
+        threading.Thread(target=hammer, daemon=True).start()
+    worst = [0.0] * 4
+    r, _ = os.pipe()
+
+    def sleeper(i):
+        while not stop.is_set():
+            t = time.monotonic()
+            if i % 2:
+                time.sleep(0.01)
+            else:
+                p = select.poll()
+                p.register(r, select.POLLIN)
+                p.poll(10)
+            worst[i] = max(worst[i], time.monotonic() - t - 0.01)
+    ths = [threading.Thread(target=sleeper, args=(i,), daemon=True) for i in range(4)]
+    for t in ths:
+        t.start()
+    time.sleep(seconds)
+    stop.set()
+    for t in ths:
+        t.join()
+    w = max(worst)
+    return w <= LATE, f'4 threads in 10 ms sleeps and polls beside 8 calling back to back, worst oversleep {w:.2f} s'
+
+
+CASES = {'framepipe': framepipe, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
