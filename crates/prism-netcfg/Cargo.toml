@@ -1,0 +1,8 @@
+[package]
+name = "prism-netcfg"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS network configuration: 802.1Q tags, a workload's networks, route choice"
+
+[dependencies]
