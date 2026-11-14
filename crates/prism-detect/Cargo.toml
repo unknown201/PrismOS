@@ -1,0 +1,8 @@
+[package]
+name = "prism-detect"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "ONNX reader and launch planner for the native GPU object detector (docs/frigate-gpu.md)"
+
+[dependencies]

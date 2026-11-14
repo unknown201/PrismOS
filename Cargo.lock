@@ -1070,6 +1070,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-detect"
+version = "0.1.0"
+
+[[package]]
 name = "prism-elf"
 version = "0.1.0"
 
