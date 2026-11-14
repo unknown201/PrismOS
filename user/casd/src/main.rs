@@ -1485,6 +1485,35 @@ impl Server<'_> {
     }
 }
 
+/// casd serves every request on one thread: what each kind of request costs here (work,
+/// not counting the time it queued), and how much of each 30 s this thread was busy. Set
+/// against linuxd's own store latencies (`store calls in 30 s`), it tells queueing behind
+/// other requests from work.
+static WORK: spin::Mutex<([(u64, u64, u64); 64], u64, u64)> = spin::Mutex::new(([(0, 0, 0); 64], 0, 0));
+
+fn work_done(label: u64, us: u64) {
+    let now = prism_rt::sys::uptime_us();
+    let mut w = WORK.lock();
+    let i = (label as usize).min(63);
+    w.0[i].0 += 1;
+    w.0[i].1 += us;
+    w.0[i].2 = w.0[i].2.max(us);
+    w.1 += us;
+    if w.2 == 0 {
+        w.2 = now;
+    }
+    if now.saturating_sub(w.2) >= 30_000_000 {
+        let mut line = String::new();
+        for (l, &(n, total, max)) in w.0.iter().enumerate() {
+            if n > 0 {
+                line.push_str(&alloc::format!("{} {} in {} ms avg, {} ms max; ", op_name(l as u64), n, total / n / 1000, max / 1000));
+            }
+        }
+        dprintln!("casd: work in 30 s (one thread, busy {}%): {line}", w.1 * 100 / now.saturating_sub(w.2).max(1));
+        *w = ([(0, 0, 0); 64], 0, now);
+    }
+}
+
 fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
     // The first request, read before anything else touches the IPC buffer: counting usage
     // below reads the disk through blkd, which would overwrite it.
@@ -1511,7 +1540,10 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
             l => (l, alloc::format!("#{}", req.w[0] & !(s::NODE | s::HANDLE))),
         });
         pool.set_time(now_ms());
+        let label = req.label;
+        let started = prism_rt::sys::uptime_us();
         let r = Server { pool: &mut *pool, acc: &mut acc, c }.handle(req);
+        work_done(label, prism_rt::sys::uptime_us().saturating_sub(started));
         if let (Err((n, why)), Some((label, what))) = (&r, about)
             && matches!(*n, EACCES | EDQUOT | EMFILE | EAGAIN)
         {
