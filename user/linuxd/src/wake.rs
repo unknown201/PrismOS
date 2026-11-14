@@ -197,11 +197,31 @@ pub fn trace_of(kpid: u64, ms: u64) -> alloc::string::String {
     let t = TRACE.lock();
     let mut out = alloc::string::String::new();
     let n = t.1.min(4096);
+    let mut last: Option<(u8, u64)> = None;
+    let mut run = 0u32;
     for j in 0..n {
         let (at, k, key, what) = t.0[(t.1 - n + j) % 4096];
         if k == kpid && now.saturating_sub(at) <= ms * 1000 {
-            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" -{}ms {}{:x}", now.saturating_sub(at) / 1000, what as char, key));
+            if last == Some((what, key)) {
+                run += 1;
+                continue;
+            }
+            if run > 0 {
+                let _ = core::fmt::Write::write_fmt(&mut out, format_args!("x{}", run + 1));
+            }
+            run = 0;
+            last = Some((what, key));
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!(" -{}ms {}{:x}", now.saturating_sub(at) / 1000, what as char, key & 0xfff));
         }
+    }
+    if run > 0 {
+        let _ = core::fmt::Write::write_fmt(&mut out, format_args!("x{}", run + 1));
+    }
+    // The console line has room for the most recent events.
+    if out.len() > 900 {
+        let cut = out.len() - 900;
+        let cut = (cut..out.len()).find(|&i| out.is_char_boundary(i)).unwrap_or(cut);
+        out = alloc::format!(" ...{}", &out[cut..]);
     }
     out
 }
@@ -398,6 +418,19 @@ pub fn pending_deadlines() -> Vec<(u64, u64)> {
 /// Tasks the event thread could not attend (their cells were busy): back on the list,
 /// to be tried again on its next wake.
 pub fn requeue(kpids: &[u64]) {
+    let now = prism_rt::sys::uptime_us();
+    {
+        let mut since = BUSY_SINCE.lock();
+        // Tasks no longer busy start over.
+        since.retain(|k, _| kpids.contains(k));
+        for &k in kpids {
+            let (first, reported) = since.entry(k).or_insert((now, false));
+            if !*reported && now.saturating_sub(*first) >= 300_000 {
+                *reported = true;
+                crate::dprintln!("linuxd: task {k} busy for {} ms; held by: {}", now.saturating_sub(*first) / 1000, holder_of(k, now));
+            }
+        }
+    }
     for &k in kpids {
         trace(k, KEY_ANY, b'Q');
     }
@@ -407,6 +440,26 @@ pub fn requeue(kpids: &[u64]) {
             p.push((k, KEY_ANY));
         }
     }
+}
+
+/// Since when the event thread has found each task busy (uptime us), and whether that
+/// was reported (a task held for 300 ms names its holder).
+static BUSY_SINCE: Mutex<alloc::collections::BTreeMap<u64, (u64, bool)>> = Mutex::new(alloc::collections::BTreeMap::new());
+
+/// Which of our threads handles task `kpid`, doing what, for how long.
+fn holder_of(kpid: u64, now: u64) -> alloc::string::String {
+    let mut out = alloc::string::String::new();
+    for i in 0..MAX_THREADS {
+        if CURRENT[i].load(Ordering::Relaxed) == kpid {
+            let nr = DOING[i].load(Ordering::Relaxed);
+            let what = if nr == u64::MAX { "a request" } else { crate::linux::name(nr) };
+            let _ = core::fmt::Write::write_fmt(&mut out, format_args!("linuxd thread {i} in {what} ({}) for {} ms; ", phase_of(i), now.saturating_sub(SINCE[i].load(Ordering::Relaxed)) / 1000));
+        }
+    }
+    if out.is_empty() {
+        out.push_str("no thread of ours names it (a lock held outside a call: procfs, the fallback thread, a fault or interrupt)");
+    }
+    out
 }
 
 /// The event thread sleeps until `deadline` (or a kick).
