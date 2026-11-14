@@ -1300,6 +1300,8 @@ fn serve(ep: CapSlot) -> ! {
                 }
                 match r {
                     Ok((pid, process)) => {
+                        // An instance that took a program in ends when it ends.
+                        state::STARTED.store(true, Ordering::Release);
                         handed.push(process);
                         ipc::Message::new(0).word(pid as u64).cap(process)
                     }

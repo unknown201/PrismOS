@@ -586,8 +586,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
         watchers: Vec::new(),
-        // An instance moves once migration goes through instances (S4.3).
-        movable: movable && internal_vif.is_none() && extra_vifs.is_empty() && linuxd == 0,
+        movable: movable && internal_vif.is_none() && extra_vifs.is_empty(),
         priority,
         console_ref: String::from(console_ref),
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
@@ -1639,8 +1638,29 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         };
         let t_vif = sys::uptime_us();
         let is_linux = tr.services.iter().any(|s| s == "linux");
+        // A Linux program arrives in a fresh linuxd instance of its principal (unless this
+        // node runs Linux programs on the node-wide linuxd).
+        let instance = if is_linux && !tr.services.iter().any(|s| s == "linux-shared") && !LINUX_SHARED.load(core::sync::atomic::Ordering::Relaxed) {
+            let badge = badge_of(&tr.services);
+            let made = under_process_limit(badge).and_then(|_| pool_for(badge)).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority));
+            match made {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    if let Some(v) = vif {
+                        vif_down(v);
+                    }
+                    if owned {
+                        let _ = cap::delete(con);
+                    }
+                    return Err(e);
+                }
+            }
+        } else {
+            None
+        };
         let imported = (|| {
             if is_linux {
+                let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
                 let frame = cap::copy(0, tr.blob_cap, 0, Rights::ALL).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
@@ -1648,10 +1668,15 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 if net != 0 {
                     m = m.cap(net);
                 }
-                let r = m.call(LINUXD);
+                let r = m.call(linuxd);
                 let _ = cap::delete(frame);
                 let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;
                 return match (r.label(), r.caps().first()) {
+                    // procd tracks the instance; the root process's capability is not needed.
+                    (0, Some(&p)) if instance.is_some() => {
+                        let _ = cap::delete(p);
+                        Ok::<_, String>((instance.unwrap().0, 0u64))
+                    }
                     (0, Some(&p)) => Ok::<_, String>((p, 0u64)),
                     _ => Err(remote_error(&r, "linuxd import")),
                 };
@@ -1686,6 +1711,11 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         let (process, threads) = match imported {
             Ok(v) => v,
             Err(e) => {
+                if let Some((p, ep)) = instance {
+                    let _ = thread::process_destroy(p);
+                    let _ = cap::delete(p);
+                    let _ = cap::delete(ep);
+                }
                 if let Some(v) = vif {
                     vif_down(v);
                 }
@@ -1710,7 +1740,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         t.procs.push(Proc {
             pid,
             cap: process,
-            linuxd: 0,
+            linuxd: instance.map(|(_, ep)| ep).unwrap_or(0),
             badge,
             user,
             label: tr.label.clone(),
@@ -1789,11 +1819,11 @@ static MIGRATE_NTF: Mutex<CapSlot> = Mutex::new(0);
 
 /// Move local process `pid` to `node`. On failure the process is resumed where it is.
 fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
-    let (cap, label, reason, console_ref, priority, movable, history, my_node, services, vif) = {
+    let (cap, linuxd, label, reason, console_ref, priority, movable, history, my_node, services, vif) = {
         let t = TABLE.lock();
         let p = t.procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).ok_or("not running")?;
         if p.internal_vif.is_some() || !p.extra_vifs.is_empty() { return Err("dual-network workloads restart on failover; live migration is not supported".into()); }
-        (p.cap, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone(), p.services.clone(), p.vif)
+        (p.cap, p.linuxd, p.label.clone(), p.reason.clone(), p.console_ref.clone(), p.priority, p.movable, p.history.join("\n"), t.node.clone(), p.services.clone(), p.vif)
     };
     // The meta travels in one proxied request: keep the newest history.
     let cut = (history.len().saturating_sub(300)..history.len()).find(|&i| history.is_char_boundary(i)).unwrap_or(0);
@@ -1811,7 +1841,17 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
     }
     // A Linux program's state is in linuxd, which writes it out (and holds it parked);
     // anything else is frozen and exported by the kernel.
-    let linux_kpid = if services.iter().any(|s| s == "linux") { Some(thread::process_kernel_pid(cap).map_err(|e| alloc::format!("kernel pid: {e:?}"))?) } else { None };
+    // In a linuxd instance (`cap` is the instance) the program's root is the task whose
+    // parent is 1, as the instance lists it; the requests go to the instance.
+    let linux_ep = if linuxd != 0 { linuxd } else { LINUXD };
+    let linux_kpid = if !services.iter().any(|s| s == "linux") {
+        None
+    } else if linuxd != 0 {
+        let root = linux_tasks_of(linuxd).into_iter().filter(|t| t.ppid == 1).min_by_key(|t| t.pid).ok_or("the instance lists no program")?;
+        Some(root.kpid)
+    } else {
+        Some(thread::process_kernel_pid(cap).map_err(|e| alloc::format!("kernel pid: {e:?}"))?)
+    };
     let t0 = sys::uptime_us();
     if linux_kpid.is_none() {
         thread::process_freeze(cap).map_err(|e| alloc::format!("freeze: {e:?}"))?;
@@ -1836,7 +1876,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
                 // Its threads must all be parked in syscalls; an idle server is.
                 let mut tries = 0;
                 let (frame, n) = loop {
-                    let r = ipc::Message::new(prism_abi::linux::EXPORT).word(kpid).call(LINUXD).map_err(|e| alloc::format!("linuxd: {e:?}"))?;
+                    let r = ipc::Message::new(prism_abi::linux::EXPORT).word(kpid).call(linux_ep).map_err(|e| alloc::format!("linuxd: {e:?}"))?;
                     match (r.label(), r.caps().first()) {
                         (0, Some(&f)) => break (f, r.word(0) as usize),
                         (2, _) if tries < 40 => {
@@ -1940,7 +1980,15 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             match linux_kpid {
                 // linuxd ends the held originals (all of the program's processes).
                 Some(kpid) => {
-                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(1).call(LINUXD);
+                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(1).call(linux_ep);
+                    // The instance has nothing left to serve here.
+                    if linuxd != 0 {
+                        let _ = thread::process_destroy(cap);
+                        let _ = cap::delete(linuxd);
+                        if let Some(p) = TABLE.lock().procs.iter_mut().find(|p| p.pid == pid) {
+                            p.linuxd = 0;
+                        }
+                    }
                 }
                 None => {
                     let _ = thread::process_destroy(cap);
@@ -1963,7 +2011,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
             }
             match linux_kpid {
                 Some(kpid) if exported => {
-                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(0).call(LINUXD);
+                    let _ = ipc::Message::new(prism_abi::linux::EXPORT_END).word(kpid).word(0).call(linux_ep);
                 }
                 Some(_) => {}
                 None => {
