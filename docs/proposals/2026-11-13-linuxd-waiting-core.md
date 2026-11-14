@@ -293,6 +293,30 @@ several requests in flight and casd's writes made as one batch per step; a secon
 thread for read-only metadata over the last committed tree (a snapshot by generation),
 which is what makes lookups independent of writes altogether.
 
+## 5.3 One copy of each program image
+
+An exec of a binary from a program's root file system (Frigate's ffmpeg, python) copies
+the whole image into fresh memory: about 150 MB for each ffmpeg, a dozen of them on VM
+135, while free memory at Frigate's steady state is 0.3-1.1 GiB. An exec that could not
+get its copy failed past its point of no return and the program was killed (soak 89: the
+door camera at 0 fps for good). Files on the store are already mapped from shared frames
+(`SharedFrame`, private file mappings); root-file-system images are not.
+
+**Design.** linuxd keeps an image cache keyed by the image's content (its BLAKE3, which
+the archive index already has or computes once): one `SharedFrame` per image holding its
+file bytes, filled on first exec. The loader maps each load segment privately from it
+(`map_private_file`, as for store files): text and read-only data are shared frames for
+every process of that binary, writable data and RELRO pages are copied on first write
+(the existing copy-on-write of private file mappings), bss stays anonymous and lazy. The
+interpreter (ld-linux) gets the same treatment. fork shares the frames as any private file
+mapping; a vfork child execs into its own process with the cache's frames. **Lifetime:**
+an entry lives while any process maps it; with none, it stays until memory is short (the
+exec check of 5.1's ENOMEM path, or the pool under a quarter free) and is then dropped,
+oldest first. **Checks:** two processes of one binary map the same physical frames for
+text (`MemQuery`); a write to .data in one is not seen in the other; exec/exit churn
+leaves the cache's frame count bounded by its entries; mprotect and mmap over image
+ranges behave as before; free frames at Frigate's steady state before and after.
+
 ## 6. Out of scope
 
 Widening linuxd for Chromium or MariaDB (the MicroVM tier, Section 4.3), and performance

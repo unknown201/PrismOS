@@ -83,3 +83,91 @@ fn materialize_ahead_keeps_content_and_shrinks_the_commit() {
     assert!(taken > 0, "nothing was taken ahead");
     assert!(with < without / 2, "the commit still materialized {with} of {without} bytes");
 }
+
+const SECRET: &[u8] = b"a long host-supplied pool secret";
+
+fn pool_on(m: &MemDev, d: &MemDev) -> Pool {
+    let opts = FormatOptions {
+        pool_id: [7; 16],
+        profile: ChunkProfile::from_avg(512 << 10).unwrap(),
+        seg_blocks: 1024,
+        time: 1000,
+        encrypt: Some((SECRET.to_vec(), [42; 28])),
+    };
+    let mut p = Pool::format(Box::new(m.clone()), Box::new(d.clone()), opts).unwrap();
+    p.policy.dirty_bytes = u64::MAX;
+    p
+}
+
+fn read_all(p: &mut Pool, id: u64) -> Vec<u8> {
+    let h = p.open(id, OpenFlags::default()).unwrap();
+    let size = p.stat(id).unwrap().size as usize;
+    let b = p.read(h, 0, size).unwrap();
+    p.close(h).unwrap();
+    b
+}
+
+/// Bytes taken ahead and then overwritten before the commit: the commit holds the new
+/// bytes (the work ahead is only wasted, never what the file reads).
+#[test]
+fn overwrite_after_ahead() {
+    let (m, d) = (MemDev::new(16384), MemDev::new(65536));
+    let mut p = pool_on(&m, &d);
+    let id = p.create(0, &["recording"], Some("/media/a.mp4")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    let mut want = noise(FILE, 1);
+    p.write(h, 0, &want).unwrap();
+    assert!(p.materialize_ahead(u64::MAX).unwrap() > 0);
+    let patch = noise(300_000, 2);
+    p.write(h, 1_000_000, &patch).unwrap();
+    want[1_000_000..1_300_000].copy_from_slice(&patch);
+    p.close(h).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    assert!(read_all(&mut p, id) == want, "the commit does not hold the overwrite");
+}
+
+/// Bytes taken ahead, then the file truncated and grown again before the commit.
+#[test]
+fn truncate_after_ahead() {
+    let (m, d) = (MemDev::new(16384), MemDev::new(65536));
+    let mut p = pool_on(&m, &d);
+    let id = p.create(0, &["recording"], Some("/media/t.mp4")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    p.write(h, 0, &noise(FILE, 3)).unwrap();
+    assert!(p.materialize_ahead(u64::MAX).unwrap() > 0);
+    p.truncate(h, 2_000_000).unwrap();
+    let tail = noise(500_000, 4);
+    p.write(h, 2_000_000, &tail).unwrap();
+    p.close(h).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    let mut want = noise(FILE, 3)[..2_000_000].to_vec();
+    want.extend_from_slice(&tail);
+    assert!(read_all(&mut p, id) == want, "the commit does not hold the truncation and the new tail");
+}
+
+/// Power lost after steps ahead and before the commit: mounted again, the file reads as
+/// its last commit left it (nothing taken ahead is visible), and the pool works.
+#[test]
+fn crash_between_ahead_and_commit() {
+    let (m, d) = (MemDev::new(16384), MemDev::new(65536));
+    let mut p = pool_on(&m, &d);
+    let id = p.create(0, &["recording"], Some("/media/c.mp4")).unwrap();
+    let h = p.open(id, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    let committed = noise(FILE, 5);
+    p.write(h, 0, &committed).unwrap();
+    p.commit(prism_casfs::Trigger::Explicit).unwrap();
+    p.write(h, 0, &noise(FILE, 6)).unwrap();
+    p.write(h, FILE as u64, &noise(FILE, 7)).unwrap();
+    assert!(p.materialize_ahead(u64::MAX).unwrap() > 0);
+    // The devices as they are now, steps ahead written, no commit.
+    let (m2, d2) = (m.snapshot(), d.snapshot());
+    drop(p);
+    let mut q = Pool::mount_with(Box::new(m2), Box::new(d2), 5000, Some(SECRET)).unwrap();
+    assert!(read_all(&mut q, id) == committed, "a mount after the crash sees bytes taken ahead");
+    let id2 = q.create(0, &["recording"], Some("/media/after.mp4")).unwrap();
+    let h2 = q.open(id2, OpenFlags { write: true, ..OpenFlags::default() }).unwrap();
+    q.write(h2, 0, &noise(FILE, 8)).unwrap();
+    q.close(h2).unwrap();
+    q.commit(prism_casfs::Trigger::Explicit).unwrap();
+    assert!(read_all(&mut q, id2) == noise(FILE, 8));
+}
