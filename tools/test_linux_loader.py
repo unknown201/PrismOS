@@ -20,7 +20,7 @@ SERIAL = 14655
 
 
 # The quick stress cases and how long each runs (seconds).
-STRESS_CASES = [('framepipe', 40)]
+STRESS_CASES = [('framepipe', 40), ('sockpipe', 30), ('epollchurn', 30), ('sigparked', 20)]
 STREAM_PORT = 15999
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
@@ -152,6 +152,7 @@ def main():
                 cases.append(('run sqlite-check', b'python-probe: SQLite WAL connections, threads, fork and integrity OK'))
                 cases.append(('stop sqlite-check', b'sqlite-check: stopping'))
             if options.stress:
+                serve_stream(STREAM_PORT)
                 cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          for case, seconds in STRESS_CASES]
             elif options.python:

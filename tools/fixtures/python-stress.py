@@ -9,6 +9,18 @@ framepipe  Frigate's camera shape: a "camera" process starts an exec'd, multi-th
            forks short-lived children (SIGCHLD). Two cameras at once. A frame later than
            0.5 s is a wake-up left to linuxd's once-a-second pass (soaks 67/68: the pipe's
            two ends both off its waiter list, the Reolink's socket unread for 10-73 s).
+
+The cases below run under `background()`: pairs of processes passing data through pipes as
+fast as they can, with unrelated-syscall threads, which keeps every CPU busy and linuxd's
+wake-up path loaded, as Frigate's processes did on piper.
+
+sockpipe   A socket reader that hands what it reads to a pipe (FFmpeg reading a camera
+           and writing frames): a slow consumer of the pipe, then a fast one, must never
+           leave the socket unread for 0.5 s once the pipe has room again.
+epollchurn Threads in epoll_wait over many socket pairs and eventfds, woken one descriptor
+           at a time while items are added and removed (Frigate's ZeroMQ and asyncio).
+sigparked  A signal to a main thread parked in read, poll or a full pipe's write must run
+           its handler within 0.5 s (and the call then completes or retries).
 """
 import os
 import struct
@@ -137,7 +149,203 @@ def framepipe(seconds):
     return True, summary
 
 
-CASES = {'framepipe': framepipe}
+def background(seconds, pairs=6):
+    """Pairs of processes passing data through pipes as fast as they can (the load under
+    which the event thread fell 2 s behind); returns their pids."""
+    pids = []
+    for _ in range(pairs):
+        r, w = os.pipe()
+        for role in ('w', 'r'):
+            pid = os.fork()
+            if pid == 0:
+                stop = threading.Event()
+                for _ in range(3):
+                    threading.Thread(target=noise, args=(stop,), daemon=True).start()
+                end = time.monotonic() + seconds
+                chunk = b'b' * 65536
+                try:
+                    if role == 'w':
+                        os.close(r)
+                        while time.monotonic() < end:
+                            os.write(w, chunk)
+                    else:
+                        os.close(w)
+                        while time.monotonic() < end and os.read(r, 65536):
+                            pass
+                except OSError:
+                    pass
+                os._exit(0)
+            pids.append(pid)
+        os.close(r)
+        os.close(w)
+    return pids
+
+
+def reap(pids):
+    for pid in pids:
+        try:
+            os.waitpid(pid, 0)
+        except ChildProcessError:
+            pass
+
+
+def sockpipe(seconds):
+    import socket
+    load = background(seconds + 5)
+    # The "camera": the test harness's stream server on the PC (10.0.2.2:15999, the
+    # stream test's), through virtio-net and netd as a camera's stream comes.
+    sock = socket.create_connection(('10.0.2.2', 15999), 10)
+    sock.sendall(struct.pack('<Q', 256 << 20))
+    r, w = os.pipe()
+    # The pipe's consumer: slow for a third of the run (the pipe fills and the reader
+    # blocks in write), then fast; after that the socket must be read without long gaps.
+    slow_until = time.monotonic() + seconds / 3
+    cons = os.fork()
+    if cons == 0:
+        os.close(w)
+        while True:
+            if time.monotonic() < slow_until:
+                time.sleep(0.2)
+            if not os.read(r, 65536):
+                os._exit(0)
+    os.close(r)
+    end = time.monotonic() + seconds
+    worst, gaps, last, total = 0.0, 0, None, 0
+    while time.monotonic() < end:
+        d = sock.recv(65536)
+        if not d:
+            break
+        total += len(d)
+        now = time.monotonic()
+        if last is not None and now > slow_until + 1:
+            gap = now - last
+            worst = max(worst, gap)
+            if gap > LATE:
+                gaps += 1
+        last = now
+        os.write(w, d)
+    sock.close()
+    os.close(w)
+    reap([cons])
+    reap(load)
+    return gaps == 0, f'{total >> 20} MiB; socket unread for over {LATE} s {gaps} times after the pipe drained, worst {worst:.2f} s'
+
+
+def epollchurn(seconds):
+    import select
+    import socket
+    load = background(seconds + 5)
+    stop = threading.Event()
+    lock = threading.Lock()
+    pairs = [socket.socketpair() for _ in range(48)]
+    efds = [os.eventfd(0, os.EFD_NONBLOCK) for _ in range(16)] if hasattr(os, 'eventfd') else []
+    sent = {}
+    late = []
+
+    def waiter(index):
+        ep = select.epoll()
+        mine = pairs[index * 6:(index + 1) * 6]
+        for a, _ in mine:
+            ep.register(a.fileno(), select.EPOLLIN)
+        for e in efds[index * 2:(index + 1) * 2]:
+            ep.register(e, select.EPOLLIN | select.EPOLLET)
+        k = 0
+        while not stop.is_set():
+            for fd, _ in ep.poll(0.2):
+                now = time.monotonic()
+                with lock:
+                    t = sent.pop(fd, None)
+                if t is not None and now - t > LATE:
+                    late.append(now - t)
+                try:
+                    os.read(fd, 4096)
+                except OSError:
+                    pass
+            # Churn: drop an item and add it again.
+            a = mine[k % len(mine)][0]
+            k += 1
+            ep.unregister(a.fileno())
+            ep.register(a.fileno(), select.EPOLLIN)
+    ths = [threading.Thread(target=waiter, args=(i,), daemon=True) for i in range(8)]
+    for t in ths:
+        t.start()
+    time.sleep(1)
+    end = time.monotonic() + seconds
+    n = 0
+    while time.monotonic() < end:
+        a, b = pairs[n % len(pairs)]
+        with lock:
+            sent[a.fileno()] = time.monotonic()
+        b.send(b'x')
+        if efds and n % 3 == 0:
+            e = efds[n % len(efds)]
+            with lock:
+                sent[e] = time.monotonic()
+            os.eventfd_write(e, 1)
+        n += 1
+        time.sleep(0.01)
+    stop.set()
+    for t in ths:
+        t.join()
+    reap(load)
+    worst = max(late) if late else 0.0
+    return not late, f'{n} wake-ups, {len(late)} later than {LATE} s, worst {worst:.2f} s'
+
+
+def sigparked(seconds):
+    import select
+    import signal
+    load = background(seconds + 5)
+    got = []
+    signal.signal(signal.SIGUSR1, lambda *a: got.append(time.monotonic()))
+    me = os.getpid()
+    late, rounds = [], 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        for kind in ('read', 'poll', 'write'):
+            r, w = os.pipe()
+            if kind == 'write':
+                os.set_blocking(w, False)
+                try:
+                    while True:
+                        os.write(w, b'f' * 65536)
+                except BlockingIOError:
+                    pass
+                os.set_blocking(w, True)
+            got.clear()
+            sent = time.monotonic() + 0.3
+            pid = os.fork()
+            if pid == 0:
+                time.sleep(0.3)
+                os.kill(me, signal.SIGUSR1)
+                time.sleep(0.6)
+                # Then let the call finish.
+                if kind == 'write':
+                    os.read(r, 1 << 20)
+                else:
+                    os.write(w, b'z')
+                os._exit(0)
+            if kind == 'read':
+                os.read(r, 1)
+            elif kind == 'poll':
+                p = select.poll()
+                p.register(r, select.POLLIN)
+                p.poll()
+            else:
+                os.write(w, b'f' * 4096)
+            os.waitpid(pid, 0)
+            if not got:
+                late.append(f'{kind}: handler never ran')
+            elif got[0] - sent > LATE:
+                late.append(f'{kind}: handler after {got[0] - sent:.2f} s')
+            os.close(r)
+            os.close(w)
+            rounds += 1
+    reap(load)
+    return not late, f'{rounds} signals, {len(late)} late: {late[:3]}'
+
+
+CASES = {'framepipe': framepipe, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
