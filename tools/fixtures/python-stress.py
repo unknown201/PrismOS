@@ -806,6 +806,46 @@ def images(seconds):
     return ok, f'cache {first} KB after the first execs, {after} KB after 200 more; {8 - bad} of 8 concurrent pythons kept their own state'
 
 
+def gilwait(seconds):
+    """Frigate's main process in miniature: 50 threads in short blocking calls while one
+    thread times 5 ms condition waits (a futex timed wait, as CPython's GIL hand-off uses)
+    and a trivial step after sleep(0) (a GIL hand-off). Reports lateness percentiles at the
+    default switch interval and at 1 ms."""
+    stop = [False]
+    def busy(k):
+        while not stop[0]:
+            try:
+                os.stat('/usr/lib')
+            except OSError:
+                pass
+            time.sleep(0.001 * (k % 3))
+    ts = [threading.Thread(target=busy, args=(k,), daemon=True) for k in range(50)]
+    for t in ts:
+        t.start()
+    out = []
+    for interval in (0.005, 0.001):
+        sys.setswitchinterval(interval)
+        cond = threading.Condition()
+        late, hand = [], []
+        end = time.monotonic() + seconds / 2
+        while time.monotonic() < end:
+            a = time.monotonic()
+            with cond:
+                cond.wait(0.005)
+            late.append(time.monotonic() - a - 0.005)
+            a = time.monotonic()
+            time.sleep(0)
+            hand.append(time.monotonic() - a)
+        late.sort()
+        hand.sort()
+        q = lambda v, p: v[min(len(v) - 1, int(len(v) * p))] * 1000
+        out.append(f'switch {interval * 1000:.0f} ms: 5 ms wait late p50 {q(late, .5):.1f} p99 {q(late, .99):.1f} max {late[-1] * 1000:.0f} ms; '
+                   f'GIL step p50 {q(hand, .5):.1f} p99 {q(hand, .99):.1f} max {hand[-1] * 1000:.0f} ms ({len(late)} rounds)')
+    stop[0] = True
+    sys.setswitchinterval(0.005)
+    return True, ' | '.join(out)
+
+
 def memlife(seconds):
     from multiprocessing import shared_memory, resource_tracker
     left = [p for p in ('/tmp/cache/memlife-marker',) if os.path.exists(p)]
@@ -1049,7 +1089,7 @@ def memcache(seconds):
     return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; Shmem {-free0} -> {-free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
 
 
-CASES = {'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

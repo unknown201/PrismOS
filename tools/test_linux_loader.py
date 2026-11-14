@@ -44,6 +44,8 @@ STRESS_CASES = [
     # Twice: the second run checks the first one's shared memory went with it.
     ('memlife', 5, {}),
     ('memlife', 5, {}),
+    # Timed-wait lateness and GIL hand-off latency under 50 busy threads (a figure, not a gate).
+    ('gilwait', 30, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]

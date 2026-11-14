@@ -1592,8 +1592,30 @@ fn write_remote_stat(t: &mut Task, addr: u64, s: &remote::Stat) -> R {
     Ok(0)
 }
 
+/// The paths stat'ed most (the stat family and access), by process: linuxd's 30 s summary
+/// prints the top ones (Frigate's API process made 270 store stats a second).
+pub static STATS_BY_PATH: spin::Mutex<alloc::vec::Vec<(u32, String, u32)>> = spin::Mutex::new(alloc::vec::Vec::new());
+
+fn note_stat(t: &Task, path: &str) {
+    let mut v = STATS_BY_PATH.lock();
+    if let Some(e) = v.iter_mut().find(|(p, s, _)| *p == t.pid && s == path) {
+        e.2 += 1;
+    } else if v.len() < 512 {
+        v.push((t.pid, String::from(path), 1));
+    }
+}
+
+/// The `n` most stat'ed (pid, path, count) since the last call, and a reset.
+pub fn take_stat_report(n: usize) -> alloc::vec::Vec<(u32, String, u32)> {
+    let mut v = core::mem::take(&mut *STATS_BY_PATH.lock());
+    v.sort_by(|a, b| b.2.cmp(&a.2));
+    v.truncate(n);
+    v
+}
+
 fn stat_path(t: &mut Task, dirfd: u64, path: u64, addr: u64, follow: bool) -> R {
     let path = t.mm.cstr(path)?;
+    note_stat(t, &path);
     if let Some((ino, mode)) = unix_inode(t, dirfd, &path)? { return write_stat(t, addr, S_IFSOCK | mode, 0, ino); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
         let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;
@@ -1623,6 +1645,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
     // Fill a stat into a scratch buffer, then translate to struct statx (256 bytes).
     let flags = a[2] as u32;
     let path = t.mm.cstr(a[1])?;
+    if !path.is_empty() { note_stat(t, &path); }
     let (mode, size, ino) = if path.is_empty() && flags & AT_EMPTY_PATH != 0 {
         match t.fd(a[0])?.kind.clone() {
             FdKind::Shm(object) => (object.mode_bits(), object.len(), object.ino),
@@ -1665,6 +1688,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
 
 fn access(t: &mut Task, dirfd: u64, path: u64) -> R {
     let path = t.mm.cstr(path)?;
+    note_stat(t, &path);
     if unix_inode(t, dirfd, &path)?.is_some() { return Ok(0); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
         let _ = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, 0, 0)?;

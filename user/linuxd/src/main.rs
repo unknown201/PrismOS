@@ -1901,6 +1901,11 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             // Threads blocked in a futex wait for over a minute (invisible here: the
             // kernel holds those waits), with what their word holds now.
             let _ = prism_rt::thread::futex_report(20);
+            let top = sys::take_stat_report(20);
+            if !top.is_empty() {
+                let line: alloc::vec::Vec<String> = top.iter().map(|(p, s, n)| alloc::format!("pid {p} {s} x{n}")).collect();
+                dprintln!("linuxd: most stat'ed paths in 30 s: {}", line.join("; "));
+            }
             let store = prism_store::take_latency_report();
             let (to_store, to_memory) = (crate::remote::WRITTEN.swap(0, Ordering::Relaxed), crate::shm::WRITTEN.swap(0, Ordering::Relaxed));
             if !store.is_empty() || to_memory > 0 {
