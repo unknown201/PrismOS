@@ -264,7 +264,7 @@ RECORDER_SPOOL = '/media/frigate/spool'
 
 def prepare_recorder(config, enabled):
     """The native recorder (`recorderd`, a component of this workload): its cameras, one
-    `name url` line each with the credentials filled in as Frigate would, and the
+    `# written <unix seconds>` line, then a `name url` line each with the credentials filled in as Frigate would, and the
     environment that makes Frigate take finished segments from its spool instead of
     running a record FFmpeg (the overlay in tools/build_frigate_runtime.py). Without it
     the file is removed, so a recorder left from another start records nothing."""
@@ -291,7 +291,8 @@ def prepare_recorder(config, enabled):
     os.makedirs(RECORDER_SPOOL, exist_ok=True)
     descriptor = os.open(RECORDER_CONF + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
-        out.write(''.join(line + '\n' for line in lines))
+        # The stamp tells the recorder this file is this start's (it starts when we do).
+        out.write(f'# written {int(time.time())}\n' + ''.join(line + '\n' for line in lines))
     os.replace(RECORDER_CONF + '.new', RECORDER_CONF)
     os.environ['PRISM_RECORDER_SPOOL'] = RECORDER_SPOOL
     log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {RECORDER_SPOOL}')

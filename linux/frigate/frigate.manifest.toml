@@ -49,3 +49,17 @@ latency_class = "batch"
 # linux-nvdec/linux-nvenc/linux-onnx-cuda); until then Frigate decodes and detects on the
 # CPU wherever it is placed.
 prefer = ["gpu"]
+
+# The native recorder (docs/proposals/2026-11-14-native-recorder.md): the same principal,
+# networks and store tags as Frigate, no linuxd. It records only when the launcher says so
+# (`PRISM_RECORDER=1` in /config/prism.env): the launcher then writes the cameras' record
+# streams to /config/prism-recorder.conf and Frigate takes finished segments from
+# /media/frigate/spool instead of running a record FFmpeg per camera. Without it the
+# recorder idles and Frigate records as upstream does.
+[[component]]
+name = "recorderd"
+abi = "native"
+binary = "recorderd"
+services = ["net", "store"]
+args = "config=/var/frigate/config media=/var/frigate/media tag=frigate"
+movable = false

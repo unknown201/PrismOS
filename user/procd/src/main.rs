@@ -1110,7 +1110,10 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
     let mut order: Vec<&manifest::Component> = manifest.components.iter().collect();
     order.sort_by_key(|c| (c.requires.is_empty(), c.placement != Placement::Fixed, c.prefer.is_empty()));
     for c in order {
-        let (node, reason) = place(c, hint, &nodes, &placed, profile.as_ref())?;
+        // A workload with interfaces of its own is on one node: they are that node's, and
+        // every component uses them. The first placed decides.
+        let together = first.as_ref().filter(|_| !vifs.is_empty()).map(|(_, n)| n.clone());
+        let (node, reason) = place(c, together.as_deref().unwrap_or(hint), &nodes, &placed, profile.as_ref())?;
         let label = if manifest.components.len() == 1 { manifest.name.clone() } else { alloc::format!("{}/{}", manifest.name, c.name) };
         let cargs = if manifest.components.len() == 1 && !args.is_empty() { args } else { c.args.as_str() };
         let quiet = manifest.kind == "command";
