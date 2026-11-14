@@ -1,12 +1,9 @@
 # The gpu_detect system call from a bare Linux process (linux/detect-probe/main.rs, built by
-# tools/build_detect_probe.py). `run detect-probe [runs]` after, once per machine:
-#   policy allow use service:gpu-detect to svc:detect-probe
+# tools/build_detect_probe.py). `run detect-probe [runs]` as someone who may use
+# service:gpu-detect (the console may; for an account: policy allow use service:gpu-detect to <who>).
 [program]
 name = "detect-probe"
 abi = "linux"
-singleton = true
-autostart = false
-machine = false
 
 [[component]]
 name = "detect-probe"
