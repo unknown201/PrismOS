@@ -492,6 +492,9 @@ pub struct Thread {
     /// not stolen again within a few ms, or two idle CPUs pass it back and forth with
     /// every message for it chasing it in IPIs.
     pub stolen_at: core::sync::atomic::AtomicU64,
+    /// A foreign thread's Linux syscall on its way to the supervisor: (TSC at entry, its
+    /// number), for the profiler's per-call service times. 0: none being timed.
+    pub linux_call: [core::sync::atomic::AtomicU64; 2],
     /// x87/SSE state while the thread is switched out (`fxsave64` image).
     pub fpu: FpuArea,
 }

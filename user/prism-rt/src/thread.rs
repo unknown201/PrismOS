@@ -58,6 +58,12 @@ pub fn foreign_interrupt(thread: CapSlot) -> Result<()> {
     check(syscall1(Syscall::ForeignInterrupt, thread as u64)).map(|_| ())
 }
 
+/// Start (`true`) the kernel's profiler, or stop it and have it print its report on the
+/// kernel console.
+pub fn prof(start: bool) {
+    let _ = syscall1(Syscall::Prof, start as u64);
+}
+
 /// Print futex waits older than `min_age_s` seconds on the kernel console.
 pub fn futex_report(min_age_s: u64) -> u64 {
     check(syscall1(Syscall::FutexReport, min_age_s)).unwrap_or(0)

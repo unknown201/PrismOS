@@ -47,6 +47,30 @@ static WINDOW: [(AtomicU64, AtomicU64); MAX_CPUS] = [const { (AtomicU64::new(0),
 /// Each CPU's queued threads, published at every switch for other CPUs to read.
 static QUEUED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// CPUs in their idle loop, a bit each. A CPU that sends a woken thread to an idle one
+/// takes its bit (so two wakers do not pick the same CPU); the CPU sets it again when it
+/// next has nothing to run.
+static IDLE_CPUS: AtomicU64 = AtomicU64::new(0);
+/// Woken threads sent to an idle CPU instead of waiting behind a running one (diagnostics).
+pub static SPREAD: AtomicU64 = AtomicU64::new(0);
+
+/// Take an idle CPU other than this one, if there is one: the caller sends it a thread.
+fn claim_idle() -> Option<u32> {
+    let me = crate::cpu::current();
+    loop {
+        let mask = IDLE_CPUS.load(Ordering::Relaxed) & !(1 << me);
+        if mask == 0 {
+            return None;
+        }
+        // Not always the lowest: start after this CPU, so wakers on different CPUs spread.
+        let rotated = mask.rotate_right(me + 1);
+        let c = (rotated.trailing_zeros() + me + 1) % 64;
+        if IDLE_CPUS.fetch_and(!(1 << c), Ordering::AcqRel) & 1 << c != 0 {
+            return Some(c);
+        }
+    }
+}
+
 /// Charge the time since the last switch to `t` and restart the interval.
 fn account(t: &Arc<Thread>) {
     let now = crate::arch::x86_64::tsc::rdtsc();
@@ -149,6 +173,7 @@ fn make_idle() {
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
+        linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
     IDLE[crate::cpu::current() as usize].call_once(|| idle.clone());
@@ -205,6 +230,11 @@ pub fn place(t: &Arc<Thread>) -> u32 {
     let n = crate::cpu::count();
     if t.index == 0 && n > 1 {
         NEXT.fetch_add(1, Ordering::Relaxed) % n
+    } else if t.is_foreign() {
+        // A Linux program's new thread: an idle CPU rather than behind its creator, which
+        // is running (a thread pool started on one CPU stayed there until idle CPUs stole
+        // its threads one by one, a tick apart).
+        claim_idle().unwrap_or_else(crate::cpu::current)
     } else {
         crate::cpu::current()
     }
@@ -226,8 +256,39 @@ pub fn start_thread(t: &Arc<Thread>) {
 pub fn complete(t: &Arc<Thread>, rax: u64, rdx: u64) {
     crate::cpu::on_thread(t, move |t| {
         t.set_return(rax, rdx);
-        make_ready(t);
+        make_ready_spread(t);
     });
+}
+
+/// Make a thread runnable whose waker runs on (a futex wake, a parked Linux call finished
+/// by another thread's): a Linux thread whose home CPU is busy goes to an idle CPU, which
+/// becomes its home, instead of waiting behind what runs there. Every woken thread used to
+/// queue on its home CPU, where its waker was usually running, until an idle CPU's next
+/// tick stole it: a thread pool's workers (the ONNX detector's, FFmpeg's) ran one after
+/// the other on one CPU with seven idle. A reply to a thread's own call is not this: its
+/// supervisor blocks at once and the thread runs on where it was (`make_ready`).
+pub fn make_ready_spread(t: &Arc<Thread>) {
+    let me = crate::cpu::current();
+    if t.owner() != me {
+        crate::cpu::post(t.owner(), crate::cpu::Msg::WakeSpread(t.clone()));
+        return;
+    }
+    if t.is_foreign() && !t.pinned.load(Ordering::Relaxed) && !matches!(t.state(), ThreadState::Dead | ThreadState::Frozen) {
+        let home = t.home.load(Ordering::Relaxed);
+        // Its home is idle: it is that CPU's now (no second waker sends another there).
+        let home_idle = home < 64 && home != me && IDLE_CPUS.fetch_and(!(1 << home), Ordering::AcqRel) & 1 << home != 0;
+        let here_idle = home == me && SCHED.borrow().current.as_ref().is_none_or(|c| c.process.is_none());
+        if !home_idle && !here_idle
+            && let Some(c) = claim_idle()
+        {
+            SPREAD.fetch_add(1, Ordering::Relaxed);
+            t.home.store(c, Ordering::Relaxed);
+            t.hand_over(c);
+            crate::cpu::post(c, crate::cpu::Msg::Arrive(t.clone()));
+            return;
+        }
+    }
+    make_ready(t);
 }
 
 pub fn current() -> Option<Arc<Thread>> {
@@ -417,6 +478,9 @@ pub fn on_tick() {
     }
     drop(sched);
     if idle {
+        // Still idle: a waker that took this CPU's bit for a thread that never came (it
+        // died on the way) must not have taken it for good.
+        IDLE_CPUS.fetch_or(1 << crate::cpu::current(), Ordering::AcqRel);
         ask_to_steal();
     }
 }
@@ -540,6 +604,12 @@ fn pick_next(sched: &mut Scheduler) -> Arc<Thread> {
 /// Decide what runs next. Returns the frame to resume: the same one if the current thread
 /// continues, another thread's saved frame otherwise.
 pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
+    let next = finish_entry(frame);
+    crate::prof::leave();
+    next
+}
+
+fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
     let mut sched = SCHED.borrow();
     let cur = sched.current.clone();
     let cur_state = cur.as_ref().map(|c| c.state());
@@ -567,6 +637,12 @@ pub fn finish(frame: &mut TrapFrame) -> *mut TrapFrame {
 
     let next = pick_next(&mut sched);
     publish_queued(&sched);
+    let bit = 1u64 << crate::cpu::current();
+    if next.process.is_none() {
+        IDLE_CPUS.fetch_or(bit, Ordering::AcqRel);
+    } else {
+        IDLE_CPUS.fetch_and(!bit, Ordering::AcqRel);
+    }
     if next.process.is_none() {
         // Going idle: look for work elsewhere at once rather than at the next tick.
         drop(sched);

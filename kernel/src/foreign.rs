@@ -14,6 +14,8 @@ use crate::ipc;
 use crate::obj::{Thread, ThreadState};
 use crate::sched;
 
+const LINUX_SCHED_YIELD: u64 = 24;
+
 fn badge_for(t: &Thread) -> u64 {
     let pid = t.process.as_ref().map(|p| p.pid).unwrap_or(0);
     (pid << 16) | t.index as u64
@@ -87,8 +89,16 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) {
         }
         return;
     }
+    // sched_yield needs nothing of the supervisor (the ONNX detector's idle workers call it
+    // thousands of times a second, each a round trip before).
+    if frame.rax == LINUX_SCHED_YIELD {
+        sched::yield_current();
+        frame.rax = 0;
+        return;
+    }
     // The supervisor sees the thread now; a requested interrupt is moot.
     t.interrupt_pending.store(false, Ordering::Relaxed);
+    crate::prof::linux_call(t, frame.rax);
     if !fill_registers(t, frame, SYSCALL) {
         crate::kprintln!("{}: foreign syscall {} with no IPC buffer; thread killed", t.name(), frame.rax);
         sched::exit_current();
@@ -202,7 +212,8 @@ fn finish_resume(t: &Arc<Thread>, label: u64, data: &[u64]) -> Result<(), Error>
     dst.len = data.len() as u32;
     dst.data[..data.len()].copy_from_slice(data);
     dst.cap_count = 0;
-    on_reply(t);
+    // Finished by another thread's call or by the supervisor's event thread, which run on.
+    on_reply(t, true);
     Ok(())
 }
 
@@ -215,19 +226,22 @@ pub fn on_supervisor_reply(t: &Arc<Thread>) {
         call.1.take()
     };
     let parked = t.ipc_buffer().is_some_and(|b| b.label == REPLY_PARK);
-    on_reply(t);
+    crate::prof::linux_reply(t, parked);
+    on_reply(t, false);
     if parked && let Some((label, data)) = early {
         let Some(dst) = t.ipc_buffer() else { return };
         dst.label = label;
         dst.len = data.len() as u32;
         dst.data[..data.len()].copy_from_slice(&data);
         dst.cap_count = 0;
-        on_reply(t);
+        on_reply(t, true);
     }
 }
 
-/// The supervisor replied to `t`'s message: load the result and let it run.
-pub fn on_reply(t: &Arc<Thread>) {
+/// The supervisor replied to `t`'s message: load the result and let it run. `spread`: the
+/// one that finished it runs on, so the thread may go to an idle CPU.
+pub fn on_reply(t: &Arc<Thread>, spread: bool) {
+    let ready = |t: &Arc<Thread>| if spread { sched::make_ready_spread(t) } else { sched::make_ready(t) };
     // Whatever was pending, the supervisor has just decided what the thread does next.
     t.interrupt_pending.store(false, Ordering::Relaxed);
     let Some(buf) = t.ipc_buffer() else {
@@ -268,7 +282,7 @@ pub fn on_reply(t: &Arc<Thread>) {
             drop(s);
             t.fs_base.store(buf.data[R_FS_BASE], Ordering::Relaxed);
             if t.state() == ThreadState::BlockedReply {
-                sched::make_ready(t);
+                ready(t);
             }
         }
         _ => {
@@ -284,7 +298,7 @@ pub fn on_reply(t: &Arc<Thread>) {
                 }
             }
             if t.state() == ThreadState::BlockedReply {
-                sched::make_ready(t);
+                ready(t);
             }
         }
     }

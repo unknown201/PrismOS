@@ -209,6 +209,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::CpuInfo => {
             let (idle, queued, busy) = sched::cpu_info(a as u32).ok_or(Error::InvalidArgument)?;
+            if a >> 32 == 1 {
+                return ok(crate::cpu::apic_id(a as u32) as u64);
+            }
             f.rdx = queued;
             f.rsi = busy;
             ok(idle)
@@ -223,6 +226,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(waited)
         }
         Syscall::FutexReport => ok(crate::futex::report(a.saturating_mul(1_000_000))),
+        Syscall::Prof => {
+            match a {
+                1 => crate::prof::start(),
+                _ => crate::prof::stop_and_report(),
+            }
+            ok(0)
+        }
         Syscall::KernelStats => {
             let s = &crate::futex::STATS;
             f.rdx = s[1].load(core::sync::atomic::Ordering::Relaxed);
@@ -881,6 +891,7 @@ pub fn create_thread(
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
+        linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
     process.threads.lock().push(Arc::downgrade(&t));

@@ -153,9 +153,10 @@ pub fn refresh(st: &State, viewer: usize, want_fds: bool, scope: u32) {
         busy_sum += busy;
         idle_sum += idle;
         cpus.push_str(&alloc::format!("cpu{cpu} {busy} 0 0 {idle} 0 0 0 0 0 0\n"));
-        cpuinfo.push_str(&alloc::format!("processor\t: {cpu}\nvendor_id\t: PrismOS\nmodel name\t: virtual\n\n"));
+        cpuinfo.push_str(&cpuinfo_entry(cpu));
     }
     vfs.put_file("/proc/stat", alloc::format!("cpu {busy_sum} 0 0 {idle_sum} 0 0 0 0 0 0\n{cpus}btime {}\n", crate::sys::realtime_epoch_us() / 1_000_000).as_bytes());
+    let cpuinfo = cpuinfo.replace("{n}", &alloc::format!("{}", cpuinfo.matches("processor\t").count()));
     vfs.put_file("/proc/cpuinfo", cpuinfo.as_bytes());
     vfs.put_file("/proc/uptime", alloc::format!("{}.{:02} {}.{:02}\n", uptime / 1_000_000, uptime % 1_000_000 / 10_000,
         idle_sum / 100, idle_sum % 100).as_bytes());
@@ -187,4 +188,78 @@ pub fn refresh(st: &State, viewer: usize, want_fds: bool, scope: u32) {
             }
         }
     }
+}
+
+/// One processor's entry of /proc/cpuinfo, as Linux writes it for this CPU model ("{n}"
+/// stands for the number of processors). Programs size their thread pools by it: ONNX
+/// Runtime (through the cpuinfo library) groups processors into cores by their `apicid`
+/// lines and starts one thread per core. With no such line every processor was core 0 and
+/// Frigate's detector ran on one thread, whatever the machine had.
+fn cpuinfo_entry(cpu: u32) -> String {
+    use core::arch::x86_64::__cpuid_count as cpuid;
+    static FIXED: spin::Once<String> = spin::Once::new();
+    let fixed = FIXED.call_once(|| {
+        // SAFETY (every cpuid here): CPUID is available on every x86-64 processor.
+        let l0 = unsafe { cpuid(0, 0) };
+        let mut vendor = [0u8; 12];
+        vendor[..4].copy_from_slice(&l0.ebx.to_le_bytes());
+        vendor[4..8].copy_from_slice(&l0.edx.to_le_bytes());
+        vendor[8..].copy_from_slice(&l0.ecx.to_le_bytes());
+        let l1 = unsafe { cpuid(1, 0) };
+        let (stepping, mut model, mut family) = (l1.eax & 0xf, l1.eax >> 4 & 0xf, l1.eax >> 8 & 0xf);
+        if family == 6 || family == 15 {
+            model |= (l1.eax >> 16 & 0xf) << 4;
+        }
+        if family == 15 {
+            family += l1.eax >> 20 & 0xff;
+        }
+        let mut brand = String::new();
+        if unsafe { cpuid(0x8000_0000, 0) }.eax >= 0x8000_0004 {
+            for leaf in 0x8000_0002u32..=0x8000_0004 {
+                let r = unsafe { cpuid(leaf, 0) };
+                for word in [r.eax, r.ebx, r.ecx, r.edx] {
+                    brand.extend(word.to_le_bytes().iter().filter(|b| **b != 0).map(|b| *b as char));
+                }
+            }
+        }
+        // The feature names programs look for. AVX and later only when the kernel keeps
+        // their registers across a thread switch (XCR0), as Linux lists them.
+        let avx_state = l1.ecx & 1 << 27 != 0 && {
+            let (lo, _hi): (u32, u32);
+            // SAFETY: OSXSAVE is set (checked just before), so XGETBV is defined.
+            unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") _hi, options(nomem, nostack)) };
+            lo & 6 == 6
+        };
+        let l7 = if l0.eax >= 7 { unsafe { cpuid(7, 0) } } else { unsafe { cpuid(0, 0) } };
+        let l7 = if l0.eax >= 7 { (l7.ebx, l7.ecx) } else { (0, 0) };
+        let ext = if unsafe { cpuid(0x8000_0000, 0) }.eax >= 0x8000_0001 { unsafe { cpuid(0x8000_0001, 0) } } else { unsafe { cpuid(0x8000_0000, 0) } };
+        let ext = if unsafe { cpuid(0x8000_0000, 0) }.eax >= 0x8000_0001 { (ext.ecx, ext.edx) } else { (0, 0) };
+        let mut flags: Vec<&str> = Vec::new();
+        for (reg, bit, name, needs_avx) in [
+            (l1.edx, 0, "fpu", false), (l1.edx, 4, "tsc", false), (l1.edx, 5, "msr", false), (l1.edx, 8, "cx8", false), (l1.edx, 15, "cmov", false),
+            (l1.edx, 19, "clflush", false), (l1.edx, 23, "mmx", false), (l1.edx, 24, "fxsr", false), (l1.edx, 25, "sse", false), (l1.edx, 26, "sse2", false),
+            (ext.1, 11, "syscall", false), (ext.1, 20, "nx", false), (ext.1, 27, "rdtscp", false), (ext.1, 29, "lm", false),
+            (l1.ecx, 0, "pni", false), (l1.ecx, 1, "pclmulqdq", false), (l1.ecx, 9, "ssse3", false), (l1.ecx, 12, "fma", true), (l1.ecx, 13, "cx16", false),
+            (l1.ecx, 19, "sse4_1", false), (l1.ecx, 20, "sse4_2", false), (l1.ecx, 22, "movbe", false), (l1.ecx, 23, "popcnt", false), (l1.ecx, 25, "aes", false),
+            (l1.ecx, 27, "xsave", true), (l1.ecx, 28, "avx", true), (l1.ecx, 29, "f16c", true), (l1.ecx, 30, "rdrand", false), (l1.ecx, 31, "hypervisor", false),
+            (ext.0, 0, "lahf_lm", false), (ext.0, 5, "abm", false),
+            (l7.0, 3, "bmi1", false), (l7.0, 5, "avx2", true), (l7.0, 8, "bmi2", false), (l7.0, 9, "erms", false), (l7.0, 18, "rdseed", false),
+            (l7.0, 19, "adx", false), (l7.0, 29, "sha_ni", false),
+        ] {
+            if reg & 1 << bit != 0 && (!needs_avx || avx_state) {
+                flags.push(name);
+            }
+        }
+        alloc::format!(
+            "vendor_id\t: {}\ncpu family\t: {family}\nmodel\t\t: {model}\nmodel name\t: {}\nstepping\t: {stepping}\ncache size\t: 1024 KB\nphysical id\t: 0\nsiblings\t: {{n}}\ncpu cores\t: {{n}}\nfpu\t\t: yes\ncpuid level\t: {}\nwp\t\t: yes\nflags\t\t: {}\nclflush size\t: 64\ncache_alignment\t: 64\naddress sizes\t: 48 bits physical, 48 bits virtual\n",
+            core::str::from_utf8(&vendor).unwrap_or("unknown"),
+            if brand.trim().is_empty() { "x86-64 processor" } else { brand.trim() },
+            l0.eax,
+            flags.join(" "),
+        )
+    });
+    // The APIC id is the processor's own (CPUID's topology leaves are read against it);
+    // every virtual CPU is a core of its own here.
+    let apic = prism_rt::sys::cpu_apic_id(cpu).unwrap_or(cpu);
+    alloc::format!("processor\t: {cpu}\n{fixed}core id\t\t: {cpu}\napicid\t\t: {apic}\ninitial apicid\t: {apic}\n\n")
 }

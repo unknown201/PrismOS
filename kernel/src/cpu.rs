@@ -138,6 +138,11 @@ pub fn set_apic_id(cpu: u32, id: u32) {
     APIC_ID[cpu as usize].store(id, Ordering::Relaxed);
 }
 
+/// CPU `cpu`'s local APIC id.
+pub fn apic_id(cpu: u32) -> u32 {
+    APIC_ID[cpu as usize % MAX_CPUS].load(Ordering::Relaxed)
+}
+
 /// An AP is up and scheduling.
 pub fn mark_online(cpu: u32) {
     ONLINE.fetch_max(cpu + 1, Ordering::AcqRel);
@@ -158,6 +163,8 @@ pub enum Msg {
     /// Make this thread (now owned by the receiving CPU) ready; it goes on to its home
     /// CPU if this is not it.
     Wake(Arc<Thread>),
+    /// As `Wake`, for a thread whose waker runs on (`sched::make_ready_spread`).
+    WakeSpread(Arc<Thread>),
     /// This thread moved here (or was stolen): make it ready here.
     Arrive(Arc<Thread>),
     /// The CPU named is idle: hand it a ready thread if there is one.
@@ -244,6 +251,7 @@ pub fn drain() {
 fn handle(msg: Msg) {
     match msg {
         Msg::Wake(t) => crate::sched::make_ready(&t),
+        Msg::WakeSpread(t) => crate::sched::make_ready_spread(&t),
         Msg::Arrive(t) => crate::sched::queue_here(&t),
         Msg::Steal(thief) => crate::sched::give_work(thief),
         Msg::OnThread(t, f) => {
@@ -271,6 +279,7 @@ pub fn note_kernel_entry(kind: u64) {
     let me = current() as usize;
     ENTRY_KIND[me].store(kind, Ordering::Relaxed);
     ENTRY_AT[me].store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
+    crate::prof::enter(kind);
 }
 
 fn describe_entry(cpu: usize, now: u64) -> alloc::string::String {

@@ -49,7 +49,8 @@ pub enum Syscall {
     /// -> idle CPU time in microseconds; rdx = runnable threads waiting (run-queue depth)
     SysInfo = 6,
     /// (cpu) -> that CPU's idle microseconds since boot; rdx = its waiting threads; rsi =
-    /// its busy percent over the last second. InvalidArgument past the last CPU.
+    /// its busy percent over the last second. (cpu | 1 << 32) -> its local APIC id instead.
+    /// InvalidArgument past the last CPU.
     CpuInfo = 7,
     /// -> lock acquisitions (process capability tables, address spaces) that had to wait;
     /// rdx = all acquisitions; rsi = threads handed to idle CPUs so far.
@@ -153,6 +154,10 @@ pub enum Syscall {
     /// address (rax) and the rights (rdx). A supervisor compares it with its own record
     /// when a fault it answered "run again" comes back.
     MemQuery = 84,
+    /// (1: start, 0: stop and report): the kernel's profiler (tick samples per process,
+    /// thread and code address; time per kind of kernel entry). The report goes to the
+    /// kernel console only.
+    Prof = 85,
 
     // IPC
     /// () -> Endpoint cap
@@ -242,6 +247,7 @@ impl Syscall {
             82 => KernelStats,
             83 => FutexReport,
             84 => MemQuery,
+            85 => Prof,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -560,7 +566,8 @@ pub mod net {
     /// Reply label 0: data[0] = state (0 open, 1 finished: no more data will arrive), bytes
     /// from data[1] (taken from the socket: ask for no more than you can keep).
     pub const TCP_RECV: u64 = 12;
-    /// Request: data[0] = handle.
+    /// Request: data[0] = handle; data[1] != 0: the caller took bytes its program never read
+    /// (the connection is reset, as with unread bytes in netd's own buffer).
     pub const TCP_CLOSE: u64 = 13;
     /// Request: data[0] = handle, data[1] = bits, one Notification cap (SEND). Signalled
     /// when data can be received, data can be sent, or the connection changes state.
@@ -590,7 +597,8 @@ pub mod net {
     pub const READY_ERROR: u64 = 16; // reset or aborted
     /// Bulk receive: data[0] = handle, data[1] = max bytes, data[2] = byte offset into the
     /// frame, cap[0] = a Frame to fill. Reply label 0: data[0] = state (TCP_*), data[1] =
-    /// bytes written. netd drops its copy of the cap.
+    /// bytes written. netd drops its copy of the cap. With data[3] != 0 in the request,
+    /// data[0] also carries the connection's readiness after the read (READY_* << 8).
     pub const TCP_RECV_FRAME: u64 = 19;
     /// Bulk send: data[0] = handle, data[1] = bytes, data[2] = byte offset into the frame,
     /// cap[0] = a Frame holding them. Reply label 0: data[0] = bytes queued (0 = the window

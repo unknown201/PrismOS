@@ -17,7 +17,11 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL = 14655
+# PRISM_TEST_PORTS=n moves every host port this test listens on by n, so two checkouts can
+# run it at the same time. PRISM_TEST_ACCEL=whpx runs the guest at the host's speed.
+PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
+ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'tcg')
+SERIAL = 14655 + PORTS
 
 
 # The quick stress cases, how long each runs (seconds), and the limits (ms) on linuxd's
@@ -48,7 +52,7 @@ def check_latency(case, data, limits):
     over = {k: worst[k] for k, limit in limits.items() if worst[k] > limit}
     print(f'stress {case}: linuxd wake-up latency {worst} ms')
     assert not over, f'stress {case}: wake-ups waited longer than allowed: {over} ms (limits {limits})'
-STREAM_PORT = 15999
+STREAM_PORT = 15999  # the stress fixture in the image knows this one
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
 
@@ -122,11 +126,11 @@ def main():
     assert not {'frigate', 'frigate.manifest.toml', 'frigate-rootfs.tar'} & names, 'optional Frigate leaked into boot image'
     varsfile = OUT / 'ovmf-vars-loader.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
-    args = [str(QEMU), '-machine', 'q35', '-m', '16384' if options.frigate else '4096' if options.native else '1024', '-smp', options.smp, '-cpu', 'Nehalem',
+    args = [str(QEMU), '-machine', 'q35', '-m', '16384' if options.frigate else '4096' if options.native else '1024', '-smp', options.smp, *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
-            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000), ('10.0.2.17', 16000)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
             '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     if options.native:
