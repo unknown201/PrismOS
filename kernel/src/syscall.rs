@@ -209,6 +209,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::CpuInfo => {
             let (idle, queued, busy) = sched::cpu_info(a as u32).ok_or(Error::InvalidArgument)?;
+            if a >> 32 == 1 {
+                return ok(crate::cpu::apic_id(a as u32) as u64);
+            }
             f.rdx = queued;
             f.rsi = busy;
             ok(idle)

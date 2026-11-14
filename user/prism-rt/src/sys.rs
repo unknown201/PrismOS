@@ -200,6 +200,13 @@ pub fn cpu_info(cpu: u32) -> Option<(u64, u64, u64)> {
     (ret >= 0).then_some((ret as u64, queued, busy))
 }
 
+/// CPU `cpu`'s local APIC id (what CPUID's topology leaves are read against); None past
+/// the last CPU.
+pub fn cpu_apic_id(cpu: u32) -> Option<u32> {
+    let id = syscall1(Syscall::CpuInfo, cpu as u64 | 1 << 32);
+    (id >= 0).then_some(id as u32)
+}
+
 /// (lock acquisitions that waited, all acquisitions, threads handed to idle CPUs,
 /// pages zeroed for fresh frames, microseconds spent zeroing them).
 pub fn lock_stats() -> (u64, u64, u64, u64, u64) {

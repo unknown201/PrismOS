@@ -261,6 +261,35 @@ def case_infer(runs='40', threads='0'):
     say('infer', threads=threads, runs=runs, load_s=load, ms_per_inference=took / int(runs) * 1000, cpu_ms_per_inference=(cpu_seconds() - cpu) / int(runs) * 1000)
 
 
+def case_cpuinfo():
+    """What a program learns about the machine's CPUs (thread pools size themselves by it)."""
+    def read(path):
+        try:
+            with open(path) as f:
+                return f.read().strip().replace(chr(10), '|')[:80]
+        except OSError as error:
+            return f'<{error.strerror}>'
+    with open('/proc/cpuinfo') as f:
+        text = f.read()
+    processors = text.count('processor')
+    keys = sorted({line.split(':')[0].strip() for line in text.splitlines() if ':' in line})
+    say('cpuinfo', cpu_count=os.cpu_count(), affinity=len(os.sched_getaffinity(0)), proc_cpuinfo_processors=processors)
+    print('camera-bench: cpuinfo keys ' + ','.join(keys), flush=True)
+    for name in ('possible', 'present', 'online', 'kernel_max', 'cpu0/topology/core_id', 'cpu1/topology/core_id', 'cpu0/topology/physical_package_id',
+                 'cpu1/topology/physical_package_id', 'cpu0/topology/thread_siblings_list', 'cpu1/topology/thread_siblings_list',
+                 'cpu0/topology/core_siblings_list', 'cpu0/topology/core_cpus_list', 'cpu0/cache/index0/shared_cpu_list', 'cpu0/cpufreq/cpuinfo_max_freq'):
+        print(f'camera-bench: cpuinfo /sys/devices/system/cpu/{name} = {read("/sys/devices/system/cpu/" + name)}', flush=True)
+    import onnxruntime
+    model = '/opt/prism/seed/config/model_cache/yolov9-s-320.onnx'
+    if not os.path.exists(model):
+        model = fetch('yolov9-s-320.onnx')
+    before = read('/proc/self/status')
+    session = onnxruntime.InferenceSession(model, providers=['CPUExecutionProvider'])
+    with open('/proc/self/status') as f:
+        threads = next((line.split()[1] for line in f if line.startswith('Threads')), '?')
+    print(f'camera-bench: cpuinfo threads with a default ONNX session = {threads}', flush=True)
+
+
 def case_cameras(count='5', fps='5', seconds='20', clip='porch_sub.mkv'):
     """`count` cameras at the clip's real rate for `seconds`: each an FFmpeg with Frigate's
     detect command and a reader thread taking its frames. The frames each reader got and
