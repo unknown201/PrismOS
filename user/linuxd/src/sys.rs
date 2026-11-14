@@ -374,6 +374,20 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     if flags & (MAP_SHARED | MAP_PRIVATE) != MAP_SHARED && flags & (MAP_SHARED | MAP_PRIVATE) != MAP_PRIVATE {
         return Err(EINVAL);
     }
+    // A file of the program's file system mapped for the first time (a library ld.so
+    // maps): its frames are filled once for every process (vfs::IMAGES), with the task
+    // unlocked; the mmap then runs again and finds them.
+    if flags & MAP_ANONYMOUS == 0
+        && crate::storeop::may_defer()
+        && let Ok(f) = t.fd(fd as u64)
+        && let FdKind::Node(n) = f.kind
+        && matches!(t.vfs.nodes[n].kind, Kind::File)
+        && !t.vfs.nodes[n].data.is_empty()
+        && !crate::vfs::is_cached(&t.vfs.nodes[n].data)
+    {
+        let data = t.vfs.nodes[n].data.clone();
+        return Err(crate::storeop::defer_unlocked(move || crate::vfs::fill_image(data).map(|_| 0), move |t, r| answer(r.and_then(|_| mmap(t, a)))));
+    }
     if flags & MAP_ANONYMOUS == 0 {
         let f = t.fd(fd as u64)?;
         if let FdKind::Shm(object) = &f.kind {

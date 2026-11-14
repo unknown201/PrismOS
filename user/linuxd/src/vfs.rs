@@ -60,6 +60,30 @@ static ROOTFS_CACHE: spin::Mutex<RootfsCache> = spin::Mutex::new(None);
 /// its own file system holding those very bytes: the cache gives nothing it could not read.
 static IMAGES: spin::Mutex<Vec<(Arc<Bytes>, Arc<crate::mm::SharedFrame>)>> = spin::Mutex::new(Vec::new());
 
+pub fn is_cached(data: &Arc<Bytes>) -> bool {
+    IMAGES.lock().iter().any(|(d, _)| Arc::ptr_eq(d, data))
+}
+
+/// Fill the frames of `data` (no lock of a task held): the cache's entry for it, made now
+/// or by another filler meanwhile.
+pub fn fill_image(data: Arc<Bytes>) -> Result<Arc<crate::mm::SharedFrame>, i64> {
+    if let Some(f) = cached_image(&data) { return Ok(f); }
+    let len = data.len() as u64;
+    let frame = match crate::mm::SharedFrame::new(len) {
+        Ok(f) => f,
+        Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new(len)?,
+        Err(e) => return Err(e),
+    };
+    frame.write(0, &data);
+    let frame = Arc::new(frame);
+    let mut images = IMAGES.lock();
+    if let Some((_, f)) = images.iter().find(|(d, _)| Arc::ptr_eq(d, &data)) {
+        return Ok(f.clone());
+    }
+    images.push((data, frame.clone()));
+    Ok(frame)
+}
+
 fn cached_image(data: &Arc<Bytes>) -> Option<Arc<crate::mm::SharedFrame>> {
     IMAGES.lock().iter().find(|(d, _)| Arc::ptr_eq(d, data)).map(|(_, f)| f.clone())
 }

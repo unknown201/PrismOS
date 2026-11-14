@@ -1835,6 +1835,16 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 (v > 0).then(|| alloc::format!("{n} {v}"))
             }).collect();
             dprintln!("linuxd: memory calls in 30 s: {} maps, {} unmaps, {} lazy unmaps, {} protects; mm by site: {}", c[0], c[1], c[2], c[3], sites.join(", "));
+            // Children's ends not yet delivered to their parents (soak 89: a parent polled
+            // wait4 for ever for one): how many, and how long the oldest has waited.
+            let (pending, oldest) = {
+                let st = read_state();
+                let now = sys::now_us();
+                st.tasks.iter().flatten().map(|c| c.pending_exits()).fold((0, 0u64), |(n, o), (k, since)| {
+                    (n + k, if k > 0 && since > 0 { o.max(now.saturating_sub(since)) } else { o })
+                })
+            };
+            dprintln!("linuxd: children's ends waiting for their parents: {pending}, the oldest {} ms", oldest / 1000);
             let (images, image_pages) = vfs::image_cache();
             dprintln!("linuxd: program images: {images} cached, {} MiB", image_pages / 256);
             let slabs = prism_rt::mem::heap::small_slabs();

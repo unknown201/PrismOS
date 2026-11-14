@@ -164,7 +164,10 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     vfs.put_file("/proc/uptime", alloc::format!("{}.{:02} {}.{:02}\n", uptime / 1_000_000, uptime % 1_000_000 / 10_000,
         idle_sum / 100, idle_sum % 100).as_bytes());
     if let Ok((free, total)) = prism_rt::mem::pool_info() {
-        vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t0 kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4).as_bytes());
+        // Cached: the shared program images (linuxd's image cache, given back when memory is
+        // short), as Linux counts its page cache.
+        let cached_kb = crate::vfs::image_cache().1 * 4;
+        vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4, cached_kb).as_bytes());
     }
     vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");
     for (process, comm, exe, stat, status, statm, mounts, fds, cmdline) in snapshots {

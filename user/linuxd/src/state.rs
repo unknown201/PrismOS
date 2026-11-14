@@ -218,6 +218,9 @@ pub struct TaskCell {
     /// signal): its next lock holder delivers them (`main::deliver_exits`), not the ending
     /// child's `finish`, which holds the table.
     exits: spin::Mutex<alloc::vec::Vec<(u32, u32, i32, i32, i32)>>,
+    /// When the oldest of those was posted (uptime us; 0: none): a child's end not yet
+    /// delivered for long is a lost one (the 30 s summary says so).
+    exits_since: core::sync::atomic::AtomicU64,
     task: UnsafeCell<Task>,
 }
 
@@ -241,12 +244,23 @@ impl TaskCell {
 
     /// A child's end for this task while another thread holds it.
     pub fn post_exit(&self, exit: (u32, u32, i32, i32, i32)) {
-        self.exits.lock().push(exit);
+        let mut e = self.exits.lock();
+        if e.is_empty() {
+            self.exits_since.store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
+        }
+        e.push(exit);
     }
 
     pub fn take_exits(&self) -> alloc::vec::Vec<(u32, u32, i32, i32, i32)> {
         let mut e = self.exits.lock();
-        if e.is_empty() { alloc::vec::Vec::new() } else { core::mem::take(&mut *e) }
+        if e.is_empty() { return alloc::vec::Vec::new(); }
+        self.exits_since.store(0, Ordering::Relaxed);
+        core::mem::take(&mut *e)
+    }
+
+    /// Children's ends waiting in this task's mailbox: (how many, since when, uptime us).
+    pub fn pending_exits(&self) -> (usize, u64) {
+        (self.exits.lock().len(), self.exits_since.load(Ordering::Relaxed))
     }
 
     /// Are wake-ups posted and not yet run?
@@ -265,7 +279,7 @@ impl TaskCell {
 
     pub fn new(task: Task) -> TaskCell {
         TABLE_GEN.fetch_add(1, Ordering::Relaxed);
-        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), wakes: spin::Mutex::new(alloc::vec::Vec::new()), wakes_since: core::sync::atomic::AtomicU64::new(0), exits: spin::Mutex::new(alloc::vec::Vec::new()), task: UnsafeCell::new(task) }
+        TaskCell { kpid: task.kpid, pid: task.pid, owner: task.owner, ppid: core::sync::atomic::AtomicU32::new(task.ppid), busy: AtomicBool::new(false), waiters: Waiters::new(), wakes: spin::Mutex::new(alloc::vec::Vec::new()), wakes_since: core::sync::atomic::AtomicU64::new(0), exits: spin::Mutex::new(alloc::vec::Vec::new()), exits_since: core::sync::atomic::AtomicU64::new(0), task: UnsafeCell::new(task) }
     }
 
     /// The task, for its one holder at a time.

@@ -35,6 +35,10 @@ exitbusy   A parent with 8000 mappings forks in a loop (each fork a long call) w
            A child's end used to wait for its busy parent with linuxd's process table held,
            and every Linux call of the node with it (soak 83: 782 ms). Fails if a probe's
            getpid waits over 100 ms (STRESS_EXIT_LIMIT_MS) or a child is never reaped.
+images     One copy of each program image and library (linuxd's image cache, /proc/meminfo
+           "Cached"): 200 exec and exit rounds of this Python leave the cache where the first
+           ones put it (no growth per exec), and 8 Pythons at once each write and read back
+           their own state many times (writable data stays private to each process).
 busytimers One process whose threads call back to back (its task lock almost always taken,
            as Frigate's busy processes kept theirs for 1-2 s in soak 71) and threads of the
            same process in 10 ms sleeps and timed polls: no oversleep over 0.5 s.
@@ -571,7 +575,28 @@ def exitbusy(seconds):
     return ok, f'{forks} forks of a parent with {len(maps)} mappings, {reaped} of 40 children reaped, worst getpid {w * 1000:.0f} ms (limit {limit * 1000:.0f} ms){"; " + ", ".join(bad[:3]) if bad else ""}'
 
 
-CASES = {'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def images(seconds):
+    def cached_kb():
+        for line in open('/proc/meminfo'):
+            if line.startswith('Cached:'):
+                return int(line.split()[1])
+        return -1
+    run = lambda code: subprocess.run([sys.executable, '-S', '-c', code]).returncode
+    for _ in range(5):
+        run('pass')
+    first = cached_kb()
+    for _ in range(200):
+        if run('pass') != 0:
+            return False, 'a python exec failed'
+    after = cached_kb()
+    code = chr(10).join(['import sys', 'x = [0]', 'for i in range(20000):', '    x[0] = i * 7', '    assert x[0] == i * 7', 'sys.exit(0)'])
+    procs = [subprocess.Popen([sys.executable, '-S', '-c', code]) for _ in range(8)]
+    bad = sum(1 for p in procs if p.wait() != 0)
+    ok = after == first and bad == 0 and first > 0
+    return ok, f'cache {first} KB after the first execs, {after} KB after 200 more; {8 - bad} of 8 concurrent pythons kept their own state'
+
+
+CASES = {'images': images, 'exitbusy': exitbusy, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':
