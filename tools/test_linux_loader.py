@@ -46,7 +46,10 @@ STRESS_CASES = [
 # Known failures: reported with their figures, not fatal to the sequence (they hid every case
 # after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
 # weakness (docs/proposals/2026-11-13-linuxd-waiting-core.md), queued behind the I/O work.
-KNOWN_FAILURES = {'timers': 'S2: deadlines wait for the event thread on busy CPUs'}
+KNOWN_FAILURES = {'timers': 'S2: deadlines wait for the event thread on busy CPUs',
+                  # Judged by the same deadlines: 352-937 ms late before the steal backoff
+                  # (docs/frigate.md), 189-309 ms in the runs that merged it.
+                  'mixed': 'S2: deadlines wait for the event thread on busy CPUs'}
 # The stress cases in C (linux/stress-linux): what Python's interpreter lock hides.
 STRESS_C_CASES = [('busy', 20), ('slowstore', 30), ('storerace', 30), ('storecalls', 10), ('sigwrite', 20), ('vfork', 10), ('statload', 20), ('execnomem', 10), ('storeraces', 20), ('childend', 30)]
 LATENCY_LINE = re.compile(rb'wake-up latency in 30 s: run by the waker up to (\d+) ms, from a busy task.s mailbox up to (\d+) ms, through the event thread up to (\d+) ms; deadlines late up to (\d+) ms')

@@ -828,7 +828,8 @@ Open items:
   event thread's (S2 of the waiting-core proposal).
   test_linux_loader.py lists it in KNOWN_FAILURES (2026-11-14): its figure is printed as a
   known failure and the stress sequence goes on, instead of stopping every run before the
-  cases after it. Remove it from the list when S2 lands.
+  cases after it; `mixed`, judged by the same deadlines, is listed with it. Remove both when
+  S2 lands.
 - The API waits on store calls made under its process's lock: newfstatat, fstat, lseek,
   unlink on store paths take 270-530 ms each with casd 85-90% busy, and the process's
   other threads (the API's) wait behind them. S3 made store open, read, write and fsync
