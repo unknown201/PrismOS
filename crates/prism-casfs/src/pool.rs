@@ -853,8 +853,17 @@ impl Pool {
     /// committed generation still reads the old copies. Returns (segments emptied, bytes
     /// moved); the caller commits.
     pub fn clean(&mut self, max: usize) -> Result<(u64, u64)> {
+        self.clean_budget(max, u64::MAX)
+    }
+
+    /// The cleaner with a budget: it stops once it has moved `budget` bytes, leaving the
+    /// rest of a segment for the next call (the segment stays a candidate, with fewer live
+    /// blocks). casd's single thread serves every store request, so a cleaner pass is time
+    /// every waiting request waits: on piper a pass moved 12-16 MB in 1-1.5 s, tick after
+    /// tick, while cameras were recording.
+    pub fn clean_budget(&mut self, max: usize, budget: u64) -> Result<(u64, u64)> {
         let t0 = (self.clock)();
-        let r = self.clean_inner(max);
+        let r = self.clean_inner(max, budget);
         self.phases.clean_us += (self.clock)() - t0;
         if let Ok((_, bytes)) = r {
             self.phases.cleaned_bytes += bytes;
@@ -862,7 +871,7 @@ impl Pool {
         r
     }
 
-    fn clean_inner(&mut self, max: usize) -> Result<(u64, u64)> {
+    fn clean_inner(&mut self, max: usize, budget: u64) -> Result<(u64, u64)> {
         let half = self.sb.seg_blocks / 2;
         let mut candidates: Vec<(u64, u64)> = Vec::new();
         for (key, v) in self.tree.prefix(&k(keys::SEGMENT))? {
@@ -886,7 +895,12 @@ impl Pool {
             }
         }
         let mut bytes = 0;
+        let mut complete = true;
         for (c, mut r) in moving {
+            if bytes >= budget {
+                complete = false;
+                break;
+            }
             let blocks = chunk_blocks(self.stored_len(r.len as usize));
             let old_seg = (r.block - 1) / self.sb.seg_blocks;
             let at = self.reserve(blocks)?;
@@ -898,12 +912,16 @@ impl Pool {
             bytes += r.len as u64;
         }
         self.chunk_cache.clear();
-        self.cleaned.0 += segs.len() as u64;
+        // Segments emptied: all of them, or none when the budget stopped it part way.
+        let emptied = if complete { segs.len() as u64 } else { 0 };
+        self.cleaned.0 += emptied;
         self.cleaned.1 += bytes;
-        let now = self.now;
-        self.last_change.get_or_insert(now);
-        self.oldest_change.get_or_insert(now);
-        Ok((segs.len() as u64, bytes))
+        if bytes > 0 {
+            let now = self.now;
+            self.last_change.get_or_insert(now);
+            self.oldest_change.get_or_insert(now);
+        }
+        Ok((emptied, bytes))
     }
 
     /// Stores a chunk (or takes another reference to an identical one); returns its number.

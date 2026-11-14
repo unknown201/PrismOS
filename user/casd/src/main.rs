@@ -1373,14 +1373,18 @@ impl Server<'_> {
                 if let Err(e) = self.pool.tick() {
                     dprintln!("casd: commit failed: {e}");
                 }
-                // Idle: nothing waiting to commit, so compact one segment if one is worth it.
-                if self.pool.next_deadline().is_none() {
-                    match self.pool.clean(1) {
-                        Ok((0, _)) => {}
+                // Idle: nothing waiting to commit and no client request for a while, so
+                // compact a little (CLEAN_BUDGET) of the segment most worth it. Every
+                // request waits for a pass (one thread): unbounded passes of 1-1.5 s, tick
+                // after tick while cameras recorded, held a segment write 20 s on piper.
+                let quiet = now_ms().saturating_sub(LAST_CLIENT_MS.load(core::sync::atomic::Ordering::Relaxed)) >= CLEAN_QUIET_MS;
+                if quiet && self.pool.next_deadline().is_none() {
+                    match self.pool.clean_budget(1, CLEAN_BUDGET) {
+                        Ok((_, 0)) => {}
                         Ok((n, bytes)) => {
                             if let Err(e) = self.pool.commit(prism_casfs::Trigger::Explicit) {
                                 dprintln!("casd: commit after cleaning failed: {e}");
-                            } else {
+                            } else if n > 0 {
                                 dprintln!("casd: cleaner emptied {n} segment(s), moved {} KiB", bytes >> 10);
                             }
                         }
@@ -1499,6 +1503,13 @@ impl Server<'_> {
 /// other requests from work.
 static WORK: spin::Mutex<([(u64, u64, u64); 64], u64, u64)> = spin::Mutex::new(([(0, 0, 0); 64], 0, 0));
 
+/// The cleaner's work per idle tick (bytes moved), and how long clients must have been
+/// quiet before it runs at all (ms).
+const CLEAN_BUDGET: u64 = 2 << 20;
+const CLEAN_QUIET_MS: u64 = 2000;
+/// When casd last served a request other than its own tick (ms, `now_ms`).
+static LAST_CLIENT_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn work_done(label: u64, us: u64) {
     let now = prism_rt::sys::uptime_us();
     let mut w = WORK.lock();
@@ -1549,6 +1560,9 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
         });
         pool.set_time(now_ms());
         let label = req.label;
+        if label != s::TICK {
+            LAST_CLIENT_MS.store(now_ms(), core::sync::atomic::Ordering::Relaxed);
+        }
         pool.phases = Default::default();
         *pool.io_meta.borrow_mut() = Default::default();
         *pool.io_data.borrow_mut() = Default::default();
