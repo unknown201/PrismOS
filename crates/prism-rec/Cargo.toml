@@ -1,0 +1,8 @@
+[package]
+name = "prism-rec"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Camera recording without FFmpeg: RTP video payloads to MP4 segments"
+
+[dependencies]
