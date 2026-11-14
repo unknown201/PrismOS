@@ -271,7 +271,10 @@ def main():
                 cases = [('run isolation-beat', b'python-probe: isolation beat started'),
                          ('run isolation-load', b'python-probe: isolation load up'),
                          ('run python-probe -S -B /isolation.py outsider', b'python-probe: isolation outsider OK'),
-                         ('run isolation-hog', b'python-probe: isolation hog stopped at'),
+                         # Its instance runs out of its principal's budget, not the node's
+                         # (linuxd then faults the program, as Linux's OOM killer would end it).
+                         ('run isolation-hog', b'linuxd: out of memory populating'),
+                         ('stop isolation-hog', b'isolation-hog: stopping'),
                          ('stop isolation-load', b'isolation-load: stopping'),
                          ('ps', b'python-probe: isolation beat OK')]
             elif options.stress:
