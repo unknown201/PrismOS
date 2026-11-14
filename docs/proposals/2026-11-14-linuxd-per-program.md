@@ -117,7 +117,7 @@ other mode where both exist.
 | **S4.1** | Kernel: foreign processes die with their creator (destroy and last thread). Kernel test: destroy a supervisor, its foreign children's threads are gone and their frames refunded | New kernel case; regression |
 | **S4.2** | procd spawns an instance per Linux program (grants of Section 2, pool, EXEC to the instance), tracks the instance; `ps` asks each instance's `LIST`; `kill` destroys it. A `linux-shared` service word keeps a program on the node-wide linuxd for A/B runs | Regression, stress and bench-io in both modes on one build |
 | **S4.3** | Migration through instances (EXPORT from the instance, IMPORT into a fresh one) | The two-node move case |
-| **S4.4** | **Gate: store file locks work across instances first** (4.8). The node-wide linuxd leaves `init`; `act_as`, `caps_for`, DERIVE on store and fabric, the principal keys of shm/unix/procfs and the `linux-shared` word are deleted | Regression, stress, bench-io |
+| **S4.4** | **Gate: store file locks and shared store-file mappings work across instances first** (4.8, 4.9.2). The node-wide linuxd leaves `init`; `act_as`, `caps_for`, DERIVE on store and fabric, the principal keys of shm/unix/procfs and the `linux-shared` word are deleted | Regression, stress, bench-io |
 | **S4.5** | Roadmap 4g acceptance: two Linux workloads of different principals cannot signal each other or see each other's pids; one over its memory budget fails alone; killing one instance leaves the other serving | New QEMU cases |
 
 Not in S4: the full pass's deletion (after S2), the cross-program image cache, dual-homed
@@ -197,6 +197,42 @@ the coordinator when S4.2 lands (two stages before S4.4); or (b) linuxd refuses,
 honest error (`EAGAIN` on the lock, logged with both programs), a lock on a store file
 that another instance has open with locks held. A QEMU case covers it: two programs, one
 SQLite file, concurrent writers, `PRAGMA integrity_check` clean.
+
+**4.9 Second review (bring-up thread's PC session).**
+
+1. *Memory budget.* An instance and every frame it maps come from the principal's pool,
+   so Frigate's working set (image cache ~780 MiB, `/tmp/cache` 1 GiB, `/dev/shm` 2 GiB,
+   copy-on-write workers, slabs: 6-7 GiB on VM 135) must fit its limit, or start-up fails
+   with ENOMEM. S4.2 gives Frigate's principal an explicit limit (authd `LIMITS`, the
+   manifest's memory plus the mounts' sizes plus 1 GiB) and the `frigate-live-check` case
+   asserts the limit is not hit. The rootfs archive frame (1.8 GB for Frigate) stays
+   charged where it is made, to procd's (the machine's) pool: it is read-only, mapped by
+   the instance, and is the node's copy of a package, not the program's working memory.
+   The image cache (5.3) then counts against the program (point 8).
+2. *Store-file mmap coherence.* MAP_SHARED of a store file is per linuxd: two programs
+   mapping SQLite's `-shm` would get two page sets. This is now part of the 4.8 gate: S4.4
+   needs either shared store-file frames across instances (casd hands out one frame set
+   per node) or a refusal (`EBUSY`, logged) of a shared writable mapping of a store file
+   another instance maps. The two-program SQLite case in 4.8 runs in WAL mode.
+3. *Control path.* In an instance, ARG0 is the control endpoint only (EXEC, LIST, EXPORT,
+   EXPORT_END, IMPORT, NETWORKS) with its own thread. Linux processes get a separate
+   fallback syscall endpoint as their supervisor, plus the per-CPU endpoints once busy. A
+   program with every serve thread in a call still answers `ps`, `stop` and moves.
+4. *casd fairness.* Two store workers per instance means up to 2N calls queued at
+   single-threaded casd. S4.5 measures a quiet program's store latency (stat, small read)
+   beside a busy Frigate (bench_io `meta` and `enoent` cases in the quiet program).
+5. *Instance end and the graveyard.* The instance ends only when the table is empty and
+   the graveyard is empty (`state::end_instance_if_done`, called after `bury_the_dead`).
+   Every task's own teardown (unmaps, process destroyed, child ends delivered) is done by
+   linuxd first, in today's order. The kernel's creator rule only ever destroys processes
+   when the instance is killed from outside, and then the whole program goes at once.
+6. *Partly attached instances.* framepipe (200 ms bounds) also runs on an instance with
+   only the fallback endpoint and on one with per-CPU endpoints, on 2 CPUs.
+7. *Size limits and statfs* of memory mounts and `/dev/shm` move with the namespaces. In
+   an instance they are the instance's; nothing in `shm.rs` or `sys.rs` changes before
+   S4.4 (one principal per instance), and the S4.4 diff comes to the bring-up thread first.
+8. *Image cache in the budget.* See point 1. `/proc/meminfo`'s image-cache line is the
+   program's.
 
 ## 5. Numbers to take
 
