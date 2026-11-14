@@ -41,6 +41,8 @@ static mut STATS: [[(u64, u64, u64); 4]; 3] = [[(0, 0, 0); 4]; 3];
 static VEC_STATS: (core::sync::atomic::AtomicU64, core::sync::atomic::AtomicU64) = (core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0));
 /// Requests of one WRITE_VEC on the queue at once (each takes three descriptors).
 const VEC_SLOTS: usize = 21;
+/// Depth probes made (each reads other places).
+static PROBES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 static mut STATS_SINCE: u64 = 0;
 
 fn note(kind: usize, bytes: usize, us: u64) {
@@ -251,6 +253,74 @@ impl Disk {
         }
     }
 
+    /// What several requests in flight buy on this device: 1 MiB reads of the data
+    /// partition, 8 one at a time and 8 others all at once, twice with the roles swapped
+    /// (fresh places each time, so a host cache helps neither side). Reads only.
+    fn probe_depth(&mut self) {
+        if self.staged.is_some() || self.data_sectors < 64 * 2048 {
+            return;
+        }
+        let Some(buf) = DmaBuf::new(8 * 256) else { return };
+        let spread = self.data_sectors / 2048 / 40;
+        let start = self.data_start;
+        // Each probe reads other places than the one before (a host cache helps neither).
+        let shift = PROBES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) * 32;
+        let place = move |k: u64| start + (((k + shift) % 40) * spread + 7) * 2048;
+        let mut serial_us = 0u64;
+        let mut parallel_us = 0u64;
+        for round in 0..2u64 {
+            for mode in 0..2u64 {
+                let first = (round * 2 + mode) * 8;
+                let reads: alloc::vec::Vec<u64> = (0..8).map(|i| place(first + i)).collect();
+                let t0 = prism_rt::sys::uptime_us();
+                let ok = if (mode + round) % 2 == 0 {
+                    reads.iter().all(|&lba| self.read_many(&buf, &[lba]).is_ok())
+                } else {
+                    self.read_many(&buf, &reads).is_ok()
+                };
+                let took = prism_rt::sys::uptime_us() - t0;
+                if !ok {
+                    dprintln!("blkd: depth probe failed");
+                    return;
+                }
+                if (mode + round) % 2 == 0 { serial_us += took } else { parallel_us += took }
+            }
+        }
+        dprintln!("blkd: depth probe: 16 reads of 1 MiB one at a time {} ms, 16 others 8 at once {} ms", serial_us / 1000, parallel_us / 1000);
+    }
+
+    /// 1 MiB reads at `lbas` into `buf` (one MiB each, in order), all on the queue at once.
+    fn read_many(&mut self, buf: &DmaBuf, lbas: &[u64]) -> Result<(), String> {
+        let q = self.q.as_mut().ok_or("no target disk")?;
+        let t = self.t.as_ref().ok_or("no target disk")?;
+        let slots = self.slots.as_ref().ok_or("no request slots")?;
+        let area = slots.as_slice();
+        let mut pending: alloc::vec::Vec<u16> = alloc::vec::Vec::new();
+        for (i, &lba) in lbas.iter().enumerate() {
+            let h = &mut area[i * 32..i * 32 + 32];
+            h[0..4].copy_from_slice(&REQ_IN.to_le_bytes());
+            h[4..8].fill(0);
+            h[8..16].copy_from_slice(&lba.to_le_bytes());
+            h[16] = 0xFF;
+            let base = slots.pa + (i * 32) as u64;
+            let chain = [
+                Buf { pa: base, len: 16, device_writes: false },
+                Buf { pa: buf.pa + (i as u64) * (1 << 20), len: 1 << 20, device_writes: true },
+                Buf { pa: base + 16, len: 1, device_writes: true },
+            ];
+            pending.push(q.submit(&chain).ok_or("queue full")?);
+        }
+        q.kick();
+        while !pending.is_empty() {
+            let _ = ipc::wait(self.ntf);
+            let _ = prism_rt::sys::syscall1(prism_abi::Syscall::IrqAck, t.irq_cap as u64);
+            while let Some((h, _)) = q.pop_used() {
+                pending.retain(|&p| p != h);
+            }
+        }
+        Ok(())
+    }
+
     /// Waits until the device has everything written so far on stable storage.
     fn flush(&mut self) -> Result<(), String> {
         if self.staged.is_some() { return Ok(()); }
@@ -423,6 +493,7 @@ fn main(_arg: u64) {
         data_sectors: 0,
     };
     disk.scan();
+    disk.probe_depth();
     serve(&mut disk, slots::ARG0);
 }
 
@@ -611,6 +682,11 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
             }
         };
         report_stats();
+        // The depth probe once more with the store busy (about 8 minutes after start).
+        if PROBES.load(core::sync::atomic::Ordering::Relaxed) == 1 && prism_rt::sys::uptime_us() > 480_000_000 {
+            // The reply is built in the IPC buffer already: kept across the probe's waits.
+            ipc::keep_message(|| disk.probe_depth());
+        }
         msg = reply.reply_recv(ep).expect("reply_recv");
     }
 }
