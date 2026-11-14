@@ -11,6 +11,14 @@
  *            gap over 300 ms. linuxd held a process's lock across store calls, so the
  *            reader's wake-up waited for the whole store call (a Reolink's ffmpeg in a
  *            segment write did not read its camera).
+ * storerace  What becomes possible once a store call runs with the process unlocked, each
+ *            checked byte for byte: two threads appending (O_APPEND), two threads writing
+ *            through one descriptor (positions move once per call), a sibling closing the
+ *            descriptor mid-write and opening another file in its number, a fork and a
+ *            process exiting during a write.
+ * sigwrite   A signal to a thread in a long store write must run its handler (and the
+ *            write return its full count). Fails on today's linuxd, with or without the
+ *            store calls unlocked: the signal is queued and never delivered.
  */
 #define _GNU_SOURCE
 #include <errno.h>
@@ -172,6 +180,186 @@ static int slowstore(int seconds) {
     return ok ? 0 : 1;
 }
 
+/* ---- storerace ------------------------------------------------------------------------- */
+
+#define BLK 4096
+static int race_fd;
+static int bad;
+
+static void fail(const char *what) {
+    printf("stress-linux: storerace FAILED: %s\n", what);
+    bad = 1;
+}
+
+static void *appender(void *arg) {
+    long id = (long)arg;
+    char b[BLK];
+    for (int i = 0; i < 100; i++) {
+        memset(b, 'a' + id * 10 + i % 10, BLK);
+        if (write(race_fd, b, BLK) != BLK)
+            fail("short append");
+    }
+    return 0;
+}
+
+/* Every block whole (one byte value throughout); `want` blocks in all. */
+static void check_blocks(const char *path, long want, const char *what) {
+    int fd = open(path, O_RDONLY);
+    char b[BLK];
+    long n = 0;
+    ssize_t k;
+    while ((k = read(fd, b, BLK)) == BLK) {
+        for (int i = 1; i < BLK; i++)
+            if (b[i] != b[0]) {
+                char m[160];
+                snprintf(m, sizeof m, "%s: block %ld torn at byte %d", what, n, i);
+                fail(m);
+                close(fd);
+                return;
+            }
+        n++;
+    }
+    close(fd);
+    if (k != 0 || n != want) {
+        char m[160];
+        snprintf(m, sizeof m, "%s: %ld whole blocks and %zd bytes over, want %ld", what, n, k, want);
+        fail(m);
+    }
+}
+
+static volatile int got_signal;
+static void on_usr1(int s) { (void)s; got_signal++; }
+
+static size_t big_len = 32 << 20;
+static char *big;
+static ssize_t big_result;
+
+static void *big_writer(void *arg) {
+    (void)arg;
+    big_result = write(race_fd, big, big_len);
+    return 0;
+}
+
+static int storerace(int seconds) {
+    (void)seconds;
+    pthread_t a, b;
+    big = malloc(big_len);
+    memset(big, 'B', big_len);
+
+    /* Two threads appending. */
+    race_fd = open("/data/append", O_WRONLY | O_CREAT | O_TRUNC | O_APPEND, 0600);
+    pthread_create(&a, 0, appender, (void *)0);
+    pthread_create(&b, 0, appender, (void *)1);
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    close(race_fd);
+    check_blocks("/data/append", 200, "append2");
+
+    /* Two threads through one descriptor. */
+    race_fd = open("/data/shared", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    pthread_create(&a, 0, appender, (void *)2);
+    pthread_create(&b, 0, appender, (void *)3);
+    pthread_join(a, 0);
+    pthread_join(b, 0);
+    close(race_fd);
+    check_blocks("/data/shared", 200, "sharedfd");
+
+    /* Closed mid-write, the number taken by another file. */
+    race_fd = open("/data/closing", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    int old = race_fd;
+    pthread_create(&a, 0, big_writer, 0);
+    usleep(50 * 1000);
+    close(old);
+    int other = open("/data/other", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (write(other, "other", 5) != 5)
+        fail("closewhile: write to the other file");
+    pthread_join(a, 0);
+    if (big_result != (ssize_t)big_len && big_result != -1)
+        fail("closewhile: the in-flight write returned a short count");
+    char o[16] = {0};
+    if (lseek(other, 0, SEEK_SET) != 0 || read(other, o, sizeof o) != 5 || memcmp(o, "other", 5) != 0)
+        fail("closewhile: the file that took the number was disturbed");
+    off_t at = lseek(other, 0, SEEK_CUR);
+    if (at != 5)
+        fail("closewhile: the new descriptor's position moved");
+    close(other);
+
+    /* A fork during a write. */
+    race_fd = open("/data/forking", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    pthread_create(&a, 0, big_writer, 0);
+    usleep(20 * 1000);
+    pid_t c = fork();
+    if (c == 0) {
+        _exit(lseek(race_fd, 0, SEEK_CUR) < 0 ? 3 : 0);
+    }
+    int st = 0;
+    waitpid(c, &st, 0);
+    pthread_join(a, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 0)
+        fail("forkwhile: the child's descriptor");
+    if (big_result != (ssize_t)big_len)
+        fail("forkwhile: short write");
+    if (lseek(race_fd, 0, SEEK_CUR) != (off_t)big_len)
+        fail("forkwhile: position after the write");
+    close(race_fd);
+
+    /* A process exiting while one of its threads writes. */
+    c = fork();
+    if (c == 0) {
+        race_fd = open("/data/exiting", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+        pthread_create(&a, 0, big_writer, 0);
+        usleep(20 * 1000);
+        _exit(7);
+    }
+    waitpid(c, &st, 0);
+    if (!WIFEXITED(st) || WEXITSTATUS(st) != 7)
+        fail("exitwhile: the child's exit status");
+    int probe = open("/data/after", O_RDWR | O_CREAT | O_TRUNC, 0600);
+    if (probe < 0 || write(probe, "ok", 2) != 2)
+        fail("exitwhile: the store after the exit");
+    close(probe);
+
+    const char *names[] = {"append", "shared", "closing", "other", "forking", "signalled", "exiting", "after"};
+    for (unsigned i = 0; i < sizeof names / sizeof *names; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/data/%s", names[i]);
+        unlink(path);
+    }
+    if (!bad)
+        printf("stress-linux: storerace OK (append2, sharedfd, closewhile, forkwhile, sigwhile, exitwhile)\n");
+    return bad;
+}
+
+static int sigwrite(int seconds) {
+    (void)seconds;
+    pthread_t a;
+    big = malloc(big_len);
+    memset(big, 'B', big_len);
+    /* A signal to the writing thread. */
+    signal(SIGUSR1, on_usr1);
+    race_fd = open("/data/signalled", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    pthread_create(&a, 0, big_writer, 0);
+    usleep(20 * 1000);
+    int krc = pthread_kill(a, SIGUSR1);
+    if (krc) {
+        char m[96];
+        snprintf(m, sizeof m, "sigwrite: pthread_kill answered %d", krc);
+        fail(m);
+    }
+    pthread_join(a, 0);
+    if (big_result != (ssize_t)big_len)
+        fail("sigwrite: the write did not return its full count");
+    usleep(100 * 1000);
+    if (!got_signal)
+        fail("sigwrite: the handler never ran");
+    close(race_fd);
+
+    unlink("/data/signalled");
+    if (!bad)
+        printf("stress-linux: sigwrite OK (a signal to a thread in a long store write ran its handler; the write returned its full count)\n");
+    return bad;
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, 0, _IONBF, 0);
     const char *c = argc > 1 ? argv[1] : "busy";
@@ -180,6 +368,10 @@ int main(int argc, char **argv) {
         return busy(seconds);
     if (!strcmp(c, "slowstore"))
         return slowstore(seconds);
+    if (!strcmp(c, "storerace"))
+        return storerace(seconds);
+    if (!strcmp(c, "sigwrite"))
+        return sigwrite(seconds);
     printf("stress-linux: unknown case %s\n", c);
     return 2;
 }
