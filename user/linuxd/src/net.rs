@@ -42,11 +42,13 @@ static MY_IP: AtomicU32 = AtomicU32::new(0);
 static OUTBOUND: AtomicU32 = AtomicU32::new(0);
 
 /// A frame for bulk socket transfers (TCP_RECV_FRAME, TCP_SEND_FRAME, sendfile), mapped
-/// here and kept: one request per read instead of one per `net::MAX_BYTES`.
-const BULK_BYTES: usize = 256 << 10;
-/// Kept frames: a serve thread takes the first one free. With one, every camera stream
-/// read at the same time as another allocated, mapped and unmapped a frame of its own.
-const BULK_FRAMES: usize = 8;
+/// here and kept: one request per read instead of one per `net::MAX_BYTES`. 64 KiB: netd
+/// maps the whole frame for each request, and a camera stream brings far less per fetch.
+const BULK_BYTES: usize = 64 << 10;
+/// Kept frames: a thread takes the first one free. More than linuxd has threads that make
+/// socket calls (its serve threads and the event thread): a caller that finds none free
+/// allocates, maps, unmaps and frees a frame of its own (counted in FETCHES[3]).
+const BULK_FRAMES: usize = 16;
 static BULK: [spin::Mutex<Option<(CapSlot, u64)>>; BULK_FRAMES] = [const { spin::Mutex::new(None) }; BULK_FRAMES];
 
 /// Runs `f` with a bulk frame (its cap and bytes); with a frame of its own while other
@@ -62,6 +64,7 @@ fn with_bulk<T>(f: impl FnOnce(CapSlot, &mut [u8]) -> Result<T, i64>) -> Result<
         let (frame, va) = g.unwrap();
         return f(frame, unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BULK_BYTES) });
     }
+    FETCHES[3].fetch_add(1, Ordering::Relaxed);
     let (frame, va) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
     let r = f(frame, unsafe { core::slice::from_raw_parts_mut(va as *mut u8, BULK_BYTES) });
     let _ = mem::unmap_from(0, va, pages);
@@ -122,7 +125,7 @@ fn release_handle(ep: CapSlot, h: u64) -> (bool, usize) {
         }
         None => true,
     };
-    let unread = if last { RX_AHEAD.lock().remove(&(ep, h)).map_or(0, |q| q.len()) } else { 0 };
+    let unread = if last { RX_AHEAD.lock().remove(&(ep, h)).map_or(0, |q| q.lock().len()) } else { 0 };
     (last, unread)
 }
 
@@ -135,10 +138,19 @@ fn release_handle(ep: CapSlot, h: u64) -> (bool, usize) {
 /// netd's CPU and back, which is where a node's CPUs went with a few cameras streaming.
 /// Never more than one `fetch` (BULK_BYTES) is held, so a program that does not read
 /// still fills netd's buffer and closes the sender's window.
-static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), alloc::collections::VecDeque<u8>>> = spin::Mutex::new(BTreeMap::new());
-/// Fetches from netd, the bytes they brought, and reads served from the read-ahead buffer
-/// (diagnostics: bytes per round trip; printed in linuxd's 30 s summary).
-pub static FETCHES: [core::sync::atomic::AtomicU64; 3] = [const { core::sync::atomic::AtomicU64::new(0) }; 3];
+/// Each connection's buffer has its own lock and is allocated once, at the fetch size: the
+/// map's lock is held only to find it, so readers of different streams do not wait for
+/// each other's copies, and a busy stream does not go through linuxd's heap.
+static RX_AHEAD: spin::Mutex<BTreeMap<(CapSlot, u64), Ahead>> = spin::Mutex::new(BTreeMap::new());
+type Ahead = alloc::sync::Arc<spin::Mutex<alloc::collections::VecDeque<u8>>>;
+/// Fetches from netd, the bytes they brought, reads served from the read-ahead buffer, and
+/// fetches that found every kept bulk frame busy (diagnostics; linuxd's 30 s summary).
+pub static FETCHES: [core::sync::atomic::AtomicU64; 4] = [const { core::sync::atomic::AtomicU64::new(0) }; 4];
+
+/// The read-ahead buffer of a connection, if it has one.
+fn ahead_of(ep: CapSlot, h: u64) -> Option<Ahead> {
+    RX_AHEAD.lock().get(&(ep, h)).cloned()
+}
 
 /// Take everything netd holds for connection `h` (up to BULK_BYTES) in one call: the
 /// first `len` bytes go to the program's buffer at `buf` when `to` names one, the rest is
@@ -165,7 +177,10 @@ fn fetch(ep: CapSlot, h: u64, to: Option<(&mut Task, u64, u64)>) -> Result<(usiz
             }
         }
         if give < n {
-            RX_AHEAD.lock().entry((ep, h)).or_default().extend(&b[give..n]);
+            let q = ahead_of(ep, h).unwrap_or_else(|| {
+                RX_AHEAD.lock().entry((ep, h)).or_insert_with(|| alloc::sync::Arc::new(spin::Mutex::new(alloc::collections::VecDeque::with_capacity(BULK_BYTES)))).clone()
+            });
+            q.lock().extend(&b[give..n]);
         }
         match failed {
             Some(e) => Err(e),
@@ -186,20 +201,20 @@ pub fn has_read_ahead(t: &Task) -> bool {
 /// leave bytes there: a new RTSP session then began with the old one's ("Invalid data
 /// found when processing input" from Frigate's ffmpeg on every reconnect).
 fn fresh_connection(ep: CapSlot, h: u64) {
-    if RX_AHEAD.lock().remove(&(ep, h)).is_some_and(|q| !q.is_empty()) {
+    if RX_AHEAD.lock().remove(&(ep, h)).is_some_and(|q| !q.lock().is_empty()) {
         prism_rt::dprintln!("linuxd: stale read-ahead dropped for a new connection (handle {h})");
     }
     HANDLE_REFS.lock().remove(&(ep, h));
 }
 
 fn ahead_len(ep: CapSlot, h: u64) -> usize {
-    RX_AHEAD.lock().get(&(ep, h)).map_or(0, |q| q.len())
+    ahead_of(ep, h).map_or(0, |q| q.lock().len())
 }
 
 /// Serve `len` bytes from the read-ahead buffer: the bytes copied, 0 when it is empty.
 fn take_ahead(t: &mut Task, ep: CapSlot, h: u64, buf: u64, len: u64) -> Result<usize, i64> {
-    let mut m = RX_AHEAD.lock();
-    let Some(q) = m.get_mut(&(ep, h)) else { return Ok(0) };
+    let Some(q) = ahead_of(ep, h) else { return Ok(0) };
+    let mut q = q.lock();
     let n = q.len().min(len as usize);
     if n == 0 {
         return Ok(0);

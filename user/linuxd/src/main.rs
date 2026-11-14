@@ -1626,8 +1626,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let lat: Vec<u64> = wake::WAKE_LATENCY.iter().map(|c| c.swap(0, Ordering::Relaxed) / 1000).collect();
             dprintln!("linuxd: wake-up latency in 30 s: run by the waker up to {} ms, from a busy task's mailbox up to {} ms, through the event thread up to {} ms; deadlines late up to {} ms", lat[0], lat[1], lat[2], lat[3]);
             let f: Vec<u64> = net::FETCHES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: socket reads in 30 s: {} fetches from netd ({} KiB, {} bytes avg), {} reads served from read-ahead",
-                f[0], f[1] >> 10, if f[0] > 0 { f[1] / f[0] } else { 0 }, f[2]);
+            dprintln!("linuxd: socket reads in 30 s: {} fetches from netd ({} KiB, {} bytes avg), {} reads served from read-ahead, {} with a frame of their own",
+                f[0], f[1] >> 10, if f[0] > 0 { f[1] / f[0] } else { 0 }, f[2], f[3]);
             let who = core::mem::take(&mut *FULL_PASS_WHO.lock());
             if !who.is_empty() {
                 dprintln!("linuxd: woken only by a full pass: {}", who.join("; "));
