@@ -32,7 +32,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL = int(os.environ.get('BENCH_SERIAL', 14755))
+SERIAL = int(os.environ.get('BENCH_SERIAL', 14855))
 HTTP_PORT = 18080
 STREAM_PORT = 15998
 DEFAULT_CASES = 'sys;sockread 15998 16;pipe 400;decode porch_sub.mkv 0 4;detect porch_sub.mkv 5 4;detect doorbell_sub.mkv 5 4;infer 40;cameras 5 5 20'
