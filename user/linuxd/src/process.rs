@@ -719,8 +719,11 @@ fn exec_with(t: &mut Task, ti: usize, regs: &mut Regs, path: String, argv: Vec<S
     // The smaller of linuxd's budget and the machine's free frames: the budget can show
     // room the machine no longer has (soak 90: 65,706 pages in the budget, the copy failed
     // at 36,164).
-    let budget = prism_rt::mem::pool_remaining().unwrap_or(u64::MAX);
-    let free = budget.min(prism_rt::sys::mem_stats().0);
+    let free_now = || prism_rt::mem::pool_remaining().unwrap_or(u64::MAX).min(prism_rt::sys::mem_stats().0);
+    let mut free = free_now();
+    if free < need + EXEC_SPARE_PAGES && crate::vfs::drop_unused_images() > 0 {
+        free = free_now();
+    }
     if free < need + EXEC_SPARE_PAGES {
         dprintln!("linuxd: {}: execve {path}: {need} pages needed, {free} free: ENOMEM", t.name);
         return Err(ENOMEM);

@@ -51,23 +51,64 @@ struct RootfsFile { path: String, mode: u32, data: Arc<Bytes> }
 type RootfsCache = Option<([u8; 32], Vec<RootfsFile>)>;
 static ROOTFS_CACHE: spin::Mutex<RootfsCache> = spin::Mutex::new(None);
 
+/// Program images and libraries as frames, one copy per content for all of linuxd
+/// (docs/proposals/2026-11-13-linuxd-waiting-core.md 5.3): each entry holds the file's
+/// bytes (so the key, their address, cannot be reused by other content) and the frames
+/// processes map privately (text and read-only data shared, writable data copied on
+/// first write). Every process of a program used to fill its own copy at each exec: about
+/// 150 MB for each of Frigate's ffmpegs. A process reaches an entry only through a file of
+/// its own file system holding those very bytes: the cache gives nothing it could not read.
+static IMAGES: spin::Mutex<Vec<(Arc<Bytes>, Arc<crate::mm::SharedFrame>)>> = spin::Mutex::new(Vec::new());
+
+fn cached_image(data: &Arc<Bytes>) -> Option<Arc<crate::mm::SharedFrame>> {
+    IMAGES.lock().iter().find(|(d, _)| Arc::ptr_eq(d, data)).map(|(_, f)| f.clone())
+}
+
+/// Drop the images no process maps and nothing holds right now (memory is short).
+/// Returns the pages given back.
+pub fn drop_unused_images() -> u64 {
+    let mut freed = 0;
+    IMAGES.lock().retain(|(_, f)| {
+        let used = f.mapped() || Arc::strong_count(f) > 1;
+        if !used {
+            freed += f.len / 4096;
+        }
+        used
+    });
+    freed
+}
+
+/// Cached images: (entries, pages), for the 30 s summary.
+pub fn image_cache() -> (usize, u64) {
+    let i = IMAGES.lock();
+    (i.len(), i.iter().map(|(_, f)| f.len / 4096).sum())
+}
+
 impl Node {
     fn new(kind: Kind, mode: u32) -> Node {
         Node { kind, mode, data: Arc::new(Vec::new().into()), readonly_mapping: None, children: Vec::new() }
     }
 
     pub fn writable(&mut self) -> Result<(), i64> {
-        if self.readonly_mapping.as_ref().is_some_and(|frame| frame.mapped()) { return Err(EBUSY); }
-        self.readonly_mapping = None;
+        if cached_image(&self.data).is_some_and(|frame| frame.mapped()) { return Err(EBUSY); }
         Ok(())
     }
 
+    /// The file's bytes as frames to map (an executable's segments, a library ld.so maps):
+    /// one copy per content for every process of every program (`IMAGES`).
     pub fn read_mapping(&mut self) -> Result<Arc<crate::mm::SharedFrame>, i64> {
-        if let Some(frame) = &self.readonly_mapping { return Ok(frame.clone()); }
         if self.data.is_empty() { return Err(EINVAL); }
-        let frame = Arc::new(crate::mm::SharedFrame::new(self.data.len() as u64)?);
+        if let Some(frame) = cached_image(&self.data) { return Ok(frame); }
+        let len = self.data.len() as u64;
+        let frame = match crate::mm::SharedFrame::new(len) {
+            Ok(f) => f,
+            // Images no process maps any more give their frames back first.
+            Err(_) if drop_unused_images() > 0 => crate::mm::SharedFrame::new(len)?,
+            Err(e) => return Err(e),
+        };
+        let frame = Arc::new(frame);
         frame.write(0, &self.data);
-        self.readonly_mapping = Some(frame.clone());
+        IMAGES.lock().push((self.data.clone(), frame.clone()));
         Ok(frame)
     }
 

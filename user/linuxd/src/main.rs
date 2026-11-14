@@ -1835,6 +1835,8 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                 (v > 0).then(|| alloc::format!("{n} {v}"))
             }).collect();
             dprintln!("linuxd: memory calls in 30 s: {} maps, {} unmaps, {} lazy unmaps, {} protects; mm by site: {}", c[0], c[1], c[2], c[3], sites.join(", "));
+            let (images, image_pages) = vfs::image_cache();
+            dprintln!("linuxd: program images: {images} cached, {} MiB", image_pages / 256);
             let slabs = prism_rt::mem::heap::small_slabs();
             dprintln!("linuxd: small heap blocks: 64 KiB slabs by size 16..4096: {:?} ({} KiB kept)", slabs, slabs.iter().sum::<usize>() * 64);
             let fb: Vec<u64> = sys::FUTEX_BOUNCED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
