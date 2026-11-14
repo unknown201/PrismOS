@@ -163,7 +163,7 @@ fn fuses_views_and_places() {
     // is copied into it.
     assert_eq!(
         kernels(&p),
-        [Kernel::ToImage, Kernel::Conv, Kernel::Conv, Kernel::Pool, Kernel::Gather, Kernel::Binary, Kernel::ToPlain, Kernel::Softmax, Kernel::Binary],
+        [Kernel::ToImage, Kernel::Conv4, Kernel::Conv4, Kernel::Pool, Kernel::Gather, Kernel::Binary, Kernel::ToPlain, Kernel::Softmax, Kernel::Binary],
         "the one Gather packs `y` (a run of the Concat's channels) for the Add"
     );
     let value = |name: &str| p.values.iter().rfind(|v| v.name == name).unwrap();
@@ -212,7 +212,7 @@ fn byte_frames() {
     let p = plan::plan_for(&onnx::parse(&bytes).unwrap(), plan::Input::Bytes { scale: 0.5 }).unwrap();
     // The frame is read from the start of the shared region and scaled into an image the
     // first convolution reads directly.
-    assert_eq!(kernels(&p)[..2], [Kernel::ImageU8, Kernel::Conv]);
+    assert_eq!(kernels(&p)[..2], [Kernel::ImageU8, Kernel::Conv4]);
     assert_eq!(p.steps[0].args[1], Arg::At(Loc::Io(0)));
     assert_eq!(p.steps[0].args[3], Arg::Imm(0.5f32.to_bits() as u64));
     assert_eq!(p.input_bytes, 3 * 6 * 10);

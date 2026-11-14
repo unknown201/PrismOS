@@ -243,7 +243,8 @@ post-processing reads. About 3.3 billion multiply-adds per frame.
   it, uploads constants, maps the input/output frame into the GPU, runs the launch list
   and reports milliseconds per inference (on the card, and as the caller sees it) and the
   difference from the reference. This is the hardware check.
-- gpud: a launch list batch is 512 launches (was 256), so a frame is one submission.
+- gpud: a launch list batch is 512 launches (was 256), so a frame is one submission; an
+  entry may say the next launch need not wait for it, and that it invalidates no caches.
 
 ### Measured on the RTX 2060 (2026-11-14, VM 126: 2 vCPUs, 4 GiB)
 
@@ -260,16 +261,34 @@ reference: largest difference 0.0006 of a range of 334.7 (1.69e-6): PASS
 | ONNX Runtime, CPU, 8 fast cores (local VM, after e82381e) | 18 ms |
 | ONNX Runtime, CPU, VM 135 (Xeon X5650) | 72 ms quiet, up to 450 ms under load |
 
-The output is right on the first run on the card, and the time does not depend on what
-the CPUs are doing. It is not yet the single-digit figure the proposal expected. The same
-launches take about 2 ms of GPU time on the development PC's RTX 5090, and 20.5 ms / 260
-is 79 µs per launch here, close to the LLM's 70 µs per launch (334 launches in a 23 ms
-token), while `gpu run` reports about 620 µs for one trivial launch submitted alone. The
-working explanation, not yet proven by a profile on the card, is that the frame is
-dominated by a fixed cost per launch (each one is followed by `WAIT_FOR_IDLE` and
-invalidates the caches in its QMD) and not by arithmetic. Next: a per-launch profile on
-the card, then launches with no dependency on each other submitted without the wait
-between them, `Add` fused into the convolution, and the kernels' throughput after that.
+The output was right on the first run on the card, and the time does not depend on what
+the CPUs are doing. That first figure was with one output position per convolution thread.
+
+**Where the time went (`detect profile`, same day).** Not in launching: the cheapest launch
+takes 3 µs, so 260 launches are under 1 ms, and launch by launch the frame is 19.2 ms of
+which 18.7 ms is the 186 convolutions. (The first reading of the 20.5 ms, a fixed cost
+per launch, was wrong; the profile was built to check it.) The 2060 is busy throughout,
+where the development PC's card had idle cores: a thread that sums 36 products for one
+output position is mostly setup, and every position loads every weight again.
+
+`conv4` computes four adjacent positions of a row per thread and loads each weight once
+for the four. Per frame on the card, all against the reference at 5e-6 or better:
+
+| Convolution threads | Waiting after every launch | No waits, caches kept |
+|---|---|---|
+| 1 position, split down to 32 products (the first build) | 20.5 ms | 17.8 ms |
+| 1 position, never split | 15.0 ms | 10.7 ms |
+| **4 positions, split down to 32 products (now the default)** | **10.1 ms** | **7.9 ms** |
+| 4 positions, split down to 128 products | 15.3 ms | 10.4 ms |
+| 4 positions, never split | 28.8 ms | 12.3 ms |
+
+So the native detector is at 10.1 ms a frame on the RTX 2060, against 18 ms for ONNX
+Runtime on eight fast cores and 72 to 450 ms on VM 135's CPU. Submitting the list without
+`WAIT_FOR_IDLE` between launches gave correct results in every run (the card ran them in
+order) and 7.9 ms, but nothing yet says the order is guaranteed, so lists keep the waits
+except between launches the planner knows are independent (12 of 260 here). Still open:
+more positions or output channels per thread, a finer split, `Add` fused into the
+convolution, and whether the order without waits can be relied on.
 
 ### How Frigate reaches it (designed, not built)
 

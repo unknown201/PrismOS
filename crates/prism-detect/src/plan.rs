@@ -212,13 +212,14 @@ pub struct Options {
     /// suit a card with idle cores; a card that is busy throughout wants no split.
     pub min_products: usize,
     /// Output positions a convolution thread computes (1 or 4): with 4 each weight is
-    /// loaded once for four positions.
+    /// loaded once for four positions. On the RTX 2060 (2026-11-14) 4 with the default
+    /// split takes 10.1 ms a frame, 1 takes 20.5 ms; without the split 28.8 and 15.0 ms.
     pub positions: usize,
 }
 
 impl Default for Options {
     fn default() -> Self {
-        Options { input: Input::Floats, min_products: MIN_PRODUCTS, positions: 1 }
+        Options { input: Input::Floats, min_products: MIN_PRODUCTS, positions: 4 }
     }
 }
 
