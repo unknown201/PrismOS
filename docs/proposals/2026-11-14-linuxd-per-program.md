@@ -1,6 +1,6 @@
 # linuxd: one instance per program (S4), design and stage order
 
-Status: design note, revision 1, 2026-11-14. Nothing here is implemented. Written against
+Status: design note, revision 2, 2026-11-14 (answers to the bring-up thread's review in Section 4). Nothing here is implemented. Written against
 master b06df95 (after 2b3a152 and 5.6 of the waiting-core proposal). It is stage S4 of
 `2026-11-13-linuxd-waiting-core.md` (ADR-018 steps 2 and 3, roadmap 4g) and does not restate
 Section 4.2 *Isolation model* or ADR-018; it says how today's code gets there and in what
@@ -123,7 +123,71 @@ other mode where both exist.
 Not in S4: the full pass's deletion (after S2), the cross-program image cache, dual-homed
 workloads and Frigate behind the gate (S5).
 
-## 4. Numbers to take
+## 4. Answers to the bring-up thread's review (2026-11-14)
+
+**4.1 Cost per instance.** Measured in S4.2, estimated here for a 16-CPU node:
+
+| Item | Today's code | Per small instance |
+|---|---|---|
+| Serve threads | one per CPU plus the fallback, 256 KiB stack each, mapped up front | 17 x 256 KiB = 4.25 MiB |
+| Event thread, store workers | 3 threads | 0.75 MiB |
+| linuxd image | `loader::spawn` copies it | ~0.6 MiB |
+| Small-block heap | 64 KiB slabs mapped on demand, never returned (`prism-rt/small.rs`); Frigate's linuxd reaches tens of MiB, a quiet program a few slabs per size class | ~0.6-1 MiB |
+| Task table | 94 `Option` slots; the 1 TiB mirror windows are address space, not frames | negligible |
+
+About 6-7 MiB per quiet program, so twenty small programs would cost ~130 MiB, which is too
+much. So S4.2 does not start a serve thread per CPU. An instance starts with the fallback
+endpoint alone (the kernel's `supervisor` serves every CPU without its own endpoint) and
+attaches a CPU's endpoint and thread only once that CPU has carried more than a threshold
+of the program's calls in a second (S0-S3's per-CPU serving for busy programs like
+Frigate, ~1.5 MiB for a quiet one). Start-up (`run` to the program's first syscall) is
+measured in both modes. The 94-process table stays per instance: a program needing more is
+a mirror-layout change, not an S4 one.
+
+**4.2 What crossed programs and what it does now.** Today one table serves every Linux
+program on the node:
+
+| Thing | Before (node-wide linuxd) | After (instance) |
+|---|---|---|
+| Signals | `kill(pid)` reaches any Linux pid on the node, any owner; `kill(-1)` signals every other Linux process on the node (`process.rs::kill`) | Only the instance's own processes; another program's pid is `ESRCH` |
+| Pid numbering | One counter for the node (`state::next_pid`) | One counter per instance, same starting value; two programs may show the same pid |
+| /proc | Processes of the same principal (`procfs.rs` filter) | The instance's processes only |
+| Unix socket names | Per principal: two programs of one principal could connect | Per instance; a second program gets `ECONNREFUSED`/`ENOENT` |
+| SCM_RIGHTS | Within a principal, through those sockets | Within the instance |
+| /dev/shm, memory mounts | Per principal; dropped when the principal's last process ends, and at a new instance if none is left (2b3a152) | Per instance; die with the instance (4.4 below) |
+| Pipes, socket pairs, eventfds | Only inherited, so never across programs | Unchanged |
+| File locks (flock, fcntl) on store files | One table per node: two programs locking one store file exclude each other | Per instance: two programs no longer exclude each other on a shared store file. Needs locks in casd to come back; noted, not in S4 |
+| Image cache | Shared by every program | Per instance (Section 2) |
+
+**4.3 vfork children and the kill path.** A vfork child's thread lives in the parent's
+kernel process and its own kernel process is empty until exec. Both were created by the
+instance, so both carry its creator link. Destroying the instance destroys every process
+it created, including the parent that hosts the child's thread. Nothing of the program is
+left to wait for a child end. Inside a living instance S4.1 changes nothing: a vfork child
+killed before exec, `childend`, `vfork` and `exitbusy` take today's paths, and they run in
+both modes. The instance's "my program has ended" test counts vfork children that have not
+exec'd and unreaped zombies, not only root tasks, so it cannot exit under a vfork child.
+
+**4.4 Shared memory and memory mounts.** Agreed: in instance mode the rule becomes "dies
+with the instance", and the principal keys (`shm::drop_owner`, `has_names`, the principal
+argument of `shm::open` and `unix::*`) go in S4.4. That touches the memory-mount code, so I
+will ask first with the diff in hand. S4.2 leaves it as is: within one instance there is
+only one principal, so the keyed code is correct, just redundant.
+
+**4.5 Failure isolation test** (S4.5): program A (`stress-linux` load) and program B (a
+counter loop writing to its store folder) under different principals; `kill` A's instance
+under load. A's processes are gone and its frames are back in its pool. B's counters
+(syscalls, bytes written, wake-up latency in linuxd's summary) do not move outside their
+noise.
+
+**4.6 Numbers.** bench_io before (master, this build) and after (S4.2 per instance against
+`linux-shared`), locally. One VM 135 soak at the end needs Josh's written go in this
+thread first, so I will ask then.
+
+**4.7 Boundaries.** I will ask before changing storeop, memory mounts, casd or blkd. The
+`linux-shared` switch stays in the regression, stress and test_vlan until S4.4.
+
+## 5. Numbers to take
 
 - **Reads and writes** (`--bench-io`, every case, casd counters beside): master before
   S4.2, then S4.2 per-instance against `linux-shared` on the same build. The store path is
