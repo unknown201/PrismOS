@@ -566,12 +566,27 @@ still pass through FFmpeg and a Python program each; a native reader would take 
 of linuxd as the recorder did for the main streams.
 
 **Memory** was 6.4 GiB in use of 10.1 on this node in every configuration (Docker: 1.4
-GiB). Not analysed yet. By the code, not by measurement: this test volume keeps its
-2.2 GiB ramdisk in memory, and procd hands linuxd the 2.2 GiB root file system archive
-in a frame of its own, so more than 4 GiB of it is the image twice, which Docker keeps
-on disk. Stopping and starting Frigate also leaves memory behind: after three or four
-restarts on one boot the next start fails with `frigate-check-rootfs.tar: frame:
-OutOfMemory` (seen on VM 126 and on VM 135, which had to be rebooted at 11:56 UTC).
+GiB). Where it is (VM 126, 12:12 UTC, from the node's free frames and linuxd's line per
+process):
+
+| | GiB |
+|---|---|
+| The node after boot, nothing started | 0.55 |
+| Frigate's processes, private pages (27 reported: 16 Python at 80 to 180 MiB, 5 FFmpeg, 5 nginx, go2rtc) | 1.55 |
+| `/dev/shm` (frames) and `/tmp/cache` | 0.11 |
+| The rest: Frigate's root file system and its page cache | 4.2 |
+
+What the processes themselves hold is Docker's figure. The rest is the root file
+system, which procd hands linuxd whole in memory (a 2.2 GiB archive) and which Docker
+keeps on disk: 2.8 GiB of it stays after `stop` and is used again by the next start
+(free frames go from 9.58 GiB at boot to 6.8 after a stop, and no lower after a second
+one). Reading the root file system from the store as it is needed is what would close
+this; nothing here changes it.
+
+Separately, on VM 135 the fourth start of Frigate on one boot failed with
+`frigate-check-rootfs.tar: frame: OutOfMemory` (11:41 UTC, after long runs with its
+1 GiB cache mount in use); the VM had to be rebooted. Not reproduced on VM 126 with
+short runs.
 
 **What remains, in order, with my estimates:**
 
