@@ -70,7 +70,24 @@ pub fn kick() {
     wake::kick_all();
 }
 
+/// When this linuxd started (an instance's start-up is reported with its program's start).
+static STARTED_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// An instance's own cost when its program starts or turns busy: threads and pages mapped
+/// in linuxd itself (stacks, heap, image), not in the program's processes.
+fn report_instance(what: &str) {
+    if let Ok((threads, pages)) = thread::process_info(slots::SELF_PROCESS) {
+        dprintln!("linuxd: instance: {what}: {threads} threads, {} KiB of its own, {} ms after start", pages * 4, sys::now_us().saturating_sub(STARTED_US.load(Ordering::Relaxed)) / 1000);
+    }
+}
+
 fn main(_arg: u64) {
+    STARTED_US.store(sys::now_us(), Ordering::Relaxed);
+    let info = prism_abi::ProgramInfo::current();
+    let args = core::str::from_utf8(&info.args[..info.args_len as usize]).unwrap_or("");
+    if args.split_whitespace().next() == Some(proto::INSTANCE_ARG) {
+        state::INSTANCE.store(true, Ordering::Relaxed);
+    }
     remote::act_as(0);
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
@@ -89,14 +106,21 @@ fn main(_arg: u64) {
     // is then handled on the CPU that made it, and the kernel's idle CPUs can spread
     // Linux threads over the machine without every syscall pulling them back.
     let cpus = prism_rt::sys::cpu_count().min(MAX_SERVE_CPUS as u32);
-    for cpu in 0..cpus {
-        let serve = thread::spawn(serve_cpu, cpu as u64).expect("serve thread");
-        let _ = thread::set_priority(serve, SUPERVISOR_PRIORITY);
+    // An instance starts with the fallback endpoint alone (a quiet program costs one serve
+    // thread, not one per CPU) and adds the per-CPU ones once its calls say it is busy
+    // (`grow_serving`).
+    if !state::instance() {
+        start_cpu_serving(cpus);
+    } else {
+        let ep = ipc::endpoint_create().expect("syscall endpoint");
+        SYSCALL_EP.store(ep, Ordering::Release);
+        let t = thread::spawn(serve_syscalls, ep as u64).expect("syscall serve thread");
+        let _ = thread::set_priority(t, SUPERVISOR_PRIORITY);
     }
     // Every CPU's endpoint exists before the first process (which gets them all).
     let waiting_since = sys::now_us();
     let mut said = false;
-    while (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
+    while !state::instance() && (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
         prism_rt::sys::yield_now();
         // Start-up that never finished (2 of 6 boots on VM 135 after perf-cameras): which
         // CPUs' pinned serve threads have not run yet.
@@ -124,6 +148,70 @@ fn main(_arg: u64) {
 
 extern "C" fn serve_fallback(_: u64) -> ! {
     serve(slots::ARG0);
+}
+
+/// An instance's endpoint for its processes' calls on CPUs without one of their own; ARG0
+/// then carries control only (EXEC, LIST, EXPORT, IMPORT, NETWORKS), so `ps`, `stop` and
+/// moves are answered while every serve thread is in a Linux call. 0 until made.
+static SYSCALL_EP: AtomicU32 = AtomicU32::new(0);
+
+/// The supervisor endpoint a new Linux process gets (per-CPU ones are added to it).
+pub fn syscall_fallback() -> CapSlot {
+    match SYSCALL_EP.load(Ordering::Acquire) {
+        0 => slots::ARG0,
+        ep => ep,
+    }
+}
+
+extern "C" fn serve_syscalls(ep: u64) -> ! {
+    remote::act_as(0);
+    serve(ep as CapSlot);
+}
+
+fn start_cpu_serving(cpus: u32) {
+    for cpu in 0..cpus {
+        let serve = thread::spawn(serve_cpu, cpu as u64).expect("serve thread");
+        let _ = thread::set_priority(serve, SUPERVISOR_PRIORITY);
+    }
+}
+
+/// Calls through the fallback endpoint in a second past which an instance serves on every
+/// CPU (a busy program: each syscall then answered on the CPU that made it).
+const BUSY_CALLS_PER_S: u64 = 2000;
+static FALLBACK_WINDOW: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FALLBACK_CALLS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static CPU_SERVING: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// A call came in on an instance's fallback endpoint: count it, and past
+/// `BUSY_CALLS_PER_S` start the per-CPU serve threads and give every process their
+/// endpoints (new processes get them at fork and exec).
+fn grow_serving() {
+    if !state::instance() || CPU_SERVING.load(Ordering::Relaxed) {
+        return;
+    }
+    let now = sys::now_us();
+    let start = FALLBACK_WINDOW.load(Ordering::Relaxed);
+    if now.saturating_sub(start) > 1_000_000 {
+        FALLBACK_WINDOW.store(now, Ordering::Relaxed);
+        FALLBACK_CALLS.store(0, Ordering::Relaxed);
+        return;
+    }
+    if FALLBACK_CALLS.fetch_add(1, Ordering::Relaxed) + 1 < BUSY_CALLS_PER_S || CPU_SERVING.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    let cpus = prism_rt::sys::cpu_count().min(MAX_SERVE_CPUS as u32);
+    start_cpu_serving(cpus);
+    let since = sys::now_us();
+    while (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) && sys::now_us() - since < 1_000_000 {
+        prism_rt::sys::yield_now();
+    }
+    // A task busy in a call keeps the fallback for now (it still works, on any CPU).
+    let processes: Vec<CapSlot> = read_state().tasks.iter().flatten().filter_map(|c| c.try_lock().map(|t| t.process)).collect();
+    for p in &processes {
+        attach_supervisors(*p);
+    }
+    dprintln!("linuxd: instance: busy, serving on {cpus} CPUs ({} processes)", processes.len());
+    report_instance("serving on every CPU");
 }
 
 /// CPUs that get a supervisor endpoint of their own.
@@ -173,7 +261,19 @@ fn take_frame(frame: CapSlot, len: usize) -> Option<Vec<u8>> {
 }
 
 fn exec(msg: &ipc::Reply) -> Result<u32, String> {
-    let caps = msg.caps().to_vec();
+    let mut caps = msg.caps().to_vec();
+    // An instance makes its program's root process itself (EXEC_CREATE): the kernel then
+    // ends the program with the instance.
+    if msg.word(3) & proto::EXEC_CREATE != 0 {
+        if !state::instance() || state::STARTED.load(Ordering::Acquire) {
+            return Err(String::from("EXEC_CREATE: only a fresh linuxd instance starts its own program"));
+        }
+        let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+        thread::process_set_supervisor(process, syscall_fallback()).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+        caps.insert(0, process);
+    } else if state::instance() {
+        return Err(String::from("a linuxd instance starts its program with EXEC_CREATE"));
+    }
     if caps.len() < 3 {
         return Err(String::from("EXEC needs process, console and ELF capabilities"));
     }
@@ -289,7 +389,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
-        nets: netsel::take_pending(kpid),
+        nets: netsel::take_pending(kpid).or_else(|| if state::instance() { netsel::take_pending(0) } else { None }),
         route_hint: 0,
         gpu,
         detect,
@@ -1215,6 +1315,8 @@ fn serve(ep: CapSlot) -> ! {
                 }
                 match r {
                     Ok((pid, process)) => {
+                        // An instance that took a program in ends when it ends.
+                        state::STARTED.store(true, Ordering::Release);
                         handed.push(process);
                         ipc::Message::new(0).word(pid as u64).cap(process)
                     }
@@ -1224,7 +1326,12 @@ fn serve(ep: CapSlot) -> ! {
                     }
                 }
             }
-            SYSCALL => handle_syscall(&msg),
+            SYSCALL => {
+                if ep == syscall_fallback() {
+                    grow_serving();
+                }
+                handle_syscall(&msg)
+            }
             INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
             proto::NETWORKS if msg.badge() == 0 => match netsel::add_pending(&msg) {
@@ -1232,7 +1339,13 @@ fn serve(ep: CapSlot) -> ! {
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
             proto::EXEC => match exec(&msg) {
-                Ok(pid) => ipc::Message::new(0).word(pid as u64),
+                Ok(pid) => {
+                    state::STARTED.store(true, Ordering::Release);
+                    if state::instance() {
+                        report_instance("program started");
+                    }
+                    ipc::Message::new(0).word(pid as u64)
+                }
                 Err(e) => {
                     dprintln!("linuxd: exec failed: {e}");
                     ipc::Message::new(1).bytes(e.as_bytes())

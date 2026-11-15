@@ -291,6 +291,11 @@ pub struct Process {
     /// Strong references to frozen or freshly imported threads, which sit in no run or
     /// wait queue and would otherwise be freed before `ProcResume`.
     pub parked: Mutex<Vec<Arc<Thread>>>,
+    /// FOREIGN_ABI processes this process created (a `linuxd` instance's Linux
+    /// processes): `ProcDestroy` of this process destroys them too, so a program dies
+    /// with its supervisor instead of leaving threads blocked on an endpoint nobody
+    /// receives on (ADR-018).
+    pub created: Mutex<Vec<Weak<Process>>>,
 }
 
 impl Process {
@@ -312,6 +317,7 @@ impl Process {
             exit_notification: Mutex::new(None),
             destroyed: core::sync::atomic::AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
+            created: Mutex::new(Vec::new()),
         }))
     }
 }

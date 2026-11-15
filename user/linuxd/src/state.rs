@@ -85,6 +85,36 @@ impl State {
     }
 }
 
+// --- the instance ---------------------------------------------------------------------------
+
+/// Running as one program's instance (ADR-018), not the node-wide service.
+pub static INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The instance's program has started (its EXEC succeeded): from then on an empty table
+/// means the program has ended.
+pub static STARTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+pub fn instance() -> bool {
+    INSTANCE.load(Ordering::Relaxed)
+}
+
+/// An instance whose program has ended (no task in the table, none left to tear down, no
+/// vfork child or zombie: those are tasks too) ends itself as a whole; procd sees the
+/// program end and destroys the instance, which takes anything left with it.
+pub fn end_instance_if_done() {
+    if !instance() || !STARTED.load(Ordering::Acquire) || !GRAVEYARD.lock().is_empty() {
+        return;
+    }
+    let Some(st) = try_read_state() else { return };
+    if st.tasks.iter().any(|t| t.is_some()) {
+        return;
+    }
+    drop(st);
+    prism_rt::dprintln!("linuxd: instance: the program has ended");
+    let r = prism_rt::thread::process_destroy(0);
+    // Only reached when the kernel refused: the instance stays, and says why.
+    prism_rt::dprintln!("linuxd: instance: cannot end itself: {r:?}");
+}
+
 // --- the graveyard ---------------------------------------------------------------------------
 
 /// Tasks taken out of the table, with their slots, to be torn down once the write lock
@@ -108,7 +138,10 @@ fn bury_the_dead() {
                 crate::teardown(cell);
                 release_slot(slot);
             }
-            None => return,
+            None => {
+                end_instance_if_done();
+                return;
+            }
         }
     }
 }

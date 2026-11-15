@@ -142,9 +142,10 @@ def main():
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
+    parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
-    options.python |= options.stress
+    options.python |= options.stress or options.isolation
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
     options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
@@ -191,6 +192,10 @@ def main():
     # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
     # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
     # cloud store).
+    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018);
+    # without it, the node-wide linuxd (the default until S4.4).
+    if os.environ.get('PRISM_LINUX_INSTANCE'):
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
@@ -295,6 +300,19 @@ def main():
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} exclusive', b'sqlite-bench: done'),
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
                          (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
+            elif options.isolation:
+                # Roadmap 4g (ADR-018): programs of different principals, one instance each.
+                # The beat program must not notice the others: the outsider's kill(-1), a
+                # program eating its budget, or a busy program's instance being stopped.
+                cases = [('run isolation-beat', b'python-probe: isolation beat started'),
+                         ('run isolation-load', b'python-probe: isolation load up'),
+                         ('run python-probe -S -B /isolation.py outsider', b'python-probe: isolation outsider OK'),
+                         # Its instance runs out of its principal's budget, not the node's
+                         # (linuxd then faults the program, as Linux's OOM killer would end it).
+                         ('run isolation-hog', b'linuxd: out of memory populating'),
+                         ('stop isolation-hog', b'isolation-hog: stopping'),
+                         ('stop isolation-load', b'isolation-load: stopping'),
+                         ('ps', b'python-probe: isolation beat OK')]
             elif options.stress:
                 serve_stream(STREAM_PORT)
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
@@ -363,7 +381,7 @@ def main():
                     share_server.start('127.0.0.1', 14450)
                     print('share-media: server started again', flush=True)
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                data = until(expect, 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:
@@ -424,6 +442,21 @@ def main():
                     stamp = int(data.rsplit(b'python-probe: machine realtime and absolute waits OK ', 1)[1].split()[0])
                     assert abs(time.time() - stamp) < 600, 'Linux realtime differs from the machine clock'
                 print(command, 'OK', flush=True)
+            # PRISM_TEST_THEN='ps;sleep 5;ps': shell commands typed after the cases, each
+            # given a few seconds, their output in the serial log (diagnostics).
+            for line in [c for c in os.environ.get('PRISM_TEST_THEN', '').split(';') if c]:
+                if line.startswith('sleep '):
+                    time.sleep(float(line.split()[1]))
+                    continue
+                serial.sendall(line.encode() + bytes([13]))
+                end = time.monotonic() + 3
+                while time.monotonic() < end:
+                    try:
+                        chunk = serial.recv(65536)
+                        if chunk:
+                            log.write(chunk); log.flush()
+                    except socket.timeout:
+                        pass
             if options.keep:
                 print(f'keeping QEMU up for {options.keep}s (serial {SERIAL})', flush=True)
                 time.sleep(options.keep)

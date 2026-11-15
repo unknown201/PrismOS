@@ -788,6 +788,13 @@ pub mod linux {
     /// `detectd`'s endpoint follows (after the GPU buffer endpoint when both are given):
     /// the program may use the `gpu_detect` system call.
     pub const EXEC_GPU_DETECT: u64 = 8;
+    /// To a linuxd instance (ADR-018): caps carry no process; the instance creates the
+    /// program's root process itself, so the kernel ends it with the instance.
+    pub const EXEC_CREATE: u64 = 16;
+    /// The argument a linuxd instance is started with (`ProgramInfo` args): it serves one
+    /// program as one principal, with the store, fabric and share capabilities procd
+    /// minted for it, and ends when that program has ended.
+    pub const INSTANCE_ARG: &str = "instance";
     pub mod gpu_buffer;
     pub mod gpu_detect;
     /// Reply: bytes = one line per Linux process.

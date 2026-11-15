@@ -331,7 +331,10 @@ fn main(_arg: u64) {
         Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "procd", "", &[
+    // The per-program linuxd (ADR-018) for every Linux program: the host's
+    // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
+    let procd_args = if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" };
+    start_service(&archive, "procd", procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on
@@ -348,6 +351,8 @@ fn main(_arg: u64) {
         Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
         Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(detect_ep, slots::FIRST_FREE + 2, Rights::SEND | Rights::GRANT),
+        // For the linuxd instance of a Linux program that mounts a share (ADR-018).
+        Grant(share_ep, slots::FIRST_FREE + 3, Rights::SEND | Rights::GRANT),
     ]);
     // The web interface is not started here: it is a workload (webd.manifest.toml:
     // `singleton`, `autostart`), one instance for the machine, placed by procd's leader.

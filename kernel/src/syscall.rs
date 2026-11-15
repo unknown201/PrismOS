@@ -427,6 +427,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let flags = ProcFlags::from_bits_truncate(a);
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());
             let p = Process::new(&name, flags).ok_or(Error::OutOfMemory)?;
+            if flags.contains(ProcFlags::FOREIGN_ABI) {
+                let mut created = proc_.created.lock();
+                created.retain(|w| w.strong_count() > 0);
+                created.push(Arc::downgrade(&p));
+            }
             let slot = proc_
                 .caps
                 .lock()
@@ -435,31 +440,69 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::ProcDestroy => {
             let target = target_process(cur, a)?;
-            if Arc::ptr_eq(&target, &proc_) {
-                return Err(Error::InvalidArgument); // use ThreadExit from within
+            // A process may end itself as a whole (a linuxd instance whose program has
+            // ended): every other thread dies, then the caller's; its capabilities and
+            // tables go when its holder destroys it (procd), or with its last reference.
+            let whole_self = Arc::ptr_eq(&target, &proc_);
+            // The target and every FOREIGN_ABI process it created, transitively (a
+            // linuxd instance and its program).
+            let mut all = alloc::vec![target.clone()];
+            let mut i = 0;
+            while i < all.len() {
+                let more: alloc::vec::Vec<Arc<Process>> = all[i].created.lock().iter().filter_map(|w| w.upgrade()).collect();
+                for m in more {
+                    if !Arc::ptr_eq(&m, &proc_) && !all.iter().any(|a| Arc::ptr_eq(a, &m)) {
+                        all.push(m);
+                    }
+                }
+                i += 1;
             }
-            target.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
             // Kill the threads this CPU owns, then go where the rest are and do the same
             // (killing first, moving second: a process spread over two CPUs would otherwise
             // send the caller back and forth between them for ever). A thread that moves
             // meanwhile dies where it arrives (`queue_here`).
             let me = crate::cpu::current();
-            let threads: alloc::vec::Vec<Arc<Thread>> =
-                target.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.owner() == me).collect();
-            for t in &threads {
-                sched::kill_thread(t);
+            let mut killed = 0;
+            for p in &all {
+                // The caller's own process is marked last: a marked process's threads die
+                // where they arrive (`queue_here`), and the caller moves to each CPU.
+                if !(whole_self && Arc::ptr_eq(p, &proc_)) {
+                    p.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
+                }
+                let threads: alloc::vec::Vec<Arc<Thread>> =
+                    p.threads.lock().iter().filter_map(|w| w.upgrade()).filter(|t| t.owner() == me).collect();
+                for t in threads.iter().filter(|t| !Arc::ptr_eq(t, cur)) {
+                    sched::kill_thread(t);
+                }
+                if Arc::ptr_eq(p, &target) {
+                    killed = threads.len();
+                }
             }
-            if let Some(cpu) = crate::migrate::owner_cpu(&target, false) {
+            let elsewhere = |p: &Arc<Process>| {
+                p.threads.lock().iter().filter_map(|w| w.upgrade()).any(|t| t.state() != ThreadState::Dead && t.owner() != me && !Arc::ptr_eq(&t, cur)).then(|| ())
+            };
+            if all.iter().any(|p| elsewhere(p).is_some())
+                && let Some(cpu) = all.iter().find_map(|p| crate::migrate::owner_cpu(p, false))
+            {
                 rerun_on(f, cpu);
                 return Ok(Outcome::Blocked);
             }
-            target.parked.lock().clear();
-            // Release everything the process referenced (proxies, frames, endpoints),
-            // and its page tables: no thread of it runs any more, and no CPU has its
-            // table loaded (an idle CPU runs on the kernel's).
-            *target.caps.lock() = crate::cap::CapTable::new();
-            target.space.lock().release_tables();
-            ok(threads.len() as u64)
+            // Release everything the processes referenced (proxies, frames, endpoints),
+            // and their page tables: no thread of them runs any more, and no CPU has
+            // their tables loaded (an idle CPU runs on the kernel's).
+            for p in all.iter().filter(|p| !(whole_self && Arc::ptr_eq(p, &proc_))) {
+                p.parked.lock().clear();
+                p.created.lock().clear();
+                *p.caps.lock() = crate::cap::CapTable::new();
+                p.space.lock().release_tables();
+            }
+            if whole_self {
+                proc_.destroyed.store(true, core::sync::atomic::Ordering::Relaxed);
+                proc_.parked.lock().clear();
+                sched::exit_current();
+                return Ok(Outcome::Blocked);
+            }
+            ok(killed as u64)
         }
         Syscall::ProcSetExitNotification => {
             let target = target_process(cur, a)?;

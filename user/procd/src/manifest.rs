@@ -213,6 +213,13 @@ impl Manifest {
                                 c.services.push(String::from("trace"));
                             }
                         }
+                        "linux_instance" => {
+                            // A linuxd instance of its own (ADR-018) even while the node runs
+                            // Linux programs under the node-wide linuxd (until S4.4).
+                            if value == "true" {
+                                c.services.push(String::from("linux-instance"));
+                            }
+                        }
                         "backup" => {
                             // What the component writes is backed up to another node.
                             if value == "true" {

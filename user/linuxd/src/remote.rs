@@ -49,7 +49,9 @@ fn owner() -> u64 {
 static CAPS: Mutex<Vec<(u64, CapSlot, CapSlot)>> = Mutex::new(Vec::new());
 
 fn caps_for(badge: u64) -> (CapSlot, CapSlot) {
-    if badge == 0 {
+    // An instance holds capabilities procd minted for its one principal (no DERIVE): every
+    // call goes through them, whoever the task says it is.
+    if badge == 0 || crate::state::instance() {
         return (STORE, FABRIC);
     }
     let mut caps = CAPS.lock();

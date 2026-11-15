@@ -127,7 +127,8 @@ pub fn send_to_linuxd(linuxd: prism_abi::CapSlot, process: prism_abi::CapSlot, s
     use prism_netcfg::route;
     let names: Vec<&str> = services.iter().find_map(|s| s.strip_prefix("networks=")).map(|l| l.split('+').collect()).unwrap_or_default();
     let specs: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("vif=").or_else(|| s.strip_prefix("vif+="))).collect();
-    let kpid = prism_rt::thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
+    // 0: to a linuxd instance, whose one program's root process does not exist yet.
+    let kpid = if process == 0 { 0 } else { prism_rt::thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))? };
     let mut words: Vec<u64> = Vec::new();
     let mut text = String::new();
     for (i, spec) in specs.iter().enumerate().take(eps.len()) {
