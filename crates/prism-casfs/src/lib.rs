@@ -27,7 +27,7 @@ pub mod query;
 
 pub use dev::BlockDev;
 pub use policy::{CommitPolicy, Trigger};
-pub use pool::{FormatOptions, Handle, Pool, Stat};
+pub use pool::{CommitTail, FormatOptions, Handle, Pool, Stat};
 
 /// Device block and metadata page size.
 pub const BLOCK: usize = 4096;

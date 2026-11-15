@@ -164,7 +164,16 @@ fn main(_arg: u64) {
             other => dprintln!("init: registering console failed: {:?}", other.map(|r| r.label())),
         }
     }
-    start_service(&archive, "blkd", "", &[
+    // A test knob: slow device flushes (blkd's `flush_delay`), from the host's fw_cfg.
+    // `MS` or `MS:AFTER_S` (from AFTER_S seconds of uptime on, so boot is not slowed).
+    let blkd_args = fw_cfg_file("opt/prism/blk-flush-delay-ms")
+        .and_then(|v| {
+            let t = core::str::from_utf8(&v).ok()?.trim();
+            let (ms, after) = t.split_once(':').unwrap_or((t, "0"));
+            Some(alloc::format!("flush-delay-ms={} flush-delay-after-s={}", ms.parse::<u64>().ok()?, after.parse::<u64>().ok()?))
+        })
+        .unwrap_or_default();
+    start_service(&archive, "blkd", &blkd_args, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(blk_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
     ]);

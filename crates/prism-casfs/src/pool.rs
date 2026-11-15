@@ -382,6 +382,16 @@ fn no_clock() -> u64 {
     0
 }
 
+/// What is left of a commit after `Pool::commit_begin`: flush both devices, write `sb_bytes`
+/// to metadata block `slot`, flush again; then `Pool::commit_finish`.
+pub struct CommitTail {
+    why: Trigger,
+    pub slot: usize,
+    sb: Superblock,
+    pub sb_bytes: Vec<u8>,
+    freed: Vec<u64>,
+}
+
 pub struct Pool {
     tree: Tree,
     data: Data,
@@ -392,6 +402,8 @@ pub struct Pool {
     pub clock: fn() -> u64,
     /// Accumulated since the caller last reset it (`core::mem::take`).
     pub phases: Phases,
+    /// A commit waiting for its device flushes and superblock (`tail_begin`).
+    tail: Option<CommitTail>,
     /// Bytes through the pool since it was mounted (never reset; callers take differences).
     pub flow: Flow,
     /// `materialize_ahead` leaves a file open for writing until it is closed, unless it has
@@ -547,6 +559,7 @@ impl Pool {
         Pool {
             clock: no_clock,
             phases: Phases::default(),
+            tail: None,
             io_meta,
             io_data,
             tree,
@@ -787,6 +800,28 @@ impl Pool {
     /// Writes a new generation: dirty content becomes chunks and objects, dirty pages are
     /// written, then the bitmap and the superblock.
     pub fn commit(&mut self, why: Trigger) -> Result<()> {
+        assert!(self.tail.is_none(), "commit while a commit's tail is in flight");
+        let tail = self.commit_begin(why)?;
+        let clock = self.clock;
+        let t3 = clock();
+        self.data.dev.flush()?;
+        let t4 = clock();
+        self.tree.dev.flush()?;
+        let t5 = clock();
+        self.tree.dev.write(tail.slot as u64, &tail.sb_bytes)?;
+        self.tree.dev.flush()?;
+        let t6 = clock();
+        self.commit_finish(tail, [t4 - t3, t5 - t4, t6 - t5]);
+        Ok(())
+    }
+
+    /// The first part of a commit, up to the device flushes: dirty content becomes chunks,
+    /// the tree's dirty pages and the bitmap are written. What is left (`CommitTail`) is
+    /// waiting for the devices: flush, write the superblock, flush. Until `commit_finish`
+    /// the pool may only be read (the host keeps it so: casd answers lookups, stats and
+    /// reads meanwhile, and anything that changes the pool waits for the tail); pages this
+    /// commit freed stay unused until then, as in `commit`.
+    pub fn commit_begin(&mut self, why: Trigger) -> Result<CommitTail> {
         let clock = self.clock;
         let t0 = clock();
         let nodes: Vec<u64> = self.dirty.keys().copied().collect();
@@ -810,24 +845,27 @@ impl Pool {
         let writes: Vec<(u64, &[u8])> = blocks.iter().map(|(b, d)| (*b, d.as_slice())).collect();
         self.tree.dev.write_many(&writes)?;
         let t3 = clock();
-        self.data.dev.flush()?;
-        let t4 = clock();
-        self.tree.dev.flush()?;
-        let t5 = clock();
-        let mut sb = self.sb.clone();
-        sb.generation = generation;
-        sb.root = root;
-        sb.time = self.now;
-        self.tree.dev.write(slot as u64, &sb.encode())?;
-        self.tree.dev.flush()?;
-        let t6 = clock();
         let p = &mut self.phases;
         p.materialize_us += t1 - t0;
         p.tree_us += t2 - t1;
         p.bitmap_us += t3 - t2;
-        p.flush_data_us += t4 - t3;
-        p.flush_tree_us += t5 - t4;
-        p.superblock_us += t6 - t5;
+        let mut sb = self.sb.clone();
+        sb.generation = generation;
+        sb.root = root;
+        sb.time = self.now;
+        let sb_bytes = sb.encode();
+        Ok(CommitTail { why, slot, sb, sb_bytes, freed })
+    }
+
+    /// After the tail's flushes and superblock write: the new generation is the pool's.
+    /// `us` is the time of the data flush, the metadata flush and the superblock write.
+    pub fn commit_finish(&mut self, tail: CommitTail, us: [u64; 3]) {
+        let p = &mut self.phases;
+        p.flush_data_us += us[0];
+        p.flush_tree_us += us[1];
+        p.superblock_us += us[2];
+        let CommitTail { why, slot, sb, freed, .. } = tail;
+        let generation = sb.generation;
         self.sb = sb;
         self.region_gen[slot] = generation;
         self.tree.alloc.release(&freed);
@@ -839,7 +877,46 @@ impl Pool {
         self.last_commit = self.now;
         self.dirty_bytes = 0;
         self.commits[why.index()] += 1;
-        Ok(())
+    }
+
+    /// A commit whose tail runs elsewhere (`commit_begin`): kept here until it finishes.
+    pub fn tail_begin(&mut self, why: Trigger) -> Result<(usize, Vec<u8>)> {
+        assert!(self.tail.is_none(), "two commit tails in flight");
+        let t = self.commit_begin(why)?;
+        let job = (t.slot, t.sb_bytes.clone());
+        self.tail = Some(t);
+        Ok(job)
+    }
+
+    /// Is a commit's tail in flight (the pool may only be read)?
+    pub fn tail_pending(&self) -> bool {
+        self.tail.is_some()
+    }
+
+    /// The tail in flight has finished (`us` as for `commit_finish`).
+    pub fn tail_done(&mut self, us: [u64; 3]) {
+        if let Some(t) = self.tail.take() {
+            self.commit_finish(t, us);
+        }
+    }
+
+    /// The tail in flight failed: the pool stays at its last generation, as after a failed
+    /// `commit`; the pages and segments it would have freed stay in use until a commit
+    /// gets through (nothing is reused that an older generation might still reach).
+    pub fn tail_failed(&mut self) {
+        self.tail = None;
+    }
+
+    /// Commits if the heuristic says so, leaving the tail to the host (`tail_begin`):
+    /// returns the superblock slot and bytes to write between the flushes.
+    pub fn tick_begin(&mut self) -> Result<Option<(usize, Vec<u8>)>> {
+        if self.tail.is_some() {
+            return Ok(None);
+        }
+        match self.policy.decide(&self.activity()) {
+            Some(t) => self.tail_begin(t).map(Some),
+            None => Ok(None),
+        }
     }
 
     pub fn info(&self) -> Info {
@@ -992,6 +1069,25 @@ impl Pool {
     /// pool fill with dead data. Commits when it moved anything (emptied segments are free
     /// from then on). Returns (segments emptied, bytes moved).
     pub fn maintain(&mut self, idle: bool) -> Result<(u64, u64)> {
+        let r = self.maintain_clean(idle)?;
+        if r.1 > 0 || r.0 > 0 {
+            self.commit(Trigger::Explicit)?;
+        }
+        Ok(r)
+    }
+
+    /// `maintain` with its commit's tail left to the host (`tail_begin`): also returns the
+    /// superblock slot and bytes when it committed. Nothing while a tail is in flight.
+    pub fn maintain_begin(&mut self, idle: bool) -> Result<((u64, u64), Option<(usize, Vec<u8>)>)> {
+        if self.tail.is_some() {
+            return Ok(((0, 0), None));
+        }
+        let r = self.maintain_clean(idle)?;
+        let job = if r.1 > 0 || r.0 > 0 { Some(self.tail_begin(Trigger::Explicit)?) } else { None };
+        Ok((r, job))
+    }
+
+    fn maintain_clean(&mut self, idle: bool) -> Result<(u64, u64)> {
         let (free, total) = self.free_segments();
         let pct = free * 100 / total.max(1);
         let budget: u64 = if pct < 5 {
@@ -1006,11 +1102,7 @@ impl Pool {
         if budget == 0 {
             return Ok((0, 0));
         }
-        let r = self.clean_budget(1, budget)?;
-        if r.1 > 0 || r.0 > 0 {
-            self.commit(Trigger::Explicit)?;
-        }
-        Ok(r)
+        self.clean_budget(1, budget)
     }
 
     /// Before a write: at least `min` free segments while the cleaner can make them (a write
@@ -1926,6 +2018,15 @@ impl Pool {
         self.handles.insert(h, Open { node: id, flags, wrote: false });
         *self.open_count.entry(id).or_insert(0) += 1;
         Ok(Handle(h))
+    }
+
+    /// Would closing this handle change the pool: something was written through it (the
+    /// close makes the file durable), or its file was deleted while open (the last close
+    /// finishes the delete)? An unknown handle: no (its close fails).
+    pub fn close_changes(&mut self, h: Handle) -> bool {
+        let Some(o) = self.handles.get(&h.0) else { return false };
+        let (wrote, node) = (o.wrote, o.node);
+        wrote || self.get_node(node).map_or(true, |n| n.flags & NODE_ZOMBIE != 0)
     }
 
     fn handle(&self, h: Handle) -> Result<&Open> {

@@ -1176,7 +1176,49 @@ def loopsend(seconds):
     return not slow, f'{n} responses; {figures}; slow: {slow[:4]}'
 
 
-CASES = {'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def statflush(seconds):
+    """Stats of a store file while another process keeps writing to the store, so casd
+    commits every few seconds (Frigate's API opening its database while the recorders
+    write). Run with slow device flushes (PRISM_FLUSH_DELAY_MS=2000, blkd's test knob):
+    on VM 135 a commit's flushes took 5-131 s and every stat waited behind them. No stat
+    may take a second."""
+    path = '/bench/statflush-probe'
+    with open(path, 'wb') as f:
+        f.write(b'probe')
+    writer_pid = os.fork()
+    if writer_pid == 0:
+        block = os.urandom(256 << 10)
+        end = time.monotonic() + seconds + 5
+        n = 0
+        with open('/bench/statflush-writes', 'wb') as f:
+            while time.monotonic() < end:
+                f.seek((n % 64) * len(block))
+                f.write(block)
+                f.flush()
+                n += 1
+                time.sleep(0.2)
+        os._exit(0)
+    end = time.monotonic() + seconds
+    worst, over, n = 0.0, 0, 0
+    while time.monotonic() < end:
+        t0 = time.monotonic()
+        os.stat(path)
+        took = time.monotonic() - t0
+        n += 1
+        worst = max(worst, took)
+        if took > 1:
+            over += 1
+        time.sleep(0.02)
+    reap([writer_pid])
+    for p in (path, '/bench/statflush-writes'):
+        try:
+            os.unlink(p)
+        except OSError:
+            pass
+    return over == 0, f'{n} stats while another process wrote; worst {worst:.2f} s, {over} over 1 s'
+
+
+CASES = {'statflush': statflush, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

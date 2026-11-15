@@ -702,3 +702,47 @@ fn replica_by_chunks() {
     let bad = [([9u8; 32], 100u32)];
     assert!(b.set_chunks(dst, &bad, [0; 32]).is_err());
 }
+
+/// A commit whose flushes and superblock are left to another thread (casd's flusher):
+/// while the tail is in flight the pool answers lookups, stats and reads with the new
+/// state; a cut before the superblock leaves the last generation, one after it the new.
+#[test]
+fn commit_tail_in_flight_reads_and_crash_points() {
+    for superblock_written in [false, true] {
+        let (m, d) = devs();
+        let mut p = format(&m, &d);
+        let a = p.create(1, &["db"], Some("/config/a.db")).unwrap();
+        let h = p.open(a, w()).unwrap();
+        p.write(h, 0, b"old").unwrap();
+        p.close(h).unwrap();
+        p.commit(Trigger::Explicit).unwrap();
+        let generation = p.info().generation;
+        // Left open: only the commit makes these durable (a close goes through the log).
+        let h = p.open(a, w()).unwrap();
+        p.write(h, 0, b"new").unwrap();
+        let b = p.create(1, &["db"], Some("/config/b.db")).unwrap();
+        let (slot, sb) = p.tail_begin(Trigger::Explicit).unwrap();
+        assert!(p.tail_pending());
+        // Read-only work while the devices flush.
+        assert_eq!(node_at(&mut p, "/config/b.db"), b);
+        assert_eq!(p.read_all(a).unwrap(), b"new");
+        assert_eq!(p.stat(a).unwrap().size, 3);
+        assert_eq!(p.info().generation, generation, "not durable yet");
+        if superblock_written {
+            let mut meta = m.clone();
+            meta.write(slot as u64, &sb).unwrap();
+            p.tail_done([0; 3]);
+            assert!(!p.tail_pending());
+            assert_eq!(p.info().generation, generation + 1);
+        }
+        drop(p); // power cut
+        let mut p = mount(&m, &d);
+        if superblock_written {
+            assert_eq!(p.read_all(a).unwrap(), b"new");
+            assert_eq!(node_at(&mut p, "/config/b.db"), b);
+        } else {
+            assert_eq!(p.read_all(a).unwrap(), b"old");
+            assert!(p.resolve("/config/b.db").is_err());
+        }
+    }
+}

@@ -48,6 +48,8 @@ STRESS_CASES = [
     ('gilwait', 30, {}),
     # Large responses over localhost TCP, nginx in front of uvicorn (the slow Frigate page).
     ('loopsend', 20, {}),
+    # Store stats while another process writes; meant for slow flushes (PRISM_FLUSH_DELAY_MS=2000).
+    ('statflush', 90, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
@@ -186,6 +188,12 @@ def main():
     # cloud store).
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
+    # PRISM_FLUSH_DELAY_MS=n[:s]: every device flush in the guest first waits n ms (blkd's
+    # test knob), from s seconds of uptime on, as VM 135's disk did under other guests' writes.
+    if os.environ.get('PRISM_FLUSH_DELAY_MS'):
+        delay_file = OUT / 'flush-delay-ms.txt'
+        delay_file.write_text(os.environ['PRISM_FLUSH_DELAY_MS'])
+        args += ['-fw_cfg', f'name=opt/prism/blk-flush-delay-ms,file={delay_file}']
     if options.native:
         args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / probe_directory / "boot.fat"}',
                  '-device', 'ide-hd,drive=probe-boot,bootindex=0']

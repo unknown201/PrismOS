@@ -112,6 +112,7 @@ fn main(_arg: u64) {
     prism_casfs::dev::set_clock(uptime_us);
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
     thread::spawn(backup_thread, ep as u64).expect("backup thread");
+    start_flusher(ep);
     serve(&mut pool, ep, msg);
 }
 
@@ -478,6 +479,7 @@ fn serve_after_unlock(mut pool: Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
     prism_casfs::dev::set_clock(uptime_us);
     thread::spawn(tick_thread, ep as u64).expect("tick thread");
     thread::spawn(backup_thread, ep as u64).expect("backup thread");
+    start_flusher(ep);
     serve(&mut pool, ep, msg);
 }
 
@@ -616,6 +618,121 @@ extern "C" fn tick_thread(ep: u64) -> ! {
             Ok(r) if r.word(0) != u64::MAX => r.word(0).clamp(20, 1000),
             _ => 1000,
         };
+    }
+}
+
+/// A commit's tail (its device flushes and superblock) runs on the flusher thread, so the
+/// serving thread answers lookups, stats and reads meanwhile: on VM 135 a commit's flushes
+/// took 5-131 s while piper's disk was busy (`flush data 30646 ms`, `superblock 38788 ms`),
+/// and every stat and open waited behind them, Frigate's SQLite opens for each API
+/// request among them. Anything that changes the pool waits for the tail (`tail_settle`).
+/// The job: superblock slot and bytes. The result: flush and superblock times (us) or why not.
+static TAIL_JOB: spin::Mutex<Option<(usize, Vec<u8>)>> = spin::Mutex::new(None);
+static TAIL_DONE: spin::Mutex<Option<Result<[u64; 3], String>>> = spin::Mutex::new(None);
+/// The flusher's notifications: a job is waiting; a job is done.
+static TAIL_NTF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TAIL_DONE_NTF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// When the tail in flight started (us), and the requests answered while it ran.
+static TAIL_STARTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static TAIL_SERVED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// The tick's interval while a tail is in flight (ms): it finishes the tail once done.
+const TAIL_TICK_MS: u64 = 50;
+
+fn start_flusher(ep: CapSlot) {
+    let (Ok(start), Ok(done)) = (ipc::notification_create(), ipc::notification_create()) else {
+        dprintln!("casd: no flusher (notifications); commits flush on the serving thread");
+        return;
+    };
+    TAIL_NTF.store(start as u64, core::sync::atomic::Ordering::Relaxed);
+    TAIL_DONE_NTF.store(done as u64, core::sync::atomic::Ordering::Relaxed);
+    thread::spawn(flusher_thread, ep as u64).expect("flusher thread");
+}
+
+/// Is there a flusher to take commit tails?
+fn flusher() -> bool {
+    TAIL_NTF.load(core::sync::atomic::Ordering::Relaxed) != 0
+}
+
+/// Hands a commit's tail to the flusher (the pool keeps the rest: `Pool::tail_begin`).
+fn tail_start(job: (usize, Vec<u8>)) {
+    *TAIL_JOB.lock() = Some(job);
+    TAIL_STARTED.store(uptime_us(), core::sync::atomic::Ordering::Relaxed);
+    TAIL_SERVED.store(0, core::sync::atomic::Ordering::Relaxed);
+    let _ = ipc::signal(TAIL_NTF.load(core::sync::atomic::Ordering::Relaxed) as CapSlot, 1);
+}
+
+/// With a tail in flight: finishes it if the flusher is done; otherwise waits for it when
+/// the request (`what`) may change the pool, or counts a request answered meanwhile.
+fn tail_settle(pool: &mut Pool, wait: bool, what: &str) {
+    let asked = uptime_us();
+    loop {
+        if let Some(r) = TAIL_DONE.lock().take() {
+            match r {
+                Ok(us) => pool.tail_done(us),
+                Err(e) => {
+                    dprintln!("casd: commit failed: {e}");
+                    pool.tail_failed();
+                }
+            }
+            let now = uptime_us();
+            let took = now.saturating_sub(TAIL_STARTED.load(core::sync::atomic::Ordering::Relaxed)) / 1000;
+            let waited = now.saturating_sub(asked) / 1000;
+            if took >= 1000 || waited >= 1000 {
+                dprintln!("casd: a commit's flushes and superblock took {took} ms; {} request(s) answered meanwhile; {}",
+                    TAIL_SERVED.load(core::sync::atomic::Ordering::Relaxed),
+                    if waited > 0 { alloc::format!("a {what} waited {waited} ms for them") } else { String::from("none waited") });
+            }
+            return;
+        }
+        if !wait {
+            TAIL_SERVED.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            return;
+        }
+        let _ = ipc::wait(TAIL_DONE_NTF.load(core::sync::atomic::Ordering::Relaxed) as CapSlot);
+    }
+}
+
+/// May this request be answered while a commit's tail is in flight? Only what reads the
+/// pool: the tail's superblock names the pages and segments the commit wrote, and nothing
+/// may change them (or reuse what the commit freed) until it is durable.
+fn reads_only(pool: &mut Pool, req: &Req) -> bool {
+    match req.label {
+        s::RESOLVE | s::STAT | s::GETATTR | s::ATTRS | s::FIND | s::LIST | s::READ | s::READ_FRAME | s::INFO | s::USAGE | s::INSTALLED | s::TICK => true,
+        // A handle nothing wrote through closes without a change (`Pool::close`).
+        s::CLOSE => !pool.close_changes(Handle(req.w[0])),
+        // A handle is the server's own record; truncation changes the file.
+        s::OPEN => req.w[1] & s::OPEN_TRUNC == 0,
+        _ => false,
+    }
+}
+
+/// Runs commit tails: one device flush (the data and metadata partitions are one disk
+/// behind one blkd, so one flush covers both), the superblock, a flush.
+extern "C" fn flusher_thread(_ep: u64) -> ! {
+    let start = TAIL_NTF.load(core::sync::atomic::Ordering::Relaxed) as CapSlot;
+    let done = TAIL_DONE_NTF.load(core::sync::atomic::Ordering::Relaxed) as CapSlot;
+    let meta = ipc::Message::new(blk::INFO).call(BLK).ok().map(|r| r.word(0)).unwrap_or(0);
+    let mut dev = BlkDev::open(BLK, blk::PART_META, meta).ok();
+    loop {
+        let _ = ipc::wait(start);
+        let Some((slot, sb)) = TAIL_JOB.lock().take() else { continue };
+        let r = match dev.as_mut() {
+            None => Err(String::from("the flusher has no metadata device")),
+            Some(d) => {
+                let t0 = uptime_us();
+                d.flush().and_then(|_| {
+                    let t1 = uptime_us();
+                    d.write(slot as u64, &sb)?;
+                    d.flush()?;
+                    Ok([t1 - t0, 0, uptime_us() - t1])
+                }).map_err(|e| alloc::format!("flush or superblock: {e}"))
+            }
+        };
+        *TAIL_DONE.lock() = Some(r);
+        // Never a call to the server: it may be waiting for this very signal (a request
+        // that changes the pool), and a call would wait for it in turn. The tick thread
+        // comes every TAIL_TICK_MS while a tail is in flight and finishes it.
+        let _ = ipc::signal(done, 1);
     }
 }
 
@@ -1381,7 +1498,20 @@ impl Server<'_> {
                 _ => fail(ENOENT, "nothing installed with that tag"),
             },
             s::TICK => {
-                if let Err(e) = self.pool.tick() {
+                // A commit's flushes in flight: nothing that changes the pool until they end.
+                if self.pool.tail_pending() {
+                    return Ok(words(&[TAIL_TICK_MS]));
+                }
+                if flusher() {
+                    match self.pool.tick_begin() {
+                        Ok(Some(job)) => {
+                            tail_start(job);
+                            return Ok(words(&[TAIL_TICK_MS]));
+                        }
+                        Ok(None) => {}
+                        Err(e) => dprintln!("casd: commit failed: {e}"),
+                    }
+                } else if let Err(e) = self.pool.tick() {
                     dprintln!("casd: commit failed: {e}");
                 }
                 // Written data is chunked ahead of the commit, a few MiB per tick, with the
@@ -1404,10 +1534,24 @@ impl Server<'_> {
                 // less is free: a recorder that never pauses would otherwise fill the pool
                 // with dead data.
                 let quiet = now_ms().saturating_sub(LAST_CLIENT_MS.load(core::sync::atomic::Ordering::Relaxed)) >= CLEAN_QUIET_MS;
-                match self.pool.maintain(quiet && self.pool.next_deadline().is_none()) {
+                let idle = quiet && self.pool.next_deadline().is_none();
+                let cleaned = if flusher() {
+                    self.pool.maintain_begin(idle).map(|(r, job)| {
+                        if let Some(job) = job {
+                            tail_start(job);
+                        }
+                        r
+                    })
+                } else {
+                    self.pool.maintain(idle)
+                };
+                match cleaned {
                     Ok((n, bytes)) if n > 0 => dprintln!("casd: cleaner emptied {n} segment(s), moved {} KiB", bytes >> 10),
                     Ok(_) => {}
                     Err(e) => dprintln!("casd: cleaner: {e}"),
+                }
+                if self.pool.tail_pending() {
+                    return Ok(words(&[TAIL_TICK_MS]));
                 }
                 let next = self.pool.next_deadline().unwrap_or(u64::MAX);
                 Ok(words(&[if ahead_left { next.min(AHEAD_TICK_MS) } else { next }]))
@@ -1596,6 +1740,10 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
         });
         pool.set_time(now_ms());
         let label = req.label;
+        if pool.tail_pending() {
+            let wait = !reads_only(pool, &req);
+            tail_settle(pool, wait, &alloc::format!("{} (label {:#x})", op_name(label), label));
+        }
         // A write needs a free segment for what it adds: if dead data holds the space, the
         // cleaner makes some first (rare: the tick keeps ahead of it under pressure).
         if matches!(label, s::WRITE | s::WRITE_FRAME | s::CREATE) && pool.free_segments().0 < 2 {

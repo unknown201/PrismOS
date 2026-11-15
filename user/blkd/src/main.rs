@@ -331,6 +331,7 @@ impl Disk {
         self.physical_flush()
     }
     fn physical_flush(&mut self) -> Result<(), String> {
+        flush_delay();
         let req = self.req.as_ref().ok_or("no target disk")?;
         let q = self.q.as_mut().ok_or("no target disk")?;
         let t = self.t.as_ref().ok_or("no target disk")?;
@@ -451,7 +452,42 @@ impl Disk {
     }
 }
 
+/// A test knob (QEMU `-fw_cfg name=opt/prism/blk-flush-delay-ms`, passed on by init as
+/// `flush-delay-ms=N`): every device flush first waits N ms, as a flush took 5-38 s on
+/// VM 135's disk on piper while other guests wrote (casd: `flush data 30646 ms`). Off
+/// (0) unless the host sets it.
+static FLUSH_DELAY_MS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static FLUSH_DELAY_NTF: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// From this uptime on (seconds; `flush-delay-after-s=S`): boot is not slowed with it.
+static FLUSH_DELAY_AFTER_S: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+fn flush_delay() {
+    let ms = FLUSH_DELAY_MS.load(core::sync::atomic::Ordering::Relaxed);
+    if ms == 0 || prism_rt::sys::uptime_us() / 1_000_000 < FLUSH_DELAY_AFTER_S.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
+    let ntf = FLUSH_DELAY_NTF.load(core::sync::atomic::Ordering::Relaxed) as CapSlot;
+    let _ = ipc::timer_set(ntf, ms, 1);
+    let _ = ipc::wait(ntf);
+}
+
 fn main(_arg: u64) {
+    for word in prism_abi::ProgramInfo::current().args().split_whitespace() {
+        if let Some(s) = word.strip_prefix("flush-delay-after-s=").and_then(|v| v.parse::<u64>().ok()) {
+            FLUSH_DELAY_AFTER_S.store(s, core::sync::atomic::Ordering::Relaxed);
+        }
+        if let Some(ms) = word.strip_prefix("flush-delay-ms=").and_then(|v| v.parse::<u64>().ok())
+            && ms > 0
+            && let Ok(n) = ipc::notification_create()
+        {
+            FLUSH_DELAY_NTF.store(n as u64, core::sync::atomic::Ordering::Relaxed);
+            FLUSH_DELAY_MS.store(ms, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let ms = FLUSH_DELAY_MS.load(core::sync::atomic::Ordering::Relaxed);
+    if ms > 0 {
+        dprintln!("blkd: test knob: every flush waits {ms} ms first (from {} s uptime)", FLUSH_DELAY_AFTER_S.load(core::sync::atomic::Ordering::Relaxed));
+    }
     let ntf = ipc::notification_create().expect("blk notification");
     let Some(t) = Transport::open(&BLK_IDS, ntf, BIT_IRQ) else {
         dprintln!("blkd: no virtio-blk device; serving nothing");
