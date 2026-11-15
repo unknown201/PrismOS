@@ -525,12 +525,53 @@ stream into access units. Live on VM 126 with the five cameras (10:13 to 10:18 U
 five detect streams decoded by the card at 5.0 to 5.1 frames a second, the garage
 camera's from its 2592x1944 main stream, pictures clean.
 
-**What it did to the CPU, and what the CPU is really spent on.** Nothing visible: 1.7
-cores busy in the guest, against 1.3 the night before with FFmpeg decoding. A kernel
-profile of 25 s said why: linuxd 1.19 cores, netd 0.23, gpud 0.03, every Linux program
-together about 0.2. Decoding was never the cost; serving Linux system calls is. Half of
-linuxd's time was in its allocator's two functions (see `user/prism-rt/src/small.rs`,
-"A cache per thread"), which is the first thing changed.
+**What it did to the CPU, and what the CPU is really spent on (VM 126, 8 vCPUs, 12 GiB,
+the five cameras at 5 frames a second, GPU detector; 2026-11-15).** Busy CPU is from the
+node's idle counters over 60 s, the shares from a 25 s kernel profile (`top prof`):
+
+| Configuration | Guest busy | At the host (kvm) | linuxd | netd |
+|---|---|---|---|---|
+| FFmpeg decodes and records (the night before) | 1.3 cores | 1.9 | | |
+| GPU decode, FFmpeg records | 1.70 | 1.9 | 1.19 | 0.23 |
+| the same with a block cache per thread in prism-rt | 1.10 | 1.6 | 0.66 | 0.24 |
+| the same with the native recorder (`PRISM_RECORDER=1`) | 0.57 | 0.86 | 0.24 | 0.27 |
+| Docker on the same host, same cameras, CPU detector (2026-11-14) | 0.28 to 0.43 | | | |
+
+Three things, none of them the decoder:
+
+- **Decoding was never the cost.** With the card decoding, gpud is 0.03 cores and every
+  Linux program together about 0.2; the node was busy serving Linux system calls.
+- **Half of linuxd's time was its allocator.** `alloc_small` and `dealloc`, one spin lock
+  per block size shared by every serve thread: 0.56 of linuxd's 1.19 cores. Each thread
+  now has a cache of its own (`user/prism-rt/src/small.rs`, "A cache per thread"; every
+  native service gets it).
+- **The record FFmpegs were most of the rest.** Five of them read the cameras' main
+  streams with a `poll` and two `recvfrom` per packet (9000 of each a second through
+  linuxd and netd). With `recorderd` recording (29 segments a minute, 165 MiB a minute
+  into the store) they are gone. Getting it to run beside Frigate on a two-node cluster
+  needed three fixes: procd's leader gave up on a workload's later components when the
+  first, started on another node, answered late (the fabric's proxy waits three seconds;
+  Frigate's root file system takes longer), a workload's components on a node that is not
+  the leader did not end together, and `abi = "native"` on a component of a Linux program
+  was not read; and the launcher did not read `PRISM_RECORDER` from `/config/prism.env`
+  as its manifest says.
+
+The detector is not slowed by sharing the card with the decoder: `detect check` with the
+five streams being decoded gives 12.8 ms a frame on the card, 17.6 ms as the caller sees
+it (12.4 and 14.9 before).
+
+What is left of the difference to Docker, by the last profile: netd 0.27 (the recorder's
+and FFmpeg's stream reads), linuxd 0.24, recorderd 0.05, gpud 0.03. The detect streams
+still pass through FFmpeg and a Python program each; a native reader would take them out
+of linuxd as the recorder did for the main streams.
+
+**Memory** was 6.4 GiB in use of 10.1 on this node in every configuration (Docker: 1.4
+GiB). Not analysed yet. By the code, not by measurement: this test volume keeps its
+2.2 GiB ramdisk in memory, and procd hands linuxd the 2.2 GiB root file system archive
+in a frame of its own, so more than 4 GiB of it is the image twice, which Docker keeps
+on disk. Stopping and starting Frigate also leaves memory behind: after three or four
+restarts on one boot the next start fails with `frigate-check-rootfs.tar: frame:
+OutOfMemory` (seen on VM 126 and on VM 135, which had to be rebooted at 11:56 UTC).
 
 **What remains, in order, with my estimates:**
 

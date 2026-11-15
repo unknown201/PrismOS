@@ -1058,6 +1058,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-detect",
+ "prism-h264",
  "prism-rt",
  "prism-store",
 ]
