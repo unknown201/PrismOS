@@ -372,6 +372,77 @@ repeated; the procd fix belongs to the Frigate bring-up thread), the two fought 
 recording files, Frigate's stats froze after about two minutes and it reported no
 detections. There is no Frigate-level detector figure yet.
 
+### Frigate's own detector on the card (2026-11-15)
+
+`run frigate-gpu-check -B /gpu-detect.py` (`tools/fixtures/frigate-gpu-detect.py`) runs
+inside the Frigate runtime on VM 126 without cameras: a 320x320 photo (a bus and people)
+goes through `PrismNativeDetector.detect_raw` as Frigate's detector process calls it, then
+through the same plugin on its CPU fallback:
+
+```text
+detectd: node #820: 260 launches of 11 kernels; ... planned in 74 ms, loaded in 2260 ms
+gpu-detect: GPU: 13.29 ms per detect_raw (best 11.68; 10.03 ms of it on the card), 4 detections over 0.5
+gpu-detect: CPU fallback (ONNX Runtime): 40.02 ms per detect_raw (best 34.10)
+gpu-detect:   class 5 score 0.937 box [0.213, 0.021, 0.688, 0.993]
+gpu-detect:   class 0 score 0.914 box [0.365, 0.062, 0.841, 0.303]
+gpu-detect:   class 0 score 0.886 box [0.357, 0.827, 0.812, 0.999]
+gpu-detect:   class 0 score 0.861 box [0.373, 0.275, 0.796, 0.426]
+gpu-detect: OK: 5 detections agree with the CPU's to within 0.01; GPU 3.0x faster per call
+```
+
+So the plugin, the system call from CPython, detectd and upstream's post-processing give
+the CPU's detections, at about a third of the CPU's time on this VM (8 vCPUs of an
+i9-9900KF, ONNX Runtime's default threads). What is still missing is the same under a
+running Frigate with cameras: that run needs VM 135's Frigate stopped, which the sessions'
+safety checks left to Josh.
+
+## GPU video decode (started 2026-11-15)
+
+Josh's goal is decode on the GPU as well as detection. What the survey of 2026-11-13
+called "weeks" is smaller than feared, because NVIDIA publishes the decoder's whole
+interface and the card does the entropy decoding itself:
+
+- [`classes/video/clc5b0.h`](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/video/clc5b0.h)
+  in open-gpu-doc lists the decoder class's methods (`SET_APPLICATION_ID` with H.264 = 3
+  and HEVC = 7, `SET_DRV_PIC_SETUP_OFFSET`, `SET_IN_BUF_BASE_OFFSET`, the picture luma and
+  chroma offsets, `SET_NVDEC_STATUS_OFFSET`, `EXECUTE`). Turing's class is `0xc4b0`
+  (`clc4b0.h` in open-gpu-kernel-modules has only the number); the methods are the same.
+- [`classes/video/nvdec_drv.h`](https://github.com/NVIDIA/open-gpu-doc/blob/master/classes/video/nvdec_drv.h)
+  has the picture setup structures (`nvdec_h264_pic_s`, `nvdec_hevc_pic_s`, the status
+  block). They carry sequence and picture parameters and the reference list; the slice
+  data goes to the card as it is in the stream.
+
+**Step 1, done on the RTX 2060: the engine is reachable.** `gpu nvdec` makes a channel
+bound to NVDEC0 (`NV2080_ENGINE_TYPE_NVDEC0` = 0x13; the FIFO table lists it on runlist 1)
+and a `0xc4b0` decoder object on it:
+
+```text
+gpud: channel 2 (0xf1f00002): VA space 0x90f10002 ..., bound to engine 0x13 and scheduled
+gpud: channel 2: NVDEC context of 0x1000 bytes at VRAM 0x306a000, VA 0x10001000, promoted
+gpud: 52 classes on the device; video: 0xc4b0 0xc4b7
+gpud: video decoder class 0xc4b0 (0xdec00000) on channel 2; work submit token 0x10002
+```
+
+The RM refused the object (`rpc_result 0x1f`, invalid argument) until the channel had an
+engine context: as for graphics, the client supplies it. open-gpu-kernel-modules'
+`kernel_falcon.c` (`kflcnAllocContext`) shows what the kernel driver does and gpud now
+does the same: 4096 bytes (`FLCN_CTX_ENG_BUFFER_SIZE_HW`) of zeroed VRAM mapped in the
+channel's VA space, then `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` with that virtual address, the
+engine type and the channel. The class list also shows the encoder (`0xc4b7`).
+
+**What remains, in order, with my estimates:**
+
+| Step | Size |
+|---|---|
+| 2. One H.264 intra frame decoded: surfaces and work buffers in VRAM, `nvdec_h264_pic_s` filled from the SPS/PPS/slice header of a test clip, the methods and `EXECUTE`, the status block read back, the picture compared with FFmpeg's | 3 to 5 days |
+| 3. A whole stream: reference pictures (the DPB and picture order counts), P and B frames, the cameras' sub and main stream profiles | 3 to 5 days |
+| 4. HEVC, if a camera needs it (the Reolink and Amcrest sub streams are H.264) | 3 to 4 days |
+| 5. Frigate's detect path on it: frames scaled on the card to the detect size and handed to Frigate without FFmpeg decoding (a native camera reader as `recorderd` is for recording, or an FFmpeg hardware-decode device); the detector can then take its input straight from VRAM | 1 to 2 weeks |
+
+The camera benchmark measured CPU decode at about 3% of the machine for five sub streams
+at 20 fps, so step 5's gain is in the copies and the scaling around decode more than in
+decode itself; it is still what "decoder on the GPU" needs.
+
 ### Checking it
 
 ```sh
