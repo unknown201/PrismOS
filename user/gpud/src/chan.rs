@@ -603,7 +603,7 @@ impl Rm {
         let ctx_pa = self.vram.alloc(ctx_bytes, 4096)?;
         vram_zero(&bar0, ctx_pa, ctx_bytes)?;
         let ctx_va = chan.vmm.alloc_va(ctx_bytes, 4096)?;
-        chan.vmm.map(ctx_va, ctx_pa, ctx_bytes, true, false, true)?;
+        chan.vmm.map(ctx_va, ctx_pa, ctx_bytes, true, false, false)?;
         chan.vmm.flush(&bar0)?;
         let mut promote = vec![0u8; 560];
         put32(&mut promote, 0, NV2080_ENGINE_TYPE_NVDEC0);
