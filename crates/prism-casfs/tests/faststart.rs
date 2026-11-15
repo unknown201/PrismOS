@@ -189,6 +189,8 @@ fn faststart_moves_with_api_reads() {
     println!("  data device: {} writes ({:.0} KiB avg), {} reads ({:.0} KiB avg) for {:.0} MB written",
         io.writes - io0.writes, (io.write_blocks - io0.write_blocks) as f64 * 4.0 / (io.writes - io0.writes).max(1) as f64,
         io.reads - io0.reads, (io.read_blocks - io0.read_blocks) as f64 * 4.0 / (io.reads - io0.reads).max(1) as f64, mb(written));
+    println!("  chunk cache: {} hits; device misses for clients {:.0} MB, materialize {:.0} MB, other {:.0} MB",
+        f.cache_hits, mb(f.miss_bytes[0]), mb(f.miss_bytes[1]), mb(f.miss_bytes[2]));
     println!("  files moved to fixed pages: {}; db chunk_avg {:#x}", f.paged_files, pool.stat(db).unwrap().chunk_avg);
     println!("  amplification: chunks stored {:.2}x, re-read to materialize {:.2}x, client reads {:.2}x of written",
         f.chunk_new as f64 / written as f64, f.miss_bytes[1] as f64 / written as f64, f.read as f64 / written as f64);
