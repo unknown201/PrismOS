@@ -56,6 +56,16 @@ impl Data {
         }
     }
 
+    /// Sends the combined writes if they hold any of `blocks` blocks from `block` (a read of
+    /// those must see them). Reads elsewhere (older chunks, as materialize and the cleaner
+    /// read them between writes) leave the buffer growing.
+    fn send_if_overlaps(&mut self, block: u64, blocks: u64) -> Result<()> {
+        match &self.pending {
+            Some((at, b)) if block < at + (b.len() / BLOCK) as u64 && *at < block + blocks => self.send(),
+            _ => Ok(()),
+        }
+    }
+
     /// Everything written so far on stable storage (the device's flush).
     pub fn flush(&mut self) -> Result<()> {
         self.send()?;
@@ -106,7 +116,7 @@ impl Data {
     /// it is stored, encrypted or not).
     pub fn copy_blocks(&mut self, from: u64, to: u64, blocks: u64) -> Result<()> {
         let mut b = vec![0u8; blocks as usize * BLOCK];
-        self.send()?;
+        self.send_if_overlaps(from, blocks)?;
         self.dev.read(from, &mut b)?;
         self.write_combined(to, &b)
     }
@@ -114,7 +124,7 @@ impl Data {
     /// Reads a chunk's stored bytes back, checking its header against `id` and the length.
     pub fn read_chunk(&mut self, block: u64, stored_len: usize, id: &[u8; 32]) -> Result<Vec<u8>> {
         let mut b = vec![0u8; chunk_blocks(stored_len) as usize * BLOCK];
-        self.send()?;
+        self.send_if_overlaps(block, chunk_blocks(stored_len))?;
         self.dev.read(block, &mut b)?;
         if get_u32(&b, 28) != crc32c(&b[..28]) || b[..16] != id[..16] || get_u32(&b, 16) as usize != stored_len {
             return Err(Error::Corrupt("chunk header"));

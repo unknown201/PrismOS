@@ -87,6 +87,7 @@ fn faststart_moves_with_api_reads() {
     let dbh = pool.open(db, OpenFlags::default()).unwrap();
 
     let before = pool.flow;
+    let io0 = *pool.io_data.borrow();
     let (mut writes, mut reads, mut ticks, mut commits_us) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut moves: Vec<Option<Move>> = (0..CAMERAS).map(|_| None).collect();
     // Retention: the oldest recordings go once 250 MB are kept (Frigate's storage maintainer).
@@ -184,6 +185,10 @@ fn faststart_moves_with_api_reads() {
     let all: Vec<u64> = writes.iter().chain(ticks.iter()).copied().collect();
     let worst_wait = *all.iter().max().unwrap_or(&0);
     println!("faststart: {:.0} MB written in {secs:.1} s of casd work ({:.1} MB/s); {} commits", mb(written), mb(written) / secs, commits_us.len());
+    let io = *pool.io_data.borrow();
+    println!("  data device: {} writes ({:.0} KiB avg), {} reads ({:.0} KiB avg) for {:.0} MB written",
+        io.writes - io0.writes, (io.write_blocks - io0.write_blocks) as f64 * 4.0 / (io.writes - io0.writes).max(1) as f64,
+        io.reads - io0.reads, (io.read_blocks - io0.read_blocks) as f64 * 4.0 / (io.reads - io0.reads).max(1) as f64, mb(written));
     println!("  files moved to fixed pages: {}; db chunk_avg {:#x}", f.paged_files, pool.stat(db).unwrap().chunk_avg);
     println!("  amplification: chunks stored {:.2}x, re-read to materialize {:.2}x, client reads {:.2}x of written",
         f.chunk_new as f64 / written as f64, f.miss_bytes[1] as f64 / written as f64, f.read as f64 / written as f64);
