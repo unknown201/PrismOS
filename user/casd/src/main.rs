@@ -1639,8 +1639,9 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
         // A request over a second says where its time went (on piper one write took 25.7 s).
         if took >= 1_000_000 {
             let (p, m, d) = (pool.phases, *pool.io_meta.borrow(), *pool.io_data.borrow());
-            dprintln!("casd: slow {} {} ms: write {} ms; {} commit(s): materialize {} ms ({} files, {} KiB), tree {} ms ({} pages), bitmap {} ms, flush data {} ms, flush meta {} ms, superblock {} ms; cleaner {} ms ({} KiB); data dev: {} writes {} KiB in {} ms, {} reads {} KiB in {} ms, {} flushes {} ms; meta dev: {} writes in {} ms, {} reads in {} ms, {} flushes {} ms",
-                op_name(label), took / 1000, p.write_us / 1000, p.commits, p.materialize_us / 1000, p.materialized_nodes, p.materialized_bytes >> 10, p.tree_us / 1000, p.tree_pages, p.bitmap_us / 1000, p.flush_data_us / 1000, p.flush_tree_us / 1000, p.superblock_us / 1000, p.clean_us / 1000, p.cleaned_bytes >> 10,
+            dprintln!("casd: slow {} {} ms: write {} ms; {} commit(s): materialize {} ms ({} files, {} KiB; cut {} ms, hash {} ms, seal {} ms, re-read {} ms, chunk records {} ms), tree {} ms ({} pages), bitmap {} ms, flush data {} ms, flush meta {} ms, superblock {} ms; cleaner {} ms ({} KiB); data dev: {} writes {} KiB in {} ms, {} reads {} KiB in {} ms, {} flushes {} ms; meta dev: {} writes in {} ms, {} reads in {} ms, {} flushes {} ms",
+                op_name(label), took / 1000, p.write_us / 1000, p.commits, p.materialize_us / 1000, p.materialized_nodes, p.materialized_bytes >> 10,
+                p.cut_us / 1000, p.hash_us / 1000, p.seal_us / 1000, p.reread_us / 1000, p.chunk_tree_us / 1000, p.tree_us / 1000, p.tree_pages, p.bitmap_us / 1000, p.flush_data_us / 1000, p.flush_tree_us / 1000, p.superblock_us / 1000, p.clean_us / 1000, p.cleaned_bytes >> 10,
                 d.writes, d.write_blocks * 4, d.write_us / 1000, d.reads, d.read_blocks * 4, d.read_us / 1000, d.flushes, d.flush_us / 1000,
                 m.writes, m.write_us / 1000, m.reads, m.read_us / 1000, m.flushes, m.flush_us / 1000);
         }
