@@ -350,6 +350,8 @@ def write_rootfs(index, selected, seed=None):
                  ('rtsp-check.py', ROOT / 'tools/fixtures/rtsp-check.py'),
                  # A read-only integrity check of Frigate's database (`run frigate-live-check -B /db-check.py`).
                  ('db-check.py', ROOT / 'tools/fixtures/db-check.py'),
+                 # The GPU detector plugin on a still frame (`run frigate-gpu-check -B /gpu-detect.py`).
+                 ('gpu-detect.py', ROOT / 'tools/fixtures/frigate-gpu-detect.py'),
                  # The PrismOS GPU detector plugin and its qualification check (docs/frigate-gpu.md).
                  ('opt/frigate/frigate/prism_gpu.py', ROOT / 'linux/frigate/runtime/prism_gpu.py'),
                  ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', ROOT / 'linux/frigate/runtime/prism_nvidia.py'),
