@@ -282,10 +282,18 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             // 4095 to the program: SQLite's fsync failed with SQLITE_IOERR_FSYNC).
             FdKind::Remote(ino, _) if crate::storeop::may_defer() => crate::storeop::defer_sync(t, a[0], ino).and_then(Err),
             FdKind::Remote(ino, _) if crate::share::is_share_ino(ino) => crate::share::flush(ino).map(|_| 0),
-            FdKind::Remote(ino, _) => crate::filemap::flush_inode(ino).map(|_| 0),
+            FdKind::Remote(ino, _) => remote::fsync(ino).map(|_| 0),
+            // A store directory: its entries' changes (create, rename, unlink) durable.
+            FdKind::RemoteDir(_) => remote::sync_all().map(|_| 0),
             // Pipes, sockets, eventfds and the like have nothing to make durable: EINVAL, as
             // on Linux (it answered 0).
             FdKind::Pipe(..) | FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::EventFd(_) | FdKind::Epoll(_) | FdKind::TimerFd(_) => Err(EINVAL),
+            _ => Ok(0),
+        })),
+        // sync(2) and syncfs(2): everything written to the store durable.
+        SYS_SYNC | SYS_SYNCFS => ret(remote::sync_all().map(|_| 0)),
+        SYS_SYNC_FILE_RANGE => ret(t.fd(a[0]).map(|f| f.kind.clone()).and_then(|kind| match kind {
+            FdKind::Remote(ino, _) => remote::fsync(ino).map(|_| 0),
             _ => Ok(0),
         })),
         SYS_CHOWN | SYS_FCHOWN | SYS_FLOCK => ret(Ok(0)),
@@ -1107,6 +1115,9 @@ fn node_write(t: &mut Task, fd: u64, data: &[u8], at: Option<u64>) -> R {
                 return Err(crate::storeop::defer_write(t, fd, ino, off, data, at.is_none())?);
             }
             let k = remote::write(ino, off, data)?;
+            if t.fd(fd)?.flags() & O_DSYNC != 0 {
+                remote::fsync(ino)?;
+            }
             if at.is_none() {
                 let new_pos = if off == u64::MAX { remote::fstat(ino).map(|s| s.size).unwrap_or(0) } else { off + k as u64 };
                 t.fd_mut(fd)?.set_pos(new_pos);

@@ -935,6 +935,7 @@ impl Server<'_> {
     fn check(&mut self, q: &Req) -> R<()> {
         let w0 = q.w[0];
         match q.label {
+            s::FSYNC if w0 == 0 => Ok(()),
             s::TRUNCATE | s::FSYNC => self.target(w0, true),
             s::SETATTR | s::DELATTR | s::RESTORE => self.writable(w0),
             s::GETATTR | s::ATTRS | s::HISTORY | s::DIGEST | s::VERIFY => self.see(w0),
@@ -1090,6 +1091,9 @@ impl Server<'_> {
                 Ok(with_bytes(&[], t.into_bytes()))
             }
             s::FSYNC if w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
+            // A handle, a node address (linuxd's descriptors) or 0 (sync, a directory): the
+            // pool's durability is whole, so each makes everything written so far durable.
+            s::FSYNC if w[0] == 0 || w[0] & s::NODE != 0 => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
             s::FSYNC => self.pool.fsync(Handle(w[0])).map(|_| Out::default()).map_err(errno),
             s::CLOSE => {
                 if !self.acc.may_use(w[0], self.c) {
