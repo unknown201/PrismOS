@@ -114,13 +114,13 @@ fn site(i: usize) {
 fn seq() -> u64 { SEQ.fetch_add(1, Ordering::Relaxed) }
 
 /// Copy-on-write granularity: a write copies this much of a shared VMA, not all of it.
-const COW_CHUNK: u64 = 64 << 10;
+const COW_CHUNK: u64 = 16 << 10;
 
 /// Private anonymous memory is populated on first touch (`populate`), this much around
 /// the touched address; a mapping smaller than `LAZY_MIN` is populated up front (one
 /// syscall instead of a fault). Zeroing is the kernel's: a fresh frame never leaks.
-const LAZY_CHUNK: u64 = 64 << 10;
-const LAZY_MIN: u64 = 128 << 10;
+const LAZY_CHUNK: u64 = 16 << 10;
+const LAZY_MIN: u64 = 32 << 10;
 
 /// What the process maps a VMA with: never writable while it is copy-on-write.
 /// Stable backing for a shared-memory extent. The object has a local mapping for
