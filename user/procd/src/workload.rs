@@ -177,6 +177,44 @@ fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) ->
     r.label() == 0 && counts(r.word(0)) && is_program(core::str::from_utf8(&b[..n]).unwrap_or(""))
 }
 
+/// A running instance of `program` that no row names: (node, pid). A start on another
+/// node is a call through the fabric's proxy, which gives up after three seconds; loading
+/// a large program takes longer, so the call "fails" while the instance comes up. Without
+/// this the leader started it again (two Frigates on one node, 2026-11-14) and `stop` had
+/// nothing to stop.
+fn find_running(program: &str, my_node: &str, live: &[String]) -> Option<(String, u64)> {
+    let is_program = |label: &str| {
+        let label = label.split(" (+").next().unwrap_or(label);
+        label == program || label.strip_prefix(program).is_some_and(|r| r.starts_with('/'))
+    };
+    if let Some(p) = crate::TABLE.lock().procs.iter().find(|p| p.state == procd::STATE_RUNNING && is_program(&p.label)) {
+        return Some((String::from(my_node), p.pid));
+    }
+    for node in live.iter().filter(|n| n.as_str() != my_node) {
+        let Some(ep) = procd_at(node) else { continue };
+        let r = ipc::Message::new(procd::LIST).call(ep);
+        let _ = cap::delete(ep);
+        let Ok(r) = r else { continue };
+        if r.label() != 0 {
+            continue;
+        }
+        // n, then four words per process (pid, state, threads, cpu); the bytes after them
+        // are `label\0reason\0user\0` per process.
+        let n = (r.word(0) as usize).min(8);
+        let mut text = [0u8; 700];
+        let len = r.bytes_at(1 + n * 4, &mut text);
+        let mut fields = text[..len].split(|&b| b == 0);
+        for i in 0..n {
+            let label = core::str::from_utf8(fields.next().unwrap_or(&[])).unwrap_or("");
+            let (_, _) = (fields.next(), fields.next());
+            if r.word(2 + i * 4) == procd::STATE_RUNNING && is_program(label) {
+                return Some((node.clone(), r.word(1 + i * 4)));
+            }
+        }
+    }
+    None
+}
+
 /// Whether an instance that is not running ended on its node (its procd still knows the
 /// pid: a crash, or a kill) rather than going with the node (gone, or rebooted since: its
 /// procd starts a new table).
@@ -401,6 +439,14 @@ pub fn reconcile() {
         match (r.running, up) {
             (true, false) => {
                 if last_try(&r.name).is_some_and(|t| now < t + backoff_ms(r.restarts)) {
+                    continue;
+                }
+                // An instance may be running that the row does not name (see find_running).
+                if let Some((n, p)) = find_running(&r.program, &me, &live) {
+                    set_started(&r.name, &n, p);
+                    let _ = s.set_attr(r.id, "instance", alloc::format!("{n} {p}").as_bytes());
+                    note(&s, r.id, &alloc::format!("{} s: found running on {n} (pid {p})", now / 1000));
+                    dprintln!("procd: workload {} is running on {n} (pid {p}); the start that made it did not answer in time", r.name);
                     continue;
                 }
                 let (nets, hint) = match network_for(&s, &r, &all) {
