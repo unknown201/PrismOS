@@ -16,6 +16,7 @@ The model the GPU runs is the machine's (`model onnx detector` in the store), no
 file; the plugin refuses to start when their sizes differ.
 """
 import logging
+import time
 from typing import Literal
 
 from pydantic import Field
@@ -61,6 +62,7 @@ class PrismNativeDetector(DetectionApi):
     def __init__(self, detector_config: PrismNativeDetectorConfig):
         super().__init__(detector_config)
         self.fallback = detector_config.fallback
+        self.total_ms = 0.0
         self.model_path = detector_config.model.path
         self.onnx_model_type = detector_config.model.model_type
         self.onnx_model_px = detector_config.model.input_pixel_format
@@ -71,6 +73,11 @@ class PrismNativeDetector(DetectionApi):
             self.model = NativeModel()
             if (self.model.width, self.model.height) != (self.width, self.height):
                 raise DetectUnavailable(f'the GPU model is {self.model.width}x{self.model.height}, the configuration says {self.width}x{self.height}')
+            # One frame through the service now: Frigate's inference time is a slow average
+            # that started at the first call, and the first call is the slowest.
+            import numpy as np
+            self.model.run(None, {'images': np.zeros((1, self.height, self.width, 3), np.uint8)})
+            self.model.timings()
             logger.info('prism_native: detecting on the GPU (%dx%d)', self.width, self.height)
         except DetectUnavailable as exc:
             self.use_cpu(exc)
@@ -85,7 +92,15 @@ class PrismNativeDetector(DetectionApi):
         # Upstream's model execution and detection post-processing, on either model.
         from frigate.detectors.plugins.onnx import ONNXDetector
         try:
-            return ONNXDetector.detect_raw(self, tensor_input)
+            started = time.perf_counter()
+            result = ONNXDetector.detect_raw(self, tensor_input)
+            self.total_ms += (time.perf_counter() - started) * 1000
+            if isinstance(self.model, NativeModel) and self.model.calls >= 200:
+                calls, prepare, call, card = self.model.timings()
+                logger.info('prism_native: %d detections, %.1f ms each: frame %.1f, system call %.1f (card %.1f), the rest %.1f',
+                            calls, self.total_ms / calls, prepare, call, card, self.total_ms / calls - prepare - call)
+                self.total_ms = 0.0
+            return result
         except DetectUnavailable as exc:
             self.use_cpu(exc)
             return ONNXDetector.detect_raw(self, tensor_input)

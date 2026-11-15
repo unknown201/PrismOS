@@ -8,6 +8,7 @@ the node's GPU by `detectd`. No GPU library, device node or driver interface is 
 import ctypes
 import errno
 import os
+import time
 
 import numpy as np
 
@@ -55,6 +56,8 @@ class NativeModel:
         self._frame = np.zeros((self.height, self.width, self.channels), np.uint8)
         self._output = np.zeros(self.output_shape, np.float32)
         self.gpu_us = 0
+        self.calls = 0
+        self.spent = [0.0, 0.0, 0.0]
 
     def frame(self, tensor):
         """A Frigate input tensor as the [H, W, C] bytes the service takes."""
@@ -75,9 +78,24 @@ class NativeModel:
 
     def run(self, _outputs, feeds):
         (tensor,) = feeds.values()
+        t0 = time.perf_counter()
         np.copyto(self._frame, self.frame(tensor))
+        t1 = time.perf_counter()
         result = self._syscall(RUN, self._frame.ctypes.data, self._frame.nbytes, self._output.ctypes.data, self._output.nbytes)
+        t2 = time.perf_counter()
         if result < 0:
             raise DetectUnavailable(f'native GPU detection failed: {os.strerror(-result)}')
         self.gpu_us = result
+        # Where a call's time goes, for the log (the plugin reports it now and then):
+        # preparing the frame, the system call, and of that the card's own time.
+        self.calls += 1
+        self.spent[0] += (t1 - t0) * 1000
+        self.spent[1] += (t2 - t1) * 1000
+        self.spent[2] += result / 1000
         return [self._output]
+
+    def timings(self):
+        """(calls, mean ms preparing the frame, in the system call, on the card) since the last ask."""
+        calls, spent = self.calls, self.spent
+        self.calls, self.spent = 0, [0.0, 0.0, 0.0]
+        return (calls, *(v / max(calls, 1) for v in spent))
