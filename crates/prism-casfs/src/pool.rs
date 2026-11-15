@@ -43,6 +43,12 @@ const LIST_RUN: usize = 80;
 /// thread; with a Linux node's processes all reading the same configuration, database
 /// and log files, four chunks (the old limit) missed almost every time.
 const CHUNK_CACHE_BYTES: usize = 64 << 20;
+/// Written data past the commit policy's `dirty_bytes` is chunked by the host's ticks in
+/// slices (`Pool::tick`); a write commits on its own only past this many times it (the
+/// back-pressure that bounds the written data held in memory: 24 MiB with casd's 8 MiB).
+pub const DIRTY_HARD_FACTOR: u64 = 3;
+/// What a tick under size pressure leaves to the commit (an eighth of the policy's
+/// `dirty_bytes`: 1 MiB with casd's 8 MiB): below it the commit chunks the rest.
 /// What one `maintain` call may move (the cleaner's step between requests).
 pub const MAINTAIN_STEP: u64 = 1 << 20;
 /// Chunks just stored, kept apart from the read cache (oldest out first): what was written
@@ -340,6 +346,8 @@ pub struct Flow {
     pub miss_bytes: [u64; 3],
     /// Files moved to fixed pages.
     pub paged_files: u64,
+    /// Ticks that chunked a file ahead under size pressure instead of committing.
+    pub pressure_slices: u64,
 }
 
 impl Flow {
@@ -356,6 +364,7 @@ impl Flow {
             cache_hits: self.cache_hits - before.cache_hits,
             miss_bytes: core::array::from_fn(|i| self.miss_bytes[i] - before.miss_bytes[i]),
             paged_files: self.paged_files - before.paged_files,
+            pressure_slices: self.pressure_slices - before.pressure_slices,
         }
     }
 }
@@ -590,7 +599,10 @@ impl Pool {
             ilog_writes: 0,
             cleaned: (0, 0),
             flow: Flow::default(),
-            ahead_open_bytes: 16 << 20,
+            // Below the commit's dirty limit (8 MiB in casd): a file still open for writing
+            // with 2 MiB waiting is chunked ahead in a tick of its own. At 16 MiB nothing open
+            // was taken ahead and the size-triggered commit chunked everything at once.
+            ahead_open_bytes: 2 << 20,
             ahead_open_ms: 30_000,
             reader: 2,
             overwrites: BTreeMap::new(),
@@ -742,8 +754,22 @@ impl Pool {
     }
 
     /// Commits if the heuristic says so; returns the trigger that fired.
+    ///
+    /// Size pressure (written data past `dirty_bytes`) first chunks it a file at a time,
+    /// one per tick, so the host serves its queue between files (a write no longer commits
+    /// at `dirty_bytes`: only at DIRTY_HARD_FACTOR times it). On VM 135 a commit chunking
+    /// 7-8 MB in one request held every read 4 s. The commit follows once little is left or
+    /// nothing more can be taken ahead. Age and quiet commits, and durability requests
+    /// (close, fsync, sync tags), are unchanged.
     pub fn tick(&mut self) -> Result<Option<Trigger>> {
         match self.policy.decide(&self.activity()) {
+            Some(Trigger::Pressure) if self.dirty_bytes > self.policy.dirty_bytes / 8 && self.tree.dirty_pages() < self.policy.dirty_pages => {
+                if self.materialize_largest()? > 0 {
+                    self.flow.pressure_slices += 1;
+                    return Ok(None);
+                }
+                self.commit(Trigger::Pressure).map(|_| Some(Trigger::Pressure))
+            }
             Some(t) => self.commit(t).map(|_| Some(t)),
             None => Ok(None),
         }
@@ -800,6 +826,26 @@ impl Pool {
             done += pending;
         }
         Ok(done)
+    }
+
+    /// Under size pressure: the dirty file with the most written data waiting, open for
+    /// writing or not, is chunked (one file, so the host serves its queue before the next).
+    /// Files kept with history are left to the commit, as in `materialize_ahead`. Returns
+    /// the bytes taken.
+    fn materialize_largest(&mut self) -> Result<u64> {
+        let mut best: Option<(u64, u64)> = None;
+        let nodes: Vec<(u64, u64)> = self.dirty.iter().map(|(n, d)| (*n, d.extents.values().map(|v| v.len() as u64).sum())).collect();
+        for (n, pending) in nodes {
+            if pending == 0 || best.is_some_and(|(_, b)| b >= pending) || history_depth(&self.node_tags(n)?).is_some() {
+                continue;
+            }
+            best = Some((n, pending));
+        }
+        let Some((n, pending)) = best else { return Ok(0) };
+        self.materialize(n)?;
+        self.dirty_bytes = self.dirty_bytes.saturating_sub(pending);
+        self.phases.ahead_bytes += pending;
+        Ok(pending)
     }
 
     /// Is there written data a step of `materialize_ahead` could take?
@@ -2051,7 +2097,7 @@ impl Pool {
         self.handles.get_mut(&h.0).unwrap().wrote = true;
         if flags.sync || self.has_tag(node, "sync")? {
             self.durable(Trigger::Sync)?;
-        } else if self.dirty_bytes >= self.policy.dirty_bytes {
+        } else if self.dirty_bytes >= self.policy.dirty_bytes * DIRTY_HARD_FACTOR {
             self.commit(Trigger::Pressure)?;
         }
         Ok(at)
@@ -3090,7 +3136,7 @@ impl Pool {
         self.write_node(id, at, data)?;
         if self.has_tag(id, "sync")? {
             self.durable(Trigger::Sync)?;
-        } else if self.dirty_bytes >= self.policy.dirty_bytes {
+        } else if self.dirty_bytes >= self.policy.dirty_bytes * DIRTY_HARD_FACTOR {
             self.commit(Trigger::Pressure)?;
         }
         self.size(id)

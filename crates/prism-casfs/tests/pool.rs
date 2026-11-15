@@ -348,14 +348,21 @@ fn commit_heuristic() {
 fn random_crashes_keep_a_consistent_state() {
     let mut crashed = 0;
     let mut replayed = 0;
-    for seed in 1..=120u64 {
+    // CRASH_SEEDS=n runs more of them (the default 120 keeps the suite quick).
+    let seeds: u64 = std::env::var("CRASH_SEEDS").ok().and_then(|v| v.parse().ok()).unwrap_or(120);
+    for seed in 1..=seeds {
         let (c, r) = crash_once(seed);
         crashed += c as u32;
         replayed += r as u32;
     }
-    assert!(crashed >= 100, "only {crashed} of 120 runs lost power mid-way");
+    assert!(crashed as u64 >= seeds * 100 / 120, "only {crashed} of {seeds} runs lost power mid-way");
     assert!(replayed >= 10, "only {replayed} runs recovered through the intent log");
+    let slices = SLICES.load(std::sync::atomic::Ordering::Relaxed);
+    println!("random crashes: {crashed} of {seeds} lost power mid-way, {replayed} replayed the log, {slices} pressure slices");
+    assert!(slices > 0, "no tick chunked ahead under size pressure");
 }
+
+static SLICES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 type Model = BTreeMap<String, Vec<u8>>;
 
@@ -413,10 +420,13 @@ fn crash_once(seed: u64) -> (bool, bool) {
             }
         };
     }
-    'ops: for _ in 0..800 {
+    'ops: for step in 0..800u64 {
         if budget.exhausted() {
             break;
         }
+        // Time passes, so the host's tick commits by the policy (and chunks ahead in slices
+        // under size pressure) as casd's does.
+        p.set_time(1 + step * 40);
         let name = format!("{}", next() % 6);
         let path = format!("/f/{name}");
         let r = next() % 100;
@@ -470,7 +480,14 @@ fn crash_once(seed: u64) -> (bool, bool) {
                 // The cleaner moves chunks; the content must not change.
                 op!('ops, p.clean(4));
             }
-            90..=99 => {
+            90..=94 => {
+                // A tick that commits is a durability point; one that only chunked ahead
+                // changed nothing on disk that a mount reads.
+                if op!('ops, p.tick()).is_some() {
+                    durable = true;
+                }
+            }
+            95..=99 => {
                 op!('ops, p.commit(Trigger::Explicit));
                 durable = true;
             }
@@ -487,6 +504,7 @@ fn crash_once(seed: u64) -> (bool, bool) {
         }
     }
     let crashed = budget.exhausted();
+    SLICES.fetch_add(p.flow.pressure_slices, std::sync::atomic::Ordering::Relaxed);
     let generation = p.generation();
     drop(p);
     let mut p = Pool::mount_with(Box::new(m.clone()), Box::new(d.clone()), 2, secret).unwrap_or_else(|e| panic!("seed {seed}: mount failed: {e}"));
