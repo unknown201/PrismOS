@@ -62,7 +62,10 @@ impl Capability {
 // A Linux personality retains frames for all supervised processes. A single
 // Frigate interpreter has over 2,200 VMAs before forking its workers. Storage
 // grows on demand; ordinary processes retain the small initial allocation.
-pub const MAX_SLOTS: usize = 65_536;
+// linuxd holds a frame capability per populated chunk of every program's memory, and
+// one per root file system file read from the store: with Frigate's five cameras that
+// passed 65 536 and every new frame failed (ENOMEM, programs segfaulted; 2026-11-15).
+pub const MAX_SLOTS: usize = 1 << 20;
 
 pub struct CapTable {
     slots: slots::Slots<Capability>,
