@@ -1,0 +1,55 @@
+# Frigate on the node with the GPU (docs/frigate-gpu.md): the detector and the detect
+# streams' decoding on the card through detectd, the native recorder beside it, and
+# recordings, clips and exports on the cloud store share (the `skydrive` Samba share, in
+# its writable `prismos-frigate` folder; the share's user and password come from the host
+# through fw_cfg `opt/prism/share-credentials`, never from here). Once per machine:
+#   net define cameras vlan 5
+#   policy allow use network:cameras to svc:prism-frigate
+#   policy allow use service:gpu-detect to svc:prism-frigate
+#   store tag <the model `detect check` stored> detector
+# Without the grants the workload does not start (the refusal is in `user audit`).
+[program]
+name = "prism-frigate"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+# Two networks (VLAN proposal V5): the LAN (VLAN 2, the VM's untagged network: the Reolinks
+# and MQTT) and the camera VLAN (VLAN 5, delivered tagged: the Amcrests). The LAN is first,
+# so the workload keeps its MAC, its lease and the default route; the cameras' network is
+# used only for its own subnet. The VLAN id comes from the machine, not from here. Once per machine:
+#   net define cameras vlan 5
+#   policy allow use network:cameras to svc:prism-frigate
+# Without the grant the workload does not start (the refusal is in `user audit`).
+[[network]]
+name = "lan"
+address = "dhcp"
+
+[[network]]
+name = "cameras"
+address = "dhcp"
+
+[[component]]
+name = "prism-frigate"
+binary = "frigate-check"
+rootfs = "frigate-check-rootfs.tar"
+args = "-B /app-probe.py live"
+mounts = ["/config=/var/prism-frigate/config tags=prism-frigate", "/media/frigate=/var/prism-frigate/media tags=prism-frigate", "/media/frigate/recordings=share://10.20.25.5/skydrive/prismos-frigate/recordings", "/media/frigate/clips=share://10.20.25.5/skydrive/prismos-frigate/clips", "/media/frigate/exports=share://10.20.25.5/skydrive/prismos-frigate/exports", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
+services = ["gpu-detect"]
+# The detection service is the node's own: without this the cluster may place the
+# workload on a node that has no GPU.
+requires = ["gpu"]
+movable = false
+
+# The native recorder, as in the frigate workload (docs/proposals/2026-11-14-native-recorder.md):
+# it records only when /config/prism.env says PRISM_RECORDER=1.
+[[component]]
+name = "recorderd"
+abi = "native"
+binary = "recorderd"
+services = ["net", "store"]
+args = "config=/var/prism-frigate/config media=/var/prism-frigate/media tag=prism-frigate"
+# Beside Frigate, whose spool it fills: left to itself the cluster put it on the other node.
+requires = ["gpu"]
+movable = false
