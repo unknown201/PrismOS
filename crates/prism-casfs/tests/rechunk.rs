@@ -114,7 +114,7 @@ fn change(p: &mut Pool, id: u64, want: &mut Vec<u8>, rng: &mut Rng) {
 #[test]
 fn a_ranged_rechunk_equals_a_full_one() {
     for (seed, avg) in [(1u64, 16 << 10), (2, 16 << 10), (3, 64 << 10), (4, 32 << 10)] {
-        let mut rng = Rng(seed * 0x9E37_79B9_7F4A_7C15 | 1);
+        let mut rng = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         let (m, d) = (MemDev::new(16384), MemDev::new(65536));
         let mut p = pool(&m, &d, avg);
         let id = p.create(0, &["t"], Some("/f")).unwrap();
