@@ -468,7 +468,7 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                         let out_va = mem::map_frame(picture, out_pages, Rights::RW).map_err(|e| alloc::format!("map picture: {e:?}"))?;
                         // SAFETY: both frames stay mapped at these addresses until the unmaps below.
                         let (input, output) = unsafe { (core::slice::from_raw_parts(in_va as *const u8, len), core::slice::from_raw_parts_mut(out_va as *mut u8, out_pages as usize * 4096)) };
-                        let r = rm.nvdec_intra(gsp, input, output, set_object);
+                        let r = rm.nvdec_stream(gsp, input, output, set_object);
                         let _ = mem::unmap_from(0, in_va, in_pages);
                         let _ = mem::unmap_from(0, out_va, out_pages);
                         r
@@ -480,7 +480,7 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     let _ = cap::delete(c);
                 }
                 match result {
-                    Ok((w, h, report)) => ipc::Message::new(0).word(w as u64).word(h as u64).bytes(&report.as_bytes()[..report.len().min(gpu::MAX_BYTES)]),
+                    Ok((w, h, count, report)) => ipc::Message::new(0).word(w as u64).word(h as u64).word(count as u64).bytes(&report.as_bytes()[..report.len().min(gpu::MAX_BYTES)]),
                     Err(e) => {
                         dprintln!("gpud: NVDEC decode: {e}");
                         ipc::Message::new(1).bytes(&e.as_bytes()[..e.len().min(gpu::MAX_BYTES)])

@@ -662,30 +662,53 @@ impl Rm {
         Ok(g.log[start..].into())
     }
 
-    /// Decode the first picture of an H.264 Annex B stream, an intra picture, on the video
-    /// decoder (docs/frigate-gpu.md, GPU video decode, step 2), into `out` as NV12 (the
-    /// luma rows, then the interleaved chroma rows, at the coded size). Returns
-    /// (width, height, report). `set_object` also binds the class on subchannel 0 first.
-    pub fn nvdec_intra(&mut self, g: &mut Gsp, stream: &[u8], out: &mut [u8], set_object: bool) -> Result<(u32, u32, String), String> {
-        use prism_h264::{NAL_IDR, NAL_PPS, NAL_SPS, Pps, SliceHeader, Sps, nal_units, nvdec};
+    /// Decode the pictures of an H.264 Annex B stream on the video decoder
+    /// (docs/frigate-gpu.md, GPU video decode), in decoding order, into `out` as NV12 one
+    /// after the other (the luma rows, then the interleaved chroma rows, at the coded
+    /// size), as many as fit. Returns (width, height, pictures in `out`, report).
+    /// `set_object` also binds the class on subchannel 0 first.
+    pub fn nvdec_stream(&mut self, g: &mut Gsp, stream: &[u8], out: &mut [u8], set_object: bool) -> Result<(u32, u32, u32, String), String> {
+        use prism_h264::dpb::{Dpb, SURFACES};
+        use prism_h264::{NAL_IDR, NAL_PPS, NAL_SLICE, NAL_SPS, Pps, SliceHeader, Sps, nal_units, nvdec};
         if self.nvdec.is_none() {
             self.nvdec_probe(g)?;
         }
+        // The stream as pictures: the slices from one that starts at macroblock 0 to the
+        // next, each with the parameter sets in force.
         let units = nal_units(stream);
-        let sps = Sps::parse(units.iter().find(|n| n.kind == NAL_SPS).ok_or("no sequence parameter set in the stream")?.bytes)?;
-        let pps = Pps::parse(units.iter().find(|n| n.kind == NAL_PPS).ok_or("no picture parameter set in the stream")?.bytes, sps.chroma_format_idc)?;
-        let first = units.iter().position(|n| n.kind == NAL_IDR).ok_or("no IDR picture in the stream")?;
-        let slices: Vec<&[u8]> = units[first..].iter().take_while(|n| n.kind == NAL_IDR).map(|n| n.bytes).collect();
-        let header = SliceHeader::parse(slices[0], &sps, &pps)?;
-        let (width, height) = (sps.width_in_mbs as usize * 16, sps.frame_height_in_mbs() as usize * 16);
-        if out.len() < width * height * 3 / 2 {
-            return Err(alloc::format!("the picture is {width}x{height}: {} bytes of NV12, the frame holds {}", width * height * 3 / 2, out.len()));
+        let (mut sps, mut pps): (Option<Sps>, Option<Pps>) = (None, None);
+        let mut pictures: Vec<(Sps, Pps, SliceHeader, Vec<&[u8]>)> = Vec::new();
+        for n in &units {
+            match n.kind {
+                NAL_SPS => sps = Some(Sps::parse(n.bytes)?),
+                NAL_PPS => pps = Some(Pps::parse(n.bytes, sps.as_ref().ok_or("a picture parameter set before any sequence parameter set")?.chroma_format_idc)?),
+                NAL_SLICE | NAL_IDR => {
+                    let (Some(s), Some(p)) = (&sps, &pps) else { continue };
+                    let header = SliceHeader::parse(n.bytes, s, p)?;
+                    match pictures.last_mut() {
+                        Some(last) if header.first_mb_in_slice != 0 => last.3.push(n.bytes),
+                        // Decoding starts at an IDR picture.
+                        None if !header.idr => {}
+                        _ => pictures.push((s.clone(), p.clone(), header, alloc::vec![n.bytes])),
+                    }
+                }
+                _ => {}
+            }
         }
-        let (data, offsets) = nvdec::slice_data(&slices);
+        let first = &pictures.first().ok_or("no IDR picture in the stream")?.0;
+        let (width, height) = (first.width_in_mbs as usize * 16, first.frame_height_in_mbs() as usize * 16);
+        let picture_bytes = width * height * 3 / 2;
+        if out.len() < picture_bytes {
+            return Err(alloc::format!("the picture is {width}x{height}: {picture_bytes} bytes of NV12, the frame holds {}", out.len()));
+        }
+        if pictures.iter().any(|p| (p.0.width_in_mbs, p.0.frame_height_in_mbs(), p.0.max_num_ref_frames) != (first.width_in_mbs, first.frame_height_in_mbs(), first.max_num_ref_frames)) {
+            return Err(String::from("the stream changes size on the way"));
+        }
         let (luma, chroma) = (nvdec::Plane { width, rows: height }, nvdec::Plane { width, rows: height / 2 });
-        let pic = nvdec::Picture { stream_len: data.len() as u32, slice_count: slices.len() as u32, pitch_luma: luma.pitch() as u32, pitch_chroma: chroma.pitch() as u32, index: 0, reference: units[first].ref_idc != 0, field_order_cnt: [0, 0] };
-        let setup = nvdec::h264_pic_setup(&sps, &pps, &header, &pic)?;
-        let sizes = nvdec::sizes(&sps);
+        let sizes = nvdec::sizes(first);
+        let surfaces = (first.max_num_ref_frames as usize).clamp(1, SURFACES - 1) + 1;
+        let longest = pictures.iter().map(|p| p.3.iter().map(|s| s.len() + 3).sum::<usize>()).max().unwrap_or(0);
+        const MAX_SLICES: usize = 1023;
         let bar0 = g.bar0;
         let d = self.nvdec.as_mut().unwrap();
         // Everything the engine reads and writes is system memory mapped in its channel:
@@ -699,87 +722,134 @@ impl Rm {
             d.buffers.push(dma);
             Ok((d.buffers.len() - 1, va))
         };
-        let (i_setup, va_setup) = buffer(setup.len() as u64)?;
+        let (i_setup, va_setup) = buffer(nvdec::PIC_SETUP_BYTES as u64)?;
         let (i_status, va_status) = buffer(4096)?;
-        let (i_offsets, va_offsets) = buffer(offsets.len() as u64 * 4)?;
-        let (i_data, va_data) = buffer(data.len() as u64 + 4096)?;
-        let (_, va_coloc) = buffer(sizes.coloc_per_picture * 2)?;
+        let (i_offsets, va_offsets) = buffer((MAX_SLICES as u64 + 1) * 4)?;
+        let (i_data, va_data) = buffer(longest as u64 + 4096)?;
+        let (_, va_coloc) = buffer(sizes.coloc_per_picture * surfaces as u64)?;
         let (_, va_mbhist) = buffer(sizes.mbhist)?;
         let (_, va_history) = buffer(sizes.history)?;
-        // The surface: the luma plane, then the chroma plane, each in whole blocks.
-        let (i_surface, va_surface) = buffer((luma.bytes() + chroma.bytes()) as u64)?;
-        let va_chroma = va_surface + luma.bytes() as u64;
-        d.chan.vmm.flush(&bar0)?;
-        d.buffers[i_setup].as_mut()[..setup.len()].copy_from_slice(&setup);
-        for (i, o) in offsets.iter().enumerate() {
-            d.buffers[i_offsets].write_u32(i * 4, *o);
+        // A surface: the luma plane, then the chroma plane, each in whole blocks.
+        let mut surface: Vec<(usize, u64)> = Vec::new();
+        for _ in 0..surfaces {
+            surface.push(buffer((luma.bytes() + chroma.bytes()) as u64)?);
         }
-        d.buffers[i_data].as_mut()[..data.len()].copy_from_slice(&data);
+        d.chan.vmm.flush(&bar0)?;
 
         // The decoder's methods (open-gpu-doc classes/video/clc5b0.h; addresses in units of
         // 256 bytes), then a host semaphore release once the engine is idle.
         let at = |va: u64| (va >> 8) as u32;
-        let mut pb: Vec<u32> = Vec::new();
-        if set_object {
-            pb.extend([mthd(0, 0x0000, 1), NVC4B0_VIDEO_DECODER]);
-        }
-        pb.extend([mthd(0, 0x0200, 1), 3]); // SET_APPLICATION_ID: H264
-        pb.extend([mthd(0, 0x0400, 1), 3 | 1 << 4 | 1 << 6]); // SET_CONTROL_PARAMS: H264, GPTIMER_ON, ERR_CONCEAL_ON
-        pb.extend([mthd(0, 0x040C, 1), 0]); // SET_PICTURE_INDEX
-        pb.extend([mthd(0, 0x0404, 1), at(va_setup)]); // SET_DRV_PIC_SETUP_OFFSET
-        pb.extend([mthd(0, 0x0408, 1), at(va_data)]); // SET_IN_BUF_BASE_OFFSET
-        pb.extend([mthd(0, 0x0410, 1), at(va_offsets)]); // SET_SLICE_OFFSETS_BUF_OFFSET
-        pb.extend([mthd(0, 0x0424, 1), at(va_status)]); // SET_NVDEC_STATUS_OFFSET
-        pb.extend([mthd(0, 0x0414, 1), at(va_coloc)]); // SET_COLOC_DATA_OFFSET
-        pb.extend([mthd(0, 0x0500, 1), at(va_mbhist)]); // H264_SET_MBHIST_BUF_OFFSET
-        pb.extend([mthd(0, 0x0418, 1), at(va_history)]); // SET_HISTORY_OFFSET
-        for i in 0..17 {
-            // No references: every picture slot is the picture being decoded.
-            pb.extend([mthd(0, 0x0430 + i * 4, 1), at(va_surface)]); // SET_PICTURE_LUMA_OFFSETn
-            pb.extend([mthd(0, 0x0474 + i * 4, 1), at(va_chroma)]); // SET_PICTURE_CHROMA_OFFSETn
-        }
-        pb.extend([mthd(0, 0x0300, 1), 1 << 8]); // EXECUTE: AWAKEN
-        d.fence = d.fence.wrapping_add(1).max(1);
-        let fence = d.fence;
-        pb.extend([mthd(0, 0x5C, 5), d.sem_va as u32, (d.sem_va >> 32) as u32, fence, 0, 1 | (1 << 20)]);
-        for (i, w) in pb.iter().enumerate() {
-            d.push.write_u32(i * 4, *w);
-        }
-        let t0 = sys::uptime_us();
-        d.chan.submit(&bar0, d.push_va, pb.len() as u32, d.token);
-        loop {
-            if d.sem.read_u32(0) == fence {
-                break;
+        let mut dpb = Dpb::default();
+        let (mut done, mut total_us, mut slowest_us, mut bad) = (0usize, 0u64, 0u64, 0u32);
+        let mut kinds = String::new();
+        for (index, (sps, pps, header, slices)) in pictures.iter().enumerate() {
+            if slices.len() > MAX_SLICES {
+                return Err(alloc::format!("picture {index} has {} slices", slices.len()));
             }
-            let rc = g.rc_count;
-            g.drain()?;
-            let waited = sys::uptime_us() - t0;
-            if g.rc_count != rc || waited > 3_000_000 {
-                let status: Vec<String> = (0..6).map(|i| alloc::format!("{:#x}", d.buffers[i_status].read_u32(i * 4))).collect();
-                return Err(alloc::format!(
-                    "the decoder did not finish ({}); GP_GET {} GP_PUT {}; status words {}",
-                    if g.rc_count != rc { "the RM reported a channel error" } else { "3 s" },
-                    d.chan.gp_get(),
-                    d.chan.gp_put,
-                    status.join(" ")
-                ));
+            let poc = dpb.poc(sps, header)?;
+            let target = dpb.free_surface();
+            if target as usize >= surfaces {
+                return Err(alloc::format!("picture {index}: the stream holds more than its {} reference frames", surfaces - 1));
             }
-            if waited > SPIN_US {
-                sys::yield_now();
+            let (data, offsets) = nvdec::slice_data(slices);
+            let pic = nvdec::Picture { stream_len: data.len() as u32, slice_count: slices.len() as u32, pitch_luma: luma.pitch() as u32, pitch_chroma: chroma.pitch() as u32, index: target, reference: header.ref_idc != 0, field_order_cnt: poc };
+            let setup = nvdec::h264_pic_setup(sps, pps, header, &pic, &dpb.refs)?;
+            d.buffers[i_setup].as_mut()[..setup.len()].copy_from_slice(&setup);
+            for (i, o) in offsets.iter().enumerate() {
+                d.buffers[i_offsets].write_u32(i * 4, *o);
             }
+            d.buffers[i_data].as_mut()[..data.len()].copy_from_slice(&data);
+            for i in 0..4 {
+                d.buffers[i_status].write_u32(i * 4, 0);
+            }
+
+            let mut pb: Vec<u32> = Vec::new();
+            if set_object && index == 0 {
+                pb.extend([mthd(0, 0x0000, 1), NVC4B0_VIDEO_DECODER]);
+            }
+            pb.extend([mthd(0, 0x0200, 1), 3]); // SET_APPLICATION_ID: H264
+            pb.extend([mthd(0, 0x0400, 1), 3 | 1 << 4 | 1 << 6]); // SET_CONTROL_PARAMS: H264, GPTIMER_ON, ERR_CONCEAL_ON
+            pb.extend([mthd(0, 0x040C, 1), index as u32]); // SET_PICTURE_INDEX: a count of pictures
+            pb.extend([mthd(0, 0x0404, 1), at(va_setup)]); // SET_DRV_PIC_SETUP_OFFSET
+            pb.extend([mthd(0, 0x0408, 1), at(va_data)]); // SET_IN_BUF_BASE_OFFSET
+            pb.extend([mthd(0, 0x0410, 1), at(va_offsets)]); // SET_SLICE_OFFSETS_BUF_OFFSET
+            pb.extend([mthd(0, 0x0424, 1), at(va_status)]); // SET_NVDEC_STATUS_OFFSET
+            pb.extend([mthd(0, 0x0414, 1), at(va_coloc)]); // SET_COLOC_DATA_OFFSET
+            pb.extend([mthd(0, 0x0500, 1), at(va_mbhist)]); // H264_SET_MBHIST_BUF_OFFSET
+            pb.extend([mthd(0, 0x0418, 1), at(va_history)]); // SET_HISTORY_OFFSET
+            for i in 0..SURFACES {
+                // Each surface at its own index; an index with no surface gets the picture's.
+                let va = surface.get(i).unwrap_or(&surface[target as usize]).1;
+                pb.extend([mthd(0, 0x0430 + i as u32 * 4, 1), at(va)]); // SET_PICTURE_LUMA_OFFSETn
+                pb.extend([mthd(0, 0x0474 + i as u32 * 4, 1), at(va + luma.bytes() as u64)]); // SET_PICTURE_CHROMA_OFFSETn
+            }
+            pb.extend([mthd(0, 0x0300, 1), 1 << 8]); // EXECUTE: AWAKEN
+            d.fence = d.fence.wrapping_add(1).max(1);
+            let fence = d.fence;
+            pb.extend([mthd(0, 0x5C, 5), d.sem_va as u32, (d.sem_va >> 32) as u32, fence, 0, 1 | (1 << 20)]);
+            for (i, w) in pb.iter().enumerate() {
+                d.push.write_u32(i * 4, *w);
+            }
+            let t0 = sys::uptime_us();
+            d.chan.submit(&bar0, d.push_va, pb.len() as u32, d.token);
+            loop {
+                if d.sem.read_u32(0) == fence {
+                    break;
+                }
+                let rc = g.rc_count;
+                g.drain()?;
+                let waited = sys::uptime_us() - t0;
+                if g.rc_count != rc || waited > 3_000_000 {
+                    let status: Vec<String> = (0..6).map(|i| alloc::format!("{:#x}", d.buffers[i_status].read_u32(i * 4))).collect();
+                    return Err(alloc::format!(
+                        "the decoder did not finish picture {index} ({}); GP_GET {} GP_PUT {}; status words {}",
+                        if g.rc_count != rc { "the RM reported a channel error" } else { "3 s" },
+                        d.chan.gp_get(),
+                        d.chan.gp_put,
+                        status.join(" ")
+                    ));
+                }
+                if waited > SPIN_US {
+                    sys::yield_now();
+                }
+            }
+            let us = sys::uptime_us() - t0;
+            // The first picture after the engine wakes takes a quarter of a second.
+            if index != 0 {
+                total_us += us;
+                slowest_us = slowest_us.max(us);
+            }
+            let status = &d.buffers[i_status];
+            let (ok_mbs, bad_mbs, error) = (status.read_u32(0), status.read_u32(4), status.read_u32(12));
+            if bad_mbs != 0 || error != 0 || ok_mbs as usize != width * height / 256 {
+                bad += 1;
+                g.note(alloc::format!("picture {index}: {ok_mbs} macroblocks decoded, {bad_mbs} in error, error status {error:#x}"));
+            }
+            kinds.push(match (header.idr, header.slice_type) {
+                (true, _) => 'I',
+                (_, 2 | 4) => 'i',
+                (_, 1) => 'B',
+                _ => 'P',
+            });
+            if (done + 1) * picture_bytes <= out.len() {
+                let bytes = d.buffers[surface[target as usize].0].as_slice();
+                let picture = &mut out[done * picture_bytes..(done + 1) * picture_bytes];
+                luma.read(bytes, &mut picture[..width * height]);
+                chroma.read(&bytes[luma.bytes()..], &mut picture[width * height..]);
+                done += 1;
+            }
+            dpb.mark(sps, header, target, poc);
         }
-        let us = sys::uptime_us() - t0;
-        let status = &d.buffers[i_status];
-        let (ok_mbs, bad_mbs, cycles, error) = (status.read_u32(0), status.read_u32(4), status.read_u32(8), status.read_u32(12));
-        let surface = d.buffers[i_surface].as_slice();
-        luma.read(surface, &mut out[..width * height]);
-        chroma.read(&surface[luma.bytes()..], &mut out[width * height..width * height * 3 / 2]);
+        let later = (pictures.len() as u64 - 1).max(1);
         let report = alloc::format!(
-            "H.264 {}x{} profile {} ({} slice(s), {} bytes) decoded in {us} us: {ok_mbs} macroblocks decoded, {bad_mbs} in error, error status {error:#x}, {cycles} cycles",
-            width, height, sps.profile_idc, slices.len(), data.len()
+            "H.264 {width}x{height} profile {}, {} reference frame(s): {} pictures ({kinds}) decoded, {bad} with errors; after the first {} us each (slowest {slowest_us})",
+            first.profile_idc,
+            first.max_num_ref_frames,
+            pictures.len(),
+            total_us / later
         );
         g.note(report.clone());
-        Ok((width as u32, height as u32, report))
+        Ok((width as u32, height as u32, done as u32, report))
     }
 
     pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {

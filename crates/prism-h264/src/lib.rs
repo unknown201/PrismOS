@@ -12,6 +12,7 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod dpb;
 pub mod nvdec;
 
 pub type Result<T> = core::result::Result<T, String>;
@@ -331,9 +332,25 @@ impl Pps {
     }
 }
 
-/// The start of a slice header (7.3.3): what identifies the picture and orders it.
+/// How a reference picture takes its place among the others (7.3.3.3).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Marking {
+    /// An IDR picture: the only reference from here on.
+    Idr { long_term: bool },
+    /// The oldest short-term reference makes room.
+    #[default]
+    SlidingWindow,
+    /// `memory_management_control_operation`s: (operation, its first value, its second).
+    Adaptive(Vec<(u8, u32, u32)>),
+}
+
+/// A slice header (7.3.3) as far as the reference marking: what identifies the picture,
+/// orders it and says which pictures stay references.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SliceHeader {
+    /// `nal_ref_idc` of the NAL unit: not 0 for a picture others may refer to.
+    pub ref_idc: u8,
+    pub idr: bool,
     pub first_mb_in_slice: u32,
     /// 0 P, 1 B, 2 I, 3 SP, 4 SI.
     pub slice_type: u8,
@@ -345,14 +362,18 @@ pub struct SliceHeader {
     pub pic_order_cnt_lsb: u16,
     pub delta_pic_order_cnt_bottom: i32,
     pub delta_pic_order_cnt: [i32; 2],
+    pub marking: Marking,
 }
 
 impl SliceHeader {
     pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<SliceHeader> {
         // The fields wanted are in the first bytes; the slice data that follows is not unescaped.
-        let data = rbsp(&nal[..nal.len().min(64)]);
+        // (A header is short unless it carries weight tables for many references.)
+        let data = rbsp(&nal[..nal.len().min(1024)]);
         let mut r = Bits { b: &data, at: 0 };
-        let mut h = SliceHeader { first_mb_in_slice: r.ue()?, slice_type: (r.ue_max(9, "slice_type")? % 5) as u8, ..SliceHeader::default() };
+        let mut h = SliceHeader { ref_idc: nal[0] >> 5 & 3, idr: nal[0] & 31 == NAL_IDR, ..SliceHeader::default() };
+        h.first_mb_in_slice = r.ue()?;
+        h.slice_type = (r.ue_max(9, "slice_type")? % 5) as u8;
         h.pps_id = r.ue_max(255, "pic_parameter_set_id")? as u8;
         if h.pps_id != pps.id {
             return err("the slice names another picture parameter set");
@@ -376,6 +397,72 @@ impl SliceHeader {
             h.delta_pic_order_cnt[0] = r.se()?;
             if pps.bottom_field_pic_order_in_frame_present && !h.field_pic {
                 h.delta_pic_order_cnt[1] = r.se()?;
+            }
+        }
+        if pps.redundant_pic_cnt_present {
+            r.ue()?;
+        }
+        let (p, b) = (h.slice_type == 0 || h.slice_type == 3, h.slice_type == 1);
+        if b {
+            r.flag()?; // direct_spatial_mv_pred_flag
+        }
+        let mut active = [pps.num_ref_idx_l0_default_active_minus1 as u32, pps.num_ref_idx_l1_default_active_minus1 as u32];
+        if (p || b) && r.flag()? {
+            active[0] = r.ue_max(31, "num_ref_idx_l0_active_minus1")?;
+            if b {
+                active[1] = r.ue_max(31, "num_ref_idx_l1_active_minus1")?;
+            }
+        }
+        // ref_pic_list_modification (7.3.3.1): the card applies it; here it is stepped over.
+        for list in 0..2 {
+            if (list == 0 && (p || b) || list == 1 && b) && r.flag()? {
+                loop {
+                    match r.ue_max(3, "modification_of_pic_nums_idc")? {
+                        3 => break,
+                        _ => r.ue()?,
+                    };
+                }
+            }
+        }
+        // pred_weight_table (7.3.3.2), stepped over likewise.
+        if pps.weighted_pred && p || pps.weighted_bipred_idc == 1 && b {
+            r.ue()?;
+            if sps.chroma_format_idc != 0 {
+                r.ue()?;
+            }
+            for list in 0..if b { 2 } else { 1 } {
+                for _ in 0..=active[list] {
+                    if r.flag()? {
+                        r.se()?;
+                        r.se()?;
+                    }
+                    if sps.chroma_format_idc != 0 && r.flag()? {
+                        for _ in 0..4 {
+                            r.se()?;
+                        }
+                    }
+                }
+            }
+        }
+        if h.ref_idc != 0 {
+            if h.idr {
+                r.flag()?; // no_output_of_prior_pics_flag
+                h.marking = Marking::Idr { long_term: r.flag()? };
+            } else if r.flag()? {
+                let mut ops = Vec::new();
+                loop {
+                    let op = r.ue_max(6, "memory_management_control_operation")? as u8;
+                    if op == 0 {
+                        break;
+                    }
+                    if ops.len() == 64 {
+                        return err("too many memory management operations");
+                    }
+                    let first = if op == 5 { 0 } else { r.ue()? };
+                    let second = if op == 3 { r.ue()? } else { 0 };
+                    ops.push((op, first, second));
+                }
+                h.marking = Marking::Adaptive(ops);
             }
         }
         Ok(h)

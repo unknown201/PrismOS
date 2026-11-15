@@ -167,9 +167,10 @@ fn profile(con: &Console, model: &str, reference: Option<&str>) -> Result<(), St
     Ok(())
 }
 
-/// GPU video decode, step 2 (docs/frigate-gpu.md): the first picture of an H.264 stream
-/// decoded by the card's video decoder, compared with the same picture as FFmpeg decodes
-/// it (`ffmpeg -i clip.h264 -frames:v 1 -pix_fmt nv12 -f rawvideo clip.nv12`).
+/// GPU video decode (docs/frigate-gpu.md): the pictures of an H.264 stream decoded by the
+/// card's video decoder, compared one by one with the same pictures as FFmpeg decodes them
+/// (`ffmpeg -i clip.h264 -pix_fmt nv12 -f rawvideo clip.nv12`; for a stream with no B
+/// pictures, whose decoding order is its display order).
 fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_object: bool) -> Result<(), String> {
     use prism_abi::{gpu, slots};
     use prism_rt::ipc;
@@ -180,7 +181,7 @@ fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_obje
     };
     let input = Gpu::frame(stream.len() as u64)?;
     input.bytes()[..stream.len()].copy_from_slice(&stream);
-    // Room for a 1920x1088 picture when there is no reference to size it by.
+    // Room for one 1920x1088 picture when there is no reference to size it by.
     let output = Gpu::frame(want.as_ref().map_or(1920 * 1088 * 3 / 2, |w| w.len()) as u64)?;
     let r = ipc::Message::new(gpu::NVDEC_DECODE).word(stream.len() as u64).word(set_object as u64).cap(input.cap).cap(output.cap).call(slots::ARG7).map_err(|e| alloc::format!("gpud: {e:?}"))?;
     let mut text = [0u8; 400];
@@ -188,25 +189,31 @@ fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_obje
         let n = r.bytes_at(0, &mut text);
         return Err(String::from(core::str::from_utf8(&text[..n]).unwrap_or("?")));
     }
-    let (width, height) = (r.word(0) as usize, r.word(1) as usize);
-    let n = r.bytes_at(2, &mut text);
+    let (width, height, count) = (r.word(0) as usize, r.word(1) as usize, r.word(2) as usize);
+    let n = r.bytes_at(3, &mut text);
     cprint!(con, "{}\r\n", core::str::from_utf8(&text[..n]).unwrap_or("?"));
-    let picture = &output.bytes()[..width * height * 3 / 2];
-    let luma: u64 = picture[..width * height].iter().map(|&b| b as u64).sum();
-    cprint!(con, "picture {width}x{height}: mean luma {}\r\n", luma / (width * height) as u64);
+    let bytes = width * height * 3 / 2;
     let Some(want) = want else { return Ok(()) };
-    if want.len() != picture.len() {
-        return Err(alloc::format!("the reference is {} bytes, the picture {}", want.len(), picture.len()));
+    if want.len() < count * bytes {
+        return Err(alloc::format!("the reference is {} bytes, {count} pictures are {}", want.len(), count * bytes));
     }
-    let (mut different, mut worst) = (0usize, 0u8);
-    for (a, b) in picture.iter().zip(&want) {
-        let d = a.abs_diff(*b);
-        different += (d != 0) as usize;
-        worst = worst.max(d);
+    // Per picture: samples that differ, and the largest difference.
+    let (mut wrong, mut lines) = (0, Vec::new());
+    for (i, (got, want)) in output.bytes()[..count * bytes].chunks(bytes).zip(want.chunks(bytes)).enumerate() {
+        let (mut different, mut worst) = (0usize, 0u8);
+        for (a, b) in got.iter().zip(want) {
+            let d = a.abs_diff(*b);
+            different += (d != 0) as usize;
+            worst = worst.max(d);
+        }
+        if different != 0 {
+            wrong += 1;
+            lines.push(alloc::format!("{i}: {different} differ (largest {worst})"));
+        }
     }
-    cprint!(con, "against FFmpeg's picture: {different} of {} samples differ, largest difference {worst}: {}\r\n", want.len(), if different == 0 { "IDENTICAL" } else { "DIFFERENT" });
-    if different != 0 {
-        return Err(String::from("the decoded picture differs from the reference"));
+    cprint!(con, "against FFmpeg's {count} pictures of {width}x{height}: {}\r\n", if wrong == 0 { String::from("IDENTICAL") } else { alloc::format!("{wrong} DIFFERENT; picture {}", lines.join(", ")) });
+    if wrong != 0 {
+        return Err(String::from("decoded pictures differ from the reference"));
     }
     Ok(())
 }

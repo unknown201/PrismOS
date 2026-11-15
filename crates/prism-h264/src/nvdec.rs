@@ -9,6 +9,7 @@
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use crate::dpb::Ref;
 use crate::{Pps, Result, SliceHeader, Sps};
 
 pub const PIC_SETUP_BYTES: usize = 0x2FC;
@@ -122,9 +123,8 @@ fn put(b: &mut [u8], at: usize, v: u32) {
     b[at..at + 4].copy_from_slice(&v.to_le_bytes());
 }
 
-/// `nvdec_h264_pic_s` for a frame picture with no reference pictures listed (an intra
-/// picture; references are added to the DPB array at [`DPB`] by the caller).
-pub fn h264_pic_setup(sps: &Sps, pps: &Pps, slice: &SliceHeader, pic: &Picture) -> Result<Vec<u8>> {
+/// `nvdec_h264_pic_s` for a frame picture that may refer to the frames in `refs`.
+pub fn h264_pic_setup(sps: &Sps, pps: &Pps, slice: &SliceHeader, pic: &Picture, refs: &[Ref]) -> Result<Vec<u8>> {
     if sps.scaling.is_some() || pps.scaling.is_some() {
         return Err(String::from("scaling lists in the stream are not supported yet"));
     }
@@ -181,6 +181,20 @@ pub fn h264_pic_setup(sps: &Sps, pps: &Pps, slice: &SliceHeader, pic: &Picture) 
     put(&mut b, FLAGS_B, flags_b);
     put(&mut b, CURR_FIELD_ORDER_CNT, pic.field_order_cnt[0] as u32);
     put(&mut b, CURR_FIELD_ORDER_CNT + 4, pic.field_order_cnt[1] as u32);
+    for r in refs {
+        if r.entry as usize >= crate::dpb::MAX_REFS || r.surface as usize >= crate::dpb::SURFACES {
+            return Err(String::from("reference out of range"));
+        }
+        // index:7 col_idx:5 state:2 (both fields) is_long_term:1 not_existing:1 is_field:1
+        // top_field_marking:4 bottom_field_marking:4 (1 short-term, 2 long-term), then the
+        // two field order counts and FrameIdx.
+        let marking = if r.long_term { 2 } else { 1 };
+        let at = DPB + r.entry as usize * 16;
+        put(&mut b, at, r.surface as u32 | (r.surface as u32) << 7 | 3 << 12 | (r.long_term as u32) << 14 | marking << 17 | marking << 21);
+        put(&mut b, at + 4, r.poc[0] as u32);
+        put(&mut b, at + 8, r.poc[1] as u32);
+        put(&mut b, at + 12, r.frame_num as u32);
+    }
     // No scaling lists in the stream: Flat_4x4_16 and Flat_8x8_16 (7.4.2.1.1.1).
     b[WEIGHT_SCALE..WEIGHT_SCALE + 96].fill(16);
     b[WEIGHT_SCALE_8X8..WEIGHT_SCALE_8X8 + 128].fill(16);
@@ -241,7 +255,7 @@ mod tests {
         let pps = Pps::parse(&hex("68ee0f2c8b"), 1).unwrap();
         let slice = SliceHeader::parse(&hex("65888413fff0691ac416e9"), &sps, &pps).unwrap();
         let pic = Picture { stream_len: 1000, slice_count: 1, pitch_luma: 640, pitch_chroma: 640, index: 0, reference: true, field_order_cnt: [0, 0] };
-        let b = h264_pic_setup(&sps, &pps, &slice, &pic).unwrap();
+        let b = h264_pic_setup(&sps, &pps, &slice, &pic, &[]).unwrap();
         let word = |at: usize| u32::from_le_bytes(b[at..at + 4].try_into().unwrap());
         assert_eq!(b.len(), 0x2FC);
         assert_eq!((word(STREAM_LEN), word(SLICE_COUNT), word(PIC_WIDTH_IN_MBS), word(FRAME_HEIGHT_IN_MBS)), (1000, 1, 40, 30));
@@ -255,8 +269,14 @@ mod tests {
         assert_eq!(sizes(&sps), Sizes { coloc_per_picture: 0x12C00, mbhist: 0x1100, history: 0x6200 });
         assert_eq!((word(MBHIST_BUFFER_SIZE), word(HIST_BUFFER_SIZE)), (0x1100, 0x62));
         // Picture 3 of a stream: both indices and the frame number.
-        let later = h264_pic_setup(&sps, &pps, &SliceHeader { frame_num: 5, ..slice.clone() }, &Picture { index: 3, ..pic }).unwrap();
-        assert_eq!(u32::from_le_bytes(later[FLAGS_B..FLAGS_B + 4].try_into().unwrap()), 3 << 2 | 3 << 9 | 5 << 14);
+        // Picture 3 refers to frame 4 in surface 2 (place 1 of the array) and to a long-term frame.
+        let refs = [Ref { surface: 2, entry: 1, frame_num: 4, long_term: false, poc: [8, 8] }, Ref { surface: 0, entry: 0, frame_num: 1, long_term: true, poc: [-2, 0] }];
+        let later = h264_pic_setup(&sps, &pps, &SliceHeader { frame_num: 5, ..slice.clone() }, &Picture { index: 3, ..pic }, &refs).unwrap();
+        let word = |at: usize| u32::from_le_bytes(later[at..at + 4].try_into().unwrap());
+        assert_eq!(word(FLAGS_B), 3 << 2 | 3 << 9 | 5 << 14);
+        assert_eq!([word(DPB + 16), word(DPB + 20), word(DPB + 24), word(DPB + 28)], [2 | 2 << 7 | 3 << 12 | 1 << 17 | 1 << 21, 8, 8, 4]);
+        assert_eq!([word(DPB), word(DPB + 4), word(DPB + 8), word(DPB + 12)], [3 << 12 | 1 << 14 | 2 << 17 | 2 << 21, -2i32 as u32, 0, 1]);
+        assert_eq!(word(DPB + 32), 0);
     }
 
     #[test]
