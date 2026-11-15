@@ -277,6 +277,71 @@ class Bench:
                        write_MBps=round(len(wl) * BLOCK / secs / 1e6, 2), read_MBps=round(len(rl) * BLOCK / secs / 1e6, 2),
                        write_p99_ms=round(pct(wl, 99), 2), read_p99_ms=round(pct(rl, 99), 2))
 
+    def apilat(self):
+        """Frigate's API under recording load: the latency of a separate client's SQLite-style
+        calls (stat, open, a few page reads, close of the database) while five camera
+        processes write and copy segments (the frigate case's pattern) and a sixth writes a
+        checkpoint's scattered pages into the database. Separate processes, as on VM 135."""
+        db = os.path.join(self.root, 'api.db')
+        with open(db, 'wb') as f:
+            for _ in range(32):
+                f.write(os.urandom(1 << 20))
+        dbsize = os.path.getsize(db)
+        end = time.monotonic() + self.seconds
+        kids = []
+        for w in range(6):
+            pid = os.fork()
+            if pid == 0:
+                try:
+                    if w < 5:
+                        piece = os.urandom(32 << 10)
+                        k = 0
+                        while time.monotonic() < end:
+                            p = os.path.join(self.root, f'api-cam{w}-{k}.mp4')
+                            fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+                            for _ in range((4 << 20) // len(piece)):
+                                os.write(fd, piece)
+                                time.sleep(0.01)
+                            os.close(fd)
+                            with open(p, 'rb') as f:
+                                data = f.read()
+                            q = p + '.copy'
+                            fd = os.open(q, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o644)
+                            os.write(fd, data)
+                            os.pread(fd, len(data), 0)
+                            os.pwrite(fd, bytes(40000) + data, 0)
+                            os.close(fd)
+                            os.unlink(p)
+                            os.unlink(q)
+                            k += 1
+                    else:
+                        fd = os.open(db, os.O_WRONLY)
+                        page = os.urandom(4096)
+                        while time.monotonic() < end:
+                            for _ in range(32):
+                                os.pwrite(fd, page, random.randrange(0, dbsize // 4096) * 4096)
+                            time.sleep(0.5)
+                        os.close(fd)
+                finally:
+                    os._exit(0)
+            kids.append(pid)
+        lat = []
+        t0 = time.monotonic()
+        while time.monotonic() < end:
+            a = time.monotonic()
+            os.stat(db)
+            fd = os.open(db, os.O_RDONLY)
+            for _ in range(4):
+                os.pread(fd, 4096, random.randrange(0, dbsize // 4096) * 4096)
+            os.close(fd)
+            lat.append(time.monotonic() - a)
+            time.sleep(0.05)
+        secs = time.monotonic() - t0
+        for pid in kids:
+            os.waitpid(pid, 0)
+        os.unlink(db)
+        return summary('apilat', 0, len(lat), secs, lat, over_1s=sum(1 for x in lat if x > 1), over_100ms=sum(1 for x in lat if x > 0.1))
+
     def enoent(self):
         store, rootfs = [], []
         t0 = time.monotonic()
@@ -295,7 +360,7 @@ class Bench:
                        store_p99_ms=round(pct(store, 99), 3), rootfs_p50_ms=round(pct(rootfs, 50), 3), rootfs_p99_ms=round(pct(rootfs, 99), 3))
 
 
-CASES = ['seqwrite', 'seqread', 'warmread', 'randread', 'randwrite', 'meta', 'dbappend', 'frigate', 'mixed', 'enoent']
+CASES = ['seqwrite', 'seqread', 'warmread', 'randread', 'randwrite', 'meta', 'dbappend', 'frigate', 'mixed', 'apilat', 'enoent']
 
 
 def main():

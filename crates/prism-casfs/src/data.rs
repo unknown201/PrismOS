@@ -32,9 +32,53 @@ pub struct Data {
     pub dev: Box<dyn BlockDev>,
     pub seg_blocks: u64,
     pub seg_count: u64,
+    /// Chunk writes not yet sent, contiguous from this block: chunks are appended one
+    /// after another into the open segment, and one device request per chunk was what a
+    /// commit cost on a slow disk (VM 135's, about 70 requests a second: a database's move
+    /// to 16 KiB pages took 2051 writes and 30 s of casd's one thread). Sent when the next
+    /// write is elsewhere, at COMBINE_MAX, before any read of the device, and before a flush.
+    pub pending: Option<(u64, Vec<u8>)>,
 }
 
+/// The most written at once (blkd's transfer frame).
+pub const COMBINE_MAX: usize = 1 << 20;
+
 impl Data {
+    pub fn new(dev: Box<dyn BlockDev>, seg_blocks: u64, seg_count: u64) -> Data {
+        Data { dev, seg_blocks, seg_count, pending: None }
+    }
+
+    /// Sends the combined writes still waiting.
+    pub fn send(&mut self) -> Result<()> {
+        match self.pending.take() {
+            Some((at, b)) => self.dev.write(at, &b),
+            None => Ok(()),
+        }
+    }
+
+    /// Everything written so far on stable storage (the device's flush).
+    pub fn flush(&mut self) -> Result<()> {
+        self.send()?;
+        self.dev.flush()
+    }
+
+    /// A write, combined with the one before it when it continues it.
+    fn write_combined(&mut self, block: u64, b: &[u8]) -> Result<()> {
+        if let Some((at, buf)) = self.pending.as_mut()
+            && *at + (buf.len() / BLOCK) as u64 == block
+            && buf.len() + b.len() <= COMBINE_MAX
+        {
+            buf.extend_from_slice(b);
+            return Ok(());
+        }
+        self.send()?;
+        if b.len() >= COMBINE_MAX {
+            return self.dev.write(block, b);
+        }
+        self.pending = Some((block, b.to_vec()));
+        Ok(())
+    }
+
     /// Device block of `off` blocks into segment `seg`.
     pub fn block(&self, seg: u64, off: u64) -> u64 {
         1 + seg * self.seg_blocks + off
@@ -55,20 +99,22 @@ impl Data {
         let crc = crc32c(&b[..28]);
         put_u32(&mut b, 28, crc);
         b[HEADER..HEADER + stored.len()].copy_from_slice(stored);
-        self.dev.write(block, &b)
+        self.write_combined(block, &b)
     }
 
     /// Moves `blocks` blocks verbatim (the cleaner: a chunk's bytes do not depend on where
     /// it is stored, encrypted or not).
     pub fn copy_blocks(&mut self, from: u64, to: u64, blocks: u64) -> Result<()> {
         let mut b = vec![0u8; blocks as usize * BLOCK];
+        self.send()?;
         self.dev.read(from, &mut b)?;
-        self.dev.write(to, &b)
+        self.write_combined(to, &b)
     }
 
     /// Reads a chunk's stored bytes back, checking its header against `id` and the length.
     pub fn read_chunk(&mut self, block: u64, stored_len: usize, id: &[u8; 32]) -> Result<Vec<u8>> {
         let mut b = vec![0u8; chunk_blocks(stored_len) as usize * BLOCK];
+        self.send()?;
         self.dev.read(block, &mut b)?;
         if get_u32(&b, 28) != crc32c(&b[..28]) || b[..16] != id[..16] || get_u32(&b, 16) as usize != stored_len {
             return Err(Error::Corrupt("chunk header"));

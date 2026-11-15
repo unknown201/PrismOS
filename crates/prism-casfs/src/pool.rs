@@ -550,7 +550,7 @@ impl Pool {
             io_meta,
             io_data,
             tree,
-            data: Data { dev: data, seg_blocks: sb.seg_blocks, seg_count: sb.seg_count },
+            data: Data::new(data, sb.seg_blocks, sb.seg_count),
             ilog: IntentLog::new(l.ilog_first, l.ilog_blocks, sb.generation),
             sb,
             policy: CommitPolicy::default(),
@@ -739,6 +739,8 @@ impl Pool {
             return Ok(());
         }
         if self.ilog.fits() && self.ilog.pending() <= 4 << 20 {
+            // Chunk writes still combining go out first: the log's flush covers them.
+            self.data.send()?;
             self.ilog.persist(self.tree.dev.as_mut(), self.key.as_ref())?;
             self.ilog_writes += 1;
             Ok(())
@@ -810,7 +812,7 @@ impl Pool {
         let writes: Vec<(u64, &[u8])> = blocks.iter().map(|(b, d)| (*b, d.as_slice())).collect();
         self.tree.dev.write_many(&writes)?;
         let t3 = clock();
-        self.data.dev.flush()?;
+        self.data.flush()?;
         let t4 = clock();
         self.tree.dev.flush()?;
         let t5 = clock();
