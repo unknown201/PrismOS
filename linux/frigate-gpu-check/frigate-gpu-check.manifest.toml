@@ -33,7 +33,7 @@ name = "frigate-gpu-check"
 binary = "frigate-check"
 rootfs = "frigate-check-rootfs.tar"
 args = "-B /app-probe.py live"
-mounts = ["/config=/var/frigate-gpu-check/config tags=frigate-gpu-check", "/media/frigate=/var/frigate-gpu-check/media tags=frigate-gpu-check", "/tmp/cache=memory:cache"]
+mounts = ["/config=/var/frigate-gpu-check/config tags=frigate-gpu-check", "/media/frigate=/var/frigate-gpu-check/media tags=frigate-gpu-check", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
 services = ["gpu-detect"]
 # The detection service is the node's own: without this the cluster may place the
 # workload on a node that has no GPU.
