@@ -565,7 +565,29 @@ impl Rm {
         g.note(alloc::format!("NVDEC0: runlist {}, engine description {:#x}", engine.runlist, engine.eng_desc));
         let mthdbuf_size = g.mthdbuf_size()?;
         // Channel 2: the third of the native USERD page (0 golden, 1 compute).
-        let chan = ManuallyDrop::new(Channel::on_engine(g, &mut self.vram, H_VASPACE + 2, 2, mthdbuf_size, NV2080_ENGINE_TYPE_NVDEC0)?);
+        let mut chan = ManuallyDrop::new(Channel::on_engine(g, &mut self.vram, H_VASPACE + 2, 2, mthdbuf_size, NV2080_ENGINE_TYPE_NVDEC0)?);
+        // The engine's context for this channel is the client's to supply, as the GR
+        // buffers are (open-gpu-kernel-modules, kernel_falcon.c: kflcnAllocContext allocates
+        // FLCN_CTX_ENG_BUFFER_SIZE_HW bytes, maps them in the channel's VA space and promotes
+        // that address). Without it the RM refused the decoder object (rpc_result 0x1f).
+        let bar0 = g.bar0;
+        let ctx_pa = self.vram.alloc(FLCN_CTX_BYTES, 4096)?;
+        vram_zero(&bar0, ctx_pa, FLCN_CTX_BYTES)?;
+        let ctx_va = chan.vmm.alloc_va(FLCN_CTX_BYTES, 4096)?;
+        chan.vmm.map(ctx_va, ctx_pa, FLCN_CTX_BYTES, true, false, true)?;
+        chan.vmm.flush(&bar0)?;
+        let mut promote = vec![0u8; 560];
+        put32(&mut promote, 0, NV2080_ENGINE_TYPE_NVDEC0);
+        put32(&mut promote, 4, H_CLIENT);
+        put32(&mut promote, 8, chan.chid);
+        put32(&mut promote, 12, H_CLIENT);
+        put32(&mut promote, 16, chan.h);
+        put64(&mut promote, 24, ctx_va);
+        put64(&mut promote, 32, FLCN_CTX_BYTES);
+        match g.rm_ctrl(H_CLIENT, H_SUBDEVICE, NV2080_CTRL_CMD_GPU_PROMOTE_CTX, &promote) {
+            Ok(_) => g.note(alloc::format!("channel 2: NVDEC context of {FLCN_CTX_BYTES:#x} bytes at VRAM {ctx_pa:#x}, VA {ctx_va:#x}, promoted")),
+            Err(e) => g.note(alloc::format!("channel 2: promoting the NVDEC context: {e}")),
+        }
         // What the RM offers on this device (NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: a count,
         // then up to 160 class numbers): the video classes end in b0 (decode), b7 (encode).
         let mut video: Vec<u32> = Vec::new();
@@ -669,5 +691,7 @@ impl Rm {
     }
 }
 
+/// falcon_common.h: FLCN_CTX_ENG_BUFFER_SIZE_HW.
+const FLCN_CTX_BYTES: u64 = 4096;
 /// How long a wait for the card looks without giving the CPU away (see `wait_sem_inner`).
 const SPIN_US: u64 = 30_000;
