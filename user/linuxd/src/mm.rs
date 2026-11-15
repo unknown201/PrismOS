@@ -114,12 +114,12 @@ fn site(i: usize) {
 fn seq() -> u64 { SEQ.fetch_add(1, Ordering::Relaxed) }
 
 /// Copy-on-write granularity: a write copies this much of a shared VMA, not all of it.
-const COW_CHUNK: u64 = 512 << 10;
+const COW_CHUNK: u64 = 64 << 10;
 
 /// Private anonymous memory is populated on first touch (`populate`), this much around
 /// the touched address; a mapping smaller than `LAZY_MIN` is populated up front (one
 /// syscall instead of a fault). Zeroing is the kernel's: a fresh frame never leaks.
-const LAZY_CHUNK: u64 = 256 << 10;
+const LAZY_CHUNK: u64 = 64 << 10;
 const LAZY_MIN: u64 = 128 << 10;
 
 /// What the process maps a VMA with: never writable while it is copy-on-write.
@@ -291,7 +291,7 @@ impl Mm {
 
     /// Is `addr` in a mapping that has no frame yet (populated on the first touch)?
     pub fn unpopulated(&self, addr: u64) -> bool {
-        self.vmas.iter().any(|v| v.start <= addr && addr < v.end && v.frame.is_none())
+        self.at(addr).is_some_and(|i| self.vmas[i].frame.is_none())
     }
 
     /// Is [addr, addr+len) inside user space and free of mappings (reservations count)?
@@ -301,7 +301,7 @@ impl Mm {
     }
 
     fn overlaps(&self, start: u64, end: u64) -> bool {
-        self.vmas.iter().any(|v| v.start < end && start < v.end)
+        !self.range(start, end).is_empty()
     }
 
     /// Find a free range of `len` bytes, honouring `hint` when it is free.
@@ -379,7 +379,7 @@ impl Mm {
                 return Err(ENOMEM);
             }
             if prot != 0 { self.note("map", at, pages, frame, 0); }
-            let i = self.vmas.iter().position(|v| v.start > at).unwrap_or(self.vmas.len());
+            let i = self.vmas.partition_point(|v| v.start <= at);
             self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false, last: ("new", seq()) });
             done += piece;
         }
@@ -411,7 +411,7 @@ impl Mm {
             }
             None => self.find_free(0, len).ok_or(ENOMEM)?,
         };
-        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        let i = self.vmas.partition_point(|v| v.start <= start);
         self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down, cow: false, last: ("new", seq()) });
         Ok(start)
     }
@@ -422,7 +422,7 @@ impl Mm {
     /// (PROT_NONE; `internal` lifts that for linuxd's own accesses).
     pub fn populate(&mut self, addr: u64, internal: bool) -> Result<bool, i64> {
         let _inside = self.enter("populate");
-        let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end) else { return Ok(false) };
+        let Some(i) = self.at(addr) else { return Ok(false) };
         // PROT_NONE is no touch for the program, populated or not: a fault there is a
         // fault (answering "run again" would re-fault for ever).
         if self.vmas[i].prot == 0 && !internal {
@@ -449,7 +449,7 @@ impl Mm {
         let fr = Arc::new(FrameRef::new(frame));
         self.split_at(start);
         self.split_at(end);
-        let i = self.vmas.iter().position(|v| v.start == start && v.end == end).ok_or(EFAULT)?;
+        let i = self.at(start).filter(|&i| self.vmas[i].start == start && self.vmas[i].end == end).ok_or(EFAULT)?;
         let pages = (end - start) / PAGE_SIZE;
         site(S_POPULATE);
         if mem::map_into(0, frame, self.mirror + start, Rights::RW, 0, pages).is_err() {
@@ -482,12 +482,12 @@ impl Mm {
         }
         let mut at = addr;
         while at < end {
-            let Some(i) = self.vmas.iter().position(|v| v.start <= at && at < v.end) else { return false };
+            let Some(i) = self.at(at) else { return false };
             if self.vmas[i].frame.is_none() {
                 if !matches!(self.populate(at, internal), Ok(true)) {
                     return false;
                 }
-                let Some(j) = self.vmas.iter().position(|v| v.start <= at && at < v.end) else { return false };
+                let Some(j) = self.at(at) else { return false };
                 at = self.vmas[j].end;
                 continue;
             }
@@ -517,7 +517,7 @@ impl Mm {
     /// A private PROT_NONE reservation consumes address space, not physical pages.
     pub fn reserve_anon(&mut self, addr: Option<u64>, len: u64) -> Result<u64, i64> {
         let start = self.shared_range(addr, len)?;
-        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        let i = self.vmas.partition_point(|v| v.start <= start);
         self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false, last: ("new", seq()) });
         Ok(start)
     }
@@ -553,7 +553,7 @@ impl Mm {
             return Err(ENOMEM);
         }
         if prot != 0 { self.note("map shared", start, pages, backing.frame.0, offset / PAGE_SIZE); }
-        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        let i = self.vmas.partition_point(|v| v.start <= start);
         self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false, last: ("new", seq()) });
         Ok(())
     }
@@ -576,7 +576,7 @@ impl Mm {
             return Err(ENOMEM);
         }
         if prot != 0 { self.note("map file", start, pages, backing.frame.0, offset / PAGE_SIZE); }
-        let i = self.vmas.iter().position(|v| v.start > start).unwrap_or(self.vmas.len());
+        let i = self.vmas.partition_point(|v| v.start <= start);
         self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true, last: ("new", seq()) });
         Ok(())
     }
@@ -590,7 +590,7 @@ impl Mm {
 
     /// Split VMAs so that `addr` is a boundary.
     fn split_at(&mut self, addr: u64) {
-        if let Some(i) = self.vmas.iter().position(|v| v.start < addr && addr < v.end) {
+        if let Some(i) = self.at(addr).filter(|&i| self.vmas[i].start < addr) {
             let v = &mut self.vmas[i];
             let tail = Vma {
                 start: addr,
@@ -642,7 +642,7 @@ impl Mm {
         if len == 0 { return Ok(()); }
         let end = page_up(addr.checked_add(len).filter(|end| *end <= USER_LIMIT).ok_or(ENOMEM)?);
         let start = if prot & PROT_GROWSDOWN != 0 {
-            let v = self.vmas.iter().find(|v| v.start <= addr && addr < v.end).ok_or(ENOMEM)?;
+            let v = self.at(addr).map(|i| &self.vmas[i]).ok_or(ENOMEM)?;
             if !v.grows_down { return Err(EINVAL); }
             v.start
         } else { addr };
@@ -656,7 +656,7 @@ impl Mm {
             if covered >= end { break; }
         }
         if covered < end { return Err(ENOMEM); }
-        if prot & PROT_WRITE != 0 && self.vmas.iter().any(|v| v.start < end && v.end > start && !v.may_write) { return Err(EACCES); }
+        if prot & PROT_WRITE != 0 && self.range(start, end).iter().any(|v| !v.may_write) { return Err(EACCES); }
         self.split_at(start);
         self.split_at(end);
         let mut notes = Vec::new();
@@ -751,7 +751,7 @@ impl Mm {
     /// the mirror into a copy-on-write chunk would reach the other sharers, so those
     /// chunks are copied first.
     pub fn output_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
-        if !self.ensure(addr, len, false) || self.vmas.iter().any(|v| v.start < addr + len && v.end > addr && v.prot & PROT_WRITE == 0) { return Err(EFAULT); }
+        if !self.ensure(addr, len, false) || self.range(addr, addr + len).iter().any(|v| v.prot & PROT_WRITE == 0) { return Err(EFAULT); }
         self.break_cow_range(addr, len)?;
         // SAFETY: coverage and write permission were checked across the whole range.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
@@ -798,7 +798,7 @@ impl Mm {
     /// Does the mapping at `addr` allow this access (a write, an instruction fetch, else a
     /// read) right now? Only then may a fault be answered by running the instruction again.
     pub fn permits(&self, addr: u64, write: bool, exec: bool) -> bool {
-        self.vmas.iter().any(|v| v.start <= addr && addr < v.end && v.frame.is_some() && v.prot & PROT_READ != 0
+        self.at(addr).map(|i| &self.vmas[i]).is_some_and(|v| v.frame.is_some() && v.prot & PROT_READ != 0
             && (!write || (v.prot & PROT_WRITE != 0 && !v.cow))
             && (!exec || v.prot & PROT_EXEC != 0))
     }
@@ -811,7 +811,7 @@ impl Mm {
     pub fn audit(&self, addr: u64) -> (String, bool) {
         let _inside = self.enter("audit");
         let page = page_down(addr);
-        let Some(vi) = self.vmas.iter().position(|v| v.start <= page && page < v.end) else { return (String::from("no mapping there"), true) };
+        let Some(vi) = self.at(page) else { return (String::from("no mapping there"), true) };
         let v = &self.vmas[vi];
         let (seen_start, seen_end) = (v.start, v.end);
         let near: Vec<(u64, u64, bool)> = self.vmas[vi.saturating_sub(1)..(vi + 2).min(self.vmas.len())].iter().map(|w| (w.start, w.end, w.cow)).collect();
@@ -835,10 +835,10 @@ impl Mm {
     /// Give every copy-on-write chunk in [addr, addr+len) a frame of its own.
     fn break_cow_range(&mut self, addr: u64, len: u64) -> Result<(), i64> {
         let end = page_up(addr.saturating_add(len.max(1)));
-        if !self.vmas.iter().any(|v| v.cow && v.start < end && v.end > addr) { return Ok(()); }
+        if !self.range(addr, end).iter().any(|v| v.cow) { return Ok(()); }
         let mut at = page_down(addr);
         while at < end {
-            match self.vmas.iter().find(|v| v.start <= at && at < v.end) {
+            match self.at(at).map(|i| &self.vmas[i]) {
                 // The chunk broken may be smaller than COW_CHUNK (break_cow halves it when
                 // memory is fragmented): look again at `at`, now in a mapping of its own,
                 // instead of skipping a rest that would stay shared.
@@ -857,7 +857,7 @@ impl Mm {
     /// frame any more. Ok(false): the address is not copy-on-write.
     pub fn break_cow(&mut self, addr: u64) -> Result<bool, i64> {
         let _inside = self.enter("break_cow");
-        let Some(i) = self.vmas.iter().position(|v| v.start <= addr && addr < v.end && v.cow) else { return Ok(false) };
+        let Some(i) = self.at(addr).filter(|&i| self.vmas[i].cow) else { return Ok(false) };
         let (vstart, vend) = (self.vmas[i].start, self.vmas[i].end);
         // The last holder needs no copy; otherwise the chunk's frame comes first, and a
         // smaller chunk when a run of that size is not to be had (fragmented memory).
@@ -877,7 +877,7 @@ impl Mm {
         };
         self.split_at(start);
         self.split_at(end);
-        let i = self.vmas.iter().position(|v| v.start == start && v.end == end).ok_or(EFAULT)?;
+        let i = self.at(start).filter(|&i| self.vmas[i].start == start && self.vmas[i].end == end).ok_or(EFAULT)?;
         let (mirror, process) = (self.mirror, self.process);
         let v = &mut self.vmas[i];
         let pages = (end - start) / PAGE_SIZE;
@@ -1078,6 +1078,24 @@ impl Mm {
         self.brk_start = brk_start;
         self.brk = brk;
         self.mmap_cursor = mmap_cursor;
+    }
+
+    /// The index of the region that holds `addr`. The regions are kept in address order
+    /// and do not overlap (every insertion goes where its start belongs), so this is a
+    /// binary search: a program with thousands of regions paid for a walk of them on
+    /// every system call that touched its memory.
+    /// The regions that overlap [start, end), found the same way.
+    #[inline]
+    fn range(&self, start: u64, end: u64) -> &[Vma] {
+        let i = self.vmas.partition_point(|v| v.end <= start);
+        let j = self.vmas.partition_point(|v| v.start < end);
+        &self.vmas[i..j.max(i)]
+    }
+
+    #[inline]
+    fn at(&self, addr: u64) -> Option<usize> {
+        let i = self.vmas.partition_point(|v| v.end <= addr);
+        (i < self.vmas.len() && self.vmas[i].start <= addr).then_some(i)
     }
 
     /// Pages whose frames belong to this address space alone (not shared, not copy-on-write
