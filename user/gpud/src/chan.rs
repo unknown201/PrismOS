@@ -575,6 +575,7 @@ impl Rm {
             return Ok(String::from("the video decoder channel is up (made earlier; see the console)\n"));
         }
         let engine = self.engines.iter().find(|e| e.rm_type == RM_ENGINE_TYPE_NVDEC0).ok_or("no NVDEC0 in the FIFO device info table")?;
+        let engine = Engine { name: engine.name.clone(), eng_desc: engine.eng_desc, rm_type: engine.rm_type, runlist: engine.runlist };
         g.note(alloc::format!("NVDEC0: runlist {}, engine description {:#x}", engine.runlist, engine.eng_desc));
         let mthdbuf_size = g.mthdbuf_size()?;
         // Channel 2: the third of the native USERD page (0 golden, 1 compute).
@@ -584,10 +585,25 @@ impl Rm {
         // FLCN_CTX_ENG_BUFFER_SIZE_HW bytes, maps them in the channel's VA space and promotes
         // that address). Without it the RM refused the decoder object (rpc_result 0x1f).
         let bar0 = g.bar0;
-        let ctx_pa = self.vram.alloc(FLCN_CTX_BYTES, 4096)?;
-        vram_zero(&bar0, ctx_pa, FLCN_CTX_BYTES)?;
-        let ctx_va = chan.vmm.alloc_va(FLCN_CTX_BYTES, 4096)?;
-        chan.vmm.map(ctx_va, ctx_pa, FLCN_CTX_BYTES, true, false, true)?;
+        // How large: the RM's table of the falcon engines it constructed
+        // (NV2080_CTRL_CMD_INTERNAL_GET_CONSTRUCTED_FALCON_INFO: a count, then per engine
+        // its description, context attributes, context size, address spaces, registers).
+        let mut ctx_bytes = FLCN_CTX_BYTES;
+        match g.rm_ctrl(H_CLIENT, H_SUBDEVICE, NV2080_CTRL_CMD_INTERNAL_GET_CONSTRUCTED_FALCON_INFO, &[0u8; 1284]) {
+            Ok(t) => {
+                let n = (crate::dma::get32(&t, 0) as usize).min(64);
+                let rows: Vec<[u32; 5]> = (0..n).map(|i| core::array::from_fn(|f| crate::dma::get32(&t, 4 + i * 20 + f * 4))).collect();
+                g.note(alloc::format!("falcons (description:context bytes/attributes/spaces): {}", rows.iter().map(|r| alloc::format!("{:#x}:{:#x}/{:#x}/{:#x}", r[0], r[2], r[1], r[3])).collect::<Vec<_>>().join(" ")));
+                if let Some(r) = rows.iter().find(|r| r[0] == engine.eng_desc && r[2] != 0) {
+                    ctx_bytes = (r[2] as u64).div_ceil(4096) * 4096;
+                }
+            }
+            Err(e) => g.note(alloc::format!("falcon table: {e}")),
+        }
+        let ctx_pa = self.vram.alloc(ctx_bytes, 4096)?;
+        vram_zero(&bar0, ctx_pa, ctx_bytes)?;
+        let ctx_va = chan.vmm.alloc_va(ctx_bytes, 4096)?;
+        chan.vmm.map(ctx_va, ctx_pa, ctx_bytes, true, false, true)?;
         chan.vmm.flush(&bar0)?;
         let mut promote = vec![0u8; 560];
         put32(&mut promote, 0, NV2080_ENGINE_TYPE_NVDEC0);
@@ -596,9 +612,9 @@ impl Rm {
         put32(&mut promote, 12, H_CLIENT);
         put32(&mut promote, 16, chan.h);
         put64(&mut promote, 24, ctx_va);
-        put64(&mut promote, 32, FLCN_CTX_BYTES);
+        put64(&mut promote, 32, ctx_bytes);
         match g.rm_ctrl(H_CLIENT, H_SUBDEVICE, NV2080_CTRL_CMD_GPU_PROMOTE_CTX, &promote) {
-            Ok(_) => g.note(alloc::format!("channel 2: NVDEC context of {FLCN_CTX_BYTES:#x} bytes at VRAM {ctx_pa:#x}, VA {ctx_va:#x}, promoted")),
+            Ok(_) => g.note(alloc::format!("channel 2: NVDEC context of {ctx_bytes:#x} bytes at VRAM {ctx_pa:#x}, VA {ctx_va:#x}, promoted")),
             Err(e) => g.note(alloc::format!("channel 2: promoting the NVDEC context: {e}")),
         }
         // What the RM offers on this device (NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: a count,
