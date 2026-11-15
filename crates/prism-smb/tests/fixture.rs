@@ -132,6 +132,32 @@ fn guest() -> Credentials {
     Credentials { workstation: "prismos".into(), ..Default::default() }
 }
 
+/// FileFsFullSizeInformation reports the disk the share's root is on (what `statfs` on a
+/// share mount answers), not a made-up or local size.
+#[test]
+fn volume_size() {
+    let f = fixture("statfs", &[]);
+    let mut c = Client::connect(f.port, &guest()).unwrap();
+    let o = c.open("dir", access::LIST, access::OPEN, access::OPT_DIRECTORY_FILE).unwrap();
+    let r = c.s.fs_full_size_request(o.id);
+    let fs = c.exchange(r, |s, b| s.on_fs_full_size(b)).unwrap();
+    c.close(o.id);
+    assert_eq!(fs.unit_bytes(), 4096);
+    let (total, free) = disk_usage(&f.root);
+    assert_eq!(fs.total_bytes(), total / 4096 * 4096);
+    // Free space moves with whatever else writes to the disk: within 64 MiB.
+    assert!(fs.available_bytes().abs_diff(free) < 64 << 20, "free {} vs {free}", fs.available_bytes());
+    assert!(fs.free_bytes() >= fs.available_bytes() && fs.total_bytes() >= fs.free_bytes());
+}
+
+/// (total, free) bytes of the disk holding `path`, as Python's shutil.disk_usage says.
+fn disk_usage(path: &Path) -> (u64, u64) {
+    let out = Command::new(python()).args(["-c", "import shutil,sys; u=shutil.disk_usage(sys.argv[1]); print(u.total, u.free)"]).arg(path).output().unwrap();
+    let text = String::from_utf8(out.stdout).unwrap();
+    let mut it = text.split_whitespace().map(|v| v.parse::<u64>().unwrap());
+    (it.next().unwrap(), it.next().unwrap())
+}
+
 #[test]
 fn list_read_write_rename_delete() {
     let f = fixture("ops", &[]);

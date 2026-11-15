@@ -1,10 +1,13 @@
 //! `sharefsd`: remote shares for Linux programs. A manifest mounts
 //! `share://<server>/<share>[/<path>]`; linuxd asks this service to connect to the share
-//! (SMB2/3 over `netd` TCP, as an anonymous or guest session) and to open, read, list and,
-//! inside the one scratch directory, write files (`prism_abi::share`).
+//! (SMB2/3 over `netd` TCP, as a named user, an anonymous or a guest session) and to open,
+//! read, list and, inside the writable top-level directories (`share::WRITABLE`), write
+//! files (`prism_abi::share`).
 //!
 //! One connection per (server, share), made on first use and remade after a transport
-//! error (open handles on it are then gone: their next use fails with EIO). Directory
+//! error (open handles on it are then gone: their next use fails with EIO). Every request
+//! is answered within TIMEOUT_MS; for RETRY_MS after a failure the share's requests fail
+//! at once, so a stalled or unreachable server costs a program one wait, not one per call. Directory
 //! listings are cached for a second so a walk does not round-trip per entry.
 
 #![no_std]
@@ -26,11 +29,19 @@ const SHARE_EP: CapSlot = slots::ARG0;
 const NET: CapSlot = slots::ARG1;
 const BIT_TCP: u64 = 1;
 const BIT_TIMEOUT: u64 = 2;
+/// One request's whole budget, however many exchanges it takes (a reconnect is five): a
+/// program gets an answer or an error within this, never a hang on a stalled server.
 const TIMEOUT_MS: u64 = 20_000;
+/// After a share's connection fails, requests fail at once (with the same errno) for this
+/// long instead of each waiting out another TIMEOUT_MS; the next one after it tries again.
+const RETRY_MS: u64 = 3_000;
 /// The receive frame: one SMB READ reply of READ_CHUNK plus headers.
 const READ_CHUNK: usize = 1 << 20;
 const RECV_FRAME_PAGES: u64 = (READ_CHUNK as u64 >> 12) + 4;
 const LISTING_FRESH_MS: u64 = 1000;
+/// statfs answers from the last QUERY_INFO of the tree for this long (Frigate asks every
+/// few seconds; the volume's free space does not need to be fresher).
+const STATFS_FRESH_MS: u64 = 2000;
 /// netd's send and receive buffers for a share connection: a 1 MiB WRITE or READ reply
 /// fits in flight, instead of waiting on 8 KiB (the default send buffer) at a time.
 const SOCKET_KIB: u64 = 1024;
@@ -52,6 +63,13 @@ const ECONNRESET: u64 = 104;
 const EHOSTUNREACH: u64 = 113;
 
 type R<T> = core::result::Result<T, u64>;
+
+/// When the request being served must be answered by (set per IPC request in `main`).
+static REQUEST_DEADLINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+fn deadline() -> u64 {
+    (sys::uptime_ms() + TIMEOUT_MS).min(REQUEST_DEADLINE.load(core::sync::atomic::Ordering::Relaxed))
+}
 
 // --- transport over netd -----------------------------------------------------------------------
 
@@ -122,7 +140,7 @@ impl Conn {
     }
 
     fn send_all(&self, data: &[u8]) -> R<()> {
-        let deadline = sys::uptime_ms() + TIMEOUT_MS;
+        let deadline = deadline();
         let mut sent = 0;
         // Small requests travel inline; large ones (WRITE) through the send frame, a frame
         // load per call instead of a message (under a KiB) per call.
@@ -165,7 +183,7 @@ impl Conn {
 
     /// Exactly `need` bytes into `out`, through the receive frame.
     fn recv_exact(&self, out: &mut Vec<u8>, need: usize) -> R<()> {
-        let deadline = sys::uptime_ms() + TIMEOUT_MS;
+        let deadline = deadline();
         let start = out.len();
         while out.len() < start + need {
             let want = (start + need - out.len()).min(RECV_FRAME_PAGES as usize * 4096);
@@ -214,7 +232,7 @@ impl Conn {
                 Err(Smb::Status(status::PENDING)) => reply = self.recv_message()?,
                 Err(e) => {
                     if let Smb::Status(s) = e {
-                        if !matches!(s, status::NO_SUCH_FILE | status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND | status::NO_MORE_FILES | status::END_OF_FILE) {
+                        if !matches!(s, status::NO_SUCH_FILE | status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND | status::OBJECT_NAME_COLLISION | status::NO_MORE_FILES | status::END_OF_FILE) {
                             dprintln!("sharefsd: NT status {s:#010x}");
                         }
                     } else {
@@ -284,6 +302,10 @@ struct Tree {
     conn: Option<Conn>,
     /// The connection the open handles below belong to (bumped on every reconnect).
     generation: u64,
+    /// The last volume size: (when, total, free to this user, free).
+    fs: Option<(u64, [u64; 3])>,
+    /// Requests fail with `down.1` until uptime `down.0` (the server just failed: RETRY_MS).
+    down: (u64, u64),
 }
 
 struct Open {
@@ -363,15 +385,18 @@ fn clean(path: &str) -> R<String> {
     Ok(parts.join("/"))
 }
 
-/// Only the scratch directory and what is under it may change.
+/// Only the writable top-level directories and what is under them may change.
 fn writable(path: &str) -> bool {
-    path == share::SCRATCH || path.starts_with(share::SCRATCH) && path.as_bytes().get(share::SCRATCH.len()) == Some(&b'/')
+    share::WRITABLE.iter().any(|dir| path == *dir || path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
 }
 
 impl Service {
     /// The connection of `tree`, made (or remade) as needed.
     fn conn(&mut self, tree: usize) -> R<&mut Conn> {
         let t = self.trees.get_mut(tree).ok_or(EBADF)?;
+        if t.conn.is_none() && sys::uptime_ms() < t.down.0 {
+            return Err(t.down.1);
+        }
         if t.conn.is_none() {
             // The given credentials first; without any, anonymous and then a user name the
             // server does not know (its guest mapping), as Windows clients end up doing.
@@ -382,7 +407,14 @@ impl Service {
             };
             let mut last = EIO;
             for creds in &attempts {
-                let mut c = Conn::connect(t.ip, t.port).inspect_err(|e| dprintln!("sharefsd: {}: cannot connect to port {}: errno {e}", t.server, t.port))?;
+                let mut c = match Conn::connect(t.ip, t.port) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        dprintln!("sharefsd: {}: cannot connect to port {}: errno {e}", t.server, t.port);
+                        t.down = (sys::uptime_ms() + RETRY_MS, e);
+                        return Err(e);
+                    }
+                };
                 let host = t.server.split(':').next().unwrap_or(&t.server);
                 match c.setup(host, &t.share, creds) {
                     Ok(()) => {
@@ -399,6 +431,9 @@ impl Service {
                 }
             }
             if t.conn.is_none() {
+                if fatal(last) {
+                    t.down = (sys::uptime_ms() + RETRY_MS, last);
+                }
                 return Err(last);
             }
         }
@@ -413,6 +448,7 @@ impl Service {
         {
             dprintln!("sharefsd: tree {tree}: connection lost (errno {e})");
             self.trees[tree].conn = None;
+            self.trees[tree].down = (sys::uptime_ms() + RETRY_MS, *e);
         }
         r
     }
@@ -447,7 +483,7 @@ impl Service {
             None => (server, share::PORT),
         };
         let ip = parse_ipv4(host).ok_or(EINVAL)?;
-        self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0 });
+        self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0, fs: None, down: (0, 0) });
         let i = self.trees.len() - 1;
         self.conn(i)?;
         Ok(i as u64)
@@ -741,6 +777,34 @@ impl Service {
         })
     }
 
+    /// The volume's size and free space, through an open of `path` (a directory or file
+    /// of the share) or through an open handle, cached per tree for STATFS_FRESH_MS.
+    fn statfs(&mut self, tree: usize, handle: u64, path: &str) -> R<[u64; 3]> {
+        let open = if handle != 0 { Some(self.open_of(handle)?) } else { None };
+        let tree = open.map(|o| o.0).unwrap_or(tree);
+        let now = sys::uptime_ms();
+        if let Some((at, v)) = self.trees.get(tree).ok_or(EBADF)?.fs
+            && now.saturating_sub(at) <= STATFS_FRESH_MS
+        {
+            return Ok(v);
+        }
+        let id = match open {
+            Some((_, id, _)) => id,
+            None => self.create(tree, path, access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, 0)?.id,
+        };
+        let r = self.with(tree, |c| {
+            let req = c.session.fs_full_size_request(id);
+            c.smb(req, |s, r| s.on_fs_full_size(r))
+        });
+        if open.is_none() {
+            let _ = self.close(tree, id);
+        }
+        let fs = r?;
+        let v = [fs.total_bytes(), fs.available_bytes(), fs.free_bytes()];
+        self.trees[tree].fs = Some((now, v));
+        Ok(v)
+    }
+
     /// What the open said about the file, as this client's writes left it: no round trip.
     /// (A change by another client shows at the next open, as with a cached `stat`.)
     fn fstat(&mut self, handle: u64) -> R<[u64; 4]> {
@@ -852,6 +916,10 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
         }
         share::FSTAT => svc.fstat(w(0)).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
         share::FLUSH => svc.flush(w(0)).map(|_| ipc::Message::new(0)),
+        share::STATFS => {
+            let path = clean(&text(msg, 2)?)?;
+            svc.statfs(w(0) as usize, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
+        }
         share::CREDENTIALS if !svc.credentials_set => {
             svc.credentials = parse_credentials(&text(msg, 0)?);
             svc.credentials_set = true;
@@ -868,9 +936,10 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
 
 fn main(_arg: u64) {
     let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
-    dprintln!("sharefsd: up (SMB2/3 client; writes only under {}/)", share::SCRATCH);
+    dprintln!("sharefsd: up (SMB2/3 client; writes only under {})", share::WRITABLE.join("/, ") + "/");
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {
+        REQUEST_DEADLINE.store(sys::uptime_ms() + TIMEOUT_MS, core::sync::atomic::Ordering::Relaxed);
         let reply = match handle(&mut svc, &msg) {
             Ok(m) => m,
             Err(e) => ipc::Message::new(1).word(e),

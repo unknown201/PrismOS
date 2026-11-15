@@ -41,7 +41,14 @@ services = ["gpu-buffer?", "gpu-detect?"]
 # nginx's proxy cache (/tmp/nginx_cache, where the launcher puts it) is shared memory too:
 # /tmp is each process's own view here, and with the cache there every nginx worker served
 # its own stale /api/stats for minutes.
-mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
+# Recordings, clips and exports live on the cloud store (the `skydrive` Samba share, in its
+# writable `prismos-frigate` folder) through sharefsd; linuxd takes the longest matching
+# mount, so they sit inside the store's /media/frigate, which keeps the native recorder's
+# spool. The share's user and password come from the host (fw_cfg
+# `opt/prism/share-credentials`, docs/proposals/2026-11-05-cloud-store-shares.md section 9),
+# never from here: without them the share refuses the node and Frigate cannot record.
+# (procd reads a manifest line by line: the array stays on one line.)
+mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/media/frigate/recordings=share://10.20.25.5/skydrive/prismos-frigate/recordings", "/media/frigate/clips=share://10.20.25.5/skydrive/prismos-frigate/clips", "/media/frigate/exports=share://10.20.25.5/skydrive/prismos-frigate/exports", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
 movable = false
 latency_class = "batch"
 # Placement: a node with the GPU is preferred (the detector and FFmpeg use it once the

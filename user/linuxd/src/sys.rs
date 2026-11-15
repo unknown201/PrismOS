@@ -406,6 +406,9 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
         }
         if flags & MAP_SHARED != 0 {
             if let FdKind::Remote(ino, _) = f.kind {
+                // Shared mappings of share files are not supported (a mapping holds a store
+                // handle); Linux answers ENODEV for a file system without mmap.
+                if crate::share::is_share_ino(ino) { return Err(ENODEV); }
                 if f.flags() & O_ACCMODE == O_WRONLY || prot & PROT_WRITE != 0 && f.flags() & O_ACCMODE != O_RDWR { return Err(EACCES); }
                 let writable = f.flags() & O_ACCMODE == O_RDWR;
                 return crate::filemap::map(&mut t.mm, ino, writable,
@@ -665,6 +668,28 @@ fn sysinfo(t: &mut Task, addr: u64) -> R {
 }
 
 fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
+    // A share mount: the server's volume (Frigate deletes recordings by this free space).
+    let share = if by_fd {
+        match &t.fd(what)?.kind {
+            FdKind::Remote(ino, _) if crate::share::is_share_ino(*ino) => Some(Err(*ino)),
+            FdKind::RemoteDir(p) if crate::share::is_share(p) => Some(Ok(p.clone())),
+            _ => None,
+        }
+    } else {
+        let path = t.mm.cstr(what)?;
+        remote_path(t, AT_FDCWD as u64, &path)?.filter(|rel| crate::share::is_share(rel)).map(Ok)
+    };
+    if let Some(on) = share {
+        let run = move || match &on {
+            Ok(path) => crate::share::statfs(path),
+            Err(ino) => crate::share::fstatfs(*ino),
+        };
+        if crate::storeop::may_defer() {
+            return Err(crate::storeop::defer_unlocked(run, move |t, r| answer(r.and_then(|(total, free)| write_statfs_as(t, output, CIFS_MAGIC, total, free)))));
+        }
+        let (total, free) = run()?;
+        return write_statfs_as(t, output, CIFS_MAGIC, total, free);
+    }
     let mounted = if by_fd {
         matches!(t.fd(what)?.kind, FdKind::Remote(..) | FdKind::RemoteDir(_))
     } else {
@@ -704,10 +729,17 @@ fn statfs(t: &mut Task, by_fd: bool, what: u64, output: u64) -> R {
     write_statfs(t, output, mounted, total, free)
 }
 
+/// f_type of a share mount (Linux's CIFS_SUPER_MAGIC, as `stat -f` names an SMB mount).
+const CIFS_MAGIC: u64 = 0xFF53_4D42;
+
 fn write_statfs(t: &mut Task, output: u64, mounted: bool, total: u64, free: u64) -> R {
+    write_statfs_as(t, output, if mounted { 0x7072_6973u64 } else { 0x0102_1994 }, total, free)
+}
+
+fn write_statfs_as(t: &mut Task, output: u64, magic: u64, total: u64, free: u64) -> R {
     let out = t.mm.output_slice(output, 120)?;
     out.fill(0);
-    for (offset, value) in [(0, if mounted { 0x7072_6973u64 } else { 0x0102_1994 }),
+    for (offset, value) in [(0, magic),
         (8, 4096), (16, total / 4096), (24, free / 4096), (32, free / 4096), (64, 255), (72, 4096)] {
         out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
     }
@@ -2218,7 +2250,11 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let off = if off_ptr != 0 { Some(t.mm.read_u64(off_ptr)?) } else { None };
     let f = t.fd(in_fd)?;
     let pos = off.unwrap_or(f.pos());
-    if let (FdKind::Remote(ino, _), Ok(FdKind::Socket(_))) = (&f.kind, t.fd(out_fd).map(|o| &o.kind)) {
+    // A store file to a socket goes frame to frame; a share file (sharefsd has no frame
+    // read for this path) is copied through a buffer below, as nginx's sendfile of a clip.
+    if let (FdKind::Remote(ino, _), Ok(FdKind::Socket(_))) = (&f.kind, t.fd(out_fd).map(|o| &o.kind))
+        && !crate::share::is_share_ino(*ino)
+    {
         let ino = *ino;
         let written = crate::net::sendfile_store(t, out_fd, ino, pos, count)?;
         if off_ptr != 0 {

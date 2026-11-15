@@ -132,6 +132,8 @@ def main():
     parser.add_argument('--share', action='store_true', help='require the cloud store share (SMB2/3 over the LAN) to list, read and take scratch writes')
     parser.add_argument('--share-bench', action='store_true', help='benchmark share reads and writes through sharefsd against tools/smb_server.py on the host (port 14450)')
     parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
+    parser.add_argument('--share-media', action='store_true', help="Frigate's media layout on a share against tools/smb_server.py: folders, the spool->share copy, statfs, 5-writer throughput and a server outage (tools/fixtures/python-share-media.py)")
+    parser.add_argument('--share-media-lan', action='store_true', help='the cloud store as Frigate uses it (PRISM_SHARE_CREDENTIALS): makes prismos-frigate/, writes, reads back and deletes a probe file, prints its statfs; lists the top level before and after')
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
@@ -141,8 +143,9 @@ def main():
     options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or bool(options.sqlite_bench)
-    if options.share_bench:
+    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.share_media_lan or bool(options.sqlite_bench)
+    share_server = None
+    if options.share_bench or options.share_media:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
         import smb_server
@@ -158,7 +161,8 @@ def main():
             credentials = OUT / 'share-bench-credentials.txt'
             credentials.write_text(f'10.0.2.2:14450/bench {user} {password}\n')
             os.environ['PRISM_SHARE_CREDENTIALS'] = str(credentials)
-        smb_server.Server(bench_root, 'bench', user, password).start('127.0.0.1', 14450)
+        share_server = smb_server.Server(bench_root, 'bench', user, password)
+        share_server.start('127.0.0.1', 14450)
         smb_server.serve_baseline('127.0.0.1', 14451)
     probe_directory = 'frigate-probe' if options.frigate else 'native-probe'
     with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'initrd.tar')) as archive:
@@ -253,6 +257,14 @@ def main():
                 cases.append(('run share-check', b'python-probe: SMB share list, read and scratch write OK'))
             if options.share_bench_lan:
                 cases.append(('run share-bench-lan', b'python-probe: SMB share benchmark OK'))
+            if options.share_media:
+                cases.append(('run share-media-check', b'python-probe: share media check OK'))
+                cases.append(('run share-media-write', b'python-probe: share media write OK'))
+                cases.append(('run share-media-outage', b'python-probe: share media outage OK'))
+            if options.share_media_lan:
+                cases.append(('run share-list-lan', b'python-probe: share media list OK'))
+                cases.append(('run share-media-lan', b'python-probe: share media lan OK'))
+                cases.append(('run share-list-lan', b'python-probe: share media list OK'))
             if options.share_bench:
                 cases.append(('run share-local-check', b'python-probe: SMB share list, read and scratch write OK'))
                 cases.append(('run share-bench', b'python-probe: SMB share benchmark OK'))
@@ -321,10 +333,24 @@ def main():
             if options.only:
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
+            share_lists = []
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
+                outage_log = b''
+                if command == 'run share-media-outage':
+                    # Stall the server (requests unanswered) until the guest sees an error,
+                    # then stop it (connections refused) for 30 s, then start it again.
+                    outage_log += until(b'share-media: outage ready', 120)
+                    share_server.pause()
+                    print('share-media: server stalled', flush=True)
+                    outage_log += until(b'share-media: outage error', 150)
+                    share_server.stop()
+                    print('share-media: server stopped', flush=True)
+                    time.sleep(30)
+                    share_server.start('127.0.0.1', 14450)
+                    print('share-media: server started again', flush=True)
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                data = until(expect, max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:
@@ -353,6 +379,30 @@ def main():
                     results = json.loads(line.decode().strip())
                     (OUT / (command.split()[1] + '.json')).write_text(json.dumps(results, indent=1, sort_keys=True))
                     print(f'share-bench: {len(results)} measurements in out/share-bench.json', flush=True)
+                if 'share-media' in command or 'share-list' in command:
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    data = outage_log + data
+                    for line in data.split(b'\n'):
+                        if b'share-media: ' in line or b'share-media-write: ' in line:
+                            print('  ' + line.decode(errors='replace').strip(), flush=True)
+                if command in ('run share-media-check', 'run share-media-lan'):
+                    total, free = (int(v) for v in data.rsplit(b'share-media-statfs: ', 1)[1].split(b'\n', 1)[0].split()[:2])
+                    print(f'share statfs in the guest: total {total} bytes ({total / 2**30:.1f} GiB), free {free} bytes ({free / 2**30:.1f} GiB)', flush=True)
+                    if command == 'run share-media-check':
+                        du = shutil.disk_usage(OUT / 'share-bench-root')
+                        assert total == du.total // 4096 * 4096, f'statfs total {total}, the server disk {du.total}'
+                        assert abs(free - du.free) < 256 << 20, f'statfs free {free}, the server disk {du.free}'
+                        print(f'share statfs matches the server disk ({du.total} total, {du.free} free)', flush=True)
+                if command == 'run share-list-lan':
+                    names = data.rsplit(b'share-media-list: ', 1)[1].split(b'\n', 1)[0].decode().strip().split('\t')
+                    share_lists.append(names)
+                    print(f'share top level ({len(share_lists)}): {len(names)} names: {", ".join(names)}', flush=True)
+                    if len(share_lists) == 2:
+                        before, after = set(share_lists[0]), set(share_lists[1])
+                        assert before - after == set(), f'names gone from the share: {before - after}'
+                        assert after - before <= {'prismos-frigate'}, f'unexpected new names: {after - before - {"prismos-frigate"}}'
+                        print(f'share top level unchanged except {sorted(after - before) or "nothing"} added', flush=True)
                 if command.endswith('/clock.py'):
                     # The RTC should match the host, rather than a hard-coded epoch.
                     # Read the remainder if the serial chunk ended at the marker.

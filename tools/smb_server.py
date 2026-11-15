@@ -3,7 +3,8 @@
 Serves one host directory as one share over SMB 3.0.2 (and 2.0.2/2.1), unsigned and
 unencrypted, with exactly the commands `crates/prism-smb` sends: NEGOTIATE, SESSION_SETUP
 (raw NTLMSSP), TREE_CONNECT, CREATE, CLOSE, READ, WRITE, FLUSH, QUERY_DIRECTORY,
-SET_INFO (end of file, delete on close, rename), ECHO, LOGOFF, TREE_DISCONNECT.
+SET_INFO (end of file, delete on close, rename), QUERY_INFO (volume size only), ECHO,
+LOGOFF, TREE_DISCONNECT.
 
 Without --user every session is a guest. With --user/--password the NTLMv2 response is
 checked, and an anonymous session is refused at TREE_CONNECT the way Samba refuses one
@@ -16,10 +17,12 @@ QEMU's user network reaches it from the guest as 10.0.2.2:<port>
 at a time per connection, paths confined to ROOT.
 """
 import argparse
+import hashlib
 import hmac
 import os
 import socket
 import stat
+import shutil
 import struct
 import threading
 import time
@@ -168,6 +171,9 @@ class Connection:
                 msg = self.recv_exact(n)
                 if msg[:4] == b'\xffSMB':
                     return  # SMB1: not spoken here
+                # A stalled server (Server.pause, outage tests): requests go unanswered.
+                while self.server.paused.is_set():
+                    time.sleep(0.05)
                 self.compound(msg)
         except (ConnectionError, OSError):
             pass
@@ -196,7 +202,7 @@ class Connection:
 
     # --- commands ---
 
-    FILE_ID_AT = {CLOSE: 8, FLUSH: 8, READ: 16, WRITE: 16, QUERY_DIRECTORY: 8, SET_INFO: 16}
+    FILE_ID_AT = {CLOSE: 8, FLUSH: 8, READ: 16, WRITE: 16, QUERY_DIRECTORY: 8, SET_INFO: 16, QUERY_INFO: 24}
 
     def compound(self, msg):
         """One transport message: a request or a compound of them. Related requests act on
@@ -237,7 +243,7 @@ class Connection:
             NEGOTIATE: self.negotiate, SESSION_SETUP: self.session_setup, LOGOFF: self.logoff,
             TREE_CONNECT: self.tree_connect, TREE_DISCONNECT: self.simple, CREATE: self.create,
             CLOSE: self.close, FLUSH: self.flush, READ: self.read, WRITE: self.write, ECHO: self.simple,
-            QUERY_DIRECTORY: self.query_directory, SET_INFO: self.set_info,
+            QUERY_DIRECTORY: self.query_directory, SET_INFO: self.set_info, QUERY_INFO: self.query_info,
         }.get(command)
         if handler is None:
             return self.error(req, NOT_SUPPORTED)
@@ -452,6 +458,20 @@ class Connection:
         data = b''.join(entries)
         self.reply(req, SUCCESS, struct.pack('<HHI', 9, 72, len(data)) + data)
 
+    def query_info(self, req, body):
+        """Only the volume's size (SMB2_0_INFO_FILESYSTEM, FileFsFullSizeInformation), from
+        the disk the root lives on, in 4 KiB allocation units."""
+        (_, info_type, klass, out_len) = struct.unpack_from('<HBBI', body)
+        if self.handle_of(body, 24) is None:
+            return self.error(req, FILE_CLOSED)
+        if (info_type, klass) != (2, 7):
+            return self.error(req, NOT_SUPPORTED)
+        if out_len < 32:
+            return self.error(req, INVALID_PARAMETER)
+        du = shutil.disk_usage(self.server.root)
+        info = struct.pack('<QQQII', du.total // 4096, du.free // 4096, du.free // 4096, 8, 512)
+        self.reply(req, SUCCESS, struct.pack('<HHI', 9, 64 + 8, len(info)) + info)
+
     def set_info(self, req, body):
         (_, info_type, klass, length, off) = struct.unpack_from('<HBBIH', body)
         h = self.handle_of(body, 16)
@@ -488,29 +508,56 @@ class Server:
         self.root = os.path.abspath(root)
         self.share, self.user, self.password, self.fsync = share, user, password, fsync
         self.guid = os.urandom(16)
+        self.paused = threading.Event()
+        self.listener = None
+        self.sockets = set()
 
     def serve(self, host, port, ready=None):
         with socket.create_server((host, port)) as listener:
+            self.listener = listener
             if ready:
                 ready.set()
             while True:
-                sock, _ = listener.accept()
+                try:
+                    sock, _ = listener.accept()
+                except OSError:
+                    return  # stopped
                 sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4 << 20)
                 sock.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 << 20)
+                self.sockets.add(sock)
                 threading.Thread(target=Connection(self, sock).run, daemon=True).start()
 
     def start(self, host='127.0.0.1', port=14450):
         """Serve from a background thread (the QEMU harness); returns once listening."""
+        self.paused.clear()
         ready = threading.Event()
         threading.Thread(target=self.serve, args=(host, port, ready), daemon=True).start()
         ready.wait(10)
 
+    def pause(self):
+        """Stall: connections stay open and requests go unanswered (a hung server)."""
+        self.paused.set()
+
+    def stop(self):
+        """Gone: the listener and every connection close (new connections are refused)."""
+        if self.listener:
+            self.listener.close()
+            self.listener = None
+        for sock in list(self.sockets):
+            try:
+                sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+            sock.close()
+        self.sockets.clear()
+        self.paused.clear()
+
 
 def serve_baseline(host='127.0.0.1', port=14451):
     """Plain TCP beside the share (for the benchmark's baseline): a request byte and a u32
-    count, then `r` sends that many bytes, `w` takes that many and answers one byte, `e`
-    echoes that many one-byte pings."""
+    count, then `r` sends that many bytes, `w` takes that many and answers one byte, `h`
+    takes that many and answers their SHA-256, `e` echoes that many one-byte pings."""
     def one(conn):
         with conn:
             conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
@@ -532,6 +579,15 @@ def serve_baseline(host='127.0.0.1', port=14451):
                             return
                         n -= len(b)
                     conn.sendall(b'k')
+                elif kind == b'h':
+                    digest = hashlib.sha256()
+                    while n:
+                        b = conn.recv(min(n, 1 << 20))
+                        if not b:
+                            return
+                        digest.update(b)
+                        n -= len(b)
+                    conn.sendall(digest.digest())
                 elif kind == b'e':
                     for _ in range(n):
                         if not conn.recv(1):

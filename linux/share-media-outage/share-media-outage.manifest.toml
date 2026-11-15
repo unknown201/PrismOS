@@ -1,0 +1,16 @@
+# Test: the share's server stalls, then stops, then comes back (tools/test_linux_loader.py
+# --share-media drives tools/smb_server.py): operations fail within about 20 s instead of
+# hanging, and work again once the server is back.
+[program]
+name = "share-media-outage"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-outage"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py outage /media/frigate"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share://10.0.2.2:14450/bench/prismos-frigate/recordings", "/media/frigate/clips=share://10.0.2.2:14450/bench/prismos-frigate/clips", "/media/frigate/exports=share://10.0.2.2:14450/bench/prismos-frigate/exports"]
+movable = false
