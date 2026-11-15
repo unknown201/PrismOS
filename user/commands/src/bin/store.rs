@@ -247,6 +247,37 @@ fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> 
     Ok(())
 }
 
+/// `store fetch <url> <path> [tags...]`: an HTTP file into the store as it streams in (a
+/// root file system archive to install: `rootfs:<name> installed`), never held whole here.
+fn fetch(o: &mut Out, url: &str, path: &str, tags: &[&str]) -> Result<(), String> {
+    use prism_commands::llm::gpu::Gpu;
+    use prism_commands::llm::http::Stream;
+    let st = s();
+    let mut stream = Stream::get(url)?;
+    let frame = Gpu::frame(4 << 20)?;
+    let id = st.create(tags, Some(path), true).map_err(|e| alloc::format!("{path}: {}", e.msg))?;
+    let (h, _) = st.open(id, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC).map_err(|e| e.msg)?;
+    let t0 = prism_rt::sys::uptime_ms();
+    let mut at = 0u64;
+    let result = loop {
+        let n = match stream.read_into(frame.cap, frame.bytes(), 0, 4 << 20) {
+            Ok(0) => break Ok(()),
+            Ok(n) => n,
+            Err(e) => break Err(e),
+        };
+        if let Err(e) = st.write_frame(h, at, n, frame.cap) {
+            break Err(e.msg);
+        }
+        at += n as u64;
+    };
+    let closed = st.close(h).map_err(|e| e.msg);
+    result.and(closed)?;
+    let ms = (prism_rt::sys::uptime_ms() - t0).max(1);
+    let _ = write!(o, "fetched {at} bytes into {path} ({}) in {} s, {} MiB/s
+", st.label(id), ms / 1000, at * 1000 / ms >> 20);
+    Ok(())
+}
+
 fn verify(o: &mut Out, q: &str) -> Result<(), String> {
     let st = s();
     let (mut ok, mut bad) = (0, Vec::new());
@@ -301,6 +332,7 @@ fn main(_arg: u64) {
         ["tail", t] => tail(&mut o, t, 32),
         ["tail", t, kib] => tail(&mut o, t, kib.parse().unwrap_or(32)),
         ["put", p, ..] => put(&mut o, p, text, false),
+        ["fetch", url, p, tags @ ..] => fetch(&mut o, url, p, tags),
         ["append", p, ..] => put(&mut o, p, text, true),
         ["rm", t] => node(t).and_then(|id| st.delete(id).map_err(|e| e.msg)).map(|_| {
             let _ = write!(o, "deleted {t}\r\n");
