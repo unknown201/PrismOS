@@ -84,6 +84,14 @@ struct Conn {
     /// Requests larger than a message go to netd through this frame (TCP_SEND_FRAME).
     send_frame: CapSlot,
     send_va: u64,
+    /// What netd is sent of the two frames: one copy each for the connection's life. IPC
+    /// gives the receiver a copy and leaves the sender's, so a copy made per call and never
+    /// deleted took one slot of this service's 65536 per TCP_RECV_FRAME and TCP_SEND_FRAME:
+    /// with five cameras recording to a share the table was full after about 27 minutes
+    /// (VM 136, 2026-11-15 19:09 UTC). From then every copy failed, every request answered
+    /// EIO, and so did every reconnect (it copies too): the share was gone until a reboot.
+    frame_for_netd: CapSlot,
+    send_for_netd: CapSlot,
     session: Session,
 }
 
@@ -94,6 +102,8 @@ impl Drop for Conn {
         let _ = cap::delete(self.frame);
         let _ = mem::unmap_from(0, self.send_va, RECV_FRAME_PAGES);
         let _ = cap::delete(self.send_frame);
+        let _ = cap::delete(self.frame_for_netd);
+        let _ = cap::delete(self.send_for_netd);
         let _ = cap::delete(self.ntf);
     }
 }
@@ -109,27 +119,55 @@ impl Conn {
             return Err(EHOSTUNREACH);
         }
         let h = r.word(0);
-        let ntf = ipc::notification_create().map_err(|_| EIO)?;
-        let for_netd = cap::copy(0, ntf, 0, Rights::SEND).map_err(|_| EIO)?;
-        let r = net_call(ipc::Message::new(net::TCP_SUBSCRIBE).word(h).word(BIT_TCP).cap(for_netd))?;
-        if r.label() != 0 {
+        let close = |e: u64| {
             let _ = net_call(ipc::Message::new(net::TCP_CLOSE).word(h));
-            return Err(EIO);
+            e
+        };
+        let ntf = ipc::notification_create().map_err(|_| close(EIO))?;
+        let Ok(for_netd) = cap::copy(0, ntf, 0, Rights::SEND) else {
+            let _ = cap::delete(ntf);
+            return Err(close(EIO));
+        };
+        // netd keeps a copy of its own; this one is done with once sent.
+        let r = net_call(ipc::Message::new(net::TCP_SUBSCRIBE).word(h).word(BIT_TCP).cap(for_netd));
+        let _ = cap::delete(for_netd);
+        if !matches!(&r, Ok(r) if r.label() == 0) {
+            let _ = cap::delete(ntf);
+            return Err(close(EIO));
         }
-        let (frame, frame_va) = mem::alloc_mapped(RECV_FRAME_PAGES).map_err(|_| EIO)?;
+        let Ok((frame, frame_va)) = mem::alloc_mapped(RECV_FRAME_PAGES) else {
+            let _ = cap::delete(ntf);
+            return Err(close(EIO));
+        };
         let (send_frame, send_va) = match mem::alloc_mapped(RECV_FRAME_PAGES) {
             Ok(f) => f,
             Err(_) => {
                 let _ = mem::unmap_from(0, frame_va, RECV_FRAME_PAGES);
                 let _ = cap::delete(frame);
-                return Err(EIO);
+                let _ = cap::delete(ntf);
+                return Err(close(EIO));
             }
+        };
+        let copies = (cap::copy(0, frame, 0, Rights::RW | Rights::MAP), cap::copy(0, send_frame, 0, Rights::READ | Rights::MAP));
+        let (Ok(frame_for_netd), Ok(send_for_netd)) = copies else {
+            if let Ok(c) = copies.0 {
+                let _ = cap::delete(c);
+            }
+            if let Ok(c) = copies.1 {
+                let _ = cap::delete(c);
+            }
+            let _ = mem::unmap_from(0, frame_va, RECV_FRAME_PAGES);
+            let _ = cap::delete(frame);
+            let _ = mem::unmap_from(0, send_va, RECV_FRAME_PAGES);
+            let _ = cap::delete(send_frame);
+            let _ = cap::delete(ntf);
+            return Err(close(EIO));
         };
         // The client GUID only has to differ between connections of this node.
         let mut guid = [0u8; 16];
         guid[..8].copy_from_slice(&sys::uptime_us().to_le_bytes());
         guid[8..].copy_from_slice(&(ip as u64 ^ 0x5052_4953_4D4F_5331).to_le_bytes());
-        Ok(Conn { h, ntf, frame, frame_va, send_frame, send_va, session: Session::new(guid) })
+        Ok(Conn { h, ntf, frame, frame_va, send_frame, send_va, frame_for_netd, send_for_netd, session: Session::new(guid) })
     }
 
     fn wait(&self, deadline: u64) -> R<()> {
@@ -158,8 +196,7 @@ impl Conn {
                     frame[..end - sent].copy_from_slice(&data[sent..end]);
                     staged = sent..end;
                 }
-                let for_netd = cap::copy(0, self.send_frame, 0, Rights::READ | Rights::MAP).map_err(|_| EIO)?;
-                let r = net_call(ipc::Message::new(net::TCP_SEND_FRAME).word(self.h).word((staged.end - sent) as u64).word((sent - staged.start) as u64).cap(for_netd))?;
+                let r = net_call(ipc::Message::new(net::TCP_SEND_FRAME).word(self.h).word((staged.end - sent) as u64).word((sent - staged.start) as u64).cap(self.send_for_netd))?;
                 if r.label() != 0 {
                     return Err(ECONNRESET);
                 }
@@ -190,8 +227,7 @@ impl Conn {
         let start = out.len();
         while out.len() < start + need {
             let want = (start + need - out.len()).min(RECV_FRAME_PAGES as usize * 4096);
-            let for_netd = cap::copy(0, self.frame, 0, Rights::RW | Rights::MAP).map_err(|_| EIO)?;
-            let r = net_call(ipc::Message::new(net::TCP_RECV_FRAME).word(self.h).word(want as u64).word(0).cap(for_netd))?;
+            let r = net_call(ipc::Message::new(net::TCP_RECV_FRAME).word(self.h).word(want as u64).word(0).cap(self.frame_for_netd))?;
             if r.label() != 0 {
                 return Err(ECONNRESET);
             }
@@ -853,9 +889,19 @@ fn map_caller_frame(frame: CapSlot, offset: usize, len: usize) -> R<(u64, u64)> 
     Ok((va, pages))
 }
 
+/// A request's answer. The capabilities it brought are deleted whatever the outcome
+/// (an early error return used to leave them in the table).
 fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
-    let w = |i: usize| msg.word(i);
     let caps = msg.caps().to_vec();
+    let r = serve(svc, msg, &caps);
+    for c in caps {
+        let _ = cap::delete(c);
+    }
+    r
+}
+
+fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
+    let w = |i: usize| msg.word(i);
     let r = match msg.label() {
         share::CONNECT => {
             let spec = text(msg, 0)?;
@@ -945,9 +991,6 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
         }
         _ => Err(EINVAL),
     };
-    for c in caps {
-        let _ = cap::delete(c);
-    }
     r
 }
 
