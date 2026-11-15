@@ -102,6 +102,11 @@ pub fn fstat(ino: u64) -> Result<Stat, i64> {
 /// A scratch frame for bulk transfers, mapped in this process.
 struct Scratch {
     cap: CapSlot,
+    /// What the share service is sent: the frame, to read, write and map, nothing else.
+    /// One copy for the scratch's life. (A copy per request, never deleted, kept every
+    /// scratch frame alive: 1 MiB lost per 1 MiB written to a share, 220 MiB a minute
+    /// with five cameras' recordings going to one, 2026-11-15.)
+    service: CapSlot,
     va: u64,
     pages: u64,
 }
@@ -110,7 +115,15 @@ impl Scratch {
     fn new(bytes: usize) -> Result<Scratch, i64> {
         let pages = (bytes as u64).div_ceil(4096).max(1);
         let (cap, va) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
-        Ok(Scratch { cap, va, pages })
+        let service = match cap::copy(0, cap, 0, Rights::RW | Rights::MAP) {
+            Ok(c) => c,
+            Err(_) => {
+                let _ = mem::unmap_from(0, va, pages);
+                let _ = cap::delete(cap);
+                return Err(EIO);
+            }
+        };
+        Ok(Scratch { cap, service, va, pages })
     }
 
     fn slice(&mut self) -> &mut [u8] {
@@ -119,13 +132,14 @@ impl Scratch {
     }
 
     fn cap_for_service(&self) -> Result<CapSlot, i64> {
-        cap::copy(0, self.cap, 0, Rights::RW | Rights::MAP).map_err(|_| EIO)
+        Ok(self.service)
     }
 }
 
 impl Drop for Scratch {
     fn drop(&mut self) {
         let _ = mem::unmap_from(0, self.va, self.pages);
+        let _ = cap::delete(self.service);
         let _ = cap::delete(self.cap);
     }
 }

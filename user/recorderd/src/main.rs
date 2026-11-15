@@ -218,7 +218,12 @@ fn store_segment(camera: &Camera, segment: &Segment) -> Result<usize, String> {
     let name = format!("{}/spool/{}@{}", setup.media, camera.name, stamp(start));
     let store = Store(STORE);
     let part = format!("{name}.part");
-    store.put(&[setup.tag.as_str()], Some(&part), true, &bytes).map_err(|e| format!("store: {e}"))?;
+    // Tagged `linux` as Frigate's own files are: Frigate takes the segment over (a rename
+    // into its recordings, or a copy to a share and an unlink), and linuxd deletes a node
+    // that lost its last name only when it is a Linux program's. Without the tag every
+    // segment moved to a share stayed in the store, nameless, until the quota was full
+    // (nine minutes of five cameras, 2026-11-15).
+    store.put(&[setup.tag.as_str(), "linux"], Some(&part), true, &bytes).map_err(|e| format!("store: {e}"))?;
     store.alias_move(&part, &format!("{name}.mp4"), true).map_err(|e| format!("store: {e}"))?;
     STORED[0].fetch_add(1, Ordering::Relaxed);
     STORED[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
@@ -418,6 +423,22 @@ fn main(_arg: u64) {
         }
     }
     let _ = store.mkdir(&format!("{media}/spool"));
+    // Segments from before they were tagged `linux`: nameless, never to be read again.
+    if let Ok(ids) = store.find(&tag) {
+        let mut dropped = 0;
+        for id in ids {
+            if let Ok(stat) = store.stat(id)
+                && stat.aliases.is_empty()
+                && !stat.has("linux")
+                && store.delete(id).is_ok()
+            {
+                dropped += 1;
+            }
+        }
+        if dropped != 0 {
+            dprintln!("recorderd: {dropped} segment(s) without a name deleted from the store");
+        }
+    }
     dprintln!("recorderd: network(s) {}", networks.iter().map(|n| format!("{}/{}", dotted(n.1), n.2)).collect::<Vec<_>>().join(" "));
     SETUP.call_once(|| Setup { media, tag, networks });
     let mut threads = 0;
