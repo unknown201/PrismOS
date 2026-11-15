@@ -125,7 +125,13 @@ fn main() {
             }
             if frigate {
                 tar.add_file("frigate-check", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
-                tar.add_file("frigate-check-rootfs.tar", &fs::read(out.join("frigate-runtime/runtime-rootfs.tar")).unwrap());
+                // PRISM_ROOTFS_IN_STORE=1: the 1.8 GiB root file system stays out of the boot
+                // volume (the kernel keeps the whole ramdisk in memory). The node must have it
+                // installed in its store already: seeded by an earlier boot volume, or
+                // `store fetch <url> /lib/linux/frigate-check-rootfs.tar rootfs:frigate-check-rootfs.tar installed`.
+                if std::env::var("PRISM_ROOTFS_IN_STORE").as_deref() != Ok("1") {
+                    tar.add_file("frigate-check-rootfs.tar", &fs::read(out.join("frigate-runtime/runtime-rootfs.tar")).unwrap());
+                }
                 tar.add_file("frigate-check.manifest.toml", &fs::read(root.join("linux/frigate-check/frigate-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
