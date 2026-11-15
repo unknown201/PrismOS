@@ -1628,9 +1628,14 @@ impl Pool {
             // rewrites a whole chunk around every write: about 130 KiB per 4 KiB page with
             // the pool's profile. After a few such commits in a row it moves to fixed pages
             // for good (one full re-chunk: the old boundaries are another profile's).
-            let changed: u64 = ranges.iter().map(|(a, b)| b - a).sum();
-            let in_place = !base_inline && base_size >= PAGED_MIN_FILE && size == base_size && changed <= PAGED_MAX_CHANGE
-                && n.chunk_avg & PAGED == 0;
+            // What changed inside the old content: a database also grows as it goes
+            // (Frigate's: a segment's rows, then a checkpoint's pages scattered through it,
+            // more than 64 KiB a commit), so growth does not count against it, and up to a
+            // sixteenth of the file may change. Appending alone (a log, a recording) changes
+            // nothing inside; a rewrite (ffmpeg's faststart) changes all of it.
+            let inside: u64 = ranges.iter().map(|&(a, b)| b.min(base_size).saturating_sub(a)).sum();
+            let in_place = !base_inline && base_size >= PAGED_MIN_FILE && size >= base_size && inside > 0
+                && inside <= PAGED_MAX_CHANGE.max(base_size / 16) && n.chunk_avg & PAGED == 0;
             let mut profile = profile;
             if in_place {
                 let k = self.overwrites.entry(node).or_insert(0);
