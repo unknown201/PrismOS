@@ -397,7 +397,23 @@ fn crash_once(seed: u64) -> (bool, bool) {
     let mut states: Vec<Model> = vec![model.clone()];
     let mut durable_at = 0; // index into states of the last completed durability point
     let mut handles: BTreeMap<String, prism_casfs::Handle> = BTreeMap::new();
-    for _ in 0..800 {
+    // An operation may fail only once the power is gone (the budget ran out during it):
+    // a write the device dropped can be read back within the same operation (chunk writes
+    // wait combined until a read or a flush needs them). That is the cut: the model is
+    // already updated for the operation, so both its before and after states count.
+    macro_rules! op {
+        ($l:lifetime, $e:expr) => {
+            match $e {
+                Ok(v) => v,
+                Err(e) => {
+                    assert!(budget.exhausted(), "seed {seed}: {e:?} with the power on");
+                    states.push(model.clone());
+                    break $l;
+                }
+            }
+        };
+    }
+    'ops: for _ in 0..800 {
         if budget.exhausted() {
             break;
         }
@@ -407,8 +423,8 @@ fn crash_once(seed: u64) -> (bool, bool) {
         let mut durable = false;
         match r {
             0..=14 if !model.contains_key(&name) => {
-                p.create(1, &["t"], Some(&path)).unwrap();
                 model.insert(name.clone(), Vec::new());
+                op!('ops, p.create(1, &["t"], Some(&path)));
             }
             0..=59 if model.contains_key(&name) => {
                 let id = node_at(&mut p, &path);
@@ -416,39 +432,46 @@ fn crash_once(seed: u64) -> (bool, bool) {
                 let f = model.get_mut(&name).unwrap();
                 let off = if f.is_empty() { 0 } else { (next() as usize) % (f.len() + 1) };
                 let data = noise(1 + (next() % 40_000) as usize, next());
-                p.write(h, off as u64, &data).unwrap();
                 if off + data.len() > f.len() {
                     f.resize(off + data.len(), 0);
                 }
                 f[off..off + data.len()].copy_from_slice(&data);
+                op!('ops, p.write(h, off as u64, &data));
             }
             60..=64 if model.contains_key(&name) => {
                 let id = node_at(&mut p, &path);
                 let h = *handles.entry(name.clone()).or_insert_with(|| p.open(id, w()).unwrap());
                 let f = model.get_mut(&name).unwrap();
                 let to = (next() as usize) % (f.len() + 1);
-                p.truncate(h, to as u64).unwrap();
                 f.truncate(to);
+                op!('ops, p.truncate(h, to as u64));
             }
             65..=69 if model.contains_key(&name) => {
+                let before = model.clone();
+                model.remove(&name);
                 if let Some(h) = handles.remove(&name) {
-                    p.close(h).unwrap();
+                    // A close makes the file durable as it is: that state counts too.
+                    if p.close(h).is_err() {
+                        assert!(budget.exhausted(), "seed {seed}: close failed with the power on");
+                        states.push(before);
+                        states.push(model.clone());
+                        break 'ops;
+                    }
                 }
                 let id = node_at(&mut p, &path);
-                p.delete(id).unwrap();
-                model.remove(&name);
+                op!('ops, p.delete(id));
                 durable = true;
             }
             70..=84 if handles.contains_key(&name) => {
-                p.fsync(handles[&name]).unwrap();
+                op!('ops, p.fsync(handles[&name]));
                 durable = true;
             }
             85..=89 => {
                 // The cleaner moves chunks; the content must not change.
-                p.clean(4).unwrap();
+                op!('ops, p.clean(4));
             }
             90..=99 => {
-                p.commit(Trigger::Explicit).unwrap();
+                op!('ops, p.commit(Trigger::Explicit));
                 durable = true;
             }
             _ => continue,
