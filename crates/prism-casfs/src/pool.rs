@@ -43,6 +43,8 @@ const LIST_RUN: usize = 80;
 /// thread; with a Linux node's processes all reading the same configuration, database
 /// and log files, four chunks (the old limit) missed almost every time.
 const CHUNK_CACHE_BYTES: usize = 64 << 20;
+/// What one `maintain` call may move (the cleaner's step between requests).
+pub const MAINTAIN_STEP: u64 = 1 << 20;
 /// Chunks just stored, kept apart from the read cache (oldest out first): what was written
 /// is read again soon (ffmpeg's faststart reads a copy back and rewrites it; materialize
 /// re-chunks around a change), and on a slow disk each miss is a request of its own (the
@@ -1007,23 +1009,28 @@ impl Pool {
     pub fn maintain(&mut self, idle: bool) -> Result<(u64, u64)> {
         let (free, total) = self.free_segments();
         let pct = free * 100 / total.max(1);
-        let budget: u64 = if pct < 5 {
-            16 << 20
-        } else if pct < 10 {
-            8 << 20
-        } else if pct < 25 || idle {
-            2 << 20
-        } else {
-            0
-        };
+        // A bounded step whatever the pressure (MAINTAIN_STEP): the host calls again soon
+        // while there is work (casd: the next tick in 30 ms), with requests served between
+        // steps. 16 MiB in one step under pressure (8 MiB below 10% free) held every read
+        // for seconds on a slow disk. Under pressure the steps come back to back, so the
+        // cleaner still keeps up (tests/recording.rs).
+        let budget: u64 = if pct < 25 || idle { MAINTAIN_STEP } else { 0 };
         if budget == 0 {
             return Ok((0, 0));
         }
         let r = self.clean_budget(1, budget)?;
-        if r.1 > 0 || r.0 > 0 {
+        // An emptied segment is free only after a commit; moved chunks alone go with the
+        // next one.
+        if r.0 > 0 {
             self.commit(Trigger::Explicit)?;
         }
         Ok(r)
+    }
+
+    /// Would `maintain` do work now (free space below a quarter)?
+    pub fn under_pressure(&self) -> bool {
+        let (free, total) = self.free_segments();
+        free * 100 / total.max(1) < 25
     }
 
     /// Before a write: at least `min` free segments while the cleaner can make them (a write

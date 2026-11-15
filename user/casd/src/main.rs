@@ -1409,8 +1409,11 @@ impl Server<'_> {
                     Ok(_) => {}
                     Err(e) => dprintln!("casd: cleaner: {e}"),
                 }
+                // The cleaner works in bounded steps (`Pool::maintain`): under pressure the
+                // next one comes soon, with the queue served in between.
+                let more = ahead_left || self.pool.under_pressure();
                 let next = self.pool.next_deadline().unwrap_or(u64::MAX);
-                Ok(words(&[if ahead_left { next.min(AHEAD_TICK_MS) } else { next }]))
+                Ok(words(&[if more { next.min(AHEAD_TICK_MS) } else { next }]))
             }
             s::UNLOCK => Ok(with_bytes(&[], b"already unlocked".to_vec())),
             s::CLEAN => {
