@@ -332,6 +332,9 @@ pub struct EpItem {
     data: u64,
     /// Last readiness reported (edge-trigger emulation).
     last: u32,
+    /// For an eventfd: its write count when last reported. Each write is an edge of its
+    /// own, as on Linux, whether or not the readiness changed.
+    writes: u64,
 }
 
 #[derive(Clone)]
@@ -1162,6 +1165,14 @@ pub(crate) fn short_read(t: &mut Task, fd: u64) {
 /// The fd ran dry (EAGAIN, or a short write): its edge-triggered epoll items report the
 /// readiness again next time, as on Linux. Without this a socket whose buffer filled and
 /// drained between two epoll_waits never woke a waiting nginx (a download on the same node).
+/// An eventfd's write count (0 for other descriptors): see `EpItem::writes`.
+fn eventfd_writes(t: &Task, fd: u64) -> u64 {
+    match t.fd(fd).map(|f| &f.kind) {
+        Ok(FdKind::EventFd(e)) => crate::eventfd::writes(*e),
+        _ => 0,
+    }
+}
+
 pub(crate) fn rearm(t: &mut Task, fd: u64, bits: u32) {
     for ep in t.epolls.iter_mut().flatten() {
         for item in ep.items.iter_mut().filter(|i| i.fd == fd) {
@@ -1484,6 +1495,7 @@ fn epoll_ctl(t: &mut Task, epfd: u64, op: u64, fd: u64, ev: u64) -> Result<i64, 
         let s = t.mm.slice(ev, 12)?;
         (u32::from_le_bytes(s[0..4].try_into().unwrap()), u64::from_le_bytes(s[4..12].try_into().unwrap()))
     };
+    let writes = eventfd_writes(t, fd);
     let ep = t.epolls[ei].as_mut().ok_or(EBADF)?;
     let pos = ep.items.iter().position(|i| i.fd == fd);
     match op {
@@ -1491,13 +1503,14 @@ fn epoll_ctl(t: &mut Task, epfd: u64, op: u64, fd: u64, ev: u64) -> Result<i64, 
             if pos.is_some() {
                 return Err(EEXIST);
             }
-            ep.items.push(EpItem { fd, events, data, last: 0 });
+            ep.items.push(EpItem { fd, events, data, last: 0, writes });
         }
         EPOLL_CTL_MOD => {
             let i = pos.ok_or(ENOENT)?;
             ep.items[i].events = events;
             ep.items[i].data = data;
             ep.items[i].last = 0;
+            ep.items[i].writes = writes;
         }
         EPOLL_CTL_DEL => {
             let i = pos.ok_or(ENOENT)?;
@@ -1524,10 +1537,12 @@ fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u
     let mut out: Vec<(u32, u64)> = Vec::new();
     for (k, (fd, interest)) in fds.iter().enumerate() {
         let bits = ready_bits(t, *fd, *interest) & (interest | EPOLLERR | EPOLLHUP);
+        let writes = eventfd_writes(t, *fd);
         let ep = t.epolls[ei].as_mut().unwrap();
         let Some(item) = ep.items.get_mut(k) else { continue };
-        let report = if interest & EPOLLET != 0 { bits != 0 && bits != item.last } else { bits != 0 };
+        let report = if interest & EPOLLET != 0 { bits != 0 && (bits != item.last || writes != item.writes) } else { bits != 0 };
         item.last = bits;
+        item.writes = writes;
         if report {
             out.push((bits, item.data));
             if interest & EPOLLONESHOT != 0 {
@@ -1782,5 +1797,5 @@ pub fn epoll_parts(e: &Epoll) -> Vec<(u64, u32, u64)> {
 
 /// An epoll set rebuilt elsewhere: every item reports afresh (`last` = 0).
 pub fn epoll_from(items: Vec<(u64, u32, u64)>) -> Epoll {
-    Epoll { items: items.into_iter().map(|(fd, events, data)| EpItem { fd, events, data, last: 0 }).collect() }
+    Epoll { items: items.into_iter().map(|(fd, events, data)| EpItem { fd, events, data, last: 0, writes: 0 }).collect() }
 }

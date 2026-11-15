@@ -48,6 +48,8 @@ STRESS_CASES = [
     ('gilwait', 30, {}),
     # Large responses over localhost TCP, nginx in front of uvicorn (the slow Frigate page).
     ('loopsend', 20, {}),
+    # nginx's thread-pool completions: a write to an already readable eventfd under EPOLLET.
+    ('notify', 10, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
