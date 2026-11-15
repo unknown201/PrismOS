@@ -133,6 +133,28 @@ def frigate_config():
     return YAML().load(text) or {}
 
 
+FRIGATE_API_APP = '/opt/frigate/frigate/api/app.py'
+
+
+def point_logs_api(app=FRIGATE_API_APP, log_dir=None):
+    """Frigate's Logs page (/api/logs/<service>) reads s6's /dev/shm/logs/<service>/current;
+    here /dev/shm holds flat objects (no directories) and each child's log is
+    LOG_DIR/<service>.log, so the API is pointed there. Returns how many it changed."""
+    log_dir = log_dir or LOG_DIR
+    with open(app, encoding='utf-8') as source:
+        text = source.read()
+    changed = 0
+    for service in ('frigate', 'go2rtc', 'nginx'):
+        old = f'"/dev/shm/logs/{service}/current"'
+        if old in text:
+            text = text.replace(old, f'"{log_dir}/{service}.log"')
+            changed += 1
+    if changed:
+        with open(app, 'w', encoding='utf-8') as target:
+            target.write(text)
+    return changed
+
+
 def render_nginx(config):
     cpus = min(max(os.cpu_count() or 1, 1), 4)
     conf = os.path.join(NGINX_CONF, 'nginx.conf')
@@ -407,6 +429,10 @@ def main():
         render_nginx(config)
     except OSError as error:
         log(f'nginx configuration failed: {error}')
+    try:
+        point_logs_api()
+    except OSError as error:
+        log(f"Frigate's Logs page stays without logs: {error}")
     go2rtc_binary = GO2RTC
     if os.access(os.path.join(CONFIG_DIR, 'go2rtc'), os.X_OK):
         go2rtc_binary = os.path.join(CONFIG_DIR, 'go2rtc')
