@@ -1996,6 +1996,28 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             }
             let (images, image_pages) = vfs::image_cache();
             dprintln!("linuxd: program images: {images} cached, {} MiB", image_pages / 256);
+            // What the programs hold, each frame counted once (a task busy right now is
+            // left out and said so).
+            {
+                let (mut seen, mut pages, mut counted, mut busy) = (alloc::collections::BTreeSet::new(), [0u64; 3], 0, 0);
+                let st = read_state();
+                for cell in st.tasks.iter().flatten() {
+                    match cell.try_lock() {
+                        Some(t) => {
+                            t.mm.account(&mut seen, &mut pages);
+                            counted += 1;
+                        }
+                        None => busy += 1,
+                    }
+                }
+                dprintln!(
+                    "linuxd: memory of {counted} processes ({busy} busy, not counted): {} MiB their own, {} MiB held with relatives since a fork, {} MiB shared (program images, shared memory); shared memory objects {} MiB",
+                    pages[2] / 256,
+                    pages[1] / 256,
+                    pages[0] / 256,
+                    mm::SHARED_BYTES.load(Ordering::Relaxed) >> 20
+                );
+            }
             let slabs = prism_rt::mem::heap::small_slabs();
             dprintln!("linuxd: small heap blocks: 64 KiB slabs by size 16..4096: {:?} ({} KiB kept)", slabs, slabs.iter().sum::<usize>() * 64);
             let fb: Vec<u64> = sys::FUTEX_BOUNCED.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();

@@ -1087,6 +1087,22 @@ impl Mm {
             .map(|v| (v.end - v.start) / PAGE_SIZE).sum()
     }
 
+    /// Adds this address space's frames to a count over all processes, each frame once
+    /// (`seen` holds the ones counted): pages of shared memory (files' images, /dev/shm,
+    /// MAP_SHARED), of memory two or more relatives hold since a fork, and of memory that
+    /// is this process's alone.
+    pub fn account(&self, seen: &mut alloc::collections::BTreeSet<u64>, pages: &mut [u64; 3]) {
+        for v in &self.vmas {
+            let Some(f) = &v.frame else { continue };
+            if !seen.insert(f.1) {
+                continue;
+            }
+            let size = mem::frame_info(f.0).map(|(_, n)| n).unwrap_or(0);
+            let kind = if v.shared { 0 } else if v.cow || Arc::strong_count(f) > 1 { 1 } else { 2 };
+            pages[kind] += size;
+        }
+    }
+
     pub fn mapped_pages(&self) -> u64 {
         self.vmas.iter().filter(|v| v.frame.is_some()).map(|v| (v.end - v.start) / PAGE_SIZE).sum()
     }
