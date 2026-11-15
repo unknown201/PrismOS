@@ -17,6 +17,8 @@ wake-up path loaded, as Frigate's processes did on piper.
 sockpipe   A socket reader that hands what it reads to a pipe (FFmpeg reading a camera
            and writing frames): a slow consumer of the pipe, then a fast one, must never
            leave the socket unread for 0.5 s once the pipe has room again.
+sendrate   A server's download to the host through QEMU's port forward (nginx serving a
+           recording): MiB/s. Run in loopback-check-a (it has the forwarded address).
 notify     nginx's thread-pool completion (Frigate's /vod/ playback): a thread writes an
            eventfd nobody reads, the loop in epoll_wait under EPOLLET must wake every time.
 epollchurn Threads in epoll_wait over many socket pairs and eventfds, woken one descriptor
@@ -1211,7 +1213,34 @@ def notify(seconds):
     return missed == 0, f'{n} tasks; missed {missed}; later than 1 s {late[:6]}'
 
 
-CASES = {'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def sendrate(seconds):
+    """A server's download to the LAN (nginx sending a recording to a browser): listen on
+    port 5000 of the workload's address, send SENDRATE_MIB to the first client (the
+    harness, through QEMU's port forward) in 256 KiB sendall calls. Reports MiB/s from
+    accept to the last byte queued. A 16 KiB netd send buffer held VM 136's nginx at about
+    2.3 MB/s for any file."""
+    import socket
+    mib = 48
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('0.0.0.0', 5000))
+    srv.listen(1)
+    srv.settimeout(seconds + 60)
+    print('python-probe: sendrate listening', flush=True)
+    conn, _ = srv.accept()
+    block = os.urandom(256 << 10)
+    t0 = time.monotonic()
+    for _ in range(mib * 4):
+        conn.sendall(block)
+    conn.shutdown(socket.SHUT_WR)
+    conn.recv(1)
+    took = time.monotonic() - t0
+    conn.close()
+    srv.close()
+    return True, f'{mib} MiB in {took:.2f} s: {mib / took:.1f} MiB/s'
+
+
+CASES = {'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

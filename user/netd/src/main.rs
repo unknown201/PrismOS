@@ -189,9 +189,16 @@ fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, conn: TcpConn) -> usize {
     }
 }
 
+/// The send buffer of a connection a server accepts. What is in flight is what this holds:
+/// at 16 KiB a server's download (nginx sending a recording or the UI's scripts, VM 136)
+/// ran at about 2.3 MB/s over the LAN whatever its source; at 256 KiB the window, not the
+/// buffer, sets the pace. Backlog sockets are made ahead (up to 16 per listener), so this
+/// is allocated per backlog slot.
+const ACCEPTED_TX_KIB: usize = 256;
+
 /// Add one listening socket for listener `lidx` on `port`.
 fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<TcpConn>>, lidx: usize, port: u16) -> bool {
-    let mut sock = new_tcp_socket(16, 16);
+    let mut sock = new_tcp_socket(16, ACCEPTED_TX_KIB);
     let ip = tcp[lidx].as_ref().unwrap().listening_ip;
     let endpoint = IpListenEndpoint { addr: (ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(ip))), port };
     if sock.listen(endpoint).is_err() {
