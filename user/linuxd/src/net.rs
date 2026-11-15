@@ -1238,6 +1238,31 @@ fn write_inner(t: &mut Task, fd: u64, data: &[u8]) -> Result<i64, i64> {
     let SockState::Connected(h) = s.state else { return Err(ENOTCONN) };
     let ep = s.ep;
     let mut sent = 0usize;
+    // More than a few messages' worth goes through the bulk frame, 64 KiB per call: one
+    // message carries 936 bytes, so nginx writing a 256 KiB video segment buffer took 280
+    // calls to netd, and VM 136 served any download at 3-6 MB/s over a LAN that carries
+    // 50-70 MB/s.
+    if data.len() > 4 * net::MAX_BYTES {
+        while sent < data.len() {
+            let n = (data.len() - sent).min(BULK_BYTES);
+            let q = with_bulk(|frame, bytes| {
+                bytes[..n].copy_from_slice(&data[sent..sent + n]);
+                let r = ipc::Message::new(net::TCP_SEND_FRAME).word(h).word(n as u64).word(0).cap(frame).call(ep).map_err(|_| EIO)?;
+                if r.label() != 0 {
+                    return Err(EPIPE);
+                }
+                Ok(r.word(0) as usize)
+            })?;
+            sent += q;
+            if q < n {
+                break;
+            }
+        }
+        if sent == 0 {
+            return Err(EAGAIN);
+        }
+        return Ok(sent as i64);
+    }
     for chunk in data.chunks(net::MAX_BYTES) {
         let r = ipc::Message::new(net::TCP_SEND).word(h).bytes(chunk).call(ep).map_err(|_| EIO)?;
         if r.label() != 0 {
