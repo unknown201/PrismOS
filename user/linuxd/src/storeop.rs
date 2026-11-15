@@ -194,7 +194,9 @@ pub fn run(op: &StoreOp) -> Done {
             let is_dir = existing.as_ref().map(|s| s.is_dir).unwrap_or(false);
             if flags & O_DIRECTORY != 0 || is_dir {
                 if !is_dir {
-                    return Err(if existing.is_ok() { ENOTDIR } else { ENOENT });
+                    // Not a directory, or the stat's own error (a share that refuses the node
+                    // answers EACCES, not "no such directory").
+                    return Err(match &existing { Ok(_) => ENOTDIR, Err(e) => *e });
                 }
                 if flags & O_ACCMODE != O_RDONLY {
                     return Err(EISDIR);

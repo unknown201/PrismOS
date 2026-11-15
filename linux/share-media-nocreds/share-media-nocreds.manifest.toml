@@ -1,0 +1,16 @@
+# Test: Frigate's share layout on a node the share refuses (no credentials from the host;
+# tools/test_linux_loader.py --share-no-credentials): calls fail at once with an error and
+# nothing lands in the store folder underneath (/store-view shows it).
+[program]
+name = "share-media-nocreds"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-nocreds"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py nocreds /media/frigate /store-view"
+mounts = ["/media/frigate=/var/share-media/nocreds", "/media/frigate/recordings=share://10.0.2.2:14450/bench/prismos-frigate/recordings", "/media/frigate/clips=share://10.0.2.2:14450/bench/prismos-frigate/clips", "/media/frigate/exports=share://10.0.2.2:14450/bench/prismos-frigate/exports", "/store-view=/var/share-media/nocreds"]
+movable = false

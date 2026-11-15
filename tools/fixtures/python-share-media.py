@@ -16,6 +16,9 @@ inside it at ROOT/recordings, ROOT/clips and ROOT/exports.
     python -S -B /share-media.py lan ROOT
         the real cloud store: the folders, a probe file written, read back and deleted,
         the share's statvfs.
+    python -S -B /share-media.py nocreds ROOT STORE_VIEW
+        the share refuses the node (no credentials): each call fails at once, and nothing
+        lands in the store folder underneath (STORE_VIEW mounts it).
     python -S -B /share-media.py list MOUNT
         the top-level names of a share (one line, for the harness to compare).
 """
@@ -261,6 +264,51 @@ def listing(mount):
     print('python-probe: share media list OK', flush=True)
 
 
+def nocreds(root, store_view):
+    # A node without the share's credentials: every call on the share mounts must fail at
+    # once, and nothing may land in the store folder underneath (/store-view shows it).
+    # As on VM 135: recordings from before the share, in the store folder underneath.
+    old = os.path.join(store_view, 'recordings', '2026-11-14')
+    os.makedirs(old, exist_ok=True)
+    with open(os.path.join(old, 'old.mp4'), 'wb') as f:
+        f.write(b'old recording')
+
+    def store_state():
+        return [(d, sorted(n)) for d, _, n in sorted(os.walk(store_view))]
+
+    before = store_state()
+    rec = os.path.join(root, 'recordings')
+    target = os.path.join(rec, '2026-11-15', '05', 'front_door')
+    calls = [
+        ('stat', lambda: os.stat(rec)),
+        ('listdir', lambda: os.listdir(rec)),
+        ('mkdir', lambda: os.mkdir(os.path.join(rec, '2026-11-15'))),
+        ('makedirs', lambda: os.makedirs(target, exist_ok=True)),
+        ('open-write', lambda: open(os.path.join(rec, 'seg.mp4'), 'wb').write(b'x' * 65536)),
+        ('statvfs', lambda: os.statvfs(rec)),
+        ('disk_usage', lambda: shutil.disk_usage(rec)),
+    ]
+    for _ in range(2):
+        for name, call in calls:
+            t = time.monotonic()
+            try:
+                call()
+                result = 'succeeded'
+            except OSError as e:
+                result = 'errno %d (%s)' % (e.errno, errno.errorcode.get(e.errno, '?'))
+            took = (time.monotonic() - t) * 1000
+            print('share-media: no credentials: %s -> %s in %.1f ms' % (name, result, took), flush=True)
+            assert result != 'succeeded', name + ' succeeded without credentials'
+            assert 'ENOENT' not in result, name + ' answered ENOENT, not the refusal'
+            assert took < 5000, name + ' took %.0f ms' % took
+    after = store_state()
+    print('share-media: store folder under /media/frigate before %s after %s' % (before, after), flush=True)
+    assert after == before, 'something was written into the store underneath'
+    with open(os.path.join(old, 'old.mp4'), 'rb') as f:
+        assert f.read() == b'old recording'
+    print('python-probe: share media no credentials OK', flush=True)
+
+
 mode = sys.argv[1]
 if mode == 'check':
     check(sys.argv[2])
@@ -270,6 +318,8 @@ elif mode == 'outage':
     outage(sys.argv[2])
 elif mode == 'lan':
     lan(sys.argv[2])
+elif mode == 'nocreds':
+    nocreds(sys.argv[2], sys.argv[3])
 elif mode == 'list':
     listing(sys.argv[2])
 else:

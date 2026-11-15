@@ -134,6 +134,7 @@ def main():
     parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
     parser.add_argument('--share-media', action='store_true', help="Frigate's media layout on a share against tools/smb_server.py: folders, the spool->share copy, statfs, 5-writer throughput and a server outage (tools/fixtures/python-share-media.py)")
     parser.add_argument('--share-media-lan', action='store_true', help='the cloud store as Frigate uses it (PRISM_SHARE_CREDENTIALS): makes prismos-frigate/, writes, reads back and deletes a probe file, prints its statfs; lists the top level before and after')
+    parser.add_argument('--share-no-credentials', action='store_true', help="Frigate's share layout on a node without the share's credentials: the test server takes only a named user and the node gets none")
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
@@ -143,9 +144,9 @@ def main():
     options.python |= options.stress
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.share_media_lan or bool(options.sqlite_bench)
+    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
     share_server = None
-    if options.share_bench or options.share_media:
+    if options.share_bench or options.share_media or options.share_no_credentials:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
         import smb_server
@@ -156,8 +157,10 @@ def main():
         (bench_root / 'sample/hello.txt').write_bytes(b''.join(b'sample line %d of the share fixture' % i + bytes([10]) for i in range(100)))
         # With --share-user the server takes only a named user, whose password reaches
         # sharefsd from the host (fw_cfg), never from the manifest.
-        user, password = ('prismos', secrets.token_urlsafe(18)) if options.share_user else ('', '')
-        if user:
+        user, password = ('prismos', secrets.token_urlsafe(18)) if options.share_user or options.share_no_credentials else ('', '')
+        if options.share_no_credentials:
+            os.environ.pop('PRISM_SHARE_CREDENTIALS', None)
+        elif user:
             credentials = OUT / 'share-bench-credentials.txt'
             credentials.write_text(f'10.0.2.2:14450/bench {user} {password}\n')
             os.environ['PRISM_SHARE_CREDENTIALS'] = str(credentials)
@@ -261,6 +264,8 @@ def main():
                 cases.append(('run share-media-check', b'python-probe: share media check OK'))
                 cases.append(('run share-media-write', b'python-probe: share media write OK'))
                 cases.append(('run share-media-outage', b'python-probe: share media outage OK'))
+            if options.share_no_credentials:
+                cases.append(('run share-media-nocreds', b'python-probe: share media no credentials OK'))
             if options.share_media_lan:
                 cases.append(('run share-list-lan', b'python-probe: share media list OK'))
                 cases.append(('run share-media-lan', b'python-probe: share media lan OK'))

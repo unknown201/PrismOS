@@ -340,3 +340,15 @@ clips and exports made before the change stay in the store under `/var/frigate/m
 but are hidden behind the new mounts: Frigate's database still lists them and their
 playback fails until they age out of retention (or are copied to the share); their store
 space comes back only when that folder is removed.
+
+**A node without the credentials** (`--share-no-credentials`: the test server takes only
+a named user, the node gets none; share-media-nocreds, with an old `recordings` folder in
+the store underneath, as on VM 135): stat, listdir, mkdir, makedirs, open-for-write,
+statvfs and disk_usage under `/media/frigate/recordings` all answer EACCES, the first in
+tens of milliseconds (the refused login) and then in under 3 ms; nothing hangs, and nothing is
+written to or shown from the store folder underneath (its old recordings are unchanged).
+sharefsd logs one line per share, e.g. `sharefsd: \\10.20.25.5\skydrive refuses this
+node: no credentials from the host for this share (fw_cfg opt/prism/share-credentials ...);
+its mounts answer EACCES`, and then answers EACCES at once for 30 s before it tries again.
+Before this, every call logged three lines and logged in twice, and a directory open
+answered ENOENT (linuxd replaced the share's error).

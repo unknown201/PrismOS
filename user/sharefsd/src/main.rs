@@ -35,6 +35,9 @@ const TIMEOUT_MS: u64 = 20_000;
 /// After a share's connection fails, requests fail at once (with the same errno) for this
 /// long instead of each waiting out another TIMEOUT_MS; the next one after it tries again.
 const RETRY_MS: u64 = 3_000;
+/// After the server refuses this node (no or wrong credentials), for this long: retrying
+/// sooner cannot change it (the host's credentials come once, at boot).
+const REFUSED_RETRY_MS: u64 = 30_000;
 /// The receive frame: one SMB READ reply of READ_CHUNK plus headers.
 const READ_CHUNK: usize = 1 << 20;
 const RECV_FRAME_PAGES: u64 = (READ_CHUNK as u64 >> 12) + 4;
@@ -232,7 +235,8 @@ impl Conn {
                 Err(Smb::Status(status::PENDING)) => reply = self.recv_message()?,
                 Err(e) => {
                     if let Smb::Status(s) = e {
-                        if !matches!(s, status::NO_SUCH_FILE | status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND | status::OBJECT_NAME_COLLISION | status::NO_MORE_FILES | status::END_OF_FILE) {
+                        // Refusals at login and tree connect are reported once by `conn`.
+                        if !matches!(s, status::NO_SUCH_FILE | status::OBJECT_NAME_NOT_FOUND | status::OBJECT_PATH_NOT_FOUND | status::OBJECT_NAME_COLLISION | status::NO_MORE_FILES | status::END_OF_FILE | status::ACCESS_DENIED | status::LOGON_FAILURE) {
                             dprintln!("sharefsd: NT status {s:#010x}");
                         }
                     } else {
@@ -255,10 +259,8 @@ impl Conn {
         let auth = self.smb(req, |s, r| s.session_setup_finish(r, creds, client_challenge, time))?;
         self.smb(Ok(auth), |s, r| s.on_session_setup(r))?;
         let req = self.session.tree_connect_request(server, share_name);
-        let (kind, _) = self.smb(req, |s, r| s.on_tree_connect(r)).inspect_err(|e| {
-            dprintln!("sharefsd: \\\\{server}\\{share_name}: the server refuses {} (errno {e}); the share may be limited to named users (`valid users`)",
-                if creds.user.is_empty() { String::from("an anonymous session") } else { alloc::format!("user {}", creds.user) });
-        })?;
+        // A refusal is reported once per share by `Service::conn`.
+        let (kind, _) = self.smb(req, |s, r| s.on_tree_connect(r))?;
         if kind != 1 {
             return Err(ENOTDIR);
         }
@@ -306,6 +308,8 @@ struct Tree {
     fs: Option<(u64, [u64; 3])>,
     /// Requests fail with `down.1` until uptime `down.0` (the server just failed: RETRY_MS).
     down: (u64, u64),
+    /// The server's refusal was logged (once per share, not per call).
+    refusal_logged: bool,
 }
 
 struct Open {
@@ -418,6 +422,7 @@ impl Service {
                 let host = t.server.split(':').next().unwrap_or(&t.server);
                 match c.setup(host, &t.share, creds) {
                     Ok(()) => {
+                        t.refusal_logged = false;
                         dprintln!("sharefsd: connected to \\\\{}\\{} (SMB {:x}, {}{})", t.server, t.share, c.session.negotiated.dialect,
                             if c.session.session_flags & 1 != 0 { "guest" } else if c.session.session_flags & 2 != 0 { "anonymous" } else { "user" },
                             if creds.user.is_empty() { String::new() } else { alloc::format!(" {}", creds.user) });
@@ -433,6 +438,18 @@ impl Service {
             if t.conn.is_none() {
                 if fatal(last) {
                     t.down = (sys::uptime_ms() + RETRY_MS, last);
+                } else if last == EACCES {
+                    // Refused (login or tree connect): say why once, then answer EACCES at
+                    // once for a while; retrying sooner cannot change it.
+                    t.down = (sys::uptime_ms() + REFUSED_RETRY_MS, EACCES);
+                    if !t.refusal_logged {
+                        t.refusal_logged = true;
+                        if t.creds.user.is_empty() {
+                            dprintln!("sharefsd: \\\\{}\\{} refuses this node: no credentials from the host for this share (fw_cfg opt/prism/share-credentials, a `{}/{} user password` line); its mounts answer EACCES", t.server, t.share, t.server, t.share);
+                        } else {
+                            dprintln!("sharefsd: \\\\{}\\{} refuses user {} (wrong password, or not in the share's valid users); its mounts answer EACCES", t.server, t.share, t.creds.user);
+                        }
+                    }
                 }
                 return Err(last);
             }
@@ -483,7 +500,7 @@ impl Service {
             None => (server, share::PORT),
         };
         let ip = parse_ipv4(host).ok_or(EINVAL)?;
-        self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0, fs: None, down: (0, 0) });
+        self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0, fs: None, down: (0, 0), refusal_logged: false });
         let i = self.trees.len() - 1;
         self.conn(i)?;
         Ok(i as u64)
