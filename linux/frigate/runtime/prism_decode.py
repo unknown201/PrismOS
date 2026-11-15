@@ -155,7 +155,15 @@ def from_file(width, height, every, path):
 def copy_command(command):
     """The FFmpeg command that reads the same input and writes its video stream as it is."""
     at = command.index('-i')
-    return command[:at + 2] + ['-an', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', 'pipe:1']
+    before = command[:at]
+    # Not with the time of arrival as each packet's time: packets that arrive together
+    # then carry one time, the muxer refuses all but the first ("non monotonically
+    # increasing dts") and the stream that comes out has holes no decoder can use (the
+    # porch camera, 2026-11-15). The camera's own times are in order.
+    if '-use_wallclock_as_timestamps' in before:
+        drop = before.index('-use_wallclock_as_timestamps')
+        before = before[:drop] + before[drop + 2:]
+    return before + command[at:at + 2] + ['-an', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', 'pipe:1']
 
 
 def camera(width, height, fps, command):

@@ -198,6 +198,9 @@ class GpuDecodeReader(unittest.TestCase):
     def test_the_copy_command_keeps_the_input(self):
         command = ['/usr/lib/ffmpeg/7.0/bin/ffmpeg', '-hide_banner', '-rtsp_transport', 'tcp', '-i', 'rtsp://camera/sub', '-r', '5', '-vf', 'fps=5,scale=640:480', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', 'pipe:']
         self.assertEqual(self.decode.copy_command(command), command[:6] + ['-an', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', 'pipe:1'])
+        # The time of arrival is not used as the packets' time.
+        wallclock = command[:4] + ['-use_wallclock_as_timestamps', '1'] + command[4:]
+        self.assertEqual(self.decode.copy_command(wallclock), self.decode.copy_command(command))
 
 
 if __name__ == '__main__':
