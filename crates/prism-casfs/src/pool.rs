@@ -43,6 +43,12 @@ const LIST_RUN: usize = 80;
 /// thread; with a Linux node's processes all reading the same configuration, database
 /// and log files, four chunks (the old limit) missed almost every time.
 const CHUNK_CACHE_BYTES: usize = 64 << 20;
+/// Chunks just stored, kept apart from the read cache (oldest out first): what was written
+/// is read again soon (ffmpeg's faststart reads a copy back and rewrites it; materialize
+/// re-chunks around a change), and on a slow disk each miss is a request of its own (the
+/// faststart bench: 397 MB of client misses per 800 MB written). Apart, so recordings
+/// passing through do not push out what readers keep coming back to (a database's pages).
+const RECENT_CHUNK_BYTES: usize = 16 << 20;
 /// A node's `chunk_avg` with this bit: fixed pages of the low bits' size (docs/proposals/
 /// 2026-11-13-linuxd-waiting-core.md 5.5.1). A file is moved to pages of `PAGE` after
 /// `PAGED_AFTER` commits in a row that changed at most `PAGED_MAX_CHANGE` inside it
@@ -427,6 +433,9 @@ pub struct Pool {
     ilog_writes: u64,
     cleaned: (u64, u64),
     chunk_cache: Vec<(u64, Rc<Vec<u8>>)>,
+    /// Chunks just stored (RECENT_CHUNK_BYTES, oldest first out), and their bytes.
+    recent_chunks: alloc::collections::VecDeque<(u64, Rc<Vec<u8>>)>,
+    recent_bytes: usize,
     tag_names: BTreeMap<u32, String>,
     /// The pool key of an encrypted pool.
     key: Option<PoolKey>,
@@ -576,6 +585,8 @@ impl Pool {
             reader: 2,
             overwrites: BTreeMap::new(),
             chunk_cache: Vec::new(),
+            recent_chunks: alloc::collections::VecDeque::new(),
+            recent_bytes: 0,
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
             key: None,
@@ -1087,6 +1098,8 @@ impl Pool {
             bytes += r.len as u64;
         }
         self.chunk_cache.clear();
+        self.recent_chunks.clear();
+        self.recent_bytes = 0;
         // Segments emptied: all of them, or none when the budget stopped it part way.
         let emptied = if complete { segs.len() as u64 } else { 0 };
         self.cleaned.0 += emptied;
@@ -1128,7 +1141,23 @@ impl Pool {
         self.tree.put(&k1(keys::CHUNK, c), &ChunkRec { digest, block: at, len: raw.len() as u32, refs: 1 }.encode())?;
         self.tree.put(&ks(keys::CHUNKDIGEST, &digest), &c.to_le_bytes())?;
         self.segment_live(self.sb.open_seg, blocks as i64)?;
+        self.remember_written(c, raw);
         Ok(c)
+    }
+
+    /// Keeps a chunk just stored for reads soon after (RECENT_CHUNK_BYTES).
+    fn remember_written(&mut self, c: u64, raw: &[u8]) {
+        if raw.len() > RECENT_CHUNK_BYTES / 4 {
+            return;
+        }
+        while self.recent_bytes + raw.len() > RECENT_CHUNK_BYTES {
+            match self.recent_chunks.pop_front() {
+                Some((_, b)) => self.recent_bytes -= b.len(),
+                None => break,
+            }
+        }
+        self.recent_bytes += raw.len();
+        self.recent_chunks.push_back((c, Rc::new(raw.to_vec())));
     }
 
     fn unref_chunk(&mut self, c: u64) -> Result<()> {
@@ -1141,11 +1170,24 @@ impl Pool {
         self.tree.del(&ks(keys::CHUNKDIGEST, &r.digest))?;
         self.flow.chunk_freed += r.len as u64;
         self.chunk_cache.retain(|(n, _)| *n != c);
+        if let Some(i) = self.recent_chunks.iter().position(|(n, _)| *n == c) {
+            let (_, b) = self.recent_chunks.remove(i).unwrap();
+            self.recent_bytes -= b.len();
+        }
         let seg = (r.block - 1) / self.sb.seg_blocks;
         self.segment_live(seg, -(chunk_blocks(self.stored_len(r.len as usize)) as i64))
     }
 
     fn read_chunk(&mut self, c: u64) -> Result<Rc<Vec<u8>>> {
+        // Read again: it moves to the read cache, where later reads (a re-chunk around
+        // the next change) still find it once newer writes pushed it out of here.
+        if let Some(i) = self.recent_chunks.iter().rposition(|(n, _)| *n == c) {
+            let (_, b) = self.recent_chunks.remove(i).unwrap();
+            self.recent_bytes -= b.len();
+            self.flow.cache_hits += 1;
+            self.cache_insert(c, b.clone());
+            return Ok(b);
+        }
         if let Some(i) = self.chunk_cache.iter().position(|(n, _)| *n == c) {
             let e = self.chunk_cache.remove(i);
             let b = e.1.clone();
@@ -1156,13 +1198,18 @@ impl Pool {
         let r = self.get_chunk(c)?;
         let b = Rc::new(self.chunk_content(&r)?);
         self.flow.miss_bytes[self.reader] += b.len() as u64;
-        // Least recently used chunks go until the new one fits the byte budget.
+        self.cache_insert(c, b.clone());
+        Ok(b)
+    }
+
+    /// Into the read cache, most recent first; least recently used chunks go until it
+    /// fits the byte budget.
+    fn cache_insert(&mut self, c: u64, b: Rc<Vec<u8>>) {
         let mut held: usize = self.chunk_cache.iter().map(|(_, v)| v.len()).sum();
         while held + b.len() > CHUNK_CACHE_BYTES && !self.chunk_cache.is_empty() {
             held -= self.chunk_cache.pop().map(|(_, v)| v.len()).unwrap_or(0);
         }
-        self.chunk_cache.insert(0, (c, b.clone()));
-        Ok(b)
+        self.chunk_cache.insert(0, (c, b));
     }
 
     /// Bytes a chunk of `raw` bytes occupies (the tag when encrypted).
