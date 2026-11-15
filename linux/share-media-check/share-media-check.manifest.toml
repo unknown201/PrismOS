@@ -1,0 +1,17 @@
+# Test: Frigate's media layout (linux/frigate/frigate.manifest.toml) against the host's
+# test server: share mounts nested in a store mount; folders, a segment moved from the
+# store spool to the share (EXDEV, then copy), statfs of the share, sendfile and mmap
+# (tools/fixtures/python-share-media.py). tools/test_linux_loader.py --share-media runs it.
+[program]
+name = "share-media-check"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-check"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py check /media/frigate"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share://10.0.2.2:14450/bench/prismos-frigate/recordings", "/media/frigate/clips=share://10.0.2.2:14450/bench/prismos-frigate/clips", "/media/frigate/exports=share://10.0.2.2:14450/bench/prismos-frigate/exports"]
+movable = false

@@ -273,3 +273,82 @@ The first run found what the test server had let through: Samba refuses a
 QUERY_DIRECTORY whose 1 MiB reply buffer is charged one credit (INVALID_PARAMETER); the
 client now charges a credit per 64 KiB, and the test server refuses an undercharged
 READ, WRITE or QUERY_DIRECTORY as Samba does.
+
+## 10. Status (2026-11-15): Frigate's recordings, clips and exports on the cloud store
+
+**Layout.** `linux/frigate/frigate.manifest.toml` keeps `/media/frigate` on the store (the
+native recorder's spool, `/media/frigate/spool`, and the recordings made before this
+change) and nests three share mounts inside it (linuxd takes the longest matching mount):
+`/media/frigate/{recordings,clips,exports}` =
+`share://10.20.25.5/skydrive/prismos-frigate/{recordings,clips,exports}`. No user in the
+URL: the credentials come from the host's fw_cfg file (section 9). `/config` (frigate.db),
+`/tmp/cache` and `/dev/shm` are unchanged. The folder `prismos-frigate` (with the three
+under it) was made on the cloud store by the `prismos` account; nothing else there changed.
+
+**What changed.**
+- Writable directories: sharefsd refused every write outside `prismos-scratch/`; it now
+  takes a list, `share::WRITABLE` = `prismos-scratch`, `prismos-frigate`.
+- statfs: a share mount answered with the node's store pool (8 GiB on VM 135), and
+  Frigate's storage maintainer, which deletes recordings when less than about an hour of
+  them would fit, would have deleted continuously. prism-smb asks the server
+  (QUERY_INFO, FileFsFullSizeInformation), `share::STATFS` carries it (by path or by open
+  handle, cached 2 s per share), and linuxd's statfs/fstatfs on a share path or fd answer
+  with the server's volume (f_type CIFS). Store and memory mounts are as before. The test
+  server answers from the disk its root is on.
+- Moves between the store and a share: a rename answered ENOENT (the store path did not
+  parse as a share path); it is EXDEV now, as across Linux mounts. The recorder patch
+  (`prism_keep_segment` in `tools/build_frigate_runtime.py`) renames a spool segment and,
+  on EXDEV, copies it to `<name>.prism-partial` in the target folder, renames that (atomic
+  on the share) and deletes the spool file. Upstream's own path (FFmpeg remuxing from
+  `/tmp/cache` straight into the recordings) needs no change.
+- Mount folders: linuxd makes a share mount's folder and its missing parents at program
+  start where they may be written (Frigate's `os.makedirs(RECORD_DIR)` needs the parent).
+- nginx: `sendfile` from a share file to a TCP socket answered EINVAL (the store's frame
+  path); share files now go through the buffered copy. A shared mapping of a share file
+  answers ENODEV (unsupported, as before, but no longer reaches the store with a share
+  inode); nothing on Frigate's path maps share files.
+- Outages: every sharefsd request now has one 20 s budget however many exchanges it takes
+  (a reconnect stacked two waits: 40 s), and for 3 s after a share fails its requests fail
+  at once with the same errno, so a stalled or absent server costs one wait, not one per
+  call; the next request after that reconnects.
+
+**Tests** (QEMU WHPX on the build PC, `PRISM_TEST_PORTS=1300`):
+`cargo test -p prism-smb` green (11 unit tests with `fs_full_size_round_trip`, fixture tests with `volume_size`).
+`python tools/test_linux_loader.py --share-media --share-user --only share-media`
+(tools/fixtures/python-share-media.py, a store mount with nested share mounts as Frigate's):
+share-media-check: recordings/YYYY-MM-DD/HH/camera folders, a 3 MiB segment moved
+spool -> share by copy after EXDEV with the same SHA-256, a rename between two share
+mounts, statvfs equal to the server disk's `shutil.disk_usage` (3726 GiB / 420.9 GiB, not
+the 7.6 GiB store), sendfile to TCP with the same SHA-256, mmap ENODEV. share-media-write:
+five writers of 1 MiB chunks for 30 s, 17.0 MiB/s together (3.4 each; five cameras need
+3-5.5 MB/s); QEMU's user network is the ceiling here. share-media-outage: the server
+stalls -> ETIMEDOUT after 20.0 s; it is gone for 30 s -> 18 errors, none slower than
+20 s; back -> works again without a restart. `--share-bench --share-user` unchanged
+(1 MiB writes 16.6 MiB/s, reads 45.9 MiB/s, stat 0.75 ms).
+Against the cloud store (`PRISM_SHARE_CREDENTIALS=D:\Projects\secrets\prismos-smb.txt
+... --share-media-lan --only lan`): made `prismos-frigate/{recordings,clips,exports}`, a
+4 MiB probe file written (0.17 s), read back (SHA-256 equal) and deleted; statfs 47250.8
+GiB total, 44310.5 GiB free; the top level of `skydrive` before and after differs only by
+`prismos-frigate`.
+
+**Before VM 135 runs this manifest.** The node needs the share credentials: the
+`-fw_cfg name=opt/prism/share-credentials,file=<host file>` argument beside the pool key in
+`qm set 135 --args` (a file on piper holding the `prismos` line, readable by root only).
+Without it the share refuses the node and Frigate cannot make or write its recordings
+folder: do not deploy this manifest to a node without the credentials. The recordings,
+clips and exports made before the change stay in the store under `/var/frigate/media`
+but are hidden behind the new mounts: Frigate's database still lists them and their
+playback fails until they age out of retention (or are copied to the share); their store
+space comes back only when that folder is removed.
+
+**A node without the credentials** (`--share-no-credentials`: the test server takes only
+a named user, the node gets none; share-media-nocreds, with an old `recordings` folder in
+the store underneath, as on VM 135): stat, listdir, mkdir, makedirs, open-for-write,
+statvfs and disk_usage under `/media/frigate/recordings` all answer EACCES, the first in
+tens of milliseconds (the refused login) and then in under 3 ms; nothing hangs, and nothing is
+written to or shown from the store folder underneath (its old recordings are unchanged).
+sharefsd logs one line per share, e.g. `sharefsd: \\10.20.25.5\skydrive refuses this
+node: no credentials from the host for this share (fw_cfg opt/prism/share-credentials ...);
+its mounts answer EACCES`, and then answers EACCES at once for 30 s before it tries again.
+Before this, every call logged three lines and logged in twice, and a directory open
+answered ENOENT (linuxd replaced the share's error).

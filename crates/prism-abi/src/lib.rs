@@ -1474,6 +1474,10 @@ pub mod share {
     /// password` per line (`user` may be `DOMAIN\user`). A mount that names no user
     /// connects with the matching line. Reply 0 = taken, 1 = refused (already set).
     pub const CREDENTIALS: u64 = 16;
+    /// data[0] = tree, bytes path (any directory or file of the share); or data[0] = 0,
+    /// data[1] = an open handle (fstatfs). Reply: data[0] = total bytes, data[1] = bytes
+    /// free to this user, data[2] = bytes free (the volume's, from the server).
+    pub const STATFS: u64 = 17;
 
     pub const OPEN_WRITE: u64 = 1;
     pub const OPEN_CREATE: u64 = 2;
@@ -1482,9 +1486,13 @@ pub mod share {
     pub const OPEN_DIRECTORY: u64 = 16;
     /// Payload bytes per READ/WRITE/READDIR reply.
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 2) * 8;
-    /// The one directory of a share that may be written (created on first use); every
-    /// other path is read-only, whatever the server allows.
+    /// The top-level directories of a share that may be written (each made by whoever
+    /// uses it first); every other path is read-only, whatever the server allows.
+    pub const WRITABLE: &[&str] = &[SCRATCH, FRIGATE];
+    /// Tests and benchmarks.
     pub const SCRATCH: &str = "prismos-scratch";
+    /// Frigate's recordings, clips and exports (`linux/frigate/frigate.manifest.toml`).
+    pub const FRIGATE: &str = "prismos-frigate";
     pub const PORT: u16 = 445;
 }
 

@@ -230,8 +230,9 @@ RECORDER_PATCHES = {
     'opt/frigate/frigate/record/maintainer.py': [
         ('logger = logging.getLogger(__name__)\n',
          'logger = logging.getLogger(__name__)\n\n'
-         '# PrismOS: finished segments come from the native recorder\'s spool (on the recordings\'\n'
-         '# own mount), each a complete MP4 with its index first.\n'
+         '# PrismOS: finished segments come from the native recorder\'s spool (on the store; the\n'
+         '# recordings may be on a share), each a complete MP4 with its index first.\n'
+         'import errno\n'
          'PRISM_SPOOL = os.environ.get("PRISM_RECORDER_SPOOL")\n'
          'SEGMENT_DIR = PRISM_SPOOL or CACHE_DIR\n\n\n'
          'def prism_segment_properties(path: str) -> dict[str, Any]:\n'
@@ -248,7 +249,31 @@ RECORDER_PATCHES = {
          '            ticks = int.from_bytes(head[at + 28 : at + 36], "big")\n'
          '        return {"duration": ticks / timescale if timescale else 0}\n'
          '    except (OSError, ValueError):\n'
-         '        return {"duration": 0}\n'),
+         '        return {"duration": 0}\n\n\n'
+         'def prism_keep_segment(cache_path: str, file_path: str) -> None:\n'
+         '    # Move a spool segment into the recordings. With the recordings on a share\n'
+         '    # (another mount than the spool) a rename is EXDEV: copy under a temporary name\n'
+         '    # in the target folder, rename it there, then drop the spool file, so a reader\n'
+         '    # never sees half a segment.\n'
+         '    try:\n'
+         '        os.replace(cache_path, file_path)\n'
+         '        return\n'
+         '    except OSError as e:\n'
+         '        if e.errno != errno.EXDEV:\n'
+         '            raise\n'
+         '    partial = file_path + ".prism-partial"\n'
+         '    try:\n'
+         '        with open(cache_path, "rb") as src, open(partial, "wb") as dst:\n'
+         '            while chunk := src.read(1 << 20):\n'
+         '                dst.write(chunk)\n'
+         '        os.replace(partial, file_path)\n'
+         '    except BaseException:\n'
+         '        try:\n'
+         '            os.unlink(partial)\n'
+         '        except OSError:\n'
+         '            pass\n'
+         '        raise\n'
+         '    os.unlink(cache_path)\n'),
         ('            for d in os.listdir(CACHE_DIR)\n            if os.path.isfile(os.path.join(CACHE_DIR, d))\n',
          '            for d in os.listdir(SEGMENT_DIR)\n            if os.path.isfile(os.path.join(SEGMENT_DIR, d))\n'),
         # A file named .mp4 in the spool is complete: no process holds it open.
@@ -264,11 +289,12 @@ RECORDER_PATCHES = {
          '                    self.config.ffmpeg, cache_path, get_duration=True\n'
          '                )\n'
          '            )\n'),
-        # Keeping a spool segment is a rename on the recordings' mount, not a remux.
+        # Keeping a spool segment is a rename (a copy when the recordings are on a share),
+        # not a remux.
         ('            if not os.path.exists(file_path):\n                start_frame = datetime.datetime.now().timestamp()\n',
          '            if PRISM_SPOOL and not os.path.exists(file_path):\n'
          '                segment_size = round(float(os.path.getsize(cache_path)) / pow(2, 20), 2)\n'
-         '                os.replace(cache_path, file_path)\n'
+         '                prism_keep_segment(cache_path, file_path)\n'
          '                rand_id = "".join(\n'
          '                    random.choices(string.ascii_lowercase + string.digits, k=6)\n'
          '                )\n'

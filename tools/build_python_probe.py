@@ -172,6 +172,7 @@ os.execve('/usr/bin/python3.11', ['python3.11', '-S', '-B', '/child.py'], {})
     files['smpbench.py'] = (ROOT / 'tools/fixtures/python-smp-bench.py').read_bytes()
     files['share.py'] = (ROOT / 'tools/fixtures/python-share.py').read_bytes()
     files['share-bench.py'] = (ROOT / 'tools/fixtures/python-share-bench.py').read_bytes()
+    files['share-media.py'] = (ROOT / 'tools/fixtures/python-share-media.py').read_bytes()
     files['sqlite.py'] = (ROOT / 'tools/fixtures/python-sqlite.py').read_bytes()
     if options.sqlite_bench:
         # Static: the same bench.c and SQLite 3.46 as user/sqlite-bench, on the unix VFS.

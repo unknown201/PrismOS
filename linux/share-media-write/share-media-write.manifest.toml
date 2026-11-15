@@ -1,0 +1,15 @@
+# Benchmark: five writers of 1 MiB chunks for 30 s into a share mount laid out as
+# Frigate's recordings (five cameras need about 3-5.5 MB/s together).
+[program]
+name = "share-media-write"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-write"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py write /media/frigate 30 5"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share://10.0.2.2:14450/bench/prismos-frigate/recordings", "/media/frigate/clips=share://10.0.2.2:14450/bench/prismos-frigate/clips", "/media/frigate/exports=share://10.0.2.2:14450/bench/prismos-frigate/exports"]
+movable = false

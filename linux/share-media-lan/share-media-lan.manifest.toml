@@ -1,0 +1,16 @@
+# The cloud store as Frigate uses it (credentials from the host, PRISM_SHARE_CREDENTIALS):
+# makes prismos-frigate/{recordings,clips,exports} on the skydrive share, writes, reads back
+# and deletes one probe file there, and prints the share's size and free space.
+[program]
+name = "share-media-lan"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-lan"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py lan /media/frigate"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share://10.20.25.5/skydrive/prismos-frigate/recordings", "/media/frigate/clips=share://10.20.25.5/skydrive/prismos-frigate/clips", "/media/frigate/exports=share://10.20.25.5/skydrive/prismos-frigate/exports"]
+movable = false

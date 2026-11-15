@@ -223,7 +223,9 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     remote::act_as(owner);
     for (_, target) in &mounts {
         let folder = target.split_whitespace().next().unwrap_or("");
-        if !folder.starts_with('?') && folder != "/" && !share::is_share(folder) {
+        if share::is_share(folder) {
+            share::ensure_folder(folder);
+        } else if !folder.starts_with('?') && folder != "/" {
             remote::ensure_folder(folder);
         }
     }

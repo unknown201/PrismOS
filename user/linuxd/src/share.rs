@@ -207,6 +207,41 @@ pub fn readdir(path: &str) -> Result<Vec<(bool, u64, String)>, i64> {
     Ok(out)
 }
 
+/// (total, free to this user) bytes of the share's volume, as the server reports them.
+pub fn statfs(path: &str) -> Result<(u64, u64), i64> {
+    let (tree, sub) = resolve(path)?;
+    let r = call(ipc::Message::new(share::STATFS).word(tree).word(0).bytes(sub.as_bytes()))?;
+    Ok((r.word(0), r.word(1)))
+}
+
+/// As `statfs`, through an open file of the share.
+pub fn fstatfs(ino: u64) -> Result<(u64, u64), i64> {
+    let r = call(ipc::Message::new(share::STATFS).word(0).word(ino & !SHARE_INO))?;
+    Ok((r.word(0), r.word(1)))
+}
+
+/// Make the mount's folder on the share and its missing parents, where they may be made
+/// (under a `share::WRITABLE` directory); the server refuses the rest, quietly. Best
+/// effort at program start: Frigate's `os.makedirs(RECORD_DIR)` assumes the parent exists.
+pub fn ensure_folder(path: &str) {
+    let Ok((tree, sub)) = resolve(path) else { return };
+    let mut at = String::new();
+    for part in sub.split('/').filter(|p| !p.is_empty()) {
+        if !at.is_empty() {
+            at.push('/');
+        }
+        at.push_str(part);
+        if !share::WRITABLE.iter().any(|w| at == *w || at.starts_with(w) && at.as_bytes().get(w.len()) == Some(&b'/')) {
+            continue;
+        }
+        match call(ipc::Message::new(share::MKDIR).word(tree).bytes(at.as_bytes())) {
+            Ok(_) => {}
+            Err(e) if e == EEXIST => {}
+            Err(_) => return,
+        }
+    }
+}
+
 pub fn mkdir(path: &str) -> Result<(), i64> {
     let (tree, sub) = resolve(path)?;
     call(ipc::Message::new(share::MKDIR).word(tree).bytes(sub.as_bytes())).map(|_| ())
@@ -218,6 +253,11 @@ pub fn unlink(path: &str, rmdir: bool) -> Result<(), i64> {
 }
 
 pub fn rename(from: &str, to: &str) -> Result<(), i64> {
+    // Between a share and the store (or a memory mount): not one file system. Programs
+    // copy then (Python's shutil.move, mv), as across Linux mounts.
+    if !is_share(from) || !is_share(to) {
+        return Err(EXDEV);
+    }
     let (tree, a) = resolve(from)?;
     let (tree_b, b) = resolve(to)?;
     if tree != tree_b {

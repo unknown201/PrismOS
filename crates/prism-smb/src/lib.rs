@@ -355,6 +355,32 @@ pub fn unix_to_filetime(secs: i64, nanos: u32) -> u64 {
 
 // --- session -----------------------------------------------------------------------------------
 
+/// FileFsFullSizeInformation: a volume's size in allocation units.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FsSize {
+    pub total_units: u64,
+    pub caller_available_units: u64,
+    pub actual_available_units: u64,
+    pub sectors_per_unit: u32,
+    pub bytes_per_sector: u32,
+}
+
+impl FsSize {
+    pub fn unit_bytes(&self) -> u64 {
+        self.sectors_per_unit as u64 * self.bytes_per_sector as u64
+    }
+    pub fn total_bytes(&self) -> u64 {
+        self.total_units.saturating_mul(self.unit_bytes())
+    }
+    /// Free to this user (quota applied), as statfs's f_bavail.
+    pub fn available_bytes(&self) -> u64 {
+        self.caller_available_units.saturating_mul(self.unit_bytes())
+    }
+    pub fn free_bytes(&self) -> u64 {
+        self.actual_available_units.saturating_mul(self.unit_bytes())
+    }
+}
+
 /// Which exchange a request belongs to, so the reply is decoded accordingly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Pending {
@@ -367,6 +393,7 @@ pub enum Pending {
     Write,
     QueryDirectory,
     SetInfo,
+    QueryInfo,
     Flush,
     Echo,
     Logoff,
@@ -955,6 +982,45 @@ impl Session {
         Ok(())
     }
 
+    // --- QUERY_INFO ---
+
+    /// The volume's size and free space (SMB2_0_INFO_FILESYSTEM, FileFsFullSizeInformation)
+    /// through any open on it, typically a directory.
+    pub fn fs_full_size_request(&mut self, id: FileId) -> Result<Vec<u8>> {
+        let h = self.start(cmd::QUERY_INFO, 1, Pending::QueryInfo)?;
+        let mut b = Vec::new();
+        put_u16(&mut b, 41);
+        b.push(2); // SMB2_0_INFO_FILESYSTEM
+        b.push(7); // FileFsFullSizeInformation
+        put_u32(&mut b, 32); // output buffer length
+        put_u16(&mut b, 0); // input buffer offset
+        put_u16(&mut b, 0);
+        put_u32(&mut b, 0); // input buffer length
+        put_u32(&mut b, 0); // additional information
+        put_u32(&mut b, 0); // flags
+        id.encode(&mut b);
+        b.push(0); // buffer
+        Ok(Self::message(h, &b))
+    }
+
+    pub fn on_fs_full_size(&mut self, reply: &[u8]) -> Result<FsSize> {
+        let (_, b) = self.take(reply, Pending::QueryInfo, &[])?;
+        if get_u16(&b, 0) != Some(9) {
+            return Err(Error::Malformed("query info"));
+        }
+        let off = get_u16(&b, 2).unwrap() as usize;
+        let len = get_u32(&b, 4).unwrap() as usize;
+        let start = off.checked_sub(HEADER_SIZE).ok_or(Error::Malformed("query info offset"))?;
+        let d = b.get(start..start + len).filter(|d| d.len() >= 32).ok_or(Error::Malformed("fs full size"))?;
+        Ok(FsSize {
+            total_units: get_u64(d, 0).unwrap(),
+            caller_available_units: get_u64(d, 8).unwrap(),
+            actual_available_units: get_u64(d, 16).unwrap(),
+            sectors_per_unit: get_u32(d, 24).unwrap(),
+            bytes_per_sector: get_u32(d, 28).unwrap(),
+        })
+    }
+
     // --- ECHO / LOGOFF / TREE_DISCONNECT ---
 
     pub fn echo_request(&mut self) -> Result<Vec<u8>> {
@@ -1235,6 +1301,36 @@ mod tests {
         assert_eq!(s.on_close(&r), Err(Error::Mismatch));
         let r = reply(Header { command: cmd::CLOSE, message_id: 0, status: status::ACCESS_DENIED, ..Default::default() }, &[9, 0, 0, 0, 0, 0, 0, 0, 0]);
         assert_eq!(s.on_close(&r), Err(Error::Status(status::ACCESS_DENIED)));
+        assert!(!s.outstanding());
+    }
+
+    #[test]
+    fn fs_full_size_round_trip() {
+        let mut s = Session::new([0u8; 16]);
+        s.session_id = 1;
+        s.tree_id = 1;
+        let id = FileId { persistent: 5, volatile: 6 };
+        let req = s.fs_full_size_request(id).unwrap();
+        let body = &req[4 + HEADER_SIZE..];
+        assert_eq!(Header::decode(&req[4..]).unwrap().command, cmd::QUERY_INFO);
+        assert_eq!(body.len(), 41);
+        assert_eq!((get_u16(body, 0), body[2], body[3], get_u32(body, 4)), (Some(41), 2, 7, Some(32)));
+        assert_eq!(get_u64(body, 24), Some(5));
+        assert_eq!(get_u64(body, 32), Some(6));
+        let mut info = Vec::new();
+        for v in [1000u64, 400, 450] {
+            info.extend_from_slice(&v.to_le_bytes());
+        }
+        info.extend_from_slice(&8u32.to_le_bytes());
+        info.extend_from_slice(&512u32.to_le_bytes());
+        let mut b = Vec::new();
+        put_u16(&mut b, 9);
+        put_u16(&mut b, (HEADER_SIZE + 8) as u16);
+        put_u32(&mut b, info.len() as u32);
+        b.extend_from_slice(&info);
+        let r = reply(Header { command: cmd::QUERY_INFO, message_id: 0, credits: 1, ..Default::default() }, &b);
+        let fs = s.on_fs_full_size(&r).unwrap();
+        assert_eq!((fs.total_bytes(), fs.available_bytes(), fs.free_bytes()), (1000 * 4096, 400 * 4096, 450 * 4096));
         assert!(!s.outstanding());
     }
 }

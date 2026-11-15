@@ -1,0 +1,15 @@
+# The top-level names of the cloud store's skydrive share (read only), for
+# tools/test_linux_loader.py --share-media-lan to compare before and after.
+[program]
+name = "share-list-lan"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-list-lan"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py list /mnt/skydrive"
+mounts = ["/mnt/skydrive=share://10.20.25.5/skydrive"]
+movable = false
