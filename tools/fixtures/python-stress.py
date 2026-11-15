@@ -1089,7 +1089,94 @@ def memcache(seconds):
     return ok, f'{done} of {segments} segments of {size >> 20} MiB written, seen in use, read back and deleted; Shmem {-free0} -> {-free1} KB{"; " + "; ".join(bad[:4]) if bad else ""}'
 
 
-CASES = {'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+LOOPSEND_PORT = 47393
+LOOPSEND_SIZES = (2_000, 16_000, 60_000, 250_000)
+
+
+def loopsend_server():
+    """Frigate's API as uvicorn serves it: asyncio, the whole response handed to the
+    transport in one write (what does not fit waits for EPOLLOUT)."""
+    import asyncio
+
+    async def one(reader, writer):
+        while True:
+            line = await reader.readline()
+            if not line:
+                break
+            size = int(line)
+            writer.write(b'x' * size)
+            await writer.drain()
+        writer.close()
+
+    async def main():
+        server = await asyncio.start_server(one, '127.0.0.1', LOOPSEND_PORT)
+        async with server:
+            await server.serve_forever()
+
+    asyncio.run(main())
+
+
+def loopsend(seconds):
+    """Large responses over the workload's localhost TCP (nginx in front of uvicorn on VM
+    135: /api/config stopped after 3.6 KB for 40 s while small answers took 0.15 s). The
+    reader is nginx's: non-blocking, epoll, 4 KiB at a time. Each response must arrive
+    whole within 2 s."""
+    import select, signal, socket
+    srv = os.fork()
+    if srv == 0:
+        loopsend_server()
+        os._exit(0)
+    sock = None
+    for _ in range(100):
+        try:
+            sock = socket.create_connection(('127.0.0.1', LOOPSEND_PORT), 5)
+            break
+        except OSError:
+            time.sleep(0.1)
+    assert sock is not None, 'loopsend: the server never listened'
+    sock.setblocking(False)
+    ep = select.epoll()
+    ep.register(sock.fileno(), select.EPOLLIN | select.EPOLLET)
+    # nginx's proxy read: a chain of 4 KiB buffers by readv, and a count short of the chain
+    # taken for a drained socket (`ngx_readv_chain`): no more reads until the next edge.
+    chain = [bytearray(4096) for _ in range(4)]
+    end = time.monotonic() + seconds
+    worst = {s: 0.0 for s in LOOPSEND_SIZES}
+    slow, n, stalled = [], 0, False
+    while time.monotonic() < end and not stalled:
+        for size in LOOPSEND_SIZES:
+            t0 = time.monotonic()
+            sock.send(b"%d\n" % size)
+            got = 0
+            while got < size:
+                if not ep.poll(10):
+                    break
+                while got < size:
+                    try:
+                        k = os.readv(sock.fileno(), chain)
+                    except BlockingIOError:
+                        break
+                    if k == 0:
+                        break
+                    got += k
+                    if k < 4 * 4096:
+                        break
+            took = time.monotonic() - t0
+            n += 1
+            worst[size] = max(worst[size], took)
+            if got < size or took > 2:
+                slow.append(f'{size} B: {got} B in {took:.1f} s')
+                if got < size:
+                    stalled = True
+                    break
+    sock.close()
+    os.kill(srv, signal.SIGKILL)
+    reap([srv])
+    figures = ', '.join(f'{s >> 10 if s >= 1024 else s} {"KiB" if s >= 1024 else "B"} worst {w:.2f} s' for s, w in worst.items())
+    return not slow, f'{n} responses; {figures}; slow: {slow[:4]}'
+
+
+CASES = {'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

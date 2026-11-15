@@ -1183,9 +1183,21 @@ fn readv(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
         Ok(v) => v,
         Err(e) => return Action::Ret(-e),
     };
-    // Only the first non-empty vector is filled per call; readers loop.
+    // Only the first non-empty vector is filled per call; readers loop. A reader that took
+    // the shorter count for a drained socket (nginx's readv chain) is told again
+    // (`net::short_read`).
+    let total: u64 = vecs.iter().map(|(_, l)| *l).sum();
     match vecs.into_iter().find(|(_, l)| *l > 0) {
-        Some((base, len)) => read(t, ti, a[0], base, len),
+        Some((base, len)) => {
+            let r = read(t, ti, a[0], base, len);
+            if let Action::Ret(n) = r
+                && n >= 0
+                && (n as u64) < total
+            {
+                crate::net::short_read(t, a[0]);
+            }
+            r
+        }
         None => Action::Ret(0),
     }
 }

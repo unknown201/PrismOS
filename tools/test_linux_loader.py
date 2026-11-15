@@ -46,9 +46,12 @@ STRESS_CASES = [
     ('memlife', 5, {}),
     # Timed-wait lateness and GIL hand-off latency under 50 busy threads (a figure, not a gate).
     ('gilwait', 30, {}),
+    # Large responses over localhost TCP, nginx in front of uvicorn (the slow Frigate page).
+    ('loopsend', 20, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
+LOCALHOST_CASES = {'loopsend'}
 # Known failures: reported with their figures, not fatal to the sequence (they hid every case
 # after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
 # weakness (docs/proposals/2026-11-13-linuxd-waiting-core.md), queued behind the I/O work.
@@ -280,7 +283,9 @@ def main():
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
                 # effect on a later case, without the rest).
                 chosen = [c for c in os.environ.get('PRISM_TEST_STRESS', '').split(',') if c]
-                cases = [(f'run python-probe -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
+                # Cases that listen on localhost run in a workload with a network of its own
+                # (loopback-check-a: `run` takes the arguments for this run).
+                cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
                 cases += [(f'run stress-linux {case} {seconds}', f'stress-linux: {case} OK'.encode())
                           for case, seconds in STRESS_C_CASES if not chosen or case in chosen]

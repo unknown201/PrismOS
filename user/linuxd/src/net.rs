@@ -1128,7 +1128,12 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
         return Action::Ret(-EFAULT);
     }
     match recv_into(t, si, buf, len) {
-        Ok(Some(n)) => Action::Ret(n),
+        Ok(Some(n)) => {
+            if (n as u64) < len {
+                short_read(t, fd);
+            }
+            Action::Ret(n)
+        }
         Ok(None) => {
             rearm(t, fd, EPOLLIN);
             if t.fd(fd).map(|f| f.flags() & O_NONBLOCK != 0).unwrap_or(true) {
@@ -1138,6 +1143,19 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             }
         }
         Err(e) => Action::Ret(-e),
+    }
+}
+
+/// A read of a connection returned less than the program asked for. A Linux program takes
+/// that for a drained socket: nginx under EPOLLET then waits for the next edge before it
+/// reads again (`ngx_unix_recv`, `ngx_readv_chain`: `n < size` clears `rev->ready`). Here a
+/// read can be short with more waiting (a read is answered from the read-ahead buffer alone;
+/// `readv` fills one vector), and no new bytes need come to make an edge: Frigate's
+/// /api/config, 33 KB from uvicorn, sat in nginx's receive queue after the first 3.6 KB until
+/// nginx's proxy timeout (40-60 s on VM 135). So the edge-triggered items report it again.
+pub(crate) fn short_read(t: &mut Task, fd: u64) {
+    if is_stream(t, fd) {
+        rearm(t, fd, EPOLLIN);
     }
 }
 
