@@ -51,6 +51,58 @@ pub const MAINTAIN_STEP: u64 = 1 << 20;
 /// faststart bench: 397 MB of client misses per 800 MB written). Apart, so recordings
 /// passing through do not push out what readers keep coming back to (a database's pages).
 const RECENT_CHUNK_BYTES: usize = 16 << 20;
+/// Small chunks (a paged file's pages, PAGE and below) have a cache of their own, least
+/// recently used out: a database's pages are what its readers and its next checkpoint come
+/// back to, and in the shared read cache recordings passing through pushed them out. A
+/// checkpoint's page written into a stored 16 KiB page reads the other 12 KiB first: on a
+/// slow disk a device request per page (apilat: 2.2 of a commit's 2.4 s were re-reads).
+const PAGE_CACHE_BYTES: usize = 32 << 20;
+
+/// A least-recently-used cache of chunks by number, with a byte budget.
+#[derive(Default)]
+struct ChunkLru {
+    by_id: BTreeMap<u64, (Rc<Vec<u8>>, u64)>,
+    by_age: BTreeMap<u64, u64>,
+    stamp: u64,
+    bytes: usize,
+}
+
+impl ChunkLru {
+    fn get(&mut self, c: u64) -> Option<Rc<Vec<u8>>> {
+        let (b, old) = self.by_id.get_mut(&c)?;
+        self.by_age.remove(old);
+        self.stamp += 1;
+        *old = self.stamp;
+        self.by_age.insert(self.stamp, c);
+        Some(b.clone())
+    }
+
+    fn put(&mut self, c: u64, b: Rc<Vec<u8>>, budget: usize) {
+        self.remove(c);
+        while self.bytes + b.len() > budget {
+            let Some((&age, &old)) = self.by_age.iter().next() else { break };
+            self.by_age.remove(&age);
+            if let Some((v, _)) = self.by_id.remove(&old) {
+                self.bytes -= v.len();
+            }
+        }
+        self.stamp += 1;
+        self.bytes += b.len();
+        self.by_age.insert(self.stamp, c);
+        self.by_id.insert(c, (b, self.stamp));
+    }
+
+    fn remove(&mut self, c: u64) {
+        if let Some((v, age)) = self.by_id.remove(&c) {
+            self.by_age.remove(&age);
+            self.bytes -= v.len();
+        }
+    }
+
+    fn clear(&mut self) {
+        *self = ChunkLru::default();
+    }
+}
 /// A node's `chunk_avg` with this bit: fixed pages of the low bits' size (docs/proposals/
 /// 2026-11-13-linuxd-waiting-core.md 5.5.1). A file is moved to pages of `PAGE` after
 /// `PAGED_AFTER` commits in a row that changed at most `PAGED_MAX_CHANGE` inside it
@@ -446,6 +498,8 @@ pub struct Pool {
     /// Chunks just stored (RECENT_CHUNK_BYTES, oldest first out), and their bytes.
     recent_chunks: alloc::collections::VecDeque<(u64, Rc<Vec<u8>>)>,
     recent_bytes: usize,
+    /// Small chunks (pages): PAGE_CACHE_BYTES.
+    page_cache: ChunkLru,
     tag_names: BTreeMap<u32, String>,
     /// The pool key of an encrypted pool.
     key: Option<PoolKey>,
@@ -597,6 +651,7 @@ impl Pool {
             chunk_cache: Vec::new(),
             recent_chunks: alloc::collections::VecDeque::new(),
             recent_bytes: 0,
+            page_cache: ChunkLru::default(),
             staged: Vec::new(),
             tag_names: BTreeMap::new(),
             key: None,
@@ -1115,6 +1170,7 @@ impl Pool {
         self.chunk_cache.clear();
         self.recent_chunks.clear();
         self.recent_bytes = 0;
+        self.page_cache.clear();
         // Segments emptied: all of them, or none when the budget stopped it part way.
         let emptied = if complete { segs.len() as u64 } else { 0 };
         self.cleaned.0 += emptied;
@@ -1170,6 +1226,10 @@ impl Pool {
 
     /// Keeps a chunk just stored for reads soon after (RECENT_CHUNK_BYTES).
     fn remember_written(&mut self, c: u64, raw: &[u8]) {
+        if raw.len() <= PAGE as usize {
+            self.page_cache.put(c, Rc::new(raw.to_vec()), PAGE_CACHE_BYTES);
+            return;
+        }
         if raw.len() > RECENT_CHUNK_BYTES / 4 {
             return;
         }
@@ -1193,6 +1253,7 @@ impl Pool {
         self.tree.del(&ks(keys::CHUNKDIGEST, &r.digest))?;
         self.flow.chunk_freed += r.len as u64;
         self.chunk_cache.retain(|(n, _)| *n != c);
+        self.page_cache.remove(c);
         if let Some(i) = self.recent_chunks.iter().position(|(n, _)| *n == c) {
             let (_, b) = self.recent_chunks.remove(i).unwrap();
             self.recent_bytes -= b.len();
@@ -1202,6 +1263,10 @@ impl Pool {
     }
 
     fn read_chunk(&mut self, c: u64) -> Result<Rc<Vec<u8>>> {
+        if let Some(b) = self.page_cache.get(c) {
+            self.flow.cache_hits += 1;
+            return Ok(b);
+        }
         // Read again: it moves to the read cache, where later reads (a re-chunk around
         // the next change) still find it once newer writes pushed it out of here.
         if let Some(i) = self.recent_chunks.iter().rposition(|(n, _)| *n == c) {
@@ -1225,7 +1290,11 @@ impl Pool {
             self.phases.reread_us += (self.clock)() - t;
         }
         self.flow.miss_bytes[self.reader] += b.len() as u64;
-        self.cache_insert(c, b.clone());
+        if b.len() <= PAGE as usize {
+            self.page_cache.put(c, b.clone(), PAGE_CACHE_BYTES);
+        } else {
+            self.cache_insert(c, b.clone());
+        }
         Ok(b)
     }
 
