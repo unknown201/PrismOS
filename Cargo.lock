@@ -1100,6 +1100,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-h264"
+version = "0.1.0"
+
+[[package]]
 name = "prism-lockfree"
 version = "0.1.0"
 

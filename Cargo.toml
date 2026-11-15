@@ -16,6 +16,7 @@ members = [
     "crates/prism-rec",
     "crates/prism-netcfg",
     "crates/prism-detect",
+    "crates/prism-h264",
     "user/prism-rt",
     "user/prism-store",
     "user/init",
@@ -58,6 +59,7 @@ prism-smb = { path = "crates/prism-smb" }
 prism-rec = { path = "crates/prism-rec" }
 prism-netcfg = { path = "crates/prism-netcfg" }
 prism-detect = { path = "crates/prism-detect" }
+prism-h264 = { path = "crates/prism-h264" }
 prism-elf = { path = "crates/prism-elf" }
 prism-fbtext = { path = "crates/prism-fbtext" }
 prism-virtio = { path = "crates/prism-virtio" }
