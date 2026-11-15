@@ -676,7 +676,7 @@ fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
 
 /// Package rootfs archives can exceed the process heap. Fill their transfer frame
 /// directly from the store instead of staging a second complete copy in a Vec.
-struct FileFrame { cap: CapSlot, len: usize }
+struct FileFrame { cap: CapSlot, len: usize, /** Where the archive starts in the frame (512-byte aligned). */ offset: usize }
 impl Drop for FileFrame {
     fn drop(&mut self) { let _ = cap::delete(self.cap); }
 }
@@ -701,7 +701,7 @@ fn kept_rootfs(name: &str, source: u64) -> Option<FileFrame> {
     });
     let (_, _, len, frame) = kept.iter().find(|(n, s, _, _)| n == name && *s == source)?;
     let cap = cap::copy(0, *frame, 0, Rights::READ | Rights::MAP).ok()?;
-    Some(FileFrame { cap, len: *len })
+    Some(FileFrame { cap, len: *len, offset: 0 })
 }
 
 /// `frame` is `name`'s root file system from now on; the caller gets a copy to hand over.
@@ -711,7 +711,7 @@ fn keep_rootfs(name: &str, source: u64, frame: FileFrame) -> FileFrame {
             let len = frame.len;
             ROOTFS_FRAMES.lock().push((String::from(name), source, len, frame.cap));
             core::mem::forget(frame);
-            FileFrame { cap, len }
+            FileFrame { cap, len, offset: 0 }
         }
         Err(_) => frame,
     }
@@ -730,7 +730,7 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
                 return Ok(frame);
             }
             let cap = mem::alloc_frames(size.div_ceil(4096).max(1)).map_err(|e| alloc::format!("{name}: frame: {e:?}"))?;
-            let frame = FileFrame { cap, len };
+            let frame = FileFrame { cap, len, offset: 0 };
             let mut at = 0;
             while at < len {
                 let want = (len - at).min(32 << 20);
@@ -742,11 +742,17 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
         }
         Ok(None) => {
             let entry = archive().find(name).ok_or_else(|| alloc::format!("{name}: rootfs not found"))?;
-            // (The boot image's copy does not change while the node runs.)
+            // The ramdisk's own frame, read-only, with where the archive sits in it: no
+            // copy (a copy of Frigate's took 1.8 GiB for as long as the program ran).
+            let (base, _) = *RAMDISK.lock();
+            let offset = entry.data.as_ptr() as usize - base as usize;
+            if offset % 512 == 0 && let Ok(cap) = cap::copy(0, slots::RAMDISK, 0, Rights::READ | Rights::MAP) {
+                return Ok(FileFrame { cap, len: entry.data.len(), offset });
+            }
             if let Some(frame) = kept_rootfs(name, u64::MAX) {
                 return Ok(frame);
             }
-            Ok(keep_rootfs(name, u64::MAX, FileFrame { cap: frame_with(entry.data)?, len: entry.data.len() }))
+            Ok(keep_rootfs(name, u64::MAX, FileFrame { cap: frame_with(entry.data)?, len: entry.data.len(), offset: 0 }))
         }
         Err(e) => Err(alloc::format!("{name}: {e}")),
     }
@@ -873,7 +879,8 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         .word((trace as u64 * prism_abi::linux::EXEC_TRACE) | (if net != 0 { prism_abi::linux::EXEC_NET } else { 0 })
             | (if gpu_buffer { prism_abi::linux::EXEC_GPU_BUFFER } else { 0 })
             | (if gpu_detect { prism_abi::linux::EXEC_GPU_DETECT } else { 0 })
-            | (if shared { 0 } else { prism_abi::linux::EXEC_CREATE }))
+            | (if shared { 0 } else { prism_abi::linux::EXEC_CREATE })
+            | ((rootfs.as_ref().map(|d| d.offset / 512).unwrap_or(0) as u64) << prism_abi::linux::EXEC_ROOTFS_SHIFT))
         .word(badge)
         .bytes(blob.as_bytes());
     // An instance creates the program's process itself.

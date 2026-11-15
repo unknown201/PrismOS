@@ -791,6 +791,10 @@ pub mod linux {
     /// To a linuxd instance (ADR-018): caps carry no process; the instance creates the
     /// program's root process itself, so the kernel ends it with the instance.
     pub const EXEC_CREATE: u64 = 16;
+    /// The rootfs archive starts this far into its frame, in 512-byte units, in data[3]'s
+    /// top 32 bits: the boot ramdisk's frame is handed over as it is, with the archive
+    /// inside it, instead of a copy (Frigate's is 1.8 GiB).
+    pub const EXEC_ROOTFS_SHIFT: u32 = 32;
     /// The argument a linuxd instance is started with (`ProgramInfo` args): it serves one
     /// program as one principal, with the store, fabric and share capabilities procd
     /// minted for it, and ends when that program has ended.

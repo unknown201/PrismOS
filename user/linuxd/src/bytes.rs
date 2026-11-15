@@ -8,7 +8,9 @@ use prism_rt::{cap, mem};
 
 pub struct ArchiveBytes {
     frame: CapSlot,
+    /// Where the mapping starts, and the archive's place in it.
     address: u64,
+    start: usize,
     len: usize,
     pages: u64,
 }
@@ -16,10 +18,20 @@ pub struct ArchiveBytes {
 impl ArchiveBytes {
     /// Takes ownership of the transferred frame, including on mapping failure.
     pub fn take(frame: CapSlot, len: usize) -> Option<Arc<Self>> {
-        let pages = (len as u64).div_ceil(PAGE_SIZE).max(1);
-        match mem::map_frame(frame, pages, Rights::READ) {
-            Ok(address) => Some(Arc::new(Self { frame, address, len, pages })),
-            Err(_) => { let _ = cap::delete(frame); None }
+        Self::take_at(frame, 0, len)
+    }
+
+    /// The archive `len` bytes long that starts `offset` bytes into the frame (the boot
+    /// ramdisk's frame, which holds it among the other files): only its pages are mapped.
+    pub fn take_at(frame: CapSlot, offset: usize, len: usize) -> Option<Arc<Self>> {
+        let first = offset as u64 / PAGE_SIZE;
+        let start = offset % PAGE_SIZE as usize;
+        let pages = ((start + len) as u64).div_ceil(PAGE_SIZE).max(1);
+        let fits = mem::frame_info(frame).is_ok_and(|(_, n)| first + pages <= n);
+        let va = mem::reserve_va(pages);
+        match fits.then(|| mem::map_into(0, frame, va, Rights::READ, first, pages)) {
+            Some(Ok(_)) => Some(Arc::new(Self { frame, address: va, start, len, pages })),
+            _ => { let _ = cap::delete(frame); None }
         }
     }
 }
@@ -28,7 +40,7 @@ impl Deref for ArchiveBytes {
     type Target = [u8];
     fn deref(&self) -> &[u8] {
         // SAFETY: this object retains the read-only mapping for the slice's lifetime.
-        unsafe { core::slice::from_raw_parts(self.address as *const u8, self.len) }
+        unsafe { core::slice::from_raw_parts((self.address as usize + self.start) as *const u8, self.len) }
     }
 }
 

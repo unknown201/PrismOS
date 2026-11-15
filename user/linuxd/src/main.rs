@@ -335,7 +335,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         alloc::format!("cannot map the ELF frame ({} bytes; caps {})", elf_len, kinds.join(", "))
     })?;
     let rootfs = match rootfs_cap {
-        Some(c) => Some(bytes::ArchiveBytes::take(c, rootfs_len).ok_or("cannot map rootfs frame")?),
+        Some(c) => Some(bytes::ArchiveBytes::take_at(c, (flags >> prism_abi::linux::EXEC_ROOTFS_SHIFT) as usize * 512, rootfs_len).ok_or("cannot map rootfs frame")?),
         None if rootfs_len != 0 => return Err(String::from("missing rootfs frame")),
         None => None,
     };
