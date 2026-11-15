@@ -430,24 +430,44 @@ does the same: 4096 bytes (`FLCN_CTX_ENG_BUFFER_SIZE_HW`) of zeroed VRAM mapped 
 channel's VA space, then `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` with that virtual address, the
 engine type and the channel. The class list also shows the encoder (`0xc4b7`).
 
-**Step 2, started, not working yet.** `crates/prism-h264` reads the stream (NAL units,
-SPS, PPS, the start of a slice header; checked against FFmpeg's `trace_headers`) and
-builds `nvdec_h264_pic_s` (0x2FC bytes: the header's "0x10 bytes" comment on its first
-member is stale, it is 52). `Rm::nvdec_intra` in gpud hands the decoder its buffers
-(system memory mapped in the decoder's channel), pushes the methods in the order FFmpeg's
-nvtegra decoder uses and waits on a host semaphore; `detect decode <h264 url> <nv12 url>`
-compares the picture with FFmpeg's. The first run on the card (2026-11-15) ended in
-`firmware: RC triggered: engine type 0x13 chid 2 exception type 31 scope 1` with the
-status block still zero, with and without `SET_OBJECT`: the engine faulted before decoding.
-Not diagnosed. First things to check: whether the engine accepts system-memory buffers
-mapped this way (the context buffer that works is VRAM), and the subchannel the methods
-go to.
+**Step 2, done on the RTX 2060 (2026-11-15): one intra frame, identical to FFmpeg's.**
+`crates/prism-h264` reads the stream (NAL units, SPS, PPS, the start of a slice header;
+checked against FFmpeg's `trace_headers`) and builds `nvdec_h264_pic_s` (0x2FC bytes: the
+header's "0x10 bytes" comment on its first member is stale, it is 52). `Rm::nvdec_intra`
+in gpud hands the decoder its buffers (system memory mapped in the decoder's channel),
+pushes the methods in the order FFmpeg's nvtegra decoder uses and waits on a host
+semaphore; `detect decode <h264 url> <nv12 url>` compares the picture with FFmpeg's:
+
+```text
+H.264 640x480 profile 66 (1 slice(s), 85444 bytes) decoded in 2505 us: 1200 macroblocks decoded, 0 in error, error status 0x0, 52474 cycles
+against FFmpeg's picture: 0 of 460800 samples differ, largest difference 0: IDENTICAL
+H.264 640x480 profile 100 (1 slice(s), 81800 bytes) decoded in 2735 us: 1200 macroblocks decoded, 0 in error, error status 0x0, 64207 cycles
+against FFmpeg's picture: 0 of 460800 samples differ, largest difference 0: IDENTICAL
+```
+
+(Baseline with CAVLC and High with CABAC and the 8x8 transform; 2.5 to 2.8 ms includes
+the submit and the wait, the very first picture after boot took 258 ms.) Three things
+stood between the first attempt and this, none of them in the public headers:
+
+- **The engine context is an unprivileged mapping.** With the context buffer mapped
+  privileged, as the graphics context is, every decode ended in `RC triggered: engine
+  type 0x13 ... exception type 31` before a macroblock was decoded.
+- **The context size comes from the RM** (`NV2080_CTRL_CMD_INTERNAL_GET_CONSTRUCTED_FALCON_INFO`,
+  0x1000 bytes for every falcon on this card).
+- **The surface is in blocks, and `tileFormat` must be 1.** FFmpeg's Tegra decoder sets
+  `tileFormat` 0; on this card that loses a quarter of the picture (rows 2 and 3 of every
+  four overwrite each other). With 1 the whole picture is there, in what NVIDIA calls
+  block linear: blocks of 64 bytes by 16 rows, left to right then down; a block is two
+  64-by-8 halves; in a half, bytes go by `(x % 64 / 32) * 256 + (y % 8 / 4) * 128 +
+  (x % 32 / 16) * 64 + (y % 4) * 16 + x % 16`. Luma and the interleaved chroma plane are
+  laid out the same way. `prism_h264::nvdec::Plane` holds this, with a host test; gpud
+  reads the picture out of it on the CPU for now, and the kernels that scale a frame for
+  the detector (step 5) will read the blocks directly.
 
 **What remains, in order, with my estimates:**
 
 | Step | Size |
 |---|---|
-| 2. One H.264 intra frame decoded: surfaces and work buffers in VRAM, `nvdec_h264_pic_s` filled from the SPS/PPS/slice header of a test clip, the methods and `EXECUTE`, the status block read back, the picture compared with FFmpeg's | 3 to 5 days |
 | 3. A whole stream: reference pictures (the DPB and picture order counts), P and B frames, the cameras' sub and main stream profiles | 3 to 5 days |
 | 4. HEVC, if a camera needs it (the Reolink and Amcrest sub streams are H.264) | 3 to 4 days |
 | 5. Frigate's detect path on it: frames scaled on the card to the detect size and handed to Frigate without FFmpeg decoding (a native camera reader as `recorderd` is for recording, or an FFmpeg hardware-decode device); the detector can then take its input straight from VRAM | 1 to 2 weeks |

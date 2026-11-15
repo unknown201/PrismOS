@@ -22,6 +22,10 @@ const DELTA_PIC_ORDER_ALWAYS_ZERO: usize = 0x5C;
 const FRAME_MBS_ONLY: usize = 0x60;
 const PIC_WIDTH_IN_MBS: usize = 0x64;
 const FRAME_HEIGHT_IN_MBS: usize = 0x68;
+const SURFACE_FORMAT: usize = 0x6C;
+/// tileFormat 1, gob_height 0: the surface in blocks (see `Plane`). With tileFormat 0 this
+/// card's decoder lost a quarter of the picture (rows 2 and 3 of every four, 2026-11-15).
+const SURFACE_BLOCKS: u32 = 1;
 const ENTROPY_CODING_MODE: usize = 0x70;
 const PIC_ORDER_PRESENT: usize = 0x74;
 const NUM_REF_IDX_L0: usize = 0x78;
@@ -54,6 +58,48 @@ pub fn sizes(sps: &Sps) -> Sizes {
     let (w, h) = (sps.width_in_mbs as u64, sps.frame_height_in_mbs() as u64);
     let align = |v: u64, a: u64| v.div_ceil(a) * a;
     Sizes { coloc_per_picture: align(align(h, 2) * (w * 64) - 63, 0x100), mbhist: align(w * 104, 0x100), history: align(w * 0x200 + 0x1100, 0x200) }
+}
+
+/// One plane of a decoded surface (luma, or the interleaved chroma of NV12) as the engine
+/// lays it out: blocks of 64 bytes by 16 rows, left to right then down, each of two
+/// 64-by-8 halves, and in a half the 16-byte runs in the order below (worked out from a
+/// decoded picture on the RTX 2060, 2026-11-15; it is what NVIDIA calls block linear).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Plane {
+    /// Bytes per row of the picture (for chroma: both components).
+    pub width: usize,
+    pub rows: usize,
+}
+
+impl Plane {
+    pub const BLOCK_WIDTH: usize = 64;
+    pub const BLOCK_ROWS: usize = 16;
+
+    /// The pitch to give the engine: whole blocks.
+    pub fn pitch(self) -> usize {
+        self.width.div_ceil(Self::BLOCK_WIDTH) * Self::BLOCK_WIDTH
+    }
+
+    /// Bytes the plane takes on the surface.
+    pub fn bytes(self) -> usize {
+        self.pitch() * self.rows.div_ceil(Self::BLOCK_ROWS) * Self::BLOCK_ROWS
+    }
+
+    /// Where the 16 bytes from column `x` (a multiple of 16) of row `y` are.
+    pub fn offset(self, x: usize, y: usize) -> usize {
+        let block = y / 16 * (self.pitch() / 64) + x / 64;
+        block * 1024 + (y % 16 / 8) * 512 + (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4) * 16
+    }
+
+    /// The plane row by row into `out` (`width * rows` bytes).
+    pub fn read(self, surface: &[u8], out: &mut [u8]) {
+        for (y, row) in out.chunks_exact_mut(self.width).take(self.rows).enumerate() {
+            for (i, run) in row.chunks_mut(16).enumerate() {
+                let at = self.offset(i * 16, y);
+                run.copy_from_slice(&surface[at..at + run.len()]);
+            }
+        }
+    }
 }
 
 /// What the stream does not say about the picture to decode.
@@ -108,6 +154,7 @@ pub fn h264_pic_setup(sps: &Sps, pps: &Pps, slice: &SliceHeader, pic: &Picture) 
     put(&mut b, DEBLOCKING_CONTROL_PRESENT, pps.deblocking_filter_control_present as u32);
     put(&mut b, REDUNDANT_PIC_CNT_PRESENT, pps.redundant_pic_cnt_present as u32);
     put(&mut b, TRANSFORM_8X8_MODE, pps.transform_8x8_mode as u32);
+    put(&mut b, SURFACE_FORMAT, SURFACE_BLOCKS);
     put(&mut b, PITCH_LUMA, pic.pitch_luma);
     put(&mut b, PITCH_CHROMA, pic.pitch_chroma);
     put(&mut b, HIST_BUFFER_SIZE, (size.history / 256) as u32);
@@ -162,6 +209,30 @@ pub fn slice_data(slices: &[&[u8]]) -> (Vec<u8>, Vec<u32>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_plane_is_read_out_of_its_blocks() {
+        // Where the RTX 2060 put these runs of a 640-wide picture (2026-11-15).
+        let p = Plane { width: 640, rows: 480 };
+        for ((y, x), at) in [((0, 0), 0), ((1, 0), 16), ((3, 0), 48), ((0, 16), 64), ((4, 0), 128), ((0, 32), 256), ((8, 0), 512), ((15, 0), 688), ((0, 64), 1024), ((0, 624), 9536), ((16, 0), 10240), ((479, 624), 307184)] {
+            assert_eq!(p.offset(x, y), at, "row {y} column {x}");
+        }
+        assert_eq!((p.pitch(), p.bytes()), (640, 307200));
+        // A width that is not whole blocks: every byte of the picture comes from its own place.
+        let p = Plane { width: 100, rows: 20 };
+        assert_eq!((p.pitch(), p.bytes()), (128, 128 * 32));
+        let mut surface = alloc::vec![0u8; p.bytes()];
+        for y in 0..20 {
+            for x in 0..100 {
+                let at = p.offset(x / 16 * 16, y) + x % 16;
+                assert_eq!(surface[at], 0);
+                surface[at] = (y * 7 + x) as u8 | 1;
+            }
+        }
+        let mut out = alloc::vec![0u8; 2000];
+        p.read(&surface, &mut out);
+        assert!((0..2000).all(|i| out[i] == (i / 100 * 7 + i % 100) as u8 | 1));
+    }
 
     #[test]
     fn the_picture_setup_of_an_intra_frame() {

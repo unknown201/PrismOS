@@ -682,7 +682,8 @@ impl Rm {
             return Err(alloc::format!("the picture is {width}x{height}: {} bytes of NV12, the frame holds {}", width * height * 3 / 2, out.len()));
         }
         let (data, offsets) = nvdec::slice_data(&slices);
-        let pic = nvdec::Picture { stream_len: data.len() as u32, slice_count: slices.len() as u32, pitch_luma: width as u32, pitch_chroma: width as u32, index: 0, reference: units[first].ref_idc != 0, field_order_cnt: [0, 0] };
+        let (luma, chroma) = (nvdec::Plane { width, rows: height }, nvdec::Plane { width, rows: height / 2 });
+        let pic = nvdec::Picture { stream_len: data.len() as u32, slice_count: slices.len() as u32, pitch_luma: luma.pitch() as u32, pitch_chroma: chroma.pitch() as u32, index: 0, reference: units[first].ref_idc != 0, field_order_cnt: [0, 0] };
         let setup = nvdec::h264_pic_setup(&sps, &pps, &header, &pic)?;
         let sizes = nvdec::sizes(&sps);
         let bar0 = g.bar0;
@@ -705,10 +706,9 @@ impl Rm {
         let (_, va_coloc) = buffer(sizes.coloc_per_picture * 2)?;
         let (_, va_mbhist) = buffer(sizes.mbhist)?;
         let (_, va_history) = buffer(sizes.history)?;
-        // The surface: luma, then chroma on a row boundary (rows padded to 32 for the engine).
-        let rows = height.div_ceil(32) * 32;
-        let (i_surface, va_surface) = buffer((width * rows * 3 / 2) as u64)?;
-        let va_chroma = va_surface + (width * rows) as u64;
+        // The surface: the luma plane, then the chroma plane, each in whole blocks.
+        let (i_surface, va_surface) = buffer((luma.bytes() + chroma.bytes()) as u64)?;
+        let va_chroma = va_surface + luma.bytes() as u64;
         d.chan.vmm.flush(&bar0)?;
         d.buffers[i_setup].as_mut()[..setup.len()].copy_from_slice(&setup);
         for (i, o) in offsets.iter().enumerate() {
@@ -772,8 +772,8 @@ impl Rm {
         let status = &d.buffers[i_status];
         let (ok_mbs, bad_mbs, cycles, error) = (status.read_u32(0), status.read_u32(4), status.read_u32(8), status.read_u32(12));
         let surface = d.buffers[i_surface].as_slice();
-        out[..width * height].copy_from_slice(&surface[..width * height]);
-        out[width * height..width * height * 3 / 2].copy_from_slice(&surface[width * rows..width * rows + width * height / 2]);
+        luma.read(surface, &mut out[..width * height]);
+        chroma.read(&surface[luma.bytes()..], &mut out[width * height..width * height * 3 / 2]);
         let report = alloc::format!(
             "H.264 {}x{} profile {} ({} slice(s), {} bytes) decoded in {us} us: {ok_mbs} macroblocks decoded, {bad_mbs} in error, error status {error:#x}, {cycles} cycles",
             width, height, sps.profile_idc, slices.len(), data.len()
