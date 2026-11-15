@@ -795,6 +795,9 @@ pub mod linux {
     /// top 32 bits: the boot ramdisk's frame is handed over as it is, with the archive
     /// inside it, instead of a copy (Frigate's is 1.8 GiB).
     pub const EXEC_ROOTFS_SHIFT: u32 = 32;
+    /// The root file system is an archive in the store: data[1] = its bytes, data[3]'s top
+    /// 32 bits = its node; no frame is sent for it. linuxd reads each file when it is used.
+    pub const EXEC_ROOTFS_STORE: u64 = 32;
     /// The argument a linuxd instance is started with (`ProgramInfo` args): it serves one
     /// program as one principal, with the store, fabric and share capabilities procd
     /// minted for it, and ends when that program has ended.

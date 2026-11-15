@@ -293,15 +293,18 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         }
     }
     let trace = flags & prism_abi::linux::EXEC_TRACE != 0;
-    let rootfs_cap = if rootfs_len > 0 { caps.get(3).copied() } else { None };
-    let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_cap.is_some() as usize).copied() } else { None };
+    let stored_rootfs = flags & proto::EXEC_ROOTFS_STORE != 0;
+    let rootfs_cap = if rootfs_len > 0 && !stored_rootfs { caps.get(3).copied() } else { None };
+    // Where the capabilities after the rootfs frame start.
+    let rootfs_caps = usize::from(rootfs_cap.is_some());
+    let net_cap = if flags & prism_abi::linux::EXEC_NET != 0 { caps.get(3 + rootfs_caps).copied() } else { None };
     let gpu = if flags & proto::EXEC_GPU_BUFFER != 0 {
-        let index = 3 + usize::from(rootfs_len > 0) + usize::from(flags & proto::EXEC_NET != 0);
+        let index = 3 + rootfs_caps + usize::from(flags & proto::EXEC_NET != 0);
         let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized GPU buffer endpoint")?;
         Some(gpu::Access::authorized(endpoint, owner))
     } else { None };
     let detect = if flags & proto::EXEC_GPU_DETECT != 0 {
-        let index = 3 + usize::from(rootfs_len > 0) + usize::from(flags & proto::EXEC_NET != 0) + usize::from(flags & proto::EXEC_GPU_BUFFER != 0);
+        let index = 3 + rootfs_caps + usize::from(flags & proto::EXEC_NET != 0) + usize::from(flags & proto::EXEC_GPU_BUFFER != 0);
         let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized detection endpoint")?;
         Some(detect::Access::authorized(endpoint))
     } else {
@@ -336,7 +339,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     })?;
     let rootfs = match rootfs_cap {
         Some(c) => Some(bytes::ArchiveBytes::take_at(c, (flags >> prism_abi::linux::EXEC_ROOTFS_SHIFT) as usize * 512, rootfs_len).ok_or("cannot map rootfs frame")?),
-        None if rootfs_len != 0 => return Err(String::from("missing rootfs frame")),
+        None if rootfs_len != 0 && !stored_rootfs => return Err(String::from("missing rootfs frame")),
         None => None,
     };
 
@@ -344,6 +347,13 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     // large root file system takes a while, and every running program's syscalls wait
     // behind a writer.
     let mut vfs = vfs::Vfs::with_mounts(&mounts);
+    if stored_rootfs {
+        let node = flags >> proto::EXEC_ROOTFS_SHIFT;
+        let files = vfs.load_stored_tar(node, rootfs_len as u64).map_err(|e| alloc::format!("root file system node #{node}: {e}"))?;
+        if trace {
+            dprintln!("linuxd: {name}: rootfs with {files} files, read from the store as they are used");
+        }
+    }
     if let Some(tar) = rootfs {
         let files = vfs.load_tar(tar);
         if trace {

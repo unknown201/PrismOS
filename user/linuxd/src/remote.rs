@@ -29,7 +29,7 @@ use spin::Mutex;
 use crate::linux::{EEXIST, EINVAL, EIO, EISDIR, ENOENT, ENOTDIR, EROFS};
 use crate::share;
 
-const STORE: CapSlot = slots::ARG2;
+pub(crate) const STORE: CapSlot = slots::ARG2;
 const FABRIC: CapSlot = slots::ARG3;
 /// No capability: every call through it fails (a person never falls back to the machine's).
 const REFUSED: CapSlot = CapSlot::MAX;

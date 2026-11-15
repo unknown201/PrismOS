@@ -152,6 +152,12 @@ impl SharedFrame {
     }
 
     pub fn mapped(&self) -> bool { Arc::strong_count(&self.frame) > 1 }
+    /// The frame, for a store read straight into it.
+    pub fn frame_cap(&self) -> CapSlot { self.frame.0 }
+    pub fn as_slice(&self) -> &[u8] {
+        // SAFETY: the backing's own mapping lives for self's lifetime.
+        unsafe { core::slice::from_raw_parts(self.va as *const u8, self.len as usize) }
+    }
     pub fn id(&self) -> u64 { self.frame.1 }
 
     pub fn read(&self, offset: u64, out: &mut [u8]) {

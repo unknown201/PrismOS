@@ -399,7 +399,7 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
         && let Ok(f) = t.fd(fd as u64)
         && let FdKind::Node(n) = f.kind
         && matches!(t.vfs.nodes[n].kind, Kind::File)
-        && !t.vfs.nodes[n].data.is_empty()
+        && t.vfs.nodes[n].data.size() != 0
         && !crate::vfs::is_cached(&t.vfs.nodes[n].data)
     {
         let data = t.vfs.nodes[n].data.clone();
@@ -1587,7 +1587,7 @@ fn stat_node(t: &mut Task, node: usize, addr: u64) -> R {
     let (mode, size) = (n.mode_bits(), match &n.kind {
         Kind::Dir => 4096,
         Kind::Symlink(s) => s.len() as u64,
-        _ => n.data.len() as u64,
+        _ => n.data.size() as u64,
     });
     write_stat(t, addr, mode, size, node as u64 + 2)
 }
@@ -1705,7 +1705,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
         match t.fd(a[0])?.kind.clone() {
             FdKind::Shm(object) => (object.mode_bits(), object.len(), object.ino),
             FdKind::Unix(socket) => (S_IFSOCK | 0o777, 0, socket.id),
-            FdKind::Node(n) | FdKind::Dir(n) => (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2),
+            FdKind::Node(n) | FdKind::Dir(n) => (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.size() as u64, n as u64 + 2),
             FdKind::Console => (S_IFCHR | 0o620, 0, 1),
             FdKind::Remote(ino, _) => {
                 let s = remote::fstat(ino)?;
@@ -1728,7 +1728,7 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
     } else {
         let base = dir_of(t, a[0], &path)?;
         let n = t.vfs.resolve(base, &path, flags & AT_SYMLINK_NOFOLLOW == 0)?.2.ok_or(ENOENT)?;
-        (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.len() as u64, n as u64 + 2)
+        (t.vfs.nodes[n].mode_bits(), t.vfs.nodes[n].data.size() as u64, n as u64 + 2)
     };
     let s = t.mm.output_slice(a[4], 256)?;
     s.fill(0);
@@ -2085,7 +2085,7 @@ fn record_lock(t: &mut Task, fd: u64, cmd: u64, arg: u64) -> Action {
             1 => f.pos(),
             2 => match &f.kind {
                 FdKind::Remote(ino, _) => remote::fstat(*ino)?.size,
-                FdKind::Node(n) => t.vfs.nodes[*n].data.len() as u64,
+                FdKind::Node(n) => t.vfs.nodes[*n].data.size() as u64,
                 FdKind::Shm(object) => object.len(),
                 _ => return Err(EBADF),
             },

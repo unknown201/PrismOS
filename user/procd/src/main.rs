@@ -676,9 +676,9 @@ fn frame_with(data: &[u8]) -> Result<CapSlot, String> {
 
 /// Package rootfs archives can exceed the process heap. Fill their transfer frame
 /// directly from the store instead of staging a second complete copy in a Vec.
-struct FileFrame { cap: CapSlot, len: usize, /** Where the archive starts in the frame (512-byte aligned). */ offset: usize }
+struct FileFrame { cap: CapSlot, len: usize, /** Where the archive starts in the frame (512-byte aligned). */ offset: usize, /** An installed archive linuxd reads from the store itself, file by file (no frame: `cap` is 0). */ node: Option<u64> }
 impl Drop for FileFrame {
-    fn drop(&mut self) { let _ = cap::delete(self.cap); }
+    fn drop(&mut self) { if self.node.is_none() { let _ = cap::delete(self.cap); } }
 }
 
 /// Root file systems handed out so far: (name, what it was read from, bytes, frame). A
@@ -701,7 +701,7 @@ fn kept_rootfs(name: &str, source: u64) -> Option<FileFrame> {
     });
     let (_, _, len, frame) = kept.iter().find(|(n, s, _, _)| n == name && *s == source)?;
     let cap = cap::copy(0, *frame, 0, Rights::READ | Rights::MAP).ok()?;
-    Some(FileFrame { cap, len: *len, offset: 0 })
+    Some(FileFrame { cap, len: *len, offset: 0, node: None })
 }
 
 /// `frame` is `name`'s root file system from now on; the caller gets a copy to hand over.
@@ -711,7 +711,7 @@ fn keep_rootfs(name: &str, source: u64, frame: FileFrame) -> FileFrame {
             let len = frame.len;
             ROOTFS_FRAMES.lock().push((String::from(name), source, len, frame.cap));
             core::mem::forget(frame);
-            FileFrame { cap, len, offset: 0 }
+            FileFrame { cap, len, offset: 0, node: None }
         }
         Err(_) => frame,
     }
@@ -724,13 +724,19 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
         Ok(Some(id)) => {
             let size = store.resolve(&alloc::format!("#{id}")).map_err(|e| alloc::format!("{name}: {e}"))?.size;
             let len = usize::try_from(size).map_err(|_| alloc::format!("{name}: too large"))?;
+            // linuxd reads it from the store as the program uses its files: nothing of it
+            // is held here (Frigate uses a fraction of its 1.8 GiB). Node ids fit the
+            // 32 bits EXEC has for them; a larger one is read whole as before.
+            if id < 1 << 32 {
+                return Ok(FileFrame { cap: 0, len, offset: 0, node: Some(id) });
+            }
             // The node and its size name the content (a package update installs another node).
             let source = id ^ size.rotate_left(40);
             if let Some(frame) = kept_rootfs(name, source) {
                 return Ok(frame);
             }
             let cap = mem::alloc_frames(size.div_ceil(4096).max(1)).map_err(|e| alloc::format!("{name}: frame: {e:?}"))?;
-            let frame = FileFrame { cap, len, offset: 0 };
+            let frame = FileFrame { cap, len, offset: 0, node: None };
             let mut at = 0;
             while at < len {
                 let want = (len - at).min(32 << 20);
@@ -747,12 +753,12 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
             let (base, _) = *RAMDISK.lock();
             let offset = entry.data.as_ptr() as usize - base as usize;
             if offset % 512 == 0 && let Ok(cap) = cap::copy(0, slots::RAMDISK, 0, Rights::READ | Rights::MAP) {
-                return Ok(FileFrame { cap, len: entry.data.len(), offset });
+                return Ok(FileFrame { cap, len: entry.data.len(), offset, node: None });
             }
             if let Some(frame) = kept_rootfs(name, u64::MAX) {
                 return Ok(frame);
             }
-            Ok(keep_rootfs(name, u64::MAX, FileFrame { cap: frame_with(entry.data)?, len: entry.data.len(), offset: 0 }))
+            Ok(keep_rootfs(name, u64::MAX, FileFrame { cap: frame_with(entry.data)?, len: entry.data.len(), offset: 0, node: None }))
         }
         Err(e) => Err(alloc::format!("{name}: {e}")),
     }
@@ -880,7 +886,8 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
             | (if gpu_buffer { prism_abi::linux::EXEC_GPU_BUFFER } else { 0 })
             | (if gpu_detect { prism_abi::linux::EXEC_GPU_DETECT } else { 0 })
             | (if shared { 0 } else { prism_abi::linux::EXEC_CREATE })
-            | ((rootfs.as_ref().map(|d| d.offset / 512).unwrap_or(0) as u64) << prism_abi::linux::EXEC_ROOTFS_SHIFT))
+            | (if rootfs.as_ref().is_some_and(|d| d.node.is_some()) { prism_abi::linux::EXEC_ROOTFS_STORE } else { 0 })
+            | ((rootfs.as_ref().map(|d| d.node.unwrap_or((d.offset / 512) as u64)).unwrap_or(0)) << prism_abi::linux::EXEC_ROOTFS_SHIFT))
         .word(badge)
         .bytes(blob.as_bytes());
     // An instance creates the program's process itself.
@@ -888,7 +895,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         m = m.cap(process);
     }
     m = m.cap(con).cap(elf_frame);
-    if let Some(f) = &rootfs {
+    if let Some(f) = rootfs.as_ref().filter(|f| f.node.is_none()) {
         m = m.cap(f.cap);
     }
     if net != 0 {

@@ -51,10 +51,69 @@ impl Drop for ArchiveBytes {
     }
 }
 
+/// A file of a root file system kept in the store (an installed `rootfs:` archive): read
+/// from the store the first time anything looks at it, and kept from then on. A program
+/// touches a fraction of its root file system (Frigate's is 1.8 GiB); the rest is never
+/// in memory, where a boot ramdisk holds all of it.
+pub struct StoredFile {
+    node: u64,
+    start: u64,
+    len: usize,
+    /// The file's bytes in frames of their own: its page cache, which is also what a
+    /// program that maps the file (a library) maps, copy-on-write, with no second copy.
+    data: spin::Once<Option<Arc<crate::mm::SharedFrame>>>,
+}
+
+/// Bytes of root file system files read from the store so far, and how many files.
+pub static STORED_READ: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+impl StoredFile {
+    pub fn new(node: u64, start: u64, len: usize) -> Self {
+        Self { node, start, len, data: spin::Once::new() }
+    }
+
+    fn load(&self) -> Option<Arc<crate::mm::SharedFrame>> {
+        let image = crate::mm::SharedFrame::new(self.len as u64).ok()?;
+        let frame = image.frame_cap();
+        let store = prism_store::Store(crate::remote::STORE);
+        let mut done = 0;
+        while done < self.len {
+            let want = (self.len - done).min(32 << 20);
+            match store.read_frame(prism_abi::store::NODE | self.node, self.start + done as u64, want, frame, done) {
+                Ok(n) if n > 0 && n <= want => done += n,
+                r => {
+                    prism_rt::dprintln!("linuxd: root file system node #{} at {}: {:?}; the file reads as empty", self.node, self.start + done as u64, r.map_err(|e| e.msg));
+                    return None;
+                }
+            }
+        }
+        STORED_READ[0].fetch_add(self.len as u64, core::sync::atomic::Ordering::Relaxed);
+        STORED_READ[1].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        Some(Arc::new(image))
+    }
+
+    /// The file's frames (read from the store the first time).
+    pub fn image(&self) -> Option<Arc<crate::mm::SharedFrame>> {
+        self.data.call_once(|| if self.len == 0 { None } else { self.load() }).clone()
+    }
+
+    pub fn loaded(&self) -> bool {
+        self.data.is_completed()
+    }
+
+    fn bytes(&self) -> &[u8] {
+        match self.data.call_once(|| if self.len == 0 { None } else { self.load() }) {
+            Some(f) => &f.as_slice()[..self.len],
+            None => &[],
+        }
+    }
+}
+
 #[derive(Clone)]
 pub enum Bytes {
     Owned(Vec<u8>),
     Archive { archive: Arc<ArchiveBytes>, start: usize, len: usize },
+    Stored(Arc<StoredFile>),
 }
 
 impl Bytes {
@@ -66,12 +125,20 @@ impl Bytes {
     pub fn as_slice(&self) -> &[u8] { self }
 
     fn owned(&mut self) -> &mut Vec<u8> {
-        if matches!(self, Self::Archive { .. }) { *self = Self::Owned(self.to_vec()); }
-        match self { Self::Owned(data) => data, Self::Archive { .. } => unreachable!() }
+        if !matches!(self, Self::Owned(_)) { *self = Self::Owned(self.to_vec()); }
+        match self { Self::Owned(data) => data, _ => unreachable!() }
+    }
+
+    /// The length, without reading a stored file.
+    pub fn size(&self) -> usize {
+        match self {
+            Self::Stored(f) => f.len,
+            other => other.len(),
+        }
     }
 
     pub fn resize(&mut self, len: usize, byte: u8) {
-        if matches!(self, Self::Archive { .. }) {
+        if !matches!(self, Self::Owned(_)) {
             let mut data = self[..len.min(self.len())].to_vec();
             data.resize(len, byte);
             *self = Self::Owned(data);
@@ -91,6 +158,7 @@ impl Deref for Bytes {
         match self {
             Self::Owned(data) => data,
             Self::Archive { archive, start, len } => &archive[*start..*start + *len],
+            Self::Stored(f) => f.bytes(),
         }
     }
 }

@@ -53,6 +53,85 @@ pub const ROOT: usize = 0;
 
 struct RootfsFile { path: String, mode: u32, data: Arc<Bytes> }
 type RootfsCache = Option<([u8; 32], Vec<RootfsFile>)>;
+/// Root file systems in the store, by (node, size): their files, read when first used.
+static STORED_ROOTFS: spin::Mutex<Vec<((u64, u64), Vec<RootfsFile>)>> = spin::Mutex::new(Vec::new());
+
+/// The regular files of the ustar archive in store node `node` (`len` bytes): (path, mode,
+/// where its data starts, its size). Only the headers are read, a window at a time.
+fn stored_tar_index(node: u64, len: u64) -> Result<Vec<(String, u32, u64, usize)>, String> {
+    const WINDOW: usize = 1 << 20;
+    let store = prism_store::Store(crate::remote::STORE);
+    let (frame, va) = prism_rt::mem::alloc_mapped((WINDOW / 4096) as u64).map_err(|e| alloc::format!("window: {e:?}"))?;
+    // SAFETY: WINDOW bytes are mapped read-write at va until the unmap below.
+    let window = unsafe { core::slice::from_raw_parts(va as *const u8, WINDOW) };
+    let mut at_window: Option<(u64, usize)> = None;
+    let mut read = |off: u64, want: usize| -> Result<Vec<u8>, String> {
+        let fits = at_window.is_some_and(|(s, n)| off >= s && off + want as u64 <= s + n as u64);
+        if !fits {
+            let n = WINDOW.min((len - off.min(len)) as usize);
+            let got = store.read_frame(prism_abi::store::NODE | node, off, n, frame, 0).map_err(|e| e.msg)?;
+            at_window = Some((off, got));
+            if got < want.min(n) {
+                return Err(alloc::format!("short read at {off}"));
+            }
+        }
+        let (s, _) = at_window.unwrap();
+        Ok(window[(off - s) as usize..(off - s) as usize + want].to_vec())
+    };
+    let octal = |f: &[u8]| -> Option<u64> {
+        let mut v = 0u64;
+        for &b in f {
+            match b {
+                b'0'..=b'7' => v = v.checked_mul(8)?.checked_add((b - b'0') as u64)?,
+                b' ' | 0 if v != 0 => break,
+                b' ' | 0 => {}
+                _ => return None,
+            }
+        }
+        Some(v)
+    };
+    let mut out = Vec::new();
+    let (mut off, mut long): (u64, Option<String>) = (0, None);
+    let result = loop {
+        if off + 512 > len {
+            break Ok(());
+        }
+        let hdr = match read(off, 512) {
+            Ok(h) => h,
+            Err(e) => break Err(e),
+        };
+        if hdr.iter().all(|&b| b == 0) {
+            break Ok(());
+        }
+        let Some(size) = octal(&hdr[124..136]) else { break Err(alloc::format!("bad size at {off}")) };
+        let data = off + 512;
+        if data + size > len {
+            break Err(alloc::format!("entry at {off} runs past the end"));
+        }
+        off = data + size.div_ceil(512) * 512;
+        let kind = hdr[156];
+        if kind == b'L' {
+            if size == 0 || size > 4096 {
+                break Err(alloc::format!("bad long name at {data}"));
+            }
+            match read(data, size as usize) {
+                Ok(n) => long = Some(String::from_utf8_lossy(&n[..n.len() - 1]).into_owned()),
+                Err(e) => break Err(e),
+            }
+            continue;
+        }
+        let name = long.take().unwrap_or_else(|| {
+            let end = hdr[..100].iter().position(|&b| b == 0).unwrap_or(100);
+            String::from_utf8_lossy(&hdr[..end]).into_owned()
+        });
+        if kind == b'0' || kind == 0 {
+            out.push((name, octal(&hdr[100..108]).unwrap_or(0) as u32, data, size as usize));
+        }
+    };
+    let _ = prism_rt::mem::unmap_from(0, va, (WINDOW / 4096) as u64);
+    let _ = prism_rt::cap::delete(frame);
+    result.map(|_| out)
+}
 static ROOTFS_CACHE: spin::Mutex<RootfsCache> = spin::Mutex::new(None);
 
 /// Program images and libraries as frames, one copy per content for all of linuxd
@@ -129,12 +208,19 @@ impl Vfs {
 }
 
 pub fn is_cached(data: &Arc<Bytes>) -> bool {
+    if let Bytes::Stored(f) = &**data {
+        return f.loaded();
+    }
     IMAGES.lock().iter().any(|(d, _)| Arc::ptr_eq(d, data))
 }
 
 /// Fill the frames of `data` (no lock of a task held): the cache's entry for it, made now
 /// or by another filler meanwhile.
 pub fn fill_image(data: Arc<Bytes>) -> Result<Arc<crate::mm::SharedFrame>, i64> {
+    // A file of a stored root file system: its own frames are the image.
+    if let Bytes::Stored(f) = &*data {
+        return f.image().ok_or(EIO);
+    }
     if let Some(f) = cached_image(&data) { return Ok(f); }
     let len = data.len() as u64;
     let frame = match crate::mm::SharedFrame::new(len) {
@@ -189,7 +275,10 @@ impl Node {
     /// The file's bytes as frames to map (an executable's segments, a library ld.so maps):
     /// one copy per content for every process of every program (`IMAGES`).
     pub fn read_mapping(&mut self) -> Result<Arc<crate::mm::SharedFrame>, i64> {
-        if self.data.is_empty() { return Err(EINVAL); }
+        if self.data.size() == 0 { return Err(EINVAL); }
+        if let Bytes::Stored(f) = &*self.data {
+            return f.image().ok_or(EIO);
+        }
         if let Some(frame) = cached_image(&self.data) { return Ok(frame); }
         let len = self.data.len() as u64;
         let frame = match crate::mm::SharedFrame::new(len) {
@@ -348,6 +437,31 @@ impl Vfs {
         let files = &cache.as_ref().unwrap().1;
         for file in files { self.put_shared(&file.path, file.data.clone(), file.mode); }
         files.len()
+    }
+
+    /// Seed from the ustar archive in store node `node`: its index is read now, each file
+    /// when a program first uses it.
+    pub fn load_stored_tar(&mut self, node: u64, len: u64) -> Result<usize, String> {
+        let mut all = STORED_ROOTFS.lock();
+        if !all.iter().any(|(k, _)| *k == (node, len)) {
+            let files = stored_tar_index(node, len)?
+                .into_iter()
+                .filter_map(|(name, mode, start, size)| {
+                    let name = name.trim_start_matches("./").trim_start_matches('/');
+                    (!name.is_empty() && !name.ends_with('/')).then(|| RootfsFile {
+                        path: alloc::format!("/{name}"),
+                        mode: mode & 0o777,
+                        data: Arc::new(Bytes::Stored(Arc::new(crate::bytes::StoredFile::new(node, start, size)))),
+                    })
+                })
+                .collect();
+            // A root file system no program uses any more is not kept (a package update).
+            all.retain(|(k, _)| k.0 != node);
+            all.push(((node, len), files));
+        }
+        let files = &all.iter().find(|(k, _)| *k == (node, len)).unwrap().1;
+        for file in files { self.put_shared(&file.path, file.data.clone(), file.mode); }
+        Ok(files.len())
     }
 
     pub(crate) fn put_file(&mut self, path: &str, data: &[u8]) {
