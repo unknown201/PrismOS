@@ -384,6 +384,14 @@ pub struct Phases {
     pub cleaned_bytes: u64,
     /// Bytes materialized ahead of commits (`materialize_ahead`).
     pub ahead_bytes: u64,
+    /// Where materialize's time goes (all within `materialize_us` when a commit does it):
+    /// content-defined cuts, BLAKE3 of chunks, sealing new chunks, reading stored chunks
+    /// back (cache misses, device and decryption), and tree lookups and updates of chunks.
+    pub cut_us: u64,
+    pub hash_us: u64,
+    pub seal_us: u64,
+    pub reread_us: u64,
+    pub chunk_tree_us: u64,
 }
 
 fn no_clock() -> u64 {
@@ -1123,15 +1131,21 @@ impl Pool {
 
     /// Stores a chunk (or takes another reference to an identical one); returns its number.
     fn put_chunk(&mut self, raw: &[u8]) -> Result<u64> {
+        let t0 = (self.clock)();
         let digest = *blake3::hash(raw).as_bytes();
+        let t1 = (self.clock)();
+        self.phases.hash_us += t1 - t0;
         if let Some(v) = self.tree.get(&ks(keys::CHUNKDIGEST, &digest))? {
             let c = get_u64(&v, 0);
             let mut r = self.get_chunk(c)?;
             r.refs += 1;
             self.flow.chunk_dup += raw.len() as u64;
             self.tree.put(&k1(keys::CHUNK, c), &r.encode())?;
+            self.phases.chunk_tree_us += (self.clock)() - t1;
             return Ok(c);
         }
+        let t2 = (self.clock)();
+        self.phases.chunk_tree_us += t2 - t1;
         let (stored, hid, flags) = match &self.key {
             Some(k) => {
                 let mut b = raw.to_vec();
@@ -1140,6 +1154,8 @@ impl Pool {
             }
             None => (raw.to_vec(), digest, 0),
         };
+        let t3 = (self.clock)();
+        self.phases.seal_us += t3 - t2;
         let blocks = chunk_blocks(stored.len());
         let at = self.reserve(blocks)?;
         self.flow.chunk_new += raw.len() as u64;
@@ -1202,8 +1218,12 @@ impl Pool {
             self.flow.cache_hits += 1;
             return Ok(b);
         }
+        let t = (self.clock)();
         let r = self.get_chunk(c)?;
         let b = Rc::new(self.chunk_content(&r)?);
+        if self.reader == 1 {
+            self.phases.reread_us += (self.clock)() - t;
+        }
         self.flow.miss_bytes[self.reader] += b.len() as u64;
         self.cache_insert(c, b.clone());
         Ok(b)
@@ -1637,7 +1657,9 @@ impl Pool {
                     buf.extend_from_slice(&more);
                 }
                 let eof = buf_at + buf.len() as u64 >= size;
+                let t = (self.clock)();
                 let len = cdc::cut(profile, &buf, eof).ok_or(Error::Corrupt("chunker"))?;
+                self.phases.cut_us += (self.clock)() - t;
                 let c = self.put_chunk(&buf[..len])?;
                 list.push((c, len as u32));
                 buf.drain(..len);
