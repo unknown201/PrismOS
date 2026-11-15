@@ -50,10 +50,12 @@ STRESS_CASES = [
     ('loopsend', 20, {}),
     # nginx's thread-pool completions: a write to an already readable eventfd under EPOLLET.
     ('notify', 10, {}),
+    # A server's download to the host (nginx sending a recording): MiB/s, a figure.
+    ('sendrate', 30, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
-LOCALHOST_CASES = {'loopsend'}
+LOCALHOST_CASES = {'loopsend', 'sendrate'}
 # Known failures: reported with their figures, not fatal to the sequence (they hid every case
 # after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
 # weakness (docs/proposals/2026-11-13-linuxd-waiting-core.md), queued behind the I/O work.
@@ -382,6 +384,28 @@ def main():
                     time.sleep(30)
                     share_server.start('127.0.0.1', 14450)
                     print('share-media: server started again', flush=True)
+                if '/stress.py sendrate' in command:
+                    # Drain the guest's download through the port forward (loopback-check-a
+                    # has a forwarded address, 10.0.2.16 or .17, port 5000).
+                    until(b'python-probe: sendrate listening', 120)
+
+                    def drain():
+                        # Its address is 10.0.2.16 or .17 (whichever lease it got).
+                        for i in range(100):
+                            try:
+                                # QEMU accepts on the host side whether or not the guest
+                                # does: a connection that brings nothing was the other one.
+                                with socket.create_connection(('127.0.0.1', (15000, 16000)[i % 2] + PORTS), 2) as c:
+                                    c.settimeout(120)
+                                    got = 0
+                                    while chunk := c.recv(1 << 20):
+                                        got += len(chunk)
+                                if got:
+                                    return
+                                time.sleep(0.3)
+                            except OSError:
+                                time.sleep(0.3)
+                    threading.Thread(target=drain, daemon=True).start()
                 # The external stream takes about 3 s per MiB under QEMU.
                 data = until(expect, 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
