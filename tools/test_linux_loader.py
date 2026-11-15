@@ -287,6 +287,9 @@ def main():
                 # (loopback-check-a: `run` takes the arguments for this run).
                 cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
+                # procd starts a workload again when it ends: stop it before the next case.
+                for i in [i for i, (c, _) in enumerate(cases) if c.startswith('run loopback-check-a')][::-1]:
+                    cases.insert(i + 1, ('stop loopback-check-a', b'loopback-check-a: stopping'))
                 cases += [(f'run stress-linux {case} {seconds}', f'stress-linux: {case} OK'.encode())
                           for case, seconds in STRESS_C_CASES if not chosen or case in chosen]
             elif options.python:
