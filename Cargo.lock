@@ -626,6 +626,7 @@ name = "gpud"
 version = "0.1.0"
 dependencies = [
  "prism-abi",
+ "prism-h264",
  "prism-rt",
  "prism-store",
  "prism-tar",

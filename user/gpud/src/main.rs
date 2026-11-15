@@ -453,6 +453,40 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     }
                 }
             }
+            gpu::NVDEC_DECODE => {
+                ensure_channel(&mut g);
+                let (len, set_object) = (msg.word(0) as usize, msg.word(1) == 1);
+                let caps: alloc::vec::Vec<CapSlot> = msg.caps().to_vec();
+                let result = match (g.gsp.as_mut(), g.rm.as_mut(), caps.as_slice()) {
+                    (Some(gsp), Some(rm), &[stream, picture]) => (|| {
+                        let (_, in_pages) = mem::frame_info(stream).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+                        let (_, out_pages) = mem::frame_info(picture).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+                        if len == 0 || len > in_pages as usize * 4096 {
+                            return Err(String::from("the stream does not fit its frame"));
+                        }
+                        let in_va = mem::map_frame(stream, in_pages, Rights::READ).map_err(|e| alloc::format!("map stream: {e:?}"))?;
+                        let out_va = mem::map_frame(picture, out_pages, Rights::RW).map_err(|e| alloc::format!("map picture: {e:?}"))?;
+                        // SAFETY: both frames stay mapped at these addresses until the unmaps below.
+                        let (input, output) = unsafe { (core::slice::from_raw_parts(in_va as *const u8, len), core::slice::from_raw_parts_mut(out_va as *mut u8, out_pages as usize * 4096)) };
+                        let r = rm.nvdec_intra(gsp, input, output, set_object);
+                        let _ = mem::unmap_from(0, in_va, in_pages);
+                        let _ = mem::unmap_from(0, out_va, out_pages);
+                        r
+                    })(),
+                    (Some(_), Some(_), _) => Err(String::from("expected a stream frame and a picture frame")),
+                    _ => Err(String::from("no compute channel (see gpu chan)")),
+                };
+                for c in caps {
+                    let _ = cap::delete(c);
+                }
+                match result {
+                    Ok((w, h, report)) => ipc::Message::new(0).word(w as u64).word(h as u64).bytes(&report.as_bytes()[..report.len().min(gpu::MAX_BYTES)]),
+                    Err(e) => {
+                        dprintln!("gpud: NVDEC decode: {e}");
+                        ipc::Message::new(1).bytes(&e.as_bytes()[..e.len().min(gpu::MAX_BYTES)])
+                    }
+                }
+            }
             gpu::NVDEC => {
                 ensure_channel(&mut g);
                 if msg.word(0) == 0 {

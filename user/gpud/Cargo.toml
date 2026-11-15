@@ -17,4 +17,5 @@ prism-abi.workspace = true
 prism-store.workspace = true
 prism-virtio.workspace = true
 prism-tar.workspace = true
+prism-h264.workspace = true
 spin.workspace = true

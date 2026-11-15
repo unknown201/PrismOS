@@ -2,6 +2,7 @@
 //!
 //!   detect check <url|model-name> [<reference url>] [<runs>]
 //!   detect profile <url|model-name> [<reference url>]
+//!   detect decode <h264 url> [<nv12 reference url>] [setobject]
 //!
 //! Loads an ONNX model (from the store, or over HTTP, stored on the way as `llm` does),
 //! plans it, runs it on a fixed input and reports the time per inference. With a reference
@@ -27,7 +28,7 @@ use prism_rt::sys;
 
 prism_rt::entry!(main);
 
-const USAGE: &str = "usage: detect check <url|model-name> [<reference url>] [<runs>]\r\n       detect profile <url|model-name> [<reference url>]\r\n";
+const USAGE: &str = "usage: detect check <url|model-name> [<reference url>] [<runs>]\r\n       detect profile <url|model-name> [<reference url>]\r\n       detect decode <h264 url> [<nv12 reference url>] [setobject]\r\n";
 /// Largest relative error against the reference that passes (the kernels sum in a
 /// different order than the reference does).
 const TOLERANCE: f32 = 2e-3;
@@ -166,6 +167,50 @@ fn profile(con: &Console, model: &str, reference: Option<&str>) -> Result<(), St
     Ok(())
 }
 
+/// GPU video decode, step 2 (docs/frigate-gpu.md): the first picture of an H.264 stream
+/// decoded by the card's video decoder, compared with the same picture as FFmpeg decodes
+/// it (`ffmpeg -i clip.h264 -frames:v 1 -pix_fmt nv12 -f rawvideo clip.nv12`).
+fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_object: bool) -> Result<(), String> {
+    use prism_abi::{gpu, slots};
+    use prism_rt::ipc;
+    let stream = fetch(stream_url)?;
+    let want = match reference_url {
+        Some(url) => Some(fetch(url)?),
+        None => None,
+    };
+    let input = Gpu::frame(stream.len() as u64)?;
+    input.bytes()[..stream.len()].copy_from_slice(&stream);
+    // Room for a 1920x1088 picture when there is no reference to size it by.
+    let output = Gpu::frame(want.as_ref().map_or(1920 * 1088 * 3 / 2, |w| w.len()) as u64)?;
+    let r = ipc::Message::new(gpu::NVDEC_DECODE).word(stream.len() as u64).word(set_object as u64).cap(input.cap).cap(output.cap).call(slots::ARG7).map_err(|e| alloc::format!("gpud: {e:?}"))?;
+    let mut text = [0u8; 400];
+    if r.label() != 0 {
+        let n = r.bytes_at(0, &mut text);
+        return Err(String::from(core::str::from_utf8(&text[..n]).unwrap_or("?")));
+    }
+    let (width, height) = (r.word(0) as usize, r.word(1) as usize);
+    let n = r.bytes_at(2, &mut text);
+    cprint!(con, "{}\r\n", core::str::from_utf8(&text[..n]).unwrap_or("?"));
+    let picture = &output.bytes()[..width * height * 3 / 2];
+    let luma: u64 = picture[..width * height].iter().map(|&b| b as u64).sum();
+    cprint!(con, "picture {width}x{height}: mean luma {}\r\n", luma / (width * height) as u64);
+    let Some(want) = want else { return Ok(()) };
+    if want.len() != picture.len() {
+        return Err(alloc::format!("the reference is {} bytes, the picture {}", want.len(), picture.len()));
+    }
+    let (mut different, mut worst) = (0usize, 0u8);
+    for (a, b) in picture.iter().zip(&want) {
+        let d = a.abs_diff(*b);
+        different += (d != 0) as usize;
+        worst = worst.max(d);
+    }
+    cprint!(con, "against FFmpeg's picture: {different} of {} samples differ, largest difference {worst}: {}\r\n", want.len(), if different == 0 { "IDENTICAL" } else { "DIFFERENT" });
+    if different != 0 {
+        return Err(String::from("the decoded picture differs from the reference"));
+    }
+    Ok(())
+}
+
 fn main(_arg: u64) {
     let con = Console::new();
     let args = prism_commands::args();
@@ -176,6 +221,7 @@ fn main(_arg: u64) {
             check(&con, model, rest.iter().copied().find(|s| s.parse::<u32>().is_err()), runs)
         }
         ["profile", model, rest @ ..] if rest.len() <= 1 => profile(&con, model, rest.first().copied()),
+        ["decode", stream, rest @ ..] if rest.len() <= 2 => decode(&con, stream, rest.iter().copied().find(|a| *a != "setobject"), rest.contains(&"setobject")),
         _ => {
             con.write(USAGE);
             Ok(())

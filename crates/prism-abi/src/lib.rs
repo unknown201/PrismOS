@@ -1238,6 +1238,12 @@ pub mod gpu {
     /// A channel on the video decoder engine with its decoder object (the first step of GPU
     /// video decode; nothing is decoded). Same paging as BIOS: the text is the report.
     pub const NVDEC: u64 = 16;
+    /// Decode the first picture (an intra picture) of an H.264 Annex B stream on the video
+    /// decoder. Request: data[0] = stream bytes, data[1] = 1 to bind the class with
+    /// SET_OBJECT first; cap[0] = a Frame holding the stream, cap[1] = a Frame for the
+    /// picture (NV12 at the coded size). Reply label 0: data[0] = width, data[1] = height,
+    /// bytes from data[2] = the report. Label 1: bytes = error.
+    pub const NVDEC_DECODE: u64 = 17;
     pub const LAUNCH_ENTRY: usize = 128;
     /// Flags in the high bits of an entry's parameter count. NO_WAIT: the next launch may
     /// start before this one has finished (the client says they do not depend on each
