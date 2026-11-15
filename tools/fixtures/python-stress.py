@@ -17,6 +17,8 @@ wake-up path loaded, as Frigate's processes did on piper.
 sockpipe   A socket reader that hands what it reads to a pipe (FFmpeg reading a camera
            and writing frames): a slow consumer of the pipe, then a fast one, must never
            leave the socket unread for 0.5 s once the pipe has room again.
+notify     nginx's thread-pool completion (Frigate's /vod/ playback): a thread writes an
+           eventfd nobody reads, the loop in epoll_wait under EPOLLET must wake every time.
 epollchurn Threads in epoll_wait over many socket pairs and eventfds, woken one descriptor
            at a time while items are added and removed (Frigate's ZeroMQ and asyncio).
 sigparked  A signal to a main thread parked in read, poll or a full pipe's write must run
@@ -1176,7 +1178,40 @@ def loopsend(seconds):
     return not slow, f'{n} responses; {figures}; slow: {slow[:4]}'
 
 
-CASES = {'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def notify(seconds):
+    """nginx's thread pool (`aio threads`, Frigate's /vod/ playback): a worker thread
+    finishes a task, writes the notify eventfd, and the event loop, waiting in epoll_wait
+    under EPOLLET, must wake for every write. nginx never reads that eventfd
+    (ngx_epoll_notify_handler), so it stays readable: each write is an edge on Linux.
+    Under linuxd only the first one was (VM 136: one segment per worker played, then
+    every /vod/ request hung)."""
+    import select, threading
+    fd = os.eventfd(0, os.EFD_NONBLOCK)
+    ep = select.epoll()
+    ep.register(fd, select.EPOLLIN | select.EPOLLET)
+    done = threading.Event()
+    late, n, missed = [], 0, 0
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        t0 = time.monotonic()
+        threading.Thread(target=lambda: (time.sleep(0.002), os.eventfd_write(fd, 1)), daemon=True).start()
+        events = ep.poll(2)
+        took = time.monotonic() - t0
+        n += 1
+        if not events:
+            missed += 1
+            if missed >= 3:
+                break
+        elif took > 1:
+            late.append(round(took, 2))
+    ep.close()
+    os.close(fd)
+    # A missed wake-up is the bug (a 2 s wait with no event); a late one (a thread start
+    # on a busy emulated CPU) is reported.
+    return missed == 0, f'{n} tasks; missed {missed}; later than 1 s {late[:6]}'
+
+
+CASES = {'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

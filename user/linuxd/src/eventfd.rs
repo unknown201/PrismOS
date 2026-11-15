@@ -23,6 +23,11 @@ struct Counter {
     refs: u32,
     /// Tasks parked on (or polling) it.
     waiters: crate::wake::Waiters,
+    /// Successful writes so far. On Linux every write is a fresh EPOLLET edge, even
+    /// on a counter that is already readable: nginx's thread pool signals each finished
+    /// task by writing its notify eventfd and never reads it (ngx_epoll_notify), so an
+    /// edge made only from a readiness change reported the first task and no other.
+    writes: u64,
 }
 
 static COUNTERS: Mutex<Vec<Option<Counter>>> = Mutex::new(Vec::new());
@@ -30,7 +35,7 @@ static COUNTERS: Mutex<Vec<Option<Counter>>> = Mutex::new(Vec::new());
 /// A new counter holding `initial`, with one reference.
 pub fn create(initial: u64, semaphore: bool) -> usize {
     let mut c = COUNTERS.lock();
-    let counter = Counter { value: initial.min(MAX), semaphore, refs: 1, waiters: crate::wake::Waiters::new() };
+    let counter = Counter { value: initial.min(MAX), semaphore, refs: 1, waiters: crate::wake::Waiters::new(), writes: 0 };
     match c.iter().position(|x| x.is_none()) {
         Some(i) => {
             c[i] = Some(counter);
@@ -91,6 +96,7 @@ pub fn write(i: usize, add: u64) -> Result<bool, i64> {
         return Ok(false);
     }
     c.value += add;
+    c.writes = c.writes.wrapping_add(1);
     let w = c.waiters.wake();
     drop(cs);
     crate::wake::kick_tasks_key(w, crate::wake::key_eventfd(i));
@@ -108,6 +114,11 @@ pub fn ready(i: usize) -> u32 {
     let Some(Some(c)) = cs.get_mut(i) else { return 0 };
     c.waiters.register();
     (if c.value > 0 { EPOLLIN } else { 0 }) | (if c.value < MAX { EPOLLOUT } else { 0 })
+}
+
+/// How many writes counter `i` has taken (each one an EPOLLET edge).
+pub fn writes(i: usize) -> u64 {
+    COUNTERS.lock().get(i).and_then(|c| c.as_ref()).map_or(0, |c| c.writes)
 }
 
 /// The counter's value (a program moving to another node takes it along).
