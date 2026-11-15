@@ -17,7 +17,7 @@ extern crate alloc;
 use alloc::boxed::Box;
 use alloc::string::String;
 
-use prism_abi::{CapSlot, Rights, detect, slots};
+use prism_abi::{CapSlot, Rights, detect, gpu, slots};
 use prism_commands::detect::Detector;
 use prism_commands::llm::model::store;
 use prism_detect::plan::{Input, Options};
@@ -102,13 +102,51 @@ fn run(d: &mut Detector, frame: CapSlot) -> Result<u64, (u64, &'static str)> {
     })
 }
 
+/// A decode request handed on to gpud (which checks it), its reply handed back: the
+/// caller has no endpoint of gpud's, and this is all of gpud it reaches.
+fn decode(msg: &ipc::Reply, frame: Option<CapSlot>) -> ipc::Message<'static> {
+    // The request is read before the next message is made: both are in this thread's buffer.
+    let (asked, words): (u64, [u64; 6]) = (msg.label(), core::array::from_fn(|i| msg.word(i)));
+    let label = match asked {
+        detect::DECODE_OPEN => gpu::NVDEC_OPEN,
+        detect::DECODE => gpu::NVDEC_PICTURE,
+        _ => gpu::NVDEC_CLOSE,
+    };
+    let mut request = words.iter().fold(ipc::Message::new(label), |m, w| m.word(*w));
+    if let (detect::DECODE, Some(frame)) = (asked, frame) {
+        request = request.cap(frame);
+    }
+    let Ok(reply) = request.call(slots::ARG7) else { return ipc::Message::new(ENODEV).bytes(b"no GPU service") };
+    if reply.label() != 0 {
+        let mut text = [0u8; detect::MAX_BYTES];
+        let n = reply.bytes_at(0, &mut text);
+        return ipc::Message::new(EIO).bytes(&text[..n]);
+    }
+    let words: [u64; 7] = core::array::from_fn(|i| reply.word(i));
+    words.iter().fold(ipc::Message::new(0), |m, w| m.word(*w))
+}
+
 fn main(_arg: u64) {
     let ep = slots::ARG0;
     let mut state = State::Unloaded;
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let frame = msg.caps().first().copied();
-        let reply = match (msg.label(), ready(&mut state)) {
+        let reply = if matches!(msg.label(), detect::DECODE_OPEN | detect::DECODE | detect::DECODE_CLOSE) {
+            decode(&msg, frame)
+        } else {
+            serve(&msg, frame, &mut state)
+        };
+        msg = reply.reply_recv(ep).expect("reply_recv");
+        if let Some(f) = frame {
+            let _ = cap::delete(f);
+        }
+    }
+}
+
+fn serve(msg: &ipc::Reply, frame: Option<CapSlot>, state: &mut State) -> ipc::Message<'static> {
+    {
+        match (msg.label(), ready(state)) {
             (detect::INFO | detect::DETECT, Err(why)) => ipc::Message::new(ENODEV).bytes(&why.as_bytes()[..why.len().min(detect::MAX_BYTES)]),
             (detect::INFO, Ok(d)) => {
                 let mut m = ipc::Message::new(0).word(detect::VERSION).word(d.input_len() as u64).word(output_at(d) as u64).word(d.output().len() as u64);
@@ -126,10 +164,6 @@ fn main(_arg: u64) {
                 Err((errno, why)) => ipc::Message::new(errno).bytes(why.as_bytes()),
             },
             _ => ipc::Message::new(EINVAL).bytes(b"unknown request"),
-        };
-        msg = reply.reply_recv(ep).expect("reply_recv");
-        if let Some(f) = frame {
-            let _ = cap::delete(f);
         }
     }
 }

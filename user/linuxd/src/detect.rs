@@ -30,9 +30,34 @@ impl Drop for Shared {
     }
 }
 
+/// A stream the process decodes on the card: the frame its units go in and its pictures
+/// come back in (the picture from `picture_at`).
+struct Decode {
+    session: u64,
+    frame: CapSlot,
+    address: u64,
+    pages: u64,
+    picture_at: usize,
+}
+impl Drop for Decode {
+    fn drop(&mut self) {
+        let _ = mem::unmap_from(0, self.address, self.pages);
+        let _ = cap::delete(self.frame);
+    }
+}
+
 pub struct Access {
     permit: Arc<Permit>,
     shared: Option<Shared>,
+    decodes: alloc::vec::Vec<Decode>,
+}
+impl Drop for Access {
+    fn drop(&mut self) {
+        // A process that ends leaves no session behind on the card.
+        for d in &self.decodes {
+            let _ = ipc::Message::new(p::DECODE_CLOSE).word(d.session).call(self.permit.0);
+        }
+    }
 }
 
 fn call(endpoint: CapSlot, message: ipc::Message<'static>) -> Result<ipc::Reply, i64> {
@@ -47,12 +72,13 @@ fn call(endpoint: CapSlot, message: ipc::Message<'static>) -> Result<ipc::Reply,
 impl Access {
     /// Takes ownership of procd's transferred endpoint. It is never mapped into a guest.
     pub fn authorized(endpoint: CapSlot) -> Self {
-        Self { permit: Arc::new(Permit(endpoint)), shared: None }
+        Self { permit: Arc::new(Permit(endpoint)), shared: None, decodes: alloc::vec::Vec::new() }
     }
 
-    /// A child may detect too; its frames travel in a frame of its own.
+    /// A child may detect too; its frames travel in a frame of its own, and the streams
+    /// its parent decodes stay the parent's.
     pub fn fork(&self) -> Self {
-        Self { permit: self.permit.clone(), shared: None }
+        Self { permit: self.permit.clone(), shared: None, decodes: alloc::vec::Vec::new() }
     }
 }
 
@@ -101,6 +127,58 @@ pub fn syscall(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
             let reply = call(access.permit.0, ipc::Message::new(p::DETECT).cap(s.frame))?;
             t.mm.output_slice(output, output_len)?.copy_from_slice(&bytes[s.output_at..]);
             Ok(reply.word(0).min(i64::MAX as u64) as i64)
+        }
+        api::DECODE_OPEN => {
+            if access.decodes.len() >= api::DECODE_MAX_SESSIONS {
+                return Err(EMFILE);
+            }
+            let session = call(access.permit.0, ipc::Message::new(p::DECODE_OPEN))?.word(0);
+            if session == 0 || session > i64::MAX as u64 {
+                return Err(EIO);
+            }
+            // The frame comes with the first unit, which says how large it has to be.
+            access.decodes.push(Decode { session, frame: 0, address: 0, pages: 0, picture_at: 0 });
+            Ok(session as i64)
+        }
+        api::DECODE => {
+            let (session, unit, unit_len, picture, size) = (a[1], a[2], a[3] as usize, a[4], a[5]);
+            let (width, height) = ((size >> 16) as usize & 0xFFFF, size as usize & 0xFFFF);
+            let wanted = picture != 0;
+            if unit_len == 0 || unit_len > api::DECODE_MAX_UNIT || (wanted && (width == 0 || height == 0 || width % 2 != 0 || height % 2 != 0)) {
+                return Err(EINVAL);
+            }
+            let picture_len = if wanted { width * height * 3 / 2 } else { 0 };
+            let d = access.decodes.iter_mut().find(|d| d.session == session).ok_or(EBADF)?;
+            if d.pages == 0 || unit_len > d.picture_at || d.picture_at + picture_len > d.pages as usize * 4096 {
+                // Room for units twice this one's size (key pictures are the large ones).
+                let picture_at = (unit_len * 2).clamp(512 << 10, api::DECODE_MAX_UNIT).div_ceil(4096) * 4096;
+                let pages = ((picture_at + picture_len.max(1)) as u64).div_ceil(4096);
+                let (frame, address) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+                *d = Decode { session, frame, address, pages, picture_at };
+            }
+            if wanted {
+                t.mm.output_slice(picture, picture_len as u64)?;
+            }
+            // SAFETY: the frame is mapped writable at `address` for the life of the
+            // `Decode`, and both ranges were checked against its size above.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(d.address as *mut u8, d.pages as usize * 4096) };
+            bytes[..unit_len].copy_from_slice(t.mm.slice(unit, unit_len as u64)?);
+            let request = ipc::Message::new(p::DECODE).word(session).word(unit_len as u64).word(d.picture_at as u64).word(width as u64).word(height as u64).word(wanted as u64).cap(d.frame);
+            let reply = call(access.permit.0, request)?;
+            if reply.word(0) == 0 {
+                return Ok(0);
+            }
+            if !wanted || (reply.word(4) as usize, reply.word(5) as usize) != (width, height) {
+                return Ok(1);
+            }
+            t.mm.output_slice(picture, picture_len as u64)?.copy_from_slice(&bytes[d.picture_at..d.picture_at + picture_len]);
+            Ok(2)
+        }
+        api::DECODE_CLOSE => {
+            let i = access.decodes.iter().position(|d| d.session == a[1]).ok_or(EBADF)?;
+            let d = access.decodes.swap_remove(i);
+            let _ = ipc::Message::new(p::DECODE_CLOSE).word(d.session).call(access.permit.0);
+            Ok(0)
         }
         _ => Err(ENOSYS),
     }

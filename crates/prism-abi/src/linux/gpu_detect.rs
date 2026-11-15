@@ -12,3 +12,19 @@ pub const RUN: u64 = 1;
 /// output bytes (f32), the model's input shape [1, C, H, W], the output's shape (four
 /// words, zero padded).
 pub const INFO_BYTES: usize = 88;
+/// Video decode on the node's GPU for the program's own H.264 streams. DECODE_OPEN
+/// returns a session (a positive number), which belongs to the process that opened it.
+pub const DECODE_OPEN: u64 = 2;
+/// args: session; address and bytes of one access unit (Annex B: a picture's NAL units with
+/// any parameter sets before them); address for the picture, or 0 when it is not wanted
+/// (it is decoded all the same: later pictures refer to it); its width << 16 | height,
+/// both even. The picture is planar 4:2:0 (Y, U, V), width * height * 3 / 2 bytes, scaled
+/// to that size. Returns 0: no picture in the unit, or the stream has not reached an IDR
+/// picture; 1: decoded; 2: decoded and written.
+pub const DECODE: u64 = 3;
+/// args: session.
+pub const DECODE_CLOSE: u64 = 4;
+/// The largest access unit, in bytes.
+pub const DECODE_MAX_UNIT: usize = 8 << 20;
+/// Sessions a process may hold.
+pub const DECODE_MAX_SESSIONS: usize = 8;

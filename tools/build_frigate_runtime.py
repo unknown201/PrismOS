@@ -226,6 +226,26 @@ RECORDER_PATCHES = {
         # No record output from FFmpeg: an input whose only role is record starts no process.
         ('        if "record" in ffmpeg_input.roles and self.record.enabled:\n',
          '        if "record" in ffmpeg_input.roles and self.record.enabled and not os.environ.get("PRISM_RECORDER_SPOOL"):\n'),
+        # GPU video decode (docs/frigate-gpu.md): a command that writes nothing but detect
+        # frames is run by frigate/prism_decode.py, which has the card decode the stream.
+        # Active only when the launcher found the decode service (PRISM_GPU_DECODE=1).
+        ('        return [part for part in cmd if part != ""]\n',
+         '        cmd = [part for part in cmd if part != ""]\n'
+         '        if (\n'
+         '            os.environ.get("PRISM_GPU_DECODE") == "1"\n'
+         '            and "detect" in ffmpeg_input.roles\n'
+         '            and ffmpeg_output_args[-1] == "pipe:"\n'
+         '            and not any(arg.endswith(".mp4") for arg in ffmpeg_output_args)\n'
+         '        ):\n'
+         '            cmd = [\n'
+         '                __import__("sys").executable,\n'
+         '                "/opt/frigate/frigate/prism_decode.py",\n'
+         '                str(self.detect.width),\n'
+         '                str(self.detect.height),\n'
+         '                str(self.detect.fps),\n'
+         '                "--",\n'
+         '            ] + cmd\n'
+         '        return cmd\n'),
     ],
     'opt/frigate/frigate/record/maintainer.py': [
         ('logger = logging.getLogger(__name__)\n',
@@ -357,6 +377,10 @@ def write_rootfs(index, selected, seed=None):
                  ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', ROOT / 'linux/frigate/runtime/prism_nvidia.py'),
                  # The native detector: the node's GPU through detectd, ONNX on the CPU as the fallback.
                  ('opt/frigate/frigate/prism_detect.py', ROOT / 'linux/frigate/runtime/prism_detect.py'),
+                 # GPU video decode for the detect streams, and its check on a recorded stream
+                 # (`run frigate-gpu-check -B /gpu-decode.py`).
+                 ('opt/frigate/frigate/prism_decode.py', ROOT / 'linux/frigate/runtime/prism_decode.py'),
+                 ('gpu-decode.py', ROOT / 'tools/fixtures/frigate-gpu-decode.py'),
                  ('opt/frigate/frigate/detectors/plugins/prism_native.py', ROOT / 'linux/frigate/runtime/prism_native.py'),
                  ('opt/probe/qualify_gpu.py', ROOT / 'linux/frigate/qualify_gpu.py')]
         if seed is not None:

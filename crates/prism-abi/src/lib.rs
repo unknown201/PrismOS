@@ -1305,6 +1305,13 @@ pub mod detect {
     /// at its offset. The output is there when the reply arrives; data[0] = microseconds
     /// the card took.
     pub const DETECT: u64 = 2;
+    /// Video decode on the card for the caller's own H.264 streams, a session per stream
+    /// (`gpu::NVDEC_OPEN`, `NVDEC_PICTURE`, `NVDEC_CLOSE`, with the same requests and
+    /// replies, except that an error is label = errno with the reason as bytes). No model
+    /// is needed for it.
+    pub const DECODE_OPEN: u64 = 3;
+    pub const DECODE: u64 = 4;
+    pub const DECODE_CLOSE: u64 = 5;
     pub const VERSION: u64 = 1;
     pub const MAX_BYTES: usize = 200;
     /// The largest frame a client makes for one request.

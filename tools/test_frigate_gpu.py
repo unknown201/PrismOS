@@ -172,5 +172,33 @@ class NativeDetection(unittest.TestCase):
             model.run(None, {'images': np.zeros((1, 4, 6, 3), np.uint8)})
 
 
+class GpuDecodeReader(unittest.TestCase):
+    """frigate/prism_decode.py: a stream as a pipe delivers it, cut into access units."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location('prism_decode', ROOT / 'linux/frigate/runtime/prism_decode.py')
+        self.decode = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.decode)
+
+    def test_access_units_whatever_the_pieces(self):
+        # SPS, PPS, an IDR picture of two slices, SEI, two P pictures, the last of two slices.
+        # A slice's second byte has its top bit set when it starts a picture.
+        nals = [bytes.fromhex(h) for h in ('6742', '68ce', '658801', '650802', '0605', '419a03', '419a04', '411a05')]
+        three, four = bytes(2) + bytes([1]), bytes(3) + bytes([1])
+        stream = b''.join(four + n for n in nals[:3]) + b''.join(three + n for n in nals[3:])
+        want = [b''.join(three + n for n in group) for group in (nals[:4], nals[4:6], nals[6:7], nals[7:])]
+        want = [want[0], want[1], want[2] + want[3]]
+        for piece in (1, 2, 3, 5, 7, 1000):
+            cut, units = self.decode.Units(), []
+            for at in range(0, len(stream), piece):
+                units += cut.feed(stream[at:at + piece])
+            units += cut.rest()
+            self.assertEqual([bytes(u) for u in units], want, f'in pieces of {piece}')
+
+    def test_the_copy_command_keeps_the_input(self):
+        command = ['/usr/lib/ffmpeg/7.0/bin/ffmpeg', '-hide_banner', '-rtsp_transport', 'tcp', '-i', 'rtsp://camera/sub', '-r', '5', '-vf', 'fps=5,scale=640:480', '-f', 'rawvideo', '-pix_fmt', 'yuv420p', 'pipe:']
+        self.assertEqual(self.decode.copy_command(command), command[:6] + ['-an', '-c:v', 'copy', '-bsf:v', 'h264_mp4toannexb', '-f', 'h264', 'pipe:1'])
+
+
 if __name__ == '__main__':
     unittest.main()

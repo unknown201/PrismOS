@@ -412,10 +412,31 @@ def prepare_recorder(config, enabled):
     log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {RECORDER_SPOOL}')
 
 
+def prepare_gpu_decode():
+    """GPU video decode for the detect streams (frigate/prism_decode.py), where the node
+    offers it to this workload: one session is opened and closed to find out. PRISM_GPU_DECODE=0
+    in /config/prism.env keeps FFmpeg decoding; without the service nothing changes."""
+    if os.environ.get('PRISM_GPU_DECODE') == '0':
+        return
+    os.environ['PRISM_GPU_DECODE'] = '0'
+    try:
+        sys.path.insert(0, '/opt/frigate/frigate')
+        import prism_decode
+        prism_decode.Decoder(2, 2).close()
+    except Exception as error:
+        log(f'detect streams are decoded by FFmpeg: {error}')
+        return
+    finally:
+        sys.path.remove('/opt/frigate/frigate')
+    os.environ['PRISM_GPU_DECODE'] = '1'
+    log("detect streams are decoded on the node's GPU")
+
+
 def main():
     # The seed may carry /config/prism.env: it must be in place before the environment is read.
     seed_config()
     prepare_environment()
+    prepare_gpu_decode()
     config = {}
     try:
         config = frigate_config()
