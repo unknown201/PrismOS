@@ -197,19 +197,30 @@ fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_obje
     if want.len() < count * bytes {
         return Err(alloc::format!("the reference is {} bytes, {count} pictures are {}", want.len(), count * bytes));
     }
-    // Per picture: samples that differ, and the largest difference.
-    let (mut wrong, mut lines) = (0, Vec::new());
-    for (i, (got, want)) in output.bytes()[..count * bytes].chunks(bytes).zip(want.chunks(bytes)).enumerate() {
+    // Per picture: samples that differ, and the largest difference. FFmpeg's pictures are
+    // in display order; with B pictures a decoded picture is looked for among them all.
+    let (mut wrong, mut moved, mut lines) = (0, 0, Vec::new());
+    for (i, got) in output.bytes()[..count * bytes].chunks(bytes).enumerate() {
+        if got == &want[i * bytes..(i + 1) * bytes] {
+            continue;
+        }
+        if want.chunks_exact(bytes).any(|w| w == got) {
+            moved += 1;
+            continue;
+        }
         let (mut different, mut worst) = (0usize, 0u8);
-        for (a, b) in got.iter().zip(want) {
+        for (a, b) in got.iter().zip(&want[i * bytes..]) {
             let d = a.abs_diff(*b);
             different += (d != 0) as usize;
             worst = worst.max(d);
         }
-        if different != 0 {
-            wrong += 1;
+        wrong += 1;
+        if lines.len() < 8 {
             lines.push(alloc::format!("{i}: {different} differ (largest {worst})"));
         }
+    }
+    if moved != 0 {
+        cprint!(con, "{moved} pictures are FFmpeg's at another place in display order\r\n");
     }
     cprint!(con, "against FFmpeg's {count} pictures of {width}x{height}: {}\r\n", if wrong == 0 { String::from("IDENTICAL") } else { alloc::format!("{wrong} DIFFERENT; picture {}", lines.join(", ")) });
     if wrong != 0 {

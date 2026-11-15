@@ -664,8 +664,8 @@ impl Rm {
 
     /// Decode the pictures of an H.264 Annex B stream on the video decoder
     /// (docs/frigate-gpu.md, GPU video decode), in decoding order, into `out` as NV12 one
-    /// after the other (the luma rows, then the interleaved chroma rows, at the coded
-    /// size), as many as fit. Returns (width, height, pictures in `out`, report).
+    /// after the other (the luma rows, then the interleaved chroma rows, the displayed
+    /// part), as many as fit. Returns (width, height, pictures in `out`, report).
     /// `set_object` also binds the class on subchannel 0 first.
     pub fn nvdec_stream(&mut self, g: &mut Gsp, stream: &[u8], out: &mut [u8], set_object: bool) -> Result<(u32, u32, u32, String), String> {
         use prism_h264::dpb::{Dpb, SURFACES};
@@ -697,11 +697,17 @@ impl Rm {
         }
         let first = &pictures.first().ok_or("no IDR picture in the stream")?.0;
         let (width, height) = (first.width_in_mbs as usize * 16, first.frame_height_in_mbs() as usize * 16);
-        let picture_bytes = width * height * 3 / 2;
-        if out.len() < picture_bytes {
-            return Err(alloc::format!("the picture is {width}x{height}: {picture_bytes} bytes of NV12, the frame holds {}", out.len()));
+        // What is displayed of the coded picture (the crop is in luma samples, even).
+        let (shown_w, shown_h) = (first.size().0 as usize & !1, first.size().1 as usize & !1);
+        let (left, top) = (first.crop[0] as usize & !1, first.crop[2] as usize & !1);
+        if shown_w == 0 || shown_h == 0 || left + shown_w > width || top + shown_h > height {
+            return Err(String::from("the stream's cropping leaves no picture"));
         }
-        if pictures.iter().any(|p| (p.0.width_in_mbs, p.0.frame_height_in_mbs(), p.0.max_num_ref_frames) != (first.width_in_mbs, first.frame_height_in_mbs(), first.max_num_ref_frames)) {
+        let picture_bytes = shown_w * shown_h * 3 / 2;
+        if out.len() < picture_bytes {
+            return Err(alloc::format!("the picture is {shown_w}x{shown_h}: {picture_bytes} bytes of NV12, the frame holds {}", out.len()));
+        }
+        if pictures.iter().any(|p| (p.0.width_in_mbs, p.0.frame_height_in_mbs(), p.0.max_num_ref_frames, p.0.crop) != (first.width_in_mbs, first.frame_height_in_mbs(), first.max_num_ref_frames, first.crop)) {
             return Err(String::from("the stream changes size on the way"));
         }
         let (luma, chroma) = (nvdec::Plane { width, rows: height }, nvdec::Plane { width, rows: height / 2 });
@@ -834,22 +840,25 @@ impl Rm {
             if (done + 1) * picture_bytes <= out.len() {
                 let bytes = d.buffers[surface[target as usize].0].as_slice();
                 let picture = &mut out[done * picture_bytes..(done + 1) * picture_bytes];
-                luma.read(bytes, &mut picture[..width * height]);
-                chroma.read(&bytes[luma.bytes()..], &mut picture[width * height..]);
+                luma.read_window(bytes, left, top, shown_w, &mut picture[..shown_w * shown_h]);
+                chroma.read_window(&bytes[luma.bytes()..], left, top / 2, shown_w, &mut picture[shown_w * shown_h..]);
                 done += 1;
             }
             dpb.mark(sps, header, target, poc);
         }
         let later = (pictures.len() as u64 - 1).max(1);
         let report = alloc::format!(
-            "H.264 {width}x{height} profile {}, {} reference frame(s): {} pictures ({kinds}) decoded, {bad} with errors; after the first {} us each (slowest {slowest_us})",
+            "H.264 {shown_w}x{shown_h} profile {}, {} reference frame(s): {} pictures ({} I, {} P, {} B) decoded, {bad} with errors; after the first {} us each (slowest {slowest_us})",
             first.profile_idc,
             first.max_num_ref_frames,
             pictures.len(),
+            kinds.matches(['I', 'i']).count(),
+            kinds.matches('P').count(),
+            kinds.matches('B').count(),
             total_us / later
         );
         g.note(report.clone());
-        Ok((width as u32, height as u32, done as u32, report))
+        Ok((shown_w as u32, shown_h as u32, done as u32, report))
     }
 
     pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {

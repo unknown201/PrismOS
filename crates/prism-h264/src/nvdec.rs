@@ -94,10 +94,22 @@ impl Plane {
 
     /// The plane row by row into `out` (`width * rows` bytes).
     pub fn read(self, surface: &[u8], out: &mut [u8]) {
-        for (y, row) in out.chunks_exact_mut(self.width).take(self.rows).enumerate() {
-            for (i, run) in row.chunks_mut(16).enumerate() {
-                let at = self.offset(i * 16, y);
-                run.copy_from_slice(&surface[at..at + run.len()]);
+        self.read_window(surface, 0, 0, self.width, out)
+    }
+
+    /// The window `width` bytes wide whose corner is `left` bytes in and `top` rows down,
+    /// row by row into `out` (whole rows of it; the displayed part of a coded picture).
+    pub fn read_window(self, surface: &[u8], left: usize, top: usize, width: usize, out: &mut [u8]) {
+        if width == 0 || left + width > self.width {
+            return;
+        }
+        for (y, row) in out.chunks_exact_mut(width).take(self.rows.saturating_sub(top)).enumerate() {
+            let mut x = left;
+            while x < left + width {
+                let end = (x / 16 * 16 + 16).min(left + width);
+                let at = self.offset(x / 16 * 16, y + top) + x % 16;
+                row[x - left..end - left].copy_from_slice(&surface[at..at + end - x]);
+                x = end;
             }
         }
     }
@@ -246,6 +258,10 @@ mod tests {
         let mut out = alloc::vec![0u8; 2000];
         p.read(&surface, &mut out);
         assert!((0..2000).all(|i| out[i] == (i / 100 * 7 + i % 100) as u8 | 1));
+        // The 70 bytes from column 6 of rows 3 to 12.
+        let mut window = alloc::vec![0u8; 700];
+        p.read_window(&surface, 6, 3, 70, &mut window);
+        assert!((0..700).all(|i| window[i] == ((i / 70 + 3) * 7 + i % 70 + 6) as u8 | 1));
     }
 
     #[test]

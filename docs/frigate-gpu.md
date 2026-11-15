@@ -464,12 +464,39 @@ stood between the first attempt and this, none of them in the public headers:
   reads the picture out of it on the CPU for now, and the kernels that scale a frame for
   the detector (step 5) will read the blocks directly.
 
+**Step 3, done on the RTX 2060 (2026-11-15): whole streams of frames.** `prism-h264` now
+reads a slice header through its reference marking, and `prism_h264::dpb::Dpb` keeps the
+reference frames as the standard has them (picture order counts of types 0 and 2, the
+sliding window, the memory management operations, long-term references). The card builds
+the reference lists itself from the slice data; it is told which frames are references,
+their numbers, and which surface each is in (`nvdec_dpb_entry_s`). `Rm::nvdec_stream`
+decodes picture after picture into one surface per reference frame and one more, and
+hands back what is displayed of each (the crop). `detect decode <h264 url> <nv12 url>`
+compares every picture with FFmpeg's:
+
+| Clip | Pictures | Each, after the first | Against FFmpeg |
+|---|---|---|---|
+| 320x240 Baseline, 2 references, 300 frames (frame numbers wrap) | 2 I, 298 P | 0.69 ms | identical |
+| 640x480 High, 4 references, weighted prediction | 1 I, 11 P | 1.3 ms | identical |
+| 640x480 High, 3 references, B frames | 1 I, 13 P, 10 B | 1.5 ms | identical (in decoding order) |
+| 1920x1080 Main, 2 references | 1 I, 9 P | 4.5 ms | identical |
+| The garage camera's main stream, 2592x1944 Main, 6 s recorded from go2rtc | 5 I, 116 P | 2.7 ms | identical (the 6 compared) |
+
+The times are from submit to the engine's semaphore, per picture; the first picture after
+the engine wakes takes about 250 ms. Reading a picture out of the surface's blocks on the
+CPU is not in them and is not how step 5 will take frames.
+
+Not done in this step: field pictures and MBAFF (refused), picture order count type 1
+(refused), scaling lists in the stream (refused), gaps in `frame_num`, output in display
+order for streams with B frames (pictures come out in decoding order; the cameras here
+send none). A call's buffers are kept until gpud restarts; a stream session that owns
+and frees them comes with step 5.
+
 **What remains, in order, with my estimates:**
 
 | Step | Size |
 |---|---|
-| 3. A whole stream: reference pictures (the DPB and picture order counts), P and B frames, the cameras' sub and main stream profiles | 3 to 5 days |
-| 4. HEVC, if a camera needs it (the Reolink and Amcrest sub streams are H.264) | 3 to 4 days |
+| 4. HEVC: the porch camera's main stream is HEVC (2026-11-15); the detect path only needs it if that camera's sub stream is too | 3 to 4 days |
 | 5. Frigate's detect path on it: frames scaled on the card to the detect size and handed to Frigate without FFmpeg decoding (a native camera reader as `recorderd` is for recording, or an FFmpeg hardware-decode device); the detector can then take its input straight from VRAM | 1 to 2 weeks |
 
 The camera benchmark measured CPU decode at about 3% of the machine for five sub streams
