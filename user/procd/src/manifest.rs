@@ -57,6 +57,9 @@ pub struct Manifest {
     pub accept: Vec<String>,
 }
 
+/// Marks a component that said `abi = "native"`, until the program's flavour is applied.
+const NATIVE: &str = "abi=native";
+
 impl Manifest {
     /// A program without a manifest: one auto-placed component running the binary.
     pub fn single(program: &str, args: &str) -> Manifest {
@@ -186,11 +189,13 @@ impl Manifest {
                         },
                         "prefer" => c.prefer = parse_array(value),
                         "movable" => c.movable = value == "true",
-                        "abi" => {
-                            if parse_string(value).as_deref() == Some("linux") {
-                                c.services.push(String::from("linux"));
-                            }
-                        }
+                        "abi" => match parse_string(value).as_deref() {
+                            Some("linux") => c.services.push(String::from("linux")),
+                            // A native component of a Linux program (the recorder beside
+                            // Frigate): the program's `abi = "linux"` is not its own.
+                            Some("native") => c.services.push(String::from(NATIVE)),
+                            _ => {}
+                        },
                         "rootfs" => {
                             if let Some(f) = parse_string(value) {
                                 c.services.push(alloc::format!("rootfs={f}"));
@@ -247,8 +252,10 @@ impl Manifest {
         }
         for c in &mut m.components {
             // Program-level services and flags apply to every component.
+            let native = c.services.iter().any(|s| s == NATIVE);
+            c.services.retain(|s| s != NATIVE);
             for s in &program_services {
-                if !c.services.contains(s) {
+                if !c.services.contains(s) && !(native && s == "linux") {
                     c.services.push(s.clone());
                 }
             }

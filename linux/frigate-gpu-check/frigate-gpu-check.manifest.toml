@@ -39,3 +39,15 @@ services = ["gpu-detect"]
 # workload on a node that has no GPU.
 requires = ["gpu"]
 movable = false
+
+# The native recorder, as in the frigate workload (docs/proposals/2026-11-14-native-recorder.md):
+# it records only when /config/prism.env says PRISM_RECORDER=1.
+[[component]]
+name = "recorderd"
+abi = "native"
+binary = "recorderd"
+services = ["net", "store"]
+args = "config=/var/frigate-gpu-check/config media=/var/frigate-gpu-check/media tag=frigate-gpu-check"
+# Beside Frigate, whose spool it fills: left to itself the cluster put it on the other node.
+requires = ["gpu"]
+movable = false

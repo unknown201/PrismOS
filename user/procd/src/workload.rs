@@ -215,6 +215,44 @@ fn find_running(program: &str, my_node: &str, live: &[String]) -> Option<(String
     None
 }
 
+/// The pid of the running process `label` on another node, once it is there: asked of
+/// that node's procd every second for up to `wait_ms`.
+pub fn await_started(node: &str, label: &str, wait_ms: u64) -> Option<u64> {
+    static TIMER: spin::Once<Option<CapSlot>> = spin::Once::new();
+    let t0 = sys::uptime_ms();
+    loop {
+        if let Some(ep) = procd_at(node) {
+            let r = ipc::Message::new(procd::LIST).call(ep);
+            let _ = cap::delete(ep);
+            if let Ok(r) = r
+                && r.label() == 0
+            {
+                // As in `find_running`: n, four words per process, then `label\0reason\0user\0` each.
+                let n = (r.word(0) as usize).min(8);
+                let mut text = [0u8; 700];
+                let len = r.bytes_at(1 + n * 4, &mut text);
+                let mut fields = text[..len].split(|&b| b == 0);
+                for i in 0..n {
+                    let listed = core::str::from_utf8(fields.next().unwrap_or(&[])).unwrap_or("");
+                    let (_, _) = (fields.next(), fields.next());
+                    if r.word(2 + i * 4) == procd::STATE_RUNNING && listed.split(" (+").next().unwrap_or(listed) == label {
+                        return Some(r.word(1 + i * 4));
+                    }
+                }
+            }
+        }
+        if sys::uptime_ms() - t0 >= wait_ms {
+            return None;
+        }
+        match TIMER.call_once(|| ipc::notification_create().ok()) {
+            Some(ntf) if ipc::timer_set(*ntf, 1000, 1).is_ok() => {
+                let _ = ipc::wait(*ntf);
+            }
+            _ => sys::yield_now(),
+        }
+    }
+}
+
 /// Whether an instance that is not running ended on its node (its procd still knows the
 /// pid: a crash, or a kill) rather than going with the node (gone, or rebooted since: its
 /// procd starts a new table).

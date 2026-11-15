@@ -776,7 +776,8 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
 }
 
 #[allow(clippy::too_many_arguments)] // a SpawnRequest struct comes with the next refactor
-fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String]) -> Result<u64, String> {
+#[allow(clippy::too_many_arguments)]
+fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], group: &str) -> Result<u64, String> {
     let target = alloc::format!("procd@{node}");
     let r = ipc::Message::new(fabric::LOOKUP).bytes(target.as_bytes()).call(FABRIC).map_err(|e| alloc::format!("{e:?}"))?;
     if r.label() != 0 {
@@ -784,12 +785,21 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
     let ep = *r.caps().first().ok_or("lookup returned no cap")?;
     let (program, component) = label.split_once('/').unwrap_or((label, label));
-    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0{}\0{}\0", movable as u8, services.join(","));
+    // (The group is the last field: a procd from before it reads none and groups nothing.)
+    let blob = alloc::format!("{binary}\0{args}\0{console_ref}\0{program}\0{component}\0{reason}\0{priority}\0{}\0{}\0{group}\0", movable as u8, services.join(","));
     let res = ipc::Message::new(procd::SPAWN).bytes(blob.as_bytes()).call(ep);
     let _ = cap::delete(ep);
     let r = res.map_err(|e| alloc::format!("{e:?}"))?;
     match r.label() {
         0 => Ok(r.word(0)),
+        // The fabric's proxy gives up after three seconds and a large program (Frigate's
+        // root file system) takes longer to load: the start goes on over there. With
+        // other components still to start, wait for this one to show up instead of
+        // leaving them out (the recorder beside Frigate, 2026-11-15).
+        fabric::PROXY_ERROR if !group.is_empty() => {
+            let listed = if program == component { String::from(program) } else { String::from(label) };
+            workload::await_started(node, &listed, 120_000).ok_or_else(|| alloc::format!("fabric error {} reaching {node}, and {listed} did not start there in two minutes", r.word(0)))
+        }
         fabric::PROXY_ERROR => Err(alloc::format!("fabric error {} reaching {node}", r.word(0))),
         _ => {
             let mut b = [0u8; 200];
@@ -1130,7 +1140,9 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
             local.push(pid);
             pid
         } else {
-            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services)?
+            // Components of a workload on another node are one group there too.
+            let group = if own_console && manifest.components.len() > 1 { manifest.name.as_str() } else { "" };
+            spawn_remote(&node, &c.binary, cargs, &console_ref, &label, &reason, c.priority, c.movable, &services, group)?
         };
         match placed.iter_mut().find(|(n, _)| *n == node) {
             Some((_, k)) => *k += 1,
@@ -1334,15 +1346,24 @@ fn serve(ep: CapSlot) -> ! {
             procd::SPAWN => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
-                let (binary, args, console_ref, program, component, reason, prio, mov, svcs) =
-                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let (binary, args, console_ref, program, component, reason, prio, mov, svcs, group) =
+                    (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
+                let group = group.to_string();
                 let label = if program == component { program.to_string() } else { alloc::format!("{program}/{component}") };
                 let priority: u64 = prio.parse().unwrap_or(8);
                 let movable = mov != "0";
                 let services: Vec<String> = svcs.split(',').filter(|s| !s.is_empty()).map(String::from).collect();
                 let (binary, args, console_ref, reason) = (binary.to_string(), args.to_string(), console_ref.to_string(), reason.to_string());
                 match spawn_local(&binary, &args, &console_ref, &label, &reason, priority, movable, &services, false, None) {
-                    Ok(pid) => ipc::Message::new(0).word(pid),
+                    Ok(pid) => {
+                        // A component of a workload: it ends with the others here (see `end_group`).
+                        if !group.is_empty()
+                            && let Some(p) = TABLE.lock().procs.iter_mut().find(|p| p.pid == pid)
+                        {
+                            p.group = group;
+                        }
+                        ipc::Message::new(0).word(pid)
+                    }
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }

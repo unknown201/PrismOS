@@ -36,7 +36,8 @@ def log(message):
 
 
 def load_env_file():
-    """KEY=VALUE lines; only FRIGATE_* names are exported (RTSP passwords and the like)."""
+    """KEY=VALUE lines; only FRIGATE_* names (RTSP passwords and the like), TZ and this
+    launcher's own switches (PRISM_RECORDER, PRISM_GPU_DECODE) are exported."""
     try:
         with open(ENV_FILE, encoding='utf-8') as source:
             lines = source.read().splitlines()
@@ -48,7 +49,7 @@ def load_env_file():
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key == 'TZ':
+        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE'):
             os.environ[key] = value.strip().strip('"').strip("'")
     zone = os.environ.get('TZ', '')
     zone_file = f'/usr/share/zoneinfo/{zone}'
