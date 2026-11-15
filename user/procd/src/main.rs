@@ -681,6 +681,42 @@ impl Drop for FileFrame {
     fn drop(&mut self) { let _ = cap::delete(self.cap); }
 }
 
+/// Root file systems handed out so far: (name, what it was read from, bytes, frame). A
+/// program started again gets the same frame, which linuxd still holds for its files:
+/// reading a second copy took as much memory again as the archive for the length of the
+/// start (2 GiB for Frigate, which is what a node short of memory could not find:
+/// `frame: OutOfMemory`) and the time to read it all from the store.
+static ROOTFS_FRAMES: Mutex<Vec<(String, u64, usize, CapSlot)>> = Mutex::new(Vec::new());
+
+/// The frame kept for `name` when it still holds what `source` names; one read from an
+/// older package is let go.
+fn kept_rootfs(name: &str, source: u64) -> Option<FileFrame> {
+    let mut kept = ROOTFS_FRAMES.lock();
+    kept.retain(|(n, s, _, cap)| {
+        let stale = n == name && *s != source;
+        if stale {
+            let _ = cap::delete(*cap);
+        }
+        !stale
+    });
+    let (_, _, len, frame) = kept.iter().find(|(n, s, _, _)| n == name && *s == source)?;
+    let cap = cap::copy(0, *frame, 0, Rights::READ | Rights::MAP).ok()?;
+    Some(FileFrame { cap, len: *len })
+}
+
+/// `frame` is `name`'s root file system from now on; the caller gets a copy to hand over.
+fn keep_rootfs(name: &str, source: u64, frame: FileFrame) -> FileFrame {
+    match cap::copy(0, frame.cap, 0, Rights::READ | Rights::MAP) {
+        Ok(cap) => {
+            let len = frame.len;
+            ROOTFS_FRAMES.lock().push((String::from(name), source, len, frame.cap));
+            core::mem::forget(frame);
+            FileFrame { cap, len }
+        }
+        Err(_) => frame,
+    }
+}
+
 fn file_frame(name: &str) -> Result<FileFrame, String> {
     let store = prism_store::Store(STORE);
     let (prefix, rest, _) = prism_store::identity(name);
@@ -688,6 +724,11 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
         Ok(Some(id)) => {
             let size = store.resolve(&alloc::format!("#{id}")).map_err(|e| alloc::format!("{name}: {e}"))?.size;
             let len = usize::try_from(size).map_err(|_| alloc::format!("{name}: too large"))?;
+            // The node and its size name the content (a package update installs another node).
+            let source = id ^ size.rotate_left(40);
+            if let Some(frame) = kept_rootfs(name, source) {
+                return Ok(frame);
+            }
             let cap = mem::alloc_frames(size.div_ceil(4096).max(1)).map_err(|e| alloc::format!("{name}: frame: {e:?}"))?;
             let frame = FileFrame { cap, len };
             let mut at = 0;
@@ -697,11 +738,15 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
                 if n == 0 || n > want { return Err(alloc::format!("{name}: short or invalid store read at {at}")); }
                 at += n;
             }
-            Ok(frame)
+            Ok(keep_rootfs(name, source, frame))
         }
         Ok(None) => {
             let entry = archive().find(name).ok_or_else(|| alloc::format!("{name}: rootfs not found"))?;
-            Ok(FileFrame { cap: frame_with(entry.data)?, len: entry.data.len() })
+            // (The boot image's copy does not change while the node runs.)
+            if let Some(frame) = kept_rootfs(name, u64::MAX) {
+                return Ok(frame);
+            }
+            Ok(keep_rootfs(name, u64::MAX, FileFrame { cap: frame_with(entry.data)?, len: entry.data.len() }))
         }
         Err(e) => Err(alloc::format!("{name}: {e}")),
     }
