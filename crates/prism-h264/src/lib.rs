@@ -12,6 +12,8 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod nvdec;
+
 pub type Result<T> = core::result::Result<T, String>;
 
 fn err<T>(s: &str) -> Result<T> {
