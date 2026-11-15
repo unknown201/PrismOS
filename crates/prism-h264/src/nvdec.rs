@@ -92,6 +92,49 @@ impl Plane {
         block * 1024 + (y % 16 / 8) * 512 + (x % 64 / 32) * 256 + (y % 8 / 4) * 128 + (x % 32 / 16) * 64 + (y % 4) * 16
     }
 
+    /// Where byte `x` of row `y` is, as the sum of a part for the column and a part for
+    /// the row: tables of both make reading many samples cheap.
+    pub fn tables(self) -> (Vec<u32>, Vec<u32>) {
+        let column = |x: usize| (x / 64 * 1024 + (x % 64 / 32) * 256 + (x % 32 / 16) * 64 + x % 16) as u32;
+        let row = |y: usize| (y / 16 * (self.pitch() / 64) * 1024 + (y % 16 / 8) * 512 + (y % 8 / 4) * 128 + (y % 4) * 16) as u32;
+        ((0..self.width).map(column).collect(), (0..self.rows).map(row).collect())
+    }
+
+    /// The window of `size` samples at `corner` (samples of `step` bytes: 1 for luma, 2 for
+    /// the interleaved chroma, of which `component` is taken), scaled to `out_size` into
+    /// `out`, row by row. Each output sample is the mean of up to four samples spread over
+    /// the part of the window it covers; a window of the output's size is copied.
+    pub fn scale(self, surface: &[u8], step: usize, component: usize, corner: (usize, usize), size: (usize, usize), out_size: (usize, usize), out: &mut [u8]) {
+        let (columns, rows) = self.tables();
+        let ((left, top), (w, h), (ow, oh)) = (corner, size, out_size);
+        if w == 0 || h == 0 || ow == 0 || oh == 0 || (left + w) * step > self.width || top + h > self.rows || out.len() < ow * oh {
+            return;
+        }
+        // The two source positions an output position reads, in each direction: at a
+        // quarter and at three quarters of what it covers (the same one when that is
+        // less than two samples).
+        let taps = |o: usize, n: usize, on: usize| {
+            let (a, b) = (o * n / on, ((o + 1) * n / on).max(o * n / on + 1));
+            let span = b - a;
+            if span < 2 { (a, a) } else { (a + span / 4, a + span * 3 / 4) }
+        };
+        let xs: Vec<(u32, u32)> = (0..ow)
+            .map(|x| {
+                let (a, b) = taps(x, w, ow);
+                (columns[(left + a) * step + component], columns[(left + b) * step + component])
+            })
+            .collect();
+        for (y, line) in out.chunks_exact_mut(ow).take(oh).enumerate() {
+            let (a, b) = taps(y, h, oh);
+            let (ra, rb) = (rows[top + a] as usize, rows[top + b] as usize);
+            for (o, &(xa, xb)) in line.iter_mut().zip(&xs) {
+                let (xa, xb) = (xa as usize, xb as usize);
+                let sum = surface[ra + xa] as u32 + surface[ra + xb] as u32 + surface[rb + xa] as u32 + surface[rb + xb] as u32;
+                *o = ((sum + 2) / 4) as u8;
+            }
+        }
+    }
+
     /// The plane row by row into `out` (`width * rows` bytes).
     pub fn read(self, surface: &[u8], out: &mut [u8]) {
         self.read_window(surface, 0, 0, self.width, out)
@@ -258,6 +301,18 @@ mod tests {
         let mut out = alloc::vec![0u8; 2000];
         p.read(&surface, &mut out);
         assert!((0..2000).all(|i| out[i] == (i / 100 * 7 + i % 100) as u8 | 1));
+        // Scaled to its own size it is a copy; to half, each sample the mean of four.
+        let mut same = alloc::vec![0u8; 2000];
+        p.scale(&surface, 1, 0, (0, 0), (100, 20), (100, 20), &mut same);
+        assert_eq!(same, out);
+        let mut half = alloc::vec![0u8; 500];
+        p.scale(&surface, 1, 0, (0, 0), (100, 20), (50, 10), &mut half);
+        let mean = |x: usize, y: usize| (out[y * 100 + x] as u32 + out[y * 100 + x + 1] as u32 + out[(y + 1) * 100 + x] as u32 + out[(y + 1) * 100 + x + 1] as u32 + 2) / 4;
+        assert!((0..500).all(|i| half[i] as u32 == mean(i % 50 * 2, i / 50 * 2)));
+        // One of two interleaved components, from a window.
+        let mut second = alloc::vec![0u8; 40 * 10];
+        p.scale(&surface, 2, 1, (5, 4), (40, 10), (40, 10), &mut second);
+        assert!((0..400).all(|i| second[i] == out[(i / 40 + 4) * 100 + (i % 40 + 5) * 2 + 1]));
         // The 70 bytes from column 6 of rows 3 to 12.
         let mut window = alloc::vec![0u8; 700];
         p.read_window(&surface, 6, 3, 70, &mut window);

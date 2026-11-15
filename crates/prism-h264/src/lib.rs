@@ -365,6 +365,45 @@ pub struct SliceHeader {
     pub marking: Marking,
 }
 
+/// Whether a slice NAL unit starts a picture: `first_mb_in_slice` is 0, coded as one set bit.
+pub fn starts_picture(nal: &[u8]) -> bool {
+    nal.len() > 1 && nal[1] & 0x80 != 0
+}
+
+/// The picture parameter set a slice NAL unit names.
+pub fn slice_pps_id(nal: &[u8]) -> Result<u8> {
+    let data = rbsp(&nal[..nal.len().min(16)]);
+    let mut r = Bits { b: &data, at: 0 };
+    r.ue()?;
+    r.ue()?;
+    Ok(r.ue_max(255, "pic_parameter_set_id")? as u8)
+}
+
+/// An Annex B stream cut into access units: each is the byte range of one picture's NAL
+/// units with whatever precedes its first slice (parameter sets, delimiters, SEI). The
+/// last range may be a picture still arriving.
+pub fn access_units(stream: &[u8]) -> Vec<core::ops::Range<usize>> {
+    let units = nal_units(stream);
+    let (mut out, mut start, mut has_slice) = (Vec::new(), None, false);
+    for n in &units {
+        let slice = n.kind == NAL_SLICE || n.kind == NAL_IDR;
+        // A new unit starts at a slice that starts a picture, or at the first NAL unit
+        // that is not a slice once the picture has slices.
+        if has_slice && (!slice || starts_picture(n.bytes)) {
+            out.push(start.take().unwrap_or(0)..n.offset);
+            has_slice = false;
+        }
+        if start.is_none() {
+            start = Some(n.offset);
+        }
+        has_slice |= slice;
+    }
+    if let Some(s) = start {
+        out.push(s..stream.len());
+    }
+    out
+}
+
 impl SliceHeader {
     pub fn parse(nal: &[u8], sps: &Sps, pps: &Pps) -> Result<SliceHeader> {
         // The fields wanted are in the first bytes; the slice data that follows is not unescaped.

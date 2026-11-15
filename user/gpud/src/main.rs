@@ -453,36 +453,54 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                     }
                 }
             }
-            gpu::NVDEC_DECODE => {
+            gpu::NVDEC_OPEN => {
                 ensure_channel(&mut g);
-                let (len, set_object) = (msg.word(0) as usize, msg.word(1) == 1);
+                match (g.gsp.as_mut(), g.rm.as_mut()) {
+                    (Some(gsp), Some(rm)) => match rm.nvdec_open(gsp) {
+                        Ok(id) => ipc::Message::new(0).word(id),
+                        Err(e) => {
+                            dprintln!("gpud: NVDEC open: {e}");
+                            ipc::Message::new(1).bytes(&e.as_bytes()[..e.len().min(gpu::MAX_BYTES)])
+                        }
+                    },
+                    _ => ipc::Message::new(1).bytes(b"no GPU channel"),
+                }
+            }
+            gpu::NVDEC_CLOSE => {
+                if let (Some(gsp), Some(rm)) = (g.gsp.as_mut(), g.rm.as_mut()) {
+                    rm.nvdec_close(gsp, msg.word(0));
+                }
+                ipc::Message::new(0)
+            }
+            gpu::NVDEC_PICTURE => {
+                let (id, len, out_at, width, height, want) = (msg.word(0), msg.word(1) as usize, msg.word(2) as usize, msg.word(3) as usize, msg.word(4) as usize, msg.word(5) & 1 != 0);
                 let caps: alloc::vec::Vec<CapSlot> = msg.caps().to_vec();
                 let result = match (g.gsp.as_mut(), g.rm.as_mut(), caps.as_slice()) {
-                    (Some(gsp), Some(rm), &[stream, picture]) => (|| {
-                        let (_, in_pages) = mem::frame_info(stream).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
-                        let (_, out_pages) = mem::frame_info(picture).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
-                        if len == 0 || len > in_pages as usize * 4096 {
-                            return Err(String::from("the stream does not fit its frame"));
+                    (Some(gsp), Some(rm), &[frame]) => (|| {
+                        let (_, pages) = mem::frame_info(frame).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
+                        let bytes = pages as usize * 4096;
+                        if len == 0 || len > bytes || (want && (out_at < len || out_at > bytes)) {
+                            return Err(String::from("the access unit and the picture do not fit the frame"));
                         }
-                        let in_va = mem::map_frame(stream, in_pages, Rights::READ).map_err(|e| alloc::format!("map stream: {e:?}"))?;
-                        let out_va = mem::map_frame(picture, out_pages, Rights::RW).map_err(|e| alloc::format!("map picture: {e:?}"))?;
-                        // SAFETY: both frames stay mapped at these addresses until the unmaps below.
-                        let (input, output) = unsafe { (core::slice::from_raw_parts(in_va as *const u8, len), core::slice::from_raw_parts_mut(out_va as *mut u8, out_pages as usize * 4096)) };
-                        let r = rm.nvdec_stream(gsp, input, output, set_object);
-                        let _ = mem::unmap_from(0, in_va, in_pages);
-                        let _ = mem::unmap_from(0, out_va, out_pages);
+                        let va = mem::map_frame(frame, pages, Rights::RW).map_err(|e| alloc::format!("map frame: {e:?}"))?;
+                        // SAFETY: the frame stays mapped at `va` until the unmap below; the
+                        // unit and the picture are apart in it (checked above).
+                        let all = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, bytes) };
+                        let (unit, rest) = all.split_at_mut(if want { out_at } else { len });
+                        let r = rm.nvdec_picture(gsp, id, &unit[..len], want.then_some((rest, width, height)));
+                        let _ = mem::unmap_from(0, va, pages);
                         r
                     })(),
-                    (Some(_), Some(_), _) => Err(String::from("expected a stream frame and a picture frame")),
-                    _ => Err(String::from("no compute channel (see gpu chan)")),
+                    (Some(_), Some(_), _) => Err(String::from("expected one frame")),
+                    _ => Err(String::from("no GPU channel")),
                 };
                 for c in caps {
                     let _ = cap::delete(c);
                 }
                 match result {
-                    Ok((w, h, count, report)) => ipc::Message::new(0).word(w as u64).word(h as u64).word(count as u64).bytes(&report.as_bytes()[..report.len().min(gpu::MAX_BYTES)]),
+                    Ok(words) => words.iter().fold(ipc::Message::new(0), |m, w| m.word(*w)),
                     Err(e) => {
-                        dprintln!("gpud: NVDEC decode: {e}");
+                        dprintln!("gpud: NVDEC session {id}: {e}");
                         ipc::Message::new(1).bytes(&e.as_bytes()[..e.len().min(gpu::MAX_BYTES)])
                     }
                 }

@@ -14,6 +14,7 @@ bench = false
 prism-rt.workspace = true
 prism-abi.workspace = true
 prism-store.workspace = true
+prism-h264.workspace = true
 prism-detect.workspace = true
 blake3 = { version = "1", default-features = false }
 

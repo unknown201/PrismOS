@@ -2,7 +2,7 @@
 //!
 //!   detect check <url|model-name> [<reference url>] [<runs>]
 //!   detect profile <url|model-name> [<reference url>]
-//!   detect decode <h264 url> [<nv12 reference url>] [setobject]
+//!   detect decode <h264 url> [<nv12 reference url>] [<width>x<height>] [every=<n>]
 //!
 //! Loads an ONNX model (from the store, or over HTTP, stored on the way as `llm` does),
 //! plans it, runs it on a fixed input and reports the time per inference. With a reference
@@ -28,7 +28,7 @@ use prism_rt::sys;
 
 prism_rt::entry!(main);
 
-const USAGE: &str = "usage: detect check <url|model-name> [<reference url>] [<runs>]\r\n       detect profile <url|model-name> [<reference url>]\r\n       detect decode <h264 url> [<nv12 reference url>] [setobject]\r\n";
+const USAGE: &str = "usage: detect check <url|model-name> [<reference url>] [<runs>]\r\n       detect profile <url|model-name> [<reference url>]\r\n       detect decode <h264 url> [<nv12 reference url>] [<width>x<height>] [every=<n>]\r\n";
 /// Largest relative error against the reference that passes (the kernels sum in a
 /// different order than the reference does).
 const TOLERANCE: f32 = 2e-3;
@@ -167,11 +167,12 @@ fn profile(con: &Console, model: &str, reference: Option<&str>) -> Result<(), St
     Ok(())
 }
 
-/// GPU video decode (docs/frigate-gpu.md): the pictures of an H.264 stream decoded by the
-/// card's video decoder, compared one by one with the same pictures as FFmpeg decodes them
-/// (`ffmpeg -i clip.h264 -pix_fmt nv12 -f rawvideo clip.nv12`; for a stream with no B
-/// pictures, whose decoding order is its display order).
-fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_object: bool) -> Result<(), String> {
+/// GPU video decode (docs/frigate-gpu.md): an H.264 stream decoded access unit by access
+/// unit in a session of the card's video decoder. Without a size the pictures are compared
+/// one by one with the same pictures as FFmpeg decodes them (`ffmpeg -i clip.h264 -pix_fmt
+/// nv12 -f rawvideo clip.nv12`); with one (`640x480`) they are scaled to it and the last is
+/// left at /www/decode.yuv (nginx: /data/decode.yuv) to be looked at.
+fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, scale: Option<(usize, usize)>, every: usize) -> Result<(), String> {
     use prism_abi::{gpu, slots};
     use prism_rt::ipc;
     let stream = fetch(stream_url)?;
@@ -179,50 +180,133 @@ fn decode(con: &Console, stream_url: &str, reference_url: Option<&str>, set_obje
         Some(url) => Some(fetch(url)?),
         None => None,
     };
-    let input = Gpu::frame(stream.len() as u64)?;
-    input.bytes()[..stream.len()].copy_from_slice(&stream);
-    // Room for one 1920x1088 picture when there is no reference to size it by.
-    let output = Gpu::frame(want.as_ref().map_or(1920 * 1088 * 3 / 2, |w| w.len()) as u64)?;
-    let r = ipc::Message::new(gpu::NVDEC_DECODE).word(stream.len() as u64).word(set_object as u64).cap(input.cap).cap(output.cap).call(slots::ARG7).map_err(|e| alloc::format!("gpud: {e:?}"))?;
-    let mut text = [0u8; 400];
-    if r.label() != 0 {
+    let units = prism_h264::access_units(&stream);
+    // One frame carries a unit in and its picture out (up to 4096x2304 as it is).
+    let out_at = units.iter().map(|u| u.len()).max().unwrap_or(0).div_ceil(4096) * 4096;
+    let frame = Gpu::frame((out_at + (16 << 20)) as u64)?;
+    let failed = |r: &ipc::Reply| {
+        let mut text = [0u8; 400];
         let n = r.bytes_at(0, &mut text);
-        return Err(String::from(core::str::from_utf8(&text[..n]).unwrap_or("?")));
+        String::from(core::str::from_utf8(&text[..n]).unwrap_or("?"))
+    };
+    let r = ipc::Message::new(gpu::NVDEC_OPEN).call(slots::ARG7).map_err(|e| alloc::format!("gpud: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(failed(&r));
     }
-    let (width, height, count) = (r.word(0) as usize, r.word(1) as usize, r.word(2) as usize);
-    let n = r.bytes_at(3, &mut text);
-    cprint!(con, "{}\r\n", core::str::from_utf8(&text[..n]).unwrap_or("?"));
-    let bytes = width * height * 3 / 2;
-    let Some(want) = want else { return Ok(()) };
-    if want.len() < count * bytes {
-        return Err(alloc::format!("the reference is {} bytes, {count} pictures are {}", want.len(), count * bytes));
-    }
-    // Per picture: samples that differ, and the largest difference. FFmpeg's pictures are
-    // in display order; with B pictures a decoded picture is looked for among them all.
-    let (mut wrong, mut moved, mut lines) = (0, 0, Vec::new());
-    for (i, got) in output.bytes()[..count * bytes].chunks(bytes).enumerate() {
-        if got == &want[i * bytes..(i + 1) * bytes] {
+    let session = r.word(0);
+    let (ow, oh) = scale.unwrap_or((0, 0));
+    let (mut pictures, mut errors, mut us, mut slowest, mut size, mut wall) = (0usize, 0u64, 0u64, 0u64, (0, 0), 0u64);
+    // Per picture against FFmpeg's: FFmpeg's are in display order; with B pictures a
+    // decoded picture is looked for among them all.
+    let (mut compared, mut wrong, mut moved, mut lines) = (0usize, 0usize, 0usize, Vec::new());
+    let mut nv12 = Vec::new();
+    let mut result = Ok(());
+    let (mut waited, mut all_wall) = (0u64, 0u64);
+    for (index, unit) in units.iter().enumerate() {
+        frame.bytes()[..unit.len()].copy_from_slice(&stream[unit.clone()]);
+        let t0 = sys::uptime_us();
+        // As a camera reader does: every picture decoded, one in `every` taken out.
+        let wanted = index % every == 0;
+        let call = ipc::Message::new(gpu::NVDEC_PICTURE).word(session).word(unit.len() as u64).word(out_at as u64).word(ow as u64).word(oh as u64).word(wanted as u64).cap(frame.cap).call(slots::ARG7);
+        let r = match call {
+            Ok(r) if r.label() == 0 => r,
+            Ok(r) => {
+                result = Err(alloc::format!("picture {pictures}: {}", failed(&r)));
+                break;
+            }
+            Err(e) => {
+                result = Err(alloc::format!("gpud: {e:?}"));
+                break;
+            }
+        };
+        if r.word(0) == 0 {
             continue;
         }
-        if want.chunks_exact(bytes).any(|w| w == got) {
+        all_wall += sys::uptime_us() - t0;
+        pictures += 1;
+        errors += (r.word(6) != 0) as u64;
+        if !wanted {
+            continue;
+        }
+        if pictures != 1 {
+            us += r.word(3);
+            slowest = slowest.max(r.word(3));
+            wall += sys::uptime_us() - t0;
+            waited += 1;
+        }
+        size = (r.word(4) as usize, r.word(5) as usize);
+        let bytes = size.0 * size.1 * 3 / 2;
+        let (Some(want), None) = (&want, scale) else { continue };
+        // FFmpeg's picture of the same place in the stream.
+        let at = index * bytes;
+        if at + bytes > want.len() {
+            continue;
+        }
+        // The picture as NV12, as the reference is.
+        let got = &frame.bytes()[out_at..out_at + bytes];
+        let (y, c) = (size.0 * size.1, size.0 * size.1 / 4);
+        nv12.clear();
+        nv12.extend_from_slice(&got[..y]);
+        nv12.extend((0..c).flat_map(|i| [got[y + i], got[y + c + i]]));
+        compared += 1;
+        if nv12[..] == want[at..at + bytes] {
+            continue;
+        }
+        if want.chunks_exact(bytes).any(|w| w == &nv12[..]) {
             moved += 1;
             continue;
         }
         let (mut different, mut worst) = (0usize, 0u8);
-        for (a, b) in got.iter().zip(&want[i * bytes..]) {
+        for (a, b) in nv12.iter().zip(&want[at..]) {
             let d = a.abs_diff(*b);
             different += (d != 0) as usize;
             worst = worst.max(d);
         }
         wrong += 1;
         if lines.len() < 8 {
-            lines.push(alloc::format!("{i}: {different} differ (largest {worst})"));
+            lines.push(alloc::format!("{index}: {different} differ (largest {worst})"));
         }
+    }
+    let _ = ipc::Message::new(gpu::NVDEC_CLOSE).word(session).call(slots::ARG7);
+    let later = waited.max(1);
+    cprint!(
+        con,
+        "{} access units, {pictures} pictures decoded, {errors} with errors; {} taken out at {}x{}: after the first {} us each waiting for the card (slowest {slowest}), {} us each as the caller sees it; {} us for all calls\r\n",
+        units.len(),
+        waited + 1,
+        size.0,
+        size.1,
+        us / later,
+        wall / later,
+        all_wall
+    );
+    result?;
+    if scale.is_some() && pictures != 0 {
+        let bytes = size.0 * size.1 * 3 / 2;
+        let s = prism_store::Store(slots::ARG6);
+        let path = "/www/decode.yuv";
+        let saved = (|| {
+            let id = match s.node(path) {
+                Ok(id) => id,
+                Err(_) => s.create(&["image", "yuv", "www"], Some(path), true)?,
+            };
+            let (h, _) = s.open(id, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC)?;
+            let r = s.write(h, 0, &frame.bytes()[out_at..out_at + bytes]);
+            let c = s.close(h);
+            r.and(c)
+        })();
+        match saved {
+            Ok(_) => cprint!(con, "the last picture is at {path}\r\n"),
+            Err(e) => cprint!(con, "the last picture was not saved: {}\r\n", e.msg),
+        }
+    }
+    if want.is_none() || scale.is_some() {
+        return Ok(());
     }
     if moved != 0 {
         cprint!(con, "{moved} pictures are FFmpeg's at another place in display order\r\n");
     }
-    cprint!(con, "against FFmpeg's {count} pictures of {width}x{height}: {}\r\n", if wrong == 0 { String::from("IDENTICAL") } else { alloc::format!("{wrong} DIFFERENT; picture {}", lines.join(", ")) });
+    cprint!(con, "against FFmpeg's pictures, {compared} compared: {}\r\n", if wrong == 0 && compared != 0 { String::from("IDENTICAL") } else { alloc::format!("{wrong} DIFFERENT; picture {}", lines.join(", ")) });
     if wrong != 0 {
         return Err(String::from("decoded pictures differ from the reference"));
     }
@@ -239,7 +323,14 @@ fn main(_arg: u64) {
             check(&con, model, rest.iter().copied().find(|s| s.parse::<u32>().is_err()), runs)
         }
         ["profile", model, rest @ ..] if rest.len() <= 1 => profile(&con, model, rest.first().copied()),
-        ["decode", stream, rest @ ..] if rest.len() <= 2 => decode(&con, stream, rest.iter().copied().find(|a| *a != "setobject"), rest.contains(&"setobject")),
+        ["decode", stream, rest @ ..] if rest.len() <= 3 => {
+            let every = rest.iter().find_map(|a| a.strip_prefix("every=")?.parse().ok()).unwrap_or(1).max(1);
+            let scale = rest.iter().find_map(|a| {
+                let (w, h) = a.split_once('x')?;
+                Some((w.parse().ok()?, h.parse().ok()?))
+            });
+            decode(&con, stream, rest.iter().copied().find(|a| a.contains('/')), scale, every)
+        }
         _ => {
             con.write(USAGE);
             Ok(())

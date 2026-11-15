@@ -1238,12 +1238,22 @@ pub mod gpu {
     /// A channel on the video decoder engine with its decoder object (the first step of GPU
     /// video decode; nothing is decoded). Same paging as BIOS: the text is the report.
     pub const NVDEC: u64 = 16;
-    /// Decode the first picture (an intra picture) of an H.264 Annex B stream on the video
-    /// decoder. Request: data[0] = stream bytes, data[1] = 1 to bind the class with
-    /// SET_OBJECT first; cap[0] = a Frame holding the stream, cap[1] = a Frame for the
-    /// picture (NV12 at the coded size). Reply label 0: data[0] = width, data[1] = height,
-    /// bytes from data[2] = the report. Label 1: bytes = error.
-    pub const NVDEC_DECODE: u64 = 17;
+    /// A video decode session: an H.264 stream's parameter sets and reference frames, kept
+    /// from one access unit to the next. Reply label 0: data[0] = the session. Label 1:
+    /// bytes = error.
+    pub const NVDEC_OPEN: u64 = 18;
+    /// Decode one access unit (Annex B: a picture's NAL units with any parameter sets
+    /// before them). Request: data[0] = session, [1] = the unit's bytes, [2] = byte offset
+    /// of the picture in the frame, [3] and [4] = the width and height to scale it to (even;
+    /// 0 and 0: as displayed), [5] = 1 if the picture is wanted; cap[0] = a Frame with the
+    /// unit at byte 0. Reply label 0: data[0] = 1 if a picture was decoded (0: the unit had
+    /// none, or the stream has not reached an IDR picture), [1] and [2] = the displayed
+    /// size, [3] = microseconds the card took, [4] and [5] = the size written at the offset
+    /// as planar 4:2:0 (Y, U, V; 0: nothing), [6] = macroblocks in error. Label 1: bytes =
+    /// error; the session then waits for the stream's next IDR picture.
+    pub const NVDEC_PICTURE: u64 = 19;
+    /// Request: data[0] = session. Its buffers serve the next stream of that size.
+    pub const NVDEC_CLOSE: u64 = 20;
     pub const LAUNCH_ENTRY: usize = 128;
     /// Flags in the high bits of an entry's parameter count. NO_WAIT: the next launch may
     /// start before this one has finished (the client says they do not depend on each
