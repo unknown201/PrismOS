@@ -16,10 +16,38 @@ use crate::remote::Stat;
 const SHAREFS: CapSlot = slots::ARG4;
 /// Inodes of files on shares carry this bit; the rest is the service's handle.
 pub const SHARE_INO: u64 = 1 << 62;
+/// ...and files opened read-only at the service's reader endpoint this one too: their
+/// reads go there, beside the main endpoint's writes (`share::READER`).
+const READER_INO: u64 = 1 << 60;
 pub const PREFIX: &str = "share://";
 
-/// Trees connected so far: ("server/share", tree id).
-static TREES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Trees connected so far: ("server/share", reader endpoint?, tree id). Each endpoint
+/// numbers its trees itself.
+static TREES: Mutex<Vec<(String, bool, u64)>> = Mutex::new(Vec::new());
+
+/// The reader endpoint: 0 not asked yet, u64::MAX none (an older service), else the slot.
+static READER: Mutex<u64> = Mutex::new(0);
+
+fn reader() -> Option<CapSlot> {
+    let mut r = READER.lock();
+    if *r == 0 {
+        *r = match ipc::Message::new(share::READER).call(SHAREFS) {
+            Ok(reply) if reply.label() == 0 && !reply.caps().is_empty() => reply.caps()[0] as u64,
+            _ => u64::MAX,
+        };
+    }
+    (*r != u64::MAX).then_some(*r as CapSlot)
+}
+
+/// The endpoint and the service's handle for share inode `ino`.
+fn target(ino: u64) -> (CapSlot, u64) {
+    if ino & READER_INO != 0
+        && let Some(ep) = reader()
+    {
+        return (ep, ino & !(SHARE_INO | READER_INO));
+    }
+    (SHAREFS, ino & !(SHARE_INO | READER_INO))
+}
 
 pub fn is_share(path: &str) -> bool {
     path.starts_with(PREFIX)
@@ -30,7 +58,11 @@ pub fn is_share_ino(ino: u64) -> bool {
 }
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
-    let r = m.call(SHAREFS).map_err(|_| EIO)?;
+    call_at(SHAREFS, m)
+}
+
+fn call_at(ep: CapSlot, m: ipc::Message) -> Result<ipc::Reply, i64> {
+    let r = m.call(ep).map_err(|_| EIO)?;
     if r.label() != 0 {
         return Err(r.word(0) as i64);
     }
@@ -39,6 +71,11 @@ fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
 
 /// `share://server/share/a/b` -> (tree, "a/b").
 fn resolve(path: &str) -> Result<(u64, String), i64> {
+    resolve_at(path, false)
+}
+
+fn resolve_at(path: &str, at_reader: bool) -> Result<(u64, String), i64> {
+    let ep = if at_reader { reader().ok_or(EIO)? } else { SHAREFS };
     let rest = path.strip_prefix(PREFIX).ok_or(ENOENT)?;
     // `user:password@server/share/...`: the credentials belong to the connection key.
     let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
@@ -52,13 +89,13 @@ fn resolve(path: &str) -> Result<(u64, String), i64> {
     let key = alloc::format!("{server}/{share_name}");
     let tree = {
         let trees = TREES.lock();
-        trees.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
+        trees.iter().find(|(k, r, _)| *k == key && *r == at_reader).map(|(_, _, t)| *t)
     };
     let tree = match tree {
         Some(t) => t,
         None => {
-            let t = call(ipc::Message::new(share::CONNECT).bytes(key.as_bytes()))?.word(0);
-            TREES.lock().push((key, t));
+            let t = call_at(ep, ipc::Message::new(share::CONNECT).bytes(key.as_bytes()))?.word(0);
+            TREES.lock().push((key, at_reader, t));
             t
         }
     };
@@ -85,17 +122,28 @@ pub fn stat(path: &str) -> Result<Stat, i64> {
 
 /// Opens (flags: `share::OPEN_*`). Returns (inode, size).
 pub fn open(path: &str, flags: u64) -> Result<(u64, u64), i64> {
+    // A file opened only to read goes to the reader (its own connection), when there is one.
+    let changes = share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC | share::OPEN_EXCL | share::OPEN_DIRECTORY;
+    if flags & changes == 0
+        && let Some(ep) = reader()
+    {
+        let (tree, sub) = resolve_at(path, true)?;
+        let r = call_at(ep, ipc::Message::new(share::OPEN).word(tree).word(flags).bytes(sub.as_bytes()))?;
+        return Ok((SHARE_INO | READER_INO | r.word(0), r.word(1)));
+    }
     let (tree, sub) = resolve(path)?;
     let r = call(ipc::Message::new(share::OPEN).word(tree).word(flags).bytes(sub.as_bytes()))?;
     Ok((SHARE_INO | r.word(0), r.word(1)))
 }
 
 pub fn close(ino: u64) {
-    let _ = call(ipc::Message::new(share::CLOSE).word(ino & !SHARE_INO));
+    let (ep, h) = target(ino);
+    let _ = call_at(ep, ipc::Message::new(share::CLOSE).word(h));
 }
 
 pub fn fstat(ino: u64) -> Result<Stat, i64> {
-    let r = call(ipc::Message::new(share::FSTAT).word(ino & !SHARE_INO))?;
+    let (ep, h) = target(ino);
+    let r = call_at(ep, ipc::Message::new(share::FSTAT).word(h))?;
     Ok(stat_words(&r, ino))
 }
 
@@ -148,9 +196,9 @@ impl Drop for Scratch {
 const BULK: usize = 1 << 20;
 
 pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
-    let h = ino & !SHARE_INO;
+    let (ep, h) = target(ino);
     if out.len() <= share::MAX_BYTES {
-        let r = call(ipc::Message::new(share::READ).word(h).word(off).word(out.len() as u64))?;
+        let r = call_at(ep, ipc::Message::new(share::READ).word(h).word(off).word(out.len() as u64))?;
         return Ok(r.bytes_at(0, out));
     }
     let mut scratch = Scratch::new(out.len().min(BULK))?;
@@ -158,7 +206,7 @@ pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
     while done < out.len() {
         let want = (out.len() - done).min(BULK);
         let frame = scratch.cap_for_service()?;
-        let r = call(ipc::Message::new(share::READ_FRAME).word(h).word(off + done as u64).word(want as u64).word(0).cap(frame))?;
+        let r = call_at(ep, ipc::Message::new(share::READ_FRAME).word(h).word(off + done as u64).word(want as u64).word(0).cap(frame))?;
         let n = r.word(0) as usize;
         out[done..done + n].copy_from_slice(&scratch.slice()[..n]);
         done += n;
@@ -170,6 +218,9 @@ pub fn read(ino: u64, off: u64, out: &mut [u8]) -> Result<usize, i64> {
 }
 
 pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
+    if ino & READER_INO != 0 {
+        return Err(EBADF);
+    }
     let h = ino & !SHARE_INO;
     if data.len() <= share::MAX_BYTES {
         let r = call(ipc::Message::new(share::WRITE).word(h).word(off).bytes(data))?;
@@ -192,10 +243,17 @@ pub fn write(ino: u64, off: u64, data: &[u8]) -> Result<usize, i64> {
 }
 
 pub fn truncate(ino: u64, size: u64) -> Result<(), i64> {
+    if ino & READER_INO != 0 {
+        return Err(EBADF);
+    }
     call(ipc::Message::new(share::TRUNCATE).word(ino & !SHARE_INO).word(size)).map(|_| ())
 }
 
 pub fn flush(ino: u64) -> Result<(), i64> {
+    // A file only read has nothing to flush.
+    if ino & READER_INO != 0 {
+        return Ok(());
+    }
     call(ipc::Message::new(share::FLUSH).word(ino & !SHARE_INO)).map(|_| ())
 }
 
@@ -230,7 +288,8 @@ pub fn statfs(path: &str) -> Result<(u64, u64), i64> {
 
 /// As `statfs`, through an open file of the share.
 pub fn fstatfs(ino: u64) -> Result<(u64, u64), i64> {
-    let r = call(ipc::Message::new(share::STATFS).word(0).word(ino & !SHARE_INO))?;
+    let (ep, h) = target(ino);
+    let r = call_at(ep, ipc::Message::new(share::STATFS).word(0).word(h))?;
     Ok((r.word(0), r.word(1)))
 }
 

@@ -1,0 +1,15 @@
+# Benchmark: playback reads (256 KiB preads, as nginx-vod) of a share file while five
+# writers record at cameras' rate (about 0.8 MiB/s each): MiB/s read, alone and under writes.
+[program]
+name = "share-media-play"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-play"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py play /media/frigate 20 5"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share://10.0.2.2:14450/bench/prismos-frigate/recordings", "/media/frigate/clips=share://10.0.2.2:14450/bench/prismos-frigate/clips", "/media/frigate/exports=share://10.0.2.2:14450/bench/prismos-frigate/exports"]
+movable = false

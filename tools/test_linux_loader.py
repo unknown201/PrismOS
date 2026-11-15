@@ -273,6 +273,7 @@ def main():
             if options.share_media:
                 cases.append(('run share-media-check', b'python-probe: share media check OK'))
                 cases.append(('run share-media-write', b'python-probe: share media write OK'))
+                cases.append(('run share-media-play', b'python-probe: share media play OK'))
                 cases.append(('run share-media-outage', b'python-probe: share media outage OK'))
             if options.share_no_credentials:
                 cases.append(('run share-media-nocreds', b'python-probe: share media no credentials OK'))
@@ -417,7 +418,7 @@ def main():
                         data += until(b'\n')
                     data = outage_log + data
                     for line in data.split(b'\n'):
-                        if b'share-media: ' in line or b'share-media-write: ' in line:
+                        if b'share-media: ' in line or b'share-media-write: ' in line or b'share-media-play: ' in line:
                             print('  ' + line.decode(errors='replace').strip(), flush=True)
                 if command in ('run share-media-check', 'run share-media-lan'):
                     total, free = (int(v) for v in data.rsplit(b'share-media-statfs: ', 1)[1].split(b'\n', 1)[0].split()[:2])

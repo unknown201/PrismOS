@@ -1511,6 +1511,13 @@ pub mod share {
     /// data[1] = an open handle (fstatfs). Reply: data[0] = total bytes, data[1] = bytes
     /// free to this user, data[2] = bytes free (the volume's, from the server).
     pub const STATFS: u64 = 17;
+    /// The reader: reply cap[0] = a send right to a second endpoint of this service, with
+    /// connections of its own. Files opened read-only there are read while the first
+    /// endpoint's connection carries writes (Frigate's recordings): one connection served
+    /// both one request at a time, so playback waited behind the cameras. The reader
+    /// answers CONNECT, OPEN (read-only), READ, READ_FRAME, CLOSE, FSTAT and STATFS;
+    /// tree numbers and handles of one endpoint mean nothing at the other.
+    pub const READER: u64 = 18;
 
     pub const OPEN_WRITE: u64 = 1;
     pub const OPEN_CREATE: u64 = 2;

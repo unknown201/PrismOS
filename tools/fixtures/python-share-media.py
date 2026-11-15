@@ -10,6 +10,10 @@ inside it at ROOT/recordings, ROOT/clips and ROOT/exports.
         answers the SHA-256), mmap refused (ENODEV).
     python -S -B /share-media.py write ROOT SECONDS WRITERS
         WRITERS processes each writing 1 MiB chunks to its own file for SECONDS: MiB/s.
+    python -S -B /share-media.py play ROOT SECONDS WRITERS
+        playback beside recording: a 32 MiB file read back in 256 KiB preads (nginx-vod's
+        reads of a segment) alone, then while WRITERS processes write 1 MiB every 1.3 s each
+        (five cameras' rate): MiB/s for each, and the slowest 10 MiB.
     python -S -B /share-media.py outage ROOT
         works, then the harness stalls the server: an operation must fail (not hang) within
         about 20 s; the harness stops and restarts it: operations must work again.
@@ -186,6 +190,61 @@ def write(root, seconds, writers):
     print('python-probe: share media write OK', flush=True)
 
 
+def play_read(path, seconds):
+    """Read `path` front to back in 256 KiB preads, over and over, for `seconds`."""
+    fd = os.open(path, os.O_RDONLY)
+    size = os.fstat(fd).st_size
+    total, slowest, t_end = 0, 0.0, time.monotonic() + seconds
+    t0 = time.monotonic()
+    while time.monotonic() < t_end:
+        off, mark, t_mark = 0, 0, time.monotonic()
+        while off < size:
+            n = len(os.pread(fd, 256 << 10, off))
+            assert n > 0, 'short file at %d' % off
+            off += n
+            total += n
+            if off - mark >= 10 * MIB:
+                slowest = max(slowest, time.monotonic() - t_mark)
+                mark, t_mark = off, time.monotonic()
+    os.close(fd)
+    took = time.monotonic() - t0
+    return total / MIB / took, slowest
+
+
+def play(root, seconds, writers):
+    d = camera_dir(root)
+    name = os.path.join(d, 'play-source.mp4')
+    with open(name, 'wb') as f:
+        for _ in range(32):
+            f.write(os.urandom(MIB))
+    alone, alone_slow = play_read(name, seconds)
+    print('share-media-play: alone %.2f MiB/s, slowest 10 MiB %.2f s' % (alone, alone_slow), flush=True)
+    chunk = os.urandom(MIB)
+    stop = os.path.join(d, 'play-stop')
+    children = []
+    for i in range(writers):
+        pid = os.fork()
+        if pid == 0:
+            w = os.path.join(d, 'play-writer-%d.bin' % i)
+            with open(w, 'wb') as f:
+                while not os.path.exists(stop):
+                    t = time.monotonic()
+                    f.write(chunk)
+                    time.sleep(max(0, 1.3 - (time.monotonic() - t)))
+            os.unlink(w)
+            os._exit(0)
+        children.append(pid)
+    time.sleep(2)
+    loaded, loaded_slow = play_read(name, seconds)
+    open(stop, 'wb').close()
+    for pid in children:
+        os.waitpid(pid, 0)
+    os.unlink(stop)
+    os.unlink(name)
+    print('share-media-play: with %d writers %.2f MiB/s, slowest 10 MiB %.2f s' % (writers, loaded, loaded_slow), flush=True)
+    print('python-probe: share media play OK', flush=True)
+
+
 def attempt(d, i):
     name = os.path.join(d, 'outage-%d.bin' % i)
     with open(name, 'wb') as f:
@@ -314,6 +373,8 @@ if mode == 'check':
     check(sys.argv[2])
 elif mode == 'write':
     write(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
+elif mode == 'play':
+    play(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
 elif mode == 'outage':
     outage(sys.argv[2])
 elif mode == 'lan':

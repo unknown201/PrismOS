@@ -67,12 +67,23 @@ const EHOSTUNREACH: u64 = 113;
 
 type R<T> = core::result::Result<T, u64>;
 
-/// When the request being served must be answered by (set per IPC request in `main`).
-static REQUEST_DEADLINE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+/// The service's two threads: the main endpoint's (every operation; the cameras' writes)
+/// and the reader's (files opened read-only: playback), each with connections of its own.
+const MAIN: usize = 0;
+const READER: usize = 1;
 
-fn deadline() -> u64 {
-    (sys::uptime_ms() + TIMEOUT_MS).min(REQUEST_DEADLINE.load(core::sync::atomic::Ordering::Relaxed))
+/// When the request each thread is serving must be answered by (set per IPC request).
+static REQUEST_DEADLINE: [core::sync::atomic::AtomicU64; 2] = [core::sync::atomic::AtomicU64::new(u64::MAX), core::sync::atomic::AtomicU64::new(u64::MAX)];
+
+fn deadline(role: usize) -> u64 {
+    (sys::uptime_ms() + TIMEOUT_MS).min(REQUEST_DEADLINE[role].load(core::sync::atomic::Ordering::Relaxed))
 }
+
+/// The host's share credentials, for both threads (init sends them once, to the main one).
+static CREDENTIALS: spin::Mutex<Option<Vec<(String, String, Credentials)>>> = spin::Mutex::new(None);
+
+/// The reader endpoint's send right handed out by READER (one copy, kept).
+static READER_SEND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
 // --- transport over netd -----------------------------------------------------------------------
 
@@ -92,6 +103,8 @@ struct Conn {
     /// EIO, and so did every reconnect (it copies too): the share was gone until a reboot.
     frame_for_netd: CapSlot,
     send_for_netd: CapSlot,
+    /// Which thread's request deadline applies (MAIN or READER).
+    role: usize,
     session: Session,
 }
 
@@ -113,7 +126,7 @@ fn net_call(m: ipc::Message) -> R<ipc::Reply> {
 }
 
 impl Conn {
-    fn connect(ip: u32, port: u16) -> R<Conn> {
+    fn connect(ip: u32, port: u16, role: usize) -> R<Conn> {
         let r = net_call(ipc::Message::new(net::TCP_CONNECT).word(ip as u64).word(port as u64).word(SOCKET_KIB).word(SOCKET_KIB))?;
         if r.label() != 0 {
             return Err(EHOSTUNREACH);
@@ -167,7 +180,7 @@ impl Conn {
         let mut guid = [0u8; 16];
         guid[..8].copy_from_slice(&sys::uptime_us().to_le_bytes());
         guid[8..].copy_from_slice(&(ip as u64 ^ 0x5052_4953_4D4F_5331).to_le_bytes());
-        Ok(Conn { h, ntf, frame, frame_va, send_frame, send_va, frame_for_netd, send_for_netd, session: Session::new(guid) })
+        Ok(Conn { h, ntf, frame, frame_va, send_frame, send_va, frame_for_netd, send_for_netd, role, session: Session::new(guid) })
     }
 
     fn wait(&self, deadline: u64) -> R<()> {
@@ -181,7 +194,7 @@ impl Conn {
     }
 
     fn send_all(&self, data: &[u8]) -> R<()> {
-        let deadline = deadline();
+        let deadline = deadline(self.role);
         let mut sent = 0;
         // Small requests travel inline; large ones (WRITE) through the send frame, a frame
         // load per call instead of a message (under a KiB) per call.
@@ -223,7 +236,7 @@ impl Conn {
 
     /// Exactly `need` bytes into `out`, through the receive frame.
     fn recv_exact(&self, out: &mut Vec<u8>, need: usize) -> R<()> {
-        let deadline = deadline();
+        let deadline = deadline(self.role);
         let start = out.len();
         while out.len() < start + need {
             let want = (start + need - out.len()).min(RECV_FRAME_PAGES as usize * 4096);
@@ -383,6 +396,8 @@ struct Service {
     /// The host's share credentials (server, share, login), from init once.
     credentials: Vec<(String, String, Credentials)>,
     credentials_set: bool,
+    /// MAIN or READER.
+    role: usize,
 }
 
 /// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
@@ -433,6 +448,7 @@ fn writable(path: &str) -> bool {
 impl Service {
     /// The connection of `tree`, made (or remade) as needed.
     fn conn(&mut self, tree: usize) -> R<&mut Conn> {
+        let role = self.role;
         let t = self.trees.get_mut(tree).ok_or(EBADF)?;
         if t.conn.is_none() && sys::uptime_ms() < t.down.0 {
             return Err(t.down.1);
@@ -447,7 +463,7 @@ impl Service {
             };
             let mut last = EIO;
             for creds in &attempts {
-                let mut c = match Conn::connect(t.ip, t.port) {
+                let mut c = match Conn::connect(t.ip, t.port, role) {
                     Ok(c) => c,
                     Err(e) => {
                         dprintln!("sharefsd: {}: cannot connect to port {}: errno {e}", t.server, t.port);
@@ -523,6 +539,11 @@ impl Service {
             return Err(EINVAL);
         }
         // No user in the mount: the host's credential for this share, if it gave one.
+        if self.credentials.is_empty()
+            && let Some(c) = CREDENTIALS.lock().as_ref()
+        {
+            self.credentials = c.clone();
+        }
         let host_part = server.split(':').next().unwrap_or(server);
         let creds = match self.credentials.iter().find(|(s, n, _)| (s == server || s == host_part) && n.eq_ignore_ascii_case(share_name)) {
             Some((_, _, c)) if creds.user.is_empty() => c.clone(),
@@ -902,7 +923,21 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
 
 fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
     let w = |i: usize| msg.word(i);
+    if svc.role == READER {
+        let read_only = match msg.label() {
+            share::CONNECT | share::READ | share::READ_FRAME | share::CLOSE | share::FSTAT | share::STATFS => true,
+            share::OPEN => w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC | share::OPEN_EXCL | share::OPEN_DIRECTORY) == 0,
+            _ => false,
+        };
+        if !read_only {
+            return Err(EINVAL);
+        }
+    }
     let r = match msg.label() {
+        share::READER => match READER_SEND.load(core::sync::atomic::Ordering::Relaxed) {
+            0 => Err(EINVAL),
+            ep => Ok(ipc::Message::new(0).cap(ep as CapSlot)),
+        },
         share::CONNECT => {
             let spec = text(msg, 0)?;
             svc.connect(&spec).map(|t| ipc::Message::new(0).word(t))
@@ -986,6 +1021,7 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::CREDENTIALS if !svc.credentials_set => {
             svc.credentials = parse_credentials(&text(msg, 0)?);
             svc.credentials_set = true;
+            *CREDENTIALS.lock() = Some(svc.credentials.clone());
             dprintln!("sharefsd: {} share credentials from the host", svc.credentials.len());
             Ok(ipc::Message::new(0))
         }
@@ -994,19 +1030,44 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
     r
 }
 
+fn new_service(role: usize) -> Service {
+    Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, role }
+}
+
 fn main(_arg: u64) {
-    let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; writes only under {})", share::WRITABLE.join("/, ") + "/");
-    let mut msg = ipc::recv(SHARE_EP).expect("recv");
+    // The reader thread and its endpoint; without them READER is refused and every
+    // request goes through this thread, as before.
+    if let Ok(ep) = ipc::endpoint_create()
+        && let Ok(send) = cap::copy(0, ep, 0, Rights::SEND | Rights::GRANT)
+    {
+        match prism_rt::thread::spawn(reader_main, ep as u64) {
+            Ok(_) => READER_SEND.store(send as u64, core::sync::atomic::Ordering::Relaxed),
+            Err(e) => dprintln!("sharefsd: no reader thread ({e:?}); reads share the main connection"),
+        }
+    }
+    serve_loop(new_service(MAIN), SHARE_EP);
+}
+
+extern "C" fn reader_main(ep: u64) -> ! {
+    serve_loop(new_service(READER), ep as CapSlot);
     loop {
-        REQUEST_DEADLINE.store(sys::uptime_ms() + TIMEOUT_MS, core::sync::atomic::Ordering::Relaxed);
+        let _ = ipc::recv(ep as CapSlot);
+    }
+}
+
+fn serve_loop(mut svc: Service, ep: CapSlot) {
+    let role = svc.role;
+    let mut msg = ipc::recv(ep).expect("recv");
+    loop {
+        REQUEST_DEADLINE[role].store(sys::uptime_ms() + TIMEOUT_MS, core::sync::atomic::Ordering::Relaxed);
         let reply = match handle(&mut svc, &msg) {
             Ok(m) => m,
             Err(e) => ipc::Message::new(1).word(e),
         };
-        msg = match reply.reply_recv(SHARE_EP) {
+        msg = match reply.reply_recv(ep) {
             Ok(m) => m,
-            Err(_) => ipc::recv(SHARE_EP).expect("recv"),
+            Err(_) => ipc::recv(ep).expect("recv"),
         };
     }
 }
