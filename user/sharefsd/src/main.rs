@@ -74,6 +74,57 @@ fn deadline() -> u64 {
     (sys::uptime_ms() + TIMEOUT_MS).min(REQUEST_DEADLINE.load(core::sync::atomic::Ordering::Relaxed))
 }
 
+// --- what the service did, every 30 s on the console ---------------------------------------------
+
+/// SMB exchanges (request out, reply in) and the time spent in them, since the last summary.
+static EXCHANGES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static EXCHANGE_US: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// Per request label: count, bytes (READ/WRITE and their frame forms), time, longest.
+struct Stats {
+    since_us: u64,
+    busy_us: u64,
+    by_label: [(u64, u64, u64, u64); 20],
+}
+
+impl Stats {
+    fn new() -> Stats {
+        Stats { since_us: sys::uptime_us(), busy_us: 0, by_label: [(0, 0, 0, 0); 20] }
+    }
+
+    fn add(&mut self, label: u64, bytes: u64, us: u64) {
+        self.busy_us += us;
+        if let Some(e) = self.by_label.get_mut(label as usize) {
+            e.0 += 1;
+            e.1 += bytes;
+            e.2 += us;
+            e.3 = e.3.max(us);
+        }
+        let span = sys::uptime_us() - self.since_us;
+        if span < 30_000_000 {
+            return;
+        }
+        // Reads and writes queue behind each other here (one thread, one connection per
+        // share): busy near 100% while playback is slow says they wait for each other; a
+        // long exchange time with the service mostly idle says the server is slow.
+        let names = ["", "connect", "stat", "open", "close", "read", "read-frame", "write", "write-frame", "readdir", "truncate", "unlink", "mkdir", "rename", "fstat", "flush", "credentials", "statfs", "", ""];
+        let exchanges = EXCHANGES.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let exchange_us = EXCHANGE_US.swap(0, core::sync::atomic::Ordering::Relaxed);
+        let mut line = alloc::format!(
+            "sharefsd: in {} s: busy {}%; {} SMB exchanges, {} ms avg on the wire;",
+            span / 1_000_000,
+            self.busy_us * 100 / span.max(1),
+            exchanges,
+            exchange_us / exchanges.max(1) / 1000
+        );
+        for (i, e) in self.by_label.iter().enumerate().filter(|(_, e)| e.0 > 0) {
+            line.push_str(&alloc::format!(" {} {} ({} KiB) {} ms avg {} ms max;", names[i], e.0, e.1 >> 10, e.2 / e.0 / 1000, e.3 / 1000));
+        }
+        dprintln!("{line}");
+        *self = Stats::new();
+    }
+}
+
 // --- transport over netd -----------------------------------------------------------------------
 
 struct Conn {
@@ -248,8 +299,11 @@ impl Conn {
 
     /// Send one request and read one reply message (without its transport header).
     fn exchange(&self, request: &[u8]) -> R<Vec<u8>> {
-        self.send_all(request)?;
-        self.recv_message()
+        let t = sys::uptime_us();
+        let r = self.send_all(request).and_then(|_| self.recv_message());
+        EXCHANGES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        EXCHANGE_US.fetch_add(sys::uptime_us() - t, core::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     fn recv_message(&self) -> R<Vec<u8>> {
@@ -997,13 +1051,20 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
 fn main(_arg: u64) {
     let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; writes only under {})", share::WRITABLE.join("/, ") + "/");
+    let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {
         REQUEST_DEADLINE.store(sys::uptime_ms() + TIMEOUT_MS, core::sync::atomic::Ordering::Relaxed);
+        let (label, bytes) = (msg.label(), match msg.label() {
+            share::READ | share::READ_FRAME | share::WRITE | share::WRITE_FRAME => msg.word(2),
+            _ => 0,
+        });
+        let t = sys::uptime_us();
         let reply = match handle(&mut svc, &msg) {
             Ok(m) => m,
             Err(e) => ipc::Message::new(1).word(e),
         };
+        stats.add(label, bytes, sys::uptime_us() - t);
         msg = match reply.reply_recv(SHARE_EP) {
             Ok(m) => m,
             Err(_) => ipc::recv(SHARE_EP).expect("recv"),
