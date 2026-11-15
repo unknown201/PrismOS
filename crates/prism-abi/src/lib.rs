@@ -1235,6 +1235,9 @@ pub mod gpu {
     /// (the low bytes are the parameter's value). The launches run in order, each waiting
     /// for the one before. Reply: data[0] = microseconds for the whole list.
     pub const LAUNCH_LIST: u64 = 15;
+    /// A channel on the video decoder engine with its decoder object (the first step of GPU
+    /// video decode; nothing is decoded). Same paging as BIOS: the text is the report.
+    pub const NVDEC: u64 = 16;
     pub const LAUNCH_ENTRY: usize = 128;
     /// Flags in the high bits of an entry's parameter count. NO_WAIT: the next launch may
     /// start before this one has finished (the client says they do not depend on each

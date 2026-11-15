@@ -188,6 +188,11 @@ pub struct Channel {
 impl Channel {
     /// VA space, instance block, USERD, GPFIFO, the channel object, bind and schedule.
     fn new(g: &mut Gsp, vram: &mut Vram, h_vaspace: u32, chid: u32, mthdbuf_size: u32) -> Result<Channel, String> {
+        Channel::on_engine(g, vram, h_vaspace, chid, mthdbuf_size, NV2080_ENGINE_TYPE_GRAPHICS)
+    }
+
+    /// As `new`, bound to `engine` (an `NV2080_ENGINE_TYPE_*`) instead of graphics.
+    fn on_engine(g: &mut Gsp, vram: &mut Vram, h_vaspace: u32, chid: u32, mthdbuf_size: u32, engine: u32) -> Result<Channel, String> {
         let bar0 = g.bar0;
         // Once RM sees a directory or channel it may retain its DMA addresses even
         // if an RPC fails. Pin construction state until a successful handoff/free.
@@ -224,7 +229,7 @@ impl Channel {
         // PHYSICAL, PRIVILEGED, USERD index value/page, USERD page fixed.
         put32(&mut a, 20, (1 << 5) | ((chid % 8) << 8) | ((chid / 8) << 12) | (1 << 21));
         put32(&mut a, 28, h_vaspace);
-        put32(&mut a, 128, NV2080_ENGINE_TYPE_GRAPHICS);
+        put32(&mut a, 128, engine);
         let desc = |a: &mut [u8], o: usize, base: u64, size: u64, space: u32, cache: u32| {
             put64(a, o, base);
             put64(a, o + 8, size);
@@ -237,9 +242,9 @@ impl Channel {
         desc(&mut a, 216, mthdbuf.pa, mthdbuf_size as u64, 1, 0);
         put32(&mut a, 244, 1 | (1 << 2) | (1 << 4)); // ADMIN, no error notifiers
         g.rm_alloc(H_CLIENT, H_DEVICE, h, TURING_CHANNEL_GPFIFO_A, &a)?;
-        g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_BIND, &NV2080_ENGINE_TYPE_GRAPHICS.to_le_bytes())?;
+        g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_BIND, &engine.to_le_bytes())?;
         g.rm_ctrl(H_CLIENT, h, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &[1, 0])?;
-        g.note(alloc::format!("channel {chid} ({h:#x}): VA space {h_vaspace:#x} (root PD {:#x}), instance block VRAM {inst_pa:#x}, USERD {:#x}, GPFIFO {:#x} at VA {gpfifo_va:#x}, bound to GR and scheduled", vmm.root_pa(), userd.pa, gpfifo.pa));
+        g.note(alloc::format!("channel {chid} ({h:#x}): VA space {h_vaspace:#x} (root PD {:#x}), instance block VRAM {inst_pa:#x}, USERD {:#x}, GPFIFO {:#x} at VA {gpfifo_va:#x}, bound to engine {engine:#x} and scheduled", vmm.root_pa(), userd.pa, gpfifo.pa));
         Ok(Channel { chid, h, h_vaspace, vmm: ManuallyDrop::into_inner(vmm), inst_pa,
             userd: ManuallyDrop::into_inner(userd), gpfifo: ManuallyDrop::into_inner(gpfifo),
             gpfifo_va, _mthdbuf: ManuallyDrop::into_inner(mthdbuf), gp_put: 0 })
@@ -347,6 +352,8 @@ pub struct Rm {
     pub kernel_keys: Vec<String>,
     /// Client frames mapped into the VA space (cap, VA, bytes): alive while gpud runs.
     pub mapped: Vec<(prism_abi::CapSlot, u64, u64)>,
+    /// The video decoder's channel once `gpu nvdec` made one (kept: the RM holds its memory).
+    pub nvdec: Option<Channel>,
 }
 
 /// Bring the RM objects and the compute channel up, then run the semaphore round trip.
@@ -421,7 +428,7 @@ pub fn bring_up(g: &mut Gsp) -> Result<Rm, String> {
 
     let mut rm = Rm { engines, gr_runlist, vram, ctx, chan: ManuallyDrop::into_inner(chan), token,
         push: ManuallyDrop::into_inner(push), push_va, sem: ManuallyDrop::into_inner(sem), sem_va,
-        log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, dma_residency: Default::default(), quarantine_caps: Vec::new(), kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
+        log: String::new(), fence: 0, compute_ready: false, root: None, qmd: None, dma_residency: Default::default(), quarantine_caps: Vec::new(), kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new(), nvdec: None };
     if let Err(e) = rm.semaphore_test(g) {
         // The scheduled channel may still access its pushbuffer, semaphores and tables.
         core::mem::forget(rm);
@@ -463,7 +470,7 @@ impl Rm {
             chan: ManuallyDrop::into_inner(chan), token, push: ManuallyDrop::into_inner(push), push_va,
             sem: ManuallyDrop::into_inner(sem), sem_va, log: String::new(), fence: 0, compute_ready: false,
             root: None, qmd: None, dma_residency: Default::default(), quarantine_caps: Vec::new(),
-            kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new() };
+            kernels: Vec::new(), kernel_keys: Vec::new(), mapped: Vec::new(), nvdec: None };
         if let Err(e) = context.semaphore_test(g) { core::mem::forget(context); return Err(e); }
         Ok(context)
     }
@@ -546,6 +553,29 @@ impl Rm {
     }
 
     /// Spin until the semaphore word at `off` reads `want`, handling GSP events meanwhile.
+    /// The first step of GPU video decode (docs/frigate-gpu.md): a channel of its own on
+    /// the NVDEC engine with a `NVC4B0_VIDEO_DECODER` object, as the RM hands them out. No
+    /// picture is decoded; the report says what the firmware answered.
+    pub fn nvdec_probe(&mut self, g: &mut Gsp) -> Result<String, String> {
+        let start = g.log.len();
+        if self.nvdec.is_some() {
+            return Ok(String::from("the video decoder channel is up (made earlier; see the console)\n"));
+        }
+        let engine = self.engines.iter().find(|e| e.rm_type == RM_ENGINE_TYPE_NVDEC0).ok_or("no NVDEC0 in the FIFO device info table")?;
+        g.note(alloc::format!("NVDEC0: runlist {}, engine description {:#x}", engine.runlist, engine.eng_desc));
+        let mthdbuf_size = g.mthdbuf_size()?;
+        // Channel 2: the third of the native USERD page (0 golden, 1 compute).
+        let chan = ManuallyDrop::new(Channel::on_engine(g, &mut self.vram, H_VASPACE + 2, 2, mthdbuf_size, NV2080_ENGINE_TYPE_NVDEC0)?);
+        // NV_BSP_ALLOCATION_PARAMETERS: size, prohibitMultipleInstances, engineInstance.
+        let mut p = [0u8; 12];
+        put32(&mut p, 0, 12);
+        g.rm_alloc(H_CLIENT, chan.h, H_NVDEC, NVC4B0_VIDEO_DECODER, &p)?;
+        let t = g.rm_ctrl(H_CLIENT, chan.h, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0u8; 4])?;
+        g.note(alloc::format!("NVC4B0_VIDEO_DECODER {H_NVDEC:#x} on channel 2; work submit token {:#x}", crate::dma::get32(&t, 0)));
+        self.nvdec = Some(ManuallyDrop::into_inner(chan));
+        Ok(g.log[start..].into())
+    }
+
     pub(crate) fn wait_sem(&mut self, g: &mut Gsp, off: usize, want: u32, timeout_us: u64, what: &str) -> Result<u64, String> {
         let result = self.wait_sem_inner(g, off, want, timeout_us, what);
         if result.is_err() { self.dma_residency.poison(); }

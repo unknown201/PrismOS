@@ -92,6 +92,7 @@ struct Gpu {
     rm: Option<chan::Rm>,
     chan_report: String,
     run_report: String,
+    nvdec_report: String,
     /// The last rendered image (its frame is shared with the client that asked).
     image: Option<render::Image>,
 }
@@ -208,7 +209,7 @@ fn probe() -> Result<Gpu, String> {
     let rom = rom::Rom::read(&bar0);
     let boot42 = bar0.rd32(NV_PMC_BOOT_42);
     let fw = fw::load(&rom, &bar0, chipset);
-    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new(), rm: None, chan_report: String::new(), run_report: String::new(), image: None })
+    Ok(Gpu { dev, bar0, bars, boot0, boot42, chipset, name: chip_name(chipset), gfw, vram, usable_mb, rom, fw, gsp: None, boot_report: String::new(), rm: None, chan_report: String::new(), run_report: String::new(), nvdec_report: String::new(), image: None })
 }
 
 fn main(_arg: u64) {
@@ -451,6 +452,24 @@ fn serve(mut g: Gpu, ep: CapSlot) -> ! {
                         ipc::Message::new(1).bytes(e.as_bytes())
                     }
                 }
+            }
+            gpu::NVDEC => {
+                ensure_channel(&mut g);
+                if msg.word(0) == 0 {
+                    g.nvdec_report = match (g.gsp.as_mut(), g.rm.as_mut()) {
+                        (Some(gsp), Some(rm)) => match rm.nvdec_probe(gsp) {
+                            Ok(log) => log,
+                            Err(e) => {
+                                dprintln!("gpud: NVDEC: {e}");
+                                alloc::format!("NVDEC FAILED: {e}\n")
+                            }
+                        },
+                        _ => String::from("no compute channel (see gpu chan)\n"),
+                    };
+                }
+                let (from, s) = (msg.word(0) as usize, &g.nvdec_report);
+                let end = (from + gpu::MAX_BYTES).min(s.len());
+                ipc::Message::new(0).word(s.len() as u64).bytes(if from < s.len() { &s.as_bytes()[from..end] } else { &[] })
             }
             gpu::BIOS | gpu::FIRMWARE | gpu::BOOT | gpu::CHANNEL | gpu::RUN => {
                 if matches!(msg.label(), gpu::BOOT | gpu::CHANNEL | gpu::RUN) && g.boot_report.is_empty() {

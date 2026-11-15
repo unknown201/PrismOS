@@ -23,10 +23,14 @@ pub const TURING_CHANNEL_GPFIFO_A: u32 = 0xc46f;
 pub const TURING_A: u32 = 0xc597;
 pub const TURING_COMPUTE_A: u32 = 0xc5c0;
 pub const TURING_DMA_COPY_A: u32 = 0xc5b5;
+/// The Turing video decoder (clc4b0.h; its methods are those of open-gpu-doc's clc5b0.h).
+pub const NVC4B0_VIDEO_DECODER: u32 = 0xc4b0;
 pub const NV2080_ENGINE_TYPE_COPY0: u32 = 9;
+/// cl2080_notification.h (535): NVDEC0 is the old BSP engine.
+pub const NV2080_ENGINE_TYPE_NVDEC0: u32 = 0x13;
 
 // Handles (nouveau's choices; the RM only needs them unique per client).
-pub use crate::handles::{H_CLIENT, H_DEVICE, H_SUBDEVICE, H_VASPACE, H_THREED, H_COMPUTE, H_CE, h_chan};
+pub use crate::handles::{H_CLIENT, H_DEVICE, H_SUBDEVICE, H_VASPACE, H_THREED, H_COMPUTE, H_CE, H_NVDEC, h_chan};
 
 // Controls.
 pub const NV2080_CTRL_CMD_FIFO_GET_DEVICE_INFO_TABLE: u32 = 0x2080_1112;
@@ -40,6 +44,7 @@ pub const NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN: u32 = 0xc36f_0108;
 
 /// RM engine types (`RM_ENGINE_TYPE_*`) and the NV2080 engine type of the graphics engine.
 pub const RM_ENGINE_TYPE_GR0: u32 = 1;
+pub const RM_ENGINE_TYPE_NVDEC0: u32 = 0x1d;
 pub const NV2080_ENGINE_TYPE_GRAPHICS: u32 = 1;
 
 /// One row of the FIFO device info table.
