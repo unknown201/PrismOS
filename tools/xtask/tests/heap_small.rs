@@ -107,6 +107,20 @@ fn check(p: *mut u8, len: usize, tag: u8, what: &str) {
 }
 
 fn hammer(heap: &Classes<Host>, seed: u64, rounds: usize) {
+    hammer_with(heap, seed, rounds, false)
+}
+
+/// The same with a cache of the thread's own, as every thread of a service has.
+fn hammer_cached(heap: &Classes<Host>, seed: u64, rounds: usize) {
+    hammer_with(heap, seed, rounds, true)
+}
+
+fn hammer_with(heap: &Classes<Host>, seed: u64, rounds: usize, cached: bool) {
+    let mut cache = small::Cache::new();
+    // Through the cache or past it: the two must mix (a thread without memory for a cache).
+    let alloc = |cache: &mut small::Cache, layout| unsafe { if cached { heap.alloc_in(cache, layout) } else { heap.alloc(layout) } };
+    let dealloc = |cache: &mut small::Cache, p, layout| unsafe { if cached { heap.dealloc_in(cache, p, layout) } else { heap.dealloc(p, layout) } };
+    let realloc = |cache: &mut small::Cache, p, layout, size| unsafe { if cached { heap.realloc_in(cache, p, layout, size) } else { heap.realloc(p, layout, size) } };
     let mut rng = Rng(seed);
     let mut live: Vec<(*mut u8, Layout, u8)> = Vec::new();
     for round in 0..rounds {
@@ -116,14 +130,14 @@ fn hammer(heap: &Classes<Host>, seed: u64, rounds: usize) {
             0 | 1 if !live.is_empty() => {
                 let (p, layout, tag) = live.swap_remove(rng.below(live.len() as u64) as usize);
                 check(p, layout.size(), tag, "before free");
-                unsafe { heap.dealloc(p, layout) };
+                dealloc(&mut cache, p, layout);
             }
             // Resize one: within its class, to another class, to the big heap and back.
             2 if !live.is_empty() => {
                 let i = rng.below(live.len() as u64) as usize;
                 let (p, layout, old_tag) = live[i];
                 let new_size = some_size(&mut rng);
-                let q = unsafe { heap.realloc(p, layout, new_size) };
+                let q = realloc(&mut cache, p, layout, new_size);
                 assert!(!q.is_null());
                 assert_eq!(q as usize % layout.align(), 0, "realloc lost the alignment");
                 check(q, layout.size().min(new_size), old_tag, "after realloc");
@@ -132,7 +146,7 @@ fn hammer(heap: &Classes<Host>, seed: u64, rounds: usize) {
             }
             _ => {
                 let layout = Layout::from_size_align(some_size(&mut rng), some_align(&mut rng)).unwrap();
-                let p = unsafe { heap.alloc(layout) };
+                let p = alloc(&mut cache, layout);
                 assert!(!p.is_null());
                 assert_eq!(p as usize % layout.align(), 0, "alloc ignored the alignment {}", layout.align());
                 fill(p, layout.size(), tag);
@@ -142,8 +156,50 @@ fn hammer(heap: &Classes<Host>, seed: u64, rounds: usize) {
     }
     for (p, layout, tag) in live {
         check(p, layout.size(), tag, "at the end");
-        unsafe { heap.dealloc(p, layout) };
+        dealloc(&mut cache, p, layout);
     }
+    heap.flush(&mut cache);
+}
+
+#[test]
+fn eight_threads_with_caches_and_two_without_keep_every_block_intact() {
+    let heap = std::sync::Arc::new(Classes::new(Host::new(4096)));
+    let threads: Vec<_> = (0..10u64)
+        .map(|t| {
+            let heap = heap.clone();
+            std::thread::spawn(move || if t < 8 { hammer_cached(&heap, 0xA5A5_5A5A ^ (t + 1) * 0x9E37_79B9, 80_000) } else { hammer(&heap, 77 + t, 40_000) })
+        })
+        .collect();
+    for t in threads {
+        t.join().unwrap();
+    }
+    // Everything is free again and no slab changed its size: a second round needs no new slab.
+    let before = heap.slabs_by_class();
+    hammer_cached(&heap, 5, 20_000);
+    assert_eq!(heap.slabs_by_class(), before);
+}
+
+#[test]
+fn a_thread_that_only_frees_hands_its_blocks_on() {
+    // Blocks allocated by one thread and freed by another (a reply built by a serve thread
+    // and dropped by the event thread) come back to the first through the shared chains.
+    let heap = Classes::new(Host::new(64));
+    let (mut a, mut b) = (small::Cache::new(), small::Cache::new());
+    let layout = Layout::from_size_align(48, 8).unwrap();
+    for round in 0..200 {
+        let blocks: Vec<*mut u8> = (0..500).map(|_| unsafe { heap.alloc_in(&mut a, layout) }).collect();
+        assert!(blocks.iter().all(|p| !p.is_null()));
+        let mut sorted = blocks.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(sorted.len(), 500, "round {round}: a block was given out twice");
+        for p in blocks {
+            unsafe { heap.dealloc_in(&mut b, p, layout) };
+        }
+    }
+    // 500 blocks of 64 bytes go round: one slab holds 1024, and the freeing thread keeps
+    // at most two batches back.
+    assert!(heap.slabs_by_class()[2] <= 2, "{:?}", heap.slabs_by_class());
 }
 
 #[test]

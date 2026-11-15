@@ -486,18 +486,58 @@ The times are from submit to the engine's semaphore, per picture; the first pict
 the engine wakes takes about 250 ms. Reading a picture out of the surface's blocks on the
 CPU is not in them and is not how step 5 will take frames.
 
-Not done in this step: field pictures and MBAFF (refused), picture order count type 1
-(refused), scaling lists in the stream (refused), gaps in `frame_num`, output in display
-order for streams with B frames (pictures come out in decoding order; the cameras here
-send none). A call's buffers are kept until gpud restarts; a stream session that owns
-and frees them comes with step 5.
+Not done: field pictures and MBAFF (refused), picture order count type 1 (refused),
+scaling lists in the stream (refused), gaps in `frame_num`, output in display order for
+streams with B frames (pictures come out in decoding order; the cameras here send none).
+
+**Decode sessions (2026-11-15).** A camera's stream arrives a picture at a time, so gpud
+decodes in sessions (`gpu::NVDEC_OPEN`, `NVDEC_PICTURE`, `NVDEC_CLOSE`): a session keeps
+the stream's parameter sets and reference frames, takes one access unit per request and
+writes the displayed picture, scaled to the size asked for, as planar 4:2:0. The scaling
+is done by gpud on the CPU straight out of the surface's blocks (the mean of four samples
+per output sample, 3 to 4 ms for 2592x1944 to 640x480); a kernel on the card can replace
+it. A session's buffers serve the next stream of that size when it closes.
+
+Two things the camera's pace changes. The card clocks down between pictures: decoding
+the garage camera's 5 MP stream back to back took 2.7 ms a picture, at the pace of a
+stream 8 to 10 ms. And gpud must not burn that time: a picture nobody takes out (three of
+four when Frigate wants 5 of a camera's 20 frames a second) is submitted and not waited
+for, the stream's next unit waits for it instead, and a wait sleeps a millisecond at a
+time rather than looking.
+
+**Step 5, first form, running live (2026-11-15): Frigate's detect streams.** Frigate
+reaches the decoder the way it reaches the detector, through the `gpu-detect` service
+(`detectd` hands `DECODE_OPEN`, `DECODE`, `DECODE_CLOSE` on to gpud; linuxd gives a
+process its own sessions through the detection system call, operations 2 to 4, and closes
+them when the process ends). The launcher opens and closes one session at start; where
+that works it sets `PRISM_GPU_DECODE=1`, and Frigate's command for a detect stream is then
+run by `frigate/prism_decode.py` (a patch of `_get_ffmpeg_cmd`, in
+`tools/build_frigate_runtime.py`). That program has FFmpeg copy the camera's H.264 stream
+to a pipe, cuts it into access units, has the card decode every picture and takes out,
+scaled, the ones Frigate's frame rate asks for. FFmpeg decodes as before wherever this
+cannot be: no grant, no GPU, a camera that sends HEVC, a stream the decoder refuses.
+`PRISM_GPU_DECODE=0` in `/config/prism.env` turns it off.
+
+Checks: `run frigate-gpu-check -B /gpu-decode.py [clip]` decodes a recorded stream from
+inside the Frigate runtime and compares every picture with FFmpeg's (PASS for `p-high`
+and for the garage camera's recording); `tools/test_frigate_gpu.py` has the cutting of a
+stream into access units. Live on VM 126 with the five cameras (10:13 to 10:18 UTC): all
+five detect streams decoded by the card at 5.0 to 5.1 frames a second, the garage
+camera's from its 2592x1944 main stream, pictures clean.
+
+**What it did to the CPU, and what the CPU is really spent on.** Nothing visible: 1.7
+cores busy in the guest, against 1.3 the night before with FFmpeg decoding. A kernel
+profile of 25 s said why: linuxd 1.19 cores, netd 0.23, gpud 0.03, every Linux program
+together about 0.2. Decoding was never the cost; serving Linux system calls is. Half of
+linuxd's time was in its allocator's two functions (see `user/prism-rt/src/small.rs`,
+"A cache per thread"), which is the first thing changed.
 
 **What remains, in order, with my estimates:**
 
 | Step | Size |
 |---|---|
-| 4. HEVC: the porch camera's main stream is HEVC (2026-11-15); the detect path only needs it if that camera's sub stream is too | 3 to 4 days |
-| 5. Frigate's detect path on it: frames scaled on the card to the detect size and handed to Frigate without FFmpeg decoding (a native camera reader as `recorderd` is for recording, or an FFmpeg hardware-decode device); the detector can then take its input straight from VRAM | 1 to 2 weeks |
+| 4. HEVC: the porch camera's main stream is HEVC (2026-11-15); every detect stream here is H.264, so nothing waits on it | 3 to 4 days |
+| 5, second form. Scaling on the card and the frame handed to the detector in VRAM; a native reader instead of FFmpeg and a Python program per camera | 1 to 2 weeks |
 
 The camera benchmark measured CPU decode at about 3% of the machine for five sub streams
 at 20 fps, so step 5's gain is in the copies and the scaling around decode more than in

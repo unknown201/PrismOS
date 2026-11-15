@@ -142,6 +142,8 @@ pub fn yield_now() {
 }
 
 pub fn thread_exit() -> ! {
+    // The blocks this thread kept for itself are the other threads' again.
+    crate::mem::heap::thread_done();
     syscall0(Syscall::ThreadExit);
     loop {
         core::hint::spin_loop();

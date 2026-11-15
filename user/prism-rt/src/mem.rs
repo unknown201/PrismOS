@@ -282,18 +282,62 @@ pub mod heap {
         HEAP.0.slabs_by_class()
     }
 
+    /// The word of a thread's block that holds the address of its small-block cache.
+    const CACHE_WORD: usize = 0;
+
+    /// The calling thread's small-block cache, made at its first allocation; None when
+    /// there is no memory for one (the shared lists serve the thread then).
+    fn cache() -> Option<&'static mut crate::small::Cache> {
+        use crate::small::{Backing, Cache};
+        let block = crate::thread_block();
+        if block._reserved[CACHE_WORD] == 0 {
+            let p = HEAP.0.backing().alloc_big(Layout::new::<Cache>()) as *mut Cache;
+            if p.is_null() {
+                return None;
+            }
+            // SAFETY: a fresh block of the cache's size and alignment.
+            unsafe { p.write(Cache::new()) };
+            block._reserved[CACHE_WORD] = p as u64;
+        }
+        // SAFETY: the word holds this thread's cache, which only this thread reaches.
+        Some(unsafe { &mut *(block._reserved[CACHE_WORD] as *mut Cache) })
+    }
+
+    /// The calling thread ends: what its cache holds goes back to the shared lists.
+    pub fn thread_done() {
+        use crate::small::{Backing, Cache};
+        let block = crate::thread_block();
+        let p = core::mem::replace(&mut block._reserved[CACHE_WORD], 0) as *mut Cache;
+        if !p.is_null() {
+            // SAFETY: the thread's own cache, from `cache()`; nothing refers to it any more.
+            unsafe {
+                HEAP.0.flush(&mut *p);
+                HEAP.0.backing().free_big(p as *mut u8, Layout::new::<Cache>());
+            }
+        }
+    }
+
     unsafe impl GlobalAlloc for GrowHeap {
         unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
             // SAFETY (all three): the caller's GlobalAlloc contract, passed on unchanged.
-            unsafe { self.0.alloc(layout) }
+            match cache() {
+                Some(c) => unsafe { self.0.alloc_in(c, layout) },
+                None => unsafe { self.0.alloc(layout) },
+            }
         }
 
         unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-            unsafe { self.0.dealloc(ptr, layout) }
+            match cache() {
+                Some(c) => unsafe { self.0.dealloc_in(c, ptr, layout) },
+                None => unsafe { self.0.dealloc(ptr, layout) },
+            }
         }
 
         unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
-            unsafe { self.0.realloc(ptr, layout, new_size) }
+            match cache() {
+                Some(c) => unsafe { self.0.realloc_in(c, ptr, layout, new_size) },
+                None => unsafe { self.0.realloc(ptr, layout, new_size) },
+            }
         }
     }
 

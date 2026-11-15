@@ -22,6 +22,14 @@
 //! it is full, or a slab cannot be mapped, small requests are served by the big heap
 //! (correct, just slower), and their frees go back there because their addresses say so.
 //!
+//! **A cache per thread.** One lock per size was still one lock for every thread: with
+//! Frigate's five cameras linuxd's serve threads spent half their time in `alloc_small`
+//! and `dealloc` (0.56 of 1.19 cores, VM 126, 2026-11-15), the lists' cache lines passing
+//! from CPU to CPU. A thread now keeps a few blocks of each size to itself (`Cache`) and
+//! goes to the shared lists only for a whole batch at a time: a chain of `batch` blocks,
+//! taken or given back with one lock and two writes. A thread that only frees (a reply
+//! built by one thread and dropped by another) hands its blocks on a batch at a time.
+//!
 //! No dependencies beyond `core`, so the host tests (`tools/xtask/tests/heap_small.rs`) run
 //! this file as it is.
 
@@ -53,6 +61,8 @@ pub trait Backing {
 }
 
 /// A size's free list: the first free block, each holding the address of the next.
+/// (A cache line to itself: the sizes do not share one.)
+#[repr(align(64))]
 struct List {
     locked: AtomicBool,
     head: UnsafeCell<*mut u8>,
@@ -83,9 +93,37 @@ impl List {
     }
 }
 
+/// Blocks a thread keeps to itself, per size: a list like the shared one, and its length.
+pub struct Cache {
+    head: [*mut u8; CLASSES],
+    count: [u32; CLASSES],
+}
+
+impl Cache {
+    pub const fn new() -> Cache {
+        Cache { head: [core::ptr::null_mut(); CLASSES], count: [0; CLASSES] }
+    }
+}
+
+impl Default for Cache {
+    fn default() -> Cache {
+        Cache::new()
+    }
+}
+
+/// Blocks that move between a thread's cache and the shared lists at once: a thread holds
+/// at most twice this many of a size (128 KiB of the largest).
+#[inline]
+pub fn batch(class: usize) -> u32 {
+    if class_size(class) <= 256 { 32 } else { 8 }
+}
+
 pub struct Classes<B> {
     backing: B,
     lists: [List; CLASSES],
+    /// Whole batches: the first block of a chain of `batch` blocks, whose second word is
+    /// the next chain's first block.
+    chains: [List; CLASSES],
     /// Slabs handed out so far (some may have failed to map: their `owner` stays 0).
     slabs: AtomicUsize,
     /// Per slab: 0 = not a small-block slab (yet), else its size class + 1.
@@ -113,6 +151,7 @@ impl<B: Backing> Classes<B> {
         Classes {
             backing,
             lists: [const { List::new() }; CLASSES],
+            chains: [const { List::new() }; CLASSES],
             slabs: AtomicUsize::new(0),
             owner: [const { AtomicU8::new(0) }; MAX_SLABS],
         }
@@ -186,6 +225,177 @@ impl<B: Backing> Classes<B> {
         }
         list.unlock();
         slab
+    }
+
+    /// A block of `class` for the thread whose cache this is.
+    fn alloc_cached(&self, cache: &mut Cache, class: usize) -> *mut u8 {
+        let head = cache.head[class];
+        if !head.is_null() {
+            // SAFETY: a cached block is free and holds the next cached block's address.
+            cache.head[class] = unsafe { head.cast::<*mut u8>().read() };
+            cache.count[class] -= 1;
+            return head;
+        }
+        // Empty: a whole chain, when there is one. Its first block is the caller's.
+        let chains = &self.chains[class];
+        chains.lock();
+        // SAFETY: the list is locked; a chain's first block holds the next chain in its second word.
+        let chain = unsafe { *chains.head.get() };
+        if !chain.is_null() {
+            unsafe { *chains.head.get() = chain.cast::<*mut u8>().add(1).read() };
+        }
+        chains.unlock();
+        if !chain.is_null() {
+            // SAFETY: the chain is ours now: `batch` blocks, the last one's link null.
+            cache.head[class] = unsafe { chain.cast::<*mut u8>().read() };
+            cache.count[class] = batch(class) - 1;
+            return chain;
+        }
+        // No chain: loose blocks (a slab's, cut up not long ago), a batch of them at once.
+        let list = &self.lists[class];
+        list.lock();
+        // SAFETY: the list is locked; each free block holds the next one's address.
+        let first = unsafe { *list.head.get() };
+        let (mut last, mut taken) = (first, 0);
+        if !first.is_null() {
+            taken = 1;
+            while taken < batch(class) {
+                let next = unsafe { last.cast::<*mut u8>().read() };
+                if next.is_null() {
+                    break;
+                }
+                last = next;
+                taken += 1;
+            }
+            unsafe {
+                *list.head.get() = last.cast::<*mut u8>().read();
+                last.cast::<*mut u8>().write(core::ptr::null_mut());
+            }
+        }
+        list.unlock();
+        if first.is_null() {
+            return self.alloc_small(class);
+        }
+        // SAFETY: `first` to `last` are ours, linked, ending in null.
+        cache.head[class] = unsafe { first.cast::<*mut u8>().read() };
+        cache.count[class] = taken - 1;
+        first
+    }
+
+    /// A block of `class` back from the thread whose cache this is.
+    fn dealloc_cached(&self, cache: &mut Cache, class: usize, ptr: *mut u8) {
+        // SAFETY: the block is the caller's to give back, at least 16 bytes.
+        unsafe { ptr.cast::<*mut u8>().write(cache.head[class]) };
+        cache.head[class] = ptr;
+        cache.count[class] += 1;
+        let batch = batch(class);
+        if cache.count[class] < 2 * batch {
+            return;
+        }
+        // Twice a batch: the newer half goes to the shared chains as one.
+        let chain = cache.head[class];
+        let mut last = chain;
+        for _ in 1..batch {
+            // SAFETY: the cache holds at least `2 * batch` linked blocks.
+            last = unsafe { last.cast::<*mut u8>().read() };
+        }
+        unsafe {
+            cache.head[class] = last.cast::<*mut u8>().read();
+            last.cast::<*mut u8>().write(core::ptr::null_mut());
+        }
+        cache.count[class] -= batch;
+        let chains = &self.chains[class];
+        chains.lock();
+        // SAFETY: the list is locked; the chain's first block takes the old head in its second word.
+        unsafe {
+            chain.cast::<*mut u8>().add(1).write(*chains.head.get());
+            *chains.head.get() = chain;
+        }
+        chains.unlock();
+    }
+
+    /// Everything a cache holds goes back to the shared lists (its thread ends).
+    pub fn flush(&self, cache: &mut Cache) {
+        for class in 0..CLASSES {
+            let first = core::mem::replace(&mut cache.head[class], core::ptr::null_mut());
+            cache.count[class] = 0;
+            if first.is_null() {
+                continue;
+            }
+            let mut last = first;
+            loop {
+                // SAFETY: the cache's blocks are linked and end in null.
+                let next = unsafe { last.cast::<*mut u8>().read() };
+                if next.is_null() {
+                    break;
+                }
+                last = next;
+            }
+            let list = &self.lists[class];
+            list.lock();
+            // SAFETY: the list is locked; the last block takes the old head.
+            unsafe {
+                last.cast::<*mut u8>().write(*list.head.get());
+                *list.head.get() = first;
+            }
+            list.unlock();
+        }
+    }
+
+    /// `alloc` for a thread with a cache.
+    ///
+    /// # Safety
+    /// As `GlobalAlloc::alloc`; `cache` is the calling thread's own.
+    pub unsafe fn alloc_in(&self, cache: &mut Cache, layout: Layout) -> *mut u8 {
+        if let Some(class) = class_of(layout) {
+            let p = self.alloc_cached(cache, class);
+            if !p.is_null() {
+                return p;
+            }
+        }
+        self.backing.alloc_big(layout)
+    }
+
+    /// `dealloc` for a thread with a cache.
+    ///
+    /// # Safety
+    /// As `GlobalAlloc::dealloc`; `cache` is the calling thread's own.
+    pub unsafe fn dealloc_in(&self, cache: &mut Cache, ptr: *mut u8, layout: Layout) {
+        if ptr.is_null() {
+            return;
+        }
+        let Some(class) = self.slab_class(ptr) else {
+            // SAFETY: not a small block, so it came from the big heap with this layout.
+            return unsafe { self.backing.free_big(ptr, layout) };
+        };
+        let size = class_size(class);
+        if class_of(layout) != Some(class) || !(ptr as usize - self.backing.small_base()).is_multiple_of(size) {
+            panic!("heap: a {size}-byte block at {ptr:p} freed as {} bytes aligned {}", layout.size(), layout.align());
+        }
+        self.dealloc_cached(cache, class, ptr);
+    }
+
+    /// `realloc` for a thread with a cache.
+    ///
+    /// # Safety
+    /// As `GlobalAlloc::realloc`; `cache` is the calling thread's own.
+    pub unsafe fn realloc_in(&self, cache: &mut Cache, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
+        // SAFETY: the caller vouches for `new_size` with the old alignment.
+        let new_layout = unsafe { Layout::from_size_align_unchecked(new_size, layout.align()) };
+        if let Some(class) = self.slab_class(ptr)
+            && class_of(new_layout) == Some(class)
+        {
+            return ptr;
+        }
+        // SAFETY: the caller's contract; the old block is valid for `layout.size()` bytes.
+        unsafe {
+            let new = self.alloc_in(cache, new_layout);
+            if !new.is_null() {
+                core::ptr::copy_nonoverlapping(ptr, new, layout.size().min(new_size));
+                self.dealloc_in(cache, ptr, layout);
+            }
+            new
+        }
     }
 
     /// # Safety
