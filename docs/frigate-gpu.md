@@ -430,6 +430,19 @@ does the same: 4096 bytes (`FLCN_CTX_ENG_BUFFER_SIZE_HW`) of zeroed VRAM mapped 
 channel's VA space, then `NV2080_CTRL_CMD_GPU_PROMOTE_CTX` with that virtual address, the
 engine type and the channel. The class list also shows the encoder (`0xc4b7`).
 
+**Step 2, started, not working yet.** `crates/prism-h264` reads the stream (NAL units,
+SPS, PPS, the start of a slice header; checked against FFmpeg's `trace_headers`) and
+builds `nvdec_h264_pic_s` (0x2FC bytes: the header's "0x10 bytes" comment on its first
+member is stale, it is 52). `Rm::nvdec_intra` in gpud hands the decoder its buffers
+(system memory mapped in the decoder's channel), pushes the methods in the order FFmpeg's
+nvtegra decoder uses and waits on a host semaphore; `detect decode <h264 url> <nv12 url>`
+compares the picture with FFmpeg's. The first run on the card (2026-11-15) ended in
+`firmware: RC triggered: engine type 0x13 chid 2 exception type 31 scope 1` with the
+status block still zero, with and without `SET_OBJECT`: the engine faulted before decoding.
+Not diagnosed. First things to check: whether the engine accepts system-memory buffers
+mapped this way (the context buffer that works is VRAM), and the subchannel the methods
+go to.
+
 **What remains, in order, with my estimates:**
 
 | Step | Size |
