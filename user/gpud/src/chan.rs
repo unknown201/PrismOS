@@ -566,12 +566,38 @@ impl Rm {
         let mthdbuf_size = g.mthdbuf_size()?;
         // Channel 2: the third of the native USERD page (0 golden, 1 compute).
         let chan = ManuallyDrop::new(Channel::on_engine(g, &mut self.vram, H_VASPACE + 2, 2, mthdbuf_size, NV2080_ENGINE_TYPE_NVDEC0)?);
+        // What the RM offers on this device (NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2: a count,
+        // then up to 160 class numbers): the video classes end in b0 (decode), b7 (encode).
+        let mut video: Vec<u32> = Vec::new();
+        match g.rm_ctrl(H_CLIENT, H_DEVICE, NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2, &[0u8; 644]) {
+            Ok(list) => {
+                let n = (crate::dma::get32(&list, 0) as usize).min(160);
+                let classes: Vec<u32> = (0..n).map(|i| crate::dma::get32(&list, 4 + i * 4)).collect();
+                video = classes.iter().copied().filter(|c| matches!(c & 0xff, 0xb0 | 0xb7 | 0xd1)).collect();
+                g.note(alloc::format!("{n} classes on the device; video: {}", video.iter().map(|c| alloc::format!("{c:#x}")).collect::<Vec<_>>().join(" ")));
+            }
+            Err(e) => g.note(alloc::format!("class list: {e}")),
+        }
         // NV_BSP_ALLOCATION_PARAMETERS: size, prohibitMultipleInstances, engineInstance.
         let mut p = [0u8; 12];
         put32(&mut p, 0, 12);
-        g.rm_alloc(H_CLIENT, chan.h, H_NVDEC, NVC4B0_VIDEO_DECODER, &p)?;
+        let mut made = None;
+        let mut tries: Vec<(u32, &[u8])> = alloc::vec![(NVC4B0_VIDEO_DECODER, &p[..]), (NVC4B0_VIDEO_DECODER, &[][..])];
+        for &c in video.iter().filter(|&&c| c & 0xff == 0xb0 && c != NVC4B0_VIDEO_DECODER) {
+            tries.push((c, &p[..]));
+        }
+        for (i, (class, params)) in tries.into_iter().enumerate() {
+            match g.rm_alloc(H_CLIENT, chan.h, H_NVDEC + i as u32, class, params) {
+                Ok(_) => {
+                    made = Some((class, H_NVDEC + i as u32));
+                    break;
+                }
+                Err(e) => g.note(alloc::format!("decoder class {class:#x} with {} parameter bytes: {e}", params.len())),
+            }
+        }
+        let (class, handle) = made.ok_or("the RM made no decoder object on the channel")?;
         let t = g.rm_ctrl(H_CLIENT, chan.h, NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN, &[0u8; 4])?;
-        g.note(alloc::format!("NVC4B0_VIDEO_DECODER {H_NVDEC:#x} on channel 2; work submit token {:#x}", crate::dma::get32(&t, 0)));
+        g.note(alloc::format!("video decoder class {class:#x} ({handle:#x}) on channel 2; work submit token {:#x}", crate::dma::get32(&t, 0)));
         self.nvdec = Some(ManuallyDrop::into_inner(chan));
         Ok(g.log[start..].into())
     }
