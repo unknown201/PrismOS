@@ -168,7 +168,7 @@ for everything). Where 4 KiB granularity helps:
 | First touch beyond what is used | 0.05 to 0.15 GiB | Several hundred thread stacks, malloc arena tails and sparse heaps, each rounded up to 64 KiB per touched spot. |
 | Second copies and frames kept alive by split pieces; `MADV_DONTNEED` that frees nothing | 0.05 to 0.15 GiB | Grows with uptime; Python and glibc return memory with `madvise` and partial `munmap`. |
 | Library `.data`/GOT copies in exec'd processes (FFmpeg per segment, nginx, go2rtc) | 0.02 to 0.05 GiB | About 100 libraries per FFmpeg, 64 KiB copied where 4 to 8 KiB are written. |
-| **Total** | **0.4 to 0.9 GiB** | Frigate from about 2.45 GiB to about 1.6 to 2.0 GiB. |
+| **Total** | **0.4 to 0.9 GiB; measured ~0.75 GiB on VM 136 (Section 4.1)** | Frigate from about 2.45 GiB to about 1.6 to 2.0 GiB. |
 
 What this does not close: library images are held whole (`vfs::IMAGES`: every byte of
 every mapped `.so`, where Linux keeps only the touched pages in its page cache). That is
@@ -207,6 +207,23 @@ dirty 81.9) and FFmpeg (21.8 / 17.7) gain little. With cameras (VM 136: about 15
 and FFmpeg per camera) the copy part should scale with the number of forked processes,
 so the 0.3 to 0.6 GiB estimate above for copies after fork looks right. A scan of all 12
 processes took 141 ms of linuxd's event thread.
+
+**On VM 136 with the cameras on** (the live Frigate deployment, about 10 minutes after
+start, 40 processes; MEMSCAN lines in the deploy worktree's `out/vm136-serial-history.log`,
+last scan 184 ms):
+
+| Bucket | Held | Written (dirty) | Read only |
+| --- | --- | --- | --- |
+| Fresh private memory | 528.7 MiB | 268.1 MiB | 34.2 MiB |
+| Copy-on-write copies | 691.5 MiB | 179.6 MiB | 67.0 MiB |
+| Still shared copy-on-write | 887.3 MiB | (not a saving) | 35.7 MiB read |
+
+**4 KiB would save about 772.5 MiB (0.75 GiB).** That is above the middle of the 0.4 to
+0.9 GiB estimate in Section 4, towards its upper end. Copies after fork are about
+512 MiB of it (691.5 held, 179.6 written) and fresh private memory about 261 MiB. The
+largest single process is a forked Frigate Python process (frigate-check pid 254, about
+63.9 MiB: 133.6 MiB of copies of which 78.2 written). The scans over the 10 minutes
+moved little (767.3, 770.9, 772.5 MiB).
 
 Caveat: the dirty bit counts a page written by linuxd through the mirror as well (it is
 what Linux would have allocated too); an `mprotect` after a copy relabels the VMA, moving
