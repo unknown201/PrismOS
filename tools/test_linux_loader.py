@@ -270,6 +270,10 @@ def main():
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
+            # Futex waits on unmapped memory (tools/build_futex_fault.py; the kernel must
+            # answer EFAULT, never fault itself).
+            if 'futex-fault' in names:
+                cases.append(('run futex-fault', b'futex-fault: OK'))
             if options.live:
                 # The live cameras take minutes to connect and record under TCG.
                 cases.append(('run frigate-live-check', b'frigate-app: live cameras, streams and recordings '))
