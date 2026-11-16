@@ -1100,7 +1100,7 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
 }
 
 /// Receive into `buf`; Ok(None) = nothing yet (caller blocks or EAGAINs).
-fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>, i64> {
+fn recv_into(t: &mut Task, fd: u64, si: usize, buf: u64, len: u64) -> Result<Option<i64>, i64> {
     let s = t.sockets[si].as_ref().ok_or(EBADF)?;
     if s.dgram {
         return Ok(udp_recv(t, si, buf, len)?.map(|(n, _, _)| n));
@@ -1110,6 +1110,7 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
     // Bytes fetched ahead come first (a short read is fine for a stream).
     let ahead = take_ahead(t, ep, h, buf, len)?;
     if ahead > 0 {
+        drained(t, fd, ep, h);
         return Ok(Some(ahead as i64));
     }
     // Nothing buffered: everything netd holds, in one call; what the caller has no room
@@ -1118,7 +1119,20 @@ fn recv_into(t: &mut Task, si: usize, buf: u64, len: u64) -> Result<Option<i64>,
     if n == 0 {
         return Ok((state & 0xff == net::TCP_FINISHED).then_some(0));
     }
+    drained(t, fd, ep, h);
     Ok(Some(give as i64))
+}
+
+/// A read took the last byte linuxd held for the connection: what netd receives from now
+/// on is new data, and on Linux new data is an EPOLLET edge whatever the readiness was.
+/// nginx asks FIONREAD, reads exactly that many bytes (no short read, no EAGAIN) and waits
+/// for the next edge (ngx_unix_recv's `available`); bytes that came in meanwhile left
+/// EPOLLIN set, so no edge followed and Frigate's live view stopped after about 192 KiB
+/// (VM 136). The item reports EPOLLIN again at the next epoll_wait if bytes are there.
+fn drained(t: &mut Task, fd: u64, ep: CapSlot, h: u64) {
+    if ahead_len(ep, h) == 0 {
+        rearm(t, fd, EPOLLIN);
+    }
 }
 
 pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
@@ -1130,7 +1144,7 @@ pub fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
     if !t.mm.check(buf, len) {
         return Action::Ret(-EFAULT);
     }
-    match recv_into(t, si, buf, len) {
+    match recv_into(t, fd, si, buf, len) {
         Ok(Some(n)) => {
             if (n as u64) < len {
                 short_read(t, fd);
@@ -1414,7 +1428,7 @@ fn recvmsg_into(t: &mut Task, fd: u64, msg: u64, flags: u64) -> Result<Option<i6
         }
         return Ok(Some(n));
     }
-    recv_into(t, si, base, len)
+    recv_into(t, fd, si, base, len)
 }
 
 fn recvmsg(t: &mut Task, _ti: usize, fd: u64, msg: u64, flags: u64) -> Action {

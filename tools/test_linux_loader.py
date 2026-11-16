@@ -53,6 +53,10 @@ STRESS_CASES = [
     ('relay', 20, {}),
     # A server's download to the host (nginx sending a recording): MiB/s, a figure.
     ('sendrate', 30, {}),
+    # The browser live view: a WebSocket through the real nginx from a go2rtc-like source.
+    # Its workload must get 10.0.2.16 or .17 (the forwarded addresses): run it first or
+    # alone (PRISM_TEST_STRESS=wssource), after other workloads it gets .18.
+    ('wssource', 40, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
@@ -326,7 +330,11 @@ def main():
                 # Cases that listen on localhost run in a workload with a network of its own
                 # (loopback-check-a: `run` takes the arguments for this run).
                 cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
+                         if case != 'wssource' else ('run ws-proxy-check', b'python-probe: stress wssource OK')
                          for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
+                # ws-proxy-check (nginx and the source) keeps nginx running: stop it after.
+                for i in [i for i, (c, _) in enumerate(cases) if c == 'run ws-proxy-check'][::-1]:
+                    cases.insert(i + 1, ('stop ws-proxy-check', b'ws-proxy-check: stopping'))
                 # procd starts a workload again when it ends: stop it before the next case.
                 for i in [i for i, (c, _) in enumerate(cases) if c.startswith('run loopback-check-a')][::-1]:
                     cases.insert(i + 1, ('stop loopback-check-a', b'loopback-check-a: stopping'))
@@ -385,6 +393,27 @@ def main():
                     time.sleep(30)
                     share_server.start('127.0.0.1', 14450)
                     print('share-media: server started again', flush=True)
+                if command.startswith('run ws-proxy-check'):
+                    # The browser: upgrade through nginx (port 5000, forwarded) and read.
+                    until(b'python-probe: wssource listening', 120)
+
+                    def browse():
+                        for i in range(100):
+                            try:
+                                with socket.create_connection(('127.0.0.1', (15000, 16000)[i % 2] + PORTS), 2) as c:
+                                    c.sendall(b'GET /api/ws HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n'
+                                              b'Sec-WebSocket-Key: eA==\r\nSec-WebSocket-Version: 13\r\n\r\n')
+                                    c.settimeout(120)
+                                    got = 0
+                                    while chunk := c.recv(1 << 16):
+                                        got += len(chunk)
+                                if got:
+                                    print(f'ws-proxy-check: the browser read {got} B', flush=True)
+                                    return
+                            except OSError:
+                                pass
+                            time.sleep(0.3)
+                    threading.Thread(target=browse, daemon=True).start()
                 if '/stress.py sendrate' in command:
                     # Drain the guest's download through the port forward (loopback-check-a
                     # has a forwarded address, 10.0.2.16 or .17, port 5000).
@@ -408,7 +437,7 @@ def main():
                                 time.sleep(0.3)
                     threading.Thread(target=drain, daemon=True).start()
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:

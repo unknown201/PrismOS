@@ -17,6 +17,8 @@ wake-up path loaded, as Frigate's processes did on piper.
 sockpipe   A socket reader that hands what it reads to a pipe (FFmpeg reading a camera
            and writing frames): a slow consumer of the pipe, then a fast one, must never
            leave the socket unread for 0.5 s once the pipe has room again.
+wssource   go2rtc's side of the live view behind the real nginx (run ws-proxy-check): video
+           written like Go's netpoll must keep flowing through nginx to the harness.
 sendrate   A server's download to the host through QEMU's port forward (nginx serving a
            recording): MiB/s. Run in loopback-check-a (it has the forwarded address).
 notify     nginx's thread-pool completion (Frigate's /vod/ playback): a thread writes an
@@ -1383,7 +1385,67 @@ def sendrate(seconds):
     return True, f'{mib} MiB in {took:.2f} s: {mib / took:.1f} MiB/s'
 
 
-CASES = {'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+def wssource(seconds):
+    """go2rtc's side of Frigate's live view, behind the real nginx (ws-proxy-check): on
+    127.0.0.1:1984, answer the WebSocket upgrade, then write video as Go's netpoll does:
+    non-blocking, 4 KiB writes, waiting under EPOLLET for EPOLLOUT on EAGAIN; a 25 KiB
+    frame every 40 ms and a 300 KiB key frame every 2 s (about 1.4 MB/s). The harness
+    reads through nginx. On VM 136 nginx stopped reading after about 192 KiB."""
+    import select, socket
+    srv = socket.socket()
+    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv.bind(('127.0.0.1', 1984))
+    srv.listen(4)
+    srv.settimeout(seconds + 60)
+    print('python-probe: wssource listening', flush=True)
+    conn, _ = srv.accept()
+    req = b''
+    while b'\r\n\r\n' not in req:
+        c = conn.recv(4096)
+        if not c:
+            return False, 'nginx closed before the upgrade'
+        req += c
+    conn.sendall(b'HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: x\r\n\r\n')
+    conn.setblocking(False)
+    ep = select.epoll()
+    ep.register(conn.fileno(), select.EPOLLOUT | select.EPOLLET)
+    chunk = os.urandom(4096)
+    sent, pending, t0 = 0, 0, time.monotonic()
+    next_frame, next_key = t0, t0
+    last_progress, worst_gap = t0, 0.0
+    end = t0 + seconds
+    while time.monotonic() < end:
+        now = time.monotonic()
+        if now >= next_frame:
+            pending += 25 << 10
+            next_frame += 0.04
+        if now >= next_key:
+            pending += 300 << 10
+            next_key += 2
+        blocked = False
+        while pending > 0:
+            try:
+                n = os.write(conn.fileno(), chunk[:min(4096, pending)])
+            except BlockingIOError:
+                blocked = True
+                break
+            sent += n
+            pending -= n
+            last_progress = time.monotonic()
+        if blocked:
+            # Go parks the goroutine until the next EPOLLOUT edge.
+            ep.poll(1.0)
+        else:
+            time.sleep(max(0.0, next_frame - time.monotonic()))
+        worst_gap = max(worst_gap, time.monotonic() - last_progress)
+    took = time.monotonic() - t0
+    conn.close()
+    srv.close()
+    ok = worst_gap < 5 and sent > seconds * 500_000
+    return ok, f'{sent} B taken by nginx in {took:.1f} s ({sent / took / 1e6:.2f} MB/s), longest stall {worst_gap:.1f} s, {pending} B never taken'
+
+
+CASES = {'wssource': wssource, 'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

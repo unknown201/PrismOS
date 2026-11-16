@@ -1,0 +1,24 @@
+# Test: the real nginx proxying a WebSocket from a go2rtc-like source on localhost (Frigate's
+# live view: /live/mse/api/ws -> go2rtc 127.0.0.1:1984). The harness is the browser, through
+# QEMU's port forward to port 5000; the source reports how much nginx took from it.
+[program]
+name = "ws-proxy-check"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "nginx"
+binary = "nginx"
+args = "-c /etc/nginx/ws-proxy.conf"
+rootfs = "nginx-rootfs.tar"
+movable = false
+
+[[component]]
+name = "source"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /stress.py wssource 40"
+movable = false
