@@ -1546,6 +1546,30 @@ fn epoll_ctl(t: &mut Task, epfd: u64, op: u64, fd: u64, ev: u64) -> Result<i64, 
     Ok(0)
 }
 
+/// Diagnostics for a long epoll_wait: each item's fd, interest, last reported bits, the
+/// bits ready now, and for a connection the bytes linuxd holds read ahead and what netd
+/// says it holds ([bits, .., bytes waiting]).
+pub fn describe_epoll(t: &Task, epfd: u64) -> alloc::string::String {
+    use alloc::string::String;
+    let Ok(f) = t.fd(epfd) else { return String::from(" (epoll fd closed)") };
+    let FdKind::Epoll(ei) = f.kind else { return String::from(" (not an epoll fd)") };
+    let Some(Some(ep)) = t.epolls.get(ei) else { return String::from(" (epoll gone)") };
+    let mut out = String::from(" items:");
+    for item in ep.items.iter().take(12) {
+        let now = ready_bits(t, item.fd, item.events) & (item.events | EPOLLERR | EPOLLHUP);
+        out.push_str(&alloc::format!(" fd {} want {:#x} last {:#x} now {:#x}", item.fd, item.events, item.last, now));
+        if let Ok(FdKind::Socket(si)) = t.fd(item.fd).map(|f| &f.kind)
+            && let Some(Some(s)) = t.sockets.get(*si)
+            && let SockState::Connected(h) = s.state
+        {
+            let i = info(s.ep, h);
+            out.push_str(&alloc::format!(" ahead {} netd {:?}", ahead_len(s.ep, h), i.map(|i| (i[0], i[5]))));
+        }
+        out.push(';');
+    }
+    out
+}
+
 fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u64>) -> Action {
     let ei = match epoll_of(t, epfd) {
         Ok(e) => e,

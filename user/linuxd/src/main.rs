@@ -1758,6 +1758,9 @@ fn waited_on(t: &Task, ti: usize) -> String {
         linux::SYS_READ | linux::SYS_RECVFROM | linux::SYS_WRITE => {
             out.push_str(&alloc::format!(" on fd {} {}", a[0], kind(a[0])));
         }
+        // Which items, what they want, what was last reported (the edge emulation) and
+        // what is ready now: a wait with a ready item whose report was eaten shows here.
+        linux::SYS_EPOLL_WAIT | linux::SYS_EPOLL_PWAIT => out.push_str(&net::describe_epoll(t, a[0])),
         _ => {}
     }
     out
