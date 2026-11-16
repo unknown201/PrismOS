@@ -25,7 +25,7 @@ use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use prism_abi::{CapSlot, ProgramInfo, Rights, net, slots};
+use prism_abi::{CapSlot, ProgramInfo, Rights, net, share, slots};
 use prism_rec::mp4;
 use prism_rec::segment::{Segment, TICKS_PER_SECOND};
 use prism_rec::session::Session;
@@ -54,6 +54,139 @@ struct Setup {
     tag: String,
     /// The workload's networks: (endpoint, address, prefix length), the first one first.
     networks: Vec<(CapSlot, u32, u32)>,
+}
+
+
+/// sharefsd, when the workload's manifest asks for `share`.
+const SHAREFS: CapSlot = slots::ARG4;
+
+/// Where finished segments go when the launcher names a share (`spool share://server/share/dir`
+/// in the configuration file): straight into the folder Frigate keeps its recordings in,
+/// so taking one over is a rename on the share. Without it they go to the store spool, and
+/// Frigate copied each one to the share (read back from the store, written over SMB by
+/// Python through linuxd: most of the node's CPU with five cameras, 2026-11-16).
+#[derive(Clone, PartialEq, Eq)]
+struct ShareSpool {
+    /// `server/share`, as sharefsd connects to it.
+    tree: String,
+    /// The folder inside the share.
+    dir: String,
+}
+
+static SHARE_SPOOL: spin::Mutex<Option<ShareSpool>> = spin::Mutex::new(None);
+/// sharefsd's tree for the spool's share, once connected; and whether its folder was made.
+static SHARE_TREE: spin::Mutex<Option<(String, u64, bool)>> = spin::Mutex::new(None);
+
+fn share_call(m: ipc::Message) -> Result<ipc::Reply, String> {
+    let r = m.call(SHAREFS).map_err(|e| format!("sharefsd: {e:?}"))?;
+    if r.label() != 0 {
+        return Err(format!("share: errno {}", r.word(0)));
+    }
+    Ok(r)
+}
+
+/// The spool's tree, connected (and its folder made) the first time.
+fn share_tree(spool: &ShareSpool) -> Result<u64, String> {
+    let mut t = SHARE_TREE.lock();
+    if let Some((name, id, made)) = t.as_mut()
+        && *name == spool.tree
+    {
+        if !*made {
+            let _ = share_call(ipc::Message::new(share::MKDIR).word(*id).bytes(spool.dir.as_bytes()));
+            *made = true;
+        }
+        return Ok(*id);
+    }
+    let id = share_call(ipc::Message::new(share::CONNECT).bytes(spool.tree.as_bytes()))?.word(0);
+    let _ = share_call(ipc::Message::new(share::MKDIR).word(id).bytes(spool.dir.as_bytes()));
+    *t = Some((spool.tree.clone(), id, true));
+    Ok(id)
+}
+
+/// A finished segment into the share spool: written as `<name>.part`, then renamed, so
+/// Frigate never sees half of one.
+fn share_put(spool: &ShareSpool, name: &str, bytes: &[u8]) -> Result<(), String> {
+    let tree = share_tree(spool)?;
+    let part = format!("{}/{name}.part", spool.dir);
+    let r = share_call(ipc::Message::new(share::OPEN).word(tree as u64).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(part.as_bytes()))?;
+    let handle = r.word(0);
+    const CHUNK: usize = 1 << 20;
+    let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
+    let mut at = 0;
+    let written = (|| {
+        while at < bytes.len() {
+            let n = (bytes.len() - at).min(CHUNK);
+            // SAFETY: `pages` pages are mapped read-write at va until the unmap below.
+            unsafe { core::ptr::copy_nonoverlapping(bytes[at..].as_ptr(), va as *mut u8, n) };
+            let k = share_call(ipc::Message::new(share::WRITE_FRAME).word(handle).word(at as u64).word(n as u64).word(0).cap(frame))?.word(0) as usize;
+            if k == 0 {
+                return Err(String::from("the share took nothing"));
+            }
+            at += k;
+        }
+        Ok(())
+    })();
+    let _ = mem::unmap_from(0, va, pages);
+    let _ = cap::delete(frame);
+    let closed = share_call(ipc::Message::new(share::CLOSE).word(handle));
+    written?;
+    closed?;
+    let both = format!("{part}\0{}/{name}.mp4", spool.dir);
+    share_call(ipc::Message::new(share::RENAME).word(tree as u64).bytes(both.as_bytes()))?;
+    Ok(())
+}
+
+/// The share spool's segments over `keep` per camera, oldest first, deleted (nobody took
+/// them: Frigate is not running).
+fn trim_share_spool(spool: &ShareSpool, keep: usize) -> usize {
+    let Ok(tree) = share_tree(spool) else { return 0 };
+    let mut names = Vec::new();
+    let mut from = 0u64;
+    loop {
+        let Ok(r) = share_call(ipc::Message::new(share::READDIR).word(tree).word(from).bytes(spool.dir.as_bytes())) else { return 0 };
+        let mut buf = [0u8; prism_abi::IPC_DATA_BYTES];
+        let n = r.bytes_at(1, &mut buf);
+        for line in core::str::from_utf8(&buf[..n]).unwrap_or("").lines() {
+            let mut f = line.splitn(4, ' ');
+            if let (Some("f"), Some(_), Some(_), Some(name)) = (f.next(), f.next(), f.next(), f.next())
+                && name.ends_with(".mp4")
+                && name.contains('@')
+            {
+                names.push(name.to_string());
+            }
+        }
+        from = r.word(0);
+        if from == 0 {
+            break;
+        }
+    }
+    names.sort_by(|a, b| b.cmp(a));
+    let (mut deleted, mut camera, mut seen) = (0, String::new(), 0);
+    for name in &names {
+        let cam = name.split('@').next().unwrap_or("");
+        if cam != camera {
+            camera = cam.to_string();
+            seen = 0;
+        }
+        seen += 1;
+        if seen > keep && share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(format!("{}/{name}", spool.dir).as_bytes())).is_ok() {
+            deleted += 1;
+        }
+    }
+    deleted
+}
+
+/// `spool share://server/share/dir` in the configuration file.
+fn share_spool_of(text: &str) -> Option<ShareSpool> {
+    let url = text.lines().find_map(|l| l.trim().strip_prefix("spool "))?.trim();
+    let rest = url.strip_prefix("share://")?;
+    let mut parts = rest.splitn(3, '/');
+    let (server, share_name, dir) = (parts.next()?, parts.next()?, parts.next()?.trim_matches('/'));
+    if server.is_empty() || share_name.is_empty() || dir.is_empty() {
+        return None;
+    }
+    Some(ShareSpool { tree: format!("{server}/{share_name}"), dir: dir.to_string() })
 }
 
 static SETUP: spin::Once<Setup> = spin::Once::new();
@@ -215,6 +348,13 @@ fn store_segment(camera: &Camera, segment: &Segment) -> Result<usize, String> {
     // The segment's first frame arrived its length ago (to the nearest second).
     let length_ms = segment.ticks() * 1000 / TICKS_PER_SECOND as u64;
     let start = (sys::wall_ms().saturating_sub(length_ms) + 500) / 1000;
+    let spool = SHARE_SPOOL.lock().clone();
+    if let Some(spool) = spool {
+        share_put(&spool, &format!("{}@{}", camera.name, stamp(start)), &bytes)?;
+        STORED[0].fetch_add(1, Ordering::Relaxed);
+        STORED[1].fetch_add(bytes.len() as u64, Ordering::Relaxed);
+        return Ok(bytes.len());
+    }
     let name = format!("{}/spool/{}@{}", setup.media, camera.name, stamp(start));
     let store = Store(STORE);
     let part = format!("{name}.part");
@@ -376,7 +516,7 @@ fn cameras_of(text: &str, since: u64) -> Option<Vec<Camera>> {
     Some(
         text.lines()
             .filter_map(|l| l.trim().split_once(char::is_whitespace))
-            .filter(|(name, _)| !name.starts_with('#'))
+            .filter(|(name, _)| !name.starts_with('#') && *name != "spool")
             .map(|(name, url)| Camera { name: name.to_string(), url: url.trim().to_string() })
             .collect(),
     )
@@ -451,7 +591,21 @@ fn main(_arg: u64) {
         let wanted = match &config {
             _ if !fixed.is_empty() => Some(fixed.clone()),
             Some(path) => match store.read_path(path) {
-                Ok(Some(bytes)) => Some(cameras_of(&String::from_utf8_lossy(&bytes), since).unwrap_or_default()),
+                Ok(Some(bytes)) => {
+                    let text = String::from_utf8_lossy(&bytes);
+                    let cameras = cameras_of(&text, since);
+                    // The spool the launcher named (none: the store spool), with this start's file.
+                    let spool = cameras.as_ref().and_then(|_| share_spool_of(&text));
+                    let mut current_spool = SHARE_SPOOL.lock();
+                    if *current_spool != spool {
+                        match &spool {
+                            Some(s) => dprintln!("recorderd: segments go to share://{}/{}", s.tree, s.dir),
+                            None => dprintln!("recorderd: segments go to the store spool"),
+                        }
+                        *current_spool = spool;
+                    }
+                    Some(cameras.unwrap_or_default())
+                }
                 Ok(None) => Some(Vec::new()),
                 Err(_) => None,
             },
@@ -478,7 +632,11 @@ fn main(_arg: u64) {
         sleep(ntf, 5_000);
         if sys::uptime_ms() >= next_line {
             next_line += 60_000;
-            let trimmed = trim_spool(&store, &SETUP.get().unwrap().media, keep);
+            let spool = SHARE_SPOOL.lock().clone();
+            let trimmed = match &spool {
+                Some(s) => trim_share_spool(s, keep),
+                None => trim_spool(&store, &SETUP.get().unwrap().media, keep),
+            };
             if trimmed != 0 {
                 dprintln!("recorderd: {trimmed} segment(s) nobody took deleted from the spool (it keeps {keep} per camera)");
             }

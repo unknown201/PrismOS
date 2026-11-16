@@ -48,7 +48,8 @@ movable = false
 name = "recorderd"
 abi = "native"
 binary = "recorderd"
-services = ["net", "store"]
+# share: segments go straight into the recordings folder on the share (the launcher names it).
+services = ["net", "store", "share"]
 args = "config=/var/prism-frigate/config media=/var/prism-frigate/media tag=prism-frigate"
 # Beside Frigate, whose spool it fills: left to itself the cluster put it on the other node.
 requires = ["gpu"]

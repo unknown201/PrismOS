@@ -37,7 +37,7 @@ def log(message):
 
 def load_env_file():
     """KEY=VALUE lines; only FRIGATE_* names (RTSP passwords and the like), TZ and this
-    launcher's own switches (PRISM_RECORDER, PRISM_GPU_DECODE) are exported."""
+    launcher's own switches (PRISM_RECORDER, PRISM_GPU_DECODE, PRISM_RECORDER_SHARE_SPOOL) are exported."""
     try:
         with open(ENV_FILE, encoding='utf-8') as source:
             lines = source.read().splitlines()
@@ -49,7 +49,7 @@ def load_env_file():
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE'):
+        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL'):
             os.environ[key] = value.strip().strip('"').strip("'")
     zone = os.environ.get('TZ', '')
     zone_file = f'/usr/share/zoneinfo/{zone}'
@@ -429,14 +429,39 @@ def prepare_recorder(config, enabled):
                 except (KeyError, IndexError, ValueError) as error:
                     log(f'recorder: camera {name}: its record path cannot be filled in ({error!r})')
                 break
-    os.makedirs(RECORDER_SPOOL, exist_ok=True)
+    spool, share_spool = RECORDER_SPOOL, None
+    remote = share_of(RECORDINGS_DIR)
+    if remote and os.environ.get('PRISM_RECORDER_SHARE_SPOOL') != '0':
+        # The recordings are on a share: the recorder writes there, and keeping a segment
+        # is a rename on the share instead of a copy from the store through linuxd.
+        spool = os.path.join(RECORDINGS_DIR, SHARE_SPOOL_NAME)
+        share_spool = f'share://{remote.lstrip("/")}/{SHARE_SPOOL_NAME}'
+    os.makedirs(spool, exist_ok=True)
     descriptor = os.open(RECORDER_CONF + '.new', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(descriptor, 'w', encoding='utf-8') as out:
         # The stamp tells the recorder this file is this start's (it starts when we do).
-        out.write(f'# written {int(time.time())}\n' + ''.join(line + '\n' for line in lines))
+        out.write(f'# written {int(time.time())}\n' + (f'spool {share_spool}\n' if share_spool else '') + ''.join(line + '\n' for line in lines))
     os.replace(RECORDER_CONF + '.new', RECORDER_CONF)
-    os.environ['PRISM_RECORDER_SPOOL'] = RECORDER_SPOOL
-    log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {RECORDER_SPOOL}')
+    os.environ['PRISM_RECORDER_SPOOL'] = spool
+    log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {spool}')
+
+
+RECORDINGS_DIR = '/media/frigate/recordings'
+SHARE_SPOOL_NAME = '.prism-spool'
+
+
+def share_of(path):
+    """The share (`//server/share/dir`) mounted at `path`, from /proc/self/mounts; None if
+    it is not a share mount."""
+    try:
+        with open('/proc/self/mounts', encoding='utf-8') as mounts:
+            for line in mounts:
+                fields = line.split()
+                if len(fields) >= 3 and fields[1] == path and fields[2] == 'cifs':
+                    return fields[0].replace('\\040', ' ')
+    except OSError:
+        pass
+    return None
 
 
 def prepare_gpu_decode():

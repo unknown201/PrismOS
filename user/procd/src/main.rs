@@ -108,6 +108,9 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
             "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
             "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
+            // sharefsd for a native component (the recorder writing into Frigate's share).
+            // A Linux program gets it through its share:// mounts instead.
+            "share" => (SHAREFS, slots::ARG4),
             "svc" => (badged(slots::ARG5, badge, derive, made), slots::ARG5),
             "store" => (badged(STORE, badge, derive, made), slots::ARG6),
             "auth" => (badged(AUTHD, badge, derive, made), slots::AUTH),
