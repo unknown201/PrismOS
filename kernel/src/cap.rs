@@ -6,6 +6,7 @@ mod slots;
 
 use prism_abi::{CapSlot, Error, ObjectKind, Rights};
 
+use crate::mm::anon::AnonMem;
 use crate::obj::{Endpoint, FrameObj, Interrupt, IoPortRange, MemoryPool, Notification, Process, Thread};
 
 #[derive(Clone)]
@@ -14,6 +15,7 @@ pub enum Object {
     Thread(Arc<Thread>),
     MemoryPool(Arc<MemoryPool>),
     Frame(Arc<FrameObj>),
+    Anon(Arc<AnonMem>),
     IoPort(Arc<IoPortRange>),
     Endpoint(Arc<Endpoint>),
     Notification(Arc<Notification>),
@@ -29,6 +31,7 @@ impl Object {
             Object::MemoryPool(_) => ObjectKind::MemoryPool,
             Object::Frame(f) if f.device => ObjectKind::DeviceMemory,
             Object::Frame(_) => ObjectKind::Frame,
+            Object::Anon(_) => ObjectKind::AnonMem,
             Object::IoPort(_) => ObjectKind::IoPort,
             Object::Endpoint(_) => ObjectKind::Endpoint,
             Object::Notification(_) => ObjectKind::Notification,
@@ -131,6 +134,7 @@ impl CapTable {
     lookup_fn!(thread, Thread, Thread);
     lookup_fn!(pool, MemoryPool, MemoryPool);
     lookup_fn!(frame, Frame, FrameObj);
+    lookup_fn!(anon, Anon, AnonMem);
     lookup_fn!(ioport, IoPort, IoPortRange);
     lookup_fn!(endpoint, Endpoint, Endpoint);
     lookup_fn!(notification, Notification, Notification);

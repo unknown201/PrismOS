@@ -1,6 +1,9 @@
 //! Memory management: physical frame allocator and kernel heap.
 
 pub mod addrspace;
+pub mod anon;
+pub mod radix;
+pub mod share;
 mod mapping;
 pub mod frame;
 pub mod heap;
@@ -12,6 +15,7 @@ pub fn init(info: &mut BootInfo) {
     paging::init(info.phys_offset);
     frame::init(info);
     heap::init(info);
+    anon::init();
     if let Some(fb) = info.framebuffer.as_mut() {
         fb.phys = paging::translate(fb.base);
         crate::kprintln!(

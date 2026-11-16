@@ -143,11 +143,15 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
     out.word(VERSION);
 
     let space = p.space.lock();
+    // Anonymous memory objects are not exported (yet): a process mapping one stays put.
+    if space.mappings.values().any(|m| m.frame().is_none()) {
+        return Err(Error::NotMovable);
+    }
     let maps: Vec<_> = space
         .mappings
         .values()
         .filter(|m| !is_private_range(m.vaddr))
-        .map(|m| (m.vaddr, m.count, m.frame.clone(), m.offset))
+        .filter_map(|m| Some((m.vaddr, m.count, m.frame()?.clone(), m.offset)))
         .collect();
     drop(space);
     if maps.iter().any(|(_, _, f, _)| f.device) {
@@ -172,7 +176,7 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
                 (mapped.unwrap_or(u64::MAX), f.count as u64)
             }
             Object::Endpoint(_) | Object::Notification(_) => (0, 0),
-            Object::IoPort(_) | Object::Interrupt(_) | Object::IrqControl => return Err(Error::NotMovable),
+            Object::IoPort(_) | Object::Interrupt(_) | Object::IrqControl | Object::Anon(_) => return Err(Error::NotMovable),
         };
         cap_records.push([slot as u64, kind as u64, c.rights.bits() as u64, c.badge, aux, aux2]);
     }

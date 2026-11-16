@@ -150,6 +150,23 @@ fn handle_exception(frame: &mut TrapFrame) {
     } else {
         None
     };
+    // A not-present fault on an anonymous memory mapping is the kernel's own: it fills
+    // the page and the access runs again (for foreign and native processes alike: linuxd
+    // reaches a program's memory through mappings of the same objects). The kernel's own
+    // touches of user memory (a syscall's buffer) come here too; none happens with the
+    // faulting space's lock held.
+    if let Some(addr) = cr2
+        && frame.error_code & 1 == 0
+        && addr < crate::mm::addrspace::USER_END
+        && let Some(cur) = crate::sched::current()
+        && let Some(p) = cur.process.as_ref()
+    {
+        let write = frame.error_code & 2 != 0;
+        let exec = frame.error_code & 0x10 != 0;
+        if p.space.lock().fill(addr, write, exec) == crate::mm::addrspace::Fill::Done {
+            return;
+        }
+    }
     if frame.from_user()
         && let Some(cur) = crate::sched::current()
         && cur.is_foreign()

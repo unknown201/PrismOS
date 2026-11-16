@@ -150,7 +150,7 @@ impl MemoryPool {
     }
 
     /// Take `count` frames from this budget and every one above it, or from none.
-    fn charge(&self, count: usize) -> bool {
+    pub(crate) fn charge(&self, count: usize) -> bool {
         loop {
             let cur = self.remaining.load(Ordering::Relaxed);
             let Some(next) = cur.checked_sub(count) else { return false };
@@ -167,7 +167,7 @@ impl MemoryPool {
         true
     }
 
-    fn refund(&self, count: usize) {
+    pub(crate) fn refund(&self, count: usize) {
         self.remaining.fetch_add(count, Ordering::Relaxed);
         if let Some(p) = &self.parent {
             p.refund(count);
