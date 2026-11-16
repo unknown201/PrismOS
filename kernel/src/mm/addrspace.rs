@@ -418,19 +418,6 @@ impl AddressSpace {
         }
     }
 
-    /// `translate`, filling an untouched anonymous page first (a futex word the kernel
-    /// reads before the program ever touched it).
-    #[allow(dead_code)] // for futex.rs, once its own changes are in
-    pub fn translate_fill(&mut self, vaddr: u64) -> Option<u64> {
-        if let Some(p) = self.translate(vaddr) {
-            return Some(p);
-        }
-        match self.fill(vaddr, false, false) {
-            Fill::Done => self.translate(vaddr),
-            _ => None,
-        }
-    }
-
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
         let end = count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).filter(|end| *end <= USER_END).ok_or(MapError::InvalidAddress)?;
         if !vaddr.is_multiple_of(4096) || count == 0 {
@@ -600,12 +587,21 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// The physical address `vaddr` maps to, if any.
+    /// The physical address `vaddr` maps to, if any. An untouched page of an anonymous
+    /// mapping is filled first (read access): a futex word the kernel reads may be on a
+    /// page only linuxd's mirror has touched (a thread id written at clone), and the
+    /// process's own tables get the entry only here.
     pub fn translate(&mut self, vaddr: u64) -> Option<u64> {
         if vaddr >= USER_END {
             return None;
         }
-        self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64())
+        if let Some(p) = self.table().translate_addr(VirtAddr::new(vaddr)) {
+            return Some(p.as_u64());
+        }
+        match self.fill(vaddr, false, false) {
+            Fill::Done => self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64()),
+            _ => None,
+        }
     }
 
     /// Present, accessed and dirty bits of `count` (1..=64) pages from `vaddr`, one bit
