@@ -385,7 +385,7 @@ pub fn clone_object(src: &Arc<AnonMem>) -> Result<(Arc<AnonMem>, u64), Error> {
         }
         for r in &inner.regs {
             if let Some(i) = at(r) {
-                spaces[i].write_protect(r.vaddr, r.vaddr + r.count * 4096);
+                spaces[i].clear_range(r.vaddr, r.vaddr + r.count * 4096);
             }
         }
         let mut shared = 0u64;

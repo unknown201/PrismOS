@@ -631,6 +631,18 @@ impl AddressSpace {
         }
     }
 
+    /// Clear every present entry in [start, end) of an anonymous mapping (a clone of its
+    /// object): the pages come back read-only through `fill` as they are touched, so a
+    /// mapping that is not touched again (linuxd's mirror, mostly) holds no entry a later
+    /// copy-on-write would have to clear and shoot down. The caller shoots down the other
+    /// CPUs.
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        self.walk_present(start, end, |va, e| {
+            e.set_unused();
+            x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        });
+    }
+
     /// Give the tables above `va`'s entry write access (an entry made writable under
     /// tables made when its region held only read-only pages: the CPU ANDs every level).
     fn parents_writable(&mut self, va: u64) {
