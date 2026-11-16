@@ -1044,8 +1044,13 @@ fn check_code(st: &mut State, slot: &mut Option<(String, u64, u32)>, c: &str, wh
 /// Windows and browsers show it), if there is one.
 fn ca_fingerprint() -> Option<String> {
     use sha2::{Digest, Sha256};
-    let pem = prism_web::certs::read_record("cluster-ca")?;
-    let (_, der) = prism_web::certs::pem_blocks(&pem).into_iter().find(|(l, _)| l == "CERTIFICATE")?;
+    // authd's own store handle, as make_local reads it (prism_web's record reader needs
+    // prism_web::init, which only the gate and webd call).
+    let id = record("cluster-ca");
+    if id == 0 {
+        return None;
+    }
+    let der = cluster::unpem(&String::from_utf8_lossy(&machine().read_all(id).ok()?), "CERTIFICATE")?;
     let d = Sha256::digest(&der);
     let mut out = String::new();
     for (i, b) in d.iter().enumerate() {
