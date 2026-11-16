@@ -1,6 +1,6 @@
 //! futex(2) with the word or the timeout on unmapped memory: the kernel answers futex
 //! waits itself (kernel/src/futex.rs) and must never fault reading them. Built without
-//! libc (tools/build_futex_fault.py: rustc and rust-lld on the host, no package container).
+//! libc (tools/build_linux_rust.py: rustc and rust-lld on the host, no package container).
 //!
 //! Prints `futex-fault: OK` when every call got the answer Linux gives.
 #![no_std]

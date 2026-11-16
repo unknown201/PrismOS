@@ -485,6 +485,12 @@ fn signal_task(st: &mut State, slot: usize, ti: usize, target: usize, thread: Op
 
 /// kill(2): pid > 0 one process, 0 the caller's process group, -1 every process but the
 /// caller, < -1 that process group.
+///
+/// Only processes of the caller's own principal (`owner`, the badge of whom the program
+/// acts for) may be signalled (ADR-018 step 1): the node-wide linuxd runs every person's
+/// programs, and Linux's uid check is no help, all of them are root inside. Another
+/// principal's process is EPERM; kill(-1) skips them (ESRCH when none is left), as Linux
+/// skips the processes a caller may not signal.
 fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
     if sig >= NSIG as u64 {
         return Action::Ret(-EINVAL);
@@ -492,20 +498,24 @@ fn kill(st: &mut State, slot: usize, ti: usize, pid: i64, sig: u64) -> Action {
     // Under the table's write lock: a pid is matched without locking any task (one busy
     // in a long call held every Linux syscall behind this scan); only a process-group
     // match reads the (changeable) group under each task's lock.
-    let my_pid = st.at(slot).unwrap().pid;
+    let (my_pid, my_owner) = { let c = st.at(slot).unwrap(); (c.pid, c.owner) };
     let my_pgid = if pid <= 0 && pid != -1 { st.at(slot).unwrap().lock().pgid } else { 0 };
-    let targets: Vec<usize> = (0..st.tasks.len())
+    let matched: Vec<usize> = (0..st.tasks.len())
         .filter(|&i| {
             st.at(i).is_some_and(|c| match pid {
                 p if p > 0 => c.pid as i64 == p,
-                -1 => c.pid != my_pid,
+                -1 => c.pid != my_pid && c.owner == my_owner,
                 0 => c.lock().pgid == my_pgid,
                 p => c.lock().pgid as i64 == -p,
             })
         })
         .collect();
-    if targets.is_empty() {
+    if matched.is_empty() {
         return Action::Ret(-ESRCH);
+    }
+    let targets: Vec<usize> = matched.into_iter().filter(|&i| st.at(i).is_some_and(|c| c.owner == my_owner)).collect();
+    if targets.is_empty() {
+        return Action::Ret(-EPERM);
     }
     if sig == 0 {
         return Action::Ret(0);
@@ -526,7 +536,7 @@ fn tgkill(st: &mut State, slot: usize, ti: usize, tgid: i64, tid: i64, sig: u64)
     if sig >= NSIG as u64 || tid <= 0 {
         return Action::Ret(-EINVAL);
     }
-    let my_pid = st.at(slot).unwrap().pid;
+    let (my_pid, my_owner) = { let c = st.at(slot).unwrap(); (c.pid, c.owner) };
     // A thread group named: only that task is locked (see `kill`).
     let Some((target, th)) = (0..st.tasks.len()).find_map(|i| {
         let c = st.at(i)?;
@@ -538,6 +548,10 @@ fn tgkill(st: &mut State, slot: usize, ti: usize, tgid: i64, tid: i64, sig: u64)
     }) else {
         return Action::Ret(-ESRCH);
     };
+    // Another principal's thread: not ours to signal (see `kill`).
+    if st.at(target).is_none_or(|c| c.owner != my_owner) {
+        return Action::Ret(-EPERM);
+    }
     if sig == 0 {
         return Action::Ret(0);
     }
@@ -551,12 +565,16 @@ fn setpgid(st: &mut State, slot: usize, pid: i64, pgid: i64) -> Result<i64, i64>
     if pgid < 0 {
         return Err(EINVAL);
     }
-    let my_pid = st.at(slot).unwrap().lock().pid;
+    let (my_pid, my_owner) = { let c = st.at(slot).unwrap(); (c.pid, c.owner) };
     let pid = if pid == 0 { my_pid as i64 } else { pid };
     let pgid = if pgid == 0 { pid } else { pgid };
     let target = st.tasks.iter().position(|t| t.as_ref().is_some_and(|c| c.lock().pid as i64 == pid)).ok_or(ESRCH)?;
     let (tt_pid, tt_ppid, sid) = {
         let c = st.at(target).unwrap();
+        // Another principal's process is never ours to regroup (see `kill`).
+        if c.owner != my_owner {
+            return Err(EPERM);
+        }
         let tt = c.lock();
         (tt.pid, tt.ppid, tt.sid)
     };
@@ -568,8 +586,10 @@ fn setpgid(st: &mut State, slot: usize, pid: i64, pgid: i64) -> Result<i64, i64>
     if tt_pid == sid {
         return Err(EPERM); // a session leader
     }
-    // The group must exist in this session (or be a new one named after the process).
-    if pgid != pid && !st.tasks.iter().flatten().any(|c| { let t = c.lock(); t.pgid as i64 == pgid && t.sid == sid }) {
+    // The group must exist in this session among our principal's processes (or be a new
+    // one named after the process): never joined to another principal's group, whose
+    // kill(-pgid) would then reach us.
+    if pgid != pid && !st.tasks.iter().flatten().any(|c| c.owner == my_owner && { let t = c.lock(); t.pgid as i64 == pgid && t.sid == sid }) {
         return Err(EPERM);
     }
     let (tpid, ppid) = {

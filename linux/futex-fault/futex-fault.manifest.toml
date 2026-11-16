@@ -1,5 +1,5 @@
 # Kernel futex fault safety (linux/futex-fault/futex_fault.rs, built by
-# tools/build_futex_fault.py): `run futex-fault` makes futex waits whose word or timeout
+# tools/build_linux_rust.py): `run futex-fault` makes futex waits whose word or timeout
 # lies on unmapped memory. Each must fail with EFAULT; the node must stay up.
 [program]
 name = "futex-fault"
