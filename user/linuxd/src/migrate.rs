@@ -322,6 +322,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         if t.mm.has_reservations() {
             return Err(String::from("unbacked memory reservations cannot move between nodes yet"));
         }
+        if t.mm.has_anon() {
+            return Err(String::from("anonymous-object memory (PRISM_ANON_MEM) cannot move between nodes yet"));
+        }
         if t.mm.has_cow() {
             return Err(String::from("copy-on-write memory shared with a forked relative cannot move between nodes yet"));
         }

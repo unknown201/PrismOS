@@ -309,8 +309,64 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 .insert(0, Capability::new(Object::Frame(frame), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
             ok(slot as u64)
         }
+        Syscall::AnonCreate => {
+            let (pool, _) = proc_.caps.lock().pool(a as u32, Rights::empty())?;
+            let obj = crate::mm::anon::AnonMem::new(pool, b).ok_or(Error::InvalidArgument)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Anon(obj), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
+            ok(slot as u64)
+        }
+        Syscall::AnonDecommit => {
+            let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::WRITE)?;
+            ok(obj.decommit(b, c)?)
+        }
+        Syscall::AnonCopy => {
+            let (dst, src) = {
+                let caps = proc_.caps.lock();
+                (caps.anon(a as u32, Rights::WRITE)?.0, caps.anon(b as u32, Rights::READ)?.0)
+            };
+            ok(dst.copy_from(&src, c, d)?)
+        }
+        Syscall::AnonStats => {
+            let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::empty())?;
+            f.rdx = obj.pages;
+            f.rsi = crate::mm::anon::FILLS.load(core::sync::atomic::Ordering::Relaxed);
+            f.r8 = crate::mm::anon::LIVE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
+            ok(obj.present())
+        }
         Syscall::MemMap => {
             let target = target_process(cur, a)?;
+            // An anonymous memory object maps lazily: a record, no entries.
+            let anon = {
+                let caps = proc_.caps.lock();
+                match caps.anon(b as u32, Rights::MAP) {
+                    Ok((obj, cap)) => Some((obj, cap.rights)),
+                    Err(Error::WrongObjectType) => None,
+                    Err(err) => return Err(err),
+                }
+            };
+            if let Some((obj, cap_rights)) = anon {
+                let rights = Rights::from_bits_truncate(d as u32) & cap_rights & Rights::RWX;
+                let stale = {
+                    let mut space = target.space.lock();
+                    if space.deferred_overlaps(c, g) {
+                        space.deferred_pages = 0;
+                        space.inflight += 1;
+                        Some((core::mem::take(&mut space.deferred), space.l4()))
+                    } else {
+                        None
+                    }
+                };
+                if let Some((gone, l4)) = stale {
+                    crate::cpu::shootdown(l4.as_u64());
+                    prune_after(&target, &gone);
+                    drop(gone);
+                }
+                target.space.lock().map_anon(c, &obj, e, g, rights)?;
+                return ok(0);
+            }
             let (frame, cap) = {
                 let caps = proc_.caps.lock();
                 let (fr, cap) = caps.frame(b as u32, Rights::MAP)?;

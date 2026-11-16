@@ -162,6 +162,22 @@ pub enum Syscall {
     /// rax = pages present, rdx = present mask, rsi = accessed mask, r8 = dirty mask
     /// (bit i = page i). Read only: never clears the bits. Same rights as `MemQuery`.
     MemScan = 86,
+    /// (pool, pages) -> AnonMem cap: anonymous memory of `pages` 4 KiB pages (at most
+    /// 2^30), filled with zeroed frames charged to `pool` on first touch. `MemMap` of it
+    /// maps a range lazily (no page-table entries); the kernel fills a page when it is
+    /// first touched through any mapping, without asking the supervisor.
+    AnonCreate = 87,
+    /// (anon) -> pages present; rdx = pages the object spans, rsi = pages filled by
+    /// kernel faults since boot (all objects), r8 = pages all objects hold now.
+    AnonStats = 88,
+    /// (anon, first page, pages) -> pages freed: they read zero when touched again.
+    /// `Busy` while any mapping record covers one of them (an unmapped one counts until
+    /// its TLB shootdown has run: `MemFlush`).
+    AnonDecommit = 89,
+    /// (dst anon, src anon, first page, pages <= 4096) -> pages copied: the pages `src`
+    /// holds in the range become copies in `dst` (charged to `dst`'s pool) where `dst`
+    /// holds none.
+    AnonCopy = 90,
 
     // IPC
     /// () -> Endpoint cap
@@ -253,6 +269,10 @@ impl Syscall {
             84 => MemQuery,
             85 => Prof,
             86 => MemScan,
+            87 => AnonCreate,
+            88 => AnonStats,
+            89 => AnonDecommit,
+            90 => AnonCopy,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -381,6 +401,8 @@ pub enum ObjectKind {
     Interrupt = 9,
     IrqControl = 10,
     VCpu = 11,
+    /// Page-granular anonymous memory filled on first touch (`AnonCreate`).
+    AnonMem = 12,
 }
 
 impl ObjectKind {
@@ -398,6 +420,7 @@ impl ObjectKind {
             9 => Interrupt,
             10 => IrqControl,
             11 => VCpu,
+            12 => AnonMem,
             _ => Null,
         }
     }

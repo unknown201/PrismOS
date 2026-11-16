@@ -13,6 +13,7 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
+use super::anon::{AnonMem, AnonRef};
 use super::frame;
 use super::paging::{phys_offset, phys_to_virt};
 use crate::obj::FrameObj;
@@ -33,14 +34,62 @@ unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
     }
 }
 
-#[allow(dead_code)] // `frame` keeps the mapping's memory alive; read by unmap bookkeeping later
+/// What a mapping record maps: pages of a frame object (mapped eagerly), or a range of
+/// an anonymous memory object with the rights it is mapped with (page-table entries
+/// filled on first touch, `fill`).
+pub enum Backing {
+    Frame(Arc<FrameObj>),
+    Anon(AnonRef),
+}
+
+impl Backing {
+    /// The backing of a piece of this record from object page `offset` (an unmap's
+    /// remains): an anonymous piece registers its own range.
+    fn piece(&self, offset: u64, pages: u64) -> Backing {
+        match self {
+            Backing::Frame(f) => Backing::Frame(f.clone()),
+            Backing::Anon(r) => Backing::Anon(AnonRef::new(&r.obj, offset, pages, r.rights)),
+        }
+    }
+}
+
+#[allow(dead_code)] // `backing` keeps the mapping's memory alive; read by unmap bookkeeping later
 pub struct Mapping {
     pub vaddr: u64,
     pub count: u64,
-    /// First page of `frame` that this mapping uses.
+    /// First page of the backing object that this mapping uses.
     pub offset: u64,
-    pub frame: Arc<FrameObj>,
+    pub backing: Backing,
 }
+
+impl Mapping {
+    pub fn frame(&self) -> Option<&Arc<FrameObj>> {
+        match &self.backing {
+            Backing::Frame(f) => Some(f),
+            Backing::Anon(..) => None,
+        }
+    }
+
+    fn end(&self) -> u64 {
+        self.vaddr + self.count * 4096
+    }
+}
+
+/// What a page fault on an anonymous mapping came to (`AddressSpace::fill`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fill {
+    /// The page is mapped now (by this call or by another CPU first): run again.
+    Done,
+    /// No anonymous mapping covers the address: the fault is someone else's.
+    NotAnon,
+    /// The access exceeds the mapping's rights.
+    Denied,
+    /// The pool or the frames ran out.
+    NoMemory,
+}
+
+/// What `walk_present` shows of an entry.
+pub struct PageTableEntryRef(#[allow(dead_code)] pub PageTableFlags);
 
 pub struct AddressSpace {
     l4: PhysAddr,
@@ -250,6 +299,11 @@ impl AddressSpace {
         let Some(phys_base) = offset.checked_mul(4096).and_then(|o| frame.phys.as_u64().checked_add(o)) else {
             return Err(MapError::InvalidAddress);
         };
+        // An anonymous record has no entries for its untouched pages: the page tables
+        // alone do not show it is there.
+        if self.records_in(vaddr, vaddr + count * 4096).any(|m| matches!(m.backing, Backing::Anon(..))) {
+            return Err(MapError::AlreadyMapped);
+        }
         let flags = Self::flags_for(rights, frame.device);
         let mut table = self.table();
         let mut alloc = KernelFrameAlloc;
@@ -287,9 +341,93 @@ impl AddressSpace {
             vaddr,
             count,
             offset,
-            frame: frame.clone(),
+            backing: Backing::Frame(frame.clone()),
         });
         Ok(())
+    }
+
+    /// The records reaching into [vaddr, end), highest first.
+    fn records_in(&self, vaddr: u64, end: u64) -> impl Iterator<Item = &Mapping> {
+        self.mappings.range(..end).rev().map(|(_, m)| m).take_while(move |m| m.end() > vaddr)
+    }
+
+    /// Map `count` pages of `obj` from page `offset` at `vaddr`, lazily: a record only,
+    /// no page-table entries (`fill` adds them on first touch). The range must be free.
+    pub fn map_anon(&mut self, vaddr: u64, obj: &Arc<AnonMem>, offset: u64, count: u64, rights: Rights) -> Result<(), MapError> {
+        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+            return Err(MapError::InvalidAddress);
+        }
+        if offset.checked_add(count).is_none_or(|end| end > obj.pages) {
+            return Err(MapError::InvalidAddress);
+        }
+        let end = vaddr + count * 4096;
+        if self.records_in(vaddr, end).next().is_some() {
+            return Err(MapError::AlreadyMapped);
+        }
+        // Entries no record accounts for (none should exist): refused, not shadowed. Only
+        // tables that exist are looked at (a reservation may span gigabytes).
+        let mut stray = None;
+        self.walk_present(vaddr, end, |va, _| {
+            stray.get_or_insert(va);
+            false
+        });
+        if let Some(va) = stray {
+            crate::kprintln!("map_anon: {va:#x} has a page-table entry but no record");
+            return Err(MapError::AlreadyMapped);
+        }
+        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, offset, count, rights)) });
+        Ok(())
+    }
+
+    /// A not-present fault at `addr` (`write`: a write access, `exec`: an instruction
+    /// fetch): when an anonymous mapping covers it with the rights the access needs, the
+    /// object's page (zero-filled if new) is entered into this table. Entering an entry
+    /// where there was none needs no shootdown.
+    pub fn fill(&mut self, addr: u64, write: bool, exec: bool) -> Fill {
+        if addr >= USER_END {
+            return Fill::NotAnon;
+        }
+        let va = addr & !0xFFF;
+        let Some((_, m)) = self.mappings.range(..=va).next_back() else { return Fill::NotAnon };
+        if m.end() <= va {
+            return Fill::NotAnon;
+        }
+        let Backing::Anon(r) = &m.backing else { return Fill::NotAnon };
+        if (write && !r.rights.contains(Rights::WRITE)) || (exec && !r.rights.contains(Rights::EXEC)) {
+            return Fill::Denied;
+        }
+        let (obj, rights, index) = (r.obj.clone(), r.rights, m.offset + (va - m.vaddr) / 4096);
+        let mut table = self.table();
+        let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
+        if table.translate_page(page).is_ok() {
+            return Fill::Done;
+        }
+        let Some(phys) = obj.page(index) else { return Fill::NoMemory };
+        let mut alloc = KernelFrameAlloc;
+        // SAFETY: a user page of a table we own (the caller holds this space's lock),
+        // mapping a frame the object holds for as long as this record (or a removed one
+        // awaiting its shootdown) exists.
+        match unsafe { table.map_to(page, PhysFrame::containing_address(phys), Self::flags_for(rights, false), &mut alloc) } {
+            Ok(flush) => {
+                flush.flush();
+                Fill::Done
+            }
+            Err(MapToError::PageAlreadyMapped(_)) => Fill::Done,
+            Err(MapToError::FrameAllocationFailed) => Fill::NoMemory,
+            Err(MapToError::ParentEntryHugePage) => Fill::NotAnon,
+        }
+    }
+
+    /// `translate`, filling an untouched anonymous page first (a futex word the kernel
+    /// reads before the program ever touched it).
+    pub fn translate_fill(&mut self, vaddr: u64) -> Option<u64> {
+        if let Some(p) = self.translate(vaddr) {
+            return Some(p);
+        }
+        match self.fill(vaddr, false, false) {
+            Fill::Done => self.translate(vaddr),
+            _ => None,
+        }
     }
 
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
@@ -297,21 +435,25 @@ impl AddressSpace {
         if !vaddr.is_multiple_of(4096) || count == 0 {
             return Err(MapError::InvalidAddress);
         }
-        let mut table = self.table();
-        // Every page must be mapped before any is cleared: a failure half way would leave
-        // records (and their frames) for pages that are already gone.
-        for i in 0..count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            if table.translate_page(page).is_err() {
-                return Err(MapError::NotMapped);
+        if self.records_in(vaddr, end).any(|m| matches!(m.backing, Backing::Anon(..))) {
+            self.unmap_with_anon(vaddr, end)?;
+        } else {
+            let mut table = self.table();
+            // Every page must be mapped before any is cleared: a failure half way would
+            // leave records (and their frames) for pages that are already gone.
+            for i in 0..count {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
+                if table.translate_page(page).is_err() {
+                    return Err(MapError::NotMapped);
+                }
             }
-        }
-        for i in 0..count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            match table.unmap(page) {
-                Ok((_, flush)) => flush.flush(),
-                Err(UnmapError::PageNotMapped) => return Err(MapError::NotMapped),
-                Err(_) => return Err(MapError::InvalidAddress),
+            for i in 0..count {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
+                match table.unmap(page) {
+                    Ok((_, flush)) => flush.flush(),
+                    Err(UnmapError::PageNotMapped) => return Err(MapError::NotMapped),
+                    Err(_) => return Err(MapError::InvalidAddress),
+                }
             }
         }
         // Split partially unmapped records too. Leaving the original spanning record
@@ -329,11 +471,90 @@ impl AddressSpace {
             let m = self.mappings.remove(&k).expect("a record just seen");
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
-                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, frame: m.frame.clone() });
+                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.piece(span.offset, span.pages) });
             }
             gone.push(m);
         }
         Ok(gone)
+    }
+
+    /// Clear the entries of [vaddr, end), a range with anonymous records in it: every
+    /// page must be covered by a record (an untouched anonymous page has no entry, a
+    /// frame record's pages all have one), checked before anything is cleared. Only
+    /// tables that exist are walked.
+    fn unmap_with_anon(&mut self, vaddr: u64, end: u64) -> Result<(), MapError> {
+        let mut spans: Vec<(u64, u64, bool)> = self.records_in(vaddr, end)
+            .map(|m| (m.vaddr.max(vaddr), m.end().min(end), matches!(m.backing, Backing::Anon(..))))
+            .collect();
+        spans.reverse();
+        let mut at = vaddr;
+        for &(s, e, _) in &spans {
+            if s != at {
+                return Err(MapError::NotMapped);
+            }
+            at = e;
+        }
+        if at != end {
+            return Err(MapError::NotMapped);
+        }
+        // Frame records' pages are all present.
+        for &(s, e, anon) in &spans {
+            if anon {
+                continue;
+            }
+            let mut present = 0;
+            self.walk_present(s, e, |_, _| {
+                present += 1;
+                false
+            });
+            if present != (e - s) / 4096 {
+                return Err(MapError::NotMapped);
+            }
+        }
+        self.walk_present(vaddr, end, |_, _| true);
+        Ok(())
+    }
+
+    /// Call `f(vaddr, entry)` for every present 4 KiB entry in [vaddr, end), skipping
+    /// tables that do not exist; an entry for which `f` says true is cleared (and this
+    /// CPU's TLB entry for it dropped).
+    fn walk_present(&mut self, vaddr: u64, end: u64, mut f: impl FnMut(u64, &PageTableEntryRef) -> bool) {
+        let end = end.min(USER_END);
+        let mut at = vaddr & !0xFFF;
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
+        // present entries below it point at tables this space allocated.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        while at < end {
+            let (i4, i3, i2, i1) = ((at >> 39) as usize & 511, (at >> 30) as usize & 511, (at >> 21) as usize & 511, (at >> 12) as usize & 511);
+            if l4[i4].is_unused() {
+                at = ((at >> 39) + 1) << 39;
+                continue;
+            }
+            let l3 = unsafe { &mut *phys_to_virt(l4[i4].addr()).as_mut_ptr::<PageTable>() };
+            if l3[i3].is_unused() || l3[i3].flags().contains(PageTableFlags::HUGE_PAGE) {
+                at = ((at >> 30) + 1) << 30;
+                continue;
+            }
+            let l2 = unsafe { &mut *phys_to_virt(l3[i3].addr()).as_mut_ptr::<PageTable>() };
+            if l2[i2].is_unused() || l2[i2].flags().contains(PageTableFlags::HUGE_PAGE) {
+                at = ((at >> 21) + 1) << 21;
+                continue;
+            }
+            let l1 = unsafe { &mut *phys_to_virt(l2[i2].addr()).as_mut_ptr::<PageTable>() };
+            let block_end = (((at >> 21) + 1) << 21).min(end);
+            for i in i1..i1 + ((block_end - at) / 4096) as usize {
+                let e = &mut l1[i];
+                if e.flags().contains(PageTableFlags::PRESENT) {
+                    let va = (at & !0x1F_FFFF) + (i as u64) * 4096;
+                    if f(va, &PageTableEntryRef(e.flags())) {
+                        e.set_unused();
+                        // This CPU's entry; the caller shoots down the others.
+                        x86_64::instructions::tlb::flush(VirtAddr::new(va));
+                    }
+                }
+            }
+            at = block_end;
+        }
     }
 
     /// Take access away from `count` mapped pages at `vaddr`, in place: the pages keep
@@ -344,6 +565,11 @@ impl AddressSpace {
             return Err(MapError::InvalidAddress);
         }
         use x86_64::structures::paging::mapper::TranslateResult;
+        // An anonymous mapping changes rights by an unmap and a map (its record holds
+        // them, and untouched pages have no entry to change).
+        if self.records_in(vaddr, vaddr + count * 4096).any(|m| matches!(m.backing, Backing::Anon(..))) {
+            return Err(MapError::InvalidAddress);
+        }
         let mut table = self.table();
         for i in 0..count {
             let addr = VirtAddr::new(vaddr + i * 4096);

@@ -9,7 +9,10 @@ extern crate alloc;
 
 use prism_abi::console::WRITE;
 use prism_abi::{PROGRAM_INFO_MAGIC, ProgramInfo, slots};
-use prism_rt::{ipc, sys};
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use prism_abi::Rights;
+use prism_rt::{cap, ipc, mem, sys, thread};
 
 prism_rt::entry!(main);
 
@@ -27,6 +30,13 @@ fn main(_arg: u64) {
     let args = info.args();
     let looping = args.split_whitespace().any(|a| a == "--loop");
     let burning = args.split_whitespace().any(|a| a == "--burn");
+    if args.split_whitespace().any(|a| a == "--anon") {
+        say(&match anon_test() {
+            Ok(s) => alloc::format!("\r\nanon: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nanon: FAILED {s}\r\n"),
+        });
+        return;
+    }
     let tag: alloc::string::String = args.split_whitespace().filter(|a| *a != "--loop" && *a != "--burn").collect::<alloc::vec::Vec<_>>().join(" ");
     if burning {
         say(&alloc::format!("\r\nburning CPU on {node} until killed\r\n"));
@@ -59,4 +69,159 @@ fn main(_arg: u64) {
         let node = ProgramInfo::current().node();
         say(&alloc::format!("[{node}{}{}] alive {n} ({} s)\r\n", if tag.is_empty() { "" } else { " " }, tag, sys::uptime_ms() / 1000));
     }
+}
+
+// --- anonymous memory self-test (`hello --anon`) ------------------------------------------
+//
+// Step 1 of docs/proposals/2026-11-16-forked-memory.md: an AnonMem object mapped twice
+// (as linuxd maps a program's memory and its mirror), untouched, then three threads on
+// all CPUs racing to touch the same pages through both mappings. Every page must end with
+// one frame (the increments of all three threads land in the same word), the object must
+// hold exactly the pages touched and charge the pool exactly that, and everything must
+// return to the pool when the object goes.
+
+const ANON_PAGES: u64 = 256;
+const ANON_ROUNDS: u64 = 4;
+static ANON_VA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
+static ANON_DONE: AtomicU64 = AtomicU64::new(0);
+static ANON_READY: AtomicU64 = AtomicU64::new(0);
+static ANON_GO: AtomicU64 = AtomicU64::new(0);
+
+fn anon_bump(base: u64, reverse: bool) {
+    for round in 0..ANON_ROUNDS {
+        for k in 0..ANON_PAGES {
+            let i = if reverse ^ (round % 2 == 1) { ANON_PAGES - 1 - k } else { k };
+            // SAFETY: the page lies in a live read-write mapping of the object.
+            let word = unsafe { &*((base + i * 4096) as *const AtomicU64) };
+            word.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+extern "C" fn anon_worker(which: u64) -> ! {
+    ANON_READY.fetch_add(1, Ordering::Release);
+    while ANON_GO.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    anon_bump(ANON_VA[which as usize].load(Ordering::Acquire), which == 1);
+    ANON_DONE.fetch_add(1, Ordering::Release);
+    sys::thread_exit()
+}
+
+fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
+    use alloc::format;
+    let e = |what: &str, err: prism_abi::Error| format!("{what}: {err:?}");
+    let a = mem::reserve_va(ANON_PAGES + 64);
+    let b = mem::reserve_va(ANON_PAGES);
+    ANON_VA[0].store(a, Ordering::Release);
+    ANON_VA[1].store(b, Ordering::Release);
+    // Threads first, held at the start line: their stacks come from the pool too.
+    thread::spawn(anon_worker, 0).map_err(|x| e("spawn", x))?;
+    thread::spawn(anon_worker, 1).map_err(|x| e("spawn", x))?;
+    while ANON_READY.load(Ordering::Acquire) < 2 {
+        sys::yield_now();
+    }
+    // A budget of its own: the process's pool is shared with programs starting meanwhile.
+    let pool = mem::pool_split(slots::MEMORY_POOL, 1024).map_err(|x| e("pool split", x))?;
+    let pool_before = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    let obj = mem::anon_create(pool, ANON_PAGES + 64).map_err(|x| e("create", x))?;
+    mem::map_into(0, obj, a, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map a", x))?;
+    mem::map_into(0, obj, b, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map b", x))?;
+    // Mapping over a lazily mapped range is refused even where no page is present.
+    if mem::map_into(0, obj, a + 4096, Rights::RW, 0, 1).is_ok() {
+        return Err(format!("a second map over an untouched anonymous page was accepted"));
+    }
+    let (present, pages, fills0, _) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let pool_mapped = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    if present != 0 || pages != ANON_PAGES + 64 || pool_mapped != pool_before {
+        return Err(format!("after map: {present} present of {pages}, pool {pool_before} -> {pool_mapped}"));
+    }
+    let started = sys::uptime_ms();
+    ANON_GO.store(1, Ordering::Release);
+    anon_bump(a, false);
+    while ANON_DONE.load(Ordering::Acquire) < 2 {
+        sys::yield_now();
+    }
+    let took = sys::uptime_ms() - started;
+    for i in 0..ANON_PAGES {
+        // SAFETY: both mappings are live; the pages hold u64 counters at offset 0.
+        let (va, vb) = unsafe { (*((a + i * 4096) as *const u64), *((b + i * 4096) as *const u64)) };
+        if va != 3 * ANON_ROUNDS || vb != va {
+            return Err(format!("page {i}: {va} through a, {vb} through b (want {} in both: one frame per page)", 3 * ANON_ROUNDS));
+        }
+        // The rest of the page reads zero.
+        let rest = unsafe { core::slice::from_raw_parts((a + i * 4096 + 8) as *const u8, 4088) };
+        if rest.iter().any(|&x| x != 0) {
+            return Err(format!("page {i} is not zero beyond its counter"));
+        }
+        let (pa, _) = mem::query(0, a + i * 4096).map_err(|x| e("query a", x))?;
+        let (pb, _) = mem::query(0, b + i * 4096).map_err(|x| e("query b", x))?;
+        if pa != pb {
+            return Err(format!("page {i}: {pa:#x} through a, {pb:#x} through b"));
+        }
+    }
+    let (present, _, fills, _) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let pool_used = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    if present != ANON_PAGES || pool_used != ANON_PAGES {
+        return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} each)"));
+    }
+    // Pages a record still maps are not decommitted.
+    if mem::anon_decommit(obj, 0, 16) != Err(prism_abi::Error::Busy) {
+        return Err(format!("decommit of mapped pages was not refused"));
+    }
+    // A copy into a second object (a fork's eager copy) holds the same bytes in frames
+    // of its own, charged to its pool.
+    let obj2 = mem::anon_create(pool, ANON_PAGES).map_err(|x| e("create 2", x))?;
+    let copied = mem::anon_copy(obj2, obj, 0, ANON_PAGES).map_err(|x| e("copy", x))?;
+    let d = mem::reserve_va(ANON_PAGES);
+    mem::map_into(0, obj2, d, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map d", x))?;
+    let (v9, d9) = unsafe { (*((d + 9 * 4096) as *const u64), *((a + 9 * 4096) as *const u64)) };
+    let (pd, _) = mem::query(0, d + 9 * 4096).map_err(|x| e("query d", x))?;
+    let (pa9, _) = mem::query(0, a + 9 * 4096).map_err(|x| e("query a", x))?;
+    let used2 = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * ANON_PAGES {
+        return Err(format!("copy: {copied} pages, page 9 {v9} vs {d9}, frames {pd:#x} vs {pa9:#x}, {used2} charged"));
+    }
+    mem::unmap_from(0, d, ANON_PAGES).map_err(|x| e("unmap d", x))?;
+    cap::delete(obj2).map_err(|x| e("delete 2", x))?;
+    // A read-only mapping of untouched pages reads zeros (and fills them).
+    let c = a + ANON_PAGES * 4096;
+    mem::map_into(0, obj, c, Rights::READ, ANON_PAGES, 2).map_err(|x| e("map c", x))?;
+    let z = unsafe { *((c + 4096) as *const u64) };
+    let (present_c, ..) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    if z != 0 || present_c != ANON_PAGES + 1 {
+        return Err(format!("read-only touch: read {z}, {present_c} present"));
+    }
+    // Unmapping (touched and untouched pages alike) keeps the pages in the object.
+    mem::unmap_from(0, c, 2).map_err(|x| e("unmap c", x))?;
+    mem::unmap_from(0, a, ANON_PAGES).map_err(|x| e("unmap a", x))?;
+    mem::map_into(0, obj, a, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map a again", x))?;
+    let again = unsafe { *((a + 7 * 4096) as *const u64) };
+    if again != 3 * ANON_ROUNDS {
+        return Err(format!("after unmap and map: page 7 holds {again}"));
+    }
+    // A partial unmap splits the record: the rest stays mapped.
+    mem::unmap_from(0, b + 16 * 4096, 16).map_err(|x| e("unmap part of b", x))?;
+    let tail = unsafe { *((b + 40 * 4096) as *const u64) };
+    if tail != 3 * ANON_ROUNDS {
+        return Err(format!("after a partial unmap: page 40 holds {tail}"));
+    }
+    mem::unmap_from(0, b, 16).map_err(|x| e("unmap b head", x))?;
+    mem::unmap_from(0, b + 32 * 4096, ANON_PAGES - 32).map_err(|x| e("unmap b tail", x))?;
+    mem::unmap_from(0, a, ANON_PAGES).map_err(|x| e("unmap a", x))?;
+    // Nothing maps the object now: its pages go, and read zero when mapped again.
+    let freed = mem::anon_decommit(obj, 0, ANON_PAGES + 64).map_err(|x| e("decommit", x))?;
+    let pool_freed = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    mem::map_into(0, obj, a, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map a after decommit", x))?;
+    let zero = unsafe { *((a + 7 * 4096) as *const u64) };
+    mem::unmap_from(0, a, ANON_PAGES).map_err(|x| e("unmap a", x))?;
+    if freed != ANON_PAGES + 1 || pool_freed != pool_before || zero != 0 {
+        return Err(format!("decommit: {freed} freed (want {}), pool {pool_freed} of {pool_before}, page 7 then read {zero}", ANON_PAGES + 1));
+    }
+    cap::delete(obj).map_err(|x| e("delete", x))?;
+    let pool_after = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    if pool_after != pool_before {
+        return Err(format!("pool {pool_before} before, {pool_after} after the object went"));
+    }
+    Ok(format!("({ANON_PAGES} pages, 3 threads x {ANON_ROUNDS} rounds through 2 mappings in {took} ms; {} kernel fills; pool back to {pool_after})", fills - fills0))
 }

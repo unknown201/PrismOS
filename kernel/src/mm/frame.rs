@@ -63,6 +63,11 @@ fn caching() -> bool {
     CACHES_READY.load(Ordering::Acquire)
 }
 
+/// Frame numbers the allocator knows (RAM and holes below the highest RAM frame).
+pub fn frame_limit() -> usize {
+    frames().ram.len() * 64
+}
+
 fn frames() -> &'static Frames {
     ALLOC.get().expect("frame allocator not initialised")
 }
