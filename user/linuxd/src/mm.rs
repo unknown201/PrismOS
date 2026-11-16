@@ -210,9 +210,10 @@ pub struct MemScan {
     pub fresh: [u64; 3],
     pub copied: [u64; 3],
     pub cow: [u64; 3],
-    /// Anonymous-object memory (`ANON_MEM`), already 4 KiB: held = present in the
-    /// process's or the mirror's tables.
-    pub anon: [u64; 3],
+    /// Anonymous-object memory (`ANON_MEM`), already 4 KiB, from the object: [pages
+    /// held, of them shared with relatives since a fork, held counted once over all
+    /// holders, dirty in the process's or the mirror's tables (accessible ranges)].
+    pub anon: [u64; 4],
 }
 
 impl MemScan {
@@ -226,6 +227,8 @@ impl MemScan {
             self.fresh[i] += o.fresh[i];
             self.copied[i] += o.copied[i];
             self.cow[i] += o.cow[i];
+        }
+        for i in 0..4 {
             self.anon[i] += o.anon[i];
         }
     }
@@ -1188,30 +1191,33 @@ impl Mm {
         // end covers them all (one per mapping made fork 30 ms for a Python process).
         let mut downgraded = false;
         let mut forked = Vec::new();
-        // Pages queued for freeing must not be copied into the child.
+        // Pages queued for freeing must not go to the child.
         self.run_decommits();
-        let parent_anon = self.anon;
+        // Anonymous memory: the child's object is a copy-on-write snapshot of the
+        // parent's (the kernel write-protects the parent's mappings of it, its own and
+        // the mirror, with one shootdown each). A write by either side copies 4 KiB.
+        if let Some(src) = self.anon {
+            site(S_FORK);
+            match mem::anon_clone(src) {
+                Ok((clone, _shared)) => m.anon = Some(clone),
+                Err(e) => {
+                    prism_rt::dprintln!("linuxd: fork: anonymous memory clone: {e:?}, pool {:?}", mem::pool_remaining());
+                    return Err(ENOMEM);
+                }
+            }
+        }
         let copied: Result<(), i64> = 'copy: {
         for v in self.vmas.iter_mut() {
             let len = v.end - v.start;
             let pages = len / PAGE_SIZE;
-            // Anonymous memory: the child's own object gets a copy of every page the
-            // parent's holds in the range (eagerly; copy-on-write is step 2).
+            // Anonymous memory: the same range of the child's clone, mapped into the child
+            // and its mirror.
             if v.anon {
-                let Some(src) = parent_anon else { break 'copy Err(ENOMEM) };
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: true, last: ("fork (copy)", seq()) });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: true, last: ("fork (clone)", seq()) });
                 if let Err(e) = m.map_anon_range(v.start, v.end, v.prot) {
                     m.vmas.pop();
+                    let _ = failure("anonymous map", v, prism_abi::Error::OutOfMemory);
                     break 'copy Err(e);
-                }
-                let dst = m.anon.expect("made by map_anon_range");
-                loop {
-                    site(S_FORK);
-                    match mem::anon_copy(dst, src, v.start / PAGE_SIZE, pages) {
-                        Ok(n) if n < 4096 => break,
-                        Ok(_) => {}
-                        Err(e) => break 'copy Err(failure("anonymous copy", v, e)),
-                    }
                 }
                 continue;
             }
@@ -1332,9 +1338,10 @@ impl Mm {
     }
 
     /// Pages the anonymous object holds (`ANON_MEM`; pages unmapped but not freed yet
-    /// included).
+    /// included), a page shared with relatives since a fork counted in part (1 / its
+    /// share count): summed over processes, each page counts once.
     pub fn anon_pages(&self) -> u64 {
-        self.anon.and_then(|o| mem::anon_stats(o).ok()).map_or(0, |s| s.0)
+        self.anon.and_then(|o| mem::anon_stats(o).ok()).map_or(0, |s| s.proportional / 1024)
     }
 
     /// Adds this address space's frames to a count over all processes, each frame once
@@ -1363,16 +1370,15 @@ impl Mm {
     pub fn mem_scan(&self, seen: &mut alloc::collections::BTreeSet<(u64, u64)>, out: &mut MemScan) {
         for v in &self.vmas {
             if v.anon {
+                // Reservations (PROT_NONE) are not scanned: nothing touches them, and a
+                // runtime's reservations span gigabytes.
                 let mut va = v.start;
-                while va < v.end {
+                while va < v.end && v.prot != 0 {
                     let n = ((v.end - va) / PAGE_SIZE).min(64);
                     let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-                    let (pp, pa, pd) = mem::scan(self.process, va, n).unwrap_or((0, 0, 0));
-                    let (mp, ma, md) = mem::scan(0, self.mirror + va, n).unwrap_or((0, 0, 0));
-                    let dirty = (pd | md) & mask;
-                    out.anon[0] += ((pp | mp) & mask).count_ones() as u64;
-                    out.anon[1] += dirty.count_ones() as u64;
-                    out.anon[2] += ((pa | ma) & mask & !dirty).count_ones() as u64;
+                    let (_, _, pd) = mem::scan(self.process, va, n).unwrap_or((0, 0, 0));
+                    let (_, _, md) = mem::scan(0, self.mirror + va, n).unwrap_or((0, 0, 0));
+                    out.anon[3] += ((pd | md) & mask).count_ones() as u64;
                     va += n * PAGE_SIZE;
                 }
                 continue;
@@ -1404,6 +1410,11 @@ impl Mm {
                 bucket[2] += accessed.count_ones() as u64;
                 va += n * PAGE_SIZE;
             }
+        }
+        if let Some(st) = self.anon.and_then(|o| mem::anon_stats(o).ok()) {
+            out.anon[0] += st.present;
+            out.anon[1] += st.shared;
+            out.anon[2] += st.proportional / 1024;
         }
     }
 
