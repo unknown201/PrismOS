@@ -91,3 +91,27 @@ fn share_counts_from_many_threads() {
     }
     assert_eq!(c.get(1), 4000);
 }
+
+#[test]
+fn ranges_skip_absent_tables_and_take_only_their_part() {
+    let mut t = PageTree::new();
+    let idx = [3u64, 1023, 1024, 5000, 1 << 20, (1 << 20) + 1, MAX_PAGES - 1];
+    for &i in &idx {
+        t.set(i, i as u32 + 1);
+    }
+    let mut seen = Vec::new();
+    t.for_each_in(1000, (1 << 20) + 1, |i, e| seen.push((i, e)));
+    assert_eq!(seen, vec![(1023, 1024), (1024, 1025), (5000, 5001), (1 << 20, (1 << 20) + 1)]);
+    seen.clear();
+    t.for_each_in(0, MAX_PAGES + 5, |i, _| seen.push((i, 0)));
+    assert_eq!(seen.len(), idx.len());
+    seen.clear();
+    t.for_each_in(4, 1023, |i, _| seen.push((i, 0)));
+    assert!(seen.is_empty());
+    let mut taken = Vec::new();
+    t.take_in(1024, 1 << 21, |i, e| taken.push((i, e)));
+    assert_eq!(taken.iter().map(|x| x.0).collect::<Vec<_>>(), vec![1024, 5000, 1 << 20, (1 << 20) + 1]);
+    assert_eq!(t.present(), 3);
+    assert_eq!(t.get(1023), 1024);
+    assert_eq!(t.get(MAX_PAGES - 1), MAX_PAGES as u32);
+}
