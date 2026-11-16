@@ -167,8 +167,11 @@ pub enum Syscall {
     /// maps a range lazily (no page-table entries); the kernel fills a page when it is
     /// first touched through any mapping, without asking the supervisor.
     AnonCreate = 87,
-    /// (anon) -> pages present; rdx = pages the object spans, rsi = pages filled by
-    /// kernel faults since boot (all objects), r8 = pages all objects hold now.
+    /// (anon) -> pages present; rdx = of them shared with another object (since a
+    /// clone), rsi = pages counted once over all holders in 1/1024 page (a shared page
+    /// adds 1024 / its share count), r8 = pages the object spans, r9 = pages filled by
+    /// kernel faults (low 32 bits) and copied by copy-on-write faults (high 32 bits)
+    /// since boot, all objects.
     AnonStats = 88,
     /// (anon, first page, pages) -> pages freed: they read zero when touched again.
     /// `Busy` while any mapping record covers one of them (an unmapped one counts until
@@ -178,6 +181,10 @@ pub enum Syscall {
     /// holds in the range become copies in `dst` (charged to `dst`'s pool) where `dst`
     /// holds none.
     AnonCopy = 90,
+    /// (anon) -> AnonMem cap: a fork's snapshot holding the same pages copy-on-write
+    /// (rdx = pages shared). Every mapping of `anon` loses write access to its present
+    /// pages; a write by either side copies the page written (4 KiB).
+    AnonClone = 91,
 
     // IPC
     /// () -> Endpoint cap
@@ -273,6 +280,7 @@ impl Syscall {
             88 => AnonStats,
             89 => AnonDecommit,
             90 => AnonCopy,
+            91 => AnonClone,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -784,6 +792,11 @@ pub mod foreign {
     pub const FAULT_VECTOR: usize = 18;
     pub const FAULT_CODE: usize = 19;
     pub const FAULT_ADDR: usize = 20;
+    /// `FAULT_VECTOR` of a fault the kernel could not serve for lack of memory: a first
+    /// touch or copy-on-write write to anonymous memory (`AnonMem`) with the pool or the
+    /// frames used up. The supervisor ends or signals the thread; running it again
+    /// faults again.
+    pub const FAULT_NO_MEMORY: u64 = 0x100;
 
     /// Reply label: resume with data[0] in rax (and data[1] in rdx).
     pub const REPLY_RETURN: u64 = 1;

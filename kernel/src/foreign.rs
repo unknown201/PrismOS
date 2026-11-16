@@ -144,12 +144,18 @@ pub fn check_interrupt(frame: &mut TrapFrame) {
 
 /// A fault in the current (foreign) thread. Returns true when it was delivered.
 pub fn on_fault(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
+    on_fault_as(t, frame, addr, frame.vector)
+}
+
+/// A fault delivered with `vector` in its message (`FAULT_NO_MEMORY`: the kernel could
+/// not serve an anonymous-memory fault).
+pub fn on_fault_as(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64, vector: u64) -> bool {
     t.interrupt_pending.store(false, Ordering::Relaxed);
     if !fill_registers(t, frame, FAULT) {
         return false;
     }
     if let Some(buf) = t.ipc_buffer() {
-        buf.data[FAULT_VECTOR] = frame.vector;
+        buf.data[FAULT_VECTOR] = vector;
         buf.data[FAULT_CODE] = frame.error_code;
         buf.data[FAULT_ADDR] = addr;
         buf.len = (FAULT_ADDR + 1) as u32;

@@ -31,7 +31,7 @@ fn main(_arg: u64) {
     let looping = args.split_whitespace().any(|a| a == "--loop");
     let burning = args.split_whitespace().any(|a| a == "--burn");
     if args.split_whitespace().any(|a| a == "--anon") {
-        say(&match anon_test() {
+        say(&match anon_test().and_then(|a| anon_fork_test().map(|b| alloc::format!("{a}; fork: {b}"))) {
             Ok(s) => alloc::format!("\r\nanon: OK {s}\r\n"),
             Err(s) => alloc::format!("\r\nanon: FAILED {s}\r\n"),
         });
@@ -131,7 +131,8 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     if mem::map_into(0, obj, a + 4096, Rights::RW, 0, 1).is_ok() {
         return Err(format!("a second map over an untouched anonymous page was accepted"));
     }
-    let (present, pages, fills0, _) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let st = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let (present, pages, fills0) = (st.present, st.pages, st.fills);
     let pool_mapped = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
     if present != 0 || pages != ANON_PAGES + 64 || pool_mapped != pool_before {
         return Err(format!("after map: {present} present of {pages}, pool {pool_before} -> {pool_mapped}"));
@@ -160,7 +161,8 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
             return Err(format!("page {i}: {pa:#x} through a, {pb:#x} through b"));
         }
     }
-    let (present, _, fills, _) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let st = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let (present, fills) = (st.present, st.fills);
     let pool_used = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
     if present != ANON_PAGES || pool_used != ANON_PAGES {
         return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} each)"));
@@ -188,7 +190,7 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     let c = a + ANON_PAGES * 4096;
     mem::map_into(0, obj, c, Rights::READ, ANON_PAGES, 2).map_err(|x| e("map c", x))?;
     let z = unsafe { *((c + 4096) as *const u64) };
-    let (present_c, ..) = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
+    let present_c = mem::anon_stats(obj).map_err(|x| e("stats", x))?.present;
     if z != 0 || present_c != ANON_PAGES + 1 {
         return Err(format!("read-only touch: read {z}, {present_c} present"));
     }
@@ -224,4 +226,145 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
         return Err(format!("pool {pool_before} before, {pool_after} after the object went"));
     }
     Ok(format!("({ANON_PAGES} pages, 3 threads x {ANON_ROUNDS} rounds through 2 mappings in {took} ms; {} kernel fills; pool back to {pool_after})", fills - fills0))
+}
+
+// --- copy-on-write (`hello --anon`, step 2) ----------------------------------------------
+//
+// A "parent" object mapped twice (its program and linuxd's mirror), cloned for a "child"
+// mapped twice too. Each side writes alternate pages and must see only its own writes,
+// through both of its mappings (the mirror reading a page right after the program's
+// copy-on-write write sees the new data). Then three threads write one shared page of a
+// second clone while the parent writes the same page: one copy in all (the first writer
+// copies; the other side is then the page's only holder and just gets write access), and
+// every increment where it belongs. All memory goes back to the pool at the end.
+
+const FORK_PAGES: u64 = 64;
+const FORK_ROUNDS: u64 = 2000;
+static FORK_VA: AtomicU64 = AtomicU64::new(0);
+static FORK_READY: AtomicU64 = AtomicU64::new(0);
+static FORK_GO: AtomicU64 = AtomicU64::new(0);
+static FORK_DONE: AtomicU64 = AtomicU64::new(0);
+
+fn word(va: u64, page: u64) -> &'static AtomicU64 {
+    // SAFETY: callers pass live read-write mappings of anonymous memory.
+    unsafe { &*((va + page * 4096) as *const AtomicU64) }
+}
+
+extern "C" fn fork_worker(_: u64) -> ! {
+    FORK_READY.fetch_add(1, Ordering::Release);
+    while FORK_GO.load(Ordering::Acquire) == 0 {
+        core::hint::spin_loop();
+    }
+    let w = word(FORK_VA.load(Ordering::Acquire), 5);
+    for _ in 0..FORK_ROUNDS {
+        w.fetch_add(1, Ordering::SeqCst);
+    }
+    FORK_DONE.fetch_add(1, Ordering::Release);
+    sys::thread_exit()
+}
+
+fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
+    use alloc::format;
+    let e = |what: &str, err: prism_abi::Error| format!("{what}: {err:?}");
+    let st = |o| mem::anon_stats(o).map_err(|x| e("stats", x));
+    let pool = mem::pool_split(slots::MEMORY_POOL, 4096).map_err(|x| e("pool split", x))?;
+    let left = || mem::pool_remaining_in(pool).map_err(|x| e("pool", x));
+    let base = left()?;
+    let (pa, pm, ca, cm, c2a) = (mem::reserve_va(FORK_PAGES), mem::reserve_va(FORK_PAGES), mem::reserve_va(FORK_PAGES), mem::reserve_va(FORK_PAGES), mem::reserve_va(FORK_PAGES));
+    let p = mem::anon_create(pool, FORK_PAGES).map_err(|x| e("create", x))?;
+    mem::map_into(0, p, pa, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map parent", x))?;
+    mem::map_into(0, p, pm, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map parent mirror", x))?;
+    for i in 0..FORK_PAGES {
+        word(pa, i).store(1000 + i, Ordering::SeqCst);
+    }
+    let (c, shared) = mem::anon_clone(p).map_err(|x| e("clone", x))?;
+    let used = base - left()?;
+    if shared != FORK_PAGES || used != FORK_PAGES || st(p)?.shared != FORK_PAGES || st(c)?.shared != FORK_PAGES {
+        return Err(format!("clone: {shared} shared, {used} charged, parent {:?}", st(p)?));
+    }
+    mem::map_into(0, c, ca, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map child", x))?;
+    mem::map_into(0, c, cm, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map child mirror", x))?;
+    let copies0 = st(p)?.copies;
+    // The parent writes the even pages, the child the odd ones.
+    for i in 0..FORK_PAGES {
+        if i % 2 == 0 {
+            word(pa, i).store(2000 + i, Ordering::SeqCst);
+            // linuxd reading the program's memory right after its write.
+            let m = word(pm, i).load(Ordering::SeqCst);
+            if m != 2000 + i {
+                return Err(format!("parent page {i}: the mirror reads {m} after the write"));
+            }
+        } else {
+            word(ca, i).store(3000 + i, Ordering::SeqCst);
+            let m = word(cm, i).load(Ordering::SeqCst);
+            if m != 3000 + i {
+                return Err(format!("child page {i}: the mirror reads {m} after the write"));
+            }
+        }
+    }
+    for i in 0..FORK_PAGES {
+        let (want_p, want_c) = if i % 2 == 0 { (2000 + i, 1000 + i) } else { (1000 + i, 3000 + i) };
+        let got = [word(pa, i).load(Ordering::SeqCst), word(pm, i).load(Ordering::SeqCst), word(ca, i).load(Ordering::SeqCst), word(cm, i).load(Ordering::SeqCst)];
+        if got != [want_p, want_p, want_c, want_c] {
+            return Err(format!("page {i}: parent/mirror/child/mirror read {got:?}, want {want_p} {want_p} {want_c} {want_c}"));
+        }
+        let (fp, _) = mem::query(0, pa + i * 4096).map_err(|x| e("query", x))?;
+        let (fc, _) = mem::query(0, ca + i * 4096).map_err(|x| e("query", x))?;
+        if fp == fc {
+            return Err(format!("page {i}: parent and child share frame {fp:#x} after both wrote"));
+        }
+    }
+    let copies = st(p)?.copies - copies0;
+    let used = base - left()?;
+    let (sp, sc) = (st(p)?, st(c)?);
+    if copies != FORK_PAGES || used != 2 * FORK_PAGES || sp.shared != 0 || sc.shared != 0 || sp.present != FORK_PAGES || sc.present != FORK_PAGES {
+        return Err(format!("after the writes: {copies} copies, {used} charged, parent {sp:?}, child {sc:?}"));
+    }
+    // A second clone; three of its "threads" and the parent write page 5 at once.
+    let (c2, _) = mem::anon_clone(p).map_err(|x| e("clone 2", x))?;
+    mem::map_into(0, c2, c2a, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map clone 2", x))?;
+    FORK_VA.store(c2a, Ordering::Release);
+    for _ in 0..3 {
+        thread::spawn(fork_worker, 0).map_err(|x| e("spawn", x))?;
+    }
+    while FORK_READY.load(Ordering::Acquire) < 3 {
+        sys::yield_now();
+    }
+    let before5 = word(pa, 5).load(Ordering::SeqCst);
+    let copies1 = st(p)?.copies;
+    FORK_GO.store(1, Ordering::Release);
+    for _ in 0..FORK_ROUNDS {
+        word(pa, 5).fetch_add(1, Ordering::SeqCst);
+    }
+    while FORK_DONE.load(Ordering::Acquire) < 3 {
+        sys::yield_now();
+    }
+    let race_copies = st(p)?.copies - copies1;
+    let (p5, c5) = (word(pa, 5).load(Ordering::SeqCst), word(c2a, 5).load(Ordering::SeqCst));
+    let other = word(c2a, 6).load(Ordering::SeqCst);
+    if p5 != before5 + FORK_ROUNDS || c5 != before5 + 3 * FORK_ROUNDS || other != 2000 + 6 || race_copies != 1 {
+        return Err(format!("race on page 5: parent {p5} (want {}), clone {c5} (want {}), page 6 {other}, {race_copies} copies (want 1: the first writer copies, the other side is then the page's last holder)", before5 + FORK_ROUNDS, before5 + 3 * FORK_ROUNDS));
+    }
+    let (sp, s2) = (st(p)?, st(c2)?);
+    if sp.shared != FORK_PAGES - 1 || s2.shared != FORK_PAGES - 1 {
+        return Err(format!("after the race: parent {sp:?}, clone 2 {s2:?} (want {} shared each)", FORK_PAGES - 1));
+    }
+    for (va, obj) in [(pa, p), (pm, p), (ca, c), (cm, c), (c2a, c2)] {
+        let _ = obj;
+        mem::unmap_from(0, va, FORK_PAGES).map_err(|x| e("unmap", x))?;
+    }
+    // The parent goes first: the clones keep the pages they share with it.
+    cap::delete(p).map_err(|x| e("delete parent", x))?;
+    let kept = word_stats(c2)?;
+    cap::delete(c).map_err(|x| e("delete child", x))?;
+    cap::delete(c2).map_err(|x| e("delete clone 2", x))?;
+    let after = left()?;
+    if after != base || kept.shared != 0 || kept.present != FORK_PAGES {
+        return Err(format!("teardown: pool {after} of {base}; clone 2 after the parent went: {kept:?}"));
+    }
+    Ok(format!("{FORK_PAGES} pages cloned, {copies} copy-on-write copies for alternate writes, 3 threads + parent on one page: {race_copies} copies; pool back to {after}"))
+}
+
+fn word_stats(obj: prism_abi::CapSlot) -> Result<mem::AnonStats, alloc::string::String> {
+    mem::anon_stats(obj).map_err(|x| alloc::format!("stats: {x:?}"))
 }

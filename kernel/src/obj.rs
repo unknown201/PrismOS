@@ -300,11 +300,15 @@ pub struct Process {
 
 impl Process {
     pub fn new(name: &str, flags: ProcFlags) -> Option<Arc<Self>> {
-        Some(Arc::new(Process {
+        let mut space = AddressSpace::new()?;
+        Some(Arc::new_cyclic(|me| {
+            // Anonymous memory mappings note whose tables they are in (anon.rs).
+            space.owner = me.clone();
+            Process {
             pid: next_id(),
             name: Mutex::new(String::from(name)),
             flags,
-            space: crate::cpu::Lock::new(AddressSpace::new()?),
+            space: crate::cpu::Lock::new(space),
             caps: crate::cpu::Lock::new(CapTable::new()),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
@@ -318,6 +322,7 @@ impl Process {
             destroyed: core::sync::atomic::AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
+            }
         }))
     }
 }

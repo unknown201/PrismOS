@@ -155,16 +155,42 @@ fn handle_exception(frame: &mut TrapFrame) {
     // reaches a program's memory through mappings of the same objects). The kernel's own
     // touches of user memory (a syscall's buffer) come here too; none happens with the
     // faulting space's lock held.
+    // A write to a present read-only page there is a copy-on-write fault (a page shared
+    // with a clone since a fork): the kernel's too.
     if let Some(addr) = cr2
-        && frame.error_code & 1 == 0
         && addr < crate::mm::addrspace::USER_END
         && let Some(cur) = crate::sched::current()
-        && let Some(p) = cur.process.as_ref()
+        && let Some(p) = cur.process.clone()
     {
+        use crate::mm::addrspace::Fill;
         let write = frame.error_code & 2 != 0;
         let exec = frame.error_code & 0x10 != 0;
-        if p.space.lock().fill(addr, write, exec) == crate::mm::addrspace::Fill::Done {
-            return;
+        let present = frame.error_code & 1 != 0;
+        let outcome = if !present {
+            p.space.lock().fill(addr, write, exec)
+        } else if write && !exec {
+            let (outcome, left, l4) = {
+                let mut space = p.space.lock();
+                let (o, left) = space.write_fault(addr);
+                (o, left, space.l4().as_u64())
+            };
+            // The space's lock is let go: other CPUs are shot down, other mappings of
+            // the page cleared, before the write runs again.
+            if let Some(left) = left {
+                left.finish(l4);
+            }
+            outcome
+        } else {
+            Fill::NotAnon
+        };
+        match outcome {
+            Fill::Done => return,
+            Fill::NoMemory if frame.from_user() && cur.is_foreign() => {
+                if crate::foreign::on_fault_as(&cur, frame, addr, prism_abi::foreign::FAULT_NO_MEMORY) {
+                    return;
+                }
+            }
+            _ => {}
         }
     }
     if frame.from_user()

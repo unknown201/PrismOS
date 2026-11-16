@@ -130,18 +130,40 @@ pub fn anon_copy(dst: CapSlot, src: CapSlot, first: u64, count: u64) -> Result<u
     check(syscall4(Syscall::AnonCopy, dst as u64, src as u64, first, count))
 }
 
-/// (pages present in `anon`, pages it spans, pages filled by kernel faults since boot,
-/// pages all objects hold now).
-pub fn anon_stats(anon: CapSlot) -> Result<(u64, u64, u64, u64)> {
+/// What an anonymous memory object holds (`anon_stats`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnonStats {
+    /// Pages present.
+    pub present: u64,
+    /// Of them, pages shared with another object (since a clone).
+    pub shared: u64,
+    /// Pages counted once over all holders, in 1/1024 page.
+    pub proportional: u64,
+    /// Pages the object spans.
+    pub pages: u64,
+    /// Pages filled by kernel faults and copied by copy-on-write faults since boot (all
+    /// objects).
+    pub fills: u64,
+    pub copies: u64,
+}
+
+pub fn anon_stats(anon: CapSlot) -> Result<AnonStats> {
     let ret: i64;
-    let (pages, fills, live): (u64, u64, u64);
-    // SAFETY: the kernel reads one argument and writes rax, rdx, rsi and r8.
+    let (shared, prop, pages, counters): (u64, u64, u64, u64);
+    // SAFETY: the kernel reads one argument and writes rax, rdx, rsi, r8 and r9.
     unsafe {
         core::arch::asm!("syscall", inlateout("rax") Syscall::AnonStats as u64 as i64 => ret,
-             in("rdi") anon as u64, out("rsi") fills, out("rdx") pages, out("r8") live,
+             in("rdi") anon as u64, out("rdx") shared, out("rsi") prop, out("r8") pages, out("r9") counters,
              out("rcx") _, out("r11") _, options(nostack));
     }
-    check(ret).map(|present| (present, pages, fills, live))
+    check(ret).map(|present| AnonStats { present, shared, proportional: prop, pages, fills: counters & 0xFFFF_FFFF, copies: counters >> 32 })
+}
+
+/// A fork's snapshot of `anon`: a new object sharing its pages copy-on-write (a write
+/// by either side copies the 4 KiB written). Returns (its capability, pages shared).
+pub fn anon_clone(anon: CapSlot) -> Result<(CapSlot, u64)> {
+    let (r, shared) = syscall1_2(Syscall::AnonClone, anon as u64);
+    check(r).map(|slot| (slot as CapSlot, shared))
 }
 
 /// (physical address, frame count) of a Frame/DeviceMemory capability.

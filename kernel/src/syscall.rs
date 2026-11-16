@@ -331,10 +331,23 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::AnonStats => {
             let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::empty())?;
-            f.rdx = obj.pages;
-            f.rsi = crate::mm::anon::FILLS.load(core::sync::atomic::Ordering::Relaxed);
-            f.r8 = crate::mm::anon::LIVE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
-            ok(obj.present())
+            let (present, shared, prop) = obj.stats();
+            f.rdx = shared;
+            f.rsi = prop;
+            f.r8 = obj.pages;
+            f.r9 = crate::mm::anon::FILLS.load(core::sync::atomic::Ordering::Relaxed)
+                | crate::mm::anon::COPIES.load(core::sync::atomic::Ordering::Relaxed) << 32;
+            ok(present)
+        }
+        Syscall::AnonClone => {
+            let (src, _) = proc_.caps.lock().anon(a as u32, Rights::READ)?;
+            let (clone, shared) = crate::mm::anon::clone_object(&src)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Anon(clone), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
+            f.rdx = shared;
+            ok(slot as u64)
         }
         Syscall::MemMap => {
             let target = target_process(cur, a)?;
