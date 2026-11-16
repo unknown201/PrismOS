@@ -149,6 +149,7 @@ def main():
     parser.add_argument('--share-no-credentials', action='store_true', help="Frigate's share layout on a node without the share's credentials: the test server takes only a named user and the node gets none")
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
+    parser.add_argument('--forkstorm', type=int, default=0, help='only the fork storm: 8 busybox shells each forking and exec\'ing `cat /proc/uptime` this many times at once, the console probed every 10 s (VM 126 hung within ~10 s at 30000)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
@@ -380,6 +381,32 @@ def main():
             if options.only:
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
+            if options.forkstorm:
+                # The script on the store (busybox has the store at /data), then eight shells
+                # at once; the console must keep answering and every shell must finish.
+                script = 'i=0\\nwhile [ $i -lt %d ]; do i=$((i+1)); cat /proc/uptime > /dev/null; done\\necho forkstorm-done' % options.forkstorm
+                serial.sendall(f'store put /forkstorm.sh {script}'.encode() + b'\r')
+                until(b'prism>', 20)
+                for _ in range(8):
+                    serial.sendall(b'run busybox sh /data/forkstorm.sh\r')
+                    until(b'started busybox', 30)
+                started = time.monotonic()
+                done, probes, data = 0, 0, b''
+                deadline = started + max(120, options.forkstorm // 20)
+                while done < 8 and time.monotonic() < deadline:
+                    probes += 1
+                    marker = f'fs-alive-{probes}'.encode()
+                    serial.sendall(b'echo ' + marker + b'\r')
+                    chunk = until(b'\n' + marker, 30)
+                    data += chunk
+                    assert b'\n' + marker in chunk, f'forkstorm: the console did not answer within 30 s (probe {probes}, {time.monotonic() - started:.0f} s in, {data.count(b"forkstorm-done")} of 8 shells done)'
+                    done = data.count(b'forkstorm-done')
+                    if done < 8:
+                        data += until(b'forkstorm-done', 10)
+                        done = data.count(b'forkstorm-done')
+                assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
+                print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
+                cases = []
             share_lists = []
             for command, expect in cases:
                 serial.sendall(command.encode() + b'\r')
