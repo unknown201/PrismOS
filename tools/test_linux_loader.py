@@ -291,6 +291,11 @@ def main():
                 cases.append(('run share-media-check', b'python-probe: share media check OK'))
                 cases.append(('run share-media-write', b'python-probe: share media write OK'))
                 cases.append(('run share-media-outage', b'python-probe: share media outage OK'))
+                # Share handles are their principal's (sharefsd keys trees and handles by the
+                # badge procd mints): another principal naming them gets EBADF.
+                cases.append(('run share-holder', b'share-hold: '))
+                cases.append(('run share-thief --share-steal {held} 10.0.2.2:14450/bench', b'share-steal: '))
+                cases.append(('stop share-holder', b'share-holder: stopping'))
             if options.share_no_credentials:
                 cases.append(('run share-media-nocreds', b'python-probe: share media no credentials OK'))
             if options.share_media_lan:
@@ -406,11 +411,14 @@ def main():
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
             share_lists = []
-            target = node = tree = None
+            target = node = tree = held = None
             for command, expect in cases:
                 if '{target}' in command:
                     assert target, 'no signal target running'
                     command = command.replace('{target}', target)
+                if '{held}' in command:
+                    assert held, 'no share handle held'
+                    command = command.replace('{held}', held)
                 if '{tree}' in command:
                     assert tree, 'no signal target seen'
                     command = command.replace('{tree}', tree)
@@ -493,6 +501,15 @@ def main():
                 assert b"memory is not what linuxd's record says" not in data, 'page tables and linuxd parted'
                 assert b'the task lock let two in' not in data, 'two handlers inside one task'
                 assert b'orphan cleanup failed' not in data, 'unlinked-file cleanup failed'
+                if command in ('run share-holder', ) or command.startswith('run share-thief'):
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    found = re.search(rb'share-hold: tree (\d+) handle (\d+) open', data)
+                    if command == 'run share-holder':
+                        assert found, data.decode(errors='replace')[-2000:]
+                        held = f'{int(found[1])} {int(found[2])}'
+                    else:
+                        assert b'share-steal: OK' in data, data.decode(errors='replace')[-2000:]
                 if command.startswith('run signal-target'):
                     # The rest of its line (one write, so it comes whole or nearly).
                     if not re.search(rb'sleeper \d+ waiting', data):
