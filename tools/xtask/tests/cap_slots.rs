@@ -5,7 +5,7 @@ use slots::{Error, Slots};
 
 #[test]
 fn interpreter_workers_can_retain_many_frame_capabilities() {
-    let mut table = Slots::new(65_536);
+    let mut table = Slots::new(65_536, 4096);
     for frame in 1..60_000 {
         assert_eq!(table.insert(0, frame), Ok(frame));
     }
@@ -18,7 +18,7 @@ fn interpreter_workers_can_retain_many_frame_capabilities() {
 
 #[test]
 fn explicit_slots_preserve_holes_and_cannot_replace_live_caps() {
-    let mut table = Slots::new(8);
+    let mut table = Slots::new(8, 4096);
     assert_eq!(table.insert(7, 70), Ok(7));
     assert_eq!(table.insert(7, 71), Err(Error::Busy));
     for i in 1..7 { assert_eq!(table.insert(0, i), Ok(i)); }
@@ -39,7 +39,7 @@ fn removing_a_capability_releases_its_object_once() {
     struct Held(Rc<Cell<u32>>);
     impl Drop for Held { fn drop(&mut self) { self.0.set(self.0.get() + 1); } }
     let count = Rc::new(Cell::new(0));
-    let mut table = Slots::new(3);
+    let mut table = Slots::new(3, 4096);
     table.insert(0, Held(count.clone())).unwrap();
     table.insert(0, Held(count.clone())).unwrap();
     drop(table.remove(1).unwrap());
