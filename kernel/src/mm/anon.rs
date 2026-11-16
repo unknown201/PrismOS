@@ -141,6 +141,16 @@ impl AnonMem {
         }))
     }
 
+    /// Page `index`'s frame and share count (diagnostics).
+    pub fn describe(&self, index: u64) -> alloc::string::String {
+        let e = self.inner.lock().tree.get(index);
+        if e == 0 {
+            return alloc::string::String::from("page absent");
+        }
+        let phys = entry_phys(e);
+        alloc::format!("page {:#x} count {}", phys.as_u64(), count_of(phys))
+    }
+
     pub fn cloning(&self) -> bool {
         self.cloning.load(Ordering::Acquire) != 0
     }

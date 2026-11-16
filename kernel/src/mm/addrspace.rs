@@ -446,7 +446,11 @@ impl AddressSpace {
         // SAFETY: a user page of a table we own (the caller holds this space's lock),
         // mapping a frame the object holds for as long as this record (or a removed one
         // awaiting its shootdown) exists.
-        match unsafe { table.map_to(page, PhysFrame::containing_address(phys), Self::flags_for(rights, false), &mut alloc) } {
+        // Tables above are made read-write-user: rights are the leaf's alone, and a page
+        // mapped read-only (shared since a fork) must not leave its tables read-only for
+        // the writable entries that come later in them (the CPU ANDs every level).
+        let parents = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        match unsafe { table.map_to_with_table_flags(page, PhysFrame::containing_address(phys), Self::flags_for(rights, false), parents, &mut alloc) } {
             Ok(flush) => {
                 flush.flush();
                 Fill::Done
@@ -580,6 +584,26 @@ impl AddressSpace {
         }
     }
 
+    /// What the record, the entry and the object say about `addr` (diagnostics).
+    pub fn describe_anon(&mut self, addr: u64) -> alloc::string::String {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let va = addr & !0xFFF;
+        let entry = match self.table().translate(VirtAddr::new(va)) {
+            TranslateResult::Mapped { frame, flags, .. } => alloc::format!("entry {:#x} {flags:?}", frame.start_address().as_u64()),
+            _ => alloc::string::String::from("no entry"),
+        };
+        let Some((_, m)) = self.mappings.range(..=va).next_back().filter(|(_, m)| m.end() > va) else {
+            return alloc::format!("no record; {entry}");
+        };
+        match &m.backing {
+            Backing::Frame(_) => alloc::format!("frame record {:#x}+{}; {entry}", m.vaddr, m.count),
+            Backing::Anon(r) => {
+                let index = m.offset + (va - m.vaddr) / 4096;
+                alloc::format!("anon record {:#x}+{} {:?} (object {}, cloning {}); {entry}; object: {}", m.vaddr, m.count, r.rights, r.obj.id, r.obj.cloning(), r.obj.describe(index))
+            }
+        }
+    }
+
     /// Take write access from every present entry in [start, end) (a clone of the
     /// anonymous object mapped there). The caller shoots down the other CPUs.
     pub fn write_protect(&mut self, start: u64, end: u64) {
@@ -594,6 +618,9 @@ impl AddressSpace {
     /// Point the present entry for `va` at `phys` with `flags` (this CPU's TLB entry
     /// goes; other CPUs' are the caller's).
     fn repoint(&mut self, va: u64, phys: PhysAddr, flags: PageTableFlags) {
+        if flags.contains(PageTableFlags::WRITABLE) {
+            self.parents_writable(va);
+        }
         let mut done = false;
         self.walk_present(va, va + 4096, |_, e| {
             e.set_addr(phys, flags);
@@ -601,6 +628,36 @@ impl AddressSpace {
         });
         if done {
             x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        }
+    }
+
+    /// Give the tables above `va`'s entry write access (an entry made writable under
+    /// tables made when its region held only read-only pages: the CPU ANDs every level).
+    fn parents_writable(&mut self, va: u64) {
+        let (i4, i3, i2) = ((va >> 39) as usize & 511, (va >> 30) as usize & 511, (va >> 21) as usize & 511);
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
+        // present entries below it point at tables this space allocated.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        let w = PageTableFlags::WRITABLE;
+        if l4[i4].is_unused() {
+            return;
+        }
+        if !l4[i4].flags().contains(w) {
+            let f = l4[i4].flags();
+            l4[i4].set_flags(f | w);
+        }
+        let l3 = unsafe { &mut *phys_to_virt(l4[i4].addr()).as_mut_ptr::<PageTable>() };
+        if l3[i3].is_unused() || l3[i3].flags().contains(PageTableFlags::HUGE_PAGE) {
+            return;
+        }
+        if !l3[i3].flags().contains(w) {
+            let f = l3[i3].flags();
+            l3[i3].set_flags(f | w);
+        }
+        let l2 = unsafe { &mut *phys_to_virt(l3[i3].addr()).as_mut_ptr::<PageTable>() };
+        if !l2[i2].is_unused() && !l2[i2].flags().contains(w) {
+            let f = l2[i2].flags();
+            l2[i2].set_flags(f | w);
         }
     }
 
