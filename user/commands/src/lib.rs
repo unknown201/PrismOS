@@ -208,6 +208,20 @@ pub fn net_networks(con: &Console, line: &str) {
     }
 }
 
+/// `share define|undefine|shares`: the machine's declared shares (procd, admins only).
+pub fn share_admin(con: &Console, line: &str) {
+    match ipc::Message::new(procd::SHARES).bytes(line.trim().as_bytes()).call(PROCD) {
+        Ok(r) => {
+            let mut b = [0u8; 900];
+            let n = r.bytes_at(0, &mut b);
+            for l in core::str::from_utf8(&b[..n]).unwrap_or("?").lines() {
+                cprint!(con, "{l}\r\n");
+            }
+        }
+        Err(e) => cprint!(con, "procd: {e:?}\r\n"),
+    }
+}
+
 /// The workloads' address column: `ip/prefix` from the row, empty without a network.
 fn workload_address(f: &[&str]) -> String {
     f.get(5).map(|a| String::from(*a)).unwrap_or_default()

@@ -1,6 +1,8 @@
 //! Application manifests (spec Section 3.7): the subset of TOML we need, parsed by hand.
 //! Supported: `[program]`, `[[component]]`, `[[network]]`, `key = "string"`, `key = ["a", "b"]`,
-//! `key = true|false`, `key = 123`, `#` comments. Anything else is ignored.
+//! `key = true|false`, `key = 123`, `#` comments, and `[[component.share]]` (also written
+//! `[[share]]`): a share the component above it declares (`name`, `mode = "ro"|"rw"`),
+//! kept as a `share=<name>:<mode>` service entry. Anything else is ignored.
 
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -108,6 +110,7 @@ impl Manifest {
             Program,
             Component,
             Network,
+            Share,
             Other,
         }
         let mut section = Section::None;
@@ -135,6 +138,12 @@ impl Manifest {
                 } else if h.trim() == "network" {
                     m.networks.push(prism_netcfg::manifest::Network::default());
                     Section::Network
+                } else if h.trim() == "component.share" || h.trim() == "share" {
+                    let Some(c) = m.components.last_mut() else {
+                        return Err(alloc::format!("line {}: [[component.share]] before any [[component]]", lineno + 1));
+                    };
+                    c.services.push(String::from("share=:ro"));
+                    Section::Share
                 } else {
                     Section::Other
                 };
@@ -170,6 +179,19 @@ impl Manifest {
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },
+                Section::Share => {
+                    let c = m.components.last_mut().unwrap();
+                    let entry = c.services.iter_mut().rev().find(|s| s.starts_with("share=")).unwrap();
+                    let (name, mode) = entry["share=".len()..].split_once(':').map(|(n, m)| (String::from(n), String::from(m))).unwrap_or_default();
+                    let v = parse_string(value).unwrap_or_default();
+                    let (name, mode) = match key {
+                        "name" => (v, mode),
+                        "mode" if v == "ro" || v == "rw" => (name, v),
+                        "mode" => return Err(alloc::format!("line {}: a share's mode is \"ro\" or \"rw\"", lineno + 1)),
+                        _ => (name, mode),
+                    };
+                    *entry = alloc::format!("share={name}:{mode}");
+                }
                 Section::Network => {
                     let n = m.networks.last_mut().unwrap();
                     n.set(key, value).map_err(|e| alloc::format!("line {}: {e}", lineno + 1))?;
@@ -252,6 +274,9 @@ impl Manifest {
                 return Err(String::from("`network =` and [[network]] tables together: use one form"));
             }
             prism_netcfg::manifest::finish(&mut m.networks)?;
+        }
+        if m.components.iter().flat_map(|c| c.services.iter()).any(|s| s.starts_with("share=:")) {
+            return Err(String::from("a [[component.share]] without a name"));
         }
         if m.components.is_empty() {
             // A manifest without components describes a single program of that name.

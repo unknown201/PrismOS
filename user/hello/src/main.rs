@@ -50,6 +50,14 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if let Some(i) = words.iter().position(|a| *a == "--share-probe") {
+        let mode = words.get(i + 1).copied().unwrap_or("");
+        say(&match share_probe(mode) {
+            Ok(s) => alloc::format!("\r\nshare-probe: {mode} OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nshare-probe: {mode} FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
             Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
@@ -152,6 +160,48 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
     }
     out.push_str("own tree works");
     Ok(out)
+}
+
+// Declared shares (`share define`, `[[component.share]]`): `--share-probe ro` uses the
+// record `bench-ro` (folder `sample`, read-only), `--share-probe rw` the record `bench-rw`
+// (folder `prismos-scratch`, writable). sharefsd must keep each to its folder and mode.
+fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::share;
+    const EACCES: u64 = 13;
+    const EROFS: u64 = 30;
+    let expect = |what: &str, r: Result<[u64; 3], u64>, want: Result<(), u64>| -> Result<[u64; 3], alloc::string::String> {
+        match (r, want) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), Err(w)) if e == w => Ok([0; 3]),
+            (r, w) => Err(alloc::format!("{what}: {r:?}, want {w:?}")),
+        }
+    };
+    let record = if mode == "rw" { "@bench-rw" } else { "@bench-ro" };
+    let tree = expect("CONNECT", share_call(ipc::Message::new(share::CONNECT).bytes(record.as_bytes())), Ok(()))?[0];
+    // A legacy connection to the same share's root is another matter (shares-legacy):
+    // not tried here.
+    if mode == "rw" {
+        let name = alloc::format!("prismos-scratch/share-probe-{}", sys::uptime_ms());
+        let h = expect("OPEN to write inside", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(name.as_bytes())), Ok(()))?[0];
+        expect("WRITE", share_call(ipc::Message::new(share::WRITE).word(h).word(0).bytes(b"probe")), Ok(()))?;
+        expect("CLOSE", share_call(ipc::Message::new(share::CLOSE).word(h)), Ok(()))?;
+        expect("UNLINK inside", share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(name.as_bytes())), Ok(()))?;
+        expect("STAT outside its folder", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/hello.txt")), Err(EACCES))?;
+        expect("MKDIR outside its folder", share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(b"elsewhere")), Err(EACCES))?;
+        expect("READDIR of the share's root", share_call(ipc::Message::new(share::READDIR).word(tree).word(0).bytes(b"")), Err(EACCES))?;
+        Ok(alloc::string::String::from("(wrote and removed a file in its folder; outside it EACCES)"))
+    } else {
+        let st = expect("STAT inside", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/hello.txt")), Ok(()))?;
+        let h = expect("OPEN to read inside", share_call(ipc::Message::new(share::OPEN).word(tree).word(0).bytes(b"sample/hello.txt")), Ok(()))?[0];
+        expect("READ", share_call(ipc::Message::new(share::READ).word(h).word(0).word(16)), Ok(()))?;
+        expect("CLOSE", share_call(ipc::Message::new(share::CLOSE).word(h)), Ok(()))?;
+        expect("OPEN to write inside (read-only)", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_WRITE | share::OPEN_CREATE).bytes(b"sample/new.txt")), Err(EROFS))?;
+        expect("MKDIR inside (read-only)", share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(b"sample/d")), Err(EROFS))?;
+        expect("UNLINK inside (read-only)", share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(b"sample/hello.txt")), Err(EROFS))?;
+        expect("STAT outside its folder", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"prismos-scratch")), Err(EACCES))?;
+        expect("STAT through ..", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/../prismos-scratch")), Err(EACCES))?;
+        Ok(alloc::format!("(read a {}-byte file; writes EROFS; outside its folder EACCES)", st[1]))
+    }
 }
 
 // --- capability slot limit self-test (`hello --capslots`) ---------------------------------

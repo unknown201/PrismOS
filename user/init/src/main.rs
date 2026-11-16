@@ -306,7 +306,16 @@ fn main(_arg: u64) {
         Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
     ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
-    start_service(&archive, "sharefsd", "", &[
+    // Legacy `share://server/share` mounts (before declared shares, `share define`): allowed
+    // unless the build says PRISM_SHARES_LEGACY=0, or the host `opt/prism/shares-legacy`
+    // (0 or 1) says otherwise. Off: procd refuses them and sharefsd too.
+    let legacy = match fw_cfg_file("opt/prism/shares-legacy").as_deref().map(|t| t.trim_ascii()) {
+        Some(b"0") => false,
+        Some(b"1") => true,
+        _ => option_env!("PRISM_SHARES_LEGACY") != Some("0"),
+    };
+    let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
+    start_service(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
@@ -334,8 +343,9 @@ fn main(_arg: u64) {
     ]);
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
-    let procd_args = if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" };
-    start_service(&archive, "procd", procd_args, &[
+    let mut procd_args = String::from(if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" });
+    procd_args.push_str(shares_legacy);
+    start_service(&archive, "procd", &procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on

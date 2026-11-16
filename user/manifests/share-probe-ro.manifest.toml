@@ -1,0 +1,20 @@
+# Test (tools/test_linux_loader.py --share-media): a service using the declared share
+# bench-ro (`share define bench-ro //10.0.2.2:14450/bench folder sample`, `share define
+# bench-rw //10.0.2.2:14450/bench folder prismos-scratch rw`): refused until
+# `policy allow use share:bench-ro to svc:share-probe-ro`, then held by sharefsd to
+# the record's folder and mode.
+[program]
+name = "share-probe-ro"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "share-probe-ro"
+binary = "hello"
+args = "--share-probe ro"
+movable = false
+
+[[component.share]]
+name = "bench-ro"
+mode = "ro"
