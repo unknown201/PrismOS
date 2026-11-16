@@ -88,6 +88,9 @@ pub enum Fill {
     NoMemory,
 }
 
+/// What `walk_present` shows of an entry.
+pub struct PageTableEntryRef(#[allow(dead_code)] pub PageTableFlags);
+
 pub struct AddressSpace {
     l4: PhysAddr,
     /// Mapping records by start address (they never overlap). An unmap touches only the
@@ -361,14 +364,16 @@ impl AddressSpace {
         if self.records_in(vaddr, end).next().is_some() {
             return Err(MapError::AlreadyMapped);
         }
-        // Entries no record accounts for (none should exist): refused, not shadowed.
-        let table = self.table();
-        for i in 0..count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            if table.translate_page(page).is_ok() {
-                crate::kprintln!("map_anon: {:#x} has a page-table entry but no record", vaddr + i * 4096);
-                return Err(MapError::AlreadyMapped);
-            }
+        // Entries no record accounts for (none should exist): refused, not shadowed. Only
+        // tables that exist are looked at (a reservation may span gigabytes).
+        let mut stray = None;
+        self.walk_present(vaddr, end, |va, _| {
+            stray.get_or_insert(va);
+            false
+        });
+        if let Some(va) = stray {
+            crate::kprintln!("map_anon: {va:#x} has a page-table entry but no record");
+            return Err(MapError::AlreadyMapped);
         }
         self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, offset, count, rights)) });
         Ok(())
@@ -430,29 +435,25 @@ impl AddressSpace {
         if !vaddr.is_multiple_of(4096) || count == 0 {
             return Err(MapError::InvalidAddress);
         }
-        // Anonymous records in the range: their untouched pages have no entry and are
-        // unmapped all the same.
-        let lazy: Vec<(u64, u64)> = self.records_in(vaddr, end)
-            .filter(|m| matches!(m.backing, Backing::Anon(..)))
-            .map(|m| (m.vaddr, m.end()))
-            .collect();
-        let anon_at = |va: u64| lazy.iter().any(|&(s, e)| s <= va && va < e);
-        let mut table = self.table();
-        // Every page must be mapped before any is cleared: a failure half way would leave
-        // records (and their frames) for pages that are already gone.
-        for i in 0..count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            if table.translate_page(page).is_err() && !anon_at(vaddr + i * 4096) {
-                return Err(MapError::NotMapped);
+        if self.records_in(vaddr, end).any(|m| matches!(m.backing, Backing::Anon(..))) {
+            self.unmap_with_anon(vaddr, end)?;
+        } else {
+            let mut table = self.table();
+            // Every page must be mapped before any is cleared: a failure half way would
+            // leave records (and their frames) for pages that are already gone.
+            for i in 0..count {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
+                if table.translate_page(page).is_err() {
+                    return Err(MapError::NotMapped);
+                }
             }
-        }
-        for i in 0..count {
-            let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
-            match table.unmap(page) {
-                Ok((_, flush)) => flush.flush(),
-                Err(UnmapError::PageNotMapped) if anon_at(vaddr + i * 4096) => {}
-                Err(UnmapError::PageNotMapped) => return Err(MapError::NotMapped),
-                Err(_) => return Err(MapError::InvalidAddress),
+            for i in 0..count {
+                let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
+                match table.unmap(page) {
+                    Ok((_, flush)) => flush.flush(),
+                    Err(UnmapError::PageNotMapped) => return Err(MapError::NotMapped),
+                    Err(_) => return Err(MapError::InvalidAddress),
+                }
             }
         }
         // Split partially unmapped records too. Leaving the original spanning record
@@ -475,6 +476,85 @@ impl AddressSpace {
             gone.push(m);
         }
         Ok(gone)
+    }
+
+    /// Clear the entries of [vaddr, end), a range with anonymous records in it: every
+    /// page must be covered by a record (an untouched anonymous page has no entry, a
+    /// frame record's pages all have one), checked before anything is cleared. Only
+    /// tables that exist are walked.
+    fn unmap_with_anon(&mut self, vaddr: u64, end: u64) -> Result<(), MapError> {
+        let mut spans: Vec<(u64, u64, bool)> = self.records_in(vaddr, end)
+            .map(|m| (m.vaddr.max(vaddr), m.end().min(end), matches!(m.backing, Backing::Anon(..))))
+            .collect();
+        spans.reverse();
+        let mut at = vaddr;
+        for &(s, e, _) in &spans {
+            if s != at {
+                return Err(MapError::NotMapped);
+            }
+            at = e;
+        }
+        if at != end {
+            return Err(MapError::NotMapped);
+        }
+        // Frame records' pages are all present.
+        for &(s, e, anon) in &spans {
+            if anon {
+                continue;
+            }
+            let mut present = 0;
+            self.walk_present(s, e, |_, _| {
+                present += 1;
+                false
+            });
+            if present != (e - s) / 4096 {
+                return Err(MapError::NotMapped);
+            }
+        }
+        self.walk_present(vaddr, end, |_, _| true);
+        Ok(())
+    }
+
+    /// Call `f(vaddr, entry)` for every present 4 KiB entry in [vaddr, end), skipping
+    /// tables that do not exist; an entry for which `f` says true is cleared (and this
+    /// CPU's TLB entry for it dropped).
+    fn walk_present(&mut self, vaddr: u64, end: u64, mut f: impl FnMut(u64, &PageTableEntryRef) -> bool) {
+        let end = end.min(USER_END);
+        let mut at = vaddr & !0xFFF;
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
+        // present entries below it point at tables this space allocated.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        while at < end {
+            let (i4, i3, i2, i1) = ((at >> 39) as usize & 511, (at >> 30) as usize & 511, (at >> 21) as usize & 511, (at >> 12) as usize & 511);
+            if l4[i4].is_unused() {
+                at = ((at >> 39) + 1) << 39;
+                continue;
+            }
+            let l3 = unsafe { &mut *phys_to_virt(l4[i4].addr()).as_mut_ptr::<PageTable>() };
+            if l3[i3].is_unused() || l3[i3].flags().contains(PageTableFlags::HUGE_PAGE) {
+                at = ((at >> 30) + 1) << 30;
+                continue;
+            }
+            let l2 = unsafe { &mut *phys_to_virt(l3[i3].addr()).as_mut_ptr::<PageTable>() };
+            if l2[i2].is_unused() || l2[i2].flags().contains(PageTableFlags::HUGE_PAGE) {
+                at = ((at >> 21) + 1) << 21;
+                continue;
+            }
+            let l1 = unsafe { &mut *phys_to_virt(l2[i2].addr()).as_mut_ptr::<PageTable>() };
+            let block_end = (((at >> 21) + 1) << 21).min(end);
+            for i in i1..i1 + ((block_end - at) / 4096) as usize {
+                let e = &mut l1[i];
+                if e.flags().contains(PageTableFlags::PRESENT) {
+                    let va = (at & !0x1F_FFFF) + (i as u64) * 4096;
+                    if f(va, &PageTableEntryRef(e.flags())) {
+                        e.set_unused();
+                        // This CPU's entry; the caller shoots down the others.
+                        x86_64::instructions::tlb::flush(VirtAddr::new(va));
+                    }
+                }
+            }
+            at = block_end;
+        }
     }
 
     /// Take access away from `count` mapped pages at `vaddr`, in place: the pages keep

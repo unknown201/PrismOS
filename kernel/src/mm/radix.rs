@@ -131,6 +131,41 @@ impl PageTree {
         }
     }
 
+    /// The present entries with index in [first, end), in order, skipping tables that
+    /// do not exist (a sparse range of millions of pages costs what is present in it).
+    pub fn for_each_in(&self, first: u64, end: u64, mut f: impl FnMut(u64, u32)) {
+        let end = end.min(MAX_PAGES);
+        let mut i = first;
+        while i < end {
+            let (a, b, c) = split(i);
+            let Some(mid) = self.top.get(a).and_then(|m| m.as_ref()) else {
+                i = ((a as u64) + 1) << (2 * BITS);
+                continue;
+            };
+            let Some(leaf) = mid.leaves[b].as_ref() else {
+                i = (((a as u64) << BITS) + b as u64 + 1) << BITS;
+                continue;
+            };
+            let leaf_end = ((((a as u64) << BITS) + b as u64 + 1) << BITS).min(end);
+            for (k, &e) in leaf[c..(c + (leaf_end - i) as usize)].iter().enumerate() {
+                if e != 0 {
+                    f(i + k as u64, e);
+                }
+            }
+            i = leaf_end;
+        }
+    }
+
+    /// Take the present entries with index in [first, end), handing each to `f`.
+    pub fn take_in(&mut self, first: u64, end: u64, mut f: impl FnMut(u64, u32)) {
+        let mut found = Vec::new();
+        self.for_each_in(first, end, |i, _| found.push(i));
+        for i in found {
+            let e = self.take(i);
+            f(i, e);
+        }
+    }
+
     /// Remove every entry, handing each to `f`.
     pub fn drain(&mut self, mut f: impl FnMut(u64, u32)) {
         self.for_each(&mut f);

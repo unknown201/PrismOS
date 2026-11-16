@@ -32,7 +32,8 @@ static COUNTS: Once<ShareCounts> = Once::new();
 pub static FILLS: AtomicU64 = AtomicU64::new(0);
 pub static LIVE_PAGES: AtomicU64 = AtomicU64::new(0);
 
-/// Pages `AnonCopy` copies at most per call (the copy runs with interrupts off).
+/// Pages `AnonCopy` copies at most per call (the copy runs with interrupts off): a caller
+/// calls again until fewer come back.
 pub const COPY_MAX: u64 = 4096;
 
 /// After the heap is up: one count per frame of RAM.
@@ -183,18 +184,14 @@ impl AnonMem {
             return Err(Error::Busy);
         }
         let mut freed = 0u64;
-        // Only present pages cost a lookup each; a sparse range is walked page by page,
-        // which a caller keeps short (linuxd decommits what it unmapped).
-        for index in first..end {
-            let e = inner.tree.take(index);
-            if e != 0 {
-                Self::release(e);
-                freed += 1;
-            }
-            if index % 1024 == 1023 {
+        // Only present pages cost anything (a reservation of gigabytes is sparse).
+        inner.tree.take_in(first, end, |_, e| {
+            Self::release(e);
+            freed += 1;
+            if freed % 1024 == 0 {
                 crate::cpu::flush_check();
             }
-        }
+        });
         drop(inner);
         self.pool.refund(freed as usize);
         Ok(freed)
@@ -202,9 +199,10 @@ impl AnonMem {
 
     /// Copy the present pages of [first, first + count) of `src` into this object (a
     /// fork's eager copy, until copy-on-write in step 2), charged to this object's pool.
-    /// Pages this object holds already are left alone. Returns the pages copied.
+    /// Pages this object holds already are left alone. Stops after `COPY_MAX` copies;
+    /// returns the pages copied (fewer than `COPY_MAX`: the range is done).
     pub fn copy_from(self: &Arc<Self>, src: &Arc<AnonMem>, first: u64, count: u64) -> Result<u64, Error> {
-        if Arc::ptr_eq(self, src) || count > COPY_MAX {
+        if Arc::ptr_eq(self, src) {
             return Err(Error::InvalidArgument);
         }
         let end = first.checked_add(count).filter(|&e| e <= self.pages.min(src.pages)).ok_or(Error::InvalidArgument)?;
@@ -213,12 +211,14 @@ impl AnonMem {
         let mut ga = a.inner.lock();
         let mut gb = b.inner.lock();
         let (from, to) = if Arc::ptr_eq(a, src) { (&mut *ga, &mut *gb) } else { (&mut *gb, &mut *ga) };
-        let mut copied = 0u64;
-        for index in first..end {
-            let e = from.tree.get(index);
-            if e == 0 || to.tree.get(index) != 0 {
-                continue;
+        let mut todo = Vec::new();
+        from.tree.for_each_in(first, end, |index, e| {
+            if (todo.len() as u64) < COPY_MAX && to.tree.get(index) == 0 {
+                todo.push((index, e));
             }
+        });
+        let mut copied = 0u64;
+        for (index, e) in todo {
             let Some((_, ne)) = self.new_frame(Some(entry_phys(e))) else { return Err(Error::OutOfMemory) };
             to.tree.set(index, ne);
             copied += 1;
