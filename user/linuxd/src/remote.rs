@@ -41,7 +41,7 @@ pub fn act_as(badge: u64) {
     prism_rt::thread_block().local = badge;
 }
 
-fn owner() -> u64 {
+pub(crate) fn owner() -> u64 {
     prism_rt::thread_block().local
 }
 

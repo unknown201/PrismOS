@@ -9,6 +9,11 @@
 //! is answered within TIMEOUT_MS; for RETRY_MS after a failure the share's requests fail
 //! at once, so a stalled or unreachable server costs a program one wait, not one per call. Directory
 //! listings are cached for a second so a walk does not round-trip per entry.
+//!
+//! Who asks is the badge on the capability a request comes through (procd mints one per
+//! program, badged with its principal; linuxd one per Linux program's owner). A tree id is
+//! a view of a share for one badge, and an open handle belongs to the badge that opened
+//! it: another badge naming either gets EBADF. Connections to a server are shared.
 
 #![no_std]
 #![no_main]
@@ -402,7 +407,15 @@ struct Tree {
     refusal_logged: bool,
 }
 
+/// A share as one badge sees it: the id CONNECT returns (its index here).
+struct View {
+    badge: u64,
+    tree: usize,
+}
+
 struct Open {
+    /// Who opened it: only that badge may use or close it.
+    badge: u64,
     tree: usize,
     generation: u64,
     id: FileId,
@@ -432,6 +445,7 @@ struct Listing {
 
 struct Service {
     trees: Vec<Tree>,
+    views: Vec<View>,
     opens: Vec<Option<Open>>,
     listings: BTreeMap<(usize, String), Listing>,
     /// The host's share credentials (server, share, login), from init once.
@@ -560,8 +574,33 @@ impl Service {
         r
     }
 
-    /// `[user[:password]@]server[:port]/share`.
-    fn connect(&mut self, spec: &str) -> R<u64> {
+    /// `[user[:password]@]server[:port]/share`, for `badge`: the id of its view.
+    fn connect(&mut self, spec: &str, badge: u64) -> R<u64> {
+        let tree = self.connect_tree(spec)?;
+        if let Some(i) = self.views.iter().position(|v| v.badge == badge && v.tree == tree) {
+            return Ok(i as u64);
+        }
+        self.views.push(View { badge, tree });
+        Ok(self.views.len() as u64 - 1)
+    }
+
+    /// The tree a view names, when it is `badge`'s.
+    fn view(&self, id: u64, badge: u64) -> R<usize> {
+        match self.views.get(id as usize) {
+            Some(v) if v.badge == badge => Ok(v.tree),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// An open handle, when it is `badge`'s.
+    fn owns(&self, handle: u64, badge: u64) -> R<()> {
+        match handle.checked_sub(1).and_then(|i| self.opens.get(i as usize)).and_then(|o| o.as_ref()) {
+            Some(o) if o.badge == badge => Ok(()),
+            _ => Err(EBADF),
+        }
+    }
+
+    fn connect_tree(&mut self, spec: &str) -> R<usize> {
         let spec = spec.trim_matches('/');
         let (creds, rest) = match spec.rsplit_once('@') {
             Some((auth, rest)) => {
@@ -583,7 +622,7 @@ impl Service {
             _ => creds,
         };
         if let Some(i) = self.trees.iter().position(|t| t.server == server && t.share == share_name && t.creds.user == creds.user) {
-            return Ok(i as u64);
+            return Ok(i);
         }
         let (host, port) = match server.split_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| EINVAL)?),
@@ -593,7 +632,7 @@ impl Service {
         self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0, fs: None, down: (0, 0), refusal_logged: false });
         let i = self.trees.len() - 1;
         self.conn(i)?;
-        Ok(i as u64)
+        Ok(i)
     }
 
     /// Open by path; returns what the server said about the file.
@@ -642,7 +681,7 @@ impl Service {
         Ok(describe(&o))
     }
 
-    fn open(&mut self, tree: usize, flags: u64, path: &str) -> R<[u64; 3]> {
+    fn open(&mut self, tree: usize, flags: u64, path: &str, badge: u64) -> R<[u64; 3]> {
         let write = flags & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
         if write && !writable(path) {
             return Err(EROFS);
@@ -670,7 +709,7 @@ impl Service {
             self.opens.len() - 1
         });
         self.opens[slot] = Some(Open {
-            tree, generation, id: o.id, path: String::from(path), dir: o.is_directory(), attrs: describe(&o),
+            badge, tree, generation, id: o.id, path: String::from(path), dir: o.is_directory(), attrs: describe(&o),
             ahead_off: 0, ahead: Vec::new(), eof: None, last_end: 0, window: AHEAD_MIN / 2,
         });
         Ok([slot as u64 + 1, o.end_of_file, o.is_directory() as u64])
@@ -956,18 +995,33 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
 
 fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
     let w = |i: usize| msg.word(i);
+    let badge = msg.badge();
+    // Every tree id and handle a request names must be the caller's own.
+    match msg.label() {
+        share::STAT | share::OPEN | share::READDIR | share::UNLINK | share::MKDIR | share::RENAME => {
+            svc.view(w(0), badge)?;
+        }
+        share::STATFS if w(0) != 0 || w(1) == 0 => {
+            svc.view(w(0), badge)?;
+        }
+        share::STATFS | share::CLOSE | share::READ | share::READ_FRAME | share::WRITE | share::WRITE_FRAME | share::TRUNCATE | share::FSTAT | share::FLUSH => {
+            svc.owns(if msg.label() == share::STATFS { w(1) } else { w(0) }, badge)?;
+        }
+        _ => {}
+    }
+    let tree = |svc: &Service| svc.view(w(0), badge);
     let r = match msg.label() {
         share::CONNECT => {
             let spec = text(msg, 0)?;
-            svc.connect(&spec).map(|t| ipc::Message::new(0).word(t))
+            svc.connect(&spec, badge).map(|t| ipc::Message::new(0).word(t))
         }
         share::STAT => {
             let path = clean(&text(msg, 1)?)?;
-            svc.stat(w(0) as usize, &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
+            svc.stat(tree(svc)?, &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
         }
         share::OPEN => {
             let path = clean(&text(msg, 2)?)?;
-            svc.open(w(0) as usize, w(1), &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]))
+            svc.open(tree(svc)?, w(1), &path, badge).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]))
         }
         share::CLOSE => svc.close_handle(w(0)).map(|_| ipc::Message::new(0)),
         share::READ => {
@@ -1001,7 +1055,8 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::READDIR => {
             let path = clean(&text(msg, 2)?)?;
             let start = w(1) as usize;
-            let listing = svc.listing(w(0) as usize, &path)?;
+            let t = tree(svc)?;
+            let listing = svc.listing(t, &path)?;
             let mut out = String::new();
             let mut i = start;
             while i < listing.entries.len() {
@@ -1019,25 +1074,26 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::TRUNCATE => svc.truncate(w(0), w(1)).map(|_| ipc::Message::new(0)),
         share::UNLINK => {
             let path = clean(&text(msg, 2)?)?;
-            svc.unlink(w(0) as usize, &path, w(1) != 0).map(|_| ipc::Message::new(0))
+            svc.unlink(tree(svc)?, &path, w(1) != 0).map(|_| ipc::Message::new(0))
         }
         share::MKDIR => {
             let path = clean(&text(msg, 1)?)?;
-            svc.mkdir(w(0) as usize, &path).map(|_| ipc::Message::new(0))
+            svc.mkdir(tree(svc)?, &path).map(|_| ipc::Message::new(0))
         }
         share::RENAME => {
             let both = text(msg, 1)?;
             let (from, to) = both.split_once('\0').ok_or(EINVAL)?;
             let (from, to) = (clean(from)?, clean(to)?);
-            svc.rename(w(0) as usize, &from, &to).map(|_| ipc::Message::new(0))
+            svc.rename(tree(svc)?, &from, &to).map(|_| ipc::Message::new(0))
         }
         share::FSTAT => svc.fstat(w(0)).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
         share::FLUSH => svc.flush(w(0)).map(|_| ipc::Message::new(0)),
         share::STATFS => {
             let path = clean(&text(msg, 2)?)?;
-            svc.statfs(w(0) as usize, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
+            let t = if w(1) != 0 { 0 } else { tree(svc)? };
+            svc.statfs(t, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
         }
-        share::CREDENTIALS if !svc.credentials_set => {
+        share::CREDENTIALS if !svc.credentials_set && badge == 0 => {
             svc.credentials = parse_credentials(&text(msg, 0)?);
             svc.credentials_set = true;
             dprintln!("sharefsd: {} share credentials from the host", svc.credentials.len());
@@ -1049,7 +1105,7 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
 }
 
 fn main(_arg: u64) {
-    let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
+    let mut svc = Service { trees: Vec::new(), views: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; writes only under {})", share::WRITABLE.join("/, ") + "/");
     let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");

@@ -55,7 +55,7 @@ const SHAREFS: CapSlot = slots::FIRST_FREE + 3;
 const MACHINE_SERVICES: [&str; 7] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 14] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login"];
+const GATED: [&str; 15] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login", "share"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -108,9 +108,10 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
             "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
             "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
-            // sharefsd for a native component (the recorder writing into Frigate's share).
-            // A Linux program gets it through its share:// mounts instead.
-            "share" => (SHAREFS, slots::ARG4),
+            // sharefsd for a native component (the recorder writing into Frigate's share),
+            // badged with its principal: sharefsd keeps its trees and handles apart. A Linux
+            // program gets it through its share:// mounts instead.
+            "share" => (badged(SHAREFS, badge, false, made), slots::ARG4),
             "svc" => (badged(slots::ARG5, badge, derive, made), slots::ARG5),
             "store" => (badged(STORE, badge, derive, made), slots::ARG6),
             "auth" => (badged(AUTHD, badge, derive, made), slots::AUTH),
@@ -794,7 +795,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         grants.push(loader::Grant(net, slots::ARG1, Rights::SEND | Rights::GRANT));
     }
     if services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")) {
-        grants.push(loader::Grant(SHAREFS, slots::ARG4, Rights::SEND | Rights::GRANT));
+        grants.push(loader::Grant(badged(SHAREFS, badge, false, &mut made), slots::ARG4, Rights::SEND | Rights::GRANT));
     }
     let r = loader::spawn(&elf, &loader::SpawnSpec {
         binary: &alloc::format!("linuxd:{binary}"),

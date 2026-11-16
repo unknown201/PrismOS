@@ -1,0 +1,10 @@
+# Test: `run share-thief --share-steal TREE HANDLE 10.0.2.2:14450/bench` with what
+# `share-holder` printed. Runs as whoever starts it, never as share-holder's principal.
+[program]
+name = "share-thief"
+
+[[component]]
+name = "share-thief"
+binary = "hello"
+services = ["share"]
+movable = false

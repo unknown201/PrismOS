@@ -13,13 +13,42 @@ use spin::Mutex;
 use crate::linux::*;
 use crate::remote::Stat;
 
+/// sharefsd: unbadged (the machine's, with DERIVE) in the node-wide linuxd, which mints a
+/// copy badged as each owner; badged by procd (no DERIVE) in an instance.
 const SHAREFS: CapSlot = slots::ARG4;
 /// Inodes of files on shares carry this bit; the rest is the service's handle.
 pub const SHARE_INO: u64 = 1 << 62;
 pub const PREFIX: &str = "share://";
 
-/// Trees connected so far: ("server/share", tree id).
-static TREES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Trees connected so far: (owner, "server/share", tree id). A tree id is the owner's own
+/// (sharefsd answers another badge's with EBADF).
+static TREES: Mutex<Vec<(u64, String, u64)>> = Mutex::new(Vec::new());
+
+/// sharefsd capabilities badged as each owner, minted on first use (as the store's are).
+static CAPS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
+
+/// The capability share calls go through: the current owner's (sharefsd keys trees and
+/// handles by it). No capability for an owner: every call fails.
+fn sharefs() -> CapSlot {
+    let badge = crate::remote::owner();
+    if badge == 0 || crate::state::instance() {
+        return SHAREFS;
+    }
+    let mut caps = CAPS.lock();
+    if let Some(&(_, c)) = caps.iter().find(|c| c.0 == badge) {
+        return c;
+    }
+    match cap::mint(0, SHAREFS, 0, Rights::SEND | Rights::GRANT, badge) {
+        Ok(c) => {
+            caps.push((badge, c));
+            c
+        }
+        Err(e) => {
+            prism_rt::dprintln!("linuxd: no share capability for owner {badge:#x}: {e:?}");
+            CapSlot::MAX
+        }
+    }
+}
 
 pub fn is_share(path: &str) -> bool {
     path.starts_with(PREFIX)
@@ -30,7 +59,7 @@ pub fn is_share_ino(ino: u64) -> bool {
 }
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
-    let r = m.call(SHAREFS).map_err(|_| EIO)?;
+    let r = m.call(sharefs()).map_err(|_| EIO)?;
     if r.label() != 0 {
         return Err(r.word(0) as i64);
     }
@@ -50,15 +79,16 @@ fn resolve(path: &str) -> Result<(u64, String), i64> {
         return Err(ENOENT);
     }
     let key = alloc::format!("{server}/{share_name}");
+    let owner = crate::remote::owner();
     let tree = {
         let trees = TREES.lock();
-        trees.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
+        trees.iter().find(|(o, k, _)| *o == owner && *k == key).map(|(_, _, t)| *t)
     };
     let tree = match tree {
         Some(t) => t,
         None => {
             let t = call(ipc::Message::new(share::CONNECT).bytes(key.as_bytes()))?.word(0);
-            TREES.lock().push((key, t));
+            TREES.lock().push((owner, key, t));
             t
         }
     };

@@ -37,14 +37,23 @@ fn main(_arg: u64) {
         });
         return;
     }
+    let words: alloc::vec::Vec<&str> = args.split_whitespace().collect();
+    if let Some(i) = words.iter().position(|a| *a == "--share-hold") {
+        share_hold(words.get(i + 1).copied().unwrap_or(""), words.get(i + 2).copied().unwrap_or(""));
+        return;
+    }
+    if let Some(i) = words.iter().position(|a| *a == "--share-steal") {
+        let n = |k: usize| words.get(i + k).and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+        say(&match share_steal(n(1), n(2), words.get(i + 3).copied().unwrap_or("")) {
+            Ok(s) => alloc::format!("\r\nshare-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nshare-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
-            Ok(s) => alloc::format!("
-capslots: OK {s}
-"),
-            Err(s) => alloc::format!("
-capslots: FAILED {s}
-"),
+            Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ncapslots: FAILED {s}\r\n"),
         });
         return;
     }
@@ -80,6 +89,69 @@ capslots: FAILED {s}
         let node = ProgramInfo::current().node();
         say(&alloc::format!("[{node}{}{}] alive {n} ({} s)\r\n", if tag.is_empty() { "" } else { " " }, tag, sys::uptime_ms() / 1000));
     }
+}
+
+// --- share handles belong to their badge (`hello --share-hold`, `--share-steal`) ------------
+//
+// sharefsd keys a share's tree ids and open handles by the badge of the caller's
+// capability (procd mints it with the program's principal). `--share-hold SERVER/SHARE
+// PATH` (as a service: `run share-holder`) opens a file and holds it; `--share-steal TREE
+// HANDLE SERVER/SHARE` (another principal) must get EBADF for both, while its own
+// connection to the same share works.
+
+const SHAREFS: prism_abi::CapSlot = slots::ARG4;
+const EBADF: u64 = 9;
+
+/// A share call: Ok(reply words 0..3) or Err(errno).
+fn share_call(m: ipc::Message) -> Result<[u64; 3], u64> {
+    let r = m.call(SHAREFS).map_err(|_| 5u64)?;
+    if r.label() != 0 {
+        return Err(r.word(0));
+    }
+    Ok([r.word(0), r.word(1), r.word(2)])
+}
+
+fn share_hold(spec: &str, path: &str) {
+    use prism_abi::share;
+    let r = share_call(ipc::Message::new(share::CONNECT).bytes(spec.as_bytes()))
+        .and_then(|t| share_call(ipc::Message::new(share::OPEN).word(t[0]).word(0).bytes(path.as_bytes())).map(|h| (t[0], h[0])));
+    match r {
+        Ok((tree, handle)) => say(&alloc::format!("\r\nshare-hold: tree {tree} handle {handle} open\r\n")),
+        Err(e) => {
+            say(&alloc::format!("\r\nshare-hold: FAILED errno {e}\r\n"));
+            return;
+        }
+    }
+    let ntf = ipc::notification_create().expect("timer notification");
+    loop {
+        let _ = ipc::timer_set(ntf, 60_000, 1);
+        let _ = ipc::wait(ntf);
+    }
+}
+
+fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::share;
+    let mut out = alloc::string::String::new();
+    for (what, r) in [
+        ("STAT on its tree", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b""))),
+        ("READ of its handle", share_call(ipc::Message::new(share::READ).word(handle).word(0).word(16))),
+        ("FSTAT of its handle", share_call(ipc::Message::new(share::FSTAT).word(handle))),
+        ("CLOSE of its handle", share_call(ipc::Message::new(share::CLOSE).word(handle))),
+    ] {
+        if r != Err(EBADF) {
+            return Err(alloc::format!("{what}: {r:?}, want EBADF ({EBADF})"));
+        }
+        out.push_str(what);
+        out.push_str(" EBADF; ");
+    }
+    // Its own view of the same share works.
+    let own = share_call(ipc::Message::new(share::CONNECT).bytes(spec.as_bytes())).map_err(|e| alloc::format!("own CONNECT: errno {e}"))?[0];
+    share_call(ipc::Message::new(share::STAT).word(own).bytes(b"")).map_err(|e| alloc::format!("own STAT: errno {e}"))?;
+    if own == tree {
+        return Err(alloc::format!("got the same tree id {tree} as the other principal"));
+    }
+    out.push_str("own tree works");
+    Ok(out)
 }
 
 // --- capability slot limit self-test (`hello --capslots`) ---------------------------------

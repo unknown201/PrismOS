@@ -1,0 +1,15 @@
+# Test (tools/test_linux_loader.py --share-media): a service holding a share file open, as
+# its own principal: `run share-holder` prints its tree id and handle; `share-thief`, run
+# by someone else, must get EBADF for both (sharefsd keys them by the caller's badge).
+[program]
+name = "share-holder"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "share-holder"
+binary = "hello"
+args = "--share-hold 10.0.2.2:14450/bench sample/hello.txt"
+services = ["share"]
+movable = false
