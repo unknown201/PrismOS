@@ -381,6 +381,31 @@ impl AddressSpace {
         self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64())
     }
 
+    /// Present, accessed and dirty bits of `count` (1..=64) pages from `vaddr`, one bit
+    /// per page (bit i = page i), read from the leaf entries. Read only: the A/D bits are
+    /// never cleared here.
+    pub fn scan(&mut self, vaddr: u64, count: u64) -> (u64, u64, u64) {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let table = self.table();
+        let (mut present, mut accessed, mut dirty) = (0u64, 0u64, 0u64);
+        for i in 0..count {
+            let addr = vaddr + i * 4096;
+            if addr >= USER_END {
+                break;
+            }
+            if let TranslateResult::Mapped { flags, .. } = table.translate(VirtAddr::new(addr)) {
+                present |= 1 << i;
+                if flags.contains(PageTableFlags::ACCESSED) {
+                    accessed |= 1 << i;
+                }
+                if flags.contains(PageTableFlags::DIRTY) {
+                    dirty |= 1 << i;
+                }
+            }
+        }
+        (present, accessed, dirty)
+    }
+
     /// Rights of the mapping at `vaddr`, from the page-table flags.
     pub fn rights_at(&mut self, vaddr: u64) -> Option<Rights> {
         let table = self.table();
