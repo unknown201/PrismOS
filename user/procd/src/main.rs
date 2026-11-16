@@ -565,6 +565,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             grants: &grants,
             priority,
             pool,
+            cap_slots: 0,
         },
     ).map(LinuxSpawn::Native)
     };
@@ -803,6 +804,9 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         grants: &grants,
         priority,
         pool,
+        // A frame capability per populated chunk of its program's memory (Frigate's
+        // passed 65 536).
+        cap_slots: prism_abi::CAP_SLOTS_MAX,
     });
     for c in made {
         let _ = cap::delete(c);
@@ -991,37 +995,40 @@ fn explain(program: &str, hint: &str) -> Result<String, String> {
     Ok(out)
 }
 
+/// The principal a workload runs as (gateway proposal G1): its own service principal,
+/// which the store lets reach its own files and the tags it asks for, nothing else; one that
+/// acts for the machine (`machine = true`: webd, the admin interface) runs as `system` (0).
+fn workload_badge(m: &manifest::Manifest) -> Result<u64, String> {
+    if m.machine {
+        return Ok(0);
+    }
+    // The store folders its mounts map (`/www=/www`: /www; tag queries map none).
+    let folders: Vec<String> = m
+        .components
+        .iter()
+        .flat_map(|c| c.services.iter())
+        .filter_map(|s| s.strip_prefix("mount="))
+        .filter_map(|m| m.split_once('=').map(|(_, t)| t.split_whitespace().next().unwrap_or("")))
+        .filter(|t| t.starts_with('/'))
+        .map(|t| if t.len() > 1 { String::from(t.trim_end_matches('/')) } else { String::from(t) })
+        .collect();
+    let line = alloc::format!("{}\0{}\0{}\0{}", m.name, m.reads.join(","), m.writes.join(","), folders.join(","));
+    let r = ipc::Message::new(auth::SERVICE).bytes(line.as_bytes()).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
+    if r.label() != 0 {
+        let mut b = [0u8; 200];
+        let n = r.bytes_at(0, &mut b);
+        return Err(String::from_utf8_lossy(&b[..n]).into_owned());
+    }
+    Ok(r.word(0))
+}
+
 /// The leader starts a workload: placed on the best node (no launching node), each
 /// component writing to the console of the node it lands on. Returns (first pid, node).
 /// `nets`: its networks with their interfaces (`network`, `name;mac;mode`), `hint`: a node
 /// it must run on (empty: any).
 fn run_workload(program: &str, args: &str, nets: &[(String, String)], hint: &str) -> Result<(u64, String), String> {
-    // A workload runs as its own service principal (gateway proposal G1): the store lets it
-    // reach its own files and the tags it asks for, nothing else. One that acts for the
-    // machine (`machine = true`: webd, the admin interface) runs as `system`.
     let m = load_manifest(program, args)?;
-    let badge = if m.machine {
-        0
-    } else {
-        // The store folders its mounts map (`/www=/www`: /www; tag queries map none).
-        let folders: Vec<String> = m
-            .components
-            .iter()
-            .flat_map(|c| c.services.iter())
-            .filter_map(|s| s.strip_prefix("mount="))
-            .filter_map(|m| m.split_once('=').map(|(_, t)| t.split_whitespace().next().unwrap_or("")))
-            .filter(|t| t.starts_with('/'))
-            .map(|t| if t.len() > 1 { String::from(t.trim_end_matches('/')) } else { String::from(t) })
-            .collect();
-        let line = alloc::format!("{}\0{}\0{}\0{}", m.name, m.reads.join(","), m.writes.join(","), folders.join(","));
-        let r = ipc::Message::new(auth::SERVICE).bytes(line.as_bytes()).call(AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
-        if r.label() != 0 {
-            let mut b = [0u8; 200];
-            let n = r.bytes_at(0, &mut b);
-            return Err(String::from_utf8_lossy(&b[..n]).into_owned());
-        }
-        r.word(0)
-    };
+    let badge = workload_badge(&m)?;
     // Each network must be granted to its principal (`use network:<name>`; authd: `lan` and
     // `internal` open by default, defined networks closed). The machine's own workloads
     // skip this, as they skip service grants. A refusal is in the audit trail.
@@ -1437,8 +1444,18 @@ fn serve(ep: CapSlot) -> ! {
                 let console = msg.caps().first().copied();
                 // A workload is not started here: its desired state changes and the leader
                 // starts the one instance where it fits. That is the machine's business.
-                let singleton = hint.is_empty() && load_manifest(&program, &args).is_ok_and(|m| m.singleton);
-                let r = if singleton {
+                let manifest = load_manifest(&program, &args).ok();
+                let singleton = hint.is_empty() && manifest.as_ref().is_some_and(|m| m.singleton);
+                // A singleton pinned to a node (`run <singleton> @node`) still runs as its
+                // service principal, as the workload would, never as whoever asked: an admin
+                // matter, like the workload.
+                let pinned = manifest.as_ref().filter(|m| m.singleton && !hint.is_empty());
+                let r = if let Some(m) = pinned {
+                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}"))
+                        .map_err(|e| alloc::format!("not allowed: {e}"))
+                        .and_then(|_| workload_badge(m))
+                        .and_then(|principal| run(&program, &args, &console_ref, &hint, console, false, &[], principal))
+                } else if singleton {
                     prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
                         workload::set_desired(&program, &program, &args, true).map(|_| {
                             reconcile_soon();

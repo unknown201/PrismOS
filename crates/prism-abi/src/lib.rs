@@ -29,6 +29,14 @@ pub const INIT_STACK_SIZE: u64 = 256 * 1024;
 
 /// Default user stack size handed to new threads by `prism-rt`.
 pub const USER_STACK_SIZE: u64 = 256 * 1024;
+/// Capability slots a process may use unless its creator asks for more (`ProcCreate`).
+pub const CAP_SLOTS_DEFAULT: u64 = 1 << 16;
+/// The most capability slots any process may have (linuxd: a frame capability per
+/// populated chunk of every Linux program's memory).
+pub const CAP_SLOTS_MAX: u64 = 1 << 20;
+/// How far past the slots a process has used an explicit destination slot may lie
+/// (`CapCopy`, `CapMint`): the table grows with use, never to a far slot at once.
+pub const CAP_SLOT_REACH: u64 = 4096;
 
 /// Syscall numbers (`rax`). Arguments in rdi, rsi, rdx, r10, r8, r9. Result in rax
 /// (negative = `Error`), second result in rdx.
@@ -80,7 +88,7 @@ pub enum Syscall {
     PoolInfo = 24,
 
     // Processes and threads
-    /// (flags) -> Process cap
+    /// (flags, cap slot limit; 0 = CAP_SLOTS_DEFAULT, at most CAP_SLOTS_MAX) -> Process cap
     ProcCreate = 30,
     ProcDestroy = 31,
     /// (process | 0 = self, entry, stack_top, arg, ipc_frame) -> Thread cap

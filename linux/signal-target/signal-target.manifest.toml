@@ -1,0 +1,16 @@
+# The target of the signal isolation case (ADR-018 step 1): a singleton, so it runs as its
+# own service principal under the node-wide linuxd (no instance of its own), beside
+# programs of other principals in one pid space.
+[program]
+name = "signal-target"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "signal-target"
+binary = "signal-isolation"
+args = "target"
+latency_class = "interactive"
+movable = false

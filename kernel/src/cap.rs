@@ -68,7 +68,10 @@ impl Capability {
 // linuxd holds a frame capability per populated chunk of every program's memory, and
 // one per root file system file read from the store: with Frigate's five cameras that
 // passed 65 536 and every new frame failed (ENOMEM, programs segfaulted; 2026-11-15).
-pub const MAX_SLOTS: usize = 1 << 20;
+// That many is linuxd's (its creator asks for it, `ProcCreate`); every other process has
+// `DEFAULT_SLOTS`, so a process cannot make the kernel heap hold a million-slot table.
+pub const MAX_SLOTS: usize = prism_abi::CAP_SLOTS_MAX as usize;
+pub const DEFAULT_SLOTS: usize = prism_abi::CAP_SLOTS_DEFAULT as usize;
 
 pub struct CapTable {
     slots: slots::Slots<Capability>,
@@ -82,7 +85,28 @@ impl Default for CapTable {
 
 impl CapTable {
     pub fn new() -> Self {
-        CapTable { slots: slots::Slots::new(MAX_SLOTS) }
+        Self::with_limit(DEFAULT_SLOTS)
+    }
+
+    /// A table of at most `limit` slots (at most `MAX_SLOTS`).
+    pub fn with_limit(limit: usize) -> Self {
+        CapTable { slots: slots::Slots::new(limit.min(MAX_SLOTS), prism_abi::CAP_SLOT_REACH as usize) }
+    }
+
+    /// The most slots this table may have.
+    pub fn limit(&self) -> usize {
+        self.slots.limit()
+    }
+
+    /// The highest slot ever used + 1 (migration exports slots below it).
+    pub fn extent(&self) -> usize {
+        self.slots.extent()
+    }
+
+    /// Room for every slot below `extent` (at most the limit), whatever the slots in use:
+    /// a migrated table's slots are placed where they were.
+    pub fn reserve(&mut self, extent: usize) -> Result<(), Error> {
+        self.slots.reserve(extent).map_err(|_| Error::OutOfSlots)
     }
 
     pub fn get(&self, slot: CapSlot) -> Result<&Capability, Error> {
@@ -95,6 +119,7 @@ impl CapTable {
             slots::Error::Full => Error::OutOfSlots,
             slots::Error::Busy => Error::Busy,
             slots::Error::Invalid => Error::InvalidCap,
+            slots::Error::TooFar => Error::InvalidArgument,
         })
     }
 

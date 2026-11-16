@@ -834,6 +834,10 @@ fn futex(t: &mut Task, ti: usize, a: [u64; 6]) -> Action {
     }
     if !addr.is_multiple_of(4) { return Action::Ret(-EINVAL); }
     if !t.mm.check(addr, 4) { return Action::Ret(-EFAULT); }
+    // A wait's timeout the kernel could not read: populated here when it is mapped (the
+    // program's next wait finds it), else EFAULT as on Linux (the kernel passes such a wait
+    // on without reading past the page it found missing).
+    if (op == FUTEX_WAIT || op == 9) && a[3] != 0 && !t.mm.check(a[3], 16) { return Action::Ret(-EFAULT); }
     let bitset = if op == 9 || op == 10 { a[5] as u32 } else { u32::MAX };
     if bitset == 0 { return Action::Ret(-EINVAL); }
     let _ = ti;

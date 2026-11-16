@@ -1,0 +1,11 @@
+# Signals between principals (linux/signal-isolation/signal_isolation.rs, built by
+# tools/build_linux_rust.py): `run signal-isolation attack PID PGID` runs as whoever asks,
+# against `signal-target` (its own service principal).
+[program]
+name = "signal-isolation"
+abi = "linux"
+
+[[component]]
+name = "signal-isolation"
+binary = "signal-isolation"
+latency_class = "interactive"

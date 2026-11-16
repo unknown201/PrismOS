@@ -29,7 +29,10 @@ use spin::Mutex;
 use crate::arch::x86_64::trap::TrapFrame;
 use crate::arch::x86_64::tsc::uptime_us;
 use crate::ipc::Outcome;
-use crate::mm::addrspace::USER_END;
+use crate::cpu::Lock;
+use crate::mm::addrspace::{AddressSpace, USER_END};
+use crate::mm::paging::phys_to_virt;
+use x86_64::PhysAddr;
 use crate::obj::{Thread, ThreadState};
 use crate::sched;
 
@@ -100,28 +103,55 @@ fn epoch_us() -> u64 {
     crate::vclock::epoch_us()
 }
 
-/// Is `addr` mapped for the thread's process right now? Memory the supervisor populates
-/// on first touch is not until then: such a wait goes to the supervisor (EAGAIN), the
-/// program touches the word and comes back.
-fn mapped(t: &Arc<Thread>, addr: u64) -> bool {
-    t.process.as_ref().is_some_and(|p| p.space.lock().rights_at(addr).is_some())
+/// Why the kernel could not read a user value (`read_user_u32`, `read_user_timespec`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserRead {
+    /// A page the value lies on has no page-table entry (yet): memory the supervisor
+    /// populates on first touch, or memory unmapped. The call goes to the supervisor,
+    /// which populates it or answers EFAULT, and the program comes back.
+    NotPresent,
+    /// Misaligned, or not a user address at all: the caller's EFAULT or EINVAL.
+    Fault,
 }
 
-/// Read a user word the thread has mapped (its tables are loaded).
-fn user_u32(addr: u64) -> Option<u32> {
-    if !addr.is_multiple_of(4) || addr + 4 > USER_END {
-        return None;
+/// The kernel's address of the aligned user item of `size` bytes at `vaddr`, looked up in
+/// `space`'s tables (whose lock the caller holds). The item never crosses a page.
+fn item(space: &mut AddressSpace, vaddr: u64, size: u64) -> Result<*const u8, UserRead> {
+    if !vaddr.is_multiple_of(size) || vaddr.checked_add(size).is_none_or(|end| end > USER_END) {
+        return Err(UserRead::Fault);
     }
-    // SAFETY: a user address of the current space; the word is one its program wrote.
-    Some(unsafe { core::ptr::read_volatile(addr as *const u32) })
+    let phys = space.translate(vaddr).ok_or(UserRead::NotPresent)?;
+    Ok(phys_to_virt(PhysAddr::new(phys)).as_ptr::<u8>())
 }
 
-fn user_timespec(addr: u64) -> Option<u64> {
-    if !addr.is_multiple_of(8) || addr + 16 > USER_END {
-        return None;
-    }
-    // SAFETY: as in `user_u32`.
-    let (s, ns) = unsafe { (core::ptr::read_volatile(addr as *const u64), core::ptr::read_volatile((addr + 8) as *const u64)) };
+// Every kernel read of user memory here goes through the two helpers below: each page the
+// value touches is translated through the process's own tables while its space lock is
+// held, and the frame is read through the physical window. A user pointer is never
+// dereferenced: a page another thread unmaps meanwhile, or one never populated, would
+// fault the kernel (a kernel-mode page fault halts the node). Holding the lock keeps an
+// unmap from freeing the frame between the lookup and the read.
+
+/// The futex word at `vaddr` (4-byte aligned) of `space`.
+pub fn read_user_u32(space: &Lock<AddressSpace>, vaddr: u64) -> Result<u32, UserRead> {
+    let mut s = space.lock();
+    let p = item(&mut s, vaddr, 4)?;
+    // SAFETY: an aligned word of a frame the tables map, kept mapped by the held lock.
+    Ok(unsafe { core::ptr::read_volatile(p as *const u32) })
+}
+
+/// The `struct timespec` (tv_sec, tv_nsec; 8-byte aligned, 16 bytes) at `vaddr` of
+/// `space`. Each half is translated on its own: with the alignment both lie in one page,
+/// but nothing here depends on that.
+pub fn read_user_timespec(space: &Lock<AddressSpace>, vaddr: u64) -> Result<(u64, u64), UserRead> {
+    let end = vaddr.checked_add(16).ok_or(UserRead::Fault)?;
+    let mut s = space.lock();
+    let (sec, nsec) = (item(&mut s, vaddr, 8)?, item(&mut s, end - 8, 8)?);
+    // SAFETY: as in `read_user_u32`.
+    Ok(unsafe { (core::ptr::read_volatile(sec as *const u64), core::ptr::read_volatile(nsec as *const u64)) })
+}
+
+/// A timespec as microseconds; None for a tv_nsec out of range or a time too large.
+fn timespec_us((s, ns): (u64, u64)) -> Option<u64> {
     if ns >= 1_000_000_000 {
         return None;
     }
@@ -146,14 +176,22 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
             if bitset == 0 {
                 return done(EINVAL);
             }
-            if !mapped(t, addr) || (timeout != 0 && !mapped(t, timeout)) {
+            let process = t.process.as_ref()?;
+            // Unmapped (or not yet populated) word: the supervisor's. A misaligned one
+            // is EINVAL below, after the timeout, as before.
+            if read_user_u32(&process.space, addr) == Err(UserRead::NotPresent) {
                 return None;
             }
             let now = uptime_us();
             let deadline = if timeout == 0 {
                 None
             } else {
-                let Some(us) = user_timespec(timeout) else { return done(EFAULT) };
+                let us = match read_user_timespec(&process.space, timeout) {
+                    Ok(ts) => timespec_us(ts),
+                    Err(UserRead::NotPresent) => return None,
+                    Err(UserRead::Fault) => None,
+                };
+                let Some(us) = us else { return done(EFAULT) };
                 Some(if op == FUTEX_WAIT {
                     now.saturating_add(us)
                 } else if op_full & CLOCK_REALTIME != 0 {
@@ -183,10 +221,17 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
                     t.set_state(ThreadState::Running);
                     return None;
                 }
-                let Some(cur) = user_u32(addr) else {
-                    drop(w);
-                    t.set_state(ThreadState::Running);
-                    return done(EFAULT);
+                // The space lock inside the bucket lock: nothing takes them the other
+                // way round (`wake_in` lets go of the space before it wakes).
+                let cur = match read_user_u32(&process.space, addr) {
+                    Ok(cur) => cur,
+                    Err(e) => {
+                        // Unmapped since the check above (another thread's munmap): the
+                        // supervisor answers it, as for a word never mapped.
+                        drop(w);
+                        t.set_state(ThreadState::Running);
+                        return if e == UserRead::NotPresent { None } else { done(EFAULT) };
+                    }
                 };
                 if cur != val {
                     drop(w);
@@ -287,10 +332,13 @@ pub fn report(min_age_us: u64) -> u64 {
 /// exit): both the private and the shared identity of the word.
 pub fn wake_in(process: &Arc<crate::obj::Process>, addr: u64, max: u32) -> u64 {
     let mut n = wake((Arc::as_ptr(process) as u64, addr), max, u32::MAX);
-    if n < max as u64
-        && let Some(phys) = process.space.lock().translate_fill(addr)
-    {
-        n += wake((0, phys), max - n as u32, u32::MAX);
+    if n < max as u64 {
+        // The space lock is let go before the bucket lock is taken (a wait takes the
+        // space lock inside the bucket lock, reading the word).
+        let phys = process.space.lock().translate_fill(addr);
+        if let Some(phys) = phys {
+            n += wake((0, phys), max - n as u32, u32::MAX);
+        }
     }
     n
 }

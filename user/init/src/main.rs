@@ -756,7 +756,11 @@ fn spawn(elf_bytes: &[u8], name: &str, args: &str, fb: &FramebufferInfo, grants:
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
     let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
-    let process = thread::process_create(ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    // linuxd holds a frame capability per populated chunk of every program's memory: the
+    // most slots a process may have. procd gets as many to pass on to linuxd instances (a
+    // child never gets more than its creator). Every other service: the default.
+    let cap_slots = if name == "linuxd" || name == "procd" { prism_abi::CAP_SLOTS_MAX } else { 0 };
+    let process = thread::process_create_with_slots(ProcFlags::empty(), cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, name);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);
