@@ -7,7 +7,13 @@ use crate::sys::*;
 
 /// Create a new, empty process. Returns its Process cap (full rights).
 pub fn process_create(flags: prism_abi::ProcFlags) -> Result<CapSlot> {
-    check(syscall1(Syscall::ProcCreate, flags.bits())).map(|v| v as CapSlot)
+    process_create_with_slots(flags, 0)
+}
+
+/// `process_create` for a process that may hold up to `cap_slots` capabilities (0: the
+/// default, `prism_abi::CAP_SLOTS_DEFAULT`; at most `prism_abi::CAP_SLOTS_MAX`).
+pub fn process_create_with_slots(flags: prism_abi::ProcFlags, cap_slots: u64) -> Result<CapSlot> {
+    check(syscall2(Syscall::ProcCreate, flags.bits(), cap_slots)).map(|v| v as CapSlot)
 }
 
 /// Name a process (0 = self) for kernel diagnostics.

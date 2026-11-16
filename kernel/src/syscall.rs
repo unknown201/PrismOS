@@ -494,8 +494,15 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         // ------------------------------------------------------------------ processes
         Syscall::ProcCreate => {
             let flags = ProcFlags::from_bits_truncate(a);
+            // Its capability slots: the default, or as many as its creator asks for up to
+            // the most any process may have (procd and init ask it for linuxd).
+            let cap_slots = match b {
+                0 => crate::cap::DEFAULT_SLOTS,
+                n if n <= crate::cap::MAX_SLOTS as u64 => n as usize,
+                _ => return Err(Error::InvalidArgument),
+            };
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());
-            let p = Process::new(&name, flags).ok_or(Error::OutOfMemory)?;
+            let p = Process::with_cap_slots(&name, flags, cap_slots).ok_or(Error::OutOfMemory)?;
             if flags.contains(ProcFlags::FOREIGN_ABI) {
                 let mut created = proc_.created.lock();
                 created.retain(|w| w.strong_count() > 0);
@@ -562,7 +569,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             for p in all.iter().filter(|p| !(whole_self && Arc::ptr_eq(p, &proc_))) {
                 p.parked.lock().clear();
                 p.created.lock().clear();
-                *p.caps.lock() = crate::cap::CapTable::new();
+                let mut caps = p.caps.lock();
+                *caps = crate::cap::CapTable::with_limit(caps.limit());
+                drop(caps);
                 p.space.lock().release_tables();
             }
             if whole_self {

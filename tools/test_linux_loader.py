@@ -266,6 +266,9 @@ def main():
                 # Anonymous memory (kernel zero-fill at 4 KiB): one frame per page when
                 # threads on several CPUs touch the same untouched pages at once.
                 ('run hello --anon', b'anon: OK'),
+                # Capability slots: an ordinary process's far destination slot is refused,
+                # its table ends at the default (CAP_SLOTS_DEFAULT).
+                ('run hello --capslots', b'capslots: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),

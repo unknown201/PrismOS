@@ -20,6 +20,9 @@ pub struct SpawnSpec<'a> {
     pub priority: u64,
     /// The budget its image, stack and IPC page are charged to (its owner's).
     pub pool: CapSlot,
+    /// The most capability slots it may hold (0: the kernel's default; a linuxd instance
+    /// gets `prism_abi::CAP_SLOTS_MAX`).
+    pub cap_slots: u64,
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -63,7 +66,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
     let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
-    let process = thread::process_create(ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let process = thread::process_create_with_slots(ProcFlags::empty(), spec.cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

@@ -300,12 +300,17 @@ pub struct Process {
 
 impl Process {
     pub fn new(name: &str, flags: ProcFlags) -> Option<Arc<Self>> {
+        Self::with_cap_slots(name, flags, crate::cap::DEFAULT_SLOTS)
+    }
+
+    /// A process whose capability table holds at most `cap_slots` slots.
+    pub fn with_cap_slots(name: &str, flags: ProcFlags, cap_slots: usize) -> Option<Arc<Self>> {
         Some(Arc::new(Process {
             pid: next_id(),
             name: Mutex::new(String::from(name)),
             flags,
             space: crate::cpu::Lock::new(AddressSpace::new()?),
-            caps: crate::cpu::Lock::new(CapTable::new()),
+            caps: crate::cpu::Lock::new(CapTable::with_limit(cap_slots)),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),
