@@ -127,8 +127,9 @@ fn ext(id: &[u8], critical: bool, value: &[u8]) -> Vec<u8> {
 const DAY_MS: u64 = 86_400_000;
 
 /// A certificate for `subject`, signed by `issuer_key` in the name `issuer`.
-/// `issuer`: (its name, its key); `validity`: (now, days).
-fn certificate(serial: &[u8; 16], issuer: (&str, &SigningKey), subject: &str, key: &SigningKey, validity: (u64, u64), extensions: &[Vec<u8>]) -> Vec<u8> {
+/// `issuer`: (its Name, DER, as the issuer's own certificate has it, and its key);
+/// `validity`: (now, days).
+fn certificate(serial: &[u8; 16], issuer: (&[u8], &SigningKey), subject: &str, key: &SigningKey, validity: (u64, u64), extensions: &[Vec<u8>]) -> Vec<u8> {
     let ((issuer, issuer_key), (now, days)) = (issuer, validity);
     let mut serial = *serial;
     serial[0] &= 0x7f;
@@ -138,7 +139,7 @@ fn certificate(serial: &[u8; 16], issuer: (&str, &SigningKey), subject: &str, ke
         &tlv(0xa0, &int(&[2])),
         &int(&serial),
         &alg,
-        &name(issuer),
+        issuer,
         &seq(&[&time(now.saturating_sub(DAY_MS)), &time(now + days * DAY_MS)]),
         &name(subject),
         &spki(key),
@@ -157,13 +158,31 @@ pub fn ca_certificate(serial: &[u8; 16], key: &SigningKey, cluster: &str, now: u
         ext(OID_KEY_USAGE, true, &tlv(0x03, &[0x01, 0x86])),
         ext(OID_SKI, false, &tlv(0x04, &key_id(key))),
     ];
-    certificate(serial, (&cn, key), &cn, key, (now, 3650), &exts)
+    certificate(serial, (&name(&cn), key), &cn, key, (now, 3650), &exts)
 }
 
-/// The interface's certificate for `name` (and the names under it), signed by the CA.
-pub fn server_certificate(serial: &[u8; 16], ca_key: &SigningKey, cluster: &str, key: &SigningKey, now: u64) -> Vec<u8> {
-    let issuer = alloc::format!("PrismOS cluster CA ({cluster})");
-    let san = seq(&[&tlv(0x82, cluster.as_bytes()), &tlv(0x82, alloc::format!("*.{cluster}").as_bytes())]);
+/// The names the interface's certificate carries for the cluster `cluster`: the name, the
+/// names under it, and the admin and sign-in hosts by name (Chrome and Edge do not accept a
+/// wildcard directly under a TLD they do not know, such as `*.yavos`; the gate still wants
+/// the wildcard, `certs::covers(names, "*.<name>")`).
+pub fn server_names(cluster: &str) -> Vec<String> {
+    let mut out = alloc::vec![String::from(cluster), alloc::format!("*.{cluster}")];
+    for n in [prism_web::login::admin(cluster), prism_web::login::signin(cluster)] {
+        if !out.contains(&n) {
+            out.push(n);
+        }
+    }
+    out
+}
+
+/// The interface's certificate for `cluster` (and the names under it), signed by the CA
+/// (`ca_cert`: its certificate, DER). The issuer is the CA certificate's own subject, so
+/// a CA made under an earlier name keeps signing after a rename. None when `ca_cert` is
+/// not a certificate.
+pub fn server_certificate(serial: &[u8; 16], ca_key: &SigningKey, ca_cert: &[u8], cluster: &str, key: &SigningKey, now: u64) -> Option<Vec<u8>> {
+    let issuer = subject_of(ca_cert)?;
+    let names: Vec<Vec<u8>> = server_names(cluster).iter().map(|n| tlv(0x82, n.as_bytes())).collect();
+    let san = tlv(0x30, &names.concat());
     let exts = [
         ext(OID_BASIC_CONSTRAINTS, false, &seq(&[])),
         // digitalSignature.
@@ -173,7 +192,45 @@ pub fn server_certificate(serial: &[u8; 16], ca_key: &SigningKey, cluster: &str,
         ext(OID_SKI, false, &tlv(0x04, &key_id(key))),
         ext(OID_AKI, false, &seq(&[&tlv(0x80, &key_id(ca_key))])),
     ];
-    certificate(serial, (&issuer, ca_key), cluster, key, (now, 397), &exts)
+    Some(certificate(serial, (issuer, ca_key), cluster, key, (now, 397), &exts))
+}
+
+/// One DER item: (tag, content, the rest after it).
+fn item(b: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, b) = b.split_first()?;
+    let (&l, mut b) = b.split_first()?;
+    let len = match l {
+        n if n < 0x80 => n as usize,
+        0x81 => { let (&n, r) = b.split_first()?; b = r; n as usize }
+        0x82 => { let n = (*b.first()? as usize) << 8 | *b.get(1)? as usize; b = &b[2..]; n }
+        _ => return None,
+    };
+    (b.len() >= len).then(|| (tag, &b[..len], &b[len..]))
+}
+
+/// A certificate's subject Name, DER (tag and length included).
+fn subject_of(cert: &[u8]) -> Option<&[u8]> {
+    let (_, cert, _) = item(cert)?;
+    let (_, tbs, _) = item(cert)?;
+    // [0] version, serial, signature algorithm, issuer, validity, then the subject.
+    let mut rest = tbs;
+    for _ in 0..5 {
+        rest = item(rest)?.2;
+    }
+    let (_, _, after) = item(rest)?;
+    Some(&rest[..rest.len() - after.len()])
+}
+
+/// An existing local CA from its records (the key's SEC1 PEM, the certificate's PEM): the
+/// key and the certificate's DER, when both parse and the certificate is the key's.
+pub fn existing_ca(key_pem: &str, cert_pem: &str) -> Result<(SigningKey, Vec<u8>), &'static str> {
+    let key = unpem(key_pem, "EC PRIVATE KEY").and_then(|d| from_sec1(&d)).ok_or("the cluster CA's key record does not parse")?;
+    let der = unpem(cert_pem, "CERTIFICATE").filter(|d| subject_of(d).is_some()).ok_or("the cluster CA's certificate record does not parse")?;
+    let pk = spki(&key);
+    if !der.windows(pk.len()).any(|w| w == pk.as_slice()) {
+        return Err("the cluster CA's certificate is not its key's");
+    }
+    Ok((key, der))
 }
 
 /// A key's SEC1 DER (`EC PRIVATE KEY`).
@@ -233,4 +290,73 @@ pub fn valid_name(n: &str) -> bool {
         && !n.starts_with('.')
         && !n.ends_with('.')
         && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
+}
+
+// Host tests: authd is a `test = false` binary for x86_64-unknown-none, so these run from a
+// host crate that includes this file (`#[path]`) with a `webauthn::unb64url` beside it.
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use p256::ecdsa::signature::Verifier;
+
+    fn key(b: u8) -> SigningKey {
+        key_from(|| [b; 32])
+    }
+
+    /// (tbs, signature) of a certificate.
+    fn signed(cert: &[u8]) -> (&[u8], Signature) {
+        let (_, body, _) = item(cert).unwrap();
+        let (_, _, after_tbs) = item(body).unwrap();
+        let tbs = &body[..body.len() - after_tbs.len()];
+        let (_, _, sig) = item(after_tbs).unwrap();
+        let (_, bits, _) = item(sig).unwrap();
+        (tbs, Signature::from_der(&bits[1..]).unwrap())
+    }
+
+    #[test]
+    fn a_rename_keeps_the_ca_and_names_admin_and_auth() {
+        let ca_key = key(7);
+        let ca_der = ca_certificate(&[1; 16], &ca_key, "yavos", 1_763_000_000_000);
+        let (key_pem, ca_pem) = (pem("EC PRIVATE KEY", &sec1(&ca_key)), pem("CERTIFICATE", &ca_der));
+
+        // `cluster name yavos.lan`: the stored CA comes back as it is.
+        let (k, der) = existing_ca(&key_pem, &ca_pem).unwrap();
+        assert_eq!(der, ca_der);
+        assert_eq!(pem("CERTIFICATE", &der), ca_pem);
+        assert_eq!(k.to_bytes(), ca_key.to_bytes());
+
+        let leaf = server_certificate(&[2; 16], &k, &der, "yavos.lan", &key(9), 1_763_000_000_000).unwrap();
+        // Issued in the CA's own name (still "yavos"), and signed by its key.
+        let (_, body, _) = item(&leaf).unwrap();
+        let (_, tbs, _) = item(body).unwrap();
+        let mut rest = tbs;
+        for _ in 0..3 {
+            rest = item(rest).unwrap().2;
+        }
+        let (_, _, after) = item(rest).unwrap();
+        assert_eq!(&rest[..rest.len() - after.len()], subject_of(&ca_der).unwrap());
+        let (tbs, sig) = signed(&leaf);
+        assert!(ca_key.verifying_key().verify(tbs, &sig).is_ok());
+
+        let (names, _) = prism_web::x509::cert_info(&leaf).unwrap();
+        for n in ["yavos.lan", "*.yavos.lan", "admin.yavos.lan", "auth.yavos.lan"] {
+            assert!(names.iter().any(|x| x == n), "{n} missing from {names:?}");
+        }
+        // What the gate, webd and the setup page check.
+        assert!(prism_web::x509::covers(&names, "yavos.lan"));
+        assert!(prism_web::x509::covers(&names, "*.yavos.lan"));
+    }
+
+    #[test]
+    fn local_names_use_their_mdns_forms() {
+        assert_eq!(server_names("prism.local"), ["prism.local", "*.prism.local", "prism-admin.local"]);
+    }
+
+    #[test]
+    fn a_ca_that_is_not_its_key_is_refused() {
+        let ca_der = ca_certificate(&[1; 16], &key(7), "yavos", 1_763_000_000_000);
+        let r = existing_ca(&pem("EC PRIVATE KEY", &sec1(&key(8))), &pem("CERTIFICATE", &ca_der));
+        assert!(r.is_err());
+        assert!(existing_ca("", &pem("CERTIFICATE", &ca_der)).is_err());
+    }
 }

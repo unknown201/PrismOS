@@ -6,6 +6,7 @@ pub mod route;
 pub mod proxy;
 pub mod assertion;
 pub mod login;
+pub mod x509;
 #[cfg(feature = "runtime")]
 pub mod tls;
 #[cfg(feature = "runtime")]

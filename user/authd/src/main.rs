@@ -947,27 +947,30 @@ fn make_local(st: &mut State, name: &str) -> Result<String, String> {
     let now = now_wall();
     let mut ca_key_node = record("cluster-ca-key");
     let mut ca_node = record("cluster-ca");
-    let existing = (ca_key_node != 0 && ca_node != 0)
-        .then(|| {
-            let key = cluster::from_sec1(&cluster::unpem(&String::from_utf8_lossy(&m.read_all(ca_key_node).ok()?), "EC PRIVATE KEY")?)?;
-            let cert = String::from_utf8_lossy(&m.read_all(ca_node).ok()?).into_owned();
-            Some((key, cert))
-        })
-        .flatten();
-    let (ca_key, ca_pem, made) = match existing {
-        Some((k, c)) => (k, c, false),
-        None => {
-            let k = cluster::key_from(|| st.random());
-            let s = serial(st);
-            let pem = cluster::pem("CERTIFICATE", &cluster::ca_certificate(&s, &k, name, now));
-            write_record(&mut ca_key_node, &["cluster-ca-key", "backup"], cluster::pem("EC PRIVATE KEY", &cluster::sec1(&k)).as_bytes())?;
-            write_record(&mut ca_node, &["cluster-ca", "public", "backup"], pem.as_bytes())?;
-            (k, pem, true)
+    // An existing CA is always kept (its key signs the new name's certificate; devices that
+    // trust it keep trusting the cluster after a rename). A record that is there but does
+    // not read or parse is an error, never a reason to overwrite the CA.
+    let (ca_key, ca_der, ca_pem, made) = if ca_key_node != 0 || ca_node != 0 {
+        if ca_key_node == 0 || ca_node == 0 {
+            return Err(String::from("the cluster CA is incomplete (its certificate or its key record is missing)"));
         }
+        let key_pem = String::from_utf8_lossy(&m.read_all(ca_key_node).map_err(|e| alloc::format!("the cluster CA's key: {e}"))?).into_owned();
+        let pem = String::from_utf8_lossy(&m.read_all(ca_node).map_err(|e| alloc::format!("the cluster CA: {e}"))?).into_owned();
+        let (k, der) = cluster::existing_ca(&key_pem, &pem).map_err(String::from)?;
+        (k, der, pem, false)
+    } else {
+        let k = cluster::key_from(|| st.random());
+        let s = serial(st);
+        let der = cluster::ca_certificate(&s, &k, name, now);
+        let pem = cluster::pem("CERTIFICATE", &der);
+        write_record(&mut ca_key_node, &["cluster-ca-key", "backup"], cluster::pem("EC PRIVATE KEY", &cluster::sec1(&k)).as_bytes())?;
+        write_record(&mut ca_node, &["cluster-ca", "public", "backup"], pem.as_bytes())?;
+        (k, der, pem, true)
     };
     let leaf = cluster::key_from(|| st.random());
     let s = serial(st);
-    let chain = alloc::format!("{}{ca_pem}", cluster::pem("CERTIFICATE", &cluster::server_certificate(&s, &ca_key, name, &leaf, now)));
+    let server = cluster::server_certificate(&s, &ca_key, &ca_der, name, &leaf, now).ok_or("the cluster CA's certificate does not parse")?;
+    let chain = alloc::format!("{}{ca_pem}", cluster::pem("CERTIFICATE", &server));
     let mut cert_node = record("web-cert");
     let mut key_node = record("web-key");
     write_record(&mut key_node, &["web-key", "backup"], cluster::pem("EC PRIVATE KEY", &cluster::sec1(&leaf)).as_bytes())?;
