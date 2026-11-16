@@ -415,6 +415,19 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.rdx = rights.bits() as u64;
             ok(phys)
         }
+        Syscall::MemScan => {
+            // (process | 0 = self, vaddr, count 1..=64): rax = pages present, rdx =
+            // present mask, rsi = accessed mask, r8 = dirty mask. Same rights as MemQuery.
+            if b & 0xFFF != 0 || c == 0 || c > 64 || b >= USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            let target = target_process(cur, a)?;
+            let (present, accessed, dirty) = target.space.lock().scan(b, c);
+            f.rdx = present;
+            f.rsi = accessed;
+            f.r8 = dirty;
+            ok(present.count_ones() as u64)
+        }
         Syscall::MemInfo => {
             let caps = proc_.caps.lock();
             let (frame, _) = caps.frame(a as u32, Rights::empty())?;

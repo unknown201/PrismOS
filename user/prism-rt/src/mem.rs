@@ -96,6 +96,21 @@ pub fn query(process: CapSlot, vaddr: u64) -> Result<(u64, Rights)> {
     check(r).map(|phys| (phys, Rights::from_bits_truncate(rights as u32)))
 }
 
+/// Page-table bits of `count` (1..=64) pages of `process` (0 = this process) from the
+/// page-aligned `vaddr`: (present, accessed, dirty) masks, bit i = page i. Read only.
+pub fn scan(process: CapSlot, vaddr: u64, count: u64) -> Result<(u64, u64, u64)> {
+    let ret: i64;
+    let (present, accessed, dirty): (u64, u64, u64);
+    // SAFETY: the kernel reads three arguments and writes rax, rdx, rsi and r8.
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") Syscall::MemScan as u64 as i64 => ret,
+             in("rdi") process as u64, inlateout("rsi") vaddr => accessed,
+             inlateout("rdx") count => present, out("r8") dirty,
+             out("rcx") _, out("r11") _, options(nostack));
+    }
+    check(ret).map(|_| (present, accessed, dirty))
+}
+
 /// (physical address, frame count) of a Frame/DeviceMemory capability.
 pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     let (r, count) = syscall1_2(Syscall::MemInfo, frame as u64);

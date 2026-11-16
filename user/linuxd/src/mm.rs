@@ -187,6 +187,31 @@ impl Drop for SharedFrame {
     }
 }
 
+/// Pages by kind for `Mm::mem_scan`, each [held, dirty, accessed but not dirty]: private
+/// memory populated or mapped eagerly (`fresh`), copies made by a copy-on-write write
+/// (`copied`), frames still shared copy-on-write with a relative (`cow`).
+#[derive(Default, Clone, Copy)]
+pub struct MemScan {
+    pub fresh: [u64; 3],
+    pub copied: [u64; 3],
+    pub cow: [u64; 3],
+}
+
+impl MemScan {
+    /// Pages 4 KiB granularity would not have allocated: held but never written.
+    pub fn would_save(&self) -> u64 {
+        (self.fresh[0] - self.fresh[1]) + (self.copied[0] - self.copied[1])
+    }
+
+    pub fn add(&mut self, o: &MemScan) {
+        for i in 0..3 {
+            self.fresh[i] += o.fresh[i];
+            self.copied[i] += o.copied[i];
+            self.cow[i] += o.cow[i];
+        }
+    }
+}
+
 pub struct Mm {
     mirror: u64,
     process: CapSlot,
@@ -1124,6 +1149,44 @@ impl Mm {
             let size = mem::frame_info(f.0).map(|(_, n)| n).unwrap_or(0);
             let kind = if v.shared { 0 } else if v.cow || Arc::strong_count(f) > 1 { 1 } else { 2 };
             pages[kind] += size;
+        }
+    }
+
+    /// Step 0 of the forked-memory proposal: what 4 KiB granularity would save. Walks the
+    /// VMAs that hold a frame and are not shared, reading the page-table bits of the
+    /// process and of linuxd's mirror (`mem::scan`, 64 pages a call; the bits are never
+    /// cleared). Pages dirty in either are what Linux would have allocated (a read-only
+    /// touch maps its zero page). Shared copy-on-write pages are counted once over all
+    /// processes through `seen` (frame id, page offset).
+    pub fn mem_scan(&self, seen: &mut alloc::collections::BTreeSet<(u64, u64)>, out: &mut MemScan) {
+        for v in &self.vmas {
+            let Some(f) = &v.frame else { continue };
+            if v.shared {
+                continue;
+            }
+            let bucket = if v.cow {
+                if !seen.insert((f.1, v.frame_off)) {
+                    continue;
+                }
+                &mut out.cow
+            } else if v.last.0.starts_with("cow copy") {
+                &mut out.copied
+            } else {
+                &mut out.fresh
+            };
+            let mut va = v.start;
+            while va < v.end {
+                let n = ((v.end - va) / PAGE_SIZE).min(64);
+                let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
+                let (_, pa, pd) = mem::scan(self.process, va, n).unwrap_or((0, 0, 0));
+                let (_, ma, md) = mem::scan(0, self.mirror + va, n).unwrap_or((0, 0, 0));
+                let dirty = (pd | md) & mask;
+                let accessed = (pa | ma) & mask & !dirty;
+                bucket[0] += n;
+                bucket[1] += dirty.count_ones() as u64;
+                bucket[2] += accessed.count_ones() as u64;
+                va += n * PAGE_SIZE;
+            }
         }
     }
 

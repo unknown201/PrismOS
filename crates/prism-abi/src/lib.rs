@@ -158,6 +158,10 @@ pub enum Syscall {
     /// thread and code address; time per kind of kernel entry). The report goes to the
     /// kernel console only.
     Prof = 85,
+    /// Page-table bits of `count` (1..=64) pages: (process | 0 = self, vaddr, count) ->
+    /// rax = pages present, rdx = present mask, rsi = accessed mask, r8 = dirty mask
+    /// (bit i = page i). Read only: never clears the bits. Same rights as `MemQuery`.
+    MemScan = 86,
 
     // IPC
     /// () -> Endpoint cap
@@ -248,6 +252,7 @@ impl Syscall {
             83 => FutexReport,
             84 => MemQuery,
             85 => Prof,
+            86 => MemScan,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

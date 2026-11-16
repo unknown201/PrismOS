@@ -1576,6 +1576,66 @@ fn check_timers(t: &mut Task, now: u64, next: &mut u64) -> Option<u64> {
 /// How often linuxd prints its summary lines (per task, wake-ups, the event thread,
 /// store calls, long futex waits): short enough that a stall shows within a minute.
 const SUMMARY_US: u64 = 30_000_000;
+/// PRISM_MEMSCAN=1 (build time): when the next memory scan is due (uptime us; 0: not
+/// set yet, the first comes about 60 s after linuxd starts, then every 5 minutes).
+static MEMSCAN_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// MiB with one decimal, from 4 KiB pages.
+fn mib(pages: u64) -> alloc::string::String {
+    alloc::format!("{}.{}", pages / 256, pages % 256 * 10 / 256)
+}
+
+/// Step 0 of the forked-memory proposal: per process and in total, what private memory
+/// linuxd holds against what was written (the page tables' dirty bits), and what 4 KiB
+/// granularity would save. Each task is locked on its own (a busy one is tried again once
+/// after the others); the table is let go before any task is scanned.
+fn memscan_report(now: u64) {
+    let at = MEMSCAN_AT.load(Ordering::Relaxed);
+    if at == 0 {
+        MEMSCAN_AT.store(now + 60_000_000, Ordering::Relaxed);
+        return;
+    }
+    if now < at {
+        return;
+    }
+    MEMSCAN_AT.store(now + 300_000_000, Ordering::Relaxed);
+    let started = sys::now_us();
+    let cells: Vec<alloc::sync::Arc<TaskCell>> = read_state().tasks.iter().flatten().cloned().collect();
+    let (mut seen, mut total, mut counted) = (alloc::collections::BTreeSet::new(), mm::MemScan::default(), 0);
+    let mut busy: Vec<alloc::sync::Arc<TaskCell>> = Vec::new();
+    let line = |t: &Task, m: &mm::MemScan| {
+        dprintln!(
+            "linuxd: MEMSCAN {} pid {}: fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; 4 KiB would save ~{} MiB",
+            t.name, t.pid, mib(m.fresh[0]), mib(m.fresh[1]), mib(m.fresh[2]), mib(m.copied[0]), mib(m.copied[1]), mib(m.copied[2]),
+            mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.would_save())
+        );
+    };
+    let mut scan = |cells: Vec<alloc::sync::Arc<TaskCell>>, busy: &mut Vec<alloc::sync::Arc<TaskCell>>| {
+        for cell in cells {
+            let Some(t) = cell.try_lock() else {
+                busy.push(cell);
+                continue;
+            };
+            let mut m = mm::MemScan::default();
+            t.mm.mem_scan(&mut seen, &mut m);
+            line(&t, &m);
+            total.add(&m);
+            counted += 1;
+        }
+    };
+    scan(cells, &mut busy);
+    let mut still = Vec::new();
+    scan(core::mem::take(&mut busy), &mut still);
+    let busy = still;
+    let m = &total;
+    dprintln!(
+        "linuxd: MEMSCAN total over {counted} processes ({} busy, not counted, {} ms): fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; 4 KiB would save ~{} MiB",
+        busy.len(), sys::now_us().saturating_sub(started) / 1000,
+        mib(m.fresh[0]), mib(m.fresh[1]), mib(m.fresh[2]), mib(m.copied[0]), mib(m.copied[1]), mib(m.copied[2]),
+        mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.would_save())
+    );
+}
+
 static LAST_SUMMARY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 /// Event thread passes in the summary period: full (count, total us, max us), then named.
 static PASSES: [core::sync::atomic::AtomicU64; 6] = [const { core::sync::atomic::AtomicU64::new(0) }; 6];
@@ -2030,6 +2090,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
                     pages[0] / 256,
                     mm::SHARED_BYTES.load(Ordering::Relaxed) >> 20
                 );
+            }
+            if option_env!("PRISM_MEMSCAN") == Some("1") {
+                memscan_report(now);
             }
             let slabs = prism_rt::mem::heap::small_slabs();
             dprintln!("linuxd: small heap blocks: 64 KiB slabs by size 16..4096: {:?} ({} KiB kept)", slabs, slabs.iter().sum::<usize>() * 64);
