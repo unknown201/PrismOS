@@ -145,6 +145,7 @@ def main():
     parser.add_argument('--share-bench', action='store_true', help='benchmark share reads and writes through sharefsd against tools/smb_server.py on the host (port 14450)')
     parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
     parser.add_argument('--share-media', action='store_true', help="Frigate's media layout on a share against tools/smb_server.py: folders, the spool->share copy, statfs, 5-writer throughput and a server outage (tools/fixtures/python-share-media.py)")
+    parser.add_argument('--shares-strict', action='store_true', help='declared shares only (the host turns legacy share:// mounts off): a legacy mount is refused, a declared one works, against tools/smb_server.py')
     parser.add_argument('--share-media-lan', action='store_true', help='the cloud store as Frigate uses it (PRISM_SHARE_CREDENTIALS): makes prismos-frigate/, writes, reads back and deletes a probe file, prints its statfs; lists the top level before and after')
     parser.add_argument('--share-no-credentials', action='store_true', help="Frigate's share layout on a node without the share's credentials: the test server takes only a named user and the node gets none")
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
@@ -157,9 +158,9 @@ def main():
     options.python |= options.stress or options.isolation
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
-    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
+    options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.shares_strict or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
     share_server = None
-    if options.share_bench or options.share_media or options.share_no_credentials:
+    if options.share_bench or options.share_media or options.shares_strict or options.share_no_credentials:
         import sys
         sys.path.insert(0, str(ROOT / 'tools'))
         import smb_server
@@ -205,6 +206,8 @@ def main():
     # without it, the node-wide linuxd (the default until S4.4).
     if os.environ.get('PRISM_LINUX_INSTANCE'):
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    if options.shares_strict:
+        args += ['-fw_cfg', 'name=opt/prism/shares-legacy,string=0']
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
@@ -296,6 +299,43 @@ def main():
                 cases.append(('run share-holder', b'share-hold: '))
                 cases.append(('run share-thief --share-steal {held} 10.0.2.2:14450/bench', b'share-steal: '))
                 cases.append(('stop share-holder', b'share-holder: stopping'))
+                # Declared shares (share define, [[component.share]], use share:<name>):
+                # records on the test share, then a service refused without the policy rule,
+                # allowed with it, held to its record's folder and mode; a write to a
+                # read-only record refused at start, a mount outside the record's folders
+                # too; Frigate's media layout through a declared share.
+                cases += [
+                    ('share define bench-ro //10.0.2.2:14450/bench folder sample', b'bench-ro: //'),
+                    ('share define bench-rw //10.0.2.2:14450/bench folder prismos-scratch rw', b'bench-rw: //'),
+                    ('share define bench-frigate //10.0.2.2:14450/bench folder prismos-frigate rw', b'bench-frigate: //'),
+                    ('share shares', b'legacy share:// mounts: allowed'),
+                    ('run share-probe-ro', b'workload share-probe-ro: not allowed'),
+                    ('stop share-probe-ro', b'share-probe-ro: stopping'),
+                    ('policy allow use share:bench-ro to svc:share-probe-ro', b'rule added'),
+                    ('run share-probe-ro', b'share-probe: ro '),
+                    ('stop share-probe-ro', b'share-probe-ro: stopping'),
+                    ('run share-probe-rw', b'workload share-probe-rw: not allowed'),
+                    ('stop share-probe-rw', b'share-probe-rw: stopping'),
+                    ('policy allow use share:bench-rw to svc:share-probe-rw', b'rule added'),
+                    ('run share-probe-rw', b'share-probe: rw '),
+                    ('stop share-probe-rw', b'share-probe-rw: stopping'),
+                    ('run share-probe-bad', b'which is read-only'),
+                    ('stop share-probe-bad', b'share-probe-bad: stopping'),
+                    ('run share-mount-outside', b'workload share-mount-outside: not allowed'),
+                    ('stop share-mount-outside', b'share-mount-outside: stopping'),
+                    ('policy allow use share:bench-rw to svc:share-mount-outside', b'rule added'),
+                    ('run share-mount-outside', b"outside share bench-rw's folders"),
+                    ('stop share-mount-outside', b'share-mount-outside: stopping'),
+                    ('run share-media-declared', b'python-probe: share media check OK'),
+                ]
+            if options.shares_strict:
+                # The host turned legacy share:// mounts off (opt/prism/shares-legacy=0).
+                cases = [
+                    ('share define bench-frigate //10.0.2.2:14450/bench folder prismos-frigate rw', b'bench-frigate: //'),
+                    ('share shares', b'legacy share:// mounts: refused'),
+                    ('run share-media-check', b'legacy mount /media/frigate/recordings=share://'),
+                    ('run share-media-declared', b'python-probe: share media check OK'),
+                ]
             if options.share_no_credentials:
                 cases.append(('run share-media-nocreds', b'python-probe: share media no credentials OK'))
             if options.share_media_lan:
@@ -510,6 +550,11 @@ def main():
                         held = f'{int(found[1])} {int(found[2])}'
                     else:
                         assert b'share-steal: OK' in data, data.decode(errors='replace')[-2000:]
+                if command.startswith('run share-probe-'):
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    if expect.startswith(b'share-probe: '):
+                        assert re.search(rb'share-probe: r[ow] OK', data), data.decode(errors='replace')[-2000:]
                 if command.startswith('run signal-target'):
                     # The rest of its line (one write, so it comes whole or nearly).
                     if not re.search(rb'sleeper \d+ waiting', data):
@@ -547,10 +592,11 @@ def main():
                     for line in data.split(b'\n'):
                         if b'share-media: ' in line or b'share-media-write: ' in line:
                             print('  ' + line.decode(errors='replace').strip(), flush=True)
-                if command in ('run share-media-check', 'run share-media-lan'):
+                # (Not when the run was to be refused: --shares-strict's legacy mount.)
+                if command in ('run share-media-check', 'run share-media-declared', 'run share-media-lan') and expect.startswith(b'python-probe'):
                     total, free = (int(v) for v in data.rsplit(b'share-media-statfs: ', 1)[1].split(b'\n', 1)[0].split()[:2])
                     print(f'share statfs in the guest: total {total} bytes ({total / 2**30:.1f} GiB), free {free} bytes ({free / 2**30:.1f} GiB)', flush=True)
-                    if command == 'run share-media-check':
+                    if command != 'run share-media-lan':
                         du = shutil.disk_usage(OUT / 'share-bench-root')
                         assert total == du.total // 4096 * 4096, f'statfs total {total}, the server disk {du.total}'
                         assert abs(free - du.free) < 256 << 20, f'statfs free {free}, the server disk {du.free}'

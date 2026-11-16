@@ -1,0 +1,4 @@
+[program]
+name = "share"
+kind = "command"
+services = ["procd"]

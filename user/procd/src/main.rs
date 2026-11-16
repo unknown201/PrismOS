@@ -13,6 +13,7 @@ extern crate alloc;
 mod history;
 mod loader;
 mod manifest;
+mod shares;
 mod networks;
 mod workload;
 
@@ -465,6 +466,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     };
     let fb = *FB.lock();
     let badge = badge_of(services);
+    // Its declared shares, for sharefsd here (checked by `shares::check` when it was placed).
+    shares::register(badge, services)?;
     let user = prism_rt::auth::name_of(AUTHD, badge);
     let pool = match under_process_limit(badge).and_then(|_| pool_for(badge)) {
         Ok(p) => p,
@@ -1281,7 +1284,7 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         let quiet = manifest.kind == "command";
         // May they run it, and which services may it have? (Every component, before any
         // starts: refused means nothing runs.)
-        let mut services = gate(badge, &manifest.name, &c.services)?;
+        let mut services = shares::check(badge, &manifest.name, gate(badge, &manifest.name, &c.services)?)?;
         if !vifs.is_empty() && services.iter().any(|s| s == "net" || s == "linux") {
             services.extend(vifs.iter().cloned());
         }
@@ -1377,6 +1380,10 @@ fn main(_arg: u64) {
     if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-instance")) {
         LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
         dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
+    }
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=0")) {
+        shares::LEGACY.store(false, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: legacy share:// mounts refused (shares-legacy=0): programs use declared shares");
     }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
@@ -1512,6 +1519,14 @@ fn serve(ep: CapSlot) -> ! {
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
                 let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
                 match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::SHARES => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let line = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                match shares::request(caller, &line) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }

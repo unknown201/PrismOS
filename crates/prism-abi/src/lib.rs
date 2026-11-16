@@ -1498,6 +1498,9 @@ pub mod procd {
     /// <id>`, `undefine <name>` or `networks`. Reply label 0: bytes = what happened (or the
     /// list); label 1: bytes = error.
     pub const NETWORKS: u64 = 17;
+    /// `share define|undefine|shares` (the shares proposal, D2): bytes = the line; admins
+    /// only. Reply label 0 bytes = text, label 1 bytes = error.
+    pub const SHARES: u64 = 18;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;
@@ -1554,6 +1557,13 @@ pub mod share {
     /// data[1] = an open handle (fstatfs). Reply: data[0] = total bytes, data[1] = bytes
     /// free to this user, data[2] = bytes free (the volume's, from the server).
     pub const STATFS: u64 = 17;
+    /// From procd (badge 0) before it starts a program that declares a share: data[0] =
+    /// the program's badge, data[1] = 1 when it may write, bytes "name\0server/share\0
+    /// folder,folder\0credential" (from the share record; credential may be empty). The
+    /// program then CONNECTs to `@name` and sees only those folders. Reply 0.
+    pub const GRANT: u64 = 18;
+    /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
+    pub const DECLARED: char = '@';
 
     pub const OPEN_WRITE: u64 = 1;
     pub const OPEN_CREATE: u64 = 2;

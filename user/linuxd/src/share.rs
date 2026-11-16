@@ -1,6 +1,7 @@
 //! Remote shares (`sharefsd`): a manifest mount whose target is
-//! `share://<server>/<share>[/<path>]` is served by the share service instead of the
-//! store. `remote` routes to here by the `share://` prefix of a path and the `SHARE_INO`
+//! `share://@<record>/<path>` (a declared share: procd rewrites `share:<record>/<path>` to
+//! this after checking it) or, legacy, `share://<server>/<share>[/<path>]` is served by the
+//! share service instead of the store. `remote` routes to here by the `share://` prefix of a path and the `SHARE_INO`
 //! bit of an inode; the syscalls above see the same `Stat`, inode and handle shapes.
 
 use alloc::string::String;
@@ -66,19 +67,28 @@ fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
     Ok(r)
 }
 
-/// `share://server/share/a/b` -> (tree, "a/b").
+/// `share://@record/a/b` or `share://server/share/a/b` -> (tree, "a/b").
 fn resolve(path: &str) -> Result<(u64, String), i64> {
     let rest = path.strip_prefix(PREFIX).ok_or(ENOENT)?;
-    // `user:password@server/share/...`: the credentials belong to the connection key.
-    let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
-    let (share_name, sub) = match after.split_once('/') {
-        Some((s, p)) => (s, p),
-        None => (after, ""),
+    let (key, sub) = if rest.starts_with(share::DECLARED) {
+        // A declared share: sharefsd knows the record (procd granted it to this owner).
+        let (name, sub) = rest.split_once('/').unwrap_or((rest, ""));
+        if name.len() < 2 {
+            return Err(ENOENT);
+        }
+        (String::from(name), sub)
+    } else {
+        // `user:password@server/share/...`: the credentials belong to the connection key.
+        let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
+        let (share_name, sub) = match after.split_once('/') {
+            Some((s, p)) => (s, p),
+            None => (after, ""),
+        };
+        if server.is_empty() || share_name.is_empty() {
+            return Err(ENOENT);
+        }
+        (alloc::format!("{server}/{share_name}"), sub)
     };
-    if server.is_empty() || share_name.is_empty() {
-        return Err(ENOENT);
-    }
-    let key = alloc::format!("{server}/{share_name}");
     let owner = crate::remote::owner();
     let tree = {
         let trees = TREES.lock();
@@ -275,12 +285,11 @@ pub fn ensure_folder(path: &str) {
             at.push('/');
         }
         at.push_str(part);
-        if !share::WRITABLE.iter().any(|w| at == *w || at.starts_with(w) && at.as_bytes().get(w.len()) == Some(&b'/')) {
-            continue;
-        }
+        // sharefsd says where this owner may write (a declared share's folders, or the
+        // legacy writable ones): a parent it may not make is skipped.
         match call(ipc::Message::new(share::MKDIR).word(tree).bytes(at.as_bytes())) {
             Ok(_) => {}
-            Err(e) if e == EEXIST => {}
+            Err(e) if e == EEXIST || e == EROFS || e == EACCES => {}
             Err(_) => return,
         }
     }
