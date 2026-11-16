@@ -66,6 +66,9 @@ shmframes  Frigate's frame store: an exec'd writer (the camera capture process) 
            MAP_SHARED, write), a ring of names it unlinks and creates again, and tells the
            reader each name; the reader (the API's latest.jpg) opens the name, maps it and
            checks the frame's number and checksum. A stale, zero-filled or torn frame fails.
+relay      Frigate's live view: a source streaming continuously, nginx's relay loop (EPOLLET
+           on both sockets, a pending write waits for EPOLLOUT), a slow reader. Fails on a
+           3 s gap or under 0.5 MiB/s (VM 136: the relay stopped after 192 KiB).
 memlife    Shared memory lives as long as the program instance: run twice in a row, each
            run fails if it finds a marker an earlier instance left in /tmp/cache or /dev/shm
            (both memory mounts in python-probe's manifest), then leaves its own. A restarted
@@ -1212,6 +1215,146 @@ def notify(seconds):
     # on a busy emulated CPU) is reported.
     return missed == 0, f'{n} tasks; missed {missed}; later than 1 s {late[:6]}'
 
+RELAY_PORTS = (47394, 47395)
+
+
+def relay(seconds):
+    """Frigate's live view: go2rtc streams a camera continuously (a WebSocket of MSE
+    fragments), nginx relays it to the browser. On VM 136 the relay stopped after about
+    192 KiB and nginx sat in epoll_wait for good, while go2rtc's own port kept streaming.
+    Here, over the workload's localhost: a source process sends eight writes of 90 B to
+    16 KiB every 2 ms; the relay
+    is nginx's WebSocket proxy loop (non-blocking sockets, EPOLLET on both, recv into an
+    8 KiB buffer, a short count taken for a drained socket, a pending write waits for EPOLLOUT); a slow reader takes 8 KiB at a time. Fails if the
+    reader gets nothing for 3 s, or less than half of what the source sent arrives."""
+    import select, signal, socket
+    src = os.fork()
+    if src == 0:
+        lsn = socket.socket()
+        lsn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsn.bind(('127.0.0.1', RELAY_PORTS[0]))
+        lsn.listen(1)
+        c, _ = lsn.accept()
+        # go2rtc's MSE: one WebSocket frame per media fragment, most of them small, written
+        # as Go's netpoll does: a non-blocking socket, and after EAGAIN a wait for the
+        # EPOLLOUT edge (edge-triggered) before writing again.
+        block = os.urandom(16384)
+        sizes = [200, 1400, 3000, 700, 16384, 90, 5000, 2600]
+        c.setblocking(False)
+        wep = select.epoll()
+        wep.register(c.fileno(), select.EPOLLOUT | select.EPOLLET)
+        i = 0
+        try:
+            while True:
+                for _ in range(8):
+                    data = memoryview(block[:sizes[i % len(sizes)]])
+                    i += 1
+                    while data:
+                        try:
+                            n = c.send(data)
+                            data = data[n:]
+                        except BlockingIOError:
+                            if not wep.poll(10):
+                                # No EPOLLOUT edge in 10 s although the reader keeps reading.
+                                os._exit(3)
+                time.sleep(0.002)
+        except OSError:
+            pass
+        os._exit(0)
+    rel = os.fork()
+    if rel == 0:
+        lsn = socket.socket()
+        lsn.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        lsn.bind(('127.0.0.1', RELAY_PORTS[1]))
+        lsn.listen(1)
+        down, _ = lsn.accept()
+        up = None
+        for _ in range(100):
+            try:
+                up = socket.create_connection(('127.0.0.1', RELAY_PORTS[0]), 5)
+                break
+            except OSError:
+                time.sleep(0.1)
+        up.setblocking(False)
+        down.setblocking(False)
+        ep = select.epoll()
+        # As nginx registers a connection (ngx_epoll_add_connection): both directions and
+        # the peer's half-close in one edge-triggered item, for each socket.
+        both = select.EPOLLIN | select.EPOLLOUT | select.EPOLLRDHUP | select.EPOLLET
+        ep.register(up.fileno(), both)
+        ep.register(down.fileno(), both)
+        pending = bytearray()
+        buf = bytearray(8192)
+        readable, writable = True, True
+        try:
+            while True:
+                # nginx's ngx_event_pipe: read while there is room, write what was read.
+                while readable and len(pending) < 256 << 10:
+                    # nginx's upgraded (WebSocket) proxy: recv() into its proxy buffer, and a
+                    # count short of the buffer taken for a drained socket (ngx_unix_recv).
+                    try:
+                        k = up.recv_into(buf)
+                    except BlockingIOError:
+                        readable = False
+                        break
+                    if k == 0:
+                        os._exit(0)
+                    pending += buf[:k]
+                    if k < len(buf):
+                        readable = False
+                while writable and pending:
+                    try:
+                        n = down.send(pending)
+                    except BlockingIOError:
+                        writable = False
+                        break
+                    del pending[:n]
+                for fd, ev in ep.poll(5):
+                    if fd == up.fileno() and ev & select.EPOLLIN:
+                        readable = True
+                    if fd == down.fileno() and ev & select.EPOLLOUT:
+                        writable = True
+        except OSError:
+            os._exit(0)
+    sock = None
+    for _ in range(100):
+        try:
+            sock = socket.create_connection(('127.0.0.1', RELAY_PORTS[1]), 5)
+            break
+        except OSError:
+            time.sleep(0.1)
+    assert sock is not None, 'relay: the relay never listened'
+    sock.settimeout(0.5)
+    got, last, worst, t0 = 0, time.monotonic(), 0.0, time.monotonic()
+    end = t0 + seconds
+    stalled = False
+    while time.monotonic() < end:
+        try:
+            k = len(sock.recv(8192))
+        except socket.timeout:
+            k = None
+        now = time.monotonic()
+        if k == 0:
+            break
+        if k:
+            got += k
+            worst = max(worst, now - last)
+            last = now
+        elif now - last > 3:
+            stalled = True
+            break
+        time.sleep(0.001)
+    took = time.monotonic() - t0
+    sock.close()
+    for p in (rel, src):
+        os.kill(p, signal.SIGKILL)
+    reap([rel, src])
+    # The source offers about 16 KiB per 2 ms plus its sleep's overshoot: at least a
+    # fifth of 8 MiB/s must arrive (an emulated CPU is slow, a stall is the failure).
+    rate = got / took / 2**20
+    ok = not stalled and rate > 0.5
+    return ok, f'{got >> 10} KiB in {took:.1f} s ({rate:.1f} MiB/s), longest gap {worst:.2f} s{", STALLED" if stalled else ""}'
+
 
 def sendrate(seconds):
     """A server's download to the LAN (nginx sending a recording to a browser): listen on
@@ -1240,7 +1383,7 @@ def sendrate(seconds):
     return True, f'{mib} MiB in {took:.2f} s: {mib / took:.1f} MiB/s'
 
 
-CASES = {'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

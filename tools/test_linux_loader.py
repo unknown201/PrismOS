@@ -50,12 +50,13 @@ STRESS_CASES = [
     ('loopsend', 20, {}),
     # nginx's thread-pool completions: a write to an already readable eventfd under EPOLLET.
     ('notify', 10, {}),
+    ('relay', 20, {}),
     # A server's download to the host (nginx sending a recording): MiB/s, a figure.
     ('sendrate', 30, {}),
     ('steal', 12, {}),
     ('futexstorm', 20, {}),
 ]
-LOCALHOST_CASES = {'loopsend', 'sendrate'}
+LOCALHOST_CASES = {'loopsend', 'sendrate', 'relay'}
 # Known failures: reported with their figures, not fatal to the sequence (they hid every case
 # after them). `timers` after `framepipe` leaves linuxd's deadlines late past 200 ms: the S2
 # weakness (docs/proposals/2026-11-13-linuxd-waiting-core.md), queued behind the I/O work.

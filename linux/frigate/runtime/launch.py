@@ -370,7 +370,33 @@ def run_go2rtc_config():
     if result.returncode != 0:
         log(f'go2rtc configuration failed ({result.returncode}); go2rtc runs with an empty config')
         with open(GO2RTC_CONFIG, 'w', encoding='utf-8') as target:
-            target.write('api:\n  origin: "*"\nlog:\n  format: text\n')
+            target.write('api:\n  listen: "127.0.0.1:1984"\n  origin: "*"\nlog:\n  format: text\n')
+        return
+    bind_go2rtc_api()
+
+
+def bind_go2rtc_api():
+    """go2rtc's API on this workload's localhost only, unless config.yml's go2rtc section
+    says where. In Docker port 1984 stays inside the container unless published; a PrismOS
+    workload has its own LAN address, and go2rtc listens on every address by default:
+    its API, with no login, answered the LAN with the cameras' URLs and passwords
+    (/api/config, /api/streams). Frigate reaches it through nginx (/live/..., /api/go2rtc/...),
+    which is where Frigate's authentication applies."""
+    try:
+        from ruamel.yaml import YAML
+        yaml = YAML()
+        with open(GO2RTC_CONFIG, encoding='utf-8') as source:
+            config = yaml.load(source) or {}
+        api = config.get('api')
+        if api is None:
+            api = config['api'] = {}
+        if api.get('listen') is None:
+            api['listen'] = '127.0.0.1:1984'
+            with open(GO2RTC_CONFIG, 'w', encoding='utf-8') as target:
+                yaml.dump(config, target)
+        log(f"go2rtc's API listens on {api['listen']}")
+    except Exception as error:  # go2rtc then listens as upstream's default (every address)
+        log(f"go2rtc's API could not be kept to localhost: {error!r}")
 
 
 RECORDER_CONF = os.path.join(CONFIG_DIR, 'prism-recorder.conf')

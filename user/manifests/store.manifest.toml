@@ -1,4 +1,4 @@
 [program]
 name = "store"
 kind = "command"
-services = ["store", "fabric"]
+services = ["store", "fabric", "net"]

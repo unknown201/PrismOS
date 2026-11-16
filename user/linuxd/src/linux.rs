@@ -170,6 +170,8 @@ pub const SYS_RT_SIGRETURN: u64 = 15;
 pub const SYS_IOCTL: u64 = 16;
 pub const SYS_PREAD64: u64 = 17;
 pub const SYS_PWRITE64: u64 = 18;
+pub const SYS_PREADV: u64 = 295;
+pub const SYS_PWRITEV: u64 = 296;
 pub const SYS_READV: u64 = 19;
 pub const SYS_WRITEV: u64 = 20;
 pub const SYS_ACCESS: u64 = 21;
@@ -365,6 +367,8 @@ pub fn name(n: u64) -> &'static str {
         SYS_IOCTL => "ioctl",
         SYS_PREAD64 => "pread64",
         SYS_PWRITE64 => "pwrite64",
+        SYS_PREADV => "preadv",
+        SYS_PWRITEV => "pwritev",
         SYS_READV => "readv",
         SYS_WRITEV => "writev",
         SYS_ACCESS => "access",

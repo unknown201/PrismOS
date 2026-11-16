@@ -228,6 +228,10 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         },
         SYS_PREAD64 => ret(pread(t, a[0], a[1], a[2], Some(a[3]))),
         SYS_PWRITE64 => ret(pwrite(t, a[0], a[1], a[2], Some(a[3]))),
+        // nginx writes its proxy cache with pwritev (/tmp/nginx_cache): ENOSYS failed every
+        // cached answer, Frigate's /api/logs among them (200 with no body).
+        SYS_PWRITEV => ret(gather(t, a[1], a[2]).and_then(|data| node_write(t, a[0], &data, Some(a[3])))),
+        SYS_PREADV => ret(preadv(t, a[0], a[1], a[2], a[3])),
         SYS_OPEN => ret(openat(t, AT_FDCWD as u64, a[0], a[1] as u32, a[2] as u32)),
         SYS_CREAT => ret(openat(t, AT_FDCWD as u64, a[0], O_WRONLY | O_CREAT | O_TRUNC, a[1] as u32)),
         SYS_OPENAT => ret(openat(t, a[0], a[1], a[2] as u32, a[3] as u32)),
@@ -1197,6 +1201,22 @@ fn gather(t: &mut Task, iov: u64, n: u64) -> Result<Vec<u8>, i64> {
         data.extend_from_slice(t.mm.slice(base, len)?);
     }
     Ok(data)
+}
+
+/// preadv(2): the vectors filled in turn from `at`, as preads; a short one ends it.
+fn preadv(t: &mut Task, fd: u64, iov: u64, n: u64, at: u64) -> R {
+    let mut done = 0u64;
+    for (base, len) in iovecs(t, iov, n)? {
+        if len == 0 {
+            continue;
+        }
+        let k = pread(t, fd, base, len, Some(at + done))? as u64;
+        done += k;
+        if k < len {
+            break;
+        }
+    }
+    Ok(done as i64)
 }
 
 fn pwrite(t: &mut Task, fd: u64, buf: u64, len: u64, at: Option<u64>) -> R {
