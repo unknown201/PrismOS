@@ -971,7 +971,7 @@ fn make_local(st: &mut State, name: &str) -> Result<String, String> {
     audit_line(st, "cluster", "system", &alloc::format!("local certificate for {name}{}", if made { " (a new cluster CA)" } else { "" }));
     Ok(alloc::format!(
         "the interface's certificate for {name} and *.{name} is the local CA's{}: devices trust it once by installing https://{}/ca.crt\n",
-        if made { " (a new CA)" } else { "" }, prism_web::login::signin(name)
+        if made { " (a new CA)" } else { "" }, prism_web::login::admin(name)
     ))
 }
 
