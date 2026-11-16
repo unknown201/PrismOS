@@ -420,6 +420,7 @@ impl AddressSpace {
 
     /// `translate`, filling an untouched anonymous page first (a futex word the kernel
     /// reads before the program ever touched it).
+    #[allow(dead_code)] // for futex.rs, once its own changes are in
     pub fn translate_fill(&mut self, vaddr: u64) -> Option<u64> {
         if let Some(p) = self.translate(vaddr) {
             return Some(p);
