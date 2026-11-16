@@ -185,6 +185,33 @@ Frigate is probably a few hundredths of a core (FFmpeg processes are started per
 segment, each faulting its libraries in), larger at start-up. linuxd's existing per-site
 counters (`populate`, `cow`, `fork` in its 30 s summary) give the before figure.
 
+### 4.1 Step 0 result (2026-11-16, QEMU)
+
+`MemScan` (branch `anon-mem-measure`, linuxd built with `PRISM_MEMSCAN=1`) on the Frigate
+serve check in QEMU (`test_linux_loader --serve --only frigate-serve-check`: the full
+service with no cameras, so no detector or per-camera processes), 5 minutes after start,
+12 processes:
+
+| Bucket | Held | Written (dirty) | Read only |
+| --- | --- | --- | --- |
+| Fresh private memory | 222.5 MiB | 131.4 MiB | 13.0 MiB |
+| Copy-on-write copies | 201.3 MiB | 46.6 MiB | 13.4 MiB |
+| Still shared copy-on-write | 825.7 MiB | (not a saving) | 188.5 MiB read |
+
+**4 KiB would save about 246 MiB of 424 MiB private memory (58%).** Copies after fork are
+the largest part: Frigate's main Python process (pid 116) holds 87.8 MiB of copies and
+wrote 25.7; its four forked Python children hold 21.7 to 32.0 MiB of copies each and
+wrote 16 to 20% of them (all five: 151.7 MiB saved of 195.7 held). go2rtc holds 18.8 MiB
+of fresh memory and wrote 2.0 (16.8 saved). The check's own launcher process (fresh 96.8,
+dirty 81.9) and FFmpeg (21.8 / 17.7) gain little. With cameras (VM 136: about 15 forked Python processes
+and FFmpeg per camera) the copy part should scale with the number of forked processes,
+so the 0.3 to 0.6 GiB estimate above for copies after fork looks right. A scan of all 12
+processes took 141 ms of linuxd's event thread.
+
+Caveat: the dirty bit counts a page written by linuxd through the mirror as well (it is
+what Linux would have allocated too); an `mprotect` after a copy relabels the VMA, moving
+its pages from "copies" to "fresh" (the total is unchanged).
+
 ## 5. Risks
 
 1. **Kernel fault path complexity.** Two CPUs faulting the same page, a fault racing
