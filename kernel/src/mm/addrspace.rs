@@ -13,7 +13,7 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-use super::anon::AnonMem;
+use super::anon::{AnonMem, AnonRef};
 use super::frame;
 use super::paging::{phys_offset, phys_to_virt};
 use crate::obj::FrameObj;
@@ -37,10 +37,20 @@ unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
 /// What a mapping record maps: pages of a frame object (mapped eagerly), or a range of
 /// an anonymous memory object with the rights it is mapped with (page-table entries
 /// filled on first touch, `fill`).
-#[derive(Clone)]
 pub enum Backing {
     Frame(Arc<FrameObj>),
-    Anon(Arc<AnonMem>, Rights),
+    Anon(AnonRef),
+}
+
+impl Backing {
+    /// The backing of a piece of this record from object page `offset` (an unmap's
+    /// remains): an anonymous piece registers its own range.
+    fn piece(&self, offset: u64, pages: u64) -> Backing {
+        match self {
+            Backing::Frame(f) => Backing::Frame(f.clone()),
+            Backing::Anon(r) => Backing::Anon(AnonRef::new(&r.obj, offset, pages, r.rights)),
+        }
+    }
 }
 
 #[allow(dead_code)] // `backing` keeps the mapping's memory alive; read by unmap bookkeeping later
@@ -360,7 +370,7 @@ impl AddressSpace {
                 return Err(MapError::AlreadyMapped);
             }
         }
-        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(obj.clone(), rights) });
+        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, offset, count, rights)) });
         Ok(())
     }
 
@@ -377,11 +387,11 @@ impl AddressSpace {
         if m.end() <= va {
             return Fill::NotAnon;
         }
-        let Backing::Anon(obj, rights) = &m.backing else { return Fill::NotAnon };
-        if (write && !rights.contains(Rights::WRITE)) || (exec && !rights.contains(Rights::EXEC)) {
+        let Backing::Anon(r) = &m.backing else { return Fill::NotAnon };
+        if (write && !r.rights.contains(Rights::WRITE)) || (exec && !r.rights.contains(Rights::EXEC)) {
             return Fill::Denied;
         }
-        let (obj, rights, index) = (obj.clone(), *rights, m.offset + (va - m.vaddr) / 4096);
+        let (obj, rights, index) = (r.obj.clone(), r.rights, m.offset + (va - m.vaddr) / 4096);
         let mut table = self.table();
         let page = Page::<Size4KiB>::containing_address(VirtAddr::new(va));
         if table.translate_page(page).is_ok() {
@@ -460,7 +470,7 @@ impl AddressSpace {
             let m = self.mappings.remove(&k).expect("a record just seen");
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
-                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.clone() });
+                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.piece(span.offset, span.pages) });
             }
             gone.push(m);
         }

@@ -118,6 +118,18 @@ pub fn anon_create(pool: CapSlot, pages: u64) -> Result<CapSlot> {
     check(syscall2(Syscall::AnonCreate, pool as u64, pages)).map(|v| v as CapSlot)
 }
 
+/// Free `count` pages of `anon` from page `first` (none of them may be mapped any more:
+/// `Busy` until the unmaps' shootdowns, `flush`, have run). Returns the pages freed.
+pub fn anon_decommit(anon: CapSlot, first: u64, count: u64) -> Result<u64> {
+    check(syscall3(Syscall::AnonDecommit, anon as u64, first, count))
+}
+
+/// Copy the pages `src` holds in [first, first + count) into `dst` (count <= 4096).
+/// Returns the pages copied.
+pub fn anon_copy(dst: CapSlot, src: CapSlot, first: u64, count: u64) -> Result<u64> {
+    check(syscall4(Syscall::AnonCopy, dst as u64, src as u64, first, count))
+}
+
 /// (pages present in `anon`, pages it spans, pages filled by kernel faults since boot,
 /// pages all objects hold now).
 pub fn anon_stats(anon: CapSlot) -> Result<(u64, u64, u64, u64)> {

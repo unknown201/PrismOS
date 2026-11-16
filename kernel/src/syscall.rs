@@ -318,6 +318,17 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 .insert(0, Capability::new(Object::Anon(obj), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
             ok(slot as u64)
         }
+        Syscall::AnonDecommit => {
+            let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::WRITE)?;
+            ok(obj.decommit(b, c)?)
+        }
+        Syscall::AnonCopy => {
+            let (dst, src) = {
+                let caps = proc_.caps.lock();
+                (caps.anon(a as u32, Rights::WRITE)?.0, caps.anon(b as u32, Rights::READ)?.0)
+            };
+            ok(dst.copy_from(&src, c, d)?)
+        }
         Syscall::AnonStats => {
             let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::empty())?;
             f.rdx = obj.pages;

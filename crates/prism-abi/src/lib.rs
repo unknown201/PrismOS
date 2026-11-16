@@ -170,6 +170,14 @@ pub enum Syscall {
     /// (anon) -> pages present; rdx = pages the object spans, rsi = pages filled by
     /// kernel faults since boot (all objects), r8 = pages all objects hold now.
     AnonStats = 88,
+    /// (anon, first page, pages) -> pages freed: they read zero when touched again.
+    /// `Busy` while any mapping record covers one of them (an unmapped one counts until
+    /// its TLB shootdown has run: `MemFlush`).
+    AnonDecommit = 89,
+    /// (dst anon, src anon, first page, pages <= 4096) -> pages copied: the pages `src`
+    /// holds in the range become copies in `dst` (charged to `dst`'s pool) where `dst`
+    /// holds none.
+    AnonCopy = 90,
 
     // IPC
     /// () -> Endpoint cap
@@ -263,6 +271,8 @@ impl Syscall {
             86 => MemScan,
             87 => AnonCreate,
             88 => AnonStats,
+            89 => AnonDecommit,
+            90 => AnonCopy,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

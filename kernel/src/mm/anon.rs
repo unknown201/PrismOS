@@ -4,10 +4,16 @@
 //! into the kernel, which fills it here (`AddressSpace::fill`) without leaving the
 //! faulting CPU. Each present page is charged to the object's pool and has a share count
 //! (`counts`); copy-on-write sharing of pages between objects is step 2.
+//!
+//! Every mapping record of an object registers the pages it covers (`AnonRef`), until it
+//! is dropped: after its unmap's TLB shootdown. `decommit` frees only pages no record
+//! covers, so a page is never freed while some CPU may still reach it.
 
 use alloc::sync::Arc;
+use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU64, Ordering};
 
+use prism_abi::{Error, Rights};
 use spin::Once;
 use x86_64::PhysAddr;
 
@@ -26,6 +32,9 @@ static COUNTS: Once<ShareCounts> = Once::new();
 pub static FILLS: AtomicU64 = AtomicU64::new(0);
 pub static LIVE_PAGES: AtomicU64 = AtomicU64::new(0);
 
+/// Pages `AnonCopy` copies at most per call (the copy runs with interrupts off).
+pub const COPY_MAX: u64 = 4096;
+
 /// After the heap is up: one count per frame of RAM.
 pub fn init() {
     COUNTS.call_once(|| ShareCounts::new(frame::frame_limit()));
@@ -35,13 +44,52 @@ pub fn counts() -> &'static ShareCounts {
     COUNTS.get().expect("anon::init ran")
 }
 
+fn entry_phys(e: u32) -> PhysAddr {
+    PhysAddr::new(((e & !PRESENT) as u64) << 12)
+}
+
+struct Inner {
+    tree: PageTree,
+    /// (registration, first page, pages) of every mapping record alive.
+    regs: Vec<(u64, u64, u64)>,
+    next_reg: u64,
+}
+
 pub struct AnonMem {
     #[allow(dead_code)] // diagnostics
     pub id: u64,
     /// Pages the object spans (indexes 0..pages).
     pub pages: u64,
     pool: Arc<MemoryPool>,
-    tree: crate::cpu::Lock<PageTree>,
+    inner: crate::cpu::Lock<Inner>,
+}
+
+/// A mapping record's hold on a range of an object: registered while it lives.
+pub struct AnonRef {
+    pub obj: Arc<AnonMem>,
+    pub rights: Rights,
+    reg: u64,
+}
+
+impl AnonRef {
+    /// Register `count` pages of `obj` from `first` for a new record.
+    pub fn new(obj: &Arc<AnonMem>, first: u64, count: u64, rights: Rights) -> AnonRef {
+        let mut inner = obj.inner.lock();
+        let reg = inner.next_reg;
+        inner.next_reg += 1;
+        inner.regs.push((reg, first, count));
+        drop(inner);
+        AnonRef { obj: obj.clone(), rights, reg }
+    }
+}
+
+impl Drop for AnonRef {
+    fn drop(&mut self) {
+        let mut inner = self.obj.inner.lock();
+        if let Some(i) = inner.regs.iter().position(|r| r.0 == self.reg) {
+            inner.regs.swap_remove(i);
+        }
+    }
 }
 
 impl AnonMem {
@@ -49,26 +97,22 @@ impl AnonMem {
         if pages == 0 || pages > MAX_PAGES {
             return None;
         }
-        Some(Arc::new(AnonMem { id: crate::obj::peek_next_id(), pages, pool, tree: crate::cpu::Lock::new(PageTree::new()) }))
+        Some(Arc::new(AnonMem {
+            id: crate::obj::peek_next_id(),
+            pages,
+            pool,
+            inner: crate::cpu::Lock::new(Inner { tree: PageTree::new(), regs: Vec::new(), next_reg: 1 }),
+        }))
     }
 
     /// Pages present now.
     pub fn present(&self) -> u64 {
-        self.tree.lock().present()
+        self.inner.lock().tree.present()
     }
 
-    /// The frame holding page `index`, filled with a zeroed frame charged to the pool
-    /// when it has none. Two CPUs asking for the same page get the same frame (the
-    /// tree's lock). None: out of range, or no memory (pool or frames).
-    pub fn page(&self, index: u64) -> Option<PhysAddr> {
-        if index >= self.pages {
-            return None;
-        }
-        let mut tree = self.tree.lock();
-        let e = tree.get(index);
-        if e != 0 {
-            return Some(PhysAddr::new(((e & !PRESENT) as u64) << 12));
-        }
+    /// A zeroed frame (or a copy of `from`) charged to the pool and counted, for a page
+    /// this object is about to hold. None: no memory.
+    fn new_frame(&self, from: Option<PhysAddr>) -> Option<(PhysAddr, u32)> {
         if !self.pool.charge(1) {
             return None;
         }
@@ -83,16 +127,103 @@ impl AnonMem {
             self.pool.refund(1);
             return None;
         }
-        // User-visible memory never leaks earlier contents.
-        // SAFETY: a frame just allocated, reached through the physical window.
-        unsafe { core::ptr::write_bytes(phys_to_virt(phys).as_mut_ptr::<u8>(), 0, 4096) };
+        let dst = phys_to_virt(phys).as_mut_ptr::<u8>();
+        // SAFETY: a frame just allocated, reached through the physical window; `from` is
+        // a page another object holds under its lock (`copy_from`).
+        unsafe {
+            match from {
+                // User-visible memory never leaks earlier contents.
+                None => core::ptr::write_bytes(dst, 0, 4096),
+                Some(src) => core::ptr::copy_nonoverlapping(phys_to_virt(src).as_ptr::<u8>(), dst, 4096),
+            }
+        }
         if counts().inc(pfn as usize).is_err() {
             crate::kprintln!("anon: frame {:#x} already counted when fresh", phys.as_u64());
         }
-        tree.set(index, pfn as u32 | PRESENT);
-        FILLS.fetch_add(1, Ordering::Relaxed);
         LIVE_PAGES.fetch_add(1, Ordering::Relaxed);
+        Some((phys, pfn as u32 | PRESENT))
+    }
+
+    /// One holder fewer for the page in entry `e`: freed with its last.
+    fn release(e: u32) {
+        let phys = entry_phys(e);
+        match counts().dec((phys.as_u64() >> 12) as usize) {
+            Ok(0) => frame::free_frames(phys, 1),
+            Ok(_) => {}
+            Err(err) => crate::kprintln!("anon: frame {:#x}: share count {err:?}", phys.as_u64()),
+        }
+        LIVE_PAGES.fetch_sub(1, Ordering::Relaxed);
+    }
+
+    /// The frame holding page `index`, filled with a zeroed frame charged to the pool
+    /// when it has none. Two CPUs asking for the same page get the same frame (the
+    /// object's lock). None: out of range, or no memory (pool or frames).
+    pub fn page(&self, index: u64) -> Option<PhysAddr> {
+        if index >= self.pages {
+            return None;
+        }
+        let mut inner = self.inner.lock();
+        let e = inner.tree.get(index);
+        if e != 0 {
+            return Some(entry_phys(e));
+        }
+        let (phys, e) = self.new_frame(None)?;
+        inner.tree.set(index, e);
+        FILLS.fetch_add(1, Ordering::Relaxed);
         Some(phys)
+    }
+
+    /// Free the pages of [first, first + count) (`MADV_DONTNEED`, `munmap`): they read
+    /// zero when touched again. Busy while any mapping record covers one of them (an
+    /// unmapped record counts until its shootdown has run). Returns the pages freed.
+    pub fn decommit(&self, first: u64, count: u64) -> Result<u64, Error> {
+        let end = first.checked_add(count).filter(|&e| e <= self.pages && count > 0).ok_or(Error::InvalidArgument)?;
+        let mut inner = self.inner.lock();
+        if inner.regs.iter().any(|&(_, f, n)| f < end && first < f + n) {
+            return Err(Error::Busy);
+        }
+        let mut freed = 0u64;
+        // Only present pages cost a lookup each; a sparse range is walked page by page,
+        // which a caller keeps short (linuxd decommits what it unmapped).
+        for index in first..end {
+            let e = inner.tree.take(index);
+            if e != 0 {
+                Self::release(e);
+                freed += 1;
+            }
+            if index % 1024 == 1023 {
+                crate::cpu::flush_check();
+            }
+        }
+        drop(inner);
+        self.pool.refund(freed as usize);
+        Ok(freed)
+    }
+
+    /// Copy the present pages of [first, first + count) of `src` into this object (a
+    /// fork's eager copy, until copy-on-write in step 2), charged to this object's pool.
+    /// Pages this object holds already are left alone. Returns the pages copied.
+    pub fn copy_from(self: &Arc<Self>, src: &Arc<AnonMem>, first: u64, count: u64) -> Result<u64, Error> {
+        if Arc::ptr_eq(self, src) || count > COPY_MAX {
+            return Err(Error::InvalidArgument);
+        }
+        let end = first.checked_add(count).filter(|&e| e <= self.pages.min(src.pages)).ok_or(Error::InvalidArgument)?;
+        // Two objects' locks, always in the same order.
+        let (a, b) = if self.id < src.id { (self, src) } else { (src, self) };
+        let mut ga = a.inner.lock();
+        let mut gb = b.inner.lock();
+        let (from, to) = if Arc::ptr_eq(a, src) { (&mut *ga, &mut *gb) } else { (&mut *gb, &mut *ga) };
+        let mut copied = 0u64;
+        for index in first..end {
+            let e = from.tree.get(index);
+            if e == 0 || to.tree.get(index) != 0 {
+                continue;
+            }
+            let Some((_, ne)) = self.new_frame(Some(entry_phys(e))) else { return Err(Error::OutOfMemory) };
+            to.tree.set(index, ne);
+            copied += 1;
+        }
+        Ok(copied)
     }
 }
 
@@ -101,16 +232,10 @@ impl Drop for AnonMem {
         // No mapping record holds the object any more, and every record that did was
         // dropped after its unmap's shootdown: no CPU reaches these pages.
         let mut freed = 0u64;
-        self.tree.lock().drain(|_, e| {
-            let pfn = (e & !PRESENT) as u64;
-            match counts().dec(pfn as usize) {
-                Ok(0) => frame::free_frames(PhysAddr::new(pfn << 12), 1),
-                Ok(_) => {}
-                Err(err) => crate::kprintln!("anon: frame {:#x}: share count {err:?}", pfn << 12),
-            }
+        self.inner.lock().tree.drain(|_, e| {
+            Self::release(e);
             freed += 1;
         });
-        LIVE_PAGES.fetch_sub(freed, Ordering::Relaxed);
         self.pool.refund(freed as usize);
     }
 }

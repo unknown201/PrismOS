@@ -165,6 +165,25 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     if present != ANON_PAGES || pool_used != ANON_PAGES {
         return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} each)"));
     }
+    // Pages a record still maps are not decommitted.
+    if mem::anon_decommit(obj, 0, 16) != Err(prism_abi::Error::Busy) {
+        return Err(format!("decommit of mapped pages was not refused"));
+    }
+    // A copy into a second object (a fork's eager copy) holds the same bytes in frames
+    // of its own, charged to its pool.
+    let obj2 = mem::anon_create(pool, ANON_PAGES).map_err(|x| e("create 2", x))?;
+    let copied = mem::anon_copy(obj2, obj, 0, ANON_PAGES).map_err(|x| e("copy", x))?;
+    let d = mem::reserve_va(ANON_PAGES);
+    mem::map_into(0, obj2, d, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map d", x))?;
+    let (v9, d9) = unsafe { (*((d + 9 * 4096) as *const u64), *((a + 9 * 4096) as *const u64)) };
+    let (pd, _) = mem::query(0, d + 9 * 4096).map_err(|x| e("query d", x))?;
+    let (pa9, _) = mem::query(0, a + 9 * 4096).map_err(|x| e("query a", x))?;
+    let used2 = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * ANON_PAGES {
+        return Err(format!("copy: {copied} pages, page 9 {v9} vs {d9}, frames {pd:#x} vs {pa9:#x}, {used2} charged"));
+    }
+    mem::unmap_from(0, d, ANON_PAGES).map_err(|x| e("unmap d", x))?;
+    cap::delete(obj2).map_err(|x| e("delete 2", x))?;
     // A read-only mapping of untouched pages reads zeros (and fills them).
     let c = a + ANON_PAGES * 4096;
     mem::map_into(0, obj, c, Rights::READ, ANON_PAGES, 2).map_err(|x| e("map c", x))?;
@@ -190,6 +209,15 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     mem::unmap_from(0, b, 16).map_err(|x| e("unmap b head", x))?;
     mem::unmap_from(0, b + 32 * 4096, ANON_PAGES - 32).map_err(|x| e("unmap b tail", x))?;
     mem::unmap_from(0, a, ANON_PAGES).map_err(|x| e("unmap a", x))?;
+    // Nothing maps the object now: its pages go, and read zero when mapped again.
+    let freed = mem::anon_decommit(obj, 0, ANON_PAGES + 64).map_err(|x| e("decommit", x))?;
+    let pool_freed = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
+    mem::map_into(0, obj, a, Rights::RW, 0, ANON_PAGES).map_err(|x| e("map a after decommit", x))?;
+    let zero = unsafe { *((a + 7 * 4096) as *const u64) };
+    mem::unmap_from(0, a, ANON_PAGES).map_err(|x| e("unmap a", x))?;
+    if freed != ANON_PAGES + 1 || pool_freed != pool_before || zero != 0 {
+        return Err(format!("decommit: {freed} freed (want {}), pool {pool_freed} of {pool_before}, page 7 then read {zero}", ANON_PAGES + 1));
+    }
     cap::delete(obj).map_err(|x| e("delete", x))?;
     let pool_after = mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
     if pool_after != pool_before {
