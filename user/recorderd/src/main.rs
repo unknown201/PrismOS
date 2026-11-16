@@ -108,7 +108,17 @@ fn share_tree(spool: &ShareSpool) -> Result<u64, String> {
 fn share_put(spool: &ShareSpool, name: &str, bytes: &[u8]) -> Result<(), String> {
     let tree = share_tree(spool)?;
     let part = format!("{}/{name}.part", spool.dir);
-    let r = share_call(ipc::Message::new(share::OPEN).word(tree as u64).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(part.as_bytes()))?;
+    let open = || share_call(ipc::Message::new(share::OPEN).word(tree as u64).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(part.as_bytes()));
+    let r = match open() {
+        Ok(r) => r,
+        // The spool folder went: Frigate removes empty folders under its recordings
+        // (VM 136, 2026-11-16: every segment failed with ENOENT until a restart). Made again.
+        Err(e) if e.ends_with("errno 2") => {
+            let _ = share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(spool.dir.as_bytes()));
+            open()?
+        }
+        Err(e) => return Err(e),
+    };
     let handle = r.word(0);
     const CHUNK: usize = 1 << 20;
     let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
