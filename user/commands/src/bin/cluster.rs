@@ -1,7 +1,8 @@
 //! `cluster`: the cluster's name and certificate (setup proposal, step S2).
 //!
 //!   cluster                where things stand: the name, which certificate, an open setup
-//!   cluster setup          (at a console) a one-time code for the setup page, and its address
+//!   cluster setup          (at a console) a one-time code for the setup page, and its address;
+//!                          on a set-up cluster with a local CA, a code for the CA download page
 //!   cluster name <name>    the name browsers and passkeys use (a DNS name, not an address)
 //!   cluster local          the interface's certificate from the cluster's own CA
 //!   cluster slots          the passkeys that unlock locked nodes (key slots, S4)
@@ -37,39 +38,39 @@ fn admin_host(name: &str) -> String {
     }
 }
 
-/// The cluster's name and whether it has a certificate of its own, from authd's status.
-fn named_with_certificate() -> Option<String> {
-    let r = ipc::Message::new(auth::CLUSTER).bytes(b"status").call(slots::AUTH).ok()?;
-    let t = text(&r);
-    let name = t.lines().find_map(|l| l.strip_prefix("name: "))?.trim();
-    let cert = t.lines().find_map(|l| l.strip_prefix("certificate: "))?;
-    (!name.starts_with('(') && !cert.starts_with("the build's")).then(|| String::from(name))
+/// The sign-in host for a cluster name (as `prism_web::login::signin`).
+fn signin_host(name: &str) -> String {
+    if name.ends_with(".local") { String::from(name) } else { alloc::format!("auth.{name}") }
 }
 
 fn main(_arg: u64) {
     let con = Console::new();
     let args = prism_commands::args().trim();
     let line = if args.is_empty() { "status" } else { args };
-    // The gate serves the setup page on the LAN only until the cluster has a certificate for
-    // its name; after that a code would open nothing.
-    if line == "setup"
-        && let Some(name) = named_with_certificate()
-    {
-        let admin = admin_host(&name);
-        cprint!(&con, "the cluster is already set up as {name} with its certificate, so the gate no longer serves a setup page\r\n");
-        cprint!(&con, "open https://{admin}/ (with {admin} pointing at the gate's address{})\r\n",
-            prism_commands::workload_ip("gate").map(|a| alloc::format!(", {a}")).unwrap_or_default());
-        cprint!(&con, "change it here with `cluster name <name>` or `cluster local`; `user invite <name>` enrolls a passkey\r\n");
-        return;
-    }
     match ipc::Message::new(auth::CLUSTER).bytes(line.as_bytes()).call(slots::AUTH) {
         Ok(r) if r.label() == 0 && line == "setup" => {
-            let code = text(&r);
-            // webd is on the internal network (gateway proposal G1); the gate serves the
-            // setup page on the LAN.
-            let addr = prism_commands::workload_ip("gate").unwrap_or_else(|| String::from("<the gate's address>"));
-            cprint!(&con, "setup code: {}   (ten minutes, five tries)\r\n", code.trim());
-            cprint!(&con, "open http://{addr}/setup on this network\r\n");
+            let t = text(&r);
+            let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).map(str::trim);
+            // webd is on the internal network (gateway proposal G1); the gate answers on the LAN.
+            let gate = prism_commands::workload_ip("gate");
+            let addr = gate.clone().unwrap_or_else(|| String::from("<the gate's address>"));
+            if let Some(name) = get("name ") {
+                // A named cluster with its certificate: the setup page is closed.
+                let (admin, signin) = (admin_host(name), signin_host(name));
+                cprint!(&con, "the cluster is already set up as {name} with its certificate, so there is no setup page\r\n");
+                if let Some(code) = get("trust ") {
+                    cprint!(&con, "trust code: {code}   (ten minutes, five tries)\r\n");
+                    cprint!(&con, "open http://{addr}/ on this network to download the cluster's CA certificate\r\n");
+                    if let Some(fp) = get("sha256 ") {
+                        cprint!(&con, "the CA's SHA-256 fingerprint (the page shows it too):\r\n  {fp}\r\n");
+                    }
+                }
+                cprint!(&con, "then open https://{admin}/ (with {admin} and {signin} pointing at {addr})\r\n");
+                cprint!(&con, "change it here with `cluster name <name>` or `cluster local`; `user invite <name>` enrolls a passkey\r\n");
+            } else {
+                cprint!(&con, "setup code: {}   (ten minutes, five tries)\r\n", t.trim());
+                cprint!(&con, "open http://{addr}/setup on this network\r\n");
+            }
         }
         Ok(r) => {
             for l in text(&r).lines() {

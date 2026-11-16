@@ -16,6 +16,7 @@ use prism_web::{
 
 mod signin;
 mod setup;
+mod trust;
 prism_rt::entry!(main);
 const LAN: CapSlot = slots::ARG1;
 const INTERNAL: CapSlot = slots::ARG7;
@@ -326,8 +327,17 @@ fn pump(c: &mut Conn, base: &str, routes: &[Route], key: &SigningKey, names: &[S
         match proxy::parse(&c.rx, false, false) {
             Err(e) => c.reply("400 Bad Request", e),
             Ok(Some((h, n))) => {
+                // Plain HTTP to a host that is not one of the cluster's (its LAN address): once
+                // the cluster has a certificate, the page that hands out its local CA with a
+                // console's trust code.
+                let plain_host = h.host().unwrap_or_default();
+                let registered = routes.iter().any(|r| r.hostname(base) == plain_host)
+                    || plain_host == prism_web::login::signin(base)
+                    || plain_host == prism_web::login::admin(base);
+                let trust = c.tls.is_none() && !names.is_empty() && !registered && trust::path(h.request().1);
                 if (c.tls.is_some() && h.host().ok().as_deref() == Some(prism_web::login::signin(base).as_str()))
-                    || (c.tls.is_none() && names.is_empty() && h.request().1.starts_with("/setup")) {
+                    || (c.tls.is_none() && names.is_empty() && h.request().1.starts_with("/setup"))
+                    || trust {
                     match h.body {
                         Body::Length(size) if size <= 16 * 1024 => {
                             if c.rx.len() < n + size as usize {
@@ -349,10 +359,20 @@ fn pump(c: &mut Conn, base: &str, routes: &[Route], key: &SigningKey, names: &[S
                         c.tx.extend(setup::handle(method, path, &c.rx[..size as usize]));
                         c.closing = true;
                     }
+                } else if trust {
+                    let (method, path) = h.request();
+                    let host = h.header("host").unwrap_or("");
+                    let origin = alloc::format!("http://{host}");
+                    if !private(c.source) || (method != "GET" && h.header("origin") != Some(origin.as_str())) {
+                        c.reply("403 Forbidden", "the CA page requires the LAN origin");
+                    } else if let Body::Length(size) = h.body {
+                        c.tx.extend(trust::handle(method, path, &c.rx[..size as usize], base));
+                        c.closing = true;
+                    }
                 } else if c.tls.is_none() {
                     // Only registered hostnames are eligible for a redirect.
-                    let host = h.host().unwrap_or_default();
-                    if routes.iter().any(|r| r.hostname(base) == host) || host == prism_web::login::signin(base) || host == prism_web::login::admin(base) {
+                    let host = plain_host;
+                    if registered {
                         let location = alloc::format!("Location: https://{host}{}\r\n", h.request().1);
                         c.tx.extend(http::response_with("308 Permanent Redirect", "text/plain", &location, b""));
                         c.closing = true;

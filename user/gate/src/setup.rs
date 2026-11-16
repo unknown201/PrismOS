@@ -18,7 +18,7 @@ fn auth_text(r: &ipc::Reply, at: usize) -> String {
     let n = r.bytes_at(at, &mut b);
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
-fn address() -> String {
+pub(super) fn address() -> String {
     ipc::Message::new(net::INFO).call(slots::ARG1).map(|r| super::ip(r.word(1) as u32)).unwrap_or_default()
 }
 pub fn handle(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
@@ -32,7 +32,7 @@ pub fn handle(method: &str, path: &str, body: &[u8]) -> Vec<u8> {
     }
     c.tx
 }
-fn cluster_call(cmd: &str) -> Result<String, String> {
+pub(super) fn cluster_call(cmd: &str) -> Result<String, String> {
     match ipc::Message::new(auth::CLUSTER).bytes(cmd.as_bytes()).call(AUTHD) {
         Ok(r) if r.label() == 0 => Ok(auth_text(&r, 0)),
         Ok(r) => Err(auth_text(&r, 0)),

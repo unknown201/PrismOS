@@ -176,6 +176,9 @@ struct State {
     cluster: Option<ClusterConfig>,
     /// A setup code a console handed out: (normalised code, until uptime ms, tries left).
     setup: Option<(String, u64, u32)>,
+    /// A trust code a console handed out on a named cluster with a local CA: it lets the
+    /// gate's LAN page hand out the CA certificate (same shape as `setup`).
+    trust: Option<(String, u64, u32)>,
     /// Sessions of other nodes: (badge, until ms, name and tags or None when refused).
     remote: Vec<(u64, u64, Option<Who>)>,
 }
@@ -201,6 +204,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     challenges: Vec::new(),
     cluster: None,
     setup: None,
+    trust: None,
     remote: Vec::new(),
 });
 
@@ -1013,23 +1017,68 @@ fn cluster_status(st: &State) -> String {
 /// A setup step from the setup page: the console's code must match (five wrong tries end
 /// the setup).
 fn check_setup(st: &mut State, c: &str) -> Result<(), String> {
+    let mut slot = st.setup.take();
+    let r = check_code(st, &mut slot, c, "setup");
+    st.setup = slot;
+    r
+}
+
+/// A console's code against `slot` (`what`: setup or trust): five wrong tries or ten
+/// minutes end it.
+fn check_code(st: &mut State, slot: &mut Option<(String, u64, u32)>, c: &str, what: &str) -> Result<(), String> {
     let now = sys::uptime_ms();
-    let Some((code, until, tries)) = st.setup.clone() else { return Err(String::from("no setup is open: run `cluster setup` at a console")) };
+    let Some((code, until, tries)) = slot.clone() else { return Err(alloc::format!("no {what} code is open: run `cluster setup` at a console")) };
     if now >= until {
-        st.setup = None;
-        return Err(String::from("the setup code expired: run `cluster setup` at a console again"));
+        *slot = None;
+        return Err(alloc::format!("the {what} code expired: run `cluster setup` at a console again"));
     }
     if norm_code(c) != code {
-        st.setup = if tries <= 1 { None } else { Some((code, until, tries - 1)) };
-        audit_line(st, "deny", "?", "setup: wrong code");
-        return Err(String::from("wrong setup code"));
+        *slot = if tries <= 1 { None } else { Some((code, until, tries - 1)) };
+        audit_line(st, "deny", "?", &alloc::format!("{what}: wrong code"));
+        return Err(alloc::format!("wrong {what} code"));
     }
     Ok(())
+}
+
+/// The SHA-256 fingerprint of the cluster's local CA certificate (hex, colon-separated as
+/// Windows and browsers show it), if there is one.
+fn ca_fingerprint() -> Option<String> {
+    use sha2::{Digest, Sha256};
+    let pem = prism_web::certs::read_record("cluster-ca")?;
+    let (_, der) = prism_web::certs::pem_blocks(&pem).into_iter().find(|(l, _)| l == "CERTIFICATE")?;
+    let d = Sha256::digest(&der);
+    let mut out = String::new();
+    for (i, b) in d.iter().enumerate() {
+        if i > 0 {
+            out.push(':');
+        }
+        out.push_str(&alloc::format!("{b:02X}"));
+    }
+    Some(out)
 }
 
 fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
     let machine_caller = auth::is_machine(caller);
+    // From the gate's LAN page on a named cluster: a console's trust code hands out the
+    // local CA (its fingerprint here; the gate serves the certificate record itself).
+    if let ["trust-ca", code] = w.as_slice() {
+        if !machine_caller && !sessions::gate(caller) {
+            return Err(String::from("not a setup service"));
+        }
+        let mut st = lock_state();
+        let mut slot = st.trust.take();
+        let r = check_code(&mut st, &mut slot, code, "trust");
+        st.trust = slot;
+        r?;
+        let c = load_cluster().unwrap_or_default();
+        if c.mode != "local" {
+            return Err(String::from("this cluster's certificate is not from its local CA, so browsers already trust it (or trust the CA you used)"));
+        }
+        let fp = ca_fingerprint().ok_or("the cluster has no local CA certificate")?;
+        audit_line(&mut st, "cluster", "lan", "local CA handed out with a trust code");
+        return Ok(alloc::format!("sha256 {fp}\n"));
+    }
     // From the setup page (webd), with a console's code.
     if let Some(step) = w.first().and_then(|s| s.strip_prefix("setup-")) {
         if !machine_caller && !sessions::gate(caller) {
@@ -1087,6 +1136,19 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
     match w.as_slice() {
         [] | ["status"] => Ok(cluster_status(&st)),
         // Physical access opens a setup: the code goes only to a console.
+        // A named cluster with its certificate has no setup page any more; with a local CA
+        // the console gets a trust code for the gate's LAN page instead (the CA download).
+        ["setup"] if machine_caller && st.cluster.as_ref().is_some_and(|c| !c.name.is_empty() && matches!(c.mode.as_str(), "own" | "local" | "acme")) => {
+            let c = st.cluster.clone().unwrap_or_default();
+            if c.mode != "local" {
+                return Ok(alloc::format!("public\nname {}\n", c.name));
+            }
+            let fp = ca_fingerprint().ok_or("the cluster has no local CA certificate: `cluster local` makes one")?;
+            let t = code(&mut st, 8);
+            st.trust = Some((norm_code(&t), sys::uptime_ms() + 600_000, 5));
+            audit_line(&mut st, "cluster", "console", "trust code opened");
+            Ok(alloc::format!("trust {t}\nsha256 {fp}\nname {}\n", c.name))
+        }
         ["setup"] if machine_caller => {
             let c = code(&mut st, 8);
             st.setup = Some((norm_code(&c), sys::uptime_ms() + 600_000, 5));
