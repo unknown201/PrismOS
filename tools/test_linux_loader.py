@@ -336,15 +336,20 @@ def main():
                          # of another principal (the shell's) may not signal or regroup a
                          # service's processes (EPERM; kill(-1) skips them), and the service
                          # still signals its own. `{target}` is the pid and group it printed.
-                         ('run signal-target', b'waiting'),
+                         ('run signal-target', b'signal-isolation: target pid '),
                          ('run signal-isolation attack {target}', b'signal-isolation: attack '),
                          ('#wait signal-target', b'signal-isolation: target '),
                          ('stop signal-target', b'signal-target: stopping'),
                          # Pinned to a node (`run <singleton> @node`, no workload): still its
                          # service principal, never the caller's (it was the caller's).
-                         ('run signal-target @{node}', b'waiting'),
+                         ('run signal-target @{node}', b'signal-isolation: target pid '),
                          ('run signal-isolation attack {target}', b'signal-isolation: attack '),
-                         ('#wait signal-target', b'signal-isolation: target ')]
+                         ('#wait signal-target', b'signal-isolation: target '),
+                         # Stopped while it waits with a child: procd ends the tree (the
+                         # kernel's ProcDestroy, not a Linux kill from the machine's principal).
+                         ('run signal-target', b'signal-isolation: target pid '),
+                         ('stop signal-target', b'signal-target killed'),
+                         ('run signal-isolation gone {tree}', b'signal-isolation: gone ')]
             elif options.stress:
                 serve_stream(STREAM_PORT)
                 # PRISM_TEST_STRESS=a,b: only these cases, in the suite's order (a sequence's
@@ -401,11 +406,14 @@ def main():
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
             share_lists = []
-            target = node = None
+            target = node = tree = None
             for command, expect in cases:
                 if '{target}' in command:
                     assert target, 'no signal target running'
                     command = command.replace('{target}', target)
+                if '{tree}' in command:
+                    assert tree, 'no signal target seen'
+                    command = command.replace('{tree}', tree)
                 if '{node}' in command:
                     assert node, 'no node name seen'
                     command = command.replace('{node}', node)
@@ -486,15 +494,23 @@ def main():
                 assert b'the task lock let two in' not in data, 'two handlers inside one task'
                 assert b'orphan cleanup failed' not in data, 'unlinked-file cleanup failed'
                 if command.startswith('run signal-target'):
-                    started = re.search(rb'procd: (\S+):\d+ signal-target started', data)
+                    # The rest of its line (one write, so it comes whole or nearly).
+                    if not re.search(rb'sleeper \d+ waiting', data):
+                        data += until(b'waiting')
+                    started =re.search(rb'procd: (\S+):\d+ signal-target started', data)
                     node = node or (started and started[1].decode())
-                    found = re.search(rb'signal-isolation: target pid (\d+) pgid (\d+)', data)
+                    found = re.search(rb'signal-isolation: target pid (\d+) pgid (\d+) sleeper (\d+)', data)
                     assert found and b'same-principal signals OK' in data, 'signal target: ' + data.decode(errors='replace')[-2000:]
                     target = f'{int(found[1])} {int(found[2])}'
+                    tree = f'{int(found[1])} {int(found[3])}'
                 if command.startswith('run signal-isolation attack') or command == '#wait signal-target':
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')
                     assert re.search(rb'signal-isolation: (attack|target) OK', data), data.decode(errors='replace')[-2000:]
+                if command.startswith('run signal-isolation gone'):
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    assert b'signal-isolation: gone OK' in data, data.decode(errors='replace')[-2000:]
                 if command == 'run loader-linux':
                     assert b'loader-linux: dynamic entry OK' in data
                     assert b'invalid auxiliary vector' not in data

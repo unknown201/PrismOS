@@ -149,8 +149,30 @@ extern "C" fn main(sp: *const u64) -> ! {
                 exit(2)
             }
         },
+        b"gone" => {
+            // kill(pid, 0) from another principal: EPERM while it lives, ESRCH once it is
+            // gone. Up to 5 s for every pid named to be gone.
+            let mut left = 0;
+            for _ in 0..50 {
+                left = 0;
+                let mut i = 2;
+                while let Some(pid) = parse(arg(i)) {
+                    if call(SYS_KILL, pid, 0, 0) != ESRCH {
+                        left = pid;
+                    }
+                    i += 1;
+                }
+                if left == 0 {
+                    print(b"signal-isolation: gone OK\n");
+                    exit(0);
+                }
+                sleep_ms(100);
+            }
+            Line::new().s(b"signal-isolation: gone FAILED (pid ").n(left as i64).s(b" still there)\n").out();
+            exit(1)
+        }
         _ => {
-            print(b"signal-isolation: target, or attack PID PGID\n");
+            print(b"signal-isolation: target, attack PID PGID, or gone PID...\n");
             exit(2)
         }
     }
@@ -187,8 +209,20 @@ fn target() -> ! {
     expect(b"own: wait4(child) killed by signal 9", if r == child && status & 0x7f == 9 { 0 } else { -1 }, &[0], &mut failed);
     print(if failed { b"signal-isolation: same-principal signals FAILED\n" } else { b"signal-isolation: same-principal signals OK\n" });
 
-    Line::new().s(b"signal-isolation: target pid ").n(pid).s(b" pgid ").n(pgid).s(b" waiting\n").out();
+    // A child that lives as long as the wait: stopping the service (procd, the kernel's
+    // ProcDestroy, never a Linux kill) must end it too.
+    let sleeper = call(SYS_FORK, 0, 0, 0);
+    if sleeper == 0 {
+        loop {
+            sleep_ms(1000);
+        }
+    }
+    Line::new().s(b"signal-isolation: target pid ").n(pid).s(b" pgid ").n(pgid).s(b" sleeper ").n(sleeper).s(b" waiting\n").out();
     sleep_ms(40_000);
+    if sleeper > 0 {
+        call(SYS_KILL, sleeper as u64, SIGKILL, 0);
+        call(SYS_WAIT4, sleeper as u64, 0, 0);
+    }
     let mut pending: u64 = 0;
     // SAFETY: rt_sigpending(set, 8).
     unsafe { sys(SYS_RT_SIGPENDING, &mut pending as *mut u64 as u64, 8, 0, 0) };
