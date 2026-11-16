@@ -13,6 +13,8 @@ bench = false
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true
+# The cluster name rule and its hosts (`cluster`), as authd has them.
+prism-web.workspace = true
 prism-store.workspace = true
 prism-h264.workspace = true
 prism-detect.workspace = true

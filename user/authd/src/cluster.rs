@@ -283,15 +283,6 @@ pub fn unpem(text: &str, label: &str) -> Option<Vec<u8>> {
     crate::webauthn::unb64url(&body)
 }
 
-/// Whether a name can be the cluster's (a DNS name: letters, digits, `-`, dots; no address).
-pub fn valid_name(n: &str) -> bool {
-    n.len() <= 200
-        && n.contains(|c: char| c.is_ascii_alphabetic())
-        && !n.starts_with('.')
-        && !n.ends_with('.')
-        && n.split('.').all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'))
-}
-
 // Host tests: authd is a `test = false` binary for x86_64-unknown-none, so these run from a
 // host crate that includes this file (`#[path]`) with a `webauthn::unb64url` beside it.
 #[cfg(test)]

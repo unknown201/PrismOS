@@ -72,6 +72,84 @@ macro_rules! cprint {
     ($con:expr, $($arg:tt)*) => {{ use core::fmt::Write; let mut o = $crate::Out($con, alloc::string::String::new()); let _ = write!(o, $($arg)*); }};
 }
 
+/// Lines typed at the console, for a command that asks something (`cluster setup`). The
+/// shell waits for the command to exit meanwhile, so the input is the command's.
+pub struct Input {
+    ep: CapSlot,
+    ntf: CapSlot,
+    pending: Vec<u8>,
+    after_cr: bool,
+}
+
+impl Input {
+    pub fn new(con: &Console) -> Input {
+        let ntf = ipc::Message::new(prism_abi::console::SUBSCRIBE).call(con.ep).ok().and_then(|r| r.caps().first().copied()).unwrap_or(0);
+        Input { ep: con.ep, ntf, pending: Vec::new(), after_cr: false }
+    }
+
+    fn byte(&mut self) -> u8 {
+        loop {
+            if !self.pending.is_empty() {
+                return self.pending.remove(0);
+            }
+            let mut buf = [0u8; prism_abi::console::MAX_BYTES];
+            if let Ok(r) = ipc::Message::new(prism_abi::console::READ).call(self.ep) {
+                let n = r.bytes_at(1, &mut buf);
+                self.pending.extend_from_slice(&buf[..n]);
+                if n > 0 {
+                    continue;
+                }
+            }
+            if self.ntf == 0 {
+                sys::yield_now();
+            } else {
+                // Wake once a second anyway (a console restarted by an update).
+                let _ = ipc::timer_set(self.ntf, 1000, 1 << 1);
+                let _ = ipc::wait(self.ntf);
+            }
+        }
+    }
+
+    /// One line after `prompt`, echoed and editable with backspace; None on Ctrl-C.
+    pub fn line(&mut self, con: &Console, prompt: &str) -> Option<String> {
+        con.write(prompt);
+        let mut line = String::new();
+        loop {
+            let b = self.byte();
+            let after_cr = core::mem::replace(&mut self.after_cr, b == b'\r');
+            match b {
+                b'\n' if after_cr => {}
+                b'\r' | b'\n' => {
+                    con.write("\r\n");
+                    return Some(line);
+                }
+                0x7f | 0x08 => {
+                    if line.pop().is_some() {
+                        con.write("\x08 \x08");
+                    }
+                }
+                0x03 => {
+                    con.write("^C\r\n");
+                    return None;
+                }
+                b if (0x20..0x7f).contains(&b) => {
+                    line.push(b as char);
+                    con.write(core::str::from_utf8(&[b]).unwrap_or(""));
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Drop for Input {
+    fn drop(&mut self) {
+        if self.ntf != 0 {
+            let _ = cap::delete(self.ntf);
+        }
+    }
+}
+
 /// The command line this program was started with.
 pub fn args() -> &'static str {
     ProgramInfo::current().args()

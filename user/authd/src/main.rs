@@ -943,14 +943,20 @@ fn serial(st: &mut State) -> [u8; 16] {
 /// The interface's certificate from the local CA (made the first time and kept, so devices
 /// that trust it keep doing so when the name changes).
 fn make_local(st: &mut State, name: &str) -> Result<String, String> {
+    issue_local(st, name, false)
+}
+
+/// The interface's certificate for `name` from the local CA. An existing CA is kept unless
+/// `fresh` (a `cluster setup` reset): its key signs the new name's certificate, so devices
+/// that trust it keep trusting the cluster after a rename. A CA record that is there but
+/// does not read or parse is an error, never a reason to overwrite the CA; `fresh` writes
+/// a new CA over the same records.
+fn issue_local(st: &mut State, name: &str, fresh: bool) -> Result<String, String> {
     let m = machine();
     let now = now_wall();
     let mut ca_key_node = record("cluster-ca-key");
     let mut ca_node = record("cluster-ca");
-    // An existing CA is always kept (its key signs the new name's certificate; devices that
-    // trust it keep trusting the cluster after a rename). A record that is there but does
-    // not read or parse is an error, never a reason to overwrite the CA.
-    let (ca_key, ca_der, ca_pem, made) = if ca_key_node != 0 || ca_node != 0 {
+    let (ca_key, ca_der, ca_pem, made) = if !fresh && (ca_key_node != 0 || ca_node != 0) {
         if ca_key_node == 0 || ca_node == 0 {
             return Err(String::from("the cluster CA is incomplete (its certificate or its key record is missing)"));
         }
@@ -983,23 +989,81 @@ fn make_local(st: &mut State, name: &str) -> Result<String, String> {
 }
 
 fn set_name(st: &mut State, name: &str) -> Result<String, String> {
-    let name = name.trim().to_ascii_lowercase();
-    if !cluster::valid_name(&name) {
-        return Err(String::from("a cluster name is a DNS name (letters, digits, - and dots), not an address"));
-    }
+    let name = prism_web::login::check_name(name).map_err(|e| alloc::format!("not a cluster name: {e}"))?;
     let mut c = load_cluster().unwrap_or_default();
     let changed = c.name != name;
+    // The certificate first: a name the certificate cannot follow is not taken.
+    let cert = if changed && c.mode == "local" { make_local(st, &name)? } else { String::new() };
     c.name = name.clone();
     save_cluster(&mut c)?;
     st.cluster = Some(c.clone());
     audit_line(st, "cluster", "system", &alloc::format!("name {name}"));
     let mut t = alloc::format!("the cluster is {name}: point {} and {} at the gate's address; passkeys belong to the signin host\n", prism_web::login::signin(&name), prism_web::login::admin(&name));
-    if changed && c.mode == "local" {
-        t.push_str(&make_local(st, &name)?);
-    } else if changed && c.mode == "own" {
+    t.push_str(&cert);
+    if changed && c.mode == "own" {
         t.push_str("check that your certificate covers the new name (import a new one on the setup page otherwise)\n");
     }
     Ok(t)
+}
+
+/// `cluster setup` at a console: a clean start of the cluster's web identity under `name`.
+/// Every person's passkeys (and their key slots), invites and sessions go; the local CA
+/// and the interface's certificate are made anew; the name is set and the certificate
+/// mode is local; admin gets an invite and the console a trust code for the CA download.
+/// Workloads, the store, accounts, policy and the cluster secret stay. One call, in an
+/// order where a failure leaves the cluster usable, and the error names the step.
+fn reset_cluster(st: &mut State, name: &str) -> Result<String, String> {
+    let name = prism_web::login::check_name(name).map_err(|e| alloc::format!("not a cluster name: {e}"))?;
+    let step = |what: &str, e: String| alloc::format!("cluster reset stopped at {what}: {e}");
+    st.loaded_at = 0;
+    refresh(st);
+    if !st.principals.iter().any(|p| p.name == "admin" && p.kind == "person") {
+        return Err(step("the admin account", String::from("there is no admin account")));
+    }
+    // 1. Every person's passkeys, invite and sessions (a new generation ends their sessions
+    // on every node, as `user kick` does), and the key slots of those passkeys.
+    let people: Vec<Principal> = st.principals.iter().filter(|p| p.kind == "person").cloned().collect();
+    let (mut keys, mut invites) = (0, 0);
+    for mut p in people {
+        keys += p.passkeys.len();
+        invites += usize::from(!p.invite.is_empty());
+        p.passkeys.clear();
+        p.invite.clear();
+        p.generation = p.generation.wrapping_add(1);
+        save(&mut p).map_err(|e| step(&alloc::format!("{}'s passkeys", p.name), e))?;
+        keyslots::forget(&p.name, None);
+        if let Some(q) = st.principals.iter_mut().find(|q| q.id == p.id) {
+            *q = p;
+        }
+    }
+    let sessions = st.sessions.len();
+    st.sessions.clear();
+    st.remote.clear();
+    st.challenges.clear();
+    st.setup = None;
+    st.trust = None;
+    // 2. A new local CA and the interface's certificate for the name.
+    issue_local(st, &name, true).map_err(|e| step("the certificate", e))?;
+    // 3. The name, with the local CA's certificate.
+    let mut c = load_cluster().unwrap_or_default();
+    c.name = name.clone();
+    c.mode = String::from("local");
+    save_cluster(&mut c).map_err(|e| step("the cluster's name", e))?;
+    st.cluster = Some(c);
+    // 4. admin's invite and the CA download's trust code.
+    let Some(mut admin) = st.principals.iter().find(|p| p.name == "admin" && p.kind == "person").cloned() else {
+        return Err(step("admin's invite", String::from("there is no admin account")));
+    };
+    let invite = new_invite(st, &mut admin);
+    save(&mut admin).map_err(|e| step("admin's invite", e))?;
+    if let Some(q) = st.principals.iter_mut().find(|q| q.id == admin.id) {
+        *q = admin;
+    }
+    let fp = ca_fingerprint().ok_or_else(|| step("the CA's fingerprint", String::from("the new CA does not read back")))?;
+    let trust = code(st, 8);
+    st.trust = Some((norm_code(&trust), sys::uptime_ms() + 600_000, 5));
+    audit_line(st, "cluster", "console", &alloc::format!("cluster reset: {name}, a new local CA; {keys} passkey(s), {invites} invite(s), {sessions} session(s) removed"));
+    Ok(alloc::format!("name {name}\nsha256 {fp}\ntrust {trust}\ninvite {invite}\nremoved {keys} {invites} {sessions}\n"))
 }
 
 fn cluster_status(st: &State) -> String {
@@ -1143,13 +1207,26 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
     st.cluster = load_cluster();
     match w.as_slice() {
         [] | ["status"] => Ok(cluster_status(&st)),
-        // Physical access opens a setup: the code goes only to a console.
-        // A named cluster with its certificate has no setup page any more; with a local CA
-        // the console gets a trust code for the gate's LAN page instead (the CA download).
-        ["setup"] if machine_caller && st.cluster.as_ref().is_some_and(|c| !c.name.is_empty() && matches!(c.mode.as_str(), "own" | "local" | "acme")) => {
+        // Physical access opens a setup: only a console (`cluster setup`, which then resets
+        // the cluster's web identity with `reset <name>`). A blank node also gets a code for
+        // the setup page; a named one only says what it is.
+        ["setup"] if machine_caller => {
             let c = st.cluster.clone().unwrap_or_default();
-            if c.mode != "local" {
-                return Ok(alloc::format!("public\nname {}\n", c.name));
+            if !c.name.is_empty() {
+                return Ok(alloc::format!("name {}\nmode {}\n", c.name, c.mode));
+            }
+            let t = code(&mut st, 8);
+            st.setup = Some((norm_code(&t), sys::uptime_ms() + 600_000, 5));
+            audit_line(&mut st, "cluster", "console", "setup opened");
+            // The bare code: webd's setup mode reads it so (`authd_code`).
+            Ok(alloc::format!("{t}\n"))
+        }
+        ["reset", n] if machine_caller => reset_cluster(&mut st, n),
+        // The local CA's download on the gate's LAN page, again (`cluster trust`).
+        ["trust"] if machine_caller => {
+            let c = st.cluster.clone().unwrap_or_default();
+            if c.name.is_empty() || c.mode != "local" {
+                return Err(String::from("the cluster has no local CA (`cluster setup` makes one)"));
             }
             let fp = ca_fingerprint().ok_or("the cluster has no local CA certificate: `cluster local` makes one")?;
             let t = code(&mut st, 8);
@@ -1157,13 +1234,7 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
             audit_line(&mut st, "cluster", "console", "trust code opened");
             Ok(alloc::format!("trust {t}\nsha256 {fp}\nname {}\n", c.name))
         }
-        ["setup"] if machine_caller => {
-            let c = code(&mut st, 8);
-            st.setup = Some((norm_code(&c), sys::uptime_ms() + 600_000, 5));
-            audit_line(&mut st, "cluster", "console", "setup opened");
-            Ok(alloc::format!("{c}\n"))
-        }
-        ["setup"] => Err(String::from("a setup is opened at a console")),
+        ["setup" | "reset" | "trust", ..] => Err(String::from("a setup is done at a console")),
         ["name", n] => set_name(&mut st, n),
         // Passkeys that unlock nodes (S4).
         ["slots"] => {

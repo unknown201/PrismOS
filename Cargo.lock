@@ -1061,6 +1061,7 @@ dependencies = [
  "prism-h264",
  "prism-rt",
  "prism-store",
+ "prism-web",
 ]
 
 [[package]]
