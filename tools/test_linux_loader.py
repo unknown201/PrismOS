@@ -263,6 +263,9 @@ def main():
 
             until(b'prism> ', 300 if options.frigate else 60)
             cases = [
+                # Anonymous memory (kernel zero-fill at 4 KiB): one frame per page when
+                # threads on several CPUs touch the same untouched pages at once.
+                ('run hello --anon', b'anon: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),

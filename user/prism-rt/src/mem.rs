@@ -111,6 +111,27 @@ pub fn scan(process: CapSlot, vaddr: u64, count: u64) -> Result<(u64, u64, u64)>
     check(ret).map(|_| (present, accessed, dirty))
 }
 
+/// An anonymous memory object of `pages` 4 KiB pages charged to `pool` page by page as
+/// they are first touched; map it with `map_into` (lazily: the kernel fills pages on
+/// fault). Returns its capability.
+pub fn anon_create(pool: CapSlot, pages: u64) -> Result<CapSlot> {
+    check(syscall2(Syscall::AnonCreate, pool as u64, pages)).map(|v| v as CapSlot)
+}
+
+/// (pages present in `anon`, pages it spans, pages filled by kernel faults since boot,
+/// pages all objects hold now).
+pub fn anon_stats(anon: CapSlot) -> Result<(u64, u64, u64, u64)> {
+    let ret: i64;
+    let (pages, fills, live): (u64, u64, u64);
+    // SAFETY: the kernel reads one argument and writes rax, rdx, rsi and r8.
+    unsafe {
+        core::arch::asm!("syscall", inlateout("rax") Syscall::AnonStats as u64 as i64 => ret,
+             in("rdi") anon as u64, out("rsi") fills, out("rdx") pages, out("r8") live,
+             out("rcx") _, out("r11") _, options(nostack));
+    }
+    check(ret).map(|present| (present, pages, fills, live))
+}
+
 /// (physical address, frame count) of a Frame/DeviceMemory capability.
 pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     let (r, count) = syscall1_2(Syscall::MemInfo, frame as u64);
