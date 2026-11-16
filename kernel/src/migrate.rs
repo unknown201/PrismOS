@@ -9,7 +9,7 @@
 //! can retry.
 //!
 //! Blob layout, little-endian u64 words unless noted:
-//!   MAGIC VERSION n_maps n_caps n_threads next_thread_index
+//!   MAGIC VERSION n_maps n_caps n_threads next_thread_index cap_limit cap_extent
 //!   maps:    vaddr count rights  then per page: tag (0 zero, 1 data) [+ 4096 bytes]
 //!   caps:    slot kind rights badge aux aux2
 //!   threads: index priority was_blocked  then 23 words of TrapFrame
@@ -25,7 +25,8 @@ use crate::obj::{Endpoint, FrameObj, Notification, Process, Thread, ThreadState}
 use crate::sched;
 
 const MAGIC: u64 = 0x5052_534D_5052_4F43; // "PRSMPROC"
-const VERSION: u64 = 1;
+/// 2: the capability table's limit and extent travel with it (`cap_limit cap_extent`).
+const VERSION: u64 = 2;
 const FRAME_WORDS: usize = core::mem::size_of::<TrapFrame>() / 8;
 
 fn is_private_range(vaddr: u64) -> bool {
@@ -158,8 +159,9 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
         return Err(Error::NotMovable);
     }
     let caps = p.caps.lock();
+    let (cap_limit, cap_extent) = (caps.limit() as u64, caps.extent() as u64);
     let mut cap_records: Vec<[u64; 6]> = Vec::new();
-    for slot in 1..crate::cap::MAX_SLOTS as u32 {
+    for slot in 1..cap_extent as u32 {
         let Ok(c) = caps.get(slot) else { continue };
         let kind = c.object.kind();
         let (aux, aux2) = match &c.object {
@@ -187,6 +189,8 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
     out.word(cap_records.len() as u64);
     out.word(live.len() as u64);
     out.word(p.next_thread_index.load(core::sync::atomic::Ordering::Relaxed) as u64);
+    out.word(cap_limit);
+    out.word(cap_extent);
 
     // Mappings: rights are recovered from the page-table flags of the first page.
     for (vaddr, count, frame, offset) in &maps {
@@ -259,8 +263,17 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
     let n_caps = inp.word()? as usize;
     let n_threads = inp.word()? as usize;
     let next_index = inp.word()?;
+    let (cap_limit, cap_extent) = (inp.word()? as usize, inp.word()? as usize);
     if n_maps > 4096 || n_caps > crate::cap::MAX_SLOTS || n_threads > MAX_THREADS_PER_PROCESS as usize {
         return Err(Error::InvalidArgument);
+    }
+    // Its table keeps its limit, which the importer must be allowed to give (a child never
+    // gets more slots than its creator); every slot must lie below the extent it had.
+    if cap_limit == 0 || cap_limit > importer.caps.lock().limit() || cap_extent > cap_limit || n_caps >= cap_extent.max(1) {
+        return Err(Error::InvalidArgument);
+    }
+    if p.caps.lock().len() != 0 {
+        return Err(Error::Busy);
     }
 
     // Mappings.
@@ -287,12 +300,19 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
     }
 
     // Capabilities (threads are referenced by index, so read them now and bind later).
+    // Each slot is checked here, before anything is created: a slot that could not be
+    // placed fails the import, it is never dropped.
     let mut cap_records: Vec<[u64; 6]> = Vec::with_capacity(n_caps);
+    let mut last = 0;
     for _ in 0..n_caps {
         let mut r = [0u64; 6];
         for w in r.iter_mut() {
             *w = inp.word()?;
         }
+        if r[0] <= last || r[0] >= cap_extent as u64 {
+            return Err(Error::InvalidArgument);
+        }
+        last = r[0];
         cap_records.push(r);
     }
 
@@ -342,6 +362,8 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
     // Bind capabilities.
     let importer_pool = importer.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(pool, _)| pool);
     let mut caps = p.caps.lock();
+    *caps = crate::cap::CapTable::with_limit(cap_limit);
+    caps.reserve(cap_extent)?;
     for r in cap_records {
         let [slot, kind, rights, badge, aux, aux2] = r;
         if slot < 64 && reserved & (1 << slot) != 0 {
@@ -373,7 +395,7 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
             ObjectKind::Notification => Object::Notification(Notification::new()),
             _ => continue,
         };
-        let _ = caps.insert(slot as u32, Capability { object, rights, badge });
+        caps.insert(slot as u32, Capability { object, rights, badge })?;
     }
     Ok(created.len() as u64)
 }

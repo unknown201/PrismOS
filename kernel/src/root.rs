@@ -24,7 +24,9 @@ pub fn create(info: &BootInfo) -> Arc<Process> {
     let archive = prism_tar::Archive::new(rd_bytes);
     let init_elf = archive.find("init").expect("ramdisk has no /init");
 
-    let process = Process::new("init", ProcFlags::empty()).expect("root process");
+    // The root of every process tree: the most capability slots, which it may pass on
+    // (a child never gets more than its creator).
+    let process = Process::with_cap_slots("init", ProcFlags::empty(), crate::cap::MAX_SLOTS).expect("root process");
 
     // --- Program image -------------------------------------------------------------
     let elf = prism_elf::Elf::parse(init_elf.data).expect("init is not a loadable ELF");

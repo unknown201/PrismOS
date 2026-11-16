@@ -98,6 +98,17 @@ impl CapTable {
         self.slots.limit()
     }
 
+    /// The highest slot ever used + 1 (migration exports slots below it).
+    pub fn extent(&self) -> usize {
+        self.slots.extent()
+    }
+
+    /// Room for every slot below `extent` (at most the limit), whatever the slots in use:
+    /// a migrated table's slots are placed where they were.
+    pub fn reserve(&mut self, extent: usize) -> Result<(), Error> {
+        self.slots.reserve(extent).map_err(|_| Error::OutOfSlots)
+    }
+
     pub fn get(&self, slot: CapSlot) -> Result<&Capability, Error> {
         self.slots.get(slot as usize).ok_or(Error::InvalidCap)
     }

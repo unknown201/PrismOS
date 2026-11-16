@@ -86,8 +86,8 @@ capslots: FAILED {s}
 //
 // An ordinary process has `CAP_SLOTS_DEFAULT` slots (a slot past them: OutOfSlots), and an
 // explicit destination slot may lie at most `CAP_SLOT_REACH` past the ones in use (further:
-// InvalidArgument), in its own table or another process's, even one with the most slots:
-// the kernel's table never grows to a far slot at once.
+// InvalidArgument), in its own table or another process's: the kernel's table never grows
+// to a far slot at once. A child it creates never gets more slots than it has itself.
 
 fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::{CAP_SLOTS_DEFAULT, CAP_SLOTS_MAX, Error, ProcFlags};
@@ -124,20 +124,27 @@ fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
     if r != Err(Error::OutOfSlots) {
         return Err(alloc::format!("copy to a child's slot {far:#x}: {r:?}, want OutOfSlots"));
     }
-    match thread::process_create_with_slots(ProcFlags::empty(), CAP_SLOTS_MAX + 1) {
-        Err(Error::InvalidArgument) => {}
-        r => return Err(alloc::format!("process_create with {} slots: {r:?}", CAP_SLOTS_MAX + 1)),
+    // A child never gets more slots than its creator (we have the default).
+    for ask in [CAP_SLOTS_MAX, CAP_SLOTS_MAX + 1, CAP_SLOTS_DEFAULT + 1] {
+        match thread::process_create_with_slots(ProcFlags::empty(), ask) {
+            Err(Error::InvalidArgument) => {}
+            r => return Err(alloc::format!("process_create with {ask} slots (ours: {CAP_SLOTS_DEFAULT}): {r:?}, want InvalidArgument")),
+        }
     }
-    let big = thread::process_create_with_slots(ProcFlags::empty(), CAP_SLOTS_MAX).map_err(|e| alloc::format!("process_create with the most slots: {e:?}"))?;
-    // The most slots: 0xFFFFF is within its limit, but far past its (empty) table.
-    let far_big = cap::copy(big, me, far, Rights::READ);
-    let near_big = cap::copy(big, me, 3, Rights::READ);
-    let _ = thread::process_destroy(big);
-    let _ = cap::delete(big);
-    if far_big != Err(Error::InvalidArgument) {
-        return Err(alloc::format!("copy to slot {far:#x} of a child with the most slots: {far_big:?}, want InvalidArgument"));
+    let small = thread::process_create_with_slots(ProcFlags::empty(), 8192).map_err(|e| alloc::format!("process_create with 8192 slots: {e:?}"))?;
+    // Past its limit; within it but far past its (empty) table; near.
+    let past = cap::copy(small, me, 8192, Rights::READ);
+    let far_small = cap::copy(small, me, 6000, Rights::READ);
+    let near_small = cap::copy(small, me, 3, Rights::READ);
+    let _ = thread::process_destroy(small);
+    let _ = cap::delete(small);
+    if past != Err(Error::OutOfSlots) {
+        return Err(alloc::format!("copy to slot 8192 of a child with 8192 slots: {past:?}, want OutOfSlots"));
     }
-    near_big.map_err(|e| alloc::format!("copy into the big child: {e:?}"))?;
+    if far_small != Err(Error::InvalidArgument) {
+        return Err(alloc::format!("copy to slot 6000 of an empty child: {far_small:?}, want InvalidArgument"));
+    }
+    near_small.map_err(|e| alloc::format!("copy into the small child: {e:?}"))?;
     // Fill our own table: it ends at the default.
     let mut made = alloc::vec::Vec::new();
     let end = loop {

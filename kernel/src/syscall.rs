@@ -494,11 +494,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         // ------------------------------------------------------------------ processes
         Syscall::ProcCreate => {
             let flags = ProcFlags::from_bits_truncate(a);
-            // Its capability slots: the default, or as many as its creator asks for up to
-            // the most any process may have (procd and init ask it for linuxd).
+            // Its capability slots: the default, or as many as its creator asks for, never
+            // more than the creator may have itself (init has the most, `MAX_SLOTS`, and
+            // gives them to procd and linuxd; procd to linuxd instances).
+            let own = proc_.caps.lock().limit();
             let cap_slots = match b {
-                0 => crate::cap::DEFAULT_SLOTS,
-                n if n <= crate::cap::MAX_SLOTS as u64 => n as usize,
+                0 => crate::cap::DEFAULT_SLOTS.min(own),
+                n if n <= own as u64 => n as usize,
                 _ => return Err(Error::InvalidArgument),
             };
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());

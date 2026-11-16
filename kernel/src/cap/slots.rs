@@ -27,6 +27,15 @@ impl<T> Slots<T> {
         Self { entries, first_free: 1, count: 0, limit, reach }
     }
     pub fn limit(&self) -> usize { self.limit }
+    /// Slots below this have storage (the highest slot ever used + 1).
+    pub fn extent(&self) -> usize { self.entries.len() }
+    /// Storage for the slots below `extent` (at most the limit): a migrated table placed
+    /// slot for slot.
+    pub fn reserve(&mut self, extent: usize) -> Result<(), Error> {
+        if extent > self.limit { return Err(Error::Full); }
+        if extent > self.entries.len() { self.entries.resize_with(extent, || None); }
+        Ok(())
+    }
     pub fn get(&self, slot: usize) -> Option<&T> { self.entries.get(slot)?.as_ref() }
     pub fn insert(&mut self, requested: usize, value: T) -> Result<usize, Error> {
         let slot = if requested == 0 { self.first_free } else { requested };
