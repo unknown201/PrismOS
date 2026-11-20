@@ -31,7 +31,7 @@ fn main(_arg: u64) {
     let looping = args.split_whitespace().any(|a| a == "--loop");
     let burning = args.split_whitespace().any(|a| a == "--burn");
     if args.split_whitespace().any(|a| a == "--anon") {
-        say(&match anon_test().and_then(|a| anon_fork_test().map(|b| alloc::format!("{a}; fork: {b}"))) {
+        say(&match anon_test().and_then(|a| anon_fork_test().map(|b| alloc::format!("{a}; fork: {b}"))).and_then(|a| anon_attach_test().map(|c| alloc::format!("{a}; attach: {c}"))) {
             Ok(s) => alloc::format!("\r\nanon: OK {s}\r\n"),
             Err(s) => alloc::format!("\r\nanon: FAILED {s}\r\n"),
         });
@@ -367,4 +367,62 @@ fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
 
 fn word_stats(obj: prism_abi::CapSlot) -> Result<mem::AnonStats, alloc::string::String> {
     mem::anon_stats(obj).map_err(|x| alloc::format!("stats: {x:?}"))
+}
+
+// --- program images in an object (`hello --anon`, step 4) ---------------------------------
+//
+// A frame object standing for a program image, attached to an object: its pages read
+// through the object's mapping, a write copies the page (the image keeps its bytes), the
+// image's frames outlive its capability while the object holds them, and the pool is
+// back to its start once both are gone.
+
+fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
+    use alloc::format;
+    let e = |what: &str, err: prism_abi::Error| format!("{what}: {err:?}");
+    const N: u64 = 8;
+    let pool = mem::pool_split(slots::MEMORY_POOL, 256).map_err(|x| e("pool split", x))?;
+    let left = || mem::pool_remaining_in(pool).map_err(|x| e("pool", x));
+    let base = left()?;
+    let img = mem::alloc_frames_from(pool, N, 1).map_err(|x| e("image", x))?;
+    let iva = mem::reserve_va(N);
+    mem::map_into(0, img, iva, Rights::RW, 0, N).map_err(|x| e("map image", x))?;
+    for i in 0..N {
+        word(iva, i).store(7000 + i, Ordering::SeqCst);
+    }
+    let obj = mem::anon_create(pool, 64).map_err(|x| e("create", x))?;
+    // Pages 2..6 of the image at object pages 10..14.
+    mem::anon_attach(obj, 10, img, 2, 4).map_err(|x| e("attach", x))?;
+    if mem::anon_attach(obj, 12, img, 0, 1) != Err(prism_abi::Error::AlreadyMapped) {
+        return Err(format!("attach over a present page was not refused"));
+    }
+    let va = mem::reserve_va(64);
+    mem::map_into(0, obj, va, Rights::RW, 0, 64).map_err(|x| e("map object", x))?;
+    let used_attached = base - left()?;
+    let read = word(va, 11).load(Ordering::SeqCst);
+    let (pi, _) = mem::query(0, iva + 3 * 4096).map_err(|x| e("query image", x))?;
+    let (pr, rr) = mem::query(0, va + 11 * 4096).map_err(|x| e("query object", x))?;
+    if read != 7003 || pi != pr || rr.contains(Rights::WRITE) {
+        return Err(format!("attached page: read {read}, frames {pi:#x} / {pr:#x}, rights {rr:?} (want 7003, the same frame, read-only)"));
+    }
+    word(va, 11).store(1, Ordering::SeqCst);
+    let (pw, _) = mem::query(0, va + 11 * 4096).map_err(|x| e("query object", x))?;
+    let (img3, obj3) = (word(iva, 3).load(Ordering::SeqCst), word(va, 11).load(Ordering::SeqCst));
+    let used_copy = base - left()?;
+    if pw == pi || img3 != 7003 || obj3 != 1 || used_copy != used_attached + 1 {
+        return Err(format!("write: frame {pw:#x} (image {pi:#x}), image reads {img3}, object reads {obj3}, charged {used_copy} after {used_attached}"));
+    }
+    // The image's capability and mapping go: the object still reads its pages.
+    mem::unmap_from(0, iva, N).map_err(|x| e("unmap image", x))?;
+    cap::delete(img).map_err(|x| e("delete image", x))?;
+    let kept = word(va, 12).load(Ordering::SeqCst);
+    if kept != 7004 {
+        return Err(format!("after the image's capability went, page 12 reads {kept}"));
+    }
+    mem::unmap_from(0, va, 64).map_err(|x| e("unmap object", x))?;
+    cap::delete(obj).map_err(|x| e("delete object", x))?;
+    let after = left()?;
+    if after != base {
+        return Err(format!("pool {after} of {base} after the object and the image went"));
+    }
+    Ok(format!("4 image pages attached read-only, a write copied 1, pool back to {after}"))
 }
