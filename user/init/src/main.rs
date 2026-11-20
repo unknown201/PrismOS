@@ -343,7 +343,13 @@ fn main(_arg: u64) {
     ]);
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
-    let mut procd_args = String::from(if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" });
+    // `0` there: never an instance, not even for a manifest that asks for one (the fallback
+    // to the node-wide linuxd, ADR-018 step 3).
+    let mut procd_args = String::from(match fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) {
+        Some(b"0") => "linux-instance=0",
+        Some(_) => "linux-instance",
+        None => "",
+    });
     procd_args.push_str(shares_legacy);
     start_service(&archive, "procd", &procd_args, &[
         pool.clone(),

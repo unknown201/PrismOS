@@ -27,6 +27,14 @@ abi = "linux"
 singleton = true
 autostart = false
 machine = false
+# The memory its principal draws on, on its node (ADR-018 step 3: in a linuxd instance of its
+# own, everything is charged to it: that linuxd, Frigate's processes, its memory mounts and
+# what it reads of a root file system from the store). 7 GiB, from VM 126's measurements
+# (docs/frigate-gpu.md, "Memory"): 1.55 GiB of Frigate's private pages with five cameras,
+# plus the memory mounts at their sizes (1 GiB cache, 2 GiB /dev/shm, 64 MiB nginx), plus up
+# to the 1.8 GiB archive read from the store, plus linuxd and the recorder; less does not
+# survive full mounts. A node with less free memory refuses the start (in `user audit`).
+memory = "7G"
 
 # Two networks (VLAN proposal V5): the LAN (VLAN 2, the VM's untagged network: the Reolinks
 # and MQTT) and the camera VLAN (VLAN 5, delivered tagged: the Amcrests). The LAN is first,
@@ -55,6 +63,11 @@ services = ["gpu-detect"]
 # workload on a node that has no GPU.
 requires = ["gpu"]
 movable = false
+# A linuxd instance of its own (ADR-018 step 3): Frigate's processes, files and memory are
+# kept from every other Linux program, and charged to its budget (`memory` above). The
+# fallback to the node-wide linuxd: the host's fw_cfg `opt/prism/linux-instance` = 0, or a
+# production volume built with PRISM_FRIGATE_INSTANCE=0.
+linux_instance = true
 
 # The cloud store share it uses (see the header): Frigate writes its recordings, clips and
 # exports there.

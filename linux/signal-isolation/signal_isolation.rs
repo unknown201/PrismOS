@@ -142,8 +142,8 @@ extern "C" fn main(sp: *const u64) -> ! {
     };
     match arg(1) {
         b"target" => target(),
-        b"attack" => match (parse(arg(2)), parse(arg(3))) {
-            (Some(pid), Some(pgid)) => attack(pid, pgid),
+        b"attack" | b"attack-separate" => match (parse(arg(2)), parse(arg(3))) {
+            (Some(pid), Some(pgid)) => attack(pid, pgid, arg(1) == b"attack-separate"),
             _ => {
                 print(b"signal-isolation: attack PID PGID\n");
                 exit(2)
@@ -234,20 +234,40 @@ fn target() -> ! {
     exit(0);
 }
 
-fn attack(pid: u64, pgid: u64) -> ! {
+/// `separate`: the target runs in another linuxd instance (ADR-018 step 3), so its pids are
+/// not this one's at all: ESRCH (no such process here) is as good as EPERM.
+fn attack(pid: u64, pgid: u64, separate: bool) -> ! {
     let mut failed = false;
+    if separate {
+        // Each instance numbers its own processes from 100: the target's number may well be
+        // ours. What matters is that nothing of another instance can be reached by any
+        // number: every pid but our own is ESRCH, and kill(-1) finds nobody.
+        let me = call(SYS_GETPID, 0, 0, 0) as u64;
+        let mut reached = 0i64;
+        for p in 1..1000u64 {
+            if p != me && call(SYS_KILL, p, 0, 0) != ESRCH {
+                reached = p as i64;
+            }
+        }
+        expect(b"separate: kill(p, 0) for every p but our own (a pid reached, 0 = none)", reached, &[0], &mut failed);
+        expect(b"separate: kill(-1, SIGWINCH)", call(SYS_KILL, u64::MAX, SIGWINCH, 0), &[ESRCH], &mut failed);
+        if pid == me {
+            print(if failed { b"signal-isolation: attack FAILED\n" } else { b"signal-isolation: attack OK (another instance: unreachable)\n" });
+            exit(failed as u64);
+        }
+    }
     let neg = |v: u64| (-(v as i64)) as u64;
-    expect(b"kill(pid, 0)", call(SYS_KILL, pid, 0, 0), &[EPERM], &mut failed);
-    expect(b"kill(pid, SIGUSR1)", call(SYS_KILL, pid, SIGUSR1, 0), &[EPERM], &mut failed);
-    expect(b"kill(pid, SIGKILL)", call(SYS_KILL, pid, SIGKILL, 0), &[EPERM], &mut failed);
-    expect(b"tgkill(pid, pid, SIGUSR1)", call(SYS_TGKILL, pid, pid, SIGUSR1), &[EPERM], &mut failed);
-    expect(b"tgkill(pid, pid, SIGKILL)", call(SYS_TGKILL, pid, pid, SIGKILL), &[EPERM], &mut failed);
-    expect(b"tkill(pid, SIGKILL)", call(SYS_TKILL, pid, SIGKILL, 0), &[EPERM], &mut failed);
-    expect(b"kill(-pgid, SIGUSR1)", call(SYS_KILL, neg(pgid), SIGUSR1, 0), &[EPERM], &mut failed);
-    expect(b"kill(-pgid, SIGKILL)", call(SYS_KILL, neg(pgid), SIGKILL, 0), &[EPERM], &mut failed);
-    expect(b"setpgid(pid, pid)", call(SYS_SETPGID, pid, pid, 0), &[EPERM], &mut failed);
+    expect(b"kill(pid, 0)", call(SYS_KILL, pid, 0, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"kill(pid, SIGUSR1)", call(SYS_KILL, pid, SIGUSR1, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"kill(pid, SIGKILL)", call(SYS_KILL, pid, SIGKILL, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"tgkill(pid, pid, SIGUSR1)", call(SYS_TGKILL, pid, pid, SIGUSR1), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"tgkill(pid, pid, SIGKILL)", call(SYS_TGKILL, pid, pid, SIGKILL), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"tkill(pid, SIGKILL)", call(SYS_TKILL, pid, SIGKILL, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"kill(-pgid, SIGUSR1)", call(SYS_KILL, neg(pgid), SIGUSR1, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"kill(-pgid, SIGKILL)", call(SYS_KILL, neg(pgid), SIGKILL, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
+    expect(b"setpgid(pid, pid)", call(SYS_SETPGID, pid, pid, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
     // Joining its group (a kill(-pgid) of theirs would then reach us): refused.
-    expect(b"setpgid(0, pgid)", call(SYS_SETPGID, 0, pgid, 0), &[EPERM], &mut failed);
+    expect(b"setpgid(0, pgid)", call(SYS_SETPGID, 0, pgid, 0), if separate { &[EPERM, ESRCH] } else { &[EPERM] }, &mut failed);
     // Every process we may signal: never the target (it holds SIGWINCH blocked, so one
     // would show as pending; ignored by default elsewhere). ESRCH: nobody of ours is left.
     expect(b"kill(-1, SIGWINCH)", call(SYS_KILL, u64::MAX, SIGWINCH, 0), &[0, ESRCH], &mut failed);
