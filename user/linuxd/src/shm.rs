@@ -120,6 +120,37 @@ fn new_object(owner: u32, name: &str, mode: u32, dir: bool) -> Arc<Object> {
     })
 }
 
+/// The last /dev/shm names taken away (not memory mounts' files, which come and go, and not
+/// glibc's semaphore files): (owner, name, how, program, pid, uptime in seconds). Kept so
+/// an open that then finds no such name can say who removed it.
+static REMOVED: Mutex<alloc::collections::VecDeque<(u32, String, &'static str, String, u64, u64)>> = Mutex::new(alloc::collections::VecDeque::new());
+const REMOVED_KEPT: usize = 256;
+
+/// A name of /dev/shm itself (not a memory mount's file).
+pub fn is_dev_shm(name: &str) -> bool {
+    !name.starts_with('\u{1}')
+}
+
+pub fn note_removal(owner: u32, name: &str, how: &'static str, program: &str, pid: u64) {
+    if !is_dev_shm(name) || name.starts_with("sem.") {
+        return;
+    }
+    let mut removed = REMOVED.lock();
+    if removed.len() == REMOVED_KEPT {
+        removed.pop_front();
+    }
+    removed.push_back((owner, String::from(name), how, String::from(program), pid, prism_rt::sys::uptime_us() / 1_000_000));
+}
+
+/// What is known about a name that is not there: who took it away, and when.
+pub fn removal_of(owner: u32, name: &str) -> String {
+    let now = prism_rt::sys::uptime_us() / 1_000_000;
+    match REMOVED.lock().iter().rev().find(|(o, n, ..)| *o == owner && n == name) {
+        Some((_, _, how, program, pid, at)) => alloc::format!("{how} by {program} pid {pid} {} s ago", now.saturating_sub(*at)),
+        None => alloc::format!("no removal of it is recorded ({} name(s) of this owner now)", NAMES.lock().iter().filter(|(o, n, _)| *o == owner && is_dev_shm(n)).count()),
+    }
+}
+
 pub fn name(path: &str) -> Result<Option<&str>, i64> {
     let Some(name) = path.strip_prefix("/dev/shm/") else {
         return Ok(None);

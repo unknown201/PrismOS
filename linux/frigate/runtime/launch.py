@@ -49,7 +49,7 @@ def load_env_file():
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL'):
+        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL', 'PRISM_RECORDER_WATCH'):
             os.environ[key] = value.strip().strip('"').strip("'")
     zone = os.environ.get('TZ', '')
     zone_file = f'/usr/share/zoneinfo/{zone}'
@@ -484,6 +484,49 @@ def prepare_gpu_decode():
     log("detect streams are decoded on the node's GPU")
 
 
+class SpoolWatch:
+    """Notices that Frigate has stopped keeping the native recorder's segments. Frigate
+    takes each segment out of the spool within seconds; when it does not, the recorder
+    trims the spool and the recordings are lost with nothing said (VM 136, 2026-11-17:
+    one camera's frame memory was gone, a Frigate thread ended, and no recording was kept
+    for two and a half days while everything looked up). Stalled: for STALL_SECONDS every
+    camera with segments in the spool has had SPOOL_BACKLOG or more waiting, and there are
+    at least two such cameras (one camera alone is its own detect stream being down, which
+    a restart does not mend). Not judged in the first GRACE_SECONDS of a start."""
+    STALL_SECONDS, GRACE_SECONDS, SPOOL_BACKLOG, EVERY = 300, 300, 4, 30
+
+    def __init__(self):
+        self.spool = os.environ.get('PRISM_RECORDER_SPOOL')
+        self.started = self.checked = time.monotonic()
+        self.behind_since = None
+
+    def stalled(self):
+        now = time.monotonic()
+        if not self.spool or os.environ.get('PRISM_RECORDER_WATCH') == '0' or now - self.checked < self.EVERY:
+            return False
+        self.checked = now
+        waiting = {}
+        try:
+            for name in os.listdir(self.spool):
+                if name.endswith('.mp4') and '@' in name:
+                    camera = name.split('@', 1)[0]
+                    waiting[camera] = waiting.get(camera, 0) + 1
+        except OSError:
+            return False  # the share is away: not Frigate's doing
+        behind = len(waiting) >= 2 and min(waiting.values()) >= self.SPOOL_BACKLOG
+        if not behind or now - self.started < self.GRACE_SECONDS:
+            self.behind_since = None
+            return False
+        if self.behind_since is None:
+            self.behind_since = now
+            return False
+        if now - self.behind_since < self.STALL_SECONDS:
+            return False
+        log(f'recorder: Frigate has kept no segment of {len(waiting)} camera(s) for {now - self.behind_since:.0f}s '
+            f'({sum(waiting.values())} waiting in {self.spool}); restarting Frigate')
+        return True
+
+
 def main():
     # The seed may carry /config/prism.env: it must be in place before the environment is read.
     seed_config()
@@ -532,10 +575,23 @@ def main():
         time.sleep(0.5)
 
     status = 0
+    watch = SpoolWatch()
     while True:
         time.sleep(1)
         frigate = children[2]
         code = frigate.poll()
+        if code is None and not stopping['flag'] and watch.stalled():
+            # Frigate runs but keeps no recording. Started again in place: the recorder
+            # goes on writing meanwhile, so at most the spool's minute or so is lost.
+            frigate.stop(signal.SIGTERM)
+            deadline = time.monotonic() + 30
+            while frigate.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.5)
+            frigate.stop(signal.SIGKILL)
+            time.sleep(2)
+            frigate.start()
+            watch = SpoolWatch()
+            continue
         if code is not None:
             status = code
             log(f'frigate ended with status {code}')

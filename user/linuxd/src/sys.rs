@@ -1322,6 +1322,9 @@ fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     Ok(Some(crate::unix::normalize(&absolute)))
 }
 
+/// Opens of a /dev/shm name that was not there.
+static SHM_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     let Some(path) = local_path(t, dirfd, path)? else { return Ok(None) };
     // A file of a memory mount (`memory:<ns>`) is a shared-memory object of its own namespace.
@@ -1470,7 +1473,21 @@ fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
     }
     if unix_inode(t, dirfd, &path)?.is_some() { return Err(if flags & (O_CREAT | O_EXCL) == (O_CREAT | O_EXCL) { EEXIST } else if flags & O_DIRECTORY != 0 { ENOTDIR } else { 6 }); }
     if let Some(name) = shm_name(t, dirfd, &path)? {
-        let object = crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, flags, mode & !t.umask)?;
+        let object = match crate::shm::open(prism_abi::auth::principal_of(t.owner), &name, flags, mode & !t.umask) {
+            Ok(object) => object,
+            Err(e) => {
+                // A /dev/shm name that is not there (VM 136, 2026-11-17: one of Frigate's
+                // frames was gone after 34 hours, and Frigate kept no recording for days).
+                // Said the 1st, 2nd, 4th, ... time, with who took the name away if known.
+                if e == ENOENT && crate::shm::is_dev_shm(&name) {
+                    let n = SHM_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
+                    if n.is_power_of_two() {
+                        prism_rt::dprintln!("linuxd: {} pid {}: /dev/shm/{name} is not there (miss {n}); {}", t.name, t.pid, crate::shm::removal_of(prism_abi::auth::principal_of(t.owner), &name));
+                    }
+                }
+                return Err(e);
+            }
+        };
         if flags & O_DIRECTORY != 0 && !object.dir { return Err(ENOTDIR); }
         if object.dir && (flags & O_ACCMODE != O_RDONLY || flags & O_TRUNC != 0) { return Err(EISDIR); }
         return Ok(t.alloc_fd(FdKind::Shm(object), flags)? as i64);
@@ -1871,6 +1888,7 @@ fn unlinkat(t: &mut Task, dirfd: u64, path: u64, flags: u32) -> R {
             crate::shm::rmdir(prism_abi::auth::principal_of(t.owner), &name)?;
         } else {
             crate::shm::unlink(prism_abi::auth::principal_of(t.owner), &name)?;
+            crate::shm::note_removal(prism_abi::auth::principal_of(t.owner), &name, "unlinked", &t.name, t.pid as u64);
         }
         return Ok(0);
     }
@@ -1892,7 +1910,11 @@ fn renameat(t: &mut Task, fromfd: u64, from: u64, tofd: u64, to: u64) -> R {
     let (from, to) = (t.mm.cstr(from)?, t.mm.cstr(to)?);
     if unix_inode(t, fromfd, &from)?.is_some() || unix_inode(t, tofd, &to)?.is_some() { return Err(EOPNOTSUPP); }
     match (shm_name(t, fromfd, &from)?, shm_name(t, tofd, &to)?) {
-        (Some(f), Some(d)) => { crate::shm::rename(prism_abi::auth::principal_of(t.owner), &f, &d)?; return Ok(0); }
+        (Some(f), Some(d)) => {
+            crate::shm::rename(prism_abi::auth::principal_of(t.owner), &f, &d)?;
+            crate::shm::note_removal(prism_abi::auth::principal_of(t.owner), &f, "renamed away", &t.name, t.pid as u64);
+            return Ok(0);
+        }
         (Some(_), None) | (None, Some(_)) => return Err(EXDEV),
         (None, None) => {}
     }
