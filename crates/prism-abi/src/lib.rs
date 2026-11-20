@@ -173,9 +173,10 @@ pub enum Syscall {
     /// kernel faults (low 32 bits) and copied by copy-on-write faults (high 32 bits)
     /// since boot, all objects.
     AnonStats = 88,
-    /// (anon, first page, pages) -> pages freed: they read zero when touched again.
-    /// `Busy` while any mapping record covers one of them (an unmapped one counts until
-    /// its TLB shootdown has run: `MemFlush`).
+    /// (anon, first page, pages, flags) -> pages freed: they read zero when touched
+    /// again. Flags 0: `Busy` while any mapping record covers one of them (an unmapped
+    /// one counts until its TLB shootdown has run: `MemFlush`). Flag 1: mapped pages too
+    /// (`MADV_DONTNEED`): their entries are cleared everywhere first.
     AnonDecommit = 89,
     /// (dst anon, src anon, first page, pages <= 4096) -> pages copied: the pages `src`
     /// holds in the range become copies in `dst` (charged to `dst`'s pool) where `dst`

@@ -121,7 +121,14 @@ pub fn anon_create(pool: CapSlot, pages: u64) -> Result<CapSlot> {
 /// Free `count` pages of `anon` from page `first` (none of them may be mapped any more:
 /// `Busy` until the unmaps' shootdowns, `flush`, have run). Returns the pages freed.
 pub fn anon_decommit(anon: CapSlot, first: u64, count: u64) -> Result<u64> {
-    check(syscall3(Syscall::AnonDecommit, anon as u64, first, count))
+    check(syscall4(Syscall::AnonDecommit, anon as u64, first, count, 0))
+}
+
+/// `MADV_DONTNEED`: free `count` pages of `anon` from page `first` although they may be
+/// mapped (their entries are cleared in every mapping). They read zero when touched
+/// again; a page shared with a clone since a fork leaves this object only.
+pub fn anon_dontneed(anon: CapSlot, first: u64, count: u64) -> Result<u64> {
+    check(syscall4(Syscall::AnonDecommit, anon as u64, first, count, 1))
 }
 
 /// Copy the pages `src` holds in [first, first + count) into `dst` (count <= 4096).

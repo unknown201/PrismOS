@@ -320,6 +320,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::AnonDecommit => {
             let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::WRITE)?;
+            // d & 1: the pages may still be mapped (MADV_DONTNEED): their entries go too.
+            if d & 1 != 0 {
+                return ok(crate::mm::anon::decommit_mapped(&obj, b, c)?);
+            }
             ok(obj.decommit(b, c)?)
         }
         Syscall::AnonCopy => {

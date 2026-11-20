@@ -428,3 +428,54 @@ pub fn clone_object(src: &Arc<AnonMem>) -> Result<(Arc<AnonMem>, u64), Error> {
         return Ok((dst, shared));
     }
 }
+
+/// `MADV_DONTNEED` on mapped memory (`AnonDecommit` with flag 1): the pages of
+/// [first, first + count) leave `obj`, mapped or not. The spaces mapping the range are
+/// locked (in address order), then the object; every present entry of the range is
+/// cleared and the pages taken from the tree; the spaces are shot down once the locks
+/// are let go, and only then are the frames given up (a shared one loses this object's
+/// hold only). A page touched again reads zero. Returns the pages taken.
+pub fn decommit_mapped(obj: &Arc<AnonMem>, first: u64, count: u64) -> Result<u64, Error> {
+    let end = first.checked_add(count).filter(|&e| e <= obj.pages && count > 0).ok_or(Error::InvalidArgument)?;
+    let overlaps = |r: &Reg| r.first < end && first < r.first + r.count;
+    loop {
+        let mut owners: Vec<Arc<Process>> = obj.inner.lock().regs.iter().filter(|r| overlaps(r)).filter_map(|r| r.owner.upgrade()).collect();
+        owners.sort_by_key(|p| Arc::as_ptr(p) as usize);
+        owners.dedup_by(|a, b| Arc::ptr_eq(a, b));
+        let mut spaces: Vec<_> = owners.iter().map(|p| p.space.lock()).collect();
+        let mut inner = obj.inner.lock();
+        // (Pointers compared, as in `clone_object`: no upgrade under these locks.)
+        let at = |r: &Reg| owners.iter().position(|p| Arc::as_ptr(p) == r.owner.as_ptr());
+        if inner.regs.iter().any(|r| overlaps(r) && r.owner.strong_count() > 0 && at(r).is_none()) {
+            drop(inner);
+            drop(spaces);
+            drop(owners);
+            continue;
+        }
+        for r in inner.regs.iter().filter(|r| overlaps(r)) {
+            if let Some(i) = at(r) {
+                let (lo, hi) = (first.max(r.first), end.min(r.first + r.count));
+                spaces[i].clear_range(r.vaddr + (lo - r.first) * 4096, r.vaddr + (hi - r.first) * 4096);
+            }
+        }
+        let mut gone = Vec::new();
+        inner.tree.take_in(first, end, |_, e| gone.push(entry_phys(e)));
+        let l4s: Vec<u64> = spaces.iter().map(|s| s.l4().as_u64()).collect();
+        drop(inner);
+        drop(spaces);
+        for l4 in l4s {
+            crate::cpu::shootdown(l4);
+        }
+        drop(owners);
+        let taken = gone.len() as u64;
+        for (n, phys) in gone.into_iter().enumerate() {
+            if AnonMem::drop_count(phys) {
+                obj.free_frame(phys);
+            }
+            if n % 1024 == 1023 {
+                crate::cpu::flush_check();
+            }
+        }
+        return Ok(taken);
+    }
+}
