@@ -2152,6 +2152,23 @@ fn serve(ep: CapSlot) -> ! {
                     _ => ipc::Message::new(1),
                 }
             }
+            net::TCP_READY => {
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net) {
+                    Some(Net { tcp, sockets, .. }) => {
+                        // The reply is built in the buffer the request is read from.
+                        let n = msg.len().min(prism_abi::IPC_DATA_WORDS);
+                        let mut bits = [0u64; prism_abi::IPC_DATA_WORDS];
+                        for (i, b) in bits[..n].iter_mut().enumerate() {
+                            let h = msg.word(i) as usize;
+                            *b = if tcp.get(h).is_some_and(|c| c.is_some()) { readiness(sockets, tcp, h) } else { net::READY_ERROR };
+                        }
+                        bits[..n].iter().fold(ipc::Message::new(0), |m, b| m.word(*b))
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
             net::TCP_SUBSCRIBE => {
                 let h = msg.word(0) as usize;
                 let bits = msg.word(1);

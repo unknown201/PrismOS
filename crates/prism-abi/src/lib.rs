@@ -771,6 +771,10 @@ pub mod net {
     /// READY_SEND, READY_OPEN), data[1] = local IPv4 (the network's address), data[2] =
     /// local port, data[3] = bytes of the first waiting datagram.
     pub const UDP_INFO: u64 = 46;
+    /// Readiness of many TCP handles of the caller's network in one call (an epoll set):
+    /// data[i] = handle, at most IPC_DATA_WORDS. Reply label 0: data[i] = that handle's
+    /// readiness bits (READY_*; READY_ERROR alone for a handle that does not exist).
+    pub const TCP_READY: u64 = 47;
     /// The largest datagram payload carried (an Ethernet MTU minus IPv4 and UDP headers).
     pub const UDP_MAX_BYTES: usize = 1472;
 }
