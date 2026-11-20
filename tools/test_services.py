@@ -6,10 +6,15 @@ deploys or uploads; the disk image is opened with snapshot=on. Quick by design: 
 is seconds of protocol checks and a short load, not a soak.
 """
 import argparse
+import gzip
+import hashlib
+import http.client
+import json
 import os
 import shutil
 import socket
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -130,8 +135,92 @@ def redis_cases(port, seconds, report):
     return done
 
 
+def request(port, method, path, body=None, headers=None, timeout=60):
+    c = http.client.HTTPConnection('127.0.0.1', port, timeout=timeout)
+    c.request(method, path, body=body, headers=headers or {})
+    r = c.getresponse()
+    data = r.read()
+    c.close()
+    return r, data
+
+
+def site_connect(base, wait):
+    """The forwarded port where nginx answers and its proxied application does too."""
+    deadline, last = time.monotonic() + wait, None
+    while time.monotonic() < deadline:
+        for i in range(len(GUESTS)):
+            try:
+                if request(base + i, 'GET', '/requests', timeout=3)[0].status == 200: return base + i
+            except (OSError, http.client.HTTPException) as e:
+                last = e
+        time.sleep(1)
+    raise AssertionError(f'the site never answered on the forwarded ports: {last}')
+
+
+def site_cases(port, seconds, report):
+    r, data = request(port, 'GET', '/')
+    assert r.status == 200 and b'Served by nginx on PrismOS' in data and r.getheader('Server', '').startswith('nginx'), (r.status, data[:200])
+    r, data = request(port, 'GET', '/latest.json', headers={'Accept-Encoding': 'gzip'})
+    assert r.status == 200 and r.getheader('Content-Encoding') == 'gzip' and json.loads(gzip.decompress(data))['version'] == '1.0.0'
+    assert request(port, 'GET', '/missing')[0].status == 404
+    # The application behind the proxy, its rows in SQLite on the store mount.
+    r, data = request(port, 'POST', '/requests', json.dumps({'title': 'first', 'body': 'b' * 5000}), {'Content-Type': 'application/json'})
+    assert r.status == 201, (r.status, data)
+    first = json.loads(data)['id']
+    assert request(port, 'POST', f'/requests/{first}/vote')[0].status == 200
+    listed = json.loads(request(port, 'GET', '/requests')[1])
+    assert listed['requests'][0]['votes'] == 1 and listed['requests'][0]['source'], listed['requests'][0]
+    assert request(port, 'POST', '/requests', 'not json')[0].status == 400
+    report('static files, gzip and the proxied application OK')
+    # A large download, whole and by range, checked against the digest the site wrote.
+    want = request(port, 'GET', '/builds/big.sha256')[1].decode().strip()
+    start = time.monotonic()
+    r, data = request(port, 'GET', '/builds/big.bin', timeout=300)
+    took = time.monotonic() - start
+    assert r.status == 200 and hashlib.sha256(data).hexdigest() == want, (r.status, len(data))
+    r, part = request(port, 'GET', '/builds/big.bin', headers={'Range': 'bytes=1048570-2097161'})
+    assert r.status == 206 and part == data[1048570:2097162]
+    report(f'download: {len(data) >> 20} MiB in {took:.1f} s, {(len(data) >> 20) / took:.1f} MiB/s, digest and range OK')
+    # Many clients at once on keep-alive connections, connected one after the other (QEMU's
+    # forwarded port resets connections that arrive faster than it accepts them, on the
+    # host, before the guest sees anything). Each kind of request alone, then all together.
+    connections = []
+    for _ in range(48):
+        c = http.client.HTTPConnection('127.0.0.1', port, timeout=60)
+        c.connect()
+        connections.append(c)
+    written = 0
+    for name, kinds in (('static', (0,)), ('proxied reads', (1,)), ('proxied writes', (2,)), ('mixed', (0, 1, 2))):
+        counts, errors, stop = [0, 0, 0], [], time.monotonic() + seconds
+
+        def client(k):
+            try:
+                c, kind = connections[k], kinds[k % len(kinds)]
+                while time.monotonic() < stop:
+                    if kind == 0: c.request('GET', '/latest.json')
+                    elif kind == 1: c.request('GET', '/requests')
+                    else: c.request('POST', '/requests', json.dumps({'title': f'load {k}', 'body': 'x' * 200}), {'Content-Type': 'application/json'})
+                    r = c.getresponse()
+                    r.read()
+                    assert r.status in (200, 201), r.status
+                    counts[kind] += 1
+            except Exception as e:
+                errors.append(f'client {k} (kind {kind}) after {sum(counts)} requests: {e!r}')
+        threads = [threading.Thread(target=client, args=(k,)) for k in range(48)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        assert not errors, errors[:3]
+        written += counts[2]
+        report(f'48 connections, {name}, {seconds} s: ' + ', '.join(f'{n} {counts[k] / seconds:.0f}/s' for k, n in enumerate(('static', 'proxied reads', 'proxied writes')) if k in kinds))
+    for c in connections: c.close()
+    total = json.loads(request(port, 'GET', '/requests')[1])['count']
+    assert total == written + 1, (total, written)
+    return total
+
+
 def main():
     parser = argparse.ArgumentParser()
+    parser.add_argument('--service', default='redis', choices=['redis', 'site'], help='site: nginx in front of a Python service with SQLite (tools/build_alpine_service.py site)')
     parser.add_argument('--smp', default='2')
     parser.add_argument('--memory', default='2048')
     parser.add_argument('--bench', type=int, default=0, help='also run redis-benchmark in the guest with this many requests (needs --service redis-bench on the probe volume)')
@@ -140,7 +229,7 @@ def main():
     varsfile = OUT / 'ovmf-vars-services.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     base = 16379 + PORTS
-    forwards = ''.join(f',hostfwd=tcp:127.0.0.1:{base + i}-{guest}:6379' for i, guest in enumerate(GUESTS))
+    forwards = ''.join(f',hostfwd=tcp:127.0.0.1:{base + i}-{guest}:{6379 if options.service == 'redis' else 80}' for i, guest in enumerate(GUESTS))
     args = [str(QEMU), '-machine', 'q35', '-m', options.memory, '-smp', options.smp, *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
@@ -185,9 +274,29 @@ def main():
                 return until(marker, timeout, need)
 
             def report(text):
-                print('redis:', text, flush=True)
+                print(options.service + ':', text, flush=True)
 
             until(b'prism> ', 120)
+            if options.service == 'site':
+                shell('run site', b'site: nginx and the application started', 240)
+                try:
+                    port = site_connect(base, 90)
+                except AssertionError:
+                    # What runs, and what linuxd says of it, before QEMU goes.
+                    shell('ps', timeout=10, need=False)
+                    until(b'no such marker', 35, need=False)
+                    raise
+                rows = site_cases(port, options.seconds, report)
+                # A restart keeps the database and does not make the download again.
+                shell('stop site', timeout=30, need=False)
+                time.sleep(2)
+                shell('run site', b'site: nginx and the application started', 120)
+                port = site_connect(base, 90)
+                assert json.loads(request(port, 'GET', '/requests')[1])['count'] == rows, 'the database did not survive a restart'
+                report('restart keeps the database (SQLite in the store)')
+                print(shell('ps', timeout=10, need=False).decode(errors='replace'))
+                print('site: OK')
+                return
             shell('run redis', b'Ready to accept connections', 120)
             port = connect(base, 60)
             keys = redis_cases(port, options.seconds, report)
@@ -201,12 +310,22 @@ def main():
             if options.bench:
                 # redis-benchmark inside the guest, from a workload of its own to redis's address.
                 address = next(g for i, g in enumerate(GUESTS) if base + i == port)
+                # PRISM_TEST_PROF=1 (a kernel built with PRISM_KERNEL_PROF=1): where the CPUs were.
+                if os.environ.get('PRISM_TEST_PROF'): shell('top prof start', timeout=10, need=False)
                 out = shell(f'run redis-bench -h {address} -q -n {options.bench} -c 50 -t set,get', b'GET: ', 300)
                 out += until(bytes([10]), 10, need=False)
                 for line in out.decode(errors='replace').replace(chr(13), chr(10)).splitlines():
                     if 'requests per second' in line: report('in-guest redis-benchmark, 50 clients, ' + line.strip())
+                if os.environ.get('PRISM_TEST_PROF'):
+                    shell('top prof stop', timeout=10, need=False)
+                    until(b'no such marker', 8, need=False)
             print(shell('ps', timeout=10, need=False).decode(errors='replace'))
             print('redis: OK')
+        except BaseException:
+            # What the guest said meanwhile (the serial port is read only while a marker is awaited).
+            try: until(b'no such marker', 4, need=False)
+            except Exception: pass
+            raise
         finally:
             process.kill()
             process.wait()

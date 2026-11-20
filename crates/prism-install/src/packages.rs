@@ -69,6 +69,8 @@ pub const PACKAGES: &[Package] = &[
     // Unmodified Alpine build (tools/build_redis_probe.py). Too large for the ramdisk slot
     // beside the probes: `cargo xtask probe-boot --service redis --service redis-bench` packs it for local tests.
     Package { repo: &["redis", "redis-bench"], ..pkg("redis", &["linux"]) },
+    // nginx and Python from Alpine (tools/build_alpine_service.py site), as redis.
+    Package { repo: &["site"], ..pkg("site", &["linux"]) },
     Package {
         repo: &["frigate"],
         linux: &[
