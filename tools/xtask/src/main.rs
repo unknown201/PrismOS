@@ -19,6 +19,8 @@
 //!   cargo xtask linux                  build linux/* in the package container into out/linux
 //!   cargo xtask firmware               fetch the Turing GSP firmware into out/firmware
 //!   cargo xtask cuda                   compile gpu/kernels/*.cu to sm_75 cubins in the package container into out/cuda
+//!   cargo xtask check-production <archive>...  fail if a root file system archive holds a
+//!                                      development seed (opt/prism/seed) or a check fixture
 //!   cargo xtask digest <file>...       print each file's BLAKE3 (what `store fetch --blake3`
 //!                                      and a manifest's `rootfs_digest` take)
 //!
@@ -109,6 +111,44 @@ fn test_only(root: &Path, out: &Path) -> Vec<String> {
     names
 }
 
+/// The first entry of a tar archive a production volume must not hold: a development seed
+/// (`opt/prism/seed/`, Frigate's config with the camera credentials) or a check fixture. Reads
+/// only the headers.
+fn forbidden_in_production(path: &Path) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    const FIXTURES: &[&str] = &["app-probe.py", "db-check.py", "net-check.py", "rtsp-check.py", "gpu-detect.py", "gpu-decode.py", "file-locks.py", "filemap.py", "opt/probe/qualify_gpu.py"];
+    let mut f = fs::File::open(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+    let mut header = [0u8; 512];
+    let mut long_name: Option<String> = None;
+    loop {
+        if f.read_exact(&mut header).is_err() || header.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let field = |a: usize, b: usize| String::from_utf8_lossy(&header[a..b]).trim_end_matches('\0').to_string();
+        let size = u64::from_str_radix(field(124, 136).trim().trim_end_matches('\0'), 8).unwrap_or(0);
+        let kind = header[156];
+        let mut name = long_name.take().unwrap_or_else(|| {
+            let prefix = field(345, 500);
+            let n = field(0, 100);
+            if prefix.is_empty() { n } else { format!("{prefix}/{n}") }
+        });
+        if kind == b'L' {
+            // GNU long name: the next entry's name is this entry's data.
+            let mut data = vec![0u8; size as usize];
+            f.read_exact(&mut data).ok()?;
+            long_name = Some(String::from_utf8_lossy(&data).trim_end_matches('\0').to_string());
+            let pad = (512 - size % 512) % 512;
+            f.seek(SeekFrom::Current(pad as i64)).ok()?;
+            continue;
+        }
+        name = name.trim_start_matches("./").to_string();
+        if name.starts_with("opt/prism/seed/") || name == "opt/prism/seed" || FIXTURES.contains(&name.as_str()) {
+            return Some(name);
+        }
+        f.seek(SeekFrom::Current(size.div_ceil(512) as i64 * 512)).ok()?;
+    }
+}
+
 /// The BLAKE3 of a built archive: from `<file>.blake3` when it is newer than the file
 /// (the build tool writes it), else computed.
 fn archive_digest(path: &Path) -> String {
@@ -143,6 +183,20 @@ pub fn blake3_file(path: &Path) -> std::io::Result<String> {
 fn main() {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "build".into());
+    if cmd == "check-production" {
+        let mut bad = false;
+        for path in args {
+            match forbidden_in_production(Path::new(&path)) {
+                Some(entry) => {
+                    // The entry's name only: never what it holds.
+                    eprintln!("xtask: {path}: NOT for production: holds {entry}");
+                    bad = true;
+                }
+                None => println!("xtask: {path}: no seed or check fixture"),
+            }
+        }
+        std::process::exit(bad as i32);
+    }
     if cmd == "digest" {
         for path in args {
             match blake3_file(Path::new(&path)) {
@@ -244,6 +298,11 @@ fn main() {
             if production {
                 println!("xtask: production volume: {dropped} test program(s), check workload(s) and fixture(s) of the base image left out");
                 let archive = out.join("frigate-runtime/runtime-rootfs.tar");
+                // Never a seed (camera credentials) or a fixture in a production volume (audit
+                // F4.2, F5): the build tool refuses to write one, this refuses to pack one.
+                if let Some(bad) = forbidden_in_production(&archive) {
+                    panic!("{}: refused for a production volume: it holds {bad} (rebuild it with tools/build_frigate_runtime.py --assemble, without a seed)", archive.display());
+                }
                 tar.add_file("prism-frigate", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
                 if !in_store {
                     tar.add_file("prism-frigate-rootfs.tar", &fs::read(&archive).expect("assemble the Frigate runtime first"));
