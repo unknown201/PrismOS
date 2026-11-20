@@ -226,6 +226,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(waited)
         }
         Syscall::FutexReport => ok(crate::futex::report(a.saturating_mul(1_000_000))),
+        // The profiler samples every CPU and names every process's code addresses, and
+        // starting it takes about 1 MiB of kernel heap per CPU: a diagnostic, built in only
+        // with PRISM_KERNEL_PROF=1 (audit 2026-11-16, F11). Otherwise no caller may start it.
+        Syscall::Prof if option_env!("PRISM_KERNEL_PROF") != Some("1") => Err(Error::InvalidSyscall),
         Syscall::Prof => {
             match a {
                 1 => crate::prof::start(),

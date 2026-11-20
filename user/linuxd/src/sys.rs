@@ -132,7 +132,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_RT_SIGPENDING => ret(signal::sigpending(t, ti, a[0])),
         SYS_RT_SIGTIMEDWAIT => sigtimedwait(t, ti, a),
         SYS_SIGALTSTACK => ret(signal::sigaltstack(t, ti, a[0], a[1])),
-        SYS_PRCTL => ret(Ok(0)),
+        SYS_PRCTL => ret(prctl(t, a)),
         SYS_SCHED_GETPARAM => ret(if sched_target(t, a[0]) { t.mm.write_u32(a[1], 0).map(|_| 0) } else { Err(ESRCH) }),
         SYS_SCHED_GETSCHEDULER => ret(if sched_target(t, a[0]) { Ok(0) } else { Err(ESRCH) }),
         SYS_SCHED_SETPARAM | SYS_SCHED_SETSCHEDULER => ret((|| {
@@ -300,7 +300,8 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             FdKind::Remote(ino, _) => remote::fsync(ino).map(|_| 0),
             _ => Ok(0),
         })),
-        SYS_CHOWN | SYS_FCHOWN | SYS_FLOCK => ret(Ok(0)),
+        SYS_CHOWN | SYS_FCHOWN => ret(Ok(0)),
+        SYS_FLOCK => flock(t, a[0], a[1]),
         SYS_TRUNCATE | SYS_FTRUNCATE => ret(truncate(t, nr == SYS_FTRUNCATE, a[0], a[1])),
         SYS_GETDENTS64 => ret(getdents64(t, a[0], a[1], a[2])),
         SYS_FCNTL if matches!(a[1], 5..=7) => record_lock(t, a[0], a[1], a[2]),
@@ -2111,6 +2112,95 @@ pub fn retry_file_lock(file: crate::file_locks::File, lock: crate::file_locks::L
         Err(crate::file_locks::Error::Conflict) => None,
         Err(crate::file_locks::Error::Full) => Some(-37), // ENOLCK
         Err(crate::file_locks::Error::Invalid) => Some(-EINVAL),
+    }
+}
+
+/// flock(2) on the same table as fcntl locks: a whole-file lock owned by the process.
+/// Differences from Linux: the owner is the process, not the open file description (two
+/// descriptors of one process share the lock, closing any of them releases it, and a forked
+/// child does not inherit it), and an flock and an fcntl lock of the same process on the
+/// same file merge. A lock on something that is not a file (a pipe, a
+/// socket) succeeds as before: nothing but the holders of that descriptor can reach it.
+fn flock(t: &mut Task, fd: u64, op: u64) -> Action {
+    use crate::file_locks::{Error, Lock, Range};
+    const LOCK_SH: u64 = 1;
+    const LOCK_EX: u64 = 2;
+    const LOCK_NB: u64 = 4;
+    const LOCK_UN: u64 = 8;
+    let f = match t.fd(fd) { Ok(f) => f, Err(e) => return Action::Ret(-e) };
+    let (write, unlock) = match op & !LOCK_NB {
+        LOCK_SH => (false, false),
+        LOCK_EX => (true, false),
+        LOCK_UN => (false, true),
+        _ => return Action::Ret(-EINVAL),
+    };
+    let Some(file) = lock_identity(t.pid, &f.kind) else { return Action::Ret(0) };
+    let backing = f.kind.clone();
+    let lock = Lock { owner: t.pid, range: Range { start: 0, end: None }, write };
+    match FILE_LOCKS.lock().set(file, lock, unlock) {
+        Ok(()) => Action::Ret(0),
+        Err(Error::Conflict) if op & LOCK_NB == 0 => Action::Park(Wait::FileLock { file, lock, _file: backing }),
+        Err(Error::Conflict) => Action::Ret(-EAGAIN), // EWOULDBLOCK
+        Err(Error::Full) => Action::Ret(-37),          // ENOLCK
+        Err(Error::Invalid) => Action::Ret(-EINVAL),
+    }
+}
+
+/// prctl(2): the options PrismOS honours or that are true by construction answer as Linux
+/// does; any other option is EINVAL, as on a Linux kernel built without it, so a program
+/// that asks for a protection it would not get (seccomp, a parent-death signal, a
+/// subreaper) learns that instead of believing it.
+fn prctl(t: &mut Task, a: [u64; 6]) -> R {
+    const PR_SET_PDEATHSIG: u64 = 1;
+    const PR_GET_PDEATHSIG: u64 = 2;
+    const PR_GET_DUMPABLE: u64 = 3;
+    const PR_SET_DUMPABLE: u64 = 4;
+    const PR_SET_NAME: u64 = 15;
+    const PR_GET_NAME: u64 = 16;
+    const PR_GET_SECCOMP: u64 = 21;
+    const PR_CAPBSET_READ: u64 = 23;
+    const PR_CAPBSET_DROP: u64 = 24;
+    const PR_SET_TIMERSLACK: u64 = 29;
+    const PR_GET_TIMERSLACK: u64 = 30;
+    const PR_GET_CHILD_SUBREAPER: u64 = 37;
+    const PR_SET_NO_NEW_PRIVS: u64 = 38;
+    const PR_GET_NO_NEW_PRIVS: u64 = 39;
+    const PR_SET_THP_DISABLE: u64 = 41;
+    const PR_GET_THP_DISABLE: u64 = 42;
+    const CAP_LAST_CAP: u64 = 40;
+    match a[0] {
+        // No parent-death signal is delivered; clearing one is all that is true.
+        PR_SET_PDEATHSIG => if a[1] == 0 { Ok(0) } else { Err(EINVAL) },
+        PR_GET_PDEATHSIG => t.mm.write_u32(a[1], 0).map(|_| 0),
+        // Nothing can trace or dump another program's memory, whatever the flag says.
+        PR_GET_DUMPABLE => Ok(1),
+        PR_SET_DUMPABLE => if a[1] <= 1 { Ok(0) } else { Err(EINVAL) },
+        // Thread names are cosmetic here; the pointer is still checked.
+        PR_SET_NAME => t.mm.slice(a[1], 1).map(|_| 0),
+        PR_GET_NAME => {
+            let out = t.mm.output_slice(a[1], 16)?;
+            out.fill(0);
+            let comm = t.name.rsplit('/').next().unwrap_or(&t.name).as_bytes();
+            let n = comm.len().min(15);
+            out[..n].copy_from_slice(&comm[..n]);
+            Ok(0)
+        }
+        // No seccomp: mode 0 (disabled). PR_SET_SECCOMP falls to EINVAL below.
+        PR_GET_SECCOMP => Ok(0),
+        // No Linux capabilities exist to hold or drop.
+        PR_CAPBSET_READ => if a[1] <= CAP_LAST_CAP { Ok(0) } else { Err(EINVAL) },
+        PR_CAPBSET_DROP => if a[1] <= CAP_LAST_CAP { Ok(0) } else { Err(EINVAL) },
+        PR_SET_TIMERSLACK => Ok(0),
+        PR_GET_TIMERSLACK => Ok(50_000),
+        PR_GET_CHILD_SUBREAPER => t.mm.write_u32(a[1], 0).map(|_| 0),
+        // execve never raises privileges here (no set-user-ID, no file capabilities), so
+        // the flag is always in force.
+        PR_SET_NO_NEW_PRIVS => if a[1] == 1 && a[2..5].iter().all(|&v| v == 0) { Ok(0) } else { Err(EINVAL) },
+        PR_GET_NO_NEW_PRIVS => Ok(1),
+        // No transparent huge pages to disable.
+        PR_SET_THP_DISABLE => if a[1] <= 1 { Ok(0) } else { Err(EINVAL) },
+        PR_GET_THP_DISABLE => Ok(0),
+        _ => Err(EINVAL),
     }
 }
 
