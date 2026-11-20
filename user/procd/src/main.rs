@@ -131,10 +131,20 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
     g
 }
 
+/// The memory a workload's manifest declares (`[program] memory = "6G"`): `memory=<MiB>`
+/// in its components' services.
+fn declared_memory(services: &[String]) -> Option<u64> {
+    services.iter().find_map(|s| s.strip_prefix("memory=")).and_then(|m| m.parse().ok())
+}
+
 /// The budget a principal's programs on this node draw on: the machine's for `system`,
-/// `console` and admins, else a sub-budget made once (authd's limit, by default a quarter of
-/// the node's memory) that all their programs here share.
-fn pool_for(badge: u64) -> Result<CapSlot, String> {
+/// `console` and admins, else a sub-budget made once that all their programs here share:
+/// authd's limit (by default a quarter of the node's memory), or what the workload's
+/// manifest declares (`memory`, ADR-018 step 3: a Linux program in an instance of its own
+/// is charged everything, its linuxd, its memory and its `memory:` mounts). A declared
+/// budget above an admin's explicit limit, or above what the node has free, refuses the
+/// start, with the refusal in the audit trail.
+fn pool_for(badge: u64, declared_mib: Option<u64>) -> Result<CapSlot, String> {
     let pid = auth::principal_of(badge);
     if auth::is_machine(badge) {
         return Ok(slots::MEMORY_POOL);
@@ -147,7 +157,25 @@ fn pool_for(badge: u64) -> Result<CapSlot, String> {
     if mib == 0 {
         return Ok(slots::MEMORY_POOL);
     }
-    let frames = (if mib == u64::MAX { *NODE_FRAMES.lock() / 4 } else { mib * 256 }).max(256);
+    let refuse = |why: String| {
+        prism_rt::auth::note(AUTHD, badge, false, "run", &alloc::format!("memory {} MiB: {why}", declared_mib.unwrap_or(0)));
+        Err(alloc::format!("memory budget refused: {why}"))
+    };
+    let frames = match declared_mib {
+        Some(want) => {
+            if mib != u64::MAX && want > mib {
+                return refuse(alloc::format!("the manifest declares {want} MiB, above the principal's limit of {mib} MiB (`user limit <name> memory <MiB>`)"));
+            }
+            let free = mem::pool_remaining().unwrap_or(0);
+            if want * 256 > free {
+                return refuse(alloc::format!("the manifest declares {want} MiB, the node has {} MiB free", free / 256));
+            }
+            want * 256
+        }
+        None if mib == u64::MAX => *NODE_FRAMES.lock() / 4,
+        None => mib * 256,
+    }
+    .max(256);
     // The same budget while the limit stays; a changed limit makes a new one (programs
     // already running keep drawing on the old).
     if let Some(&(_, f, p)) = TABLE.lock().pools.iter().find(|(id, _, _)| *id == pid)
@@ -518,7 +546,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     // Its declared shares, for sharefsd here (checked by `shares::check` when it was placed).
     shares::register(badge, services)?;
     let user = prism_rt::auth::name_of(AUTHD, badge);
-    let pool = match under_process_limit(badge).and_then(|_| pool_for(badge)) {
+    let pool = match under_process_limit(badge).and_then(|_| pool_for(badge, declared_memory(services))) {
         Ok(p) => p,
         Err(e) => {
             if owned {
@@ -1451,10 +1479,14 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
 /// their programs (Frigate's on VM 135): Linux programs then run under the node-wide linuxd
 /// unless their manifest asks for an instance.
 static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// No Linux program in an instance, whatever its manifest says (procd started with
+/// `linux-instance=0`: the host's `opt/prism/linux-instance` is `0`): the fallback to the
+/// node-wide linuxd without editing a manifest.
+static LINUX_INSTANCE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Whether a Linux program with these services runs under the node-wide linuxd.
 fn linux_shared(services: &[String]) -> bool {
-    if services.iter().any(|s| s == "linux-shared") {
+    if services.iter().any(|s| s == "linux-shared") || LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     !(LINUX_INSTANCE.load(core::sync::atomic::Ordering::Relaxed) || services.iter().any(|s| s == "linux-instance"))
@@ -1463,6 +1495,10 @@ fn linux_shared(services: &[String]) -> bool {
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
     assert_eq!(info.magic, PROGRAM_INFO_MAGIC);
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-instance=0")) {
+        LINUX_INSTANCE_OFF.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: every Linux program runs under the node-wide linuxd (linux-instance=0), even one whose manifest asks for an instance");
+    }
     if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-instance")) {
         LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
         dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
@@ -1912,7 +1948,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         // node runs Linux programs on the node-wide linuxd).
         let instance = if is_linux && !linux_shared(&tr.services) {
             let badge = badge_of(&tr.services);
-            let made = under_process_limit(badge).and_then(|_| pool_for(badge)).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority));
+            let made = under_process_limit(badge).and_then(|_| pool_for(badge, declared_memory(&tr.services))).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority));
             match made {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -1962,7 +1998,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             // recreated from the blob (the boot image too: it is not copied across). Its
             // owner's badge and budget come with it.
             let mut made = Vec::new();
-            let pool = pool_for(badge_of(&tr.services))?;
+            let pool = pool_for(badge_of(&tr.services), declared_memory(&tr.services))?;
             let grants = service_grants(&tr.services, con, net, pool, &mut made);
             let mut reserved: u64 = 1 << slots::SELF_PROCESS;
             for g in &grants {

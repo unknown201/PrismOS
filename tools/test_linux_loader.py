@@ -436,6 +436,14 @@ def main():
                          # (linuxd then faults the program, as Linux's OOM killer would end it).
                          ('run isolation-hog', b'linuxd: out of memory populating'),
                          ('stop isolation-hog', b'isolation-hog: stopping'),
+                         # ADR-018 step 3: a budget the manifest declares (`memory = "192M"`)
+                         # is the instance's: it runs out there alone. One no node can cover
+                         # is refused at start, in the audit trail.
+                         ('run isolation-budget', b'linuxd: out of memory populating'),
+                         ('stop isolation-budget', b'isolation-budget: stopping'),
+                         ('run isolation-toobig', b'memory budget refused'),
+                         ('stop isolation-toobig', b'isolation-toobig: stopping'),
+                         ('user audit 5 isolation-toobig', b'the node has'),
                          ('stop isolation-load', b'isolation-load: stopping'),
                          ('ps', b'python-probe: isolation beat OK'),
                          # ADR-018 step 1 under the node-wide linuxd (one pid space): a program
@@ -647,6 +655,11 @@ def main():
                 assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
                 print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
                 cases = []
+            if os.environ.get('PRISM_LINUX_INSTANCE'):
+                # Every Linux program in an instance of its own: the attacker's and the target's
+                # pids are different spaces (ESRCH is as good as EPERM there), and `gone` (which
+                # tells a live process by EPERM) has nothing to see across instances.
+                cases = [(c.replace('signal-isolation attack ', 'signal-isolation attack-separate '), e) for c, e in cases if 'signal-isolation gone' not in c]
             share_lists = []
             target = node = tree = held = None
             for command, expect in cases:

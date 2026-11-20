@@ -1,0 +1,17 @@
+# ADR-018 step 3 (--isolation): a budget no node here can cover: procd refuses the start
+# and the refusal is in `user audit`.
+[program]
+name = "isolation-toobig"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+memory = "64T"
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /isolation.py beat 10"
+movable = false
+linux_instance = true

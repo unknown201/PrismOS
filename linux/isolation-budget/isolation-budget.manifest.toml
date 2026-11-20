@@ -1,0 +1,18 @@
+# ADR-018 step 3 (tools/test_linux_loader.py --isolation): a Linux program in an instance
+# of its own with a declared budget (`memory`): it allocates until the budget says no, in
+# its instance alone; the other programs and the node keep running.
+[program]
+name = "isolation-budget"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+memory = "192M"
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /isolation.py hog"
+movable = false
+linux_instance = true
