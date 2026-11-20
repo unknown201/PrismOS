@@ -265,6 +265,20 @@ impl Manifest {
                                 c.services.push(alloc::format!("mount={m}"));
                             }
                         }
+                        "ramdisk" => {
+                            // Only these parts of the boot image (`ramdisk = ["ui/"]`): the
+                            // gated `ramdisk` service, narrowed to the pages the entries under
+                            // these prefixes span (procd: a FrameSub view).
+                            for p in parse_array(value) {
+                                if p.is_empty() || p.split('/').any(|x| x == "..") {
+                                    return Err(alloc::format!("line {}: ramdisk entries are path prefixes in the boot image", lineno + 1));
+                                }
+                                c.services.push(alloc::format!("ramdisk-prefix={p}"));
+                            }
+                            if !c.services.iter().any(|s| s == "ramdisk") {
+                                c.services.push(String::from("ramdisk"));
+                            }
+                        }
                         "trace" => {
                             if value == "true" {
                                 c.services.push(String::from("trace"));

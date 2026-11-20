@@ -1,0 +1,10 @@
+# Test (test_linux_loader.py): a program given only the boot image's ui/ entries
+# (`ramdisk = ["ui/"]`): it finds ui/index.html, not init, and sees a few pages, not the image.
+[program]
+name = "ramdisk-view"
+
+[[component]]
+name = "ramdisk-view"
+binary = "hello"
+args = "--ramdisk-view"
+ramdisk = ["ui/"]

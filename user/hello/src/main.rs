@@ -58,6 +58,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--ramdisk-view") {
+        say(&match ramdisk_view_test() {
+            Ok(s) => alloc::format!("\r\nramdisk-view: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nramdisk-view: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--frame-sub") {
         say(&match frame_sub_test() {
             Ok(s) => alloc::format!("\r\nframe-sub: OK {s}\r\n"),
@@ -268,6 +275,33 @@ fn frame_sub_test() -> Result<alloc::string::String, alloc::string::String> {
 }
 
 use alloc::string::String;
+
+/// What the boot image capability procd gave shows (`ramdisk = ["ui/"]`): its ui/ files and
+/// nothing like the whole image.
+fn ramdisk_view_test() -> Result<String, String> {
+    let (_, pages) = mem::frame_info(slots::RAMDISK).map_err(|e| alloc::format!("no ramdisk capability: {e:?}"))?;
+    let va = mem::map_frame(slots::RAMDISK, pages, Rights::READ).map_err(|e| alloc::format!("map: {e:?}"))?;
+    // SAFETY: `pages` pages mapped read-only at va.
+    let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (pages * 4096) as usize) };
+    let start = (0..rd.len() / 512)
+        .map(|b| b * 512)
+        .find(|&at| rd.get(at + 257..at + 262) == Some(b"ustar") && prism_tar::Archive::new(&rd[at..]).entries().next().is_some_and(|e| e.name.starts_with("ui/")))
+        .ok_or("no ui/ entry in the view")?;
+    let archive = prism_tar::Archive::new(&rd[start..]);
+    let index = archive.find("ui/index.html").map(|e| e.data.len());
+    let init = archive.find("init").is_some();
+    // Copied out before the unmap: the names point into the mapping.
+    let names: alloc::vec::Vec<String> = archive.entries().map(|e| String::from(e.name)).collect();
+    let _ = mem::unmap_from(0, va, pages);
+    let Some(index) = index else { return Err(String::from("ui/index.html not in the view")) };
+    if init || names.iter().any(|n| !n.starts_with("ui/")) {
+        return Err(alloc::format!("the view holds more than ui/: {names:?}"));
+    }
+    if pages > 2048 {
+        return Err(alloc::format!("the view is {pages} pages: the whole image?"));
+    }
+    Ok(alloc::format!("({pages} pages; ui/index.html {index} bytes; entries {})", names.join(" ")))
+}
 
 // --- capability slot limit self-test (`hello --capslots`) ---------------------------------
 //
