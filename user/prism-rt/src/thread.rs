@@ -66,9 +66,9 @@ pub fn foreign_interrupt(thread: CapSlot) -> Result<()> {
 }
 
 /// Start (`true`) the kernel's profiler, or stop it and have it print its report on the
-/// kernel console.
-pub fn prof(start: bool) {
-    let _ = syscall1(Syscall::Prof, start as u64);
+/// kernel console. Refused unless the kernel was built with `PRISM_KERNEL_PROF=1`.
+pub fn prof(start: bool) -> Result<()> {
+    check(syscall1(Syscall::Prof, start as u64)).map(|_| ())
 }
 
 /// Print futex waits older than `min_age_s` seconds on the kernel console.

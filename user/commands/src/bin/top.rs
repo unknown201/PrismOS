@@ -14,12 +14,15 @@ fn main(_arg: u64) {
     #[allow(unused_variables)]
     let a = prism_commands::args();
     match a.trim() {
-        "prof start" => {
-            prism_rt::thread::prof(true);
-            cprint!(&con, "profiling; `top prof stop` prints the report on the kernel console
-");
+        "prof start" => match prism_rt::thread::prof(true) {
+            Ok(()) => cprint!(&con, "profiling; `top prof stop` prints the report on the kernel console
+"),
+            Err(_) => cprint!(&con, "the profiler is not in this kernel (build it with PRISM_KERNEL_PROF=1)
+"),
+        },
+        "prof stop" => {
+            let _ = prism_rt::thread::prof(false);
         }
-        "prof stop" => prism_rt::thread::prof(false),
         _ => prism_commands::top(&con),
     }
 }
