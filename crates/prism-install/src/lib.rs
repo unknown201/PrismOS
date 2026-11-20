@@ -30,6 +30,9 @@ pub struct Install {
     pub packages: Vec<String>,
     /// `[[network]]`: networks to define (`net define <name> vlan <id>`).
     pub networks: Vec<Network>,
+    /// `[[share]]`: declared shares to define (`share define <name> <target> folder <dir>...
+    /// [rw] [credential <line>]`): the record a manifest's `[[component.share]]` names.
+    pub shares: Vec<Share>,
     /// `[[policy]]`: rules to add (`policy allow|deny <rule>`).
     pub policies: Vec<Policy>,
     /// `[[fetch]]`: objects fetched into the store once.
@@ -37,7 +40,7 @@ pub struct Install {
     /// `[[start]] workload`: workloads to start.
     pub starts: Vec<String>,
     /// Sections and keys this version does not know: ignored, reported here (a newer
-    /// manifest, for example `[[share]]`, still installs what this version understands).
+    /// manifest, for example `[[mount]]`, still installs what this version understands).
     pub warnings: Vec<String>,
 }
 
@@ -45,6 +48,37 @@ pub struct Install {
 pub struct Network {
     pub name: String,
     pub vlan: Option<u16>,
+}
+
+/// A declared share record (procd's `share define`): never a password, which stays on the
+/// host (fw_cfg `opt/prism/share-credentials`).
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Share {
+    pub name: String,
+    /// `//server[:port]/share`.
+    pub target: String,
+    /// Share-relative folders programs may see (at least one).
+    pub folders: Vec<String>,
+    pub rw: bool,
+    /// The host credential line to use, by its first field; empty: the record's name.
+    pub credential: String,
+}
+
+impl Share {
+    /// The `share define` line for it.
+    pub fn define_line(&self) -> String {
+        let mut line = format!("define {} {}", self.name, self.target);
+        for f in &self.folders {
+            line.push_str(&format!(" folder {f}"));
+        }
+        if self.rw {
+            line.push_str(" rw");
+        }
+        if !self.credential.is_empty() {
+            line.push_str(&format!(" credential {}", self.credential));
+        }
+        line
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -90,6 +124,31 @@ pub fn parse(text: &str) -> Result<Install, String> {
                     }
                 }
                 m.networks.push(Network { name: name.ok_or_else(|| format!("{}: needs a name", at("")))?, vlan });
+            }
+            ("share", true) => {
+                let mut s = Share::default();
+                for (k, v) in &t.keys {
+                    let text = || v.str().map(|x| x.to_string()).ok_or_else(|| format!("{}: expected a string", at(k)));
+                    match k.as_str() {
+                        "name" => s.name = text()?,
+                        "target" => s.target = text()?,
+                        "folders" => s.folders = v.strs().ok_or_else(|| format!("{}: expected a list of strings", at(k)))?,
+                        "folder" => s.folders.push(text()?),
+                        "mode" => {
+                            s.rw = match text()?.as_str() {
+                                "rw" => true,
+                                "ro" => false,
+                                _ => return Err(format!("{}: mode is \"ro\" or \"rw\"", at(k))),
+                            }
+                        }
+                        "credential" => s.credential = text()?,
+                        _ => m.warnings.push(format!("{}: unknown key, ignored", at(k))),
+                    }
+                }
+                if s.name.is_empty() || !s.target.starts_with("//") || s.folders.is_empty() {
+                    return Err(format!("{}: needs a name, a target `//server/share` and at least one folder", at("")));
+                }
+                m.shares.push(s);
             }
             ("policy", true) => {
                 let mut rule = None;
@@ -182,10 +241,20 @@ workload = "prism-frigate"
 
     #[test]
     fn unknown_sections_and_keys_warn() {
-        let m = parse("[install]\nname = \"x\"\ncolour = \"red\"\n[[share]]\nname = \"skydrive\"\npath = \"//s/x\"\n[[policy]]\nallow = \"use share:skydrive to svc:a\"\n").unwrap();
+        let m = parse("[install]\nname = \"x\"\ncolour = \"red\"\n[[mount]]\nname = \"skydrive\"\npath = \"//s/x\"\n[[policy]]\nallow = \"use share:skydrive to svc:a\"\n").unwrap();
         assert_eq!(m.policies.len(), 1);
         assert_eq!(m.warnings.len(), 2, "{:?}", m.warnings);
-        assert!(m.warnings[1].contains("[[share]]"));
+        assert!(m.warnings[1].contains("[[mount]]"));
+    }
+
+    #[test]
+    fn shares_parse_to_define_lines() {
+        let m = parse("[[share]]\nname = \"frigate-media\"\ntarget = \"//10.20.25.5/skydrive\"\nfolders = [\"prismos-frigate\"]\nmode = \"rw\"\n").unwrap();
+        assert_eq!(m.shares.len(), 1);
+        assert_eq!(m.shares[0].define_line(), "define frigate-media //10.20.25.5/skydrive folder prismos-frigate rw");
+        assert!(m.warnings.is_empty(), "{:?}", m.warnings);
+        assert!(parse("[[share]]\nname = \"a\"\ntarget = \"//s/x\"\n").unwrap_err().contains("folder"));
+        assert!(parse("[[share]]\nname = \"a\"\ntarget = \"//s/x\"\nfolder = \"f\"\nmode = \"rx\"\n").is_err());
     }
 
     #[test]
