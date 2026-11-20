@@ -892,6 +892,10 @@ pub mod svc {
     pub const SEAL: u64 = 5;
     /// The badge on authd's svc capability.
     pub const AUTHD_BADGE: u64 = 0xFFFF_FFF1_0000_0000;
+    /// Start an optional service init wires (linuxd, sharefsd, gpud, detectd) whose package
+    /// is now installed: bytes = name. Reply label 0 bytes = report; 1 bytes = error.
+    /// Unbadged callers (pkgd) or an admin.
+    pub const START: u64 = 6;
     pub const ROLLBACK_MS: u64 = 5000;
 }
 

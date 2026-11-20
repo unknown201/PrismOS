@@ -286,19 +286,26 @@ fn pkg_update_all(con: &Console) {
 }
 
 pub fn svc_cmd(con: &Console, rest: &str) {
-    let (op, _arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let (op, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let arg = arg.trim();
     let label = match op {
         "list" | "" => prism_abi::svc::LIST,
         "reboot" => prism_abi::svc::REBOOT,
+        // An optional service (linuxd, sharefsd, gpud, detectd) whose package is installed.
+        "start" if !arg.is_empty() => prism_abi::svc::START,
         _ => {
-            cprint!(con, "usage: svc list | reboot\r\n");
+            cprint!(con, "usage: svc list | reboot | start <linuxd|sharefsd|gpud|detectd>\r\n");
             return;
         }
     };
     if label == prism_abi::svc::REBOOT {
         con.write("rebooting this node...\r\n");
     }
-    match ipc::Message::new(label).call(slots::ARG5) {
+    let mut m = ipc::Message::new(label);
+    if label == prism_abi::svc::START {
+        m = m.bytes(arg.as_bytes());
+    }
+    match m.call(slots::ARG5) {
         Ok(r) => {
             let mut b = [0u8; 936];
             let n = r.bytes_at(0, &mut b);
