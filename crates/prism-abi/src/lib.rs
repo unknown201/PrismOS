@@ -204,6 +204,11 @@ pub enum Syscall {
     /// ones copied for a write. `OutOfMemory` when the object's pool or the frames run
     /// out (instead of a fault the caller cannot survive), `NoRights`, `Fault`.
     MemTouch = 93,
+    /// (frame, first page, pages, rights) -> a Frame cap covering only those pages of
+    /// `frame` (they stay its frames: nothing is copied or charged). Its rights are the
+    /// given ones within the source capability's (never wider); mapping through it reaches
+    /// no page outside the range. InvalidArgument for a range outside the frame.
+    FrameSub = 94,
 
     // IPC
     /// () -> Endpoint cap
@@ -302,6 +307,7 @@ impl Syscall {
             91 => AnonClone,
             92 => AnonAttach,
             93 => MemTouch,
+            94 => FrameSub,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

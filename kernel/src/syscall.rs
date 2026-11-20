@@ -531,6 +531,17 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.r8 = dirty;
             ok(present.count_ones() as u64)
         }
+        Syscall::FrameSub => {
+            let (parent, rights) = {
+                let caps = proc_.caps.lock();
+                let (frame, cap) = caps.frame(a as u32, Rights::empty())?;
+                (frame, cap.rights)
+            };
+            let (first, count) = (usize::try_from(b).map_err(|_| Error::InvalidArgument)?, usize::try_from(c).map_err(|_| Error::InvalidArgument)?);
+            let view = crate::obj::FrameObj::view(&parent, first, count).ok_or(Error::InvalidArgument)?;
+            let rights = rights & Rights::from_bits_truncate(d as u32);
+            ok(proc_.caps.lock().insert(0, Capability::new(Object::Frame(view), rights))? as u64)
+        }
         Syscall::MemInfo => {
             let caps = proc_.caps.lock();
             let (frame, _) = caps.frame(a as u32, Rights::empty())?;
