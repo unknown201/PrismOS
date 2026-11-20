@@ -2,13 +2,18 @@
 
     cargo xtask build
     cargo build -p prism-rec --example record
-    python tools/test_recorder.py [--accel whpx|tcg] [--clip doorbell_main] [--seconds 36]
+    python tools/test_recorder.py [--accel whpx|tcg] [--clip doorbell_main] [--seconds 36] [--share]
 
 Starts tools/fixtures/fake-camera.py on this PC (a clip from out/camera-bench over RTSP
 with Digest authentication), boots the image, runs `recorder-check` against it, and
 compares the segments it put on the store with the ones the same code writes on the PC
 from the same camera (examples/record.rs): three segments, ten seconds apart, of the PC's
-sizes (as far as `store ls` prints them). Never deploys or uploads.
+sizes (as far as `store ls` prints them). With --share the segments go to a share spool
+instead: tools/smb_server.py serves out/share-bench-root as //10.0.2.2:14450/bench, the
+guest declares it (`share define bench-rw ... folder prismos-scratch rw`), the recorder
+(rec-share) is refused until `use share:bench-rw` is allowed, then writes its
+segments where its manifest's `spool` mount says, and they are read from the server's
+folder here. Never deploys or uploads.
 """
 import argparse
 import importlib.util
@@ -151,12 +156,22 @@ def main():
     parser.add_argument('--smp', default='4')
     parser.add_argument('--trim', action='store_true', help='nobody takes the segments: after 100 s the spool holds the newest two and those since')
     parser.add_argument('--audio', action='store_true', help='the fake camera also sends AAC, which the segments must hold')
+    parser.add_argument('--share', action='store_true', help='the spool on a declared share (rec-share) served by tools/smb_server.py on this PC')
     parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
     parser.add_argument('--measure', choices=('native', 'ffmpeg'), help='five cameras in Frigate, a minute of the profiler (needs cargo xtask probe-boot --frigate)')
     options = parser.parse_args()
     if options.frigate or options.measure:
         return with_frigate(options)
     camera = fake_camera(options.clip)
+    share_dir = None
+    if options.share:
+        sys.path.insert(0, str(ROOT / 'tools'))
+        import smb_server
+        share_root = OUT / 'share-bench-root'
+        share_dir = share_root / 'prismos-scratch' / 'rec-spool'
+        shutil.rmtree(share_dir, ignore_errors=True)
+        (share_root / 'prismos-scratch').mkdir(parents=True, exist_ok=True)
+        smb_server.Server(share_root, 'bench', '', '').start('127.0.0.1', 14450)
     stream = options.clip + ('?audio=1' if options.audio else '')
     here = on_this_pc(stream, 25, OUT / 'rec-check-pc')
     assert len(here) >= 2, here
@@ -207,13 +222,23 @@ def main():
 
             until(b'procd: workload webd at', 300 if options.accel == 'tcg' else 90)
             command('')
-            command(f'run recorder-check media=/var/recorder-check tag=recorder-check {'keep=2 ' if options.trim else ''}cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}',
-                    b'recorderd: test: recording', 90)
+            program = 'rec-share' if options.share else 'recorder-check'
+            run = f'run {program} media=/var/{program} tag={program} {'keep=2 ' if options.trim else ''}{'share-spool ' if options.share else ''}cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}'
+            if options.share:
+                command('share define bench-rw //10.0.2.2:14450/bench folder prismos-scratch rw', b'bench-rw: ', 30)
+                command(run, b'workload rec-share: not allowed', 90)
+                command('stop rec-share', b'stopp', 30)
+                command('policy allow use share:bench-rw to svc:rec-share', b'rule added', 30)
+                print('recorder: refused until use share:bench-rw was allowed OK', flush=True)
+            command(run, b'recorderd: test: recording', 90)
             print('recorder: the session is up in the guest', flush=True)
             time.sleep(100 if options.trim else options.seconds)
-            listing = command('store ls /var/recorder-check/spool')
+            if options.share:
+                listing = ''.join(f'{f.stat().st_size / 1024:.1f} KiB  {f.name}\n' for f in sorted(share_dir.iterdir())) if share_dir.is_dir() else ''
+            else:
+                listing = command('store ls /var/recorder-check/spool')
             print(listing.strip()[-900:], flush=True)
-            command('stop recorder-check', b'stopp', 30)
+            command(f'stop {program}', b'stopp', 30)
         finally:
             if serial:
                 serial.close()
@@ -232,15 +257,16 @@ def main():
         assert 3 <= len(names) <= 7, f'{len(names)} segment(s) in a spool that keeps two: {names}'
         print(f'recorder: the spool was trimmed to its newest segments ({len(names)} left of about ten) OK', flush=True)
         return
-    assert len(names) >= 3, f'{len(names)} segment(s) on the store after {options.seconds} s: {names}'
+    where = 'on the share' if options.share else 'on the store'
+    assert len(names) >= 3, f'{len(names)} segment(s) {where} after {options.seconds} s: {names}'
     expect = sorted(size / 1024 for _, size in here[:2])
-    assert all(any(abs(e - got) <= max(0.06, got * 0.011) for got in sizes) for e in expect), f'segment sizes on the store {sizes} KiB, on this PC {expect} KiB'
+    assert all(any(abs(e - got) <= max(0.06, got * 0.011) for got in sizes) for e in expect), f'segment sizes {where} {sizes} KiB, on this PC {expect} KiB'
     # Names ten seconds apart (a second's rounding either way): every segment was cut at
     # the camera's key frame at 10 s.
     stamps = sorted(int(n[5:19]) for n in names)
     steps = [(b // 100 * 60 + b % 100) - (a // 100 * 60 + a % 100) for a, b in zip(stamps, stamps[1:])]
     assert all(9 <= s <= 11 for s in steps), f'segments not 10 s apart: {names}'
-    print(f'recorder: {len(names)} segments on the store, 10 s apart, of the sizes this PC wrote OK', flush=True)
+    print(f'recorder: {len(names)} segments {where}, 10 s apart, of the sizes this PC wrote OK', flush=True)
 
 
 if __name__ == '__main__':

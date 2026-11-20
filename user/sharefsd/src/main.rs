@@ -1,8 +1,7 @@
 //! `sharefsd`: remote shares for Linux programs. A manifest mounts
 //! `share://<server>/<share>[/<path>]`; linuxd asks this service to connect to the share
 //! (SMB2/3 over `netd` TCP, as a named user, an anonymous or a guest session) and to open,
-//! read, list and, inside the writable top-level directories (`share::WRITABLE`), write
-//! files (`prism_abi::share`).
+//! read, list and, where the share's record allows it, write files (`prism_abi::share`).
 //!
 //! One connection per (server, share), made on first use and remade after a transport
 //! error (open handles on it are then gone: their next use fails with EIO). Every request
@@ -435,10 +434,13 @@ struct Grant {
     /// The host credential line to use (its first field), or empty: the record's name,
     /// then `server/share`.
     credential: String,
+    /// The component's mounts inside this share: (label, path), for MOUNT.
+    mounts: Vec<(String, String)>,
 }
 
-/// Legacy `share://` connections may write only under these top-level folders (what
-/// share::WRITABLE was); declared shares say their own.
+/// Legacy `share://` connections may write only under these top-level folders (the
+/// scratch folder of the tests and Frigate's, as before declared shares); declared shares
+/// say their own.
 const LEGACY_WRITABLE: &[&str] = &["prismos-scratch", "prismos-frigate"];
 
 struct Open {
@@ -652,7 +654,7 @@ impl Service {
     /// procd's grant: `badge` may use the declared share `name` (replacing an earlier one).
     fn grant(&mut self, badge: u64, rw: bool, text: &str) -> R<()> {
         let mut f = text.split('\0');
-        let (name, target, folders, credential) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        let (name, target, folders, credential, mounts) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
         if name.is_empty() || !target.contains('/') {
             return Err(EINVAL);
         }
@@ -660,10 +662,31 @@ impl Service {
         if folders.is_empty() || folders.iter().any(|d| d.is_empty()) {
             return Err(EINVAL);
         }
+        let mut labelled = Vec::new();
+        for m in mounts.split(';').filter(|m| !m.is_empty()) {
+            let (label, path) = m.split_once('=').ok_or(EINVAL)?;
+            let path = clean(path)?;
+            if label.is_empty() || !folders.iter().any(|d| under(&path, d)) {
+                return Err(EINVAL);
+            }
+            labelled.push((String::from(label), path));
+        }
         self.grants.retain(|g| !(g.badge == badge && g.name == name));
         // Views already made for the old grant keep it until the program reconnects.
-        self.grants.push(Grant { badge, name: String::from(name), target: String::from(target), folders, rw, credential: String::from(credential) });
+        self.grants.push(Grant { badge, name: String::from(name), target: String::from(target), folders, rw, credential: String::from(credential), mounts: labelled });
         Ok(())
+    }
+
+    /// A native program's mount by label: its record's view and the path in it.
+    fn mount(&mut self, label: &str, badge: u64) -> R<(u64, String)> {
+        let (name, path) = self
+            .grants
+            .iter()
+            .filter(|g| g.badge == badge)
+            .find_map(|g| g.mounts.iter().find(|(l, _)| l == label).map(|(_, p)| (g.name.clone(), p.clone())))
+            .ok_or(ENOENT)?;
+        let id = self.connect(&alloc::format!("@{name}"), badge)?;
+        Ok((id, path))
     }
 
     fn connect_tree(&mut self, spec: &str) -> R<usize> {
@@ -1189,6 +1212,10 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
             let path = clean(&text(msg, 2)?)?;
             let t = if w(1) != 0 { 0 } else { tree(svc)? };
             svc.statfs(t, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
+        }
+        share::MOUNT => {
+            let label = text(msg, 0)?;
+            svc.mount(&label, badge).map(|(t, path)| ipc::Message::new(0).word(t).bytes(path.as_bytes()))
         }
         share::GRANT if badge == 0 => svc.grant(w(0), w(1) != 0, &text(msg, 2)?).map(|_| ipc::Message::new(0)),
         share::CREDENTIALS if !svc.credentials_set && badge == 0 => {

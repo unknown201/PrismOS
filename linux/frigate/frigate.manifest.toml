@@ -14,7 +14,11 @@ machine = false
 # used only for its own subnet. The VLAN id comes from the machine, not from here. Once per machine:
 #   net define cameras vlan 5
 #   policy allow use network:cameras to svc:frigate
-# Without the grant the workload does not start (the refusal is in `user audit`).
+# And for its recordings, clips and exports on the cloud store (the declared share
+# `frigate-media`, below):
+#   share define frigate-media //10.20.25.5/skydrive folder prismos-frigate rw
+#   policy allow use share:frigate-media to svc:frigate
+# Without the grants the workload does not start (the refusal is in `user audit`).
 [[network]]
 name = "lan"
 address = "dhcp"
@@ -41,14 +45,14 @@ services = ["gpu-buffer?", "gpu-detect?"]
 # nginx's proxy cache (/tmp/nginx_cache, where the launcher puts it) is shared memory too:
 # /tmp is each process's own view here, and with the cache there every nginx worker served
 # its own stale /api/stats for minutes.
-# Recordings, clips and exports live on the cloud store (the `skydrive` Samba share, in its
-# writable `prismos-frigate` folder) through sharefsd; linuxd takes the longest matching
+# Recordings, clips and exports live on the cloud store (the `skydrive` Samba share, its
+# `prismos-frigate` folder: the declared share `frigate-media`) through sharefsd; linuxd takes the longest matching
 # mount, so they sit inside the store's /media/frigate, which keeps the native recorder's
 # spool. The share's user and password come from the host (fw_cfg
 # `opt/prism/share-credentials`, docs/proposals/2026-11-05-cloud-store-shares.md section 9),
 # never from here: without them the share refuses the node and Frigate cannot record.
 # (procd reads a manifest line by line: the array stays on one line.)
-mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/media/frigate/recordings=share://10.20.25.5/skydrive/prismos-frigate/recordings", "/media/frigate/clips=share://10.20.25.5/skydrive/prismos-frigate/clips", "/media/frigate/exports=share://10.20.25.5/skydrive/prismos-frigate/exports", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
+mounts = ["/config=/var/frigate/config tags=frigate", "/media/frigate=/var/frigate/media tags=frigate", "/media/frigate/recordings=share:frigate-media/prismos-frigate/recordings", "/media/frigate/clips=share:frigate-media/prismos-frigate/clips", "/media/frigate/exports=share:frigate-media/prismos-frigate/exports", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
 movable = false
 latency_class = "batch"
 # Placement: a node with the GPU is preferred (the detector and FFmpeg use it once the
@@ -56,6 +60,11 @@ latency_class = "batch"
 # linux-nvdec/linux-nvenc/linux-onnx-cuda); until then Frigate decodes and detects on the
 # CPU wherever it is placed.
 prefer = ["gpu"]
+
+# The cloud store share it uses (see the header): its recordings, clips and exports.
+[[component.share]]
+name = "frigate-media"
+mode = "rw"
 
 # The native recorder (docs/proposals/2026-11-14-native-recorder.md): the same principal,
 # networks and store tags as Frigate, no linuxd. It records only when the launcher says so
@@ -70,3 +79,12 @@ binary = "recorderd"
 services = ["net", "store"]
 args = "config=/var/frigate/config media=/var/frigate/media tag=frigate"
 movable = false
+
+# Its spool is in Frigate's recordings folder on the same share (when the launcher switches
+# the share spool on): named here, checked by procd, handed over by sharefsd, never taken
+# from a file the launcher writes.
+mounts = ["spool=share:frigate-media/prismos-frigate/recordings/.prism-spool"]
+
+[[component.share]]
+name = "frigate-media"
+mode = "rw"
