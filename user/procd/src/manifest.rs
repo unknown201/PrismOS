@@ -401,16 +401,42 @@ fn service_name(service: &str) -> Result<(), String> {
 /// policy allows it, left out otherwise, whatever kind it is; the program finds out when
 /// it asks (a Linux program gets EACCES from the service's system call).
 pub fn grant_services(services: &[String], gated: &[&str], machine: &[&str], allowed: impl Fn(&str) -> bool) -> Result<Vec<String>, String> {
+    grant_services_asked(services, gated, machine, |s| Ok(allowed(s))).map_err(|r| match r {
+        Refused::Needs(s) | Refused::Unanswered(s, _) => s,
+    })
+}
+
+/// Why `grant_services_asked` refuses a run.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A machine service the program lists and may not use.
+    Needs(String),
+    /// The policy could not be asked about this service (authd did not answer): the run is
+    /// refused rather than started without it. A program missing a service it declares
+    /// fails later in a way that names nothing (`user` printed `authd: InvalidCap`: its
+    /// `auth` capability was never granted).
+    Unanswered(String, String),
+}
+
+/// `grant_services` with an `ask` that can fail: `Ok(false)` is the policy's no, `Err` is
+/// no answer (which refuses the run, whatever kind the service is, unless it is optional).
+pub fn grant_services_asked(services: &[String], gated: &[&str], machine: &[&str], ask: impl Fn(&str) -> Result<bool, String>) -> Result<Vec<String>, Refused> {
     let mut out = Vec::new();
     for s in services {
         let (name, optional) = match s.strip_suffix('?') {
             Some(name) => (name, true),
             None => (s.as_str(), false),
         };
-        if !gated.contains(&name) || allowed(name) {
+        if !gated.contains(&name) {
             out.push(String::from(name));
-        } else if !optional && machine.contains(&name) {
-            return Err(String::from(name));
+            continue;
+        }
+        match ask(name) {
+            Ok(true) => out.push(String::from(name)),
+            Ok(false) if !optional && machine.contains(&name) => return Err(Refused::Needs(String::from(name))),
+            Ok(false) => {}
+            Err(why) if !optional => return Err(Refused::Unanswered(String::from(name), why)),
+            Err(_) => {}
         }
     }
     Ok(out)

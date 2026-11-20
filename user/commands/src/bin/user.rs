@@ -34,6 +34,15 @@ fn text(r: &ipc::Reply) -> String {
     String::from_utf8_lossy(&b[..n]).into_owned()
 }
 
+/// A failed call: InvalidCap is not authd's answer but this program having no
+/// capability for it (started without the `auth` service).
+fn failed(e: prism_abi::Error) -> String {
+    match e {
+        prism_abi::Error::InvalidCap => String::from("user: no authd capability (started without the auth service)"),
+        e => alloc::format!("authd: {e:?}"),
+    }
+}
+
 fn show(con: &Console, r: Result<ipc::Reply, prism_abi::Error>) {
     match r {
         Ok(r) => {
@@ -45,7 +54,7 @@ fn show(con: &Console, r: Result<ipc::Reply, prism_abi::Error>) {
                 cprint!(con, "user: refused\r\n");
             }
         }
-        Err(e) => cprint!(con, "authd: {e:?}\r\n"),
+        Err(e) => cprint!(con, "{}\r\n", failed(e)),
     }
 }
 
@@ -64,7 +73,7 @@ fn main(_arg: u64) {
                 cprint!(&con, "{name} (principal {id})\r\ntags: {}\r\n", tags.replace(',', " "));
             }
             Ok(r) => cprint!(&con, "user: {}\r\n", text(&r)),
-            Err(e) => cprint!(&con, "authd: {e:?}\r\n"),
+            Err(e) => cprint!(&con, "{}\r\n", failed(e)),
         },
         Some("audit") => {
             // Page backwards from the end, then print oldest first.
@@ -93,7 +102,7 @@ fn main(_arg: u64) {
                         return;
                     }
                     Err(e) => {
-                        cprint!(&con, "authd: {e:?}\r\n");
+                        cprint!(&con, "{}\r\n", failed(e));
                         return;
                     }
                 }

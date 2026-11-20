@@ -94,3 +94,24 @@ services = [\"{bad}\"]
         assert!(manifest::Manifest::parse("probe", &text).is_err(), "{bad:?} parsed as a service");
     }
 }
+
+/// authd's no leaves a service out (or refuses a machine service); no answer from authd
+/// refuses the run, so a program never starts without a service it lists because the
+/// policy could not be asked (`user` then printed `authd: InvalidCap`).
+#[test]
+fn a_service_is_not_left_out_because_authd_did_not_answer() {
+    use manifest::Refused;
+    let list = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let gated = ["auth", "store", "gpu-buffer"];
+    let machine = ["gpu-buffer"];
+    let no_answer = |_: &str| Err::<bool, String>("Interrupted".to_string());
+    assert_eq!(manifest::grant_services_asked(&list(&["auth"]), &gated, &machine, no_answer), Err(Refused::Unanswered("auth".into(), "Interrupted".into())));
+    // An optional one is simply not there; an ungated one needs no answer.
+    assert_eq!(manifest::grant_services_asked(&list(&["auth?", "linux"]), &gated, &machine, no_answer), Ok(list(&["linux"])));
+    // A refusal still leaves an ordinary service out and refuses a machine service.
+    let no = |_: &str| Ok(false);
+    assert_eq!(manifest::grant_services_asked(&list(&["auth", "linux"]), &gated, &machine, no), Ok(list(&["linux"])));
+    assert_eq!(manifest::grant_services_asked(&list(&["gpu-buffer"]), &gated, &machine, no), Err(Refused::Needs("gpu-buffer".into())));
+    let yes = |_: &str| Ok(true);
+    assert_eq!(manifest::grant_services_asked(&list(&["auth", "store"]), &gated, &machine, yes), Ok(list(&["auth", "store"])));
+}

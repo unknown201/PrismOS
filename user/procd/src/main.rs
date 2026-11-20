@@ -76,9 +76,9 @@ fn badged(src: CapSlot, badge: u64, derive: bool, made: &mut Vec<CapSlot>) -> Ca
             c
         }
         // Never procd's own capability instead (it carries DERIVE: whoever got it could
-        // mint any badge): no capability, and the program goes without the service.
+        // mint any badge): no capability, and the program goes without the service, said.
         Err(e) => {
-            dprintln!("procd: no badged capability ({e:?}): the program goes without the service");
+            dprintln!("procd: no capability badged {badge:#x} ({e:?}): the program goes without that service");
             0
         }
     }
@@ -282,8 +282,16 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
         return Ok(out.iter().map(|s| String::from(s.strip_suffix('?').unwrap_or(s))).collect());
     }
     prism_rt::auth::check(AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
-    let mut out = manifest::grant_services(&out, &GATED, &MACHINE_SERVICES, |s| prism_rt::auth::check(AUTHD, badge, "use", &alloc::format!("service:{s}")).is_ok())
-        .map_err(|s| alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"))?;
+    // authd's no (a reply with a label) leaves a service out; no answer at all (the call
+    // failed) refuses the run instead of starting the program without a service it lists.
+    let ask = |s: &str| match ipc::Message::new(auth::CHECK).word(badge).bytes(alloc::format!("use service:{s}").as_bytes()).call(AUTHD) {
+        Ok(r) => Ok(r.label() == 0),
+        Err(e) => Err(alloc::format!("{e:?}")),
+    };
+    let mut out = manifest::grant_services_asked(&out, &GATED, &MACHINE_SERVICES, ask).map_err(|r| match r {
+        manifest::Refused::Needs(s) => alloc::format!("not allowed: {program} needs the {s} service (an admin grants it: `policy allow use service:{s} to ...`)"),
+        manifest::Refused::Unanswered(s, why) => alloc::format!("not started: authd did not answer about the {s} service ({why}); try again"),
+    })?;
     out.push(alloc::format!("principal={badge}"));
     Ok(out)
 }
