@@ -77,6 +77,10 @@ struct TcpConn {
     /// A listener entry: the port, its backlog sockets live in `tcp` with `listener_of`.
     listening_port: Option<u16>,
     listening_ip: u32,
+    /// A listener's backlog: sockets kept listening ahead of connections, and the most
+    /// connections that may wait for `accept` (`admit_syns` makes sockets up to it).
+    backlog_base: u8,
+    backlog_limit: u16,
     /// Closed gracefully; freed once the socket is no longer open.
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
@@ -117,7 +121,7 @@ const WATCH_REPORT_MS: u64 = 3_000;
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
     }
 }
 
@@ -209,6 +213,62 @@ fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<Tcp
     c.listener_of = Some(lidx);
     tcp_insert(tcp, c);
     true
+}
+
+/// The most connections a listener holds for `accept` (each a socket with its buffers).
+const BACKLOG_LIMIT: u16 = 64;
+
+/// A connection request (SYN without ACK) in an Ethernet frame: its destination address
+/// and port.
+fn syn_of(f: &[u8]) -> Option<(u32, u16)> {
+    if f.len() < 54 || f[12..14] != [0x08, 0x00] || f[14] >> 4 != 4 || f[23] != 6 || u16::from_be_bytes([f[20], f[21]]) & 0x1fff != 0 {
+        return None;
+    }
+    let tcp = 14 + (f[14] & 0xf) as usize * 4;
+    let flags = *f.get(tcp + 13)?;
+    (flags & 0x16 == 0x02).then(|| (u32::from_be_bytes([f[30], f[31], f[32], f[33]]), u16::from_be_bytes([f[tcp + 2], f[tcp + 3]])))
+}
+
+/// Before an interface's queued frames reach smoltcp: every connection request to a
+/// listener finds a listening socket. smoltcp has no SYN queue: a request that finds none
+/// is answered with a reset, so a burst of connections larger than the sockets made ahead
+/// (50 clients connecting to Redis at once) lost all but the first few. Here each request
+/// claims a listening socket, one is made when none is left (up to the listener's limit),
+/// and a request beyond the limit is dropped, as Linux drops it: the peer sends it again.
+/// `scanned` frames at the front of the queue were looked at by an earlier call.
+fn admit_syns(rx: &mut VecDeque<Vec<u8>>, net: &mut Net, scanned: usize) {
+    if rx.len() <= scanned {
+        return;
+    }
+    let Net { tcp, sockets, .. } = net;
+    // (listener, listening sockets not yet claimed by a request in this queue)
+    let mut free: Vec<(usize, usize)> = Vec::new();
+    let mut i = scanned;
+    while i < rx.len() {
+        let admitted = (|| {
+            let Some((ip, port)) = syn_of(&rx[i]) else { return true };
+            let Some(l) = tcp.iter().position(|c| c.as_ref().is_some_and(|c| c.listening_port == Some(port) && (c.listening_ip == 0 || c.listening_ip == ip))) else { return true };
+            let at = match free.iter().position(|(x, _)| *x == l) {
+                Some(at) => at,
+                None => {
+                    let listening = tcp.iter().flatten().filter(|k| k.listener_of == Some(l) && sockets.get::<tcp::Socket>(k.handle).state() == tcp::State::Listen).count();
+                    free.push((l, listening));
+                    free.len() - 1
+                }
+            };
+            if free[at].1 > 0 {
+                free[at].1 -= 1;
+                return true;
+            }
+            let waiting = tcp.iter().flatten().filter(|k| k.listener_of == Some(l)).count();
+            waiting < tcp[l].as_ref().unwrap().backlog_limit as usize && add_backlog_socket(sockets, tcp, l, port)
+        })();
+        if admitted {
+            i += 1;
+        } else {
+            rx.remove(i);
+        }
+    }
 }
 
 /// A backlog socket that completed its handshake and can be handed out by `accept`.
@@ -397,6 +457,8 @@ struct Vif {
     paused: bool,
     net: Net,
     rx: VecDeque<Vec<u8>>,
+    /// Frames at the front of `rx` that `admit_syns` has looked at.
+    rx_scanned: usize,
     /// On the cluster's internal network (G2): never on the LAN.
     internal: Option<internal::Internal>,
     /// Its 802.1Q VLAN (0: the untagged LAN; vlan.rs).
@@ -767,11 +829,13 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
 /// One workload interface's poll: a LAN one through the NIC, an internal one through its
 /// queues (internal.rs).
 fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local: &[[u8; 6]], ts: Instant) {
-    let Vif { rx, net, internal, vlan, .. } = v;
+    let Vif { rx, net, internal, vlan, rx_scanned, .. } = v;
+    admit_syns(rx, net, *rx_scanned);
     match internal {
         Some(i) => {
             let mut dev = internal::Device { rx, out: &mut i.out };
             net.iface.poll(ts, &mut dev, &mut net.sockets);
+            *rx_scanned = rx.len();
             i.out.retain_mut(|frame| match loopback::outbound(frame) {
                 loopback::Route::Reflect => { rx.push_back(frame.clone()); false }
                 loopback::Route::Drop => false,
@@ -781,6 +845,7 @@ fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local
         None => {
             let mut dev = QueueDevice { rx, nic, looped, local, vlan: *vlan };
             net.iface.poll(ts, &mut dev, &mut net.sockets);
+            *rx_scanned = rx.len();
         }
     }
 }
@@ -1423,7 +1488,7 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
     let id = st.next_vif;
     st.next_vif += 1;
     let kind = if internal.is_some() { String::from(" (internal)") } else if vid != 0 { alloc::format!(" (vlan {vid})") } else { String::new() };
-    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), internal, vlan: vid });
+    st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), rx_scanned: 0, internal, vlan: vid });
     dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up{kind}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
     Ok(id)
 }
@@ -1928,6 +1993,9 @@ fn serve(ep: CapSlot) -> ! {
                 let port = msg.word(0) as u16;
                 let bind_ip = if msg.len() >= 3 { msg.word(2) as u32 } else { 0 };
                 let backlog = (msg.word(1) as usize).clamp(1, 16);
+                // data[3]: the most connections that may wait for accept (Linux's listen
+                // backlog); sockets beyond `backlog` are made as requests arrive.
+                let limit = if msg.len() >= 4 { (msg.word(3) as usize).clamp(backlog, BACKLOG_LIMIT as usize) } else { backlog };
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, next_port, .. } = &mut *st;
@@ -1961,6 +2029,8 @@ fn serve(ep: CapSlot) -> ! {
                     let mut l = TcpConn::new(handle);
                     l.listening_port = Some(port);
                     l.listening_ip = bind_ip;
+                    l.backlog_base = backlog as u8;
+                    l.backlog_limit = limit as u16;
                     l.last = (false, false, true);
                     let lidx = tcp_insert(tcp, l);
                     for _ in 0..backlog {
@@ -2007,8 +2077,13 @@ fn serve(ep: CapSlot) -> ! {
                         Some(IpEndpoint { addr: IpAddress::Ipv4(a), port }) => (u32::from_be_bytes(a.octets()), port),
                         _ => (0, 0),
                     };
-                    // Keep the backlog full.
-                    add_backlog_socket(sockets, tcp, lidx, port);
+                    // Keep the listener's sockets made ahead, no more: after a burst that
+                    // `admit_syns` made sockets for, the accepts bring it back to its base.
+                    let base = tcp[lidx].as_ref().map_or(1, |l| l.backlog_base as usize);
+                    let listening = tcp.iter().flatten().filter(|k| k.listener_of == Some(lidx) && sockets.get::<tcp::Socket>(k.handle).state() == tcp::State::Listen).count();
+                    if listening < base {
+                        add_backlog_socket(sockets, tcp, lidx, port);
+                    }
                     if let Some(Some(l)) = tcp.get_mut(lidx) {
                         l.last.0 = false;
                     }

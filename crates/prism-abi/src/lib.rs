@@ -650,7 +650,9 @@ pub mod net {
 
     // TCP server sockets (Milestone 4).
     /// Request: data[0] = port, data[1] = backlog (1..=8), optional data[2] = bound IPv4
-    /// address (0 = wildcard). Reply label 0: data[0] = listener handle. Label 1: port
+    /// address (0 = wildcard), optional data[3] = the most connections that may wait for
+    /// accept (sockets beyond the backlog are made as connection requests arrive; netd caps
+    /// it). Reply label 0: data[0] = listener handle. Label 1: port
     /// in use or bound address unavailable. Loopback stays within the caller's network.
     pub const TCP_LISTEN: u64 = 15;
     /// Request: data[0] = listener handle. Reply label 0: data[0] = connection handle,
