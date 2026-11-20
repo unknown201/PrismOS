@@ -107,6 +107,9 @@ pub fn package_file(name: &str) -> Option<Vec<u8>> {
     st().local.installed_bytes(&alloc::format!("{prefix}{rest}")).ok().flatten()
 }
 
+/// What the browser hears when it asks to change the system's configuration.
+const CONSOLE_ONLY: &str = "system config can only be changed at the console (pkg, user, policy, net, route, cluster, svc)";
+
 fn reply(id: &str, kind: &str, payload: &str) -> Frames {
     alloc::vec![(OP_TEXT, alloc::format!("{id}\t{kind}\t{payload}").into_bytes())]
 }
@@ -133,7 +136,9 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "cat" => cat(rest).map(|s| ("ok", s)),
         "fsinfo" => fsinfo().map(|s| ("ok", s)),
         "kill" => kill(rest).map(|_| ("ok", String::new())),
-        "pkg" => pkg_op(rest).map(|t| ("ok", t)),
+        // Packages and accounts are the system's configuration: changed at the machine's
+        // console only (minimal-base proposal Section 4). The browser shows them.
+        "pkg" | "useradd" | "invite" | "userdel" => Err(String::from(CONSOLE_ONLY)),
         "mkdir" => st().mkdir(rest).map(|_| ("ok", String::new())).map_err(se),
         "rm" => remove(rest).map(|_| ("ok", String::new())),
         "rmdir" => st().rmdir(rest).map(|_| ("ok", String::new())).map_err(se),
@@ -141,9 +146,6 @@ pub fn handle(conn: usize, text: &str) -> Frames {
         "whoami" => Ok(("ok", alloc::format!("{}\t{}", self_node(), crate::caller_name()))),
         "audit" => audit_rows(rest).map(|s| ("rows", s)),
         "users" => user_call("rows").map(|s| ("rows", s)),
-        "useradd" => user_call(&alloc::format!("add {}", rest.trim())).map(|s| ("ok", s)),
-        "invite" => user_call(&alloc::format!("invite {}", rest.trim())).map(|s| ("ok", s)),
-        "userdel" => user_call(&alloc::format!("del {}", rest.trim())).map(|s| ("ok", s)),
         "usage" => usage_text().map(|s| ("ok", s)),
         _ => Err(alloc::format!("unknown op {op}")),
     };
@@ -317,8 +319,9 @@ fn node_row(s: &Cluster, id: u64) -> Option<String> {
     ))
 }
 
-/// Account management for an admin's browser (authd's `user` lines): webd holds the
-/// machine's authd capability, so it checks the person first.
+/// The account list for an admin's browser (authd's `user rows`): webd holds the machine's
+/// authd capability, so it checks the person first. Only reading: account changes are
+/// the console's.
 fn user_call(line: &str) -> Result<String, String> {
     prism_rt::auth::require(crate::AUTHD, crate::caller_badge(), "admin", "users")?;
     let r = ipc::Message::new(prism_abi::auth::USER).bytes(line.as_bytes()).call(crate::AUTHD).map_err(|e| alloc::format!("authd: {e:?}"))?;
@@ -444,18 +447,6 @@ fn kill(rest: &str) -> Result<(), String> {
     }
     let r = r?;
     if r.label() != 0 { Err(String::from("no such process")) } else { Ok(()) }
-}
-
-/// "install|update|remove\tname"
-fn pkg_op(rest: &str) -> Result<String, String> {
-    let (op, name) = rest.split_once('\t').unwrap_or((rest, ""));
-    let label = match op {
-        "install" => pkg::INSTALL,
-        "update" => pkg::UPDATE,
-        "remove" => pkg::REMOVE,
-        _ => return Err(alloc::format!("unknown package operation {op}")),
-    };
-    text_call(ipc::Message::new(label).bytes(name.trim().as_bytes()), c_pkgd())
 }
 
 /// "path\ttext": replace a file's contents (a new node when there is none).

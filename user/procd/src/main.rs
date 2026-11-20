@@ -1515,12 +1515,12 @@ fn serve(ep: CapSlot) -> ! {
                 // matter, like the workload.
                 let pinned = manifest.as_ref().filter(|m| m.singleton && !hint.is_empty());
                 let r = if let Some(m) = pinned {
-                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}"))
+                    prism_rt::auth::require(AUTHD, badge, "configure", &alloc::format!("workload {program}"))
                         .map_err(|e| alloc::format!("not allowed: {e}"))
                         .and_then(|_| workload_badge(m))
                         .and_then(|principal| run(&program, &args, &console_ref, &hint, console, false, &[], principal))
                 } else if singleton {
-                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
+                    prism_rt::auth::require(AUTHD, badge, "configure", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
                         workload::set_desired(&program, &program, &args, true).map(|_| {
                             reconcile_soon();
                             (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
@@ -1548,7 +1548,9 @@ fn serve(ep: CapSlot) -> ! {
             procd::STOP => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
-                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("stop {name}"));
+                // Workloads are the machine's configuration: the console's (minimal-base
+                // proposal Section 4).
+                let allowed = prism_rt::auth::require(AUTHD, caller, "configure", &alloc::format!("stop {name}"));
                 let r = match workload::rows().into_iter().find(|r| r.name == name) {
                     _ if allowed.is_err() => Err(alloc::format!("not allowed: {}", allowed.unwrap_err())),
                     Some(r) => workload::set_desired(&r.name, &r.program, &r.args, false).map(|_| {
@@ -1573,7 +1575,10 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
-                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
+                // Placing a workload is configuration (the console's); moving a process
+                // (`node:pid`) is an admin's runtime work.
+                let verb = if target.contains(':') { "admin" } else { "configure" };
+                let allowed = prism_rt::auth::require(AUTHD, caller, verb, &alloc::format!("move {target}"));
                 match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

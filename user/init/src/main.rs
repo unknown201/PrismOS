@@ -640,12 +640,13 @@ fn serve(ep: CapSlot) -> ! {
             // Only the services restart services (pkgd's updates); a person reboots a node
             // only as an admin.
             let ok = match label {
-                svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc reboot").is_ok(),
-                svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc start").is_ok(),
+                // The console's, not an admin's (minimal-base proposal Section 4).
+                svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc reboot").is_ok(),
+                svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
                 _ => false,
             };
             if !ok {
-                msg = ipc::Message::new(1).bytes(b"not allowed: an admin's request").reply_recv(ep).expect("reply_recv");
+                msg = ipc::Message::new(1).bytes(b"not allowed: system config can only be changed at the console").reply_recv(ep).expect("reply_recv");
                 continue;
             }
         }

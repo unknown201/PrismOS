@@ -665,7 +665,8 @@ fn serve(ep: CapSlot) -> ! {
     let mut scratch = [0u8; 512];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
-        // What changes the machine's software is an admin's to ask for.
+        // What changes the machine's software is the console's (minimal-base proposal
+        // Section 4): authd's fixed `configure` check, not a role.
         let caller = msg.badge();
         let label = msg.label();
         if label == pkg::HOST_INSTALL && caller != 0 {
@@ -676,7 +677,7 @@ fn serve(ep: CapSlot) -> ! {
             let n = msg.bytes_at(0, &mut scratch);
             let what = alloc::format!("pkg {} {}", ["", "list", "install", "update", "remove", "repo", "", "", "", "", "rollback", "apply"].get(label as usize).copied().unwrap_or("?"), core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
             // Asking authd reuses this thread's IPC buffer, which holds the request: kept.
-            if let Err(e) = ipc::keep_message(|| prism_rt::auth::require(AUTHD, caller, "admin", what.trim())) {
+            if let Err(e) = ipc::keep_message(|| prism_rt::auth::require(AUTHD, caller, "configure", what.trim())) {
                 msg = ipc::Message::new(1).bytes(alloc::format!("not allowed: {e}").as_bytes()).reply_recv(ep).expect("reply_recv");
                 continue;
             }

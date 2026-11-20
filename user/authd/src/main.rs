@@ -684,8 +684,18 @@ fn covers(who: &str, tags: &[String]) -> bool {
 }
 
 /// Ok(name) or Err(why).
+/// Changing the system's configuration (minimal-base proposal Section 4): the console's
+/// and the system's alone (`auth::is_machine`), whatever the caller's roles. A fixed rule:
+/// no policy line names this verb, so nothing written anywhere can grant it.
+const CONFIGURE: &str = "configure";
+/// What a refusal of [`CONFIGURE`] says.
+const CONSOLE_ONLY: &str = "system config can only be changed at the console";
+
 fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
     let (name, tags) = resolve(badge).ok_or_else(|| String::from("no such session (log in again)"))?;
+    if verb == CONFIGURE {
+        return if auth::is_machine(badge) { Ok(name) } else { Err(alloc::format!("{name}: {CONSOLE_ONLY} ({what})")) };
+    }
     let admin = tags.iter().any(|t| t == "role:admin");
     if verb == "admin" {
         return if admin { Ok(name) } else { Err(alloc::format!("{name} is not an admin")) };
@@ -706,6 +716,12 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
         return Ok(name);
     }
     Err(alloc::format!("{name}: no rule allows {verb} {what}"))
+}
+
+/// A refused change in the audit trail, under the caller's name.
+fn deny_note(badge: u64, detail: &str) {
+    let name = resolve(badge).map(|(n, _)| n).unwrap_or_else(|| alloc::format!("#{}", auth::principal_of(badge)));
+    audit("deny", &name, detail);
 }
 
 // --- the access table (U2) -------------------------------------------------------------------
@@ -1201,7 +1217,9 @@ fn cluster_op(caller: u64, line: &str) -> Result<String, String> {
     }
     // The console, the system, admins.
     if !machine_caller {
-        decide(caller, "admin", "cluster")?;
+        let view = matches!(w.as_slice(), [] | ["status"] | ["slots"]);
+        decide(caller, if view { "admin" } else { CONFIGURE }, "cluster")
+            .inspect_err(|e| deny_note(caller, &alloc::format!("cluster {} ({e})", w.first().copied().unwrap_or(""))))?;
     }
     let mut st = lock_state();
     st.cluster = load_cluster();
@@ -1763,7 +1781,7 @@ fn user_op(line: &str, who: &str) -> Result<String, String> {
 fn rule_op(line: &str, badge: u64) -> Result<String, String> {
     let w: Vec<&str> = line.split_whitespace().collect();
     if !matches!(w.first(), None | Some(&"list")) {
-        let who = decide(badge, "admin", "policy")?;
+        let who = decide(badge, CONFIGURE, "policy").inspect_err(|e| deny_note(badge, &alloc::format!("policy {} ({e})", line.trim())))?;
         let mut st = lock_state();
         st.loaded_at = 0;
         refresh(&mut st);
@@ -1778,6 +1796,9 @@ fn rule_op(line: &str, badge: u64) -> Result<String, String> {
             }
             ["allow" | "deny", ..] => {
                 let r = parse_rule(line).ok_or("usage: policy allow|deny <verb> <what> to <who>[,<who>...]")?;
+                if r.verb == CONFIGURE {
+                    return Err(alloc::format!("{CONFIGURE} is not a policy verb: {CONSOLE_ONLY}, and no rule changes that"));
+                }
                 if !matches!(r.verb.as_str(), "run" | "use" | "read" | "write" | "share") {
                     return Err(String::from("verbs are run, use, read, write, share (admin is the role:admin tag)"));
                 }
@@ -1935,7 +1956,7 @@ fn main(_arg: u64) {
                 let badge = if auth::is_machine(caller) || (sessions::gate(caller) && sessions::owns(caller, w0)) { w0 } else { caller };
                 let r = decide(badge, verb, what);
                 match &r {
-                    Ok(name) if matches!(verb, "run" | "use" | "admin") && auth::principal_of(badge) != auth::P_SYSTEM => audit(verb, name, what),
+                    Ok(name) if matches!(verb, "run" | "use" | "admin" | "configure") && auth::principal_of(badge) != auth::P_SYSTEM => audit(verb, name, what),
                     Err(e) => audit("deny", &resolve(badge).map(|(n, _)| n).unwrap_or_else(|| alloc::format!("#{}", auth::principal_of(badge))), &alloc::format!("{verb} {what} ({e})")),
                     _ => {}
                 }
@@ -1963,7 +1984,9 @@ fn main(_arg: u64) {
                 Ok((badge, secret, t)) => ipc::Message::new(0).word(badge).bytes(alloc::format!("{secret}\n{t}").as_bytes()),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
             },
-            auth::ROUTE => match decide(caller, "admin", "routes").and_then(|name| {
+            auth::ROUTE => match decide(caller, if matches!(text.trim(), "" | "list") { "admin" } else { CONFIGURE }, "routes")
+                .inspect_err(|e| deny_note(caller, &alloc::format!("route {} ({e})", text.lines().next().unwrap_or("").trim())))
+                .and_then(|name| {
                 let result = routes::command(text.trim());
                 // The whole request (an `add` carries the route's fields on its own lines).
                 let what: alloc::vec::Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
@@ -1999,10 +2022,13 @@ fn main(_arg: u64) {
             },
             auth::USER => {
                 let line = text.trim().to_string();
-                let r = match decide(caller, "admin", "users") {
+                // Looking (list, rows, sessions, keys <name>) and ending sessions (kick) are an
+                // admin's; changing accounts is the console's.
+                let reads = matches!(line.split_whitespace().collect::<Vec<_>>().as_slice(), [] | ["list"] | ["rows"] | ["sessions", ..] | ["keys", _] | ["kick", _]);
+                let r = match decide(caller, if reads { "admin" } else { CONFIGURE }, "users") {
                     Ok(who) => user_op(&line, &who),
                     Err(e) => {
-                        audit("deny", &resolve(caller).map(|(n, _)| n).unwrap_or_default(), &alloc::format!("user {}", line.split_whitespace().next().unwrap_or("")));
+                        audit("deny", &resolve(caller).map(|(n, _)| n).unwrap_or_default(), &alloc::format!("user {} ({e})", line.split_whitespace().next().unwrap_or("")));
                         Err(e)
                     }
                 };

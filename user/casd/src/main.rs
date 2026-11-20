@@ -777,10 +777,13 @@ impl Server<'_> {
     }
 
     fn writable(&mut self, id: u64) -> R<()> {
-        if self.c.full() {
+        if self.c.class == Class::Machine {
             return Ok(());
         }
         let (owner, tags) = self.pool.owner_tags(id).map_err(errno)?;
+        if self.c.class == Class::Admin {
+            return self.not_config(&tags);
+        }
         if !self.acc.can_read(self.c, owner, &tags) {
             return hidden();
         }
@@ -789,14 +792,27 @@ impl Server<'_> {
 
     /// Tags, deletion: the owner's.
     fn shareable(&mut self, id: u64) -> R<()> {
-        if self.c.full() {
+        if self.c.class == Class::Machine {
             return Ok(());
         }
         let (owner, tags) = self.pool.owner_tags(id).map_err(errno)?;
+        if self.c.class == Class::Admin {
+            return self.not_config(&tags);
+        }
         if !self.acc.can_read(self.c, owner, &tags) {
             return hidden();
         }
         if self.acc.can_share(self.c, owner) { Ok(()) } else { fail(EACCES, "only its owner may change its tags or delete it") }
+    }
+
+    /// An admin changes everything but the system's configuration: nodes that are system
+    /// files or carry a machine tag (minimal-base proposal Section 4). That is the console's.
+    fn not_config(&self, tags: &[String]) -> R<()> {
+        if s::system_file(tags) || tags.iter().any(|t| s::machine_tag(t)) {
+            fail(EACCES, "system config can only be changed at the console")
+        } else {
+            Ok(())
+        }
     }
 
     fn machine_only(&self) -> R<()> {

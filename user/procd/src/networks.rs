@@ -104,8 +104,10 @@ fn listing() -> String {
 
 /// `net define|undefine|networks` (procd::NETWORKS): admins only.
 pub fn request(caller: u64, line: &str) -> Result<String, String> {
-    prism_rt::auth::require(crate::AUTHD, caller, "admin", &alloc::format!("net {line}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
     let words: Vec<&str> = line.split_whitespace().collect();
+    // Listing is an admin's; defining and undefining networks is the console's.
+    let verb = if matches!(words.as_slice(), [] | ["networks"]) { "admin" } else { "configure" };
+    prism_rt::auth::require(crate::AUTHD, caller, verb, &alloc::format!("net {line}")).map_err(|e| alloc::format!("not allowed: {e}"))?;
     match words.as_slice() {
         ["define", rest @ ..] => {
             let (name, vlan) = defs::parse_define(rest)?;
