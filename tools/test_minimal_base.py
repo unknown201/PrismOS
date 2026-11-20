@@ -198,9 +198,13 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument('--full', action='store_true', help='the default (full) image: the optional services run')
     mode.add_argument('--probes', action='store_true', help='a base + dev-probes image: hello-linux is refused for want of linuxd')
+    mode.add_argument('--config', action='store_true', help='the default image: a web admin cannot change system config, the console can (tools/test_console_config.py)')
     mode.add_argument('--apply', action='store_true', help='base + linux + busybox: a host manifest applied once, across two boots')
     parser.add_argument('--utils', action='store_true', help='with the base: each native file utility once')
     options = parser.parse_args()
+    if options.config:
+        import test_console_config
+        return test_console_config.main()
     name ='full' if options.full else 'probes' if options.probes else 'apply' if options.apply else 'base'
 
     names = {m.name for m in tarfile.open(OUT / 'initrd.tar')}
