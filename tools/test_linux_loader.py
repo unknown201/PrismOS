@@ -339,6 +339,9 @@ def main():
             # answer EFAULT, never fault itself).
             if 'futex-fault' in names:
                 cases.append(('run futex-fault', b'futex-fault: OK'))
+            # madvise: DONTNEED zeroes private memory, unknown advice is EINVAL.
+            if 'madvise-check' in names:
+                cases.append(('run madvise-check', b'madvise-check: OK'))
             if options.live:
                 # The live cameras take minutes to connect and record under TCG.
                 cases.append(('run frigate-live-check', b'frigate-app: live cameras, streams and recordings '))
@@ -762,6 +765,10 @@ def main():
                         assert b'share-steal: OK' in data, data.decode(errors='replace')[-2000:]
                 if command == 'store stat /etc/shares/bench-ro':
                     assert b' share:bench-ro' not in data and b'\tshare:bench-ro' not in data, data.decode(errors='replace')[-1500:]
+                if command == 'run madvise-check':
+                    if b'\n' not in data.rsplit(expect, 1)[1]:
+                        data += until(b'\n')
+                    assert b'madvise-check: OK' in data, data.decode(errors='replace')[-2500:]
                 if command.startswith('run share-probe-'):
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')
