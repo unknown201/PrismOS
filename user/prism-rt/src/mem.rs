@@ -150,6 +150,12 @@ pub fn frame_info(frame: CapSlot) -> Result<(u64, u64)> {
     check(r).map(|phys| (phys, count))
 }
 
+/// Pages `first..first + pages` of `frame` as a frame capability of their own, with at most
+/// `rights` (and never more than `frame`'s): what maps through it reaches only those pages.
+pub fn frame_sub(frame: CapSlot, first: u64, pages: u64, rights: Rights) -> Result<CapSlot> {
+    check(syscall4(Syscall::FrameSub, frame as u64, first, pages, rights.bits() as u64)).map(|v| v as CapSlot)
+}
+
 /// Frames still available in this process's memory pool.
 pub fn pool_remaining() -> Result<u64> {
     check(syscall1(Syscall::PoolInfo, slots::MEMORY_POOL as u64))

@@ -58,6 +58,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--frame-sub") {
+        say(&match frame_sub_test() {
+            Ok(s) => alloc::format!("\r\nframe-sub: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nframe-sub: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
             Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
@@ -203,6 +210,64 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
         Ok(alloc::format!("(read a {}-byte file; writes EROFS; outside its folder EACCES)", st[1]))
     }
 }
+
+// --- a frame capability for part of a frame (`hello --frame-sub`) -------------------------
+//
+// FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
+// rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
+// no page outside them, and never with more rights than the frame's capability has.
+
+fn frame_sub_test() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::Error;
+    let (frame, va) = mem::alloc_mapped(4).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for page in 0..4u64 {
+        // SAFETY: the 4 pages are mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + page * 4096) as *mut u64, 0x5155_0000 + page) };
+    }
+    // Pages 1 and 2, read-only.
+    let sub = mem::frame_sub(frame, 1, 2, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("frame_sub: {e:?}"))?;
+    let (_, pages) = mem::frame_info(sub).map_err(|e| alloc::format!("frame_info: {e:?}"))?;
+    if pages != 2 {
+        return Err(alloc::format!("the view has {pages} pages, not 2"));
+    }
+    let at = mem::map_frame(sub, 2, Rights::READ).map_err(|e| alloc::format!("map the view: {e:?}"))?;
+    // SAFETY: two pages mapped read-only at `at`.
+    let seen = unsafe { [core::ptr::read_volatile(at as *const u64), core::ptr::read_volatile((at + 4096) as *const u64)] };
+    if seen != [0x5155_0001, 0x5155_0002] {
+        return Err(alloc::format!("the view shows {seen:x?}, not pages 1 and 2"));
+    }
+    // Past its end: one page too many, or starting at its last page with two.
+    let reserve = |n: u64| mem::map_frame(sub, n, Rights::READ);
+    if let Ok(v) = reserve(3) {
+        return Err(alloc::format!("3 pages of a 2-page view mapped at {v:#x}"));
+    }
+    let va2 = mem::map_frame(frame, 1, Rights::READ).map_err(|e| alloc::format!("{e:?}"))?;
+    let _ = mem::unmap_from(0, va2, 1);
+    match prism_rt::mem::map_into(0, sub, va2, Rights::READ, 1, 2) {
+        Err(_) => {}
+        Ok(()) => return Err(String::from("pages 1..3 of a 2-page view mapped")),
+    }
+    // Outside the frame altogether.
+    match mem::frame_sub(frame, 3, 2, Rights::READ | Rights::MAP) {
+        Err(Error::InvalidArgument) => {}
+        r => return Err(alloc::format!("a view of pages 3..5 of a 4-page frame: {r:?}")),
+    }
+    // Never wider than the source: a view of the read-only view asked for RW maps read-only
+    // (its capability holds READ|MAP at most).
+    let sub2 = mem::frame_sub(sub, 0, 1, Rights::RW | Rights::MAP).map_err(|e| alloc::format!("frame_sub of the view: {e:?}"))?;
+    match cap::identify(sub2) {
+        Ok((_, r)) if !r.contains(Rights::WRITE) => {}
+        r => return Err(alloc::format!("a view of a read-only view has {r:?}")),
+    }
+    let _ = cap::delete(sub2);
+    let _ = mem::unmap_from(0, at, 2);
+    let _ = cap::delete(sub);
+    let _ = mem::unmap_from(0, va, 4);
+    let _ = cap::delete(frame);
+    Ok(alloc::string::String::from("(2 of 4 pages seen; 3 pages, pages 1..3 and a range outside the frame refused; no wider rights)"))
+}
+
+use alloc::string::String;
 
 // --- capability slot limit self-test (`hello --capslots`) ---------------------------------
 //

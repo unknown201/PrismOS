@@ -186,6 +186,11 @@ pub enum Syscall {
     /// holds in the range become copies in `dst` (charged to `dst`'s pool) where `dst`
     /// holds none.
     AnonCopy = 90,
+    /// (frame, first page, pages, rights) -> a Frame cap covering only those pages of
+    /// `frame` (they stay its frames: nothing is copied or charged). Its rights are the
+    /// given ones within the source capability's (never wider); mapping through it reaches
+    /// no page outside the range. InvalidArgument for a range outside the frame.
+    FrameSub = 91,
 
     // IPC
     /// () -> Endpoint cap
@@ -281,6 +286,7 @@ impl Syscall {
             88 => AnonStats,
             89 => AnonDecommit,
             90 => AnonCopy,
+            91 => FrameSub,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

@@ -308,6 +308,9 @@ def main():
                 # Capability slots: an ordinary process's far destination slot is refused,
                 # its table ends at the default (CAP_SLOTS_DEFAULT).
                 ('run hello --capslots', b'capslots: OK'),
+                # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
+                # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
+                ('run hello --frame-sub', b'frame-sub: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
@@ -493,8 +496,10 @@ def main():
                 cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /forkchurn.py', b'python-probe: fork while threads churn memory OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
-                serve_stream(STREAM_PORT)
-                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
+                # Its port is an argument: moved with PRISM_TEST_PORTS (another checkout's
+                # run held 15999, and this case read from that one's server or none).
+                serve_stream(STREAM_PORT + PORTS)
+                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT + PORTS} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
