@@ -1249,7 +1249,13 @@ fn ramdisk_file(name: &str) -> Option<Vec<u8>> {
     let va = mem::map_frame(slots::RAMDISK, frames, Rights::READ).ok()?;
     // SAFETY: frames pages mapped read-only.
     let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) };
-    let data = prism_tar::Archive::new(rd).find(name).map(|e| e.data.to_vec());
+    // The whole boot image (setup mode, from init) starts with a header; the view procd
+    // gives for the manifest's `ramdisk = ["ui/"]` starts a little before its first one.
+    let start = (0..rd.len() / 512)
+        .map(|b| b * 512)
+        .find(|&at| rd.get(at + 257..at + 262) == Some(b"ustar") && prism_tar::Archive::new(&rd[at..]).entries().next().is_some())
+        .unwrap_or(0);
+    let data = prism_tar::Archive::new(&rd[start..]).find(name).map(|e| e.data.to_vec());
     let _ = mem::unmap_from(0, va, frames);
     data
 }
