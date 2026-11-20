@@ -191,6 +191,11 @@ pub enum Syscall {
     /// read-only, a write copies 4 KiB. The range must hold no page; `anon` holds the
     /// frame object from then on.
     AnonAttach = 92,
+    /// (process | 0, vaddr, len, flags: bit 0 write): make the range present (writable)
+    /// before it is accessed, as faults would: untouched anonymous pages filled, shared
+    /// ones copied for a write. `OutOfMemory` when the object's pool or the frames run
+    /// out (instead of a fault the caller cannot survive), `NoRights`, `Fault`.
+    MemTouch = 93,
 
     // IPC
     /// () -> Endpoint cap
@@ -288,6 +293,7 @@ impl Syscall {
             90 => AnonCopy,
             91 => AnonClone,
             92 => AnonAttach,
+            93 => MemTouch,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

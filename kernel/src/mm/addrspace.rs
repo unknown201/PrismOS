@@ -871,3 +871,54 @@ impl Drop for AddressSpace {
         frame::free_frames(self.l4, 1);
     }
 }
+
+/// Make [start, start + len) of `p` present (and writable, `write`) before it is
+/// accessed (`MemTouch`; the kernel's own accesses to a syscall's user buffer): untouched
+/// anonymous pages are filled, shared ones copied for a write, as a fault would. An
+/// access that cannot be served is an error here instead of a fault: `OutOfMemory`
+/// (the object's pool or the frames ran out), `NoRights` (the mapping forbids it),
+/// `Fault` (nothing mapped there). Present frame mappings pass as they are.
+pub fn touch(p: &Arc<Process>, start: u64, len: u64, write: bool) -> Result<(), prism_abi::Error> {
+    use prism_abi::Error;
+    use x86_64::structures::paging::mapper::TranslateResult;
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start.checked_add(len).filter(|&e| e <= USER_END).ok_or(Error::InvalidArgument)?;
+    let mut va = start & !0xFFF;
+    while va < end {
+        // A page may need a fill and then a copy; a third try means it keeps changing
+        // under us (another thread decommitting it): give up as a fault would not.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let (outcome, left, l4) = {
+                let mut space = p.space.lock();
+                let state = match space.table().translate(VirtAddr::new(va)) {
+                    TranslateResult::Mapped { flags, .. } => Some(flags.contains(PageTableFlags::WRITABLE)),
+                    _ => None,
+                };
+                match state {
+                    Some(writable) if writable || !write => break,
+                    Some(_) => {
+                        let (o, left) = space.write_fault(va);
+                        (o, left, space.l4().as_u64())
+                    }
+                    None => (space.fill(va, write, false), None, 0),
+                }
+            };
+            if let Some(left) = left {
+                left.finish(l4);
+            }
+            match outcome {
+                Fill::Done if tries < 4 => continue,
+                Fill::Done => return Err(Error::Busy),
+                Fill::NoMemory => return Err(Error::OutOfMemory),
+                Fill::Denied => return Err(Error::NoRights),
+                Fill::NotAnon => return Err(Error::Fault),
+            }
+        }
+        va += 4096;
+    }
+    Ok(())
+}

@@ -172,6 +172,13 @@ pub fn anon_attach(anon: CapSlot, first: u64, frame: CapSlot, frame_page: u64, c
     check(syscall5(Syscall::AnonAttach, anon as u64, first, frame as u64, frame_page, count))
 }
 
+/// Make `len` bytes at `vaddr` in `process` (0 = this one) present, writable when
+/// `write`, before touching them: an anonymous object out of memory is an error here
+/// instead of a fault.
+pub fn touch(process: CapSlot, vaddr: u64, len: u64, write: bool) -> Result<()> {
+    check(syscall4(Syscall::MemTouch, process as u64, vaddr, len, write as u64)).map(|_| ())
+}
+
 /// A fork's snapshot of `anon`: a new object sharing its pages copy-on-write (a write
 /// by either side copies the 4 KiB written). Returns (its capability, pages shared).
 pub fn anon_clone(anon: CapSlot) -> Result<(CapSlot, u64)> {
