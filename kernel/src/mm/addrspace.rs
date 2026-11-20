@@ -2,7 +2,7 @@
 //! level-4 table) is shared with the boot page tables so the kernel is mapped everywhere.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use prism_abi::Rights;
@@ -13,10 +13,10 @@ use x86_64::structures::paging::{
 };
 use x86_64::{PhysAddr, VirtAddr};
 
-use super::anon::{AnonMem, AnonRef};
+use super::anon::{AnonMem, AnonRef, Cow};
 use super::frame;
 use super::paging::{phys_offset, phys_to_virt};
-use crate::obj::FrameObj;
+use crate::obj::{FrameObj, Process};
 
 /// Highest user address + 1.
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
@@ -45,10 +45,10 @@ pub enum Backing {
 impl Backing {
     /// The backing of a piece of this record from object page `offset` (an unmap's
     /// remains): an anonymous piece registers its own range.
-    fn piece(&self, offset: u64, pages: u64) -> Backing {
+    fn piece(&self, owner: &Weak<Process>, vaddr: u64, offset: u64, pages: u64) -> Backing {
         match self {
             Backing::Frame(f) => Backing::Frame(f.clone()),
-            Backing::Anon(r) => Backing::Anon(AnonRef::new(&r.obj, offset, pages, r.rights)),
+            Backing::Anon(r) => Backing::Anon(AnonRef::new(&r.obj, owner, vaddr, offset, pages, r.rights)),
         }
     }
 }
@@ -75,6 +75,42 @@ impl Mapping {
     }
 }
 
+/// What is left of a copy-on-write fault once the faulting space's lock is let go:
+/// shoot down that space (its other CPUs may hold the old entry), clear `old` from the
+/// other spaces' mappings of the object that still show it (and shoot each down), then
+/// free `old` if the copy took its last holder.
+pub struct WriteLeft {
+    obj: Arc<AnonMem>,
+    old: PhysAddr,
+    free: bool,
+    others: Vec<(Weak<Process>, u64)>,
+    shoot_self: bool,
+}
+
+impl WriteLeft {
+    /// Before the faulting thread runs again: only then does its write land, and by then
+    /// no CPU and no other mapping reaches the old frame for this page.
+    pub fn finish(self, own_l4: u64) {
+        if self.shoot_self {
+            crate::cpu::shootdown(own_l4);
+        }
+        for (owner, va) in self.others {
+            let Some(p) = owner.upgrade() else { continue };
+            let l4 = {
+                let mut space = p.space.lock();
+                space.clear_if(va, self.old).then(|| space.l4().as_u64())
+            };
+            if let Some(l4) = l4 {
+                crate::cpu::shootdown(l4);
+            }
+            drop(p);
+        }
+        if self.free {
+            self.obj.free_frame(self.old);
+        }
+    }
+}
+
 /// What a page fault on an anonymous mapping came to (`AddressSpace::fill`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Fill {
@@ -87,9 +123,6 @@ pub enum Fill {
     /// The pool or the frames ran out.
     NoMemory,
 }
-
-/// What `walk_present` shows of an entry.
-pub struct PageTableEntryRef(#[allow(dead_code)] pub PageTableFlags);
 
 pub struct AddressSpace {
     l4: PhysAddr,
@@ -111,6 +144,9 @@ pub struct AddressSpace {
     pub inflight: u32,
     /// Ranges to prune once nothing is in flight.
     pub prune_later: Vec<(u64, u64)>,
+    /// The process whose tables these are (set by `Process::new`): anonymous memory
+    /// objects note it for each mapping, to reach the mapping's entries from elsewhere.
+    pub owner: Weak<Process>,
 }
 
 /// Lazily unmapped mappings, or pages, kept before one shootdown frees them all: enough
@@ -150,6 +186,7 @@ impl AddressSpace {
             deferred_pages: 0,
             inflight: 0,
             prune_later: Vec::new(),
+            owner: Weak::new(),
         })
     }
 
@@ -369,13 +406,12 @@ impl AddressSpace {
         let mut stray = None;
         self.walk_present(vaddr, end, |va, _| {
             stray.get_or_insert(va);
-            false
         });
         if let Some(va) = stray {
             crate::kprintln!("map_anon: {va:#x} has a page-table entry but no record");
             return Err(MapError::AlreadyMapped);
         }
-        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, offset, count, rights)) });
+        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, &self.owner, vaddr, offset, count, rights)) });
         Ok(())
     }
 
@@ -402,12 +438,19 @@ impl AddressSpace {
         if table.translate_page(page).is_ok() {
             return Fill::Done;
         }
-        let Some(phys) = obj.page(index) else { return Fill::NoMemory };
+        let Some((phys, alone)) = obj.page(index) else { return Fill::NoMemory };
+        // A page another object holds too (since a fork) is mapped read-only: a write
+        // copies it (`write_fault`).
+        let rights = if alone { rights } else { rights - Rights::WRITE };
         let mut alloc = KernelFrameAlloc;
         // SAFETY: a user page of a table we own (the caller holds this space's lock),
         // mapping a frame the object holds for as long as this record (or a removed one
         // awaiting its shootdown) exists.
-        match unsafe { table.map_to(page, PhysFrame::containing_address(phys), Self::flags_for(rights, false), &mut alloc) } {
+        // Tables above are made read-write-user: rights are the leaf's alone, and a page
+        // mapped read-only (shared since a fork) must not leave its tables read-only for
+        // the writable entries that come later in them (the CPU ANDs every level).
+        let parents = PageTableFlags::PRESENT | PageTableFlags::WRITABLE | PageTableFlags::USER_ACCESSIBLE;
+        match unsafe { table.map_to_with_table_flags(page, PhysFrame::containing_address(phys), Self::flags_for(rights, false), parents, &mut alloc) } {
             Ok(flush) => {
                 flush.flush();
                 Fill::Done
@@ -418,16 +461,11 @@ impl AddressSpace {
         }
     }
 
-    /// `translate`, filling an untouched anonymous page first (a futex word the kernel
-    /// reads before the program ever touched it).
+    /// `translate` (which fills an untouched anonymous page): the name futex.rs on
+    /// master uses since anonymous memory step 1.
+    #[allow(dead_code)]
     pub fn translate_fill(&mut self, vaddr: u64) -> Option<u64> {
-        if let Some(p) = self.translate(vaddr) {
-            return Some(p);
-        }
-        match self.fill(vaddr, false, false) {
-            Fill::Done => self.translate(vaddr),
-            _ => None,
-        }
+        self.translate(vaddr)
     }
 
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
@@ -471,7 +509,7 @@ impl AddressSpace {
             let m = self.mappings.remove(&k).expect("a record just seen");
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
-                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.piece(span.offset, span.pages) });
+                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.piece(&self.owner, span.start, span.offset, span.pages) });
             }
             gone.push(m);
         }
@@ -503,22 +541,22 @@ impl AddressSpace {
                 continue;
             }
             let mut present = 0;
-            self.walk_present(s, e, |_, _| {
-                present += 1;
-                false
-            });
+            self.walk_present(s, e, |_, _| present += 1);
             if present != (e - s) / 4096 {
                 return Err(MapError::NotMapped);
             }
         }
-        self.walk_present(vaddr, end, |_, _| true);
+        self.walk_present(vaddr, end, |va, e| {
+            e.set_unused();
+            // This CPU's entry; the caller shoots down the others.
+            x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        });
         Ok(())
     }
 
     /// Call `f(vaddr, entry)` for every present 4 KiB entry in [vaddr, end), skipping
-    /// tables that do not exist; an entry for which `f` says true is cleared (and this
-    /// CPU's TLB entry for it dropped).
-    fn walk_present(&mut self, vaddr: u64, end: u64, mut f: impl FnMut(u64, &PageTableEntryRef) -> bool) {
+    /// tables that do not exist.
+    fn walk_present(&mut self, vaddr: u64, end: u64, mut f: impl FnMut(u64, &mut x86_64::structures::paging::page_table::PageTableEntry)) {
         let end = end.min(USER_END);
         let mut at = vaddr & !0xFFF;
         // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
@@ -546,14 +584,168 @@ impl AddressSpace {
                 let e = &mut l1[i];
                 if e.flags().contains(PageTableFlags::PRESENT) {
                     let va = (at & !0x1F_FFFF) + (i as u64) * 4096;
-                    if f(va, &PageTableEntryRef(e.flags())) {
-                        e.set_unused();
-                        // This CPU's entry; the caller shoots down the others.
-                        x86_64::instructions::tlb::flush(VirtAddr::new(va));
-                    }
+                    f(va, e);
                 }
             }
             at = block_end;
+        }
+    }
+
+    /// What the record, the entry and the object say about `addr` (diagnostics).
+    pub fn describe_anon(&mut self, addr: u64) -> alloc::string::String {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let va = addr & !0xFFF;
+        let entry = match self.table().translate(VirtAddr::new(va)) {
+            TranslateResult::Mapped { frame, flags, .. } => alloc::format!("entry {:#x} {flags:?}", frame.start_address().as_u64()),
+            _ => alloc::string::String::from("no entry"),
+        };
+        let Some((_, m)) = self.mappings.range(..=va).next_back().filter(|(_, m)| m.end() > va) else {
+            return alloc::format!("no record; {entry}");
+        };
+        match &m.backing {
+            Backing::Frame(_) => alloc::format!("frame record {:#x}+{}; {entry}", m.vaddr, m.count),
+            Backing::Anon(r) => {
+                let index = m.offset + (va - m.vaddr) / 4096;
+                alloc::format!("anon record {:#x}+{} {:?} (object {}, cloning {}); {entry}; object: {}", m.vaddr, m.count, r.rights, r.obj.id, r.obj.cloning(), r.obj.describe(index))
+            }
+        }
+    }
+
+    /// Point the present entry for `va` at `phys` with `flags` (this CPU's TLB entry
+    /// goes; other CPUs' are the caller's).
+    fn repoint(&mut self, va: u64, phys: PhysAddr, flags: PageTableFlags) {
+        if flags.contains(PageTableFlags::WRITABLE) {
+            self.parents_writable(va);
+        }
+        let mut done = false;
+        self.walk_present(va, va + 4096, |_, e| {
+            e.set_addr(phys, flags);
+            done = true;
+        });
+        if done {
+            x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        }
+    }
+
+    /// Clear every present entry in [start, end) of an anonymous mapping (a clone of its
+    /// object): the pages come back read-only through `fill` as they are touched, so a
+    /// mapping that is not touched again (linuxd's mirror, mostly) holds no entry a later
+    /// copy-on-write would have to clear and shoot down. The caller shoots down the other
+    /// CPUs.
+    pub fn clear_range(&mut self, start: u64, end: u64) {
+        self.walk_present(start, end, |va, e| {
+            e.set_unused();
+            x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        });
+    }
+
+    /// Give the tables above `va`'s entry write access (an entry made writable under
+    /// tables made when its region held only read-only pages: the CPU ANDs every level).
+    fn parents_writable(&mut self, va: u64) {
+        let (i4, i3, i2) = ((va >> 39) as usize & 511, (va >> 30) as usize & 511, (va >> 21) as usize & 511);
+        // SAFETY: l4 is this space's level-4 table; `&mut self` serialises access, and
+        // present entries below it point at tables this space allocated.
+        let l4 = unsafe { &mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>() };
+        let w = PageTableFlags::WRITABLE;
+        if l4[i4].is_unused() {
+            return;
+        }
+        if !l4[i4].flags().contains(w) {
+            let f = l4[i4].flags();
+            l4[i4].set_flags(f | w);
+        }
+        let l3 = unsafe { &mut *phys_to_virt(l4[i4].addr()).as_mut_ptr::<PageTable>() };
+        if l3[i3].is_unused() || l3[i3].flags().contains(PageTableFlags::HUGE_PAGE) {
+            return;
+        }
+        if !l3[i3].flags().contains(w) {
+            let f = l3[i3].flags();
+            l3[i3].set_flags(f | w);
+        }
+        let l2 = unsafe { &mut *phys_to_virt(l3[i3].addr()).as_mut_ptr::<PageTable>() };
+        if !l2[i2].is_unused() && !l2[i2].flags().contains(w) {
+            let f = l2[i2].flags();
+            l2[i2].set_flags(f | w);
+        }
+    }
+
+    /// Clear the entry for `va` when it maps `old` (another mapping of an object whose
+    /// page was just copied). True: cleared; the caller shoots down this space.
+    pub fn clear_if(&mut self, va: u64, old: PhysAddr) -> bool {
+        let mut cleared = false;
+        self.walk_present(va, va + 4096, |_, e| {
+            if e.addr() == old {
+                e.set_unused();
+                cleared = true;
+            }
+        });
+        if cleared {
+            x86_64::instructions::tlb::flush(VirtAddr::new(va));
+        }
+        cleared
+    }
+
+    /// A write fault at `addr` on a present entry without write access. When an
+    /// anonymous mapping with write rights covers it: a stale entry is pointed at the
+    /// object's frame, a frame the object holds alone gets write access, and a shared
+    /// one is copied (the caller then finishes with `finish_write`, its own lock let
+    /// go). `Fill::Done` with `Some`: work left for `finish_write`.
+    pub fn write_fault(&mut self, addr: u64) -> (Fill, Option<WriteLeft>) {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        if addr >= USER_END {
+            return (Fill::NotAnon, None);
+        }
+        let va = addr & !0xFFF;
+        let Some((_, m)) = self.mappings.range(..=va).next_back() else { return (Fill::NotAnon, None) };
+        if m.end() <= va {
+            return (Fill::NotAnon, None);
+        }
+        let Backing::Anon(r) = &m.backing else { return (Fill::NotAnon, None) };
+        if !r.rights.contains(Rights::WRITE) {
+            return (Fill::Denied, None);
+        }
+        let (obj, rights, reg, index) = (r.obj.clone(), r.rights, r.reg, m.offset + (va - m.vaddr) / 4096);
+        // A clone of the object is between its write-protect and its shootdowns: run
+        // again (a copy now could miss a write landing through a stale entry).
+        if obj.cloning() {
+            return (Fill::Done, None);
+        }
+        let mapped = match self.table().translate(VirtAddr::new(va)) {
+            TranslateResult::Mapped { frame, flags, .. } => {
+                if flags.contains(PageTableFlags::WRITABLE) {
+                    return (Fill::Done, None);
+                }
+                frame.start_address()
+            }
+            _ => return (self.fill(addr, true, false), None),
+        };
+        let flags = Self::flags_for(rights, false);
+        match obj.cow(index, mapped, reg) {
+            Err(prism_abi::Error::OutOfMemory) => (Fill::NoMemory, None),
+            Err(_) => (Fill::NotAnon, None),
+            Ok((phys, Cow::Fixed)) => {
+                // The tree's frame: writable when this object holds it alone.
+                let alone = super::anon::counts().get((phys.as_u64() >> 12) as usize) == 1;
+                self.repoint(va, phys, if alone { flags } else { flags - PageTableFlags::WRITABLE });
+                // A frame changed under a present entry: other CPUs running this space
+                // may hold the old one.
+                (Fill::Done, (phys != mapped).then(|| WriteLeft { obj, old: mapped, free: false, others: Vec::new(), shoot_self: true }))
+            }
+            Ok((phys, Cow::Copied { old, free, others })) => {
+                self.repoint(va, phys, flags);
+                // Other mappings of the object in this same space: cleared here, under
+                // this lock; those of other spaces after it is let go.
+                let me = self.owner.as_ptr();
+                let mut rest = Vec::new();
+                for (owner, ova) in others {
+                    if owner.as_ptr() == me {
+                        self.clear_if(ova, old);
+                    } else {
+                        rest.push((owner, ova));
+                    }
+                }
+                (Fill::Done, Some(WriteLeft { obj, old, free, others: rest, shoot_self: true }))
+            }
         }
     }
 
@@ -599,12 +791,21 @@ impl AddressSpace {
         Ok(())
     }
 
-    /// The physical address `vaddr` maps to, if any.
+    /// The physical address `vaddr` maps to, if any. An untouched page of an anonymous
+    /// mapping is filled first (read access): a futex word the kernel reads may be on a
+    /// page only linuxd's mirror has touched (a thread id written at clone), and the
+    /// process's own tables get the entry only here.
     pub fn translate(&mut self, vaddr: u64) -> Option<u64> {
         if vaddr >= USER_END {
             return None;
         }
-        self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64())
+        if let Some(p) = self.table().translate_addr(VirtAddr::new(vaddr)) {
+            return Some(p.as_u64());
+        }
+        match self.fill(vaddr, false, false) {
+            Fill::Done => self.table().translate_addr(VirtAddr::new(vaddr)).map(|p| p.as_u64()),
+            _ => None,
+        }
     }
 
     /// Present, accessed and dirty bits of `count` (1..=64) pages from `vaddr`, one bit
@@ -669,4 +870,55 @@ impl Drop for AddressSpace {
         self.release_tables();
         frame::free_frames(self.l4, 1);
     }
+}
+
+/// Make [start, start + len) of `p` present (and writable, `write`) before it is
+/// accessed (`MemTouch`; the kernel's own accesses to a syscall's user buffer): untouched
+/// anonymous pages are filled, shared ones copied for a write, as a fault would. An
+/// access that cannot be served is an error here instead of a fault: `OutOfMemory`
+/// (the object's pool or the frames ran out), `NoRights` (the mapping forbids it),
+/// `Fault` (nothing mapped there). Present frame mappings pass as they are.
+pub fn touch(p: &Arc<Process>, start: u64, len: u64, write: bool) -> Result<(), prism_abi::Error> {
+    use prism_abi::Error;
+    use x86_64::structures::paging::mapper::TranslateResult;
+    if len == 0 {
+        return Ok(());
+    }
+    let end = start.checked_add(len).filter(|&e| e <= USER_END).ok_or(Error::InvalidArgument)?;
+    let mut va = start & !0xFFF;
+    while va < end {
+        // A page may need a fill and then a copy; a third try means it keeps changing
+        // under us (another thread decommitting it): give up as a fault would not.
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let (outcome, left, l4) = {
+                let mut space = p.space.lock();
+                let state = match space.table().translate(VirtAddr::new(va)) {
+                    TranslateResult::Mapped { flags, .. } => Some(flags.contains(PageTableFlags::WRITABLE)),
+                    _ => None,
+                };
+                match state {
+                    Some(writable) if writable || !write => break,
+                    Some(_) => {
+                        let (o, left) = space.write_fault(va);
+                        (o, left, space.l4().as_u64())
+                    }
+                    None => (space.fill(va, write, false), None, 0),
+                }
+            };
+            if let Some(left) = left {
+                left.finish(l4);
+            }
+            match outcome {
+                Fill::Done if tries < 4 => continue,
+                Fill::Done => return Err(Error::Busy),
+                Fill::NoMemory => return Err(Error::OutOfMemory),
+                Fill::Denied => return Err(Error::NoRights),
+                Fill::NotAnon => return Err(Error::Fault),
+            }
+        }
+        va += 4096;
+    }
+    Ok(())
 }

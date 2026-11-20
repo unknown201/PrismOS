@@ -1,7 +1,8 @@
 # Sharing memory between forked processes at 4 KiB (page-granular copy-on-write)
 
-Status: proposal, revision 1, 2026-11-16. Design only; nothing here is implemented or
-deployed. Written against master 10cb14f (D:\Projects\PrismOS). Josh asked for it on
+Status: steps 0 to 4 implemented on branch `anon-mem` behind the build-time switch
+`PRISM_ANON_MEM=1` (default off), tested in QEMU only, not deployed: see Section 8.
+Revision 1 of the design was written 2026-11-16 against master 10cb14f (D:\Projects\PrismOS). Josh asked for it on
 2026-11-16: "use a new thread for the forked process shared memory design.. is this a
 kernel feature or linuxd feature?"
 
@@ -293,3 +294,93 @@ after step 4; nothing here touches VM 136.
    kernel instead of by the supervisor. (The alternative, linuxd alone, is in Section 2.)
 2. Step 0 first (one day, tells exactly how much 4 KiB saves on Frigate), or go straight
    to steps 1 and 2? The recommendation is step 0 first.
+
+## 8. Status (2026-11-20, branch `anon-mem`)
+
+All of it is behind `PRISM_ANON_MEM=1` (build time, like `PRISM_MEMSCAN`); with the
+switch off linuxd behaves as before (the kernel object and calls exist but nothing uses
+them). Tested in QEMU only (`test_linux_loader`, ports moved by 1700); nothing deployed.
+
+| Step | Implemented |
+| --- | --- |
+| 0 | `MemScan` (present/accessed/dirty bits, read only); linuxd's `PRISM_MEMSCAN=1` report (Section 4.1). |
+| 1 | `AnonMem` (3-level page tree, per-object lock, pool charged per page), per-frame `u16` share counts, `AnonCreate`/`AnonStats`, lazy `MemMap` records, zero-fill faults in the kernel for foreign and native processes (linuxd's mirror). linuxd: one object per process indexed by address; lazy private memory, brk, stacks and PROT_NONE reservations are ranges of it. |
+| 2 | `AnonClone` (fork snapshot: tree copied, counts raised, the source's entries cleared, one shootdown per space), copy-on-write write faults at 4 KiB (one copy when CPUs race; the old frame is cleared from the object's other mappings, one shootdown each), `FAULT_NO_MEMORY` to the supervisor (linuxd: SIGBUS). linuxd's fork clones the object. |
+| 3 | `AnonDecommit` (unmapped ranges, batched after munmap/brk shrink/exec) and its mapped form for `MADV_DONTNEED`/`MADV_FREE` (entries cleared everywhere, frames freed after the shootdowns; a shared page loses one hold). linuxd's madvise does what it says: hints accepted, unsupported advice EINVAL. RLIMIT_DATA gives the next program's object a budget of its own. |
+| 4 | `AnonAttach`: private file mappings (executables, libraries) put the image's pages into the object shared copy-on-write (the image holds a base count per page). Eager private anonymous mappings (`map_anon`) use the object too; MAP_SHARED, shm and file mappings stay frame objects. With the switch on linuxd's populate/break_cow/COW_CHUNK paths are not reached (no populate or cow calls in the per-site counters). |
+
+Frigate serve check in QEMU (no cameras), 12 processes, linuxd's memory summary (own +
+held with relatives since a fork + shared; "shared memory objects" is a separate figure
+and not in the total):
+
+| | Step 0 (before) | Step 1 (eager fork copy) | Step 2 (copy-on-write) | Step 4 (all private memory) |
+| --- | --- | --- | --- | --- |
+| Total | 2000 MiB | 2381 MiB | 1776 MiB | 1651 MiB |
+| Own | 431 | 1024 | 419 | 472 |
+| Held with relatives since a fork | 1042 | 830 | 830 | 0 |
+| Shared (images, shared memory) | 527 | 527 | 527 | 1179 |
+| Faults reaching linuxd | 16,407 | 1,169 | 1,163 | 0 |
+| nginx forks | 135–159 ms | 393–1266 ms | 165–189 ms | 100–105 ms |
+| Frigate forks | 128–346 ms | 121–271 ms | 118–132 ms | under 100 ms (not logged) |
+
+Each frame counts once over all processes. Program images are held whole in linuxd's
+image cache, untouched pages included, and count whole: in steps 0 to 2 under "held with
+relatives" (their frames were mapped copy-on-write), in step 4 under "shared" (attached).
+A page a process copied counts in its own memory; anonymous pages shared since a fork
+count as 1/(share count) in each holder.
+
+Deviations from Section 3:
+
+- A clone clears the source's entries instead of write-protecting them: write-protected
+  mirror entries made each later copy-on-write shoot down linuxd's space on every CPU.
+- No shared-cow flag in tree entries: the share count decides (writable only at 1). An
+  image page carries a flag so an object never frees or refunds it.
+- Decommit came with step 1 (an object indexed by address must read zero where a range
+  is mapped again); a step-1 fork copied eagerly until step 2.
+- Fills make the page tables above them read-write-user (the leaf holds the rights): a
+  read-only first entry in a 2 MiB region otherwise left its tables read-only and later
+  writable entries faulted for ever.
+- `AddressSpace::translate` fills an untouched anonymous page (futex words linuxd wrote
+  through the mirror); `translate_fill` remains as another name for it.
+- Mapping records note the process whose tables hold them (`AddressSpace::owner`, set
+  in `Process::new` with `Arc::new_cyclic`).
+
+Tests (QEMU, 2026-11-19/20):
+
+- `hello --anon` (first case of every run): zero-fill races of three threads through two
+  mappings, decommit, copy, clone with alternate writes through program and mirror,
+  three threads and the parent racing on one shared page, attached images; pool back to
+  its start each time. Passes on 2 and 4 CPUs.
+- Switch on: `--python --sqlite` all pass, with `madvise-check` and `oom-check` (exec'd
+  under RLIMIT_DATA 48 MiB, touching 128 MiB: SIGBUS within 0.2 s, three times, MemFree
+  level); `--forkstorm 300` 19 s; `--stress` as the base (one `shmframes` timeout that
+  did not come back in sequence or alone; `framepipe` 2 of 3).
+- Switch off: `--python --sqlite` all 53 pass (`hello --anon`, `madvise-check`);
+  `--forkstorm 300` 19 s; `--stress` as the base.
+- Host unit tests for the page tree and share counts: `tools/xtask/tests/anon_mem.rs`.
+
+Out of memory: a program's own fault is `FAULT_NO_MEMORY` to linuxd (SIGBUS). The
+kernel's reads and writes of a syscall buffer make it present first (`MemTouch` /
+`prepare_user`): an object out of memory is that call's `OutOfMemory`, an unmapped buffer
+`Fault`, never a fault in the kernel. linuxd touches a budgeted (RLIMIT_DATA) program's
+memory the same way before it copies into or out of it, and answers EFAULT when the
+budget is used up; memory without a budget draws on linuxd's own pool and is not checked
+call by call (when that is empty linuxd itself is out of memory). `oom-check` and
+`hello --anon` test both.
+
+Known open points:
+
+- `framepipe` (mailbox latency, 200 ms limit) is noisy under TCG with the switch on and
+  off; `exitbusy`, `steal` and the second `memlife` fail on the base too.
+- An anonymous object is not migrated (`ProcExport` refuses; linuxd says so).
+- The Frigate serve check's "HTTP API OK" marker never comes (the fixture's check waits
+  in the launcher process); Frigate itself runs.
+- Not run on a real node yet (VM 136 belongs to another thread).
+
+Merging into master (as of 2026-11-20, master had 19 commits not on `anon-mem`;
+`git merge-tree` conflicts in two files only):
+
+- `kernel/src/futex.rs`: take master's (the security thread's helper; its reads go
+  through `translate`, which fills, and `translate_fill` exists for its other calls).
+- `kernel/src/obj.rs`: master's `Process::with_cap_slots` builds the process; build it
+  with `Arc::new_cyclic` and set `space.owner` as `anon-mem`'s `Process::new` does.

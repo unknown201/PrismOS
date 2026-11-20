@@ -42,6 +42,10 @@ pub struct FrameObj {
     pub device: bool,
     /// The budget these frames were charged to; they go back to it when freed.
     pool: Option<Arc<MemoryPool>>,
+    /// True once anonymous memory objects attached pages of these frames
+    /// (`AnonMem::attach`): each page then carries a share count of 1 for these frames'
+    /// own hold, taken back when they go.
+    counted: Mutex<bool>,
 }
 
 /// Pages zeroed for fresh frames, and the microseconds that took (diagnostics: in a VM the
@@ -75,6 +79,7 @@ impl FrameObj {
             count,
             device: false,
             pool: None,
+            counted: Mutex::new(false),
         }))
     }
 
@@ -84,6 +89,7 @@ impl FrameObj {
             count,
             device: true,
             pool: None,
+            counted: Mutex::new(false),
         })
     }
 
@@ -94,6 +100,7 @@ impl FrameObj {
             count,
             device: false,
             pool: None,
+            counted: Mutex::new(false),
         })
     }
 
@@ -110,8 +117,34 @@ impl FrameObj {
     }
 }
 
+impl FrameObj {
+    /// Before pages of these frames go into an anonymous memory object: one share count
+    /// on each for these frames' own hold (once), so the pages always count as shared
+    /// there: mapped read-only, copied on write, never freed by an object.
+    pub fn count_pages(&self) {
+        let mut counted = self.counted.lock();
+        if !*counted {
+            let base = (self.phys.as_u64() >> 12) as usize;
+            for i in 0..self.count {
+                let _ = crate::mm::anon::counts().inc(base + i);
+            }
+            *counted = true;
+        }
+    }
+}
+
 impl Drop for FrameObj {
     fn drop(&mut self) {
+        // The frames' own hold on their share counts (no object holds a page any more:
+        // each held this frame object).
+        if *self.counted.lock() {
+            let base = (self.phys.as_u64() >> 12) as usize;
+            for i in 0..self.count {
+                if crate::mm::anon::counts().dec(base + i) != Ok(0) {
+                    crate::kprintln!("frame {:#x}: share count left after its last holder", (base + i) * 4096);
+                }
+            }
+        }
         if !self.device {
             frame::free_frames(self.phys, self.count);
         }
@@ -305,11 +338,15 @@ impl Process {
 
     /// A process whose capability table holds at most `cap_slots` slots.
     pub fn with_cap_slots(name: &str, flags: ProcFlags, cap_slots: usize) -> Option<Arc<Self>> {
-        Some(Arc::new(Process {
+        let mut space = AddressSpace::new()?;
+        Some(Arc::new_cyclic(|me| {
+            // Anonymous memory mappings note whose tables they are in (anon.rs).
+            space.owner = me.clone();
+            Process {
             pid: next_id(),
             name: Mutex::new(String::from(name)),
             flags,
-            space: crate::cpu::Lock::new(AddressSpace::new()?),
+            space: crate::cpu::Lock::new(space),
             caps: crate::cpu::Lock::new(CapTable::with_limit(cap_slots)),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
@@ -323,6 +360,7 @@ impl Process {
             destroyed: core::sync::atomic::AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
+            }
         }))
     }
 }

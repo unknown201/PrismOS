@@ -100,6 +100,9 @@ pub struct Vma {
     /// A range of the process's AnonMem object (`ANON_MEM`): no frame, both mappings
     /// made up front, pages filled by the kernel on first touch.
     anon: bool,
+    /// A program image whose pages this anonymous VMA holds shared (`ANON_MEM`'s private
+    /// file mappings, `AnonAttach`): kept so the image cache sees it mapped.
+    image: Option<Arc<FrameRef>>,
     /// The last operation that changed this mapping (its page tables, frame or
     /// copy-on-write state), and when (`SEQ`): for a fault that finds them disagreeing.
     last: (&'static str, u64),
@@ -210,9 +213,10 @@ pub struct MemScan {
     pub fresh: [u64; 3],
     pub copied: [u64; 3],
     pub cow: [u64; 3],
-    /// Anonymous-object memory (`ANON_MEM`), already 4 KiB: held = present in the
-    /// process's or the mirror's tables.
-    pub anon: [u64; 3],
+    /// Anonymous-object memory (`ANON_MEM`), already 4 KiB, from the object: [pages
+    /// held, of them shared with relatives since a fork, held counted once over all
+    /// holders, dirty in the process's or the mirror's tables (accessible ranges)].
+    pub anon: [u64; 4],
 }
 
 impl MemScan {
@@ -226,6 +230,8 @@ impl MemScan {
             self.fresh[i] += o.fresh[i];
             self.copied[i] += o.copied[i];
             self.cow[i] += o.cow[i];
+        }
+        for i in 0..4 {
             self.anon[i] += o.anon[i];
         }
     }
@@ -241,6 +247,11 @@ pub struct Mm {
     /// still to be freed, and their pages in all.
     decommits: Vec<(u64, u64)>,
     decommit_pages: u64,
+    /// RLIMIT_DATA in bytes (None: unlimited). Kept across exec and given to fork
+    /// children. With `ANON_MEM`, an anonymous object made while it is set (at the
+    /// program's start, after exec) draws on a budget of its own of that size: touching
+    /// beyond it is SIGBUS (the kernel's FAULT_NO_MEMORY), not a node out of memory.
+    pub data_limit: Option<u64>,
     pub brk_start: u64,
     pub brk: u64,
     mmap_cursor: u64,
@@ -305,6 +316,7 @@ impl Mm {
             anon: None,
             decommits: Vec::new(),
             decommit_pages: 0,
+            data_limit: None,
             brk_start: 0,
             brk: 0,
             mmap_cursor: MMAP_TOP,
@@ -380,8 +392,21 @@ impl Mm {
         }
     }
 
-    /// Map fresh zeroed memory at `addr` (or a free place when `addr` is None).
+    /// Map fresh zeroed private memory at `addr` (or a free place when `addr` is None):
+    /// with `ANON_MEM` a range of the anonymous object like `map_lazy` (the kernel fills
+    /// what is touched, at 4 KiB: ld.so's image, a file's private copy, MAP_POPULATE and
+    /// the signal trampoline are written or read through it at once anyway), else frames
+    /// up front (`map_frames`).
     pub fn map_anon(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        if ANON_MEM {
+            return self.map_lazy(addr, len, prot);
+        }
+        self.map_frames(addr, len, prot)
+    }
+
+    /// Fresh zeroed memory with frames up front: private memory without `ANON_MEM`, and
+    /// MAP_SHARED anonymous memory (marked shared by the caller) always.
+    pub fn map_frames(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
         let _inside = self.enter("map_anon");
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
         let grows_down = prot & PROT_GROWSDOWN != 0;
@@ -439,7 +464,7 @@ impl Mm {
             }
             if prot != 0 { self.note("map", at, pages, frame, 0); }
             let i = self.vmas.partition_point(|v| v.start <= at);
-            self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false, anon: false, last: ("new", seq()) });
+            self.vmas.insert(i, Vma { start: at, end: at + piece, prot, frame: Some(fr), frame_off: 0, shared: false, may_write: true, grows_down, cow: false, anon: false, image: None, last: ("new", seq()) });
             done += piece;
         }
         Ok(start)
@@ -456,7 +481,7 @@ impl Mm {
             return Err(EINVAL);
         }
         if len < LAZY_MIN && !ANON_MEM {
-            return self.map_anon(addr, len, prot);
+            return self.map_frames(addr, len, prot);
         }
         let grows_down = prot & PROT_GROWSDOWN != 0;
         let prot = prot & !PROT_GROWSDOWN;
@@ -471,7 +496,7 @@ impl Mm {
             None => self.find_free(0, len).ok_or(ENOMEM)?,
         };
         let i = self.vmas.partition_point(|v| v.start <= start);
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down, cow: false, anon: ANON_MEM, last: ("new", seq()) });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down, cow: false, anon: ANON_MEM, image: None, last: ("new", seq()) });
         if ANON_MEM && let Err(e) = self.map_anon_range(start, start + len, prot) {
             self.vmas.remove(i);
             return Err(e);
@@ -485,7 +510,20 @@ impl Mm {
         if let Some(o) = self.anon {
             return Ok(o);
         }
-        let o = mem::anon_create(slots::MEMORY_POOL, USER_LIMIT / PAGE_SIZE).map_err(|e| {
+        // A budget of its own under RLIMIT_DATA (the object holds it; the capability
+        // goes again at once).
+        let budget = match self.data_limit {
+            Some(limit) => Some(mem::pool_split(slots::MEMORY_POOL, (limit / PAGE_SIZE).max(1)).map_err(|e| {
+                prism_rt::dprintln!("linuxd: RLIMIT_DATA budget of {} KiB: {e:?}", limit >> 10);
+                ENOMEM
+            })?),
+            None => None,
+        };
+        let made = mem::anon_create(budget.unwrap_or(slots::MEMORY_POOL), USER_LIMIT / PAGE_SIZE);
+        if let Some(b) = budget {
+            let _ = cap::delete(b);
+        }
+        let o = made.map_err(|e| {
             prism_rt::dprintln!("linuxd: anonymous memory object: {e:?}");
             ENOMEM
         })?;
@@ -667,7 +705,7 @@ impl Mm {
     pub fn reserve_anon(&mut self, addr: Option<u64>, len: u64) -> Result<u64, i64> {
         let start = self.shared_range(addr, len)?;
         let i = self.vmas.partition_point(|v| v.start <= start);
-        self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false, anon: ANON_MEM, last: ("new", seq()) });
+        self.vmas.insert(i, Vma { start, end: start + page_up(len), prot: 0, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false, anon: ANON_MEM, image: None, last: ("new", seq()) });
         // An anonymous reservation is mapped into the mirror now and into the process by
         // the mprotect that makes it accessible.
         if ANON_MEM && let Err(e) = self.map_anon_range(start, start + page_up(len), 0) {
@@ -709,7 +747,7 @@ impl Mm {
         }
         if prot != 0 { self.note("map shared", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.partition_point(|v| v.start <= start);
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false, anon: false, last: ("new", seq()) });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: true, may_write: true, grows_down: false, cow: false, anon: false, image: None, last: ("new", seq()) });
         Ok(())
     }
 
@@ -722,6 +760,26 @@ impl Mm {
             || offset.checked_add(len).is_none_or(|end| end > backing.len)
             || start.checked_add(len).is_none_or(|end| end > USER_LIMIT) || self.overlaps(start, start + len) { return Err(EINVAL); }
         let pages = len / PAGE_SIZE;
+        // ANON_MEM: the image's pages go into the process's object, shared with the image
+        // (`AnonAttach`): a write copies 4 KiB (the kernel's copy-on-write), not a 64 KiB
+        // chunk through linuxd.
+        if ANON_MEM {
+            let obj = self.anon_obj()?;
+            self.settle_decommits(start, start + len);
+            site(S_FILE);
+            mem::anon_attach(obj, start / PAGE_SIZE, backing.frame.0, offset / PAGE_SIZE, pages).map_err(|e| {
+                prism_rt::dprintln!("linuxd: attaching {pages} image page(s) at {start:#x}: {e:?}");
+                ENOMEM
+            })?;
+            let i = self.vmas.partition_point(|v| v.start <= start);
+            self.vmas.insert(i, Vma { start, end: start + len, prot, frame: None, frame_off: 0, shared: false, may_write: true, grows_down: false, cow: false, anon: true, image: Some(backing.frame.clone()), last: ("new (image)", seq()) });
+            if let Err(e) = self.map_anon_range(start, start + len, prot) {
+                self.vmas.remove(i);
+                self.queue_decommit(start, start + len);
+                return Err(e);
+            }
+            return Ok(());
+        }
         site(S_FILE);
         mem::map_into(0, backing.frame.0, self.mirror + start, Rights::RW, offset / PAGE_SIZE, pages).map_err(|_| ENOMEM)?;
         site(S_FILE);
@@ -732,7 +790,7 @@ impl Mm {
         }
         if prot != 0 { self.note("map file", start, pages, backing.frame.0, offset / PAGE_SIZE); }
         let i = self.vmas.partition_point(|v| v.start <= start);
-        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true, anon: false, last: ("new", seq()) });
+        self.vmas.insert(i, Vma { start, end: start + len, prot, frame: Some(backing.frame.clone()), frame_off: offset / PAGE_SIZE, shared: false, may_write: true, grows_down: false, cow: true, anon: false, image: None, last: ("new", seq()) });
         Ok(())
     }
 
@@ -758,6 +816,7 @@ impl Mm {
                 grows_down: v.grows_down,
                 cow: v.cow,
                 anon: v.anon,
+                image: v.image.clone(),
                 last: v.last,
             };
             v.end = addr;
@@ -884,6 +943,63 @@ impl Mm {
         result
     }
 
+    /// `madvise(2)`. Hints (normal, random, sequential, willneed, fork defaults, KSM,
+    /// huge pages, core dumps, cold, pageout) are accepted and change nothing.
+    /// `MADV_DONTNEED` and `MADV_FREE` (treated alike): anonymous-object memory leaves the
+    /// object at 4 KiB, mapped as it is (`anon_dontneed`); other private memory with frames
+    /// is zeroed in place (a copy-on-write chunk is copied first), so it reads zero as on
+    /// Linux though nothing is freed; shared memory keeps its contents (Linux refaults the
+    /// same pages) and untouched lazy memory is zero already. Any other advice (remove,
+    /// dontfork, wipeonfork, populate, unknown) is EINVAL rather than a success that did
+    /// nothing. ENOMEM when part of the range is not mapped.
+    pub fn advise(&mut self, addr: u64, len: u64, advice: u32) -> Result<(), i64> {
+        const HINTS: [u32; 14] = [0, 1, 2, 3, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21];
+        const MADV_DONTNEED: u32 = 4;
+        const MADV_FREE: u32 = 8;
+        let _inside = self.enter("madvise");
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+        let end = page_up(addr.checked_add(len).ok_or(EINVAL)?);
+        if !HINTS.contains(&advice) && advice != MADV_DONTNEED && advice != MADV_FREE {
+            return Err(EINVAL);
+        }
+        if end == addr {
+            return Ok(());
+        }
+        if end > USER_LIMIT {
+            return Err(ENOMEM);
+        }
+        let mut covered = addr;
+        for v in self.range(addr, end) {
+            if v.start > covered {
+                return Err(ENOMEM);
+            }
+            covered = v.end;
+        }
+        if covered < end {
+            return Err(ENOMEM);
+        }
+        if HINTS.contains(&advice) {
+            return Ok(());
+        }
+        let pieces: Vec<(u64, u64, bool, bool, bool)> = self.range(addr, end).iter()
+            .map(|v| (v.start.max(addr), v.end.min(end), v.anon, v.shared, v.frame.is_some()))
+            .collect();
+        for (s, e, anon, shared, framed) in pieces {
+            if anon {
+                let obj = self.anon.ok_or(ENOMEM)?;
+                mem::anon_dontneed(obj, s / PAGE_SIZE, (e - s) / PAGE_SIZE).map_err(|err| {
+                    prism_rt::dprintln!("linuxd: madvise(DONTNEED) {s:#x}..{e:#x}: {err:?}");
+                    ENOMEM
+                })?;
+            } else if !shared && framed {
+                self.mapping_slice(s, e - s)?.fill(0);
+            }
+        }
+        Ok(())
+    }
+
     /// Is [addr, addr+len) entirely mapped (populating lazy memory on the way)?
     pub fn check(&mut self, addr: u64, len: u64) -> bool {
         self.ensure(addr, len, false)
@@ -925,8 +1041,29 @@ impl Mm {
         if !self.check_range(addr, len, false) {
             return Err(EFAULT);
         }
+        self.pretouch(addr, len, false)?;
         // SAFETY: the whole range is mapped in the mirror (checked above).
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
+    }
+
+    /// Before linuxd reads or writes a program's anonymous memory through the mirror,
+    /// when that memory has a budget of its own (RLIMIT_DATA): the kernel fills (copies,
+    /// for a write) the pages now, so a budget used up is EFAULT for the program's call,
+    /// as Linux's copy to or from user memory fails, not a fault that would kill
+    /// linuxd's thread. Memory without a budget draws on linuxd's own pool: when that is
+    /// empty linuxd is out of memory itself, so it is not checked call by call.
+    fn pretouch(&self, addr: u64, len: u64, write: bool) -> Result<(), i64> {
+        if !ANON_MEM || self.data_limit.is_none() || len == 0 {
+            return Ok(());
+        }
+        let end = addr.saturating_add(len);
+        if !self.range(addr, end).iter().any(|v| v.anon) {
+            return Ok(());
+        }
+        mem::touch(0, self.mirror + addr, len, write).map_err(|e| {
+            prism_rt::dprintln!("linuxd: program memory {addr:#x}+{len} not available to linuxd ({e:?}): EFAULT");
+            EFAULT
+        })
     }
 
     /// A user range as a slice in the mirror.
@@ -934,6 +1071,7 @@ impl Mm {
         if !self.ensure(addr, len, false) {
             return Err(EFAULT);
         }
+        self.pretouch(addr, len, false)?;
         // SAFETY: the whole range is mapped in the mirror (checked above); the foreign
         // process shares the memory, which is the point.
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
@@ -945,6 +1083,7 @@ impl Mm {
     pub fn output_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
         if !self.ensure(addr, len, false) || self.range(addr, addr + len).iter().any(|v| v.prot & PROT_WRITE == 0) { return Err(EFAULT); }
         self.break_cow_range(addr, len)?;
+        self.pretouch(addr, len, true)?;
         // SAFETY: coverage and write permission were checked across the whole range.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
     }
@@ -952,6 +1091,7 @@ impl Mm {
     /// Read backed pages internally, including pages protected from the guest.
     pub fn mapping_bytes(&mut self, addr: u64, len: u64) -> Result<&'static [u8], i64> {
         if !self.ensure(addr, len, true) { return Err(EFAULT); }
+        self.pretouch(addr, len, false)?;
         // SAFETY: every byte has live backing mapped in this task's mirror.
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
     }
@@ -960,6 +1100,7 @@ impl Mm {
     pub fn mapping_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
         if !self.ensure(addr, len, true) { return Err(EFAULT); }
         self.break_cow_range(addr, len)?;
+        self.pretouch(addr, len, true)?;
         // SAFETY: every byte has live backing mapped in this task's mirror.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
     }
@@ -1180,6 +1321,7 @@ impl Mm {
             ENOMEM
         };
         let mut m = Mm::new(slot, process);
+        m.data_limit = self.data_limit;
         m.brk_start = self.brk_start;
         m.brk = self.brk;
         m.mmap_cursor = self.mmap_cursor;
@@ -1188,36 +1330,39 @@ impl Mm {
         // end covers them all (one per mapping made fork 30 ms for a Python process).
         let mut downgraded = false;
         let mut forked = Vec::new();
-        // Pages queued for freeing must not be copied into the child.
+        // Pages queued for freeing must not go to the child.
         self.run_decommits();
-        let parent_anon = self.anon;
+        // Anonymous memory: the child's object is a copy-on-write snapshot of the
+        // parent's (the kernel write-protects the parent's mappings of it, its own and
+        // the mirror, with one shootdown each). A write by either side copies 4 KiB.
+        if let Some(src) = self.anon {
+            site(S_FORK);
+            match mem::anon_clone(src) {
+                Ok((clone, _shared)) => m.anon = Some(clone),
+                Err(e) => {
+                    prism_rt::dprintln!("linuxd: fork: anonymous memory clone: {e:?}, pool {:?}", mem::pool_remaining());
+                    return Err(ENOMEM);
+                }
+            }
+        }
         let copied: Result<(), i64> = 'copy: {
         for v in self.vmas.iter_mut() {
             let len = v.end - v.start;
             let pages = len / PAGE_SIZE;
-            // Anonymous memory: the child's own object gets a copy of every page the
-            // parent's holds in the range (eagerly; copy-on-write is step 2).
+            // Anonymous memory: the same range of the child's clone, mapped into the child
+            // and its mirror.
             if v.anon {
-                let Some(src) = parent_anon else { break 'copy Err(ENOMEM) };
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: true, last: ("fork (copy)", seq()) });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: true, image: v.image.clone(), last: ("fork (clone)", seq()) });
                 if let Err(e) = m.map_anon_range(v.start, v.end, v.prot) {
                     m.vmas.pop();
+                    let _ = failure("anonymous map", v, prism_abi::Error::OutOfMemory);
                     break 'copy Err(e);
-                }
-                let dst = m.anon.expect("made by map_anon_range");
-                loop {
-                    site(S_FORK);
-                    match mem::anon_copy(dst, src, v.start / PAGE_SIZE, pages) {
-                        Ok(n) if n < 4096 => break,
-                        Ok(_) => {}
-                        Err(e) => break 'copy Err(failure("anonymous copy", v, e)),
-                    }
                 }
                 continue;
             }
             let Some(parent_frame) = v.frame.clone() else {
                 // Not populated: nothing to share, both sides touch their own zero pages.
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: false, last: ("new", seq()) });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: None, frame_off: 0, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: false, image: None, last: ("new", seq()) });
                 continue;
             };
             if v.shared {
@@ -1229,7 +1374,7 @@ impl Mm {
                     let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                     break 'copy Err(failure("shared child", v, e));
                 }
-                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: false, last: ("new", seq()) });
+                m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: true, may_write: v.may_write, grows_down: v.grows_down, cow: false, anon: false, image: None, last: ("new", seq()) });
                 continue;
             }
             // Private memory is shared copy-on-write: both sides map the parent's frame
@@ -1252,7 +1397,7 @@ impl Mm {
                 let _ = mem::unmap_from(0, m.mirror + v.start, pages);
                 break 'copy Err(failure("child", v, e));
             }
-            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true, anon: false, last: ("new", seq()) });
+            m.vmas.push(Vma { start: v.start, end: v.end, prot: v.prot, frame: Some(parent_frame), frame_off: v.frame_off, shared: false, may_write: v.may_write, grows_down: v.grows_down, cow: true, anon: false, image: None, last: ("new", seq()) });
         }
             Ok(())
         };
@@ -1332,9 +1477,10 @@ impl Mm {
     }
 
     /// Pages the anonymous object holds (`ANON_MEM`; pages unmapped but not freed yet
-    /// included).
+    /// included), a page shared with relatives since a fork counted in part (1 / its
+    /// share count): summed over processes, each page counts once.
     pub fn anon_pages(&self) -> u64 {
-        self.anon.and_then(|o| mem::anon_stats(o).ok()).map_or(0, |s| s.0)
+        self.anon.and_then(|o| mem::anon_stats(o).ok()).map_or(0, |s| s.proportional / 1024)
     }
 
     /// Adds this address space's frames to a count over all processes, each frame once
@@ -1343,7 +1489,15 @@ impl Mm {
     /// is this process's alone.
     pub fn account(&self, seen: &mut alloc::collections::BTreeSet<u64>, pages: &mut [u64; 3]) {
         for v in &self.vmas {
-            let Some(f) = &v.frame else { continue };
+            let Some(f) = &v.frame else {
+                // An image attached to the anonymous object: shared memory, once.
+                if let Some(img) = &v.image
+                    && seen.insert(img.1)
+                {
+                    pages[0] += mem::frame_info(img.0).map(|(_, n)| n).unwrap_or(0);
+                }
+                continue;
+            };
             if !seen.insert(f.1) {
                 continue;
             }
@@ -1363,16 +1517,15 @@ impl Mm {
     pub fn mem_scan(&self, seen: &mut alloc::collections::BTreeSet<(u64, u64)>, out: &mut MemScan) {
         for v in &self.vmas {
             if v.anon {
+                // Reservations (PROT_NONE) are not scanned: nothing touches them, and a
+                // runtime's reservations span gigabytes.
                 let mut va = v.start;
-                while va < v.end {
+                while va < v.end && v.prot != 0 {
                     let n = ((v.end - va) / PAGE_SIZE).min(64);
                     let mask = if n == 64 { u64::MAX } else { (1u64 << n) - 1 };
-                    let (pp, pa, pd) = mem::scan(self.process, va, n).unwrap_or((0, 0, 0));
-                    let (mp, ma, md) = mem::scan(0, self.mirror + va, n).unwrap_or((0, 0, 0));
-                    let dirty = (pd | md) & mask;
-                    out.anon[0] += ((pp | mp) & mask).count_ones() as u64;
-                    out.anon[1] += dirty.count_ones() as u64;
-                    out.anon[2] += ((pa | ma) & mask & !dirty).count_ones() as u64;
+                    let (_, _, pd) = mem::scan(self.process, va, n).unwrap_or((0, 0, 0));
+                    let (_, _, md) = mem::scan(0, self.mirror + va, n).unwrap_or((0, 0, 0));
+                    out.anon[3] += ((pd | md) & mask).count_ones() as u64;
                     va += n * PAGE_SIZE;
                 }
                 continue;
@@ -1404,6 +1557,11 @@ impl Mm {
                 bucket[2] += accessed.count_ones() as u64;
                 va += n * PAGE_SIZE;
             }
+        }
+        if let Some(st) = self.anon.and_then(|o| mem::anon_stats(o).ok()) {
+            out.anon[0] += st.present;
+            out.anon[1] += st.shared;
+            out.anon[2] += st.proportional / 1024;
         }
     }
 

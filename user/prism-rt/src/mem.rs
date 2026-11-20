@@ -121,7 +121,14 @@ pub fn anon_create(pool: CapSlot, pages: u64) -> Result<CapSlot> {
 /// Free `count` pages of `anon` from page `first` (none of them may be mapped any more:
 /// `Busy` until the unmaps' shootdowns, `flush`, have run). Returns the pages freed.
 pub fn anon_decommit(anon: CapSlot, first: u64, count: u64) -> Result<u64> {
-    check(syscall3(Syscall::AnonDecommit, anon as u64, first, count))
+    check(syscall4(Syscall::AnonDecommit, anon as u64, first, count, 0))
+}
+
+/// `MADV_DONTNEED`: free `count` pages of `anon` from page `first` although they may be
+/// mapped (their entries are cleared in every mapping). They read zero when touched
+/// again; a page shared with a clone since a fork leaves this object only.
+pub fn anon_dontneed(anon: CapSlot, first: u64, count: u64) -> Result<u64> {
+    check(syscall4(Syscall::AnonDecommit, anon as u64, first, count, 1))
 }
 
 /// Copy the pages `src` holds in [first, first + count) into `dst` (count <= 4096).
@@ -130,18 +137,53 @@ pub fn anon_copy(dst: CapSlot, src: CapSlot, first: u64, count: u64) -> Result<u
     check(syscall4(Syscall::AnonCopy, dst as u64, src as u64, first, count))
 }
 
-/// (pages present in `anon`, pages it spans, pages filled by kernel faults since boot,
-/// pages all objects hold now).
-pub fn anon_stats(anon: CapSlot) -> Result<(u64, u64, u64, u64)> {
+/// What an anonymous memory object holds (`anon_stats`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AnonStats {
+    /// Pages present.
+    pub present: u64,
+    /// Of them, pages shared with another object (since a clone).
+    pub shared: u64,
+    /// Pages counted once over all holders, in 1/1024 page.
+    pub proportional: u64,
+    /// Pages the object spans.
+    pub pages: u64,
+    /// Pages filled by kernel faults and copied by copy-on-write faults since boot (all
+    /// objects).
+    pub fills: u64,
+    pub copies: u64,
+}
+
+pub fn anon_stats(anon: CapSlot) -> Result<AnonStats> {
     let ret: i64;
-    let (pages, fills, live): (u64, u64, u64);
-    // SAFETY: the kernel reads one argument and writes rax, rdx, rsi and r8.
+    let (shared, prop, pages, counters): (u64, u64, u64, u64);
+    // SAFETY: the kernel reads one argument and writes rax, rdx, rsi, r8 and r9.
     unsafe {
         core::arch::asm!("syscall", inlateout("rax") Syscall::AnonStats as u64 as i64 => ret,
-             in("rdi") anon as u64, out("rsi") fills, out("rdx") pages, out("r8") live,
+             in("rdi") anon as u64, out("rdx") shared, out("rsi") prop, out("r8") pages, out("r9") counters,
              out("rcx") _, out("r11") _, options(nostack));
     }
-    check(ret).map(|present| (present, pages, fills, live))
+    check(ret).map(|present| AnonStats { present, shared, proportional: prop, pages, fills: counters & 0xFFFF_FFFF, copies: counters >> 32 })
+}
+
+/// Put `count` pages of `frame` from its page `frame_page` into `anon` at page `first`,
+/// shared with the frame (a private file mapping): read-only, copied on write.
+pub fn anon_attach(anon: CapSlot, first: u64, frame: CapSlot, frame_page: u64, count: u64) -> Result<u64> {
+    check(syscall5(Syscall::AnonAttach, anon as u64, first, frame as u64, frame_page, count))
+}
+
+/// Make `len` bytes at `vaddr` in `process` (0 = this one) present, writable when
+/// `write`, before touching them: an anonymous object out of memory is an error here
+/// instead of a fault.
+pub fn touch(process: CapSlot, vaddr: u64, len: u64, write: bool) -> Result<()> {
+    check(syscall4(Syscall::MemTouch, process as u64, vaddr, len, write as u64)).map(|_| ())
+}
+
+/// A fork's snapshot of `anon`: a new object sharing its pages copy-on-write (a write
+/// by either side copies the 4 KiB written). Returns (its capability, pages shared).
+pub fn anon_clone(anon: CapSlot) -> Result<(CapSlot, u64)> {
+    let (r, shared) = syscall1_2(Syscall::AnonClone, anon as u64);
+    check(r).map(|slot| (slot as CapSlot, shared))
 }
 
 /// (physical address, frame count) of a Frame/DeviceMemory capability.

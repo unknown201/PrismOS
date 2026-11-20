@@ -94,7 +94,7 @@ fn key_for(t: &Arc<Thread>, addr: u64, private: bool) -> Option<(u64, u64)> {
     if private {
         return Some((Arc::as_ptr(p) as u64, addr));
     }
-    let phys = p.space.lock().translate_fill(addr)?;
+    let phys = p.space.lock().translate(addr)?;
     Some((0, phys))
 }
 
@@ -310,7 +310,7 @@ pub fn report(min_age_us: u64) -> u64 {
         let word = if key.0 == 0 {
             Some(key.1)
         } else {
-            thread.process.as_ref().and_then(|p| p.space.lock().translate_fill(*addr))
+            thread.process.as_ref().and_then(|p| p.space.lock().translate(*addr))
         };
         // SAFETY: a physical address the waiter's tables map, read through the window.
         let cur = word.map(|phys| unsafe { core::ptr::read_volatile(crate::mm::paging::phys_to_virt(x86_64::PhysAddr::new(phys)).as_ptr::<u32>()) });

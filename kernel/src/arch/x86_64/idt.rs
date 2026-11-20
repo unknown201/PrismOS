@@ -139,6 +139,28 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
     crate::sched::finish(frame)
 }
 
+/// Per CPU: the last anonymous fault answered "run again" (address, error code) and how
+/// many times in a row. One that keeps coming back is a page the kernel believes fixed
+/// and the CPU does not: said on the console at 1024, 65536 and every 2^20 after.
+static REPEAT: [core::sync::atomic::AtomicU64; 3 * crate::cpu::MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; 3 * crate::cpu::MAX_CPUS];
+
+fn note_repeat(addr: u64, code: u64, p: &alloc::sync::Arc<crate::obj::Process>) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let c = crate::cpu::current() as usize * 3;
+    let n = if REPEAT[c].load(Relaxed) == addr && REPEAT[c + 1].load(Relaxed) == code {
+        REPEAT[c + 2].fetch_add(1, Relaxed) + 1
+    } else {
+        REPEAT[c].store(addr, Relaxed);
+        REPEAT[c + 1].store(code, Relaxed);
+        REPEAT[c + 2].store(1, Relaxed);
+        1
+    };
+    if n == 1024 || n == 65536 || (n > 65536 && n % (1 << 20) == 0) {
+        let what = p.space.lock().describe_anon(addr);
+        crate::kprintln!("anon: {}: fault at {addr:#x} code {code:#x} answered 'run again' {n} times: {what}", crate::sched::current_name());
+    }
+}
+
 fn handle_exception(frame: &mut TrapFrame) {
     let name = EXCEPTION_NAMES[frame.vector as usize];
     if frame.vector == 3 {
@@ -155,16 +177,45 @@ fn handle_exception(frame: &mut TrapFrame) {
     // reaches a program's memory through mappings of the same objects). The kernel's own
     // touches of user memory (a syscall's buffer) come here too; none happens with the
     // faulting space's lock held.
+    // A write to a present read-only page there is a copy-on-write fault (a page shared
+    // with a clone since a fork): the kernel's too.
     if let Some(addr) = cr2
-        && frame.error_code & 1 == 0
         && addr < crate::mm::addrspace::USER_END
         && let Some(cur) = crate::sched::current()
-        && let Some(p) = cur.process.as_ref()
+        && let Some(p) = cur.process.clone()
     {
+        use crate::mm::addrspace::Fill;
         let write = frame.error_code & 2 != 0;
         let exec = frame.error_code & 0x10 != 0;
-        if p.space.lock().fill(addr, write, exec) == crate::mm::addrspace::Fill::Done {
-            return;
+        let present = frame.error_code & 1 != 0;
+        let outcome = if !present {
+            p.space.lock().fill(addr, write, exec)
+        } else if write && !exec {
+            let (outcome, left, l4) = {
+                let mut space = p.space.lock();
+                let (o, left) = space.write_fault(addr);
+                (o, left, space.l4().as_u64())
+            };
+            // The space's lock is let go: other CPUs are shot down, other mappings of
+            // the page cleared, before the write runs again.
+            if let Some(left) = left {
+                left.finish(l4);
+            }
+            outcome
+        } else {
+            Fill::NotAnon
+        };
+        match outcome {
+            Fill::Done => {
+                note_repeat(addr, frame.error_code, &p);
+                return;
+            }
+            Fill::NoMemory if frame.from_user() && cur.is_foreign() => {
+                if crate::foreign::on_fault_as(&cur, frame, addr, prism_abi::foreign::FAULT_NO_MEMORY) {
+                    return;
+                }
+            }
+            _ => {}
         }
     }
     if frame.from_user()

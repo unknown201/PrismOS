@@ -147,8 +147,9 @@ fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], Error> {
     if end > USER_END || len > 64 << 20 {
         return Err(Error::InvalidArgument);
     }
-    // SAFETY: range checked to be in user space of the current (active) address space.
-    // An unmapped page faults in the kernel; that is reported as a kernel bug for now.
+    prepare_user(ptr, len, false)?;
+    // SAFETY: range checked to be in user space of the current (active) address space,
+    // and every page of it present (`prepare_user`).
     Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
 }
 
@@ -160,8 +161,19 @@ fn user_slice_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Error> {
     if end > USER_END || len > 64 << 20 {
         return Err(Error::InvalidArgument);
     }
-    // SAFETY: range checked to lie in the current address space's user half.
+    prepare_user(ptr, len, true)?;
+    // SAFETY: range checked to lie in the current address space's user half, every page
+    // present and writable (`prepare_user`).
     Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+}
+
+/// Before the kernel reads (or writes) a syscall's buffer in the caller's own space:
+/// untouched anonymous pages are filled (shared ones copied for a write) now, so an
+/// object out of memory is this call's `OutOfMemory`, not a fault in the kernel (which
+/// has no way back to the caller from there), and an unmapped page is `Fault`.
+fn prepare_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
+    let p = sched::current().and_then(|t| t.process.clone()).ok_or(Error::Fault)?;
+    crate::mm::addrspace::touch(&p, ptr, len, write)
 }
 
 /// Resolve a process argument: 0 means the caller's own process.
@@ -324,6 +336,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::AnonDecommit => {
             let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::WRITE)?;
+            // d & 1: the pages may still be mapped (MADV_DONTNEED): their entries go too.
+            if d & 1 != 0 {
+                return ok(crate::mm::anon::decommit_mapped(&obj, b, c)?);
+            }
             ok(obj.decommit(b, c)?)
         }
         Syscall::AnonCopy => {
@@ -335,10 +351,37 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::AnonStats => {
             let (obj, _) = proc_.caps.lock().anon(a as u32, Rights::empty())?;
-            f.rdx = obj.pages;
-            f.rsi = crate::mm::anon::FILLS.load(core::sync::atomic::Ordering::Relaxed);
-            f.r8 = crate::mm::anon::LIVE_PAGES.load(core::sync::atomic::Ordering::Relaxed);
-            ok(obj.present())
+            let (present, shared, prop) = obj.stats();
+            f.rdx = shared;
+            f.rsi = prop;
+            f.r8 = obj.pages;
+            f.r9 = crate::mm::anon::FILLS.load(core::sync::atomic::Ordering::Relaxed)
+                | crate::mm::anon::COPIES.load(core::sync::atomic::Ordering::Relaxed) << 32;
+            ok(present)
+        }
+        Syscall::AnonAttach => {
+            // (anon, first page, frame, frame page, pages)
+            let (obj, frame) = {
+                let caps = proc_.caps.lock();
+                (caps.anon(a as u32, Rights::WRITE)?.0, caps.frame(c as u32, Rights::MAP | Rights::READ)?.0)
+            };
+            ok(obj.attach(b, &frame, d, e)?)
+        }
+        Syscall::MemTouch => {
+            // (process | 0, vaddr, len, flags: bit 0 write)
+            let target = target_process(cur, a)?;
+            crate::mm::addrspace::touch(&target, b, c, d & 1 != 0)?;
+            ok(0)
+        }
+        Syscall::AnonClone => {
+            let (src, _) = proc_.caps.lock().anon(a as u32, Rights::READ)?;
+            let (clone, shared) = crate::mm::anon::clone_object(&src)?;
+            let slot = proc_
+                .caps
+                .lock()
+                .insert(0, Capability::new(Object::Anon(clone), Rights::RWX | Rights::MAP | Rights::DERIVE))?;
+            f.rdx = shared;
+            ok(slot as u64)
         }
         Syscall::MemMap => {
             let target = target_process(cur, a)?;

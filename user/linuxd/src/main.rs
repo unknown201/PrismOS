@@ -1245,6 +1245,9 @@ fn handle_fault_in(msg: &ipc::Reply) -> ipc::Message<'static> {
         6 => ("illegal instruction", signal::SIGILL),
         0 | 16 | 19 => ("arithmetic fault", signal::SIGFPE),
         17 => ("alignment fault", signal::SIGBUS),
+        // The kernel could not fill or copy an anonymous page (pool or frames used up):
+        // the thread gets SIGBUS now (running it again would fault again).
+        prism_abi::foreign::FAULT_NO_MEMORY => ("out of memory (anonymous page)", signal::SIGBUS),
         _ => ("fault", signal::SIGSEGV),
     };
     // A handler for the fault's signal gets the registers of the faulting instruction.
@@ -1605,9 +1608,9 @@ fn memscan_report(now: u64) {
     let mut busy: Vec<alloc::sync::Arc<TaskCell>> = Vec::new();
     let line = |t: &Task, m: &mm::MemScan| {
         dprintln!(
-            "linuxd: MEMSCAN {} pid {}: fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; anonymous objects {} held / {} dirty / {} read only; 4 KiB would save ~{} MiB",
+            "linuxd: MEMSCAN {} pid {}: fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; anonymous objects {} held ({} shared with relatives, {} counted once) / {} dirty; 4 KiB would save ~{} MiB",
             t.name, t.pid, mib(m.fresh[0]), mib(m.fresh[1]), mib(m.fresh[2]), mib(m.copied[0]), mib(m.copied[1]), mib(m.copied[2]),
-            mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.anon[0]), mib(m.anon[1]), mib(m.anon[2]), mib(m.would_save())
+            mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.anon[0]), mib(m.anon[1]), mib(m.anon[2]), mib(m.anon[3]), mib(m.would_save())
         );
     };
     let mut scan = |cells: Vec<alloc::sync::Arc<TaskCell>>, busy: &mut Vec<alloc::sync::Arc<TaskCell>>| {
@@ -1629,10 +1632,10 @@ fn memscan_report(now: u64) {
     let busy = still;
     let m = &total;
     dprintln!(
-        "linuxd: MEMSCAN total over {counted} processes ({} busy, not counted, {} ms): fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; anonymous objects {} held / {} dirty / {} read only; 4 KiB would save ~{} MiB",
+        "linuxd: MEMSCAN total over {counted} processes ({} busy, not counted, {} ms): fresh {} MiB held / {} dirty / {} read only; cow copies {} held / {} dirty / {} read only; still shared cow {} held / {} read; anonymous objects {} held ({} shared with relatives, {} counted once) / {} dirty; 4 KiB would save ~{} MiB",
         busy.len(), sys::now_us().saturating_sub(started) / 1000,
         mib(m.fresh[0]), mib(m.fresh[1]), mib(m.fresh[2]), mib(m.copied[0]), mib(m.copied[1]), mib(m.copied[2]),
-        mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.anon[0]), mib(m.anon[1]), mib(m.anon[2]), mib(m.would_save())
+        mib(m.cow[0]), mib(m.cow[1] + m.cow[2]), mib(m.anon[0]), mib(m.anon[1]), mib(m.anon[2]), mib(m.anon[3]), mib(m.would_save())
     );
 }
 

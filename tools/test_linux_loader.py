@@ -130,6 +130,25 @@ def serve_stream(port):
     threading.Thread(target=accept, daemon=True).start()
 
 
+def bench_script(name, lines):
+    """Console commands that write a Python script to python-probe's /bench mount. The
+    console drops backslashes and a command gets about 128 bytes of arguments, so the file
+    is one line, exec('...') with `|` for a new line and `~` for a tab, written in pieces
+    of 60 characters (`store append` adds exactly what follows it; the console trims spaces
+    at both ends of a line, so no piece starts or ends with one). `lines` may hold neither single quotes, backslashes, `|` nor `~` of their own."""
+    code = '|'.join(lines)
+    assert "'" not in code and chr(92) not in code
+    text = "exec('" + code + "'.replace('|',chr(10)).replace('~',chr(9)))"
+    out, at = [], 0
+    while at < len(text):
+        cut = min(at + 60, len(text))
+        while cut < len(text) and (text[cut] == ' ' or text[cut - 1] == ' '):
+            cut += 1
+        out.append((f"store {'put' if not out else 'append'} /var/python-probe/bench/{name} {text[at:cut]}", f' bytes to /var/python-probe/bench/{name}'.encode()))
+        at = cut
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--python', action='store_true', help='also require the unmodified CPython probe')
@@ -150,6 +169,7 @@ def main():
     parser.add_argument('--share-no-credentials', action='store_true', help="Frigate's share layout on a node without the share's credentials: the test server takes only a named user and the node gets none")
     parser.add_argument('--share-user', action='store_true', help='with --share-bench: the server takes only a named user, whose password sharefsd gets from the host (fw_cfg)')
     parser.add_argument('--only', help='run only cases whose command contains this text (diagnostics)')
+    parser.add_argument('--forkstorm', type=int, default=0, help='only the fork storm: 8 busybox shells each forking and exec\'ing `cat /proc/uptime` this many times at once, the console probed every 10 s (VM 126 hung within ~10 s at 30000)')
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
@@ -429,9 +449,90 @@ def main():
                 cases.append(('run python-probe', b'python-probe: glibc execve OK'))
                 cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /forkchurn.py', b'python-probe: fork while threads churn memory OK'))
+                # madvise: DONTNEED reads zero, after a fork it drops only the caller's side,
+                # unsupported advice is EINVAL, and a fork/exit loop gives its memory back
+                # (MemFree is linuxd's pool). The script goes to the program's /bench mount
+                # through the store. The console drops backslashes and a command gets about
+                # 128 bytes of arguments, so the file is one line,
+                # exec('...') with `|` for a new line and `~` for a tab, written in pieces
+                # (`store append` adds exactly what follows it; no piece starts with a space).
+                madv = [
+                    'import mmap,os,time',
+                    'P=4096',
+                    'def free():',
+                    '~for l in open("/proc/meminfo"):',
+                    '~~if l.startswith("MemFree"): return int(l.split()[1])',
+                    'm=mmap.mmap(-1,16*P,flags=mmap.MAP_PRIVATE+mmap.MAP_ANONYMOUS)',
+                    'm[0:P]=b"x"*P',
+                    'm.madvise(mmap.MADV_DONTNEED,0,P)',
+                    'assert m[0:P]==bytes(P),"DONTNEED did not zero the page"',
+                    'm[P:2*P]=b"p"*P',
+                    'pid=os.fork()',
+                    'if pid==0: m.madvise(mmap.MADV_DONTNEED,P,P); os._exit(0 if m[P:2*P]==bytes(P) else 3)',
+                    'st=os.waitpid(pid,0)[1]',
+                    'assert st==0,"child after DONTNEED: status %d" % st',
+                    'assert m[P:2*P]==b"p"*P,"the parent lost its page to the child DONTNEED"',
+                    'bad=True',
+                    'try: m.madvise(mmap.MADV_DONTFORK,0,P)',
+                    'except OSError as e: bad=e.errno!=22',
+                    'assert not bad,"MADV_DONTFORK was not EINVAL"',
+                    'b=free()',
+                    'for i in range(20):',
+                    '~pid=os.fork()',
+                    '~if pid==0: x=bytearray(4<<20); os._exit(0)',
+                    '~os.waitpid(pid,0)',
+                    'time.sleep(2)',
+                    'a=free()',
+                    'assert a>=b-2048,"fork/exit loop kept memory: MemFree %d -> %d kB" % (b,a)',
+                    'print("madvise" + "-check: OK (MemFree %d -> %d kB after 20 forks touching 4 MiB)" % (b,a))',
+                ]
+                cases += bench_script('madv.py', madv)
+                cases.append(('run python-probe -S -B /bench/madv.py', b'madvise-check: OK'))
+                # Out of memory in anonymous memory (PRISM_ANON_MEM=1 builds only): a program
+                # exec'd under RLIMIT_DATA 48 MiB gets an object with a budget of its own;
+                # touching 128 MiB must end it with SIGBUS at once (no fault loop) and give
+                # the memory back: three runs, and MemFree after the third may not be below
+                # the second (MemFree is a pool other services draw on too, early on). Then a
+                # read() from /dev/zero into untouched memory (an anonymous mmap: bytearray(n)
+                # would zero it in the program first) beyond the budget: linuxd fills
+                # it, the budget runs out in linuxd's copy, the program gets EFAULT (and
+                # linuxd and the node go on).
+                if os.environ.get('PRISM_ANON_MEM') == '1':
+                    oom = [
+                        'import os,sys,signal,time',
+                        'def free():',
+                        '~for l in open("/proc/meminfo"):',
+                        '~~if l.startswith("MemFree"): return int(l.split()[1])',
+                        'code="b=bytearray(128<<20)"+chr(10)+"for i in range(0,len(b),4096): b[i]=1"+chr(10)+"print(7)"',
+                        'exe=sys.executable or os.readlink("/proc/self/exe")',
+                        'def once():',
+                        '~pid=os.fork()',
+                        '~if pid==0: import resource; resource.setrlimit(resource.RLIMIT_DATA,(48<<20,48<<20)); os.execv(exe,[exe,"-S","-B","-c",code])',
+                        '~t0=time.time()',
+                        '~st=os.waitpid(pid,0)[1]',
+                        '~assert os.WIFSIGNALED(st) and os.WTERMSIG(st)==signal.SIGBUS,"child ended with status %d, not SIGBUS" % st',
+                        '~time.sleep(1)',
+                        '~return time.time()-t0-1,free()',
+                        'runs=[once() for i in range(3)]',
+                        'took=max(r[0] for r in runs)',
+                        'f=[r[1] for r in runs]',
+                        'assert f[2]>=f[1]-2048,"each SIGBUS keeps memory: MemFree after the runs %s kB" % f',
+                        'Q=chr(34)',
+                        'code2="import os,mmap"+chr(10)+"b=mmap.mmap(-1,128<<20,flags=mmap.MAP_PRIVATE+mmap.MAP_ANONYMOUS)"+chr(10)+"z=open("+Q+"/dev/zero"+Q+","+Q+"rb"+Q+",buffering=0)"+chr(10)+"m=memoryview(b)"+chr(10)+"try:"+chr(10)+chr(9)+"[z.readinto(m[i:i+(1<<20)]) for i in range(0,len(b),1<<20)]"+chr(10)+"except OSError as e: os._exit(42 if e.errno==14 else 43)"+chr(10)+"os._exit(0)"',
+                        'pid=os.fork()',
+                        'if pid==0: import resource; resource.setrlimit(resource.RLIMIT_DATA,(48<<20,48<<20)); os.execv(exe,[exe,"-S","-B","-c",code2])',
+                        'st=os.waitpid(pid,0)[1]',
+                        'assert os.WIFEXITED(st) and os.WEXITSTATUS(st)==42,"read() into memory beyond the budget: status %d (want exit 42: EFAULT)" % st',
+                        'print("oom" + "-check: OK (3 x SIGBUS, each within %.1f s; MemFree after each %s kB; read() beyond the budget: EFAULT)" % (took,f))',
+                    ]
+                    cases += bench_script('oom.py', oom)
+                    cases.append(('run python-probe -S -B /bench/oom.py', b'oom-check: OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
-                serve_stream(STREAM_PORT)
-                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
+                # /stream.py takes the port, so it moves with PRISM_TEST_PORTS: two checkouts'
+                # runs at once each reach their own server (the stress fixture's 15999 is
+                # built into the image).
+                serve_stream(STREAM_PORT + PORTS)
+                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT + PORTS} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK; flock and prctl OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
@@ -452,6 +553,32 @@ def main():
             if options.only:
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
+            if options.forkstorm:
+                # The script on the store (busybox has the store at /data), then eight shells
+                # at once; the console must keep answering and every shell must finish.
+                script = 'i=0\\nwhile [ $i -lt %d ]; do i=$((i+1)); cat /proc/uptime > /dev/null; done\\necho forkstorm-done' % options.forkstorm
+                serial.sendall(f'store put /forkstorm.sh {script}'.encode() + b'\r')
+                until(b'prism>', 20)
+                for _ in range(8):
+                    serial.sendall(b'run busybox sh /data/forkstorm.sh\r')
+                    until(b'started busybox', 30)
+                started = time.monotonic()
+                done, probes, data = 0, 0, b''
+                deadline = started + max(120, options.forkstorm // 20)
+                while done < 8 and time.monotonic() < deadline:
+                    probes += 1
+                    marker = f'fs-alive-{probes}'.encode()
+                    serial.sendall(b'echo ' + marker + b'\r')
+                    chunk = until(b'\n' + marker, 30)
+                    data += chunk
+                    assert b'\n' + marker in chunk, f'forkstorm: the console did not answer within 30 s (probe {probes}, {time.monotonic() - started:.0f} s in, {data.count(b"forkstorm-done")} of 8 shells done)'
+                    done = data.count(b'forkstorm-done')
+                    if done < 8:
+                        data += until(b'forkstorm-done', 10)
+                        done = data.count(b'forkstorm-done')
+                assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
+                print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
+                cases = []
             share_lists = []
             target = node = tree = held = None
             for command, expect in cases:
