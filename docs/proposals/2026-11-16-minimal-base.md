@@ -131,39 +131,61 @@ Coordination: the security thread's step D adds manifest-declared shares (`[[sha
 
 ## 4. System config only from the console
 
-**What counts as system config:** policy rules; accounts and their roles, limits and keys
-(`user add|del|invite|limit|tag|keys`); networks (`net define`); gate routes; cluster
-identity, certificate and key slots (`cluster`); node features and hostname; packages
-(`pkg install|update|remove|rollback|repo|apply`); services (`svc reboot|start`);
-singleton placement (`run|stop|move` of a singleton); and store records that are system
-files or carry machine tags (`cluster-config`, `route`, `acme-config`, `web-cert`, ...).
+Built in M4 (strict reading: the machine's own console only).
 
-**Who may change it:** a request whose badge is the machine's console, meaning principal
-`P_CONSOLE` (the shell at the screen or serial line, and programs it starts) or
-`P_SYSTEM`. In code, that is `auth::is_machine(badge)`. Being an admin is no longer enough. A
-person who logs in at the console (`login josh`) gets a session marked `origin = console`
-in authd, so their requests also pass. A passkey session from the browser is
-`origin = web` and never passes, and neither does anything started from it (the browser's
-`run` pane included).
+**What counts as system config:** policy rules; account changes (`user
+add|del|invite|tag|join|leave|limit`, and `unkey` on someone else's passkeys); networks (`net
+define|undefine`); gate routes (`route add|remove`); cluster identity, certificate and key
+slots (`cluster name|local|unslot`, and `setup|reset|trust`, which were already the console's);
+node features and hostname (already the console's in fabricd); packages (`pkg
+install|update|remove|rollback|repo|apply`); services (`svc reboot|start`); workloads (`run`
+of a singleton, with or without `@node`; `stop`; `move <workload>`); and store records that
+are system files or carry machine tags (`cluster-config`, `route`, `acme-config`, `web-cert`,
+`backup`, ...).
 
-**Where it is checked:** in authd's `decide`, as a new verb `configure <area>`. It is a
-fixed rule in authd, not a policy line, so no policy (written from anywhere) can grant
-it to the web. Every service that changes system config asks authd `configure` before
-doing it: authd itself (policy, users, gate routes, cluster), procd (networks, singletons),
-pkgd (packages), init (svc), and casd for writes, tags and removals on system files and machine
-tags (today casd treats an admin like the machine). webd also stops offering the write ops
-(`pkg`, `useradd`, `invite`, `userdel`), so the UI doesn't show buttons that would always
-fail. The web admin keeps runtime work: running and stopping their own programs, files
-that aren't system files, viewing everything, the audit trail.
+**Who may change it:** a request whose badge is the machine's: principal `P_CONSOLE` (the
+shell at the screen or serial line, and programs it starts) or `P_SYSTEM`, that is
+`auth::is_machine(badge)`. Being an admin is not enough. A browser session, and anything
+started from it (the web terminal's `run` included), runs as the person and is refused.
+
+**Where it is checked:** authd's `decide` has a fixed verb, `configure <area>`, that passes
+only for `is_machine`. No policy line can name it (`policy allow configure ...` is refused),
+so nothing written anywhere grants it to the web. The services ask it before changing
+anything: authd itself (policy, users, routes, cluster), procd (networks, singletons and
+workload moves), pkgd (packages), init (svc). casd no longer treats an admin like the
+machine: an admin may not write, tag or delete a node that is a system file or carries a
+machine tag, nor set a machine tag. Every refusal is in the audit trail as `deny ... system
+config can only be changed at the console`. webd answers its own write ops (`pkg`,
+`useradd`, `invite`, `userdel`) the same way, and the web interface no longer shows their
+controls (it says to use the console). Looking stays an admin's: `user list|rows|sessions`,
+`route list`, `cluster status|slots`, `net networks`, the audit trail. So does runtime work:
+running and killing programs, moving a process (`node:pid`), `user kick`, files that are not
+system configuration.
+
+**Side effects:**
+- `backup` is a machine tag, so a web admin can no longer mark a file for backup; the
+  console can (`store tag <file> backup`).
+- Enrolling a passkey key slot (the gate's `/passkey/slot`, which unlocks a node) stays an
+  admin's (role:admin): it needs the browser's passkey, so it cannot happen at the console.
+  Removing one (`cluster unslot`) is the console's.
+- Service principals are unchanged: the gate still writes `web-cert`, `web-key` and
+  `acme-config` under its manifest's `writes`, and Frigate, recorderd and prism-frigate use
+  their own principals and none of the checks above.
 
 **Exception: setup.** The setup page creates or joins a cluster from the browser. That is
 allowed because its code comes from the console (it stands for physical access, and
-webd's setup badge is already `P_CONSOLE`). After setup the page is gone.
+webd's setup badge is `P_CONSOLE`). After setup the page is gone. pkgd applies an install
+manifest's configuration with console-badged procd and authd capabilities from init.
 
-The check is tested by a QEMU case that logs in as a web admin and tries each config op
-(policy allow, net define, pkg install, a write to `cluster-config`, and `policy allow`
-through the web `run` pane). Every one must be refused and show in the audit trail. The
-same ops from the console must succeed.
+**Tested** by `tools/test_minimal_base.py --config` (tools/test_console_config.py): a web
+admin with a passkey session tries webd's pkg, useradd, invite and userdel, a write and a
+machine tag on a machine-tagged record, and through the web `run` op `policy allow`, `net
+define`, `pkg install` and `user add`. Each is refused and the audit trail has them; the same
+changes at the console succeed; the admin's own files, `ps` and the account list still work.
+
+**Later:** a person who logs in at the console (`login <name>`; disabled today) could get a
+session marked `origin = console` in authd, so their requests pass too, while a browser
+session stays `origin = web`. Until then the console acts as `console`.
 
 ## 5. Utilities
 
@@ -199,6 +221,8 @@ branch; finished steps go to the "Close GPU gaps for Frigate" thread for merge a
    reapply it.
 4. **M4 Console-only system config** (Section 4) and its QEMU test.
 5. **M5 Native utilities** (Section 5, small rows).
+   (Ramdisk space: with the M5 utilities the full ramdisk is 109.9 of the 112 MiB slot.
+   M6, or one multi-call binary for the utilities instead of 18, relieves it.)
 6. **M6 Flip the default to the base**, only after the deploy thread builds VM 136 with
    `--install system/frigate-vm136.install.toml`.
 7. **Later:** `vi`, shell pipes and cwd, the `linux-tools` package (vim, git).
