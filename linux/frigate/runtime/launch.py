@@ -23,6 +23,10 @@ import time
 CONFIG_DIR = '/config'
 SEED_DIR = '/opt/prism/seed'
 ENV_FILE = CONFIG_DIR + '/prism.env'
+# The launcher's switches alone (no passwords in it), read after prism.env: an operator
+# can put one in place or take it away (`store fetch`, `store rm`) without reading or
+# rewriting the file that holds the cameras' passwords.
+SWITCHES_FILE = CONFIG_DIR + '/prism-switches.env'
 GO2RTC_CONFIG = '/dev/shm/go2rtc.yaml'
 NGINX = '/usr/local/nginx/sbin/nginx'
 NGINX_CONF = '/usr/local/nginx/conf'
@@ -37,19 +41,23 @@ def log(message):
 
 def load_env_file():
     """KEY=VALUE lines; only FRIGATE_* names (RTSP passwords and the like), TZ and this
-    launcher's own switches (PRISM_RECORDER, PRISM_GPU_DECODE, PRISM_RECORDER_SHARE_SPOOL) are exported."""
-    try:
-        with open(ENV_FILE, encoding='utf-8') as source:
-            lines = source.read().splitlines()
-    except FileNotFoundError:
-        return
-    for line in lines:
+    launcher's own switches (PRISM_RECORDER, PRISM_GPU_DECODE, PRISM_RECORDER_SHARE_SPOOL,
+    PRISM_RECORDER_WATCH, PRISM_RECORDER_DECODE) are exported; from prism-switches.env only
+    the switches."""
+    lines = []
+    for path, switches_only in ((ENV_FILE, False), (SWITCHES_FILE, True)):
+        try:
+            with open(path, encoding='utf-8') as source:
+                lines += [(line, switches_only) for line in source.read().splitlines()]
+        except FileNotFoundError:
+            pass
+    for line, switches_only in lines:
         line = line.strip()
         if not line or line.startswith('#') or '=' not in line:
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL', 'PRISM_RECORDER_WATCH', 'PRISM_RECORDER_DECODE'):
+        if (not switches_only and re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key)) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL', 'PRISM_RECORDER_WATCH', 'PRISM_RECORDER_DECODE'):
             os.environ[key] = value.strip().strip('"').strip("'")
     zone = os.environ.get('TZ', '')
     zone_file = f'/usr/share/zoneinfo/{zone}'
