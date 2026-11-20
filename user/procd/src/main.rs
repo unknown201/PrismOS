@@ -823,12 +823,16 @@ fn file_frame(name: &str, pin: Option<&str>, badge: u64) -> Result<FileFrame, St
         Ok(None) => {
             let entry = archive().find(name).ok_or_else(|| alloc::format!("{name}: rootfs not found"))?;
             check_rootfs(name, pin, || Ok(*blake3::hash(entry.data).as_bytes()), badge)?;
-            // The ramdisk's own frame, read-only, with where the archive sits in it: no
-            // copy (a copy of Frigate's took 1.8 GiB for as long as the program ran).
+            // The archive's own pages of the ramdisk, read-only, with where it starts in the
+            // first: no copy (a copy of Frigate's took 1.8 GiB for as long as the program
+            // ran), and nothing else of the boot image (audit F4.3: linuxd, and so a Linux
+            // program's supervisor, held the whole ramdisk: every program, manifest and seed).
             let (base, _) = *RAMDISK.lock();
             let offset = entry.data.as_ptr() as usize - base as usize;
-            if offset % 512 == 0 && let Ok(cap) = cap::copy(0, slots::RAMDISK, 0, Rights::READ | Rights::MAP) {
-                return Ok(FileFrame { cap, len: entry.data.len(), offset, node: None });
+            let (first, inner) = (offset / 4096, offset % 4096);
+            let pages = (inner + entry.data.len()).div_ceil(4096).max(1);
+            if offset % 512 == 0 && let Ok(cap) = mem::frame_sub(slots::RAMDISK, first as u64, pages as u64, Rights::READ | Rights::MAP) {
+                return Ok(FileFrame { cap, len: entry.data.len(), offset: inner, node: None });
             }
             if let Some(frame) = kept_rootfs(name, u64::MAX) {
                 return Ok(frame);

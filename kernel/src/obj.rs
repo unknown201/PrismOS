@@ -46,6 +46,9 @@ pub struct FrameObj {
     /// (`AnonMem::attach`): each page then carries a share count of 1 for these frames'
     /// own hold, taken back when they go.
     counted: Mutex<bool>,
+    /// A view of some of another frame's pages (`FrameSub`): it keeps that frame alive and
+    /// never frees or refunds the pages itself.
+    parent: Option<Arc<FrameObj>>,
 }
 
 /// Pages zeroed for fresh frames, and the microseconds that took (diagnostics: in a VM the
@@ -80,6 +83,7 @@ impl FrameObj {
             device: false,
             pool: None,
             counted: Mutex::new(false),
+            parent: None,
         }))
     }
 
@@ -90,7 +94,24 @@ impl FrameObj {
             device: true,
             pool: None,
             counted: Mutex::new(false),
+            parent: None,
         })
+    }
+
+    /// Pages `first..first + count` of `parent` as a frame of their own (`FrameSub`): what
+    /// maps through it reaches those pages and no others. None outside the parent.
+    pub fn view(parent: &Arc<FrameObj>, first: usize, count: usize) -> Option<Arc<Self>> {
+        if count == 0 || first.checked_add(count)? > parent.count {
+            return None;
+        }
+        Some(Arc::new(FrameObj {
+            phys: PhysAddr::new(parent.phys.as_u64() + first as u64 * 4096),
+            count,
+            device: parent.device,
+            pool: None,
+            counted: Mutex::new(false),
+            parent: Some(parent.clone()),
+        }))
     }
 
     /// Wrap already-allocated RAM frames (e.g. the ramdisk) so they are freed on drop.
@@ -101,6 +122,7 @@ impl FrameObj {
             device: false,
             pool: None,
             counted: Mutex::new(false),
+            parent: None,
         })
     }
 
@@ -144,6 +166,10 @@ impl Drop for FrameObj {
                     crate::kprintln!("frame {:#x}: share count left after its last holder", (base + i) * 4096);
                 }
             }
+        }
+        // A view's pages are its parent's to free.
+        if self.parent.is_some() {
+            return;
         }
         if !self.device {
             frame::free_frames(self.phys, self.count);
