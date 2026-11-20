@@ -18,6 +18,8 @@ pub struct Request {
     pub origin: Option<String>,
     pub assertion: Option<String>,
     pub flow: Option<String>,
+    /// The `Range` header, as sent (see `byte_range`).
+    pub range: Option<String>,
 }
 
 impl Request {
@@ -77,7 +79,7 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
     let mut content_length = None;
     let mut cookie = None;
     let mut host = None;
-    let (mut origin, mut assertion, mut flow) = (None, None, None);
+    let (mut origin, mut assertion, mut flow, mut range) = (None, None, None, None);
     for l in lines {
         let Some((k, v)) = l.split_once(':') else { continue };
         let (k, v) = (k.trim(), v.trim());
@@ -93,6 +95,9 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
         } else if k.eq_ignore_ascii_case("x-prism-assertion") {
             if assertion.is_some() { return None; }
             assertion = Some(String::from(v));
+        } else if k.eq_ignore_ascii_case("range") {
+            if range.is_some() { return None; }
+            range = Some(String::from(v));
         } else if k.eq_ignore_ascii_case("content-length") {
             content_length = v.parse().ok();
         } else if k.eq_ignore_ascii_case("cookie") {
@@ -105,7 +110,7 @@ pub fn parse_request(buf: &[u8]) -> Option<(Request, usize)> {
             }
         }
     }
-    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from), host, origin, assertion, flow }, end))
+    Some((Request { method: String::from(method), path: String::from(path), upgrade, ws_key: ws_key.map(String::from), content_length, cookie: cookie.map(String::from), host, origin, assertion, flow, range }, end))
 }
 
 /// The value of `key` in a query string, percent-decoded.
@@ -179,6 +184,89 @@ pub fn content_type(path: &str) -> &'static str {
         Some("json") => "application/json",
         _ => "application/octet-stream",
     }
+}
+
+// --- file content: byte ranges (RFC 9110 Section 14) and the response head --------------------
+
+/// What a `Range` header asks of a body of `size` bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum ByteRange {
+    /// No range, a unit other than `bytes`, or several ranges: the whole body, 200.
+    /// (Several ranges would need multipart/byteranges; RFC 9110 lets a server ignore the
+    /// header instead, and browsers' media players only ever ask for one.)
+    Full,
+    /// Bytes `start..=end` (end clamped to the body), 206.
+    Part(u64, u64),
+    /// A malformed `bytes=` range, or one that starts at or past the end: 416.
+    Unsatisfiable,
+}
+
+/// Interpret a `Range` header for a body of `size` bytes: `bytes=a-b`, `bytes=a-` (to the
+/// end) and `bytes=-n` (the last n bytes).
+pub fn byte_range(header: Option<&str>, size: u64) -> ByteRange {
+    let Some(h) = header else { return ByteRange::Full };
+    let Some((unit, spec)) = h.trim().split_once('=') else { return ByteRange::Unsatisfiable };
+    if !unit.trim().eq_ignore_ascii_case("bytes") {
+        return ByteRange::Full;
+    }
+    if spec.contains(',') {
+        return ByteRange::Full;
+    }
+    let Some((a, b)) = spec.trim().split_once('-') else { return ByteRange::Unsatisfiable };
+    let (a, b) = (a.trim(), b.trim());
+    let num = |s: &str| if !s.is_empty() && s.len() <= 19 && s.bytes().all(|c| c.is_ascii_digit()) { s.parse::<u64>().ok() } else { None };
+    match (a.is_empty(), b.is_empty()) {
+        // bytes=-n: the last n bytes.
+        (true, false) => match num(b) {
+            Some(n) if n > 0 && size > 0 => ByteRange::Part(size.saturating_sub(n), size - 1),
+            _ => ByteRange::Unsatisfiable,
+        },
+        // bytes=a-: from a to the end.
+        (false, true) => match num(a) {
+            Some(s) if s < size => ByteRange::Part(s, size - 1),
+            _ => ByteRange::Unsatisfiable,
+        },
+        (false, false) => match (num(a), num(b)) {
+            (Some(s), Some(e)) if s <= e && s < size => ByteRange::Part(s, e.min(size - 1)),
+            _ => ByteRange::Unsatisfiable,
+        },
+        (true, true) => ByteRange::Unsatisfiable,
+    }
+}
+
+/// A name fit for a `Content-Disposition` filename: printable ASCII without quotes or
+/// backslashes (anything else becomes `_`), so no name can end the header or add one.
+pub fn disposition_name(name: &str) -> String {
+    let n: String = name.chars().map(|c| if (' '..='~').contains(&c) && c != '"' && c != '\\' { c } else { '_' }).collect();
+    if n.trim().is_empty() { String::from("download") } else { n }
+}
+
+/// The head of a stored file's response: (head bytes, the bytes to send as (offset, end
+/// exclusive); None when no body follows).
+///
+/// The Content-Type comes from the name (`prism_abi::media`). Only images, SVG, video and
+/// audio may be shown inline (`inline` = the page asked to preview); everything else is an
+/// attachment of type `application/octet-stream`. Every answer carries
+/// `X-Content-Type-Options: nosniff` and a sandboxing Content-Security-Policy, so a stored
+/// file opened on its own (an SVG with a script in it, say) never runs in the admin origin.
+pub fn file_head(name: &str, size: u64, range: Option<&str>, inline: bool, head_only: bool) -> (Vec<u8>, Option<(u64, u64)>) {
+    use prism_abi::media::{self, Kind};
+    let kind = media::kind(name);
+    let ctype = media::content_type(name);
+    let inline = inline && kind != Kind::Other;
+    let disposition = alloc::format!("{}; filename=\"{}\"", if inline { "inline" } else { "attachment" }, disposition_name(name));
+    let common = "Accept-Ranges: bytes\r\nX-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox\r\nCache-Control: private, no-cache\r\n";
+    let (status, length, extra, body) = match byte_range(range, size) {
+        ByteRange::Full => ("200 OK", size, String::new(), (0, size)),
+        ByteRange::Part(s, e) => ("206 Partial Content", e - s + 1, alloc::format!("Content-Range: bytes {s}-{e}/{size}\r\n"), (s, e + 1)),
+        ByteRange::Unsatisfiable => {
+            let head = alloc::format!("HTTP/1.1 416 Range Not Satisfiable\r\nContent-Type: text/plain\r\nContent-Length: 0\r\nContent-Range: bytes */{size}\r\n{common}Connection: close\r\n\r\n");
+            return (head.into_bytes(), None);
+        }
+    };
+    let head = alloc::format!("HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {length}\r\n{extra}Content-Disposition: {disposition}\r\n{common}Connection: close\r\n\r\n");
+    let body = if head_only || body.0 >= body.1 { None } else { Some(body) };
+    (head.into_bytes(), body)
 }
 
 /// The 101 reply that upgrades a connection.
@@ -347,3 +435,75 @@ pub fn base64(data: &[u8]) -> String {
 }
 
 impl Default for Sha1 { fn default() -> Self { Self::new() } }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges() {
+        let r = |h: &str, size| byte_range(Some(h), size);
+        assert_eq!(byte_range(None, 1000), ByteRange::Full);
+        assert_eq!(r("bytes=0-499", 1000), ByteRange::Part(0, 499));
+        assert_eq!(r("bytes=500-1999", 1000), ByteRange::Part(500, 999), "end clamped");
+        assert_eq!(r("bytes=100-", 1000), ByteRange::Part(100, 999));
+        assert_eq!(r("bytes=-500", 1000), ByteRange::Part(500, 999));
+        assert_eq!(r("bytes=-5000", 1000), ByteRange::Part(0, 999), "suffix longer than the body");
+        assert_eq!(r(" Bytes = 0 - 0 ", 1000), ByteRange::Part(0, 0));
+        assert_eq!(r("bytes=999-999", 1000), ByteRange::Part(999, 999));
+        // Unsatisfiable or malformed: 416.
+        for bad in ["bytes=1000-", "bytes=1000-1001", "bytes=5-2", "bytes=-0", "bytes=-", "bytes=x-1", "bytes=1-y", "bytes=0x10-", "bytes=+1-2", "bytes", "bytes=99999999999999999999-"] {
+            assert_eq!(r(bad, 1000), ByteRange::Unsatisfiable, "{bad}");
+        }
+        assert_eq!(r("bytes=0-", 0), ByteRange::Unsatisfiable, "nothing to give");
+        assert_eq!(r("bytes=-1", 0), ByteRange::Unsatisfiable);
+        // Ignored: the whole body.
+        assert_eq!(r("items=0-1", 1000), ByteRange::Full);
+        assert_eq!(r("bytes=0-1,5-9", 1000), ByteRange::Full);
+    }
+
+    #[test]
+    fn range_header_parsed() {
+        let (req, _) = parse_request(b"GET /file?path=/a.mp4 HTTP/1.1\r\nHost: x\r\nRange: bytes=10-\r\n\r\n").unwrap();
+        assert_eq!(req.range.as_deref(), Some("bytes=10-"));
+        assert!(parse_request(b"GET / HTTP/1.1\r\nRange: bytes=1-\r\nRange: bytes=2-\r\n\r\n").is_none(), "two Range headers");
+    }
+
+    fn text(h: &[u8]) -> String {
+        String::from_utf8(h.to_vec()).unwrap()
+    }
+
+    #[test]
+    fn heads() {
+        let (h, body) = file_head("clip.mp4", 1000, Some("bytes=100-"), true, false);
+        let h = text(&h);
+        assert!(h.starts_with("HTTP/1.1 206 Partial Content\r\n"), "{h}");
+        assert!(h.contains("Content-Type: video/mp4\r\n") && h.contains("Content-Length: 900\r\n") && h.contains("Content-Range: bytes 100-999/1000\r\n"));
+        assert!(h.contains("Accept-Ranges: bytes\r\n") && h.contains("X-Content-Type-Options: nosniff\r\n") && h.contains("Content-Disposition: inline;"));
+        assert_eq!(body, Some((100, 1000)));
+
+        let (h, body) = file_head("clip.mp4", 1000, None, false, false);
+        let h = text(&h);
+        assert!(h.starts_with("HTTP/1.1 200 OK\r\n") && h.contains("Content-Length: 1000\r\n") && !h.contains("Content-Range") && h.contains("Content-Disposition: attachment;"));
+        assert_eq!(body, Some((0, 1000)));
+
+        let (h, body) = file_head("clip.mp4", 1000, Some("bytes=2000-"), true, false);
+        let h = text(&h);
+        assert!(h.starts_with("HTTP/1.1 416 Range Not Satisfiable\r\n") && h.contains("Content-Range: bytes */1000\r\n"));
+        assert_eq!(body, None);
+
+        // SVG: its own type, sandboxed; HTML is never inline and never text/html.
+        let h = text(&file_head("logo.svg", 10, None, true, false).0);
+        assert!(h.contains("Content-Type: image/svg+xml\r\n") && h.contains("sandbox") && h.contains("nosniff"));
+        let h = text(&file_head("page.html", 10, None, true, false).0);
+        assert!(h.contains("Content-Type: application/octet-stream\r\n") && h.contains("Content-Disposition: attachment;") && h.contains("sandbox"));
+
+        // A name cannot break out of its header.
+        let h = text(&file_head("a\r\nSet-Cookie: x=1\".png", 1, None, true, false).0);
+        assert!(!h.contains("\r\nSet-Cookie") && h.contains("filename=\"a__Set-Cookie: x=1_.png\""), "{h}");
+
+        // HEAD and empty files: no body.
+        assert_eq!(file_head("a.png", 10, None, true, true).1, None);
+        assert_eq!(file_head("a.png", 0, None, true, false).1, None);
+    }
+}

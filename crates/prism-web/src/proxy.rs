@@ -318,6 +318,21 @@ mod tests {
         assert!(out.contains("app=ok"));
     }
     #[test]
+    fn byte_ranges_pass_through() {
+        // A media player's request keeps its Range header on the way to the back end ...
+        let (h, _) = parse(b"GET /file?path=/a.mp4&inline=1 HTTP/1.1\r\nHost: admin.test\r\nRange: bytes=100-\r\n\r\n", false, false).unwrap().unwrap();
+        let out = String::from_utf8(h.forwarded_client(&h.start, "", false, true)).unwrap();
+        assert!(out.contains("range: bytes=100-\r\n"), "{out}");
+        // ... and the partial answer comes back with its status, range and length.
+        let resp = b"HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Length: 900\r\nContent-Range: bytes 100-999/1000\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n";
+        let (h, n) = parse(resp, true, false).unwrap().unwrap();
+        assert_eq!((h.status(), n, h.body.clone()), (206, resp.len(), Body::Length(900)));
+        let out = String::from_utf8(h.forwarded_client(&h.start, "", true, true)).unwrap();
+        assert!(out.starts_with("HTTP/1.1 206 Partial Content\r\n") && out.contains("content-range: bytes 100-999/1000\r\n") && out.contains("accept-ranges: bytes\r\n") && out.contains("content-length: 900\r\n"), "{out}");
+        let (h, _) = parse(b"HTTP/1.1 416 Range Not Satisfiable\r\nContent-Length: 0\r\nContent-Range: bytes */1000\r\n\r\n", true, false).unwrap().unwrap();
+        assert!(h.status() == 416 && h.body.done() && String::from_utf8(h.forwarded(&h.start, "", true)).unwrap().contains("content-range: bytes */1000"));
+    }
+    #[test]
     fn admin_cookies_are_not_application_cookies() {
         let (h, _) = parse(b"GET / HTTP/1.1\r\nHost: admin.test\r\nCookie: __Host-prism_admin=admin; __Host-prism_flow=flow; __Host-prism_signin=signin\r\n\r\n", false, false).unwrap().unwrap();
         let app = String::from_utf8(h.forwarded(&h.start, "", false)).unwrap();

@@ -95,6 +95,15 @@ document.addEventListener("keydown", (e) => {
     if (t.dataset.clear !== undefined) t.value = "";
   }
 });
+// A preview the browser cannot show (a video codec it lacks, say) gives way to its download
+// link. Media errors do not bubble: listen while they travel down.
+document.addEventListener("error", (e) => {
+  const t = e.target;
+  if (!t || !t.dataset || t.dataset.fallback === undefined) return;
+  t.hidden = true;
+  const f = t.parentElement && t.parentElement.querySelector(".fallback");
+  if (f) f.hidden = false;
+}, true);
 document.addEventListener("input", (e) => {
   const t = e.target;
   if (t.dataset && t.dataset.live !== undefined) pass(5, t.dataset.in + "\t" + t.value);

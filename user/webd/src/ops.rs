@@ -302,20 +302,28 @@ fn node_rows() -> String {
     out
 }
 
+/// 1 when the web interface hides an entry until "Show system files" (the rule is
+/// `prism_abi::store::hidden_file` / `system_folder`), else 0.
+fn sys_flag(hidden: bool) -> char {
+    if hidden { '1' } else { '0' }
+}
+
 /// The row of one node: id, size, name (its alias, or `#id`), tags (comma separated),
-/// version, digest, owner.
+/// version, digest, owner, system (1/0).
 fn node_row(s: &Cluster, id: u64) -> Option<String> {
     let stat = s.stat(id).ok()?;
     let label = s.label(id);
     let name = stat.aliases.first().cloned().unwrap_or_else(|| label.clone());
     let tags: Vec<&str> = stat.tags.iter().map(|t| t.as_str()).filter(|t| !t.starts_with("version:")).collect();
+    let system = prism_abi::store::hidden_file(&stat.tags, &stat.owner_name, !stat.aliases.is_empty());
     Some(alloc::format!(
-        "{label}\t{}\t{name}\t{}\t{}\t{}\t{}\n",
+        "{label}\t{}\t{name}\t{}\t{}\t{}\t{}\t{}\n",
         stat.size,
         tags.join(","),
         stat.tag_value("version").unwrap_or(""),
         stat.digest.map(|d| hex(&d)).unwrap_or_default(),
-        stat.owner_name
+        stat.owner_name,
+        sys_flag(system)
     ))
 }
 
@@ -408,14 +416,19 @@ fn remove(path: &str) -> Result<(), String> {
     s.delete(id).map_err(se)
 }
 
-/// Folder entries: kind (d/f), size, name, node id, tags, owner.
+/// Folder entries: kind (d/f), size, name, node id, tags, owner, system (1/0).
 fn ls(path: &str) -> Result<String, String> {
     let path = if path.is_empty() { "/" } else { path };
     let s = st();
     let mut out = String::new();
     for e in s.list(path).map_err(se)? {
-        let (tags, owner) = if e.folder { (String::new(), String::new()) } else { s.stat(e.id).map(|st| (st.tags.join(","), st.owner_name)).unwrap_or_default() };
-        out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{tags}\t{owner}\n", if e.folder { 'd' } else { 'f' }, e.size, e.name, if e.folder { 0 } else { e.id }));
+        let (tags, owner, system) = if e.folder {
+            let full = if path.ends_with('/') { alloc::format!("{path}{}", e.name) } else { alloc::format!("{path}/{}", e.name) };
+            (String::new(), String::new(), prism_abi::store::system_folder(&full))
+        } else {
+            s.stat(e.id).map(|st| (st.tags.join(","), st.owner_name.clone(), prism_abi::store::hidden_file(&st.tags, &st.owner_name, true))).unwrap_or_default()
+        };
+        out.push_str(&alloc::format!("{}\t{}\t{}\t{}\t{tags}\t{owner}\t{}\n", if e.folder { 'd' } else { 'f' }, e.size, e.name, if e.folder { 0 } else { e.id }, sys_flag(system)));
     }
     Ok(out)
 }

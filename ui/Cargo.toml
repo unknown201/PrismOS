@@ -9,6 +9,11 @@ description = "The PrismOS web interface: a WASM application served by webd"
 crate-type = ["cdylib"]
 path = "src/lib.rs"
 
+[dependencies]
+# The rules shared with webd: which files and tags are the system's, and what a file is
+# to a browser (`prism_abi::store`, `prism_abi::media`).
+prism-abi = { path = "../crates/prism-abi" }
+
 [profile.release]
 opt-level = "s"
 lto = true
