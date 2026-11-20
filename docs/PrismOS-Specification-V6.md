@@ -1832,9 +1832,16 @@ list, and every one must fit these limits:
   the other futex operations (requeue, wake-op), a wait by a thread with a signal pending,
   a word or timespec on a page that is not present, and a clock answer for a page that is
   not writable. The supervisor stays the authority for the semantics.
-- User memory is read only through the process's own page tables under its space lock,
-  and never by dereferencing a user pointer (`read_user_u32`, `read_user_timespec`).
-- A private futex is keyed by (process, address). A shared futex is keyed by physical
+- The kernel never reads program memory through a user pointer. A fast path reads a
+  futex word or a timespec by looking its page up with `AddressSpace::translate` while
+  holding the process's space lock, then reading the frame through the physical window
+  (`read_user_u32`, `read_user_timespec`; master `77de9e7`). A page that is missing or
+  being unmapped is then a lookup failure (the call goes to the supervisor, or EFAULT),
+  never a kernel page fault, and the held lock keeps the frame from being freed between
+  the lookup and the read.
+- A private futex is keyed by (process, virtual address): the same address in two
+  processes is two different words. Only that process's own threads can wake it, or its
+  supervisor through `FutexWake`, for a thread's `clear_child_tid`. A shared futex is keyed by physical
   address, so two processes that map the same frame can wake each other's waiters. That
   wake is spurious and harmless to correct futex users, but it is a channel between
   programs that share frames, so frames are shared only by programs that may talk to
