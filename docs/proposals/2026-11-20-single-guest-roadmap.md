@@ -229,8 +229,8 @@ other hardware, goes, or waits for `vmd`.
      PrismOS's stack does no segmentation offload, which is the configuration that fixed
      it, but the driver needs a transmit watchdog that resets the port, and this is the
      device most likely to need several sessions on the machine itself. A second,
-     better-behaved network card (an Intel I210 or I225, or anything virtio-like does not
-     exist on metal) would be cheap insurance and is worth a thought.
+     better-behaved network card in a PCIe slot (an Intel I210, whose driver is also
+     simpler) would be cheap insurance and is worth a thought.
    - **The console and the GPU are the same device.** There is no integrated graphics in
      the listing, so the firmware's framebuffer, which is PrismOS's console, is on the
      RTX 2060. `gpud` resets the card to boot its own firmware and takes it for compute;
