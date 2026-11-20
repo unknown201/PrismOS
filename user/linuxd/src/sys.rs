@@ -98,7 +98,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         }
         SYS_MPROTECT => ret(t.mm.protect(a[0], a[1], a[2] as u32).map(|_| 0)),
         SYS_MREMAP => ret(Err(ENOMEM)),
-        SYS_MADVISE => ret(Ok(0)),
+        SYS_MADVISE => ret(t.mm.advise(a[0], a[1], a[2] as u32).map(|_| 0)),
         SYS_MSYNC => ret(crate::filemap::sync(&mut t.mm, a[0], a[1], a[2])),
         SYS_GETPID => ret(Ok(t.pid as i64)),
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
@@ -177,8 +177,13 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         },
         SYS_SCHED_YIELD => ret(Ok(0)),
         SYS_GETRLIMIT => ret(write_rlimit(t, a[0], a[1])),
-        SYS_SETRLIMIT => ret(Ok(0)),
-        SYS_PRLIMIT64 => ret(if a[3] != 0 { write_rlimit(t, a[1], a[3]) } else { Ok(0) }),
+        SYS_SETRLIMIT => ret(set_rlimit(t, a[0], a[1])),
+        // prlimit64 on itself (pid 0 or its own): the old limit first, then the new.
+        SYS_PRLIMIT64 => ret((|| {
+            if a[3] != 0 { write_rlimit(t, a[1], a[3])?; }
+            if a[2] != 0 { set_rlimit(t, a[1], a[2])?; }
+            Ok(0)
+        })()),
         SYS_GETRUSAGE => ret(t.mm.output_slice(a[1], 144).map(|s| {
             s.fill(0);
             0
@@ -655,8 +660,21 @@ fn timerfd_gettime(t: &mut Task, fd: u64, cur: u64) -> R {
     write_itimerspec(t, cur, &timer)
 }
 
+/// setrlimit: RLIMIT_DATA is kept (and limits the anonymous memory of the program the
+/// process execs next, `Mm::data_limit`); other limits are accepted and not enforced, as
+/// before.
+fn set_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
+    if res == 2 {
+        let cur = t.mm.read_u64(addr)?;
+        t.mm.data_limit = (cur != u64::MAX).then_some(cur);
+    }
+    Ok(0)
+}
+
 fn write_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
+    let data = t.mm.data_limit.unwrap_or(u64::MAX);
     let (cur, max): (u64, u64) = match res {
+        2 => (data, data),                                  // RLIMIT_DATA
         3 => (crate::mm::STACK_LIMIT, crate::mm::STACK_SIZE), // RLIMIT_STACK (soft, hard)
         7 => (1024, 1024),                                  // RLIMIT_NOFILE
         _ => (u64::MAX, u64::MAX),

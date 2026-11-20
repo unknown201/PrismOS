@@ -244,6 +244,11 @@ pub struct Mm {
     /// still to be freed, and their pages in all.
     decommits: Vec<(u64, u64)>,
     decommit_pages: u64,
+    /// RLIMIT_DATA in bytes (None: unlimited). Kept across exec and given to fork
+    /// children. With `ANON_MEM`, an anonymous object made while it is set (at the
+    /// program's start, after exec) draws on a budget of its own of that size: touching
+    /// beyond it is SIGBUS (the kernel's FAULT_NO_MEMORY), not a node out of memory.
+    pub data_limit: Option<u64>,
     pub brk_start: u64,
     pub brk: u64,
     mmap_cursor: u64,
@@ -308,6 +313,7 @@ impl Mm {
             anon: None,
             decommits: Vec::new(),
             decommit_pages: 0,
+            data_limit: None,
             brk_start: 0,
             brk: 0,
             mmap_cursor: MMAP_TOP,
@@ -488,7 +494,20 @@ impl Mm {
         if let Some(o) = self.anon {
             return Ok(o);
         }
-        let o = mem::anon_create(slots::MEMORY_POOL, USER_LIMIT / PAGE_SIZE).map_err(|e| {
+        // A budget of its own under RLIMIT_DATA (the object holds it; the capability
+        // goes again at once).
+        let budget = match self.data_limit {
+            Some(limit) => Some(mem::pool_split(slots::MEMORY_POOL, (limit / PAGE_SIZE).max(1)).map_err(|e| {
+                prism_rt::dprintln!("linuxd: RLIMIT_DATA budget of {} KiB: {e:?}", limit >> 10);
+                ENOMEM
+            })?),
+            None => None,
+        };
+        let made = mem::anon_create(budget.unwrap_or(slots::MEMORY_POOL), USER_LIMIT / PAGE_SIZE);
+        if let Some(b) = budget {
+            let _ = cap::delete(b);
+        }
+        let o = made.map_err(|e| {
             prism_rt::dprintln!("linuxd: anonymous memory object: {e:?}");
             ENOMEM
         })?;
@@ -887,6 +906,63 @@ impl Mm {
         result
     }
 
+    /// `madvise(2)`. Hints (normal, random, sequential, willneed, fork defaults, KSM,
+    /// huge pages, core dumps, cold, pageout) are accepted and change nothing.
+    /// `MADV_DONTNEED` and `MADV_FREE` (treated alike): anonymous-object memory leaves the
+    /// object at 4 KiB, mapped as it is (`anon_dontneed`); other private memory with frames
+    /// is zeroed in place (a copy-on-write chunk is copied first), so it reads zero as on
+    /// Linux though nothing is freed; shared memory keeps its contents (Linux refaults the
+    /// same pages) and untouched lazy memory is zero already. Any other advice (remove,
+    /// dontfork, wipeonfork, populate, unknown) is EINVAL rather than a success that did
+    /// nothing. ENOMEM when part of the range is not mapped.
+    pub fn advise(&mut self, addr: u64, len: u64, advice: u32) -> Result<(), i64> {
+        const HINTS: [u32; 14] = [0, 1, 2, 3, 11, 12, 13, 14, 15, 16, 17, 19, 20, 21];
+        const MADV_DONTNEED: u32 = 4;
+        const MADV_FREE: u32 = 8;
+        let _inside = self.enter("madvise");
+        if !addr.is_multiple_of(PAGE_SIZE) {
+            return Err(EINVAL);
+        }
+        let end = page_up(addr.checked_add(len).ok_or(EINVAL)?);
+        if !HINTS.contains(&advice) && advice != MADV_DONTNEED && advice != MADV_FREE {
+            return Err(EINVAL);
+        }
+        if end == addr {
+            return Ok(());
+        }
+        if end > USER_LIMIT {
+            return Err(ENOMEM);
+        }
+        let mut covered = addr;
+        for v in self.range(addr, end) {
+            if v.start > covered {
+                return Err(ENOMEM);
+            }
+            covered = v.end;
+        }
+        if covered < end {
+            return Err(ENOMEM);
+        }
+        if HINTS.contains(&advice) {
+            return Ok(());
+        }
+        let pieces: Vec<(u64, u64, bool, bool, bool)> = self.range(addr, end).iter()
+            .map(|v| (v.start.max(addr), v.end.min(end), v.anon, v.shared, v.frame.is_some()))
+            .collect();
+        for (s, e, anon, shared, framed) in pieces {
+            if anon {
+                let obj = self.anon.ok_or(ENOMEM)?;
+                mem::anon_dontneed(obj, s / PAGE_SIZE, (e - s) / PAGE_SIZE).map_err(|err| {
+                    prism_rt::dprintln!("linuxd: madvise(DONTNEED) {s:#x}..{e:#x}: {err:?}");
+                    ENOMEM
+                })?;
+            } else if !shared && framed {
+                self.mapping_slice(s, e - s)?.fill(0);
+            }
+        }
+        Ok(())
+    }
+
     /// Is [addr, addr+len) entirely mapped (populating lazy memory on the way)?
     pub fn check(&mut self, addr: u64, len: u64) -> bool {
         self.ensure(addr, len, false)
@@ -1183,6 +1259,7 @@ impl Mm {
             ENOMEM
         };
         let mut m = Mm::new(slot, process);
+        m.data_limit = self.data_limit;
         m.brk_start = self.brk_start;
         m.brk = self.brk;
         m.mmap_cursor = self.mmap_cursor;
