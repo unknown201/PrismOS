@@ -75,6 +75,34 @@ struct Opts {
     extra: Vec<String>,
 }
 
+/// Test programs: built into the base image for the QEMU tests, never part of a production
+/// volume (audit F5).
+const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"];
+/// Test workloads among the system's manifests (user/manifests).
+const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside"];
+
+/// The base image's entries a production volume leaves out: the test programs and their
+/// manifests, the test workloads' manifests, and every Linux program and manifest from
+/// linux/ and out/linux (examples, checks and fixtures; production's Linux program,
+/// prism-frigate, is added by the volume itself).
+fn test_only(root: &Path, out: &Path) -> Vec<String> {
+    let mut names: Vec<String> = Vec::new();
+    for p in TEST_PROGRAMS {
+        names.push(p.to_string());
+        names.push(format!("{p}.manifest.toml"));
+    }
+    for m in TEST_MANIFESTS {
+        names.push(format!("{m}.manifest.toml"));
+    }
+    if let Ok(dir) = fs::read_dir(out.join("linux")) {
+        names.extend(dir.flatten().filter(|e| e.path().is_file()).map(|e| e.file_name().to_string_lossy().into_owned()));
+    }
+    if let Ok(dir) = fs::read_dir(root.join("linux")) {
+        names.extend(dir.flatten().filter(|e| e.path().is_dir()).map(|e| format!("{}.manifest.toml", e.file_name().to_string_lossy())));
+    }
+    names
+}
+
 /// The BLAKE3 of a built archive: from `<file>.blake3` when it is newer than the file
 /// (the build tool writes it), else computed.
 fn archive_digest(path: &Path) -> String {
@@ -155,41 +183,74 @@ fn main() {
 
     match cmd.as_str() {
         "probe-boot" => {
-            // Local compatibility tests only: a boot volume separate from the fixed
-            // production ESP and its installer/deploy layout.
-            let frigate = opts.extra.iter().any(|a| a == "--frigate");
-            let dir = out.join(if frigate { "frigate-probe" } else { "native-probe" });
+            // Boot volumes beside the system image (not its installer/deploy ESP):
+            //   (none)               native-probe: the base image with the native Python probe
+            //   --frigate            frigate-probe: the check image, Frigate's check workloads
+            //                        and fixtures (check-rootfs.tar), prism-frigate through
+            //                        the test harness (linux/prism-frigate/prism-frigate-check.manifest.toml)
+            //   --frigate-production frigate-production: prism-frigate with the real launcher
+            //                        on the production archive (runtime-rootfs.tar), and no
+            //                        test programs, check workloads or fixtures (audit F5)
+            let production = opts.extra.iter().any(|a| a == "--frigate-production");
+            let frigate = production || opts.extra.iter().any(|a| a == "--frigate");
+            let dir = out.join(if production { "frigate-production" } else if frigate { "frigate-probe" } else { "native-probe" });
             fs::create_dir_all(&dir).unwrap();
             let base = fs::read(out.join("initrd.tar")).expect("build the base image first");
+            let test_only = if production { test_only(&root, &out) } else { Vec::new() };
             let mut tar = prism_tar::write::Builder::new();
+            let mut dropped = 0;
             for e in prism_tar::Archive::new(&base).entries() {
+                if test_only.iter().any(|t| t == e.name) {
+                    dropped += 1;
+                    continue;
+                }
+                // The volume adds its own prism-frigate manifest (production or check).
+                if frigate && e.name == "prism-frigate.manifest.toml" {
+                    continue;
+                }
                 if e.name != "python-probe" && e.name != "python-probe-rootfs.tar" {
                     tar.add_file(e.name, e.data);
                 }
             }
-            for name in ["python-probe", "python-probe-rootfs.tar"] {
-                tar.add_file(name, &fs::read(out.join("native-python").join(name)).expect("build the native Python probe first"));
+            if !production {
+                for name in ["python-probe", "python-probe-rootfs.tar"] {
+                    tar.add_file(name, &fs::read(out.join("native-python").join(name)).expect("build the native Python probe first"));
+                }
             }
-            if frigate {
+            // PRISM_ROOTFS_IN_STORE=1: the 1.8 GiB root file system stays out of the boot
+            // volume (the kernel keeps the whole ramdisk in memory). The node must have it
+            // installed in its store already: seeded by an earlier boot volume, or
+            // `store fetch <url> /lib/linux/<rootfs> --blake3 <its digest> rootfs:<rootfs> installed`
+            // (the digest is in out/frigate-runtime/<archive>.blake3).
+            let in_store = std::env::var("PRISM_ROOTFS_IN_STORE").as_deref() == Ok("1");
+            if production {
+                println!("xtask: production volume: {dropped} test program(s), check workload(s) and fixture(s) of the base image left out");
+                let archive = out.join("frigate-runtime/runtime-rootfs.tar");
+                tar.add_file("prism-frigate", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
+                if !in_store {
+                    tar.add_file("prism-frigate-rootfs.tar", &fs::read(&archive).expect("assemble the Frigate runtime first"));
+                }
+                // Pinned to the runtime this volume was built with (rootfs_digest): a node whose
+                // store holds another archive refuses to start it.
+                let digest = archive_digest(&archive);
+                let text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap();
+                tar.add_file("prism-frigate.manifest.toml", pin_rootfs(&text, "prism-frigate-rootfs.tar", &digest).as_bytes());
+                println!("xtask: prism-frigate pinned to prism-frigate-rootfs.tar BLAKE3 {digest}");
+            } else if frigate {
+                let archive = out.join("frigate-runtime/check-rootfs.tar");
                 tar.add_file("frigate-check", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
-                // PRISM_ROOTFS_IN_STORE=1: the 1.8 GiB root file system stays out of the boot
-                // volume (the kernel keeps the whole ramdisk in memory). The node must have it
-                // installed in its store already: seeded by an earlier boot volume, or
-                // `store fetch <url> /lib/linux/frigate-check-rootfs.tar --blake3 <its digest> rootfs:frigate-check-rootfs.tar installed`
-                // (the digest is in out/frigate-runtime/runtime-rootfs.tar.blake3).
-                if std::env::var("PRISM_ROOTFS_IN_STORE").as_deref() != Ok("1") {
-                    tar.add_file("frigate-check-rootfs.tar", &fs::read(out.join("frigate-runtime/runtime-rootfs.tar")).unwrap());
+                if !in_store {
+                    tar.add_file("frigate-check-rootfs.tar", &fs::read(&archive).expect("assemble the Frigate runtime first (check-rootfs.tar)"));
                 }
                 tar.add_file("frigate-check.manifest.toml", &fs::read(root.join("linux/frigate-check/frigate-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-gpu-check.manifest.toml", &fs::read(root.join("linux/frigate-gpu-check/frigate-gpu-check.manifest.toml")).unwrap());
-                // Pinned to the runtime this volume was built with (rootfs_digest): a node whose
-                // store holds another archive refuses to start it.
-                let digest = archive_digest(&out.join("frigate-runtime/runtime-rootfs.tar"));
-                let text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap();
+                // prism-frigate through the test harness: the fallback (same principal and data).
+                let digest = archive_digest(&archive);
+                let text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate-check.manifest.toml")).unwrap();
                 tar.add_file("prism-frigate.manifest.toml", pin_rootfs(&text, "frigate-check-rootfs.tar", &digest).as_bytes());
-                println!("xtask: prism-frigate pinned to frigate-check-rootfs.tar BLAKE3 {digest}");
+                println!("xtask: prism-frigate (check, through the harness) pinned to frigate-check-rootfs.tar BLAKE3 {digest}");
                 for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check", "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench"] {
                     tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
                 }
@@ -201,7 +262,7 @@ fn main() {
             let needed = fs::metadata(&ramdisk).unwrap().len() + fs::metadata(&kernel).unwrap().len() + (16 << 20);
             let size = needed.next_multiple_of(64 << 20).max(128 << 20);
             image::create_fat(&[("efi/boot/bootx64.efi", &efi), ("kernel-x86_64", &kernel), ("ramdisk", &ramdisk)], &dir.join("boot.fat"), size);
-            println!("xtask: local native probe boot volume ready ({} MiB)", size >> 20);
+            println!("xtask: {} boot volume ready ({} MiB)", dir.file_name().unwrap().to_string_lossy(), size >> 20);
         }
         "build" | "image" => {
             build_all(&root, &out, &opts);
