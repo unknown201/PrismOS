@@ -1749,7 +1749,8 @@ endpoint carrying the register file; the supervisor replies with a return value,
 register set, a kill, or parks the thread and resumes it later with `ForeignResume`. The
 supervisor sees the process's memory through a fixed-offset mirror mapping.
 
-**Why.** The kernel stays free of Linux knowledge (ADR-004) and the full trap frame
+**Why.** The kernel stays free of Linux knowledge (ADR-004; the closed list of fast paths
+in ADR-019 is the one exception) and the full trap frame
 (ADR-011) already holds everything a personality needs. Parking keeps the personality's
 request loop single-threaded and non-blocking while blocking syscalls wait on timers or
 network readiness; re-running a parked syscall is correct because the blocking calls are
@@ -1805,6 +1806,55 @@ fabric and share capabilities and passes them and the owner's pool in `EXEC`; `l
 keeps them per task, loses `DERIVE` and the substrate endpoint, and `act_as` goes. (3)
 `procd` spawns an instance per program and the node-wide `linuxd` service is removed from
 `init`. (4) Dual-homed Linux workloads, and Frigate behind the gate.
+
+### ADR-019: Kernel fast paths for a closed list of foreign-ABI syscalls
+
+**Context.** ADR-017 sends every syscall of a `FOREIGN_ABI` thread to its supervisor and
+says the kernel stays free of Linux knowledge. Running Frigate showed the cost of that
+for the hottest calls. Every futex wait and wake was a round trip to `linuxd` and a
+`ForeignResume` back, measured at 22.7 us per call in soak 81. The woken thread reached its
+CPU hundreds of microseconds later, by which time the waker had taken the lock again, and
+CPython's interpreter lock turned that into lost recording time. The clock calls and the
+ONNX runtime's `sched_yield` loops had the same shape. The kernel now answers these calls
+itself (`kernel/src/futex.rs`, `kernel/src/vclock.rs`, `kernel/src/foreign.rs`), so ADR-017's
+rule no longer describes the code. The 2026-11-16 audit (F7) asked for the exception to be
+written down rather than left implicit.
+
+**Decision.** The kernel may answer a foreign thread's syscall itself only for calls on this
+list, and every one must fit these limits:
+
+- The list is futex `FUTEX_WAIT`, `FUTEX_WAKE`, `FUTEX_WAIT_BITSET` and `FUTEX_WAKE_BITSET`;
+  `clock_gettime`, `clock_getres`, `gettimeofday` and `time`; and `sched_yield`. Adding a
+  call needs a measurement and an amendment of this ADR.
+- The fast path only parks, wakes or reads the clock. It creates no object, grants no
+  right, keeps no per-program state beyond a waiter entry and holds no Linux policy.
+- Whatever the fast path does not handle goes to the supervisor unchanged. That covers
+  the other futex operations (requeue, wake-op), a wait by a thread with a signal pending,
+  a word or timespec on a page that is not present, and a clock answer for a page that is
+  not writable. The supervisor stays the authority for the semantics.
+- User memory is read only through the process's own page tables under its space lock,
+  and never by dereferencing a user pointer (`read_user_u32`, `read_user_timespec`).
+- A private futex is keyed by (process, address). A shared futex is keyed by physical
+  address, so two processes that map the same frame can wake each other's waiters. That
+  wake is spurious and harmless to correct futex users, but it is a channel between
+  programs that share frames, so frames are shared only by programs that may talk to
+  each other (the same principal, or read-only images whose futex words nobody writes).
+- Diagnostics (`FutexReport`, `KernelStats`) report counts and ages, never contents.
+
+**Why.** Only the kernel can make a wait or a wake cheap: it owns the run queues and the
+waiting thread is already in kernel mode. Moving the calls back to the supervisor
+would bring back the 22.7 us per call and the lost wake-ups. Keeping the list closed,
+small and free of policy keeps the kernel to scheduling, mapping and moving
+messages (principle 1). These calls only schedule and read time.
+
+**Consequences.** The kernel knows a handful of Linux syscall numbers and the futex
+operation encoding, and that knowledge is confined to `futex.rs`, `vclock.rs` and the
+`sched_yield` branch of `foreign.rs`. Another personality (a future WASI or BSD tier)
+would need its own entry in this list. The decided `AnonMem` object of the forked-memory
+proposal (2026-11-16: page-granular anonymous memory with zero-fill and copy-on-write
+faults in the kernel) is a kernel object, not a syscall fast path. It holds no Linux
+semantics, because linuxd keeps VMAs, `mmap`, `madvise` and `fork`, so it needs no entry
+here. Its own ADR comes with its merge.
 
 ### ADR-016: Manifest-driven placement with fixed, hint and auto modes
 **Context.** Placement must be hintable or fixed per application, and every decision must
