@@ -151,6 +151,12 @@ pub fn apply_text(text: &str) -> Result<String, String> {
             Err(e) => failed.push(alloc::format!("network {}: {e}", n.name)),
         }
     }
+    for s in &m.shares {
+        match define_share(s) {
+            Ok(t) => out.push(t),
+            Err(e) => failed.push(alloc::format!("share {}: {e}", s.name)),
+        }
+    }
     for p in &m.policies {
         match add_rule(p) {
             Ok(t) => out.push(t),
@@ -191,6 +197,17 @@ fn define_network(n: &prism_install::Network) -> Result<String, String> {
         return Err(t);
     }
     Ok(alloc::format!("network {} vlan {vlan} defined", n.name))
+}
+
+/// A declared share record, through procd as the console (`share define`); one already
+/// defined the same way is left alone (procd says `unchanged`).
+fn define_share(s: &prism_install::Share) -> Result<String, String> {
+    let r = ipc::Message::new(procd::SHARES).bytes(s.define_line().as_bytes()).call(PROCD_CONSOLE).map_err(|e| alloc::format!("procd: {e:?}"))?;
+    let t = reply_text(&r);
+    if r.label() != 0 {
+        return Err(t);
+    }
+    Ok(alloc::format!("share {}: {}", s.name, t.trim()))
 }
 
 fn add_rule(p: &prism_install::Policy) -> Result<String, String> {
