@@ -20,3 +20,4 @@ bench = false
 [dependencies]
 prism-rt.workspace = true
 prism-abi.workspace = true
+prism-tar.workspace = true

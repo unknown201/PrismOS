@@ -99,7 +99,20 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
         g.push(loader::Grant(console, slots::ARG0, Rights::SEND | Rights::GRANT));
     }
     if services.iter().any(|s| s == "ramdisk") {
-        g.push(loader::Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP));
+        // The whole boot image, or (`ramdisk = [...]` in the manifest) only the pages its
+        // entries under those prefixes span.
+        let prefixes: Vec<&str> = services.iter().filter_map(|s| s.strip_prefix("ramdisk-prefix=")).collect();
+        if prefixes.is_empty() {
+            g.push(loader::Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP));
+        } else {
+            match ramdisk_view(&prefixes) {
+                Ok(view) => {
+                    made.push(view);
+                    g.push(loader::Grant(view, slots::RAMDISK, Rights::READ | Rights::MAP));
+                }
+                Err(e) => dprintln!("procd: no ramdisk for the program: {e}"),
+            }
+        }
     }
     for s in services {
         let (src, dst) = match s.as_str() {
@@ -130,6 +143,35 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
 /// in its components' services.
 fn declared_memory(services: &[String]) -> Option<u64> {
     services.iter().find_map(|s| s.strip_prefix("memory=")).and_then(|m| m.parse().ok())
+}
+
+/// A read-only view of the boot image covering only its entries under `prefixes` (they
+/// must lie together: no other entry between them), from a little before the first one's
+/// data (its tar header, a long name's too) to the end of the last one's: what a program
+/// needs of the image and next to nothing else (audit F4.3). The program finds the first
+/// entry's header by scanning the view's 512-byte blocks.
+fn ramdisk_view(prefixes: &[&str]) -> Result<CapSlot, String> {
+    let (base, len) = *RAMDISK.lock();
+    let matches = |n: &str| prefixes.iter().any(|p| n.starts_with(p));
+    let mut span: Option<(usize, usize)> = None;
+    let mut others: Vec<(usize, usize)> = Vec::new();
+    for e in archive().entries() {
+        let at = e.data.as_ptr() as usize - base as usize;
+        let range = (at, at + e.data.len());
+        if matches(e.name) {
+            span = Some(span.map_or(range, |(a, b)| (a.min(range.0), b.max(range.1))));
+        } else {
+            others.push(range);
+        }
+    }
+    let (first, end) = span.ok_or_else(|| alloc::format!("nothing under {} in the boot image", prefixes.join(", ")))?;
+    if others.iter().any(|&(a, b)| a < end && b > first) {
+        return Err(alloc::format!("the entries under {} are not together in the boot image", prefixes.join(", ")));
+    }
+    // A header (512 bytes), and a GNU long name's header and name block before it.
+    let start = first.saturating_sub(2048) / 4096;
+    let pages = end.min(len).div_ceil(4096) - start;
+    mem::frame_sub(slots::RAMDISK, start as u64, pages as u64, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("view: {e:?}"))
 }
 
 /// The budget a principal's programs on this node draw on: the machine's for `system`,

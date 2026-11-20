@@ -311,6 +311,8 @@ def main():
                 # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
                 # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
                 ('run hello --frame-sub', b'frame-sub: OK'),
+                # Only the boot image's ui/ entries (`ramdisk = ["ui/"]`, as webd has them).
+                ('run ramdisk-view', b'ramdisk-view: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
