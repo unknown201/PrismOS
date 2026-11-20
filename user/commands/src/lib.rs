@@ -344,8 +344,26 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         }
         return;
     }
+    if matches!(op, "list" | "") {
+        // The package groups (what this node has of each), then the repository's packages.
+        if let Ok(r) = ipc::Message::new(pkg::GROUPS).call(PKGD) {
+            let mut b = [0u8; 936];
+            let n = r.bytes_at(0, &mut b);
+            let mut o = Out(con, String::new());
+            let _ = write!(o, "{:<12} {:<14} NEEDS\r\n", "GROUP", "STATE");
+            for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() == 3 {
+                    let state = if f[1] == "missing" { "not installed" } else { f[1] };
+                    let _ = write!(o, "{:<12} {:<14} {}\r\n", f[0], state, f[2]);
+                }
+            }
+            let _ = write!(o, "(`pkg install <group>`: from the boot media when bundled, else the repository)\r\n");
+        }
+    }
     let (label, payload): (u64, &str) = match op {
         "list" | "" => (pkg::LIST, ""),
+        "apply" => (pkg::APPLY, arg.trim()),
         "install" => (pkg::INSTALL, arg.trim()),
         "update" => (pkg::UPDATE, ""),
         "remove" => (pkg::REMOVE, arg.trim()),
@@ -353,7 +371,7 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         "repo" => (pkg::SET_REPO, arg.trim()),
         "info" => (pkg::INFO, ""),
         _ => {
-            cprint!(con, "usage: pkg list | install <name> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
+            cprint!(con, "usage: pkg list | install <name|group> | apply <store path> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
             return;
         }
     };

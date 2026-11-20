@@ -1392,6 +1392,17 @@ pub mod pkg {
     /// the boot image's copy when there is none) and restarts it if it is a service.
     /// Reply label 0 bytes = what happened; 1 = error.
     pub const ROLLBACK: u64 = 10;
+    /// Apply an install manifest (minimal-base proposal Section 3) now: bytes = its store
+    /// path. Reply label 0 bytes = what was done; 1 = error. An admin's.
+    pub const APPLY: u64 = 11;
+    /// Reply bytes: one line per package group (`prism_install::packages`) `name state deps`,
+    /// state `installed`, `bundled` (all of it on the boot media) or `missing`; deps
+    /// comma-separated or `-`.
+    pub const GROUPS: u64 = 12;
+    /// From init only (unbadged), once at boot: the host's install manifest (fw_cfg
+    /// `opt/prism/install`): data[0] = length, one Frame cap holding it; no cap = the host
+    /// gave none. pkgd then applies it, or else the boot media's `etc/install.toml`.
+    pub const HOST_INSTALL: u64 = 13;
 }
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).

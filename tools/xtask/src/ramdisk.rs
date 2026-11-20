@@ -243,6 +243,24 @@ mod tests {
         assert!(have.iter().any(|n| n == "fw/gsp-535.113.01.bin"));
     }
 
+    /// What pkgd requires of a package (`packages::required`) exists in the tree, so a
+    /// full build bundles it: every program is built, every manifest is there.
+    #[test]
+    fn every_required_file_is_built() {
+        let root = root();
+        for p in core::iter::once(&packages::BASE).chain(packages::PACKAGES) {
+            for x in p.programs {
+                assert!(crate::USER_PROGRAMS.contains(x), "{}: {x} is not a ramdisk program", p.name);
+            }
+            for x in p.linux {
+                assert!(root.join(format!("linux/{x}/{x}.manifest.toml")).is_file(), "{}: linux/{x} has no manifest (a library goes in libs)", p.name);
+            }
+            for x in p.manifests {
+                assert!(root.join(format!("user/manifests/{x}.manifest.toml")).is_file(), "{}: no user/manifests/{x}.manifest.toml", p.name);
+            }
+        }
+    }
+
     /// Every tree item has a package (the plan panics otherwise).
     #[test]
     fn every_linux_program_is_placed() {

@@ -16,6 +16,7 @@ prism-rt.workspace = true
 prism-abi.workspace = true
 prism-tar.workspace = true
 prism-store.workspace = true
+prism-install.workspace = true
 prism-esp.workspace = true
 spin.workspace = true
 blake3 = { version = "1", default-features = false }

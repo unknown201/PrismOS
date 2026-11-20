@@ -122,6 +122,14 @@ static STATE: Mutex<State> = Mutex::new(State {
 
 /// Packages as nodes of the store (`store.rs`).
 mod store;
+/// Package groups and install manifests (`install.rs`).
+mod install;
+
+/// The host's install manifest as init handed it over (`pkg::HOST_INSTALL`): None until it
+/// did; Some(empty) when the host gave none.
+static HOST_MANIFEST: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+/// Signalled when init has handed it over.
+static HOST_NTF: Mutex<CapSlot> = Mutex::new(0);
 
 /// Unpack an archive into (file name, bytes) pairs, skipping package.toml.
 fn unpack(data: &[u8]) -> Vec<(String, Vec<u8>)> {
@@ -421,6 +429,17 @@ fn restart_service(name: &str, binary: &[u8]) -> Result<String, String> {
     }
 }
 
+/// Whether the boot image has a file.
+fn ramdisk_has(name: &str) -> bool {
+    let Ok((_, frames)) = mem::frame_info(slots::RAMDISK) else { return false };
+    let Ok(va) = mem::map_frame(slots::RAMDISK, frames, Rights::READ) else { return false };
+    // SAFETY: frames pages mapped read-only.
+    let rd = unsafe { core::slice::from_raw_parts(va as *const u8, (frames * 4096) as usize) };
+    let found = prism_tar::Archive::new(rd).find(name).is_some();
+    let _ = mem::unmap_from(0, va, frames);
+    found
+}
+
 /// A file of the boot image.
 fn ramdisk_file(name: &str) -> Option<Vec<u8>> {
     let (_, frames) = mem::frame_info(slots::RAMDISK).ok()?;
@@ -548,6 +567,22 @@ fn update_all() -> Result<String, String> {
     Ok(out)
 }
 
+extern "C" fn apply_thread(_: u64) -> ! {
+    let ntf = *HOST_NTF.lock();
+    // init sends it right after starting pkgd; the timer only guards against an init that
+    // never does.
+    let _ = ipc::timer_set(ntf, 60_000, 2);
+    while HOST_MANIFEST.lock().is_none() {
+        if ipc::wait(ntf).unwrap_or(0) & 2 != 0 && HOST_MANIFEST.lock().is_none() {
+            dprintln!("pkgd: init did not say whether the host has an install manifest");
+            break;
+        }
+    }
+    let host = HOST_MANIFEST.lock().clone();
+    install::apply_at_boot(host);
+    sys::thread_exit()
+}
+
 // --- server ----------------------------------------------------------------------------------------
 
 fn main(_arg: u64) {
@@ -617,6 +652,12 @@ fn main(_arg: u64) {
         }
         Err(e) => dprintln!("pkgd: no persistent store ({e}); installs are RAM only"),
     }
+    // The install manifest is applied by a thread of its own: it waits for init's word on
+    // the host's manifest (which comes through serve) and for procd and authd.
+    *HOST_NTF.lock() = ipc::notification_create().expect("pkgd host notification");
+    if let Err(e) = thread::spawn(apply_thread, 0) {
+        dprintln!("pkgd: install manifest not applied: thread: {e:?}");
+    }
     serve(slots::ARG0);
 }
 
@@ -627,10 +668,15 @@ fn serve(ep: CapSlot) -> ! {
         // What changes the machine's software is an admin's to ask for.
         let caller = msg.badge();
         let label = msg.label();
-        if matches!(label, pkg::INSTALL | pkg::ROLLBACK | pkg::UPDATE | pkg::REMOVE | pkg::SET_REPO) && caller != 0 {
+        if label == pkg::HOST_INSTALL && caller != 0 {
+            msg = ipc::Message::new(1).bytes(b"not allowed: init's").reply_recv(ep).expect("reply_recv");
+            continue;
+        }
+        if matches!(label, pkg::INSTALL | pkg::ROLLBACK | pkg::UPDATE | pkg::REMOVE | pkg::SET_REPO | pkg::APPLY) && caller != 0 {
             let n = msg.bytes_at(0, &mut scratch);
-            let what = alloc::format!("pkg {} {}", ["", "list", "install", "update", "remove", "repo", "", "", "", "", "rollback"].get(label as usize).copied().unwrap_or("?"), core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
-            if let Err(e) = prism_rt::auth::require(AUTHD, caller, "admin", what.trim()) {
+            let what = alloc::format!("pkg {} {}", ["", "list", "install", "update", "remove", "repo", "", "", "", "", "rollback", "apply"].get(label as usize).copied().unwrap_or("?"), core::str::from_utf8(&scratch[..n]).unwrap_or("").trim());
+            // Asking authd reuses this thread's IPC buffer, which holds the request: kept.
+            if let Err(e) = ipc::keep_message(|| prism_rt::auth::require(AUTHD, caller, "admin", what.trim())) {
                 msg = ipc::Message::new(1).bytes(alloc::format!("not allowed: {e}").as_bytes()).reply_recv(ep).expect("reply_recv");
                 continue;
             }
@@ -643,7 +689,9 @@ fn serve(ep: CapSlot) -> ! {
             pkg::INSTALL => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
-                match install(&name) {
+                // A package group (linux, gpu, busybox, ...) before a repository package.
+                let r = if install::is_group(&name) { install::install_group(&name) } else { install(&name) };
+                match r {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
@@ -681,6 +729,45 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     None => ipc::Message::new(1).bytes(b"expected ip[:port]"),
                 }
+            }
+            pkg::GROUPS => {
+                // Computed before the reply is built: it asks the store, through this
+                // thread's IPC buffer.
+                let text = install::groups_text();
+                ipc::Message::new(0).bytes(text.as_bytes())
+            }
+            pkg::APPLY => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let path = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                match install::apply_path(&path) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            pkg::HOST_INSTALL => {
+                let len = msg.word(0) as usize;
+                let text = match msg.caps().first() {
+                    Some(&frame) if len > 0 => {
+                        let pages = (len as u64).div_ceil(4096);
+                        let text = mem::map_frame(frame, pages, Rights::READ)
+                            .map(|va| {
+                                // SAFETY: pages read-only pages mapped at va holding len bytes.
+                                let t = unsafe { core::slice::from_raw_parts(va as *const u8, len) }.to_vec();
+                                let _ = mem::unmap_from(0, va, pages);
+                                t
+                            })
+                            .unwrap_or_default();
+                        let _ = cap::delete(frame);
+                        text
+                    }
+                    _ => Vec::new(),
+                };
+                if !text.is_empty() {
+                    dprintln!("pkgd: install manifest from the host ({} bytes)", text.len());
+                }
+                *HOST_MANIFEST.lock() = Some(text);
+                let _ = ipc::signal(*HOST_NTF.lock(), 1);
+                ipc::Message::new(0)
             }
             pkg::KERNEL_INFO => {
                 let v = STATE.lock().installed.iter().find(|i| i.kind == "kernel").map(|i| i.version.clone());

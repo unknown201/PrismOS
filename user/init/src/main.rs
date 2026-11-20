@@ -39,6 +39,8 @@ prism_rt::entry!(main);
 static AUTHD: Mutex<CapSlot> = Mutex::new(0);
 static BLOCK: Mutex<CapSlot> = Mutex::new(0);
 static LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// pkgd's endpoint and the host's install manifest, for [`host_install_thread`].
+static HOST_INSTALL: Mutex<Option<(CapSlot, Vec<u8>)>> = Mutex::new(None);
 /// sharefsd's endpoint: the host's share credentials go to it whenever it starts.
 static SHARE: Mutex<CapSlot> = Mutex::new(0);
 
@@ -310,7 +312,16 @@ fn main(_arg: u64) {
         Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
         // Installs, updates and removals are for admins.
         Grant(auth_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+        // An install manifest's configuration ([[network]], [[policy]], [[start]]) is applied
+        // as the console (minimal-base proposal Section 3): procd and authd badged so.
+        Grant(cap::mint(0, procd_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("pkgd procd cap"), slots::ARG7, Rights::SEND | Rights::GRANT),
+        Grant(cap::mint(0, auth_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("pkgd auth cap"), slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
     ]);
+    // The host's install manifest (fw_cfg `opt/prism/install`), or word that there is none:
+    // pkgd waits for it before applying one. Sent from a thread: pkgd answers once it has
+    // seeded its store, and the boot goes on meanwhile.
+    *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
+    thread::spawn(host_install_thread, 0).expect("host install thread");
     start_optional(&archive, "gpud", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -459,6 +470,39 @@ fn launch_service(name: &str, args: &str, grants: &[Grant], bytes: Vec<u8>, from
         send_share_credentials(*SHARE.lock());
     }
     Ok(())
+}
+
+/// Hands pkgd the host's install manifest (`pkg::HOST_INSTALL`), in a frame: it may be
+/// larger than one message.
+extern "C" fn host_install_thread(_: u64) -> ! {
+    if let Some((pkgd, text)) = HOST_INSTALL.lock().take() {
+        let mut frame = None;
+        if !text.is_empty() {
+            let pages = (text.len() as u64).div_ceil(4096);
+            match mem::alloc_mapped(pages) {
+                Ok((f, va)) => {
+                    // SAFETY: pages writable pages mapped at va.
+                    unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), va as *mut u8, text.len()) };
+                    let _ = mem::unmap_from(0, va, pages);
+                    frame = Some(f);
+                }
+                Err(e) => dprintln!("init: install manifest from the host not passed on: {e:?}"),
+            }
+            if frame.is_some() {
+                dprintln!("init: install manifest from the host ({} bytes)", text.len());
+            }
+        }
+        // Built last: the IPC buffer is this thread's, and nothing may run between.
+        let m = match frame {
+            Some(f) => ipc::Message::new(prism_abi::pkg::HOST_INSTALL).word(text.len() as u64).cap(f),
+            None => ipc::Message::new(prism_abi::pkg::HOST_INSTALL).word(0),
+        };
+        let _ = m.call(pkgd);
+        if let Some(f) = frame {
+            let _ = cap::delete(f);
+        }
+    }
+    prism_rt::sys::thread_exit()
 }
 
 /// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one

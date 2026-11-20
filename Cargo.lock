@@ -988,6 +988,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-esp",
+ "prism-install",
  "prism-rt",
  "prism-store",
  "prism-tar",

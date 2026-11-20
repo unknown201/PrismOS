@@ -21,6 +21,13 @@ pub struct Package {
     pub manifests: &'static [&'static str],
     /// `linux/<name>` programs: binary, `<name>-rootfs.tar` and `<name>.manifest.toml`.
     pub linux: &'static [&'static str],
+    /// `linux/<name>` programs that only the repository has (`optional = true` in their
+    /// manifest, never on boot media): installed with the package when the repository
+    /// offers them, not required.
+    pub repo: &'static [&'static str],
+    /// `linux/<name>` folders that are libraries other programs link (no manifest of their
+    /// own): placed here, never required.
+    pub libs: &'static [&'static str],
     /// Ramdisk folders this package owns (`fw/`, `cuda/`).
     pub dirs: &'static [&'static str],
     /// Files assembled outside `cargo xtask build` and added by `probe-boot` (the Frigate
@@ -29,7 +36,7 @@ pub struct Package {
 }
 
 const fn pkg(name: &'static str, deps: &'static [&'static str]) -> Package {
-    Package { name, deps, programs: &[], manifests: &[], linux: &[], dirs: &[], runtime: &[] }
+    Package { name, deps, programs: &[], manifests: &[], linux: &[], repo: &[], libs: &[], dirs: &[], runtime: &[] }
 }
 
 /// What every node has: boot, set up or join a cluster, manage the machine. Besides these
@@ -58,8 +65,9 @@ pub const PACKAGES: &[Package] = &[
     Package { linux: &["nginx"], ..pkg("nginx", &["linux"]) },
     Package { linux: &["busybox"], ..pkg("busybox", &["linux"]) },
     Package {
+        repo: &["frigate"],
         linux: &[
-            "frigate", "prism-frigate", "frigate-check", "frigate-serve-check", "frigate-live-check", "frigate-gpu-check",
+            "prism-frigate", "frigate-check", "frigate-serve-check", "frigate-live-check", "frigate-gpu-check",
             "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench", "ffmpeg-check", "ffmpeg-trace", "net-check",
             "rtsp-check", "py-check",
         ],
@@ -73,12 +81,13 @@ pub const PACKAGES: &[Package] = &[
         manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn"],
         linux: &[
             "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
-            "futex-fault", "gpu-buffer", "gpu-linux-denied", "gpu-linux-probe", "isolation-beat", "isolation-hog",
-            "isolation-load", "loopback-check-a", "loopback-check-b", "musl-compat", "share-bench", "share-bench-lan",
+            "futex-fault", "gpu-linux-denied", "gpu-linux-probe", "isolation-beat", "isolation-hog",
+            "isolation-load", "loopback-check-a", "loopback-check-b", "share-bench", "share-bench-lan",
             "share-check", "share-list-lan", "share-local-check", "share-media-check", "share-media-lan",
             "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
             "signal-isolation", "signal-target", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
         ],
+        libs: &["gpu-buffer", "musl-compat"],
         ..pkg("dev-probes", &[])
     },
 ];
@@ -131,7 +140,25 @@ pub fn of_manifest(name: &str) -> Option<&'static Package> {
 
 /// The package a `linux/<name>` program belongs to.
 pub fn of_linux(name: &str) -> Option<&'static Package> {
-    all().find(|p| p.linux.contains(&name))
+    all().find(|p| p.linux.contains(&name) || p.repo.contains(&name) || p.libs.contains(&name))
+}
+
+/// The optional services init wires (minimal-base proposal 2.1) that a package brings.
+pub const SERVICES: [&str; 4] = ["linuxd", "sharefsd", "gpud", "detectd"];
+
+/// What must be present for a package to count as installed: (file name in the ramdisk or
+/// store, the repository package that provides it). Native programs by binary; Linux
+/// programs and extra manifests by manifest (a Linux manifest may name another program's
+/// binary). Folders, runtime files and repository-only programs are not required.
+pub fn required(p: &Package) -> Vec<(String, &'static str)> {
+    let mut v = Vec::new();
+    for x in p.programs {
+        v.push((String::from(*x), *x));
+    }
+    for x in p.linux.iter().chain(p.manifests) {
+        v.push((format!("{x}.manifest.toml"), *x));
+    }
+    v
 }
 
 /// The package a file in `out/linux` belongs to: `<prog>` or `<prog>-rootfs.tar`.
