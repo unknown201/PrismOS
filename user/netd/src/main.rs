@@ -1042,6 +1042,16 @@ fn kick() {
     let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
 }
 
+/// The poll a receive asks for: the bytes it took opened the window, and the peer is told.
+/// Only a receive that took something asks (and only an accept that accepted): one that
+/// found nothing has nothing to send. Asking every time made a caller that looks again and
+/// again without waiting into a poll of the whole stack per look. webd did that while it
+/// waited for an upload's body (an empty accept on its listener each time round): netd's
+/// poll thread then held the second CPU while webd and the serving thread held the first.
+fn kick_after_read() {
+    kick();
+}
+
 // --- server ------------------------------------------------------------------------------------
 
 fn main(_arg: u64) {
@@ -1772,7 +1782,9 @@ fn serve(ep: CapSlot) -> ! {
                     let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
                     ((n, n == 0 && peer_finished(s)), n)
                 });
-                kick();
+                if got.is_some_and(|(n, _)| n > 0) {
+                    kick_after_read();
+                }
                 match got {
                     Some((n, finished)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).bytes(&scratch[..n]),
                     None => ipc::Message::new(1),
@@ -1814,7 +1826,9 @@ fn serve(ep: CapSlot) -> ! {
                             ((n == 0 && peer_finished(s), n, bits), n)
                         });
                         let _ = mem::unmap_from(0, va, pages);
-                        kick();
+                        if r.is_some_and(|(_, n, _)| n > 0) {
+                            kick_after_read();
+                        }
                         match r {
                             Some((finished, n, bits)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(n as u64),
                             None => ipc::Message::new(1),
@@ -2015,7 +2029,10 @@ fn serve(ep: CapSlot) -> ! {
                     Ok((ready as u64, rip as u64, rport as u64))
                 })();
                 drop(st);
-                kick();
+                // An accept that found nothing changed nothing (see `kick_after_read`).
+                if result.is_ok() {
+                    kick();
+                }
                 match result {
                     Ok((h, ip, port)) => ipc::Message::new(0).word(h).word(ip).word(port),
                     Err(e) => ipc::Message::new(e),
