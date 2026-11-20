@@ -1,7 +1,7 @@
 # From one guest to no hypervisor: PrismOS in place of Proxmox on the host
 
-Status: roadmap, revision 2, 2026-11-20 (the end state is bare metal: Josh's answer of
-that day, Section 1). Written against master ecfba60 and updated at 3902091,
+Status: roadmap, revision 3, 2026-11-20 (the end state is bare metal: Josh's answer of
+that day, Section 1; the host's hardware from his `lspci` and `lsblk`: Stage 6 and Section 6). Written against master ecfba60 and updated at 3902091,
 the Proxmox inventory of 2026-11-20 (35 guests on `host` 10.20.25.5 and `piper`
 10.20.25.4, read only) and the proposals it builds on: container workloads (11-05), cloud
 store shares (11-05), linuxd per program (11-14), forked memory (11-16), minimal base
@@ -198,35 +198,70 @@ other hardware, goes, or waits for `vmd`.
 
 2. **Drivers for the metal, tested in QEMU first.** PrismOS drives virtio block and net,
    COM1, a PS/2 keyboard, the UEFI framebuffer and the NVIDIA card. The host has none of
-   the virtio devices. Needed, each a user-space service beside `blkd` and `netd`:
+   the virtio devices. What it has (Josh's `lspci -nnk` and `lsblk`, 2026-11-20): an ASUS
+   Z390 board with an 8-core Coffee Lake CPU, no integrated graphics in the listing, and
 
-   | Device | Driver | QEMU stand-in for the quick test |
-   | --- | --- | --- |
-   | NVMe system disk | `nvmed` (admin queue and an I/O queue pair per CPU, MSI-X) behind blkd's partition interface | `-device nvme,drive=...` |
-   | SATA disks (the pool's 24 TB members) | AHCI: NCQ wanted, 48-bit LBA and disks over 2 TB required | q35's built-in `ich9-ahci` |
-   | Onboard Intel Ethernet | An e1000e-family driver in netd beside virtio-net (an earlier note names the host's NIC as an I219; to be confirmed from the machine) | `-device e1000e` |
-   | USB keyboard, and USB storage for install media | xHCI with the HID and mass-storage classes | `-device qemu-xhci -device usb-kbd -device usb-storage` |
-   | Power and reset | ACPI beyond table parsing: `_S5` shutdown, the reset register, the power button event | QEMU's ACPI; `system_powerdown` in the monitor |
-   | CPU microcode, firmware variables | Microcode load at boot, UEFI runtime variables for the boot entry | OVMF |
-   | Disk health | SMART and NVMe health in `blkd`, with a console and web alert | QEMU's NVMe reports health; AHCI SMART is limited there |
+   | Device on `host` | What it holds | Driver | State | QEMU stand-in |
+   | --- | --- | --- | --- | --- |
+   | Intel SATA controller in RAID mode [8086:2822], which Linux drives as plain AHCI | **Proxmox's own 447 GB SSD (`sda`)**, the two 23.6 TB disks (`sdc`, `sdd`), two 3.6 TB disks (`sdb`, `sde`) | AHCI in `blkd`: found by the RAID class (01:04) as well as the AHCI one (01:06), several ports and so several disks, 48-bit LBA, NCQ, disks over 2 TB, 4 KiB physical sectors | **Not started.** The largest gap: the machine boots from SATA today and almost all its data is on SATA | q35's built-in `ich9-ahci` |
+   | Samsung 970 EVO NVMe [144d:a808], 931 GB | Part of the `cloud-store` LVM group | NVMe in `blkd` | **Runs in QEMU** (branch `blkd-nvme`): boots from it, the service checks pass. Untried on the real drive | `-device nvme` |
+   | Intel I219-V Ethernet [8086:15bc], the only wired port | The LAN, with VLANs | An e1000e-family driver in netd beside virtio-net | Not started. See the note below: the hard part is not in QEMU | `-device e1000e` (an 82574L) |
+   | Intel xHCI [8086:a36d] | Keyboard, install media | xHCI with the HID and mass-storage classes | Not started | `-device qemu-xhci -device usb-kbd -device usb-storage` |
+   | RTX 2060 [10de:1f08] and its audio, USB and UCSI functions | Compute, and **the only display** | `gpud` (exists; it has driven this card through passthrough) | Runs as a guest. On the metal it also has to leave the console alive, see below | none |
+   | Power, reset | | ACPI beyond table parsing: `_S5` shutdown, the reset register, the power button | Not started | QEMU's ACPI; `system_powerdown` |
+   | Microcode, firmware variables | | Microcode load at boot, UEFI variables for the boot entry | Not started | OVMF |
+   | Disk health | | SMART and NVMe health in `blkd`, with a console and web alert | Not started | QEMU's NVMe reports health |
+   | Wi-Fi (CNVi), audio, the management engine, SMBus, SPI | | None: not needed. SMBus would give temperatures later | | |
 
-   The acceptance is a **bare-metal profile**: the existing checks (`cargo xtask test`,
-   `test_services.py`) on a QEMU machine with no virtio device at all (NVMe system disk,
-   AHCI data disks, e1000e, xHCI keyboard). It is quick, needs nobody, and can start now.
-   QEMU's devices are forgiving where real ones are not, so it proves the drivers exist,
-   not that they are finished.
+   Three things the listing changes:
+
+   - **AHCI comes before everything else in this stage.** I had assumed an NVMe system
+     disk. The system disk is a SATA SSD, the NVMe drive is in use as data, and four of
+     the five data disks are SATA. Until AHCI exists PrismOS on this machine sees one
+     drive, and it is one it must not write to.
+   - **The I219-V is not the card QEMU emulates.** `-device e1000e` is an 82574L: the same
+     family's descriptor rings, interrupts and registers, which is most of the driver's
+     code. The I219 is a MAC in the chipset with a separate PHY shared with the management
+     engine, and its bring-up (waking the PHY from low power, the link-speed workarounds
+     Linux's `ich8lan.c` carries) exists only on the real chip. This port also has a
+     history on this host: under sustained transmit it hung until offloads were turned off
+     (the "Detected Hardware Unit Hang" of Linux's e1000e, an earlier note of Josh's).
+     PrismOS's stack does no segmentation offload, which is the configuration that fixed
+     it, but the driver needs a transmit watchdog that resets the port, and this is the
+     device most likely to need several sessions on the machine itself. A second,
+     better-behaved network card (an Intel I210 or I225, or anything virtio-like does not
+     exist on metal) would be cheap insurance and is worth a thought.
+   - **The console and the GPU are the same device.** There is no integrated graphics in
+     the listing, so the firmware's framebuffer, which is PrismOS's console, is on the
+     RTX 2060. `gpud` resets the card to boot its own firmware and takes it for compute;
+     as a guest that cost nothing because the console was the hypervisor's. On the metal
+     the screen goes dark when `gpud` starts unless `gpud` keeps a display output alive
+     (a small mode-setting path it does not have) or the console moves to a serial port
+     (the board's COM header, if it has one populated) or the network (the web terminal,
+     which is no help when the network is what broke). This is a consumer board with no
+     remote management, so "a console when things go wrong" needs one of these before the
+     format.
+
+   The acceptance stays a **bare-metal profile** in QEMU: the existing checks
+   (`cargo xtask test`, `test_services.py`) on a machine with no virtio device at all
+   (AHCI system and data disks, an NVMe drive, e1000e, an xHCI keyboard), one device at a
+   time: `PRISM_TEST_DISK=nvme` exists. It is quick, needs nobody, and proves the drivers
+   exist, not that they are finished: QEMU's devices are forgiving where real ones are not.
 
 3. **The real machine, without touching it.** `cargo xtask media` already builds a live
    USB that runs from memory. Booted on `host` (which means the guests are down for that
    hour, so it is Josh's to schedule and do), it writes nothing and prints a hardware
    report: every PCI device and whether a driver bound, disks seen with sizes and health,
    link state, the GPU's ROM and firmware load, memory map, CPU count. Repeated until the
-   report is clean. A read-only `lspci -nnk` and `lsblk` from Proxmox today would tell us
-   in advance which drivers the table above is missing.
+   report is clean. The live system must refuse every write to a disk it did not format:
+   all five SATA disks and the NVMe drive hold live data.
 
 4. **Install beside, then instead.** Not a format on day one. With the cluster-join
    proposal built (node certificates, the data secret delivered after admission), PrismOS
-   is installed on a spare disk or partition of `host` and booted on the metal. It joins
+   is installed on a disk of its own in `host` and booted on the metal. There is no spare
+   one today: every disk in the listing is in use (unless `sdb` is free, which the listing
+   does not show), so this step needs a new disk, and the board's sixth SATA port or an
+   NVMe slot for it. It joins
    the cluster, whose other member for the move is a PrismOS node on `piper` or a second
    machine holding the workloads meanwhile (Proxmox on `host` is down while the metal runs
    PrismOS, so the last PrismOS VM cannot be the source directly), and the workloads move
@@ -278,16 +313,31 @@ on the card with budgets; that needs VM 136's hardware and therefore the GPU thr
 
 ## 6. Storage
 
-Facts from the inventory: the 47 TB pool holding skydrive and Frigate's recordings is
-striped with no redundancy, `/mnt/photos` is 89% full, and four stopped VMs point at a
-storage that no longer exists. Today the host serves the pool over Samba and virtiofs.
+What is on the machine (Josh's `lsblk`, 2026-11-20, with the inventory):
+
+| Disk | Size | Holds | Format |
+| --- | --- | --- | --- |
+| `sda` (SATA SSD) | 447 GB | Proxmox itself and the guests' disks, VM 136's and VM 150's among them | LVM (`pve`), thin-provisioned |
+| `sdc`, `sdd` (SATA) | 23.6 TB each | By their size the 47 TB pool: skydrive, Frigate's recordings. Striped, no redundancy | ZFS (to be confirmed with `zpool status`) |
+| `sde` (SATA) and the NVMe drive | 3.6 TB and 931 GB | One LVM group (`cloud-store`) across both: nvr 1 TB, photos 870 GB (89% full), backup 350 GB, faa 200 GB, a guest's disk | LVM thin, ext4 inside. A volume spans the two devices, so losing either loses it |
+| `sdb` (SATA) | 3.6 TB | Not shown by the listing (no mount, no LVM): a ZFS member, a spare, or unused | Unknown |
+| `zd0` | 1 TB | A ZFS volume inside the pool | |
+
+So the data is in three formats PrismOS reads none of: ZFS, LVM thin with ext4, and
+Proxmox's own LVM. Reading them in place would mean implementing ZFS and LVM-thin plus
+ext4, each a long project whose only use is this one migration; a wrong write through a
+new ZFS implementation onto a stripe with no redundancy loses everything. The plan
+therefore never has PrismOS touch these formats: **while Proxmox still runs, it is the
+reader.** The data is copied over the network (the SMB share that exists) or by Proxmox
+itself onto disks PrismOS has formatted, verified there, and only then are the old disks
+reused. That needs disks that are not in use, and today there are none.
 
 With Proxmox gone nobody serves ZFS. The options, judged against the format:
 
 | Option | What PrismOS must gain | After the format | Risk |
 | --- | --- | --- | --- |
 | A. Host keeps ZFS and Samba; PrismOS is an SMB client | Signing, named users, reconnect under load (most exists) | **Not available**: the transition only | None to the data |
-| B. PrismOS's own store on the disks, served over SMB to Windows | AHCI (Stage 6), a store sized for tens of terabytes with redundancy across disks within a node (CasFS replicates between nodes, not within one), an SMB2/3 server (`prism-smb` is a client codec), users mapped to PrismOS accounts | The end state | The data has to be copied onto disks PrismOS formats, and there is one copy today. It needs a second set of disks or a backup target first |
+| B. PrismOS's own store on the disks, served over SMB to Windows | AHCI (Stage 6), a store sized for tens of terabytes over several disks with redundancy within a node (CasFS replicates between nodes, not within one; it uses one data partition today), an SMB2/3 server (`prism-smb` is a client codec), users mapped to PrismOS accounts | The end state | The data has to be copied onto disks PrismOS formats, and there is one copy today. About 3 TB are in use on the pool by the cloud-store proposal's figure (to be confirmed), so the first copy may fit on far less than 47 TB of new disk |
 | C. The pool moves to a small NAS on its own hardware; PrismOS stays an SMB client | Nothing beyond A | Works, and keeps ZFS | Another machine to own; the goal is met for `host` but storage is not PrismOS's |
 | D. PrismOS reads and writes ZFS | A ZFS implementation | Would avoid the copy | Rejected in the cloud-store proposal; still right |
 
@@ -445,8 +495,12 @@ block work:
    Windows 11, kali, mail, tailscale, netboot, code, the NAS. Move, replace, retire, or
    wait for a hypervisor in PrismOS. Windows 11 with the GPU is the one without an easy
    answer.
-4. **A read-only hardware listing of `host`** (`lspci -nnk`, `lsblk`, the board's model):
-   harmless, and it turns Stage 6's driver table from a guess into a list.
+4. **Three more read-only facts about `host`**, now that `lspci` and `lsblk` are in
+   (Stage 6, Section 6): `zpool status` and `zfs list` (which disks the pool is on, what
+   `sdb` is, how much is really used), `lsblk -o NAME,SIZE,PHY-SEC,LOG-SEC,MODEL` (sector
+   sizes of the 23.6 TB disks), and whether the board has a serial (COM) header and a free
+   SATA port or M.2 slot. And one purchase to consider: a disk for PrismOS to install on,
+   since none is free.
 5. **The first real cutover** (blocker B1): which guest, when, and how long the old one is
    kept. Every cutover stops a guest and so needs Josh's go each time.
 6. **Host memory settings** (Section 7.1): the ARC limit, KSM off for the PrismOS VM.
