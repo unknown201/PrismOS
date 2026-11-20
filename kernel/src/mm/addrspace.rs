@@ -604,17 +604,6 @@ impl AddressSpace {
         }
     }
 
-    /// Take write access from every present entry in [start, end) (a clone of the
-    /// anonymous object mapped there). The caller shoots down the other CPUs.
-    pub fn write_protect(&mut self, start: u64, end: u64) {
-        self.walk_present(start, end, |va, e| {
-            if e.flags().contains(PageTableFlags::WRITABLE) {
-                e.set_flags(e.flags() - PageTableFlags::WRITABLE);
-                x86_64::instructions::tlb::flush(VirtAddr::new(va));
-            }
-        });
-    }
-
     /// Point the present entry for `va` at `phys` with `flags` (this CPU's TLB entry
     /// goes; other CPUs' are the caller's).
     fn repoint(&mut self, va: u64, phys: PhysAddr, flags: PageTableFlags) {

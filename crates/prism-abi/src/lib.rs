@@ -186,6 +186,11 @@ pub enum Syscall {
     /// (rdx = pages shared). Every mapping of `anon` loses write access to its present
     /// pages; a write by either side copies the page written (4 KiB).
     AnonClone = 91,
+    /// (anon, first page, frame, frame page, pages) -> pages attached: pages of a frame
+    /// object (a program image) go into `anon` as pages it shares with the image: mapped
+    /// read-only, a write copies 4 KiB. The range must hold no page; `anon` holds the
+    /// frame object from then on.
+    AnonAttach = 92,
 
     // IPC
     /// () -> Endpoint cap
@@ -282,6 +287,7 @@ impl Syscall {
             89 => AnonDecommit,
             90 => AnonCopy,
             91 => AnonClone,
+            92 => AnonAttach,
             40 => EpCreate,
             41 => Send,
             42 => Recv,

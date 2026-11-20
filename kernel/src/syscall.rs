@@ -343,6 +343,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 | crate::mm::anon::COPIES.load(core::sync::atomic::Ordering::Relaxed) << 32;
             ok(present)
         }
+        Syscall::AnonAttach => {
+            // (anon, first page, frame, frame page, pages)
+            let (obj, frame) = {
+                let caps = proc_.caps.lock();
+                (caps.anon(a as u32, Rights::WRITE)?.0, caps.frame(c as u32, Rights::MAP | Rights::READ)?.0)
+            };
+            ok(obj.attach(b, &frame, d, e)?)
+        }
         Syscall::AnonClone => {
             let (src, _) = proc_.caps.lock().anon(a as u32, Rights::READ)?;
             let (clone, shared) = crate::mm::anon::clone_object(&src)?;

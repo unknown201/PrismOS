@@ -166,6 +166,12 @@ pub fn anon_stats(anon: CapSlot) -> Result<AnonStats> {
     check(ret).map(|present| AnonStats { present, shared, proportional: prop, pages, fills: counters & 0xFFFF_FFFF, copies: counters >> 32 })
 }
 
+/// Put `count` pages of `frame` from its page `frame_page` into `anon` at page `first`,
+/// shared with the frame (a private file mapping): read-only, copied on write.
+pub fn anon_attach(anon: CapSlot, first: u64, frame: CapSlot, frame_page: u64, count: u64) -> Result<u64> {
+    check(syscall5(Syscall::AnonAttach, anon as u64, first, frame as u64, frame_page, count))
+}
+
 /// A fork's snapshot of `anon`: a new object sharing its pages copy-on-write (a write
 /// by either side copies the 4 KiB written). Returns (its capability, pages shared).
 pub fn anon_clone(anon: CapSlot) -> Result<(CapSlot, u64)> {

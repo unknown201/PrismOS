@@ -28,10 +28,13 @@ use super::frame;
 use super::paging::phys_to_virt;
 use super::radix::{MAX_PAGES, PageTree};
 use super::share::{ShareCounts, ShareError};
-use crate::obj::{MemoryPool, Process};
+use crate::obj::{FrameObj, MemoryPool, Process};
 
 /// A tree entry: the frame number with this bit set (0 is the empty entry).
 const PRESENT: u32 = 1 << 31;
+/// An entry whose frame belongs to a frame object (a program image, `AnonAttach`): the
+/// image holds it too, so it is never freed or refunded from here.
+const IMAGE: u32 = 1 << 30;
 
 static COUNTS: Once<ShareCounts> = Once::new();
 
@@ -55,7 +58,7 @@ pub fn counts() -> &'static ShareCounts {
 }
 
 fn entry_phys(e: u32) -> PhysAddr {
-    PhysAddr::new(((e & !PRESENT) as u64) << 12)
+    PhysAddr::new(((e & !(PRESENT | IMAGE)) as u64) << 12)
 }
 
 fn count_of(phys: PhysAddr) -> u16 {
@@ -75,6 +78,9 @@ struct Inner {
     tree: PageTree,
     regs: Vec<Reg>,
     next_reg: u64,
+    /// Frame objects whose pages were attached (`attach`): held as long as this object,
+    /// so their frames (and the share counts they hold) outlive every entry naming them.
+    images: Vec<Arc<FrameObj>>,
 }
 
 pub struct AnonMem {
@@ -136,7 +142,7 @@ impl AnonMem {
             id: crate::obj::peek_next_id(),
             pages,
             pool,
-            inner: crate::cpu::Lock::new(Inner { tree: PageTree::new(), regs: Vec::new(), next_reg: 1 }),
+            inner: crate::cpu::Lock::new(Inner { tree: PageTree::new(), regs: Vec::new(), next_reg: 1, images: Vec::new() }),
             cloning: AtomicU32::new(0),
         }))
     }
@@ -156,18 +162,64 @@ impl AnonMem {
     }
 
     /// (pages present, of them shared with another object, pages counted once over all
-    /// holders in 1/1024 page: a shared page adds 1024 / its count).
+    /// holders in 1/1024 page: a shared page adds 1024 / its count). Pages of attached
+    /// images are left out (their frames are the images', counted with them).
     pub fn stats(&self) -> (u64, u64, u64) {
         let inner = self.inner.lock();
-        let (mut shared, mut prop) = (0u64, 0u64);
+        let (mut present, mut shared, mut prop) = (0u64, 0u64, 0u64);
         inner.tree.for_each(|_, e| {
+            if e & IMAGE != 0 {
+                return;
+            }
+            present += 1;
             let c = count_of(entry_phys(e)).max(1) as u64;
             if c > 1 {
                 shared += 1;
             }
             prop += 1024 / c;
         });
-        (inner.tree.present(), shared, prop)
+        (present, shared, prop)
+    }
+
+    /// Place `count` pages of `frame` from its page `fpage` at [first, first + count)
+    /// (`AnonAttach`: a program image mapped private): shared with the image, so they are
+    /// mapped read-only and a write copies the 4 KiB written. The range must hold no page.
+    /// The object holds the frame object from now on; the frame's own hold is a share
+    /// count on each of its pages (`FrameObj::count_pages`), so an attached page is never
+    /// freed from here. Returns the pages attached.
+    pub fn attach(&self, first: u64, frame: &Arc<FrameObj>, fpage: u64, count: u64) -> Result<u64, Error> {
+        let end = first.checked_add(count).filter(|&e| e <= self.pages && count > 0).ok_or(Error::InvalidArgument)?;
+        if frame.device || fpage.checked_add(count).is_none_or(|e| e > frame.count as u64) {
+            return Err(Error::InvalidArgument);
+        }
+        let base = frame.phys.as_u64() >> 12;
+        if base + frame.count as u64 > IMAGE as u64 {
+            return Err(Error::InvalidArgument);
+        }
+        frame.count_pages();
+        let mut inner = self.inner.lock();
+        let mut busy = false;
+        inner.tree.for_each_in(first, end, |_, _| busy = true);
+        if busy {
+            return Err(Error::AlreadyMapped);
+        }
+        for i in 0..count {
+            let pfn = base + fpage + i;
+            match counts().inc(pfn as usize) {
+                Ok(_) => {
+                    inner.tree.set(first + i, pfn as u32 | PRESENT | IMAGE);
+                }
+                // A count that is full: this object gets a copy of its own instead.
+                Err(_) => {
+                    let (_, e) = self.new_frame(Some(PhysAddr::new(pfn << 12))).ok_or(Error::OutOfMemory)?;
+                    inner.tree.set(first + i, e);
+                }
+            }
+        }
+        if !inner.images.iter().any(|f| Arc::ptr_eq(f, frame)) {
+            inner.images.push(frame.clone());
+        }
+        Ok(count)
     }
 
     /// A zeroed frame (or a copy of `from`) charged to the pool, its count 1. None: no
@@ -181,7 +233,7 @@ impl AnonMem {
             return None;
         };
         let pfn = phys.as_u64() >> 12;
-        if pfn >= PRESENT as u64 {
+        if pfn >= IMAGE as u64 {
             // Beyond what an entry holds (8 TiB): never on any machine this runs on.
             frame::free_frames(phys, 1);
             self.pool.refund(1);
@@ -392,6 +444,7 @@ pub fn clone_object(src: &Arc<AnonMem>) -> Result<(Arc<AnonMem>, u64), Error> {
         let mut failed = false;
         {
             let mut di = dst.inner.lock();
+            di.images = inner.images.clone();
             let mut n = 0u64;
             inner.tree.for_each(|index, e| {
                 let phys = entry_phys(e);
