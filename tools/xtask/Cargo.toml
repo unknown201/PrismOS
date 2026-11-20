@@ -15,3 +15,5 @@ prism-install.workspace = true
 [dev-dependencies]
 # tests/frigate_manifest.rs includes procd's manifest.rs, which reads networks with it.
 prism-netcfg.workspace = true
+# tests/detect_pictures.rs includes detectd's pictures.rs, which reads its limits from prism-abi.
+prism-abi.workspace = true

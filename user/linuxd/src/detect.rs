@@ -203,9 +203,9 @@ pub fn syscall(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
                 access.fetch = Some(Fetch { frame, address, pages });
             }
             let f = access.fetch.as_ref().unwrap();
-            // The pictures are the program's owner's: detectd is told whose, by linuxd.
-            let owner = prism_abi::auth::principal_of(t.owner) as u64;
-            let reply = call(access.permit.0, ipc::Message::new(p::PICTURE_GET).word(owner).word(has).word(picture_len as u64).bytes(text).cap(f.frame))?;
+            // The pictures are the program's owner's: detectd knows whose from the badge
+            // procd put on this capability (nothing here can say otherwise).
+            let reply = call(access.permit.0, ipc::Message::new(p::PICTURE_GET).word(0).word(has).word(picture_len as u64).bytes(text).cap(f.frame))?;
             let (sequence, written, width, height) = (reply.word(0), reply.word(1), reply.word(2) as usize, reply.word(3) as usize);
             if sequence == 0 || sequence == has {
                 return Ok(0);

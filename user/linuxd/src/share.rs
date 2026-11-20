@@ -32,9 +32,12 @@ static CAPS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
 /// handles by it). No capability for an owner: every call fails.
 fn sharefs() -> CapSlot {
     let badge = crate::remote::owner();
-    if badge == 0 || crate::state::instance() {
+    if crate::state::instance() {
         return SHAREFS;
     }
+    // The system's own programs too get a badged capability (auth::SYSTEM_PROGRAM): the
+    // bare one is linuxd's, whose requests sharefsd trusts (badge 0).
+    let badge = prism_abi::auth::program_badge(badge);
     let mut caps = CAPS.lock();
     if let Some(&(_, c)) = caps.iter().find(|c| c.0 == badge) {
         return c;

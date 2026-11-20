@@ -306,6 +306,12 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let detect = if flags & proto::EXEC_GPU_DETECT != 0 {
         let index = 3 + rootfs_caps + usize::from(flags & proto::EXEC_NET != 0) + usize::from(flags & proto::EXEC_GPU_BUFFER != 0);
         let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized detection endpoint")?;
+        // procd sends it badged with the program's principal and without DERIVE: one that
+        // could mint other badges would let this linuxd (an instance is only as trusted as
+        // its program) be any owner at detectd. Refused.
+        if cap::identify(endpoint).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)) {
+            return Err(String::from("the detect capability carries DERIVE: refused"));
+        }
         Some(detect::Access::authorized(endpoint))
     } else {
         None
