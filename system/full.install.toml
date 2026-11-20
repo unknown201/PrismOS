@@ -1,0 +1,6 @@
+# Everything: the base and every package. The default for `cargo xtask build` until the
+# deploy thread builds VM 136 from frigate-vm136.install.toml (minimal-base proposal, M6);
+# it packs the ramdisk exactly as before install manifests existed. No configuration.
+[install]
+name = "full"
+packages = ["linux", "shares", "gpu", "detect", "recorder", "llm", "nginx", "busybox", "frigate", "linux-tools", "dev-probes"]

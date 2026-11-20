@@ -39,6 +39,24 @@ prism_rt::entry!(main);
 static AUTHD: Mutex<CapSlot> = Mutex::new(0);
 static BLOCK: Mutex<CapSlot> = Mutex::new(0);
 static LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// pkgd's endpoint and the host's install manifest, for [`host_install_thread`].
+static HOST_INSTALL: Mutex<Option<(CapSlot, Vec<u8>)>> = Mutex::new(None);
+/// sharefsd's endpoint: the host's share credentials go to it whenever it starts.
+static SHARE: Mutex<CapSlot> = Mutex::new(0);
+
+/// The services init wires but starts only when their package is installed (minimal-base
+/// proposal 2.1): in the store (`program:<name>`) or bundled in the ramdisk. Their endpoints
+/// exist either way, so procd's slots do not move; `svc start <name>` starts one later (pkgd,
+/// after installing it). Only these names: a package cannot bring a privileged service init
+/// does not know.
+const OPTIONAL: [&str; 4] = ["linuxd", "sharefsd", "gpud", "detectd"];
+
+/// An optional service not started (not installed), with the grants it would get.
+struct Pending {
+    name: String,
+    args: String,
+    grants: Vec<Grant>,
+}
 
 /// A capability to hand to a child: (slot in our table, slot in the child's table, rights).
 #[derive(Clone)]
@@ -60,6 +78,10 @@ struct Service {
 
 struct Supervisor {
     services: Vec<Service>,
+    /// Optional services waiting for their package.
+    pending: Vec<Pending>,
+    /// The boot ramdisk (mapped read-only for init's lifetime).
+    ramdisk: &'static [u8],
     framebuffer: FramebufferInfo,
     exit_ntf: CapSlot,
     /// casd's endpoint once it answered.
@@ -93,12 +115,14 @@ fn main(_arg: u64) {
 
     let rd_va = mem::map_frame(slots::RAMDISK, info.ramdisk_frames, Rights::READ).expect("map ramdisk");
     // SAFETY: the kernel mapped exactly ramdisk_frames pages for us, read-only.
-    let rd = unsafe { core::slice::from_raw_parts(rd_va as *const u8, info.ramdisk_len as usize) };
+    let rd: &'static [u8] = unsafe { core::slice::from_raw_parts(rd_va as *const u8, info.ramdisk_len as usize) };
     let archive = prism_tar::Archive::new(rd);
 
     let exit_ntf = ipc::notification_create().expect("exit notification");
     *SUP.lock() = Some(Supervisor {
         services: Vec::new(),
+        pending: Vec::new(),
+        ramdisk: rd,
         framebuffer: info.framebuffer,
         exit_ntf,
         store: None,
@@ -288,8 +312,17 @@ fn main(_arg: u64) {
         Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
         // Installs, updates and removals are for admins.
         Grant(auth_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+        // An install manifest's configuration ([[network]], [[policy]], [[start]]) is applied
+        // as the console (minimal-base proposal Section 3): procd and authd badged so.
+        Grant(cap::mint(0, procd_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("pkgd procd cap"), slots::ARG7, Rights::SEND | Rights::GRANT),
+        Grant(cap::mint(0, auth_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("pkgd auth cap"), slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
     ]);
-    start_service(&archive, "gpud", "", &[
+    // The host's install manifest (fw_cfg `opt/prism/install`), or word that there is none:
+    // pkgd waits for it before applying one. Sent from a thread: pkgd answers once it has
+    // seeded its store, and the boot goes on meanwhile.
+    *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
+    thread::spawn(host_install_thread, 0).expect("host install thread");
+    start_optional(&archive, "gpud", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
@@ -299,7 +332,7 @@ fn main(_arg: u64) {
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).
-    start_service(&archive, "detectd", "", &[
+    start_optional(&archive, "detectd", "", &[
         pool.clone(),
         Grant(detect_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
         Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
@@ -315,22 +348,13 @@ fn main(_arg: u64) {
         _ => option_env!("PRISM_SHARES_LEGACY") != Some("0"),
     };
     let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
-    start_service(&archive, "sharefsd", shares_legacy.trim(), &[
+    *SHARE.lock() = share_ep;
+    start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
-    // Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one
-    // `server/share user password` per line: manifests then mount `share://server/share`
-    // without a password in them. sharefsd takes them once; nothing else can read them back.
-    if let Some(text) = fw_cfg_file("opt/prism/share-credentials").filter(|t| !t.trim_ascii().is_empty()) {
-        let lines = text.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()).count();
-        match ipc::Message::new(prism_abi::share::CREDENTIALS).bytes(text.trim_ascii_end()).call(share_ep) {
-            Ok(r) if r.label() == 0 => dprintln!("init: share credentials from the host ({lines} entries)"),
-            _ => dprintln!("init: sharefsd refused the share credentials"),
-        }
-    }
-    start_service(&archive, "linuxd", "", &[
+    start_optional(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
@@ -385,23 +409,65 @@ fn main(_arg: u64) {
     serve(svc_ep);
 }
 
-/// Load a core service (the store's installed version once the store is up, else the
-/// ramdisk's) and record it for supervision.
-fn start_service(archive: &prism_tar::Archive, name: &str, args: &str, grants: &[Grant]) {
+/// A service's binary: the store's installed version once the store is up, else the
+/// ramdisk's.
+fn service_bytes(archive: &prism_tar::Archive, name: &str) -> Option<(Vec<u8>, &'static str)> {
     let rd = archive.find(name).map(|e| e.data);
     let store = SUP.lock().as_ref().unwrap().store;
-    let (bytes, from) = match store {
+    match store {
         Some(ep) => prism_store::Store(ep).prefer(&alloc::format!("program:{name}"), rd),
         None => rd.map(|d| (d.to_vec(), "ramdisk")),
     }
-    .unwrap_or_else(|| panic!("init: {name} neither in the store nor in the ramdisk"));
+}
+
+/// Load a core service and record it for supervision. A core service missing from both
+/// the store and the ramdisk is a broken image: init stops there.
+fn start_service(archive: &prism_tar::Archive, name: &str, args: &str, grants: &[Grant]) {
+    let (bytes, from) = service_bytes(archive, name).unwrap_or_else(|| panic!("init: {name} neither in the store nor in the ramdisk"));
+    launch_service(name, args, grants, bytes, from).unwrap_or_else(|e| panic!("init: {e}"));
+}
+
+/// Start an optional service ([`OPTIONAL`]) if its package is installed; else keep it
+/// pending for `svc start`.
+fn start_optional(archive: &prism_tar::Archive, name: &str, args: &str, grants: &[Grant]) {
+    debug_assert!(OPTIONAL.contains(&name));
+    let started = match service_bytes(archive, name) {
+        Some((bytes, from)) => launch_service(name, args, grants, bytes, from),
+        None => Err(alloc::format!("{name}: not installed")),
+    };
+    if let Err(e) = started {
+        dprintln!("init: {e} (optional; `svc start {name}` once its package is installed)");
+        SUP.lock().as_mut().unwrap().pending.push(Pending { name: String::from(name), args: String::from(args), grants: grants.to_vec() });
+    }
+}
+
+/// `svc start <name>`: an optional service whose package was installed after boot.
+fn start_pending(name: &str) -> Result<String, String> {
+    if !OPTIONAL.contains(&name) {
+        return Err(alloc::format!("{name}: not an optional service (those are {})", OPTIONAL.join(", ")));
+    }
+    let (args, grants, ramdisk) = {
+        let g = SUP.lock();
+        let s = g.as_ref().unwrap();
+        if s.services.iter().any(|x| x.name == name) {
+            return Ok(alloc::format!("{name} is already running"));
+        }
+        let p = s.pending.iter().find(|p| p.name == name).ok_or_else(|| alloc::format!("{name}: not pending"))?;
+        (p.args.clone(), p.grants.clone(), s.ramdisk)
+    };
+    let (bytes, from) = service_bytes(&prism_tar::Archive::new(ramdisk), name).ok_or_else(|| alloc::format!("{name}: not installed (pkg install it first)"))?;
+    launch_service(name, &args, &grants, bytes, from)?;
+    SUP.lock().as_mut().unwrap().pending.retain(|p| p.name != name);
+    Ok(alloc::format!("{name} started from the {from}"))
+}
+
+fn launch_service(name: &str, args: &str, grants: &[Grant], bytes: Vec<u8>, from: &str) -> Result<(), String> {
     let fb = SUP.lock().as_ref().unwrap().framebuffer;
-    let process = spawn(&bytes, name, args, &fb, grants).unwrap_or_else(|e| panic!("init: {name}: {e}"));
+    let process = spawn(&bytes, name, args, &fb, grants).map_err(|e| alloc::format!("{name}: {e}"))?;
     let exit_ntf = SUP.lock().as_ref().unwrap().exit_ntf;
     let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
     dprintln!("init: {name} started from the {from} (process cap {process})");
-    let mut g = SUP.lock();
-    g.as_mut().unwrap().services.push(Service {
+    SUP.lock().as_mut().unwrap().services.push(Service {
         name: String::from(name),
         args: String::from(args),
         process,
@@ -412,6 +478,56 @@ fn start_service(archive: &prism_tar::Archive, name: &str, args: &str, grants: &
         generation: 1,
         state: "running",
     });
+    if name == "sharefsd" {
+        send_share_credentials(*SHARE.lock());
+    }
+    Ok(())
+}
+
+/// Hands pkgd the host's install manifest (`pkg::HOST_INSTALL`), in a frame: it may be
+/// larger than one message.
+extern "C" fn host_install_thread(_: u64) -> ! {
+    if let Some((pkgd, text)) = HOST_INSTALL.lock().take() {
+        let mut frame = None;
+        if !text.is_empty() {
+            let pages = (text.len() as u64).div_ceil(4096);
+            match mem::alloc_mapped(pages) {
+                Ok((f, va)) => {
+                    // SAFETY: pages writable pages mapped at va.
+                    unsafe { core::ptr::copy_nonoverlapping(text.as_ptr(), va as *mut u8, text.len()) };
+                    let _ = mem::unmap_from(0, va, pages);
+                    frame = Some(f);
+                }
+                Err(e) => dprintln!("init: install manifest from the host not passed on: {e:?}"),
+            }
+            if frame.is_some() {
+                dprintln!("init: install manifest from the host ({} bytes)", text.len());
+            }
+        }
+        // Built last: the IPC buffer is this thread's, and nothing may run between.
+        let m = match frame {
+            Some(f) => ipc::Message::new(prism_abi::pkg::HOST_INSTALL).word(text.len() as u64).cap(f),
+            None => ipc::Message::new(prism_abi::pkg::HOST_INSTALL).word(0),
+        };
+        let _ = m.call(pkgd);
+        if let Some(f) = frame {
+            let _ = cap::delete(f);
+        }
+    }
+    prism_rt::sys::thread_exit()
+}
+
+/// Share credentials from the host (QEMU `-fw_cfg name=opt/prism/share-credentials`), one
+/// `server/share user password` per line: manifests then mount `share://server/share`
+/// without a password in them. sharefsd takes them once; nothing else can read them back.
+fn send_share_credentials(share_ep: CapSlot) {
+    if let Some(text) = fw_cfg_file("opt/prism/share-credentials").filter(|t| !t.trim_ascii().is_empty()) {
+        let lines = text.split(|&b| b == b'\n').filter(|l| !l.trim_ascii().is_empty()).count();
+        match ipc::Message::new(prism_abi::share::CREDENTIALS).bytes(text.trim_ascii_end()).call(share_ep) {
+            Ok(r) if r.label() == 0 => dprintln!("init: share credentials from the host ({lines} entries)"),
+            _ => dprintln!("init: sharefsd refused the share credentials"),
+        }
+    }
 }
 
 /// Replace a running service with `bytes`. The old binary is kept for rollback until the
@@ -521,18 +637,32 @@ fn serve(ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let caller = msg.badge();
+        // The request's label and START's name are read before anything else: asking authd
+        // below reuses this thread's IPC buffer, which holds the request.
+        let label = msg.label();
+        let start_name = if label == svc::START {
+            let n = msg.bytes_at(0, &mut scratch);
+            String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim())
+        } else {
+            String::new()
+        };
         let sealing = msg.label() == svc::SEAL && caller == svc::AUTHD_BADGE;
         let setup = msg.label() == svc::SETUP && caller == svc::SETUP_BADGE;
         if msg.label() != svc::LIST && caller != 0 && !sealing && !setup {
             // Only the services restart services (pkgd's updates); a person reboots a node
             // only as an admin.
-            let ok = msg.label() == svc::REBOOT && prism_rt::auth::require(*AUTHD.lock(), caller, "admin", "svc reboot").is_ok();
+            let ok = match label {
+                // The console's, not an admin's (minimal-base proposal Section 4).
+                svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc reboot").is_ok(),
+                svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
+                _ => false,
+            };
             if !ok {
-                msg = ipc::Message::new(1).bytes(b"not allowed: an admin's request").reply_recv(ep).expect("reply_recv");
+                msg = ipc::Message::new(1).bytes(b"not allowed: system config can only be changed at the console").reply_recv(ep).expect("reply_recv");
                 continue;
             }
         }
-        let reply = match msg.label() {
+        let reply = match label {
             svc::SETUP if setup => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let command = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim();
@@ -574,6 +704,12 @@ fn serve(ep: CapSlot) -> ! {
                         }
                     }
                     None => ipc::Message::new(1).bytes(b"no binary"),
+                }
+            }
+            svc::START => {
+                match start_pending(&start_name) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             svc::LIST => {

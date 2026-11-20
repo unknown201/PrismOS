@@ -12,6 +12,7 @@ extern crate alloc;
 pub mod gpu_buffer_test;
 
 pub mod detect;
+pub mod files;
 pub mod llm;
 
 use alloc::string::String;
@@ -300,19 +301,26 @@ fn pkg_update_all(con: &Console) {
 }
 
 pub fn svc_cmd(con: &Console, rest: &str) {
-    let (op, _arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let (op, arg) = rest.split_once(' ').unwrap_or((rest, ""));
+    let arg = arg.trim();
     let label = match op {
         "list" | "" => prism_abi::svc::LIST,
         "reboot" => prism_abi::svc::REBOOT,
+        // An optional service (linuxd, sharefsd, gpud, detectd) whose package is installed.
+        "start" if !arg.is_empty() => prism_abi::svc::START,
         _ => {
-            cprint!(con, "usage: svc list | reboot\r\n");
+            cprint!(con, "usage: svc list | reboot | start <linuxd|sharefsd|gpud|detectd>\r\n");
             return;
         }
     };
     if label == prism_abi::svc::REBOOT {
         con.write("rebooting this node...\r\n");
     }
-    match ipc::Message::new(label).call(slots::ARG5) {
+    let mut m = ipc::Message::new(label);
+    if label == prism_abi::svc::START {
+        m = m.bytes(arg.as_bytes());
+    }
+    match m.call(slots::ARG5) {
         Ok(r) => {
             let mut b = [0u8; 936];
             let n = r.bytes_at(0, &mut b);
@@ -351,8 +359,26 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         }
         return;
     }
+    if matches!(op, "list" | "") {
+        // The package groups (what this node has of each), then the repository's packages.
+        if let Ok(r) = ipc::Message::new(pkg::GROUPS).call(PKGD) {
+            let mut b = [0u8; 936];
+            let n = r.bytes_at(0, &mut b);
+            let mut o = Out(con, String::new());
+            let _ = write!(o, "{:<12} {:<14} NEEDS\r\n", "GROUP", "STATE");
+            for line in core::str::from_utf8(&b[..n]).unwrap_or("").lines() {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() == 3 {
+                    let state = if f[1] == "missing" { "not installed" } else { f[1] };
+                    let _ = write!(o, "{:<12} {:<14} {}\r\n", f[0], state, f[2]);
+                }
+            }
+            let _ = write!(o, "(`pkg install <group>`: from the boot media when bundled, else the repository)\r\n");
+        }
+    }
     let (label, payload): (u64, &str) = match op {
         "list" | "" => (pkg::LIST, ""),
+        "apply" => (pkg::APPLY, arg.trim()),
         "install" => (pkg::INSTALL, arg.trim()),
         "update" => (pkg::UPDATE, ""),
         "remove" => (pkg::REMOVE, arg.trim()),
@@ -360,7 +386,7 @@ pub fn pkg_cmd(con: &Console, rest: &str) {
         "repo" => (pkg::SET_REPO, arg.trim()),
         "info" => (pkg::INFO, ""),
         _ => {
-            cprint!(con, "usage: pkg list | install <name> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
+            cprint!(con, "usage: pkg list | install <name|group> | apply <store path> | update | remove <name> | rollback <name> | repo <ip[:port]> | info\r\n");
             return;
         }
     };

@@ -183,8 +183,6 @@ enum Pending {
     Action(&'static str, Vec<Pane>),
     Whoami,
     Usage,
-    /// An account change whose answer (an invite) is shown in the Accounts pane.
-    Invite,
 }
 
 struct App {
@@ -358,13 +356,6 @@ impl App {
                 }
             }
             (Pending::Usage, _) => {}
-            (Pending::Invite, k) => {
-                self.notice = if k == "ok" { payload.to_string() } else { format!("failed: {payload}") };
-                self.status = String::from(if k == "ok" { "done: pass the invite on (it works once, for a day)" } else { "the account change failed" });
-                self.render_header();
-                self.refresh(Pane::Accounts);
-                self.render_view();
-            }
             (Pending::Whoami, _) => {
                 let (node, user) = payload.split_once('\t').unwrap_or((payload, ""));
                 self.node = node.to_string();
@@ -460,11 +451,6 @@ impl App {
                 let op = if kind == "tagon" { "tag" } else { "untag" };
                 self.request(op, &format!("{a}\t{b}"), Pending::Action("share", vec![Pane::Files, Pane::Store]));
             }
-            "pkg" => {
-                self.request("pkg", &format!("{a}\t{b}"), Pending::Action("package", vec![Pane::Packages, Pane::Store]));
-                self.status = format!("package {a} {b}: working");
-                self.render_header();
-            }
             "run" => {
                 let line = if b.is_empty() { a.to_string() } else { format!("{a} @{b}") };
                 self.pane = Pane::Terminal;
@@ -496,12 +482,6 @@ impl App {
                     "enroll" => passkey(&format!("enroll\t{}", self.invite.trim())),
                     _ => passkey("add\t"),
                 }
-            }
-            "invite" => {
-                self.request("invite", a, Pending::Invite);
-            }
-            "userdel" => {
-                self.request("userdel", a, Pending::Invite);
             }
             _ => {}
         }
@@ -538,9 +518,6 @@ impl App {
                 self.status = String::from("enrolling your passkey: follow your browser");
                 self.render_header();
                 passkey(&format!("enroll\t{}", self.invite));
-            }
-            "useradd" => {
-                self.request("useradd", value.trim(), Pending::Invite);
             }
             "query" => {
                 self.query = value.trim().to_string();
@@ -686,14 +663,18 @@ impl App {
             p => {
                 let t = &self.tables[&p];
                 let _ = write!(h, "<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", p.title(), esc(&t.filter));
-                if p == Pane::Accounts {
-                    h.push_str("<input data-in=\"useradd\" data-clear placeholder=\"add a person ⏎\">");
-                }
                 if p == Pane::Store {
                     let _ = write!(h, "<input data-in=\"query\" placeholder=\"tags: model -tmp, program:* installed ⏎\" value=\"{}\">", esc(&self.query));
                     h.push_str("<button data-ev=\"upload:store:file\">Upload object…</button><button data-ev=\"upload:store:model,gguf\">Upload model…</button>");
                 }
                 let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div>", p.key());
+                // The system's configuration changes at the machine's console only.
+                if p == Pane::Accounts {
+                    h.push_str("<p class=\"note\">Accounts are changed at the machine's console: <code>user add|invite|del</code>.</p>");
+                }
+                if p == Pane::Packages {
+                    h.push_str("<p class=\"note\">Packages are installed at the machine's console: <code>pkg install|remove</code>.</p>");
+                }
                 if p == Pane::Accounts && !self.notice.is_empty() {
                     let _ = write!(h, "<pre class=\"file\">{}</pre>", esc(&self.notice));
                 }
@@ -795,17 +776,6 @@ impl App {
                         }
                         Pane::Packages => {
                             let name = esc(&r[0]);
-                            let installed = r.get(4).map(String::as_str) == Some("1");
-                            let update = r.get(5).map(String::as_str) == Some("1");
-                            if !installed {
-                                let _ = write!(h, "<button data-ev=\"pkg:install:{name}\">Install</button>");
-                            }
-                            if installed && update {
-                                let _ = write!(h, "<button data-ev=\"pkg:install:{name}\">Update</button>");
-                            }
-                            if installed {
-                                let _ = write!(h, "<button data-ev=\"pkg:remove:{name}\">Remove</button>");
-                            }
                             if r.get(2).map(String::as_str) == Some("program") || r.get(2).map(String::as_str) == Some("linux") {
                                 let _ = write!(h, "<button data-ev=\"run:{name}\">Run</button>");
                             }
@@ -814,13 +784,6 @@ impl App {
                             let _ = write!(h, "<button data-ev=\"run:nodes:{}\">nodes here</button>", esc(&r[0]));
                         }
                         Pane::Accounts => {
-                            let name = esc(r.get(2).map(String::as_str).unwrap_or(""));
-                            if r.get(1).map(String::as_str) == Some("person") {
-                                let _ = write!(h, "<button data-ev=\"invite:{name}\">New invite</button>");
-                            }
-                            if !matches!(r.get(2).map(String::as_str), Some("admin") | Some("admins")) {
-                                let _ = write!(h, "<button data-ev=\"userdel:{name}\">Remove</button>");
-                            }
                         }
                         Pane::Store => {
                             let id = r[0].as_str();

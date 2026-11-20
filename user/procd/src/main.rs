@@ -450,8 +450,55 @@ fn console_cap(console_ref: &str, my_node: &str) -> Option<(CapSlot, bool)> {
     r.caps().first().map(|&c| (c, true))
 }
 
+/// The optional services init starts only when their package is installed (minimal-base
+/// proposal 2.1): (service a manifest names, init's service, what it is, the package).
+const OPTIONAL_LAYERS: [(&str, &str, &str, &str); 5] = [
+    ("linux", "linuxd", "the Linux layer", "linux"),
+    ("gpu", "gpud", "the GPU service", "gpu"),
+    ("gpu-buffer", "gpud", "the GPU service", "gpu"),
+    ("gpu-detect", "detectd", "the detector service", "detect"),
+    ("share", "sharefsd", "network shares", "shares"),
+];
+
+/// The services init runs on this node (`svc list`), or None if init did not answer.
+fn running_services() -> Option<Vec<String>> {
+    let r = ipc::Message::new(prism_abi::svc::LIST).call(slots::ARG5).ok()?;
+    let mut b = [0u8; 936];
+    let n = r.bytes_at(0, &mut b);
+    let list = core::str::from_utf8(&b[..n]).unwrap_or("");
+    Some(list.lines().filter_map(|l| l.split_whitespace().next()).map(String::from).collect())
+}
+
+/// Whether one of init's services runs here. An optional one that does not has an endpoint
+/// nothing receives on: never call it then.
+fn service_running(name: &str) -> bool {
+    running_services().is_some_and(|l| l.iter().any(|r| r == name))
+}
+
+/// Why a program cannot run here: a service it needs is not running on this node, because
+/// its package is not installed. Asked of init (`svc list`) each time, so a service started
+/// later (`svc start`) counts at once. Without this, the program would call an endpoint
+/// nothing serves and block for good.
+fn missing_layer(binary: &str, services: &[String]) -> Option<String> {
+    let needs = |svc: &str| {
+        services.iter().any(|s| s == svc) || (svc == "share" && services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")))
+    };
+    let wanted: Vec<&(&str, &str, &str, &str)> = OPTIONAL_LAYERS.iter().filter(|l| needs(l.0)).collect();
+    if wanted.is_empty() {
+        return None;
+    }
+    let running = running_services()?;
+    wanted
+        .into_iter()
+        .find(|l| !running.iter().any(|r| r == l.1))
+        .map(|l| alloc::format!("{binary} needs {}, which is not installed on this node: pkg install {}", l.2, l.3))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool, console: Option<CapSlot>) -> Result<u64, String> {
+    if let Some(why) = missing_layer(binary, services) {
+        return Err(why);
+    }
     if services.iter().any(|s| s == "gpu-buffer") && !services.iter().any(|s| s == "linux") {
         return Err(String::from("gpu-buffer currently requires a Linux workload"));
     }
@@ -637,6 +684,9 @@ struct LinuxTask {
 
 /// Every Linux process on this node (programs and their forked children).
 fn linux_tasks() -> Vec<LinuxTask> {
+    if !service_running("linuxd") {
+        return Vec::new();
+    }
     linux_tasks_of(LINUXD)
 }
 
@@ -961,12 +1011,26 @@ fn spawn_remote(node: &str, binary: &str, args: &str, console_ref: &str, label: 
     }
 }
 
+/// A program that is neither installed nor in the ramdisk: if it belongs to a package
+/// (prism-install's table), what to install for it.
+fn not_installed(program: &str) -> String {
+    use prism_install::packages;
+    match packages::of_linux(program).or_else(|| packages::of_program(program)).or_else(|| packages::of_manifest(program)) {
+        Some(p) if p.name != "base" => {
+            let needs: Vec<&str> = p.deps.iter().copied().filter(|d| *d == "linux").collect();
+            let layer = if needs.is_empty() || p.name == "linux" { String::new() } else { String::from(" (it needs the Linux layer)") };
+            alloc::format!("{program} is in the {} package, not installed on this node{layer}: pkg install {}", p.name, p.name)
+        }
+        _ => alloc::format!("{program}: not installed and not in the ramdisk"),
+    }
+}
+
 fn load_manifest(program: &str, args: &str) -> Result<Manifest, String> {
     match file_bytes(&alloc::format!("{program}.manifest.toml")) {
         Some((data, _)) => Manifest::parse(program, core::str::from_utf8(&data).map_err(|_| "manifest is not UTF-8")?),
         None => {
             if file_bytes(program).is_none() {
-                return Err(alloc::format!("{program}: not installed and not in the ramdisk"));
+                return Err(not_installed(program));
             }
             Ok(Manifest::single(program, args))
         }
@@ -1459,12 +1523,12 @@ fn serve(ep: CapSlot) -> ! {
                 // matter, like the workload.
                 let pinned = manifest.as_ref().filter(|m| m.singleton && !hint.is_empty());
                 let r = if let Some(m) = pinned {
-                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}"))
+                    prism_rt::auth::require(AUTHD, badge, "configure", &alloc::format!("workload {program}"))
                         .map_err(|e| alloc::format!("not allowed: {e}"))
                         .and_then(|_| workload_badge(m))
                         .and_then(|principal| run(&program, &args, &console_ref, &hint, console, false, &[], principal))
                 } else if singleton {
-                    prism_rt::auth::require(AUTHD, badge, "admin", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
+                    prism_rt::auth::require(AUTHD, badge, "configure", &alloc::format!("workload {program}")).map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| {
                         workload::set_desired(&program, &program, &args, true).map(|_| {
                             reconcile_soon();
                             (0, alloc::format!("{program} runs as a workload: the machine keeps one instance running where it fits (`ps`)"))
@@ -1492,7 +1556,9 @@ fn serve(ep: CapSlot) -> ! {
             procd::STOP => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
-                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("stop {name}"));
+                // Workloads are the machine's configuration: the console's (minimal-base
+                // proposal Section 4).
+                let allowed = prism_rt::auth::require(AUTHD, caller, "configure", &alloc::format!("stop {name}"));
                 let r = match workload::rows().into_iter().find(|r| r.name == name) {
                     _ if allowed.is_err() => Err(alloc::format!("not allowed: {}", allowed.unwrap_err())),
                     Some(r) => workload::set_desired(&r.name, &r.program, &r.args, false).map(|_| {
@@ -1517,7 +1583,10 @@ fn serve(ep: CapSlot) -> ! {
                 let n = msg.bytes_at(0, &mut scratch);
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
-                let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
+                // Placing a workload is configuration (the console's); moving a process
+                // (`node:pid`) is an admin's runtime work.
+                let verb = if target.contains(':') { "admin" } else { "configure" };
+                let allowed = prism_rt::auth::require(AUTHD, caller, verb, &alloc::format!("move {target}"));
                 match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
@@ -1839,6 +1908,9 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         };
         let imported = (|| {
             if is_linux {
+                if instance.is_none() && !service_running("linuxd") {
+                    return Err(String::from("the Linux layer is not installed on this node: pkg install linux"));
+                }
                 let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };

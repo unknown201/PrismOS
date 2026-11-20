@@ -27,8 +27,8 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   top             node load and processes by CPU time\r\n\
   explain <prog> [@node]  dry-run placement\r\n\
   feature add|del <tag>  advertise a node feature (e.g. gpu)\r\n\
-  pkg list|install <n>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
-  svc list|reboot  supervised services; reboot this node\r\n\
+  pkg list|install <n|group>|apply <file>|update [@all]|remove <n>|rollback <n>|repo <ip>|info|kernel  packages\r\n\
+  svc list|reboot|start <service>  supervised services; reboot; start linuxd, sharefsd, gpud or detectd\r\n\
   route list|add|remove  gateway routes (admin only)\r\n\
   web  where the web interface is; people log in there with passkeys\r\n\
   cluster [setup|name <name>|local|slots|unslot <n>]  name, certificate, setup code, passkey key slots\r\n\
@@ -37,6 +37,12 @@ const HELP_TEXT: &str = "commands (each one is a package and runs as its own pro
   store cat readme  the welcome note (a store target may be tags naming one node)\r\n\
   store ls|find|stat|cat|tail|put|tag|attr|alias|mv|rm|history|verify|info  the machine's store: nodes, tags, aliases\r\n\
   store share <file> public|everyone|<name>  share a file; `store ls ~` lists your home\r\n\
+files in the store (whole paths: /etc/x, ~/notes; or tags naming one node):\r\n\
+  ls [path]  cat <f>  rm <f>  mkdir [-p] <p>  mv <a> <b>  cp <a> <b>  touch <f>  stat <f>\r\n\
+  find [tags]     nodes by tags (key:*, -tag)\r\n\
+  head|tail [-n N] <f>   wc [-l|-w|-c] <f>   hexdump [-s off] [-n len] <f>\r\n\
+  grep [-i -n -v -c -l -F -r] <pattern> <f|folder>  pattern: text, or . * ^ $\r\n\
+  du [-s] [path]  df  date  sleep <s>\r\n\
   gpu [info]|rd <off>|wr <off> <val>|bios|fw|boot|chan|run  the node's GPU (gpud); boot GSP-RM, chan = compute channel, run = kernels\r\n\
   gpu render rt|tri [<w> <h> [<param>]] [<name>]  ray trace or rasterise on the GPU into /www/<name>.bmp (nginx: /data/<name>.bmp)\r\n\
   llm test|fetch <url>   a language model on the GPU (gpud client protocol; model streamed into VRAM)\r\n\

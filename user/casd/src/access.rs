@@ -230,7 +230,9 @@ impl Access {
 
     pub fn can_write(&self, c: Caller, owner: u32, tags: &[String]) -> bool {
         match c.class {
-            Class::Machine | Class::Admin => true,
+            Class::Machine => true,
+            // Everything but the system's configuration (system files, machine tags).
+            Class::Admin => !s::system_file(tags) && !tags.iter().any(|t| s::machine_tag(t)),
             Class::Guest => false,
             Class::Person => {
                 if owner == c.principal {
@@ -256,7 +258,9 @@ impl Access {
 
     /// May the caller add or remove this tag (on a node it may share)?
     pub fn may_tag(&self, c: Caller, tag: &str) -> bool {
-        if c.full() { return true; }
+        if c.class == Class::Machine { return true; }
+        // Machine tags mark the system's configuration: the console's, not an admin's.
+        if c.class == Class::Admin { return !s::machine_tag(tag); }
         if c.class != Class::Person { return false; }
         if !s::machine_tag(tag) { return true; }
         self.people.iter().any(|p| {

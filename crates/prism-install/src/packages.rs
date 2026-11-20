@@ -1,0 +1,227 @@
+//! The package groups (minimal-base proposal, Section 2): the one table of what the base
+//! holds, what each optional package adds to the boot media and what it needs. xtask packs
+//! the ramdisk from it; pkgd installs from it.
+//!
+//! Every ramdisk program, user manifest and `linux/*` program belongs to exactly one entry
+//! (xtask's tests check that the tree and this table agree), so a new program must be placed
+//! here before it ships.
+
+use alloc::format;
+use alloc::string::String;
+use alloc::vec::Vec;
+
+#[derive(Debug)]
+pub struct Package {
+    pub name: &'static str,
+    /// Packages this one needs (installed with it).
+    pub deps: &'static [&'static str],
+    /// Native programs (ramdisk binaries, with their `user/manifests/<name>.manifest.toml`).
+    pub programs: &'static [&'static str],
+    /// Manifests in `user/manifests` that are not a program of their own.
+    pub manifests: &'static [&'static str],
+    /// `linux/<name>` programs: binary, `<name>-rootfs.tar` and `<name>.manifest.toml`.
+    pub linux: &'static [&'static str],
+    /// `linux/<name>` programs that only the repository has (`optional = true` in their
+    /// manifest, never on boot media): installed with the package when the repository
+    /// offers them, not required.
+    pub repo: &'static [&'static str],
+    /// `linux/<name>` folders that are libraries other programs link (no manifest of their
+    /// own): placed here, never required.
+    pub libs: &'static [&'static str],
+    /// Ramdisk folders this package owns (`fw/`, `cuda/`).
+    pub dirs: &'static [&'static str],
+    /// Files assembled outside `cargo xtask build` and added by `probe-boot` (the Frigate
+    /// runtime's Python, packed as `frigate-check`).
+    pub runtime: &'static [&'static str],
+}
+
+const fn pkg(name: &'static str, deps: &'static [&'static str]) -> Package {
+    Package { name, deps, programs: &[], manifests: &[], linux: &[], repo: &[], libs: &[], dirs: &[], runtime: &[] }
+}
+
+/// What every node has: boot, set up or join a cluster, manage the machine. Besides these
+/// it always carries `build.txt`, `pkg.conf`, `doc/`, `etc/` (web certificate, install
+/// manifest), `ui/` and `install/`.
+pub const BASE: Package = Package {
+    programs: &[
+        // Boot services (init starts them).
+        "init", "console", "shell", "netd", "fabricd", "procd", "pkgd", "blkd", "casd", "authd",
+        // The admin interface (autostart workloads).
+        "webd", "gate",
+        // Commands.
+        "route", "store", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps",
+        "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "svc", "web", "user", "policy", "cluster",
+        // Utilities over the store (minimal-base proposal Section 5).
+        "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep",
+    ],
+    ..pkg("base", &[])
+};
+
+pub const PACKAGES: &[Package] = &[
+    Package { programs: &["linuxd"], ..pkg("linux", &[]) },
+    Package { programs: &["sharefsd"], ..pkg("shares", &[]) },
+    Package { programs: &["gpud", "gpu"], dirs: &["fw/", "cuda/"], ..pkg("gpu", &[]) },
+    Package { programs: &["detectd", "detect"], ..pkg("detect", &["gpu"]) },
+    Package { programs: &["recorderd"], manifests: &["recorder-check"], ..pkg("recorder", &["shares"]) },
+    Package { programs: &["llm"], ..pkg("llm", &["gpu"]) },
+    Package { linux: &["nginx"], ..pkg("nginx", &["linux"]) },
+    Package { linux: &["busybox"], ..pkg("busybox", &["linux"]) },
+    Package {
+        repo: &["frigate"],
+        linux: &[
+            "prism-frigate", "frigate-check", "frigate-serve-check", "frigate-live-check", "frigate-gpu-check",
+            "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench", "ffmpeg-check", "ffmpeg-trace", "net-check",
+            "rtsp-check", "py-check",
+        ],
+        runtime: &["frigate-check"],
+        ..pkg("frigate", &["linux", "shares", "detect", "recorder"])
+    },
+    // vim and git join this when they are built (Section 5).
+    pkg("linux-tools", &["linux", "busybox"]),
+    Package {
+        programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"],
+        manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn"],
+        linux: &[
+            "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
+            "futex-fault", "gpu-linux-denied", "gpu-linux-probe", "isolation-beat", "isolation-hog",
+            "isolation-load", "loopback-check-a", "loopback-check-b", "share-bench", "share-bench-lan",
+            "share-check", "share-list-lan", "share-local-check", "share-media-check", "share-media-lan",
+            "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
+            "signal-isolation", "signal-target", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
+        ],
+        libs: &["gpu-buffer", "musl-compat"],
+        ..pkg("dev-probes", &[])
+    },
+];
+
+/// A package by name.
+pub fn find(name: &str) -> Option<&'static Package> {
+    PACKAGES.iter().find(|p| p.name == name)
+}
+
+/// The packages named and everything they depend on, in table order. Unknown names are an
+/// error. "base" is accepted and adds nothing.
+pub fn resolve<S: AsRef<str>>(names: &[S]) -> Result<Vec<&'static Package>, String> {
+    let mut want: Vec<&'static str> = Vec::new();
+    let mut todo: Vec<String> = names.iter().map(|n| String::from(n.as_ref())).collect();
+    while let Some(n) = todo.pop() {
+        if n == "base" {
+            continue;
+        }
+        let p = find(&n).ok_or_else(|| format!("unknown package {n:?} (known: {})", names_list()))?;
+        if !want.contains(&p.name) {
+            want.push(p.name);
+            todo.extend(p.deps.iter().map(|d| String::from(*d)));
+        }
+    }
+    Ok(PACKAGES.iter().filter(|p| want.contains(&p.name)).collect())
+}
+
+fn names_list() -> String {
+    let mut s = String::from("base");
+    for p in PACKAGES {
+        s.push_str(", ");
+        s.push_str(p.name);
+    }
+    s
+}
+
+fn all() -> impl Iterator<Item = &'static Package> {
+    core::iter::once(&BASE).chain(PACKAGES.iter())
+}
+
+/// The package (or [`BASE`]) a native program belongs to.
+pub fn of_program(name: &str) -> Option<&'static Package> {
+    all().find(|p| p.programs.contains(&name))
+}
+
+/// The package a `user/manifests/<name>.manifest.toml` belongs to.
+pub fn of_manifest(name: &str) -> Option<&'static Package> {
+    of_program(name).or_else(|| all().find(|p| p.manifests.contains(&name)))
+}
+
+/// The package a `linux/<name>` program belongs to.
+pub fn of_linux(name: &str) -> Option<&'static Package> {
+    all().find(|p| p.linux.contains(&name) || p.repo.contains(&name) || p.libs.contains(&name))
+}
+
+/// The optional services init wires (minimal-base proposal 2.1) that a package brings.
+pub const SERVICES: [&str; 4] = ["linuxd", "sharefsd", "gpud", "detectd"];
+
+/// What must be present for a package to count as installed: (file name in the ramdisk or
+/// store, the repository package that provides it). Native programs by binary; Linux
+/// programs and extra manifests by manifest (a Linux manifest may name another program's
+/// binary). Folders, runtime files and repository-only programs are not required.
+pub fn required(p: &Package) -> Vec<(String, &'static str)> {
+    let mut v = Vec::new();
+    for x in p.programs {
+        v.push((String::from(*x), *x));
+    }
+    for x in p.linux.iter().chain(p.manifests) {
+        v.push((format!("{x}.manifest.toml"), *x));
+    }
+    v
+}
+
+/// The package a file in `out/linux` belongs to: `<prog>` or `<prog>-rootfs.tar`.
+pub fn of_linux_file(file: &str) -> Option<&'static Package> {
+    of_linux(file).or_else(|| file.strip_suffix("-rootfs.tar").and_then(of_linux))
+}
+
+/// The package a ramdisk folder entry (`fw/x`, `cuda/x`) belongs to.
+pub fn of_dir(path: &str) -> Option<&'static Package> {
+    all().find(|p| p.dirs.iter().any(|d| path.starts_with(d)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deps_close_over() {
+        let names: Vec<&str> = resolve(&["frigate"]).unwrap().iter().map(|p| p.name).collect();
+        assert_eq!(names, ["linux", "shares", "gpu", "detect", "recorder", "frigate"]);
+        assert!(resolve::<&str>(&[]).unwrap().is_empty());
+        assert!(resolve(&["base"]).unwrap().is_empty());
+        assert!(resolve(&["nope"]).unwrap_err().contains("nope"));
+        let tools: Vec<&str> = resolve(&["linux-tools"]).unwrap().iter().map(|p| p.name).collect();
+        assert_eq!(tools, ["linux", "busybox", "linux-tools"]);
+    }
+
+    #[test]
+    fn every_dep_exists_and_names_are_unique() {
+        for p in PACKAGES {
+            for d in p.deps {
+                assert!(find(d).is_some(), "{} needs unknown {d}", p.name);
+            }
+            assert_eq!(PACKAGES.iter().filter(|q| q.name == p.name).count(), 1);
+        }
+    }
+
+    #[test]
+    fn each_item_has_one_owner() {
+        for p in all() {
+            for x in p.programs {
+                assert_eq!(all().filter(|q| q.programs.contains(x)).count(), 1, "program {x}");
+            }
+            for x in p.linux {
+                assert_eq!(all().filter(|q| q.linux.contains(x)).count(), 1, "linux {x}");
+            }
+            for x in p.manifests {
+                assert!(of_program(x).is_none(), "manifest {x} is also a program");
+                assert_eq!(all().filter(|q| q.manifests.contains(x)).count(), 1, "manifest {x}");
+            }
+        }
+    }
+
+    #[test]
+    fn base_is_minimal() {
+        for x in ["linuxd", "gpud", "detectd", "sharefsd", "recorderd", "llm", "gpu", "detect", "hello"] {
+            assert_ne!(of_program(x).unwrap().name, "base", "{x}");
+        }
+        assert_eq!(of_linux_file("busybox-rootfs.tar").unwrap().name, "busybox");
+        assert_eq!(of_linux_file("python-probe-rootfs.tar").unwrap().name, "dev-probes");
+        assert_eq!(of_dir("fw/gsp.bin").unwrap().name, "gpu");
+        assert!(of_dir("ui/app.wasm").is_none());
+    }
+}

@@ -10,6 +10,7 @@ prism-tar = { workspace = true, features = ["write"] }
 fatfs = "0.3"
 gpt = "3"
 blake3 = "1"
+prism-install.workspace = true
 
 [dev-dependencies]
 # tests/frigate_manifest.rs includes procd's manifest.rs, which reads networks with it.

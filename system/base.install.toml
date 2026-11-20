@@ -1,0 +1,5 @@
+# The base system and nothing else (minimal-base proposal, Section 2): boot, set up or join a
+# cluster, manage the machine. `cargo xtask build --install system/base.install.toml`.
+[install]
+name = "base"
+packages = []

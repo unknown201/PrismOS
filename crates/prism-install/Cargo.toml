@@ -1,0 +1,8 @@
+[package]
+name = "prism-install"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "PrismOS install manifests (what a machine has beyond the base) and the package groups"
+
+[dependencies]

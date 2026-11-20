@@ -988,6 +988,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-esp",
+ "prism-install",
  "prism-rt",
  "prism-store",
  "prism-tar",
@@ -1107,6 +1108,10 @@ name = "prism-h264"
 version = "0.1.0"
 
 [[package]]
+name = "prism-install"
+version = "0.1.0"
+
+[[package]]
 name = "prism-lockfree"
 version = "0.1.0"
 
@@ -1189,6 +1194,7 @@ version = "0.1.0"
 dependencies = [
  "prism-abi",
  "prism-elf",
+ "prism-install",
  "prism-netcfg",
  "prism-rt",
  "prism-store",
@@ -1943,6 +1949,7 @@ dependencies = [
  "blake3",
  "fatfs",
  "gpt",
+ "prism-install",
  "prism-netcfg",
  "prism-tar",
 ]

@@ -1,0 +1,6 @@
+# Test install manifest (tools/test_minimal_base.py --apply): the base plus the Linux layer
+# and busybox, bundled on the boot media.
+#   cargo xtask build --install tools/minimal-base/linux-busybox.install.toml
+[install]
+name = "linux-busybox"
+packages = ["linux", "busybox"]

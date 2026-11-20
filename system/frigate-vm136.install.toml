@@ -1,0 +1,22 @@
+# VM 136: Frigate on the GPU, recordings on the SMB share (minimal-base proposal, Section 3).
+#   cargo xtask build --install system/frigate-vm136.install.toml
+#   PRISM_ROOTFS_IN_STORE=1 cargo xtask probe-boot --install system/frigate-vm136.install.toml
+# The Frigate root file system and the detector model stay in the node's store; the pool key
+# and share credentials stay in fw_cfg (opt/prism/pool-key, opt/prism/share-credentials).
+[install]
+name = "frigate-vm136"
+# Their dependencies follow: linux, shares, gpu, detect, recorder.
+packages = ["frigate"]
+
+# Once-per-machine configuration, applied as the console (pkgd, proposal step M3).
+[[network]]
+name = "cameras"
+vlan = 5
+
+[[policy]]
+allow = "use network:cameras to svc:prism-frigate"
+[[policy]]
+allow = "use service:gpu-detect to svc:prism-frigate"
+
+[[start]]
+workload = "prism-frigate"
