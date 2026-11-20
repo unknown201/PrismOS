@@ -1,4 +1,14 @@
-# Frigate on the node with the GPU (docs/frigate-gpu.md): the detector and the detect
+# Frigate on the node with the GPU (docs/frigate-gpu.md), as production runs it: the
+# PrismOS launcher (linux/frigate/runtime/launch.py, `/prism-frigate.py` in the root file
+# system) on the production runtime archive, which holds no test fixtures, probes or seed
+# (tools/build_frigate_runtime.py: runtime-rootfs.tar). `cargo xtask probe-boot
+# --frigate-production` builds the volume and pins `rootfs_digest` to that archive; with the
+# archive in the store instead (PRISM_ROOTFS_IN_STORE=1) install it once with
+#   store fetch <url>/runtime-rootfs.tar /lib/linux/prism-frigate-rootfs.tar --blake3 <digest> rootfs:prism-frigate-rootfs.tar installed
+# (the digest: out/frigate-runtime/runtime-rootfs.tar.blake3). The check image's fallback,
+# Frigate through the test harness, is prism-frigate-check.manifest.toml beside this file.
+#
+# What it does: the detector and the detect
 # streams' decoding on the card through detectd, the native recorder beside it, and
 # recordings, clips and exports on the cloud store share (the `skydrive` Samba share, its
 # `prismos-frigate` folder: the declared share `frigate-media`; the share's user and
@@ -35,9 +45,10 @@ address = "dhcp"
 
 [[component]]
 name = "prism-frigate"
-binary = "frigate-check"
-rootfs = "frigate-check-rootfs.tar"
-args = "-B /app-probe.py live"
+binary = "prism-frigate"
+rootfs = "prism-frigate-rootfs.tar"
+# The CPython entry point is the PrismOS supervisor: go2rtc, nginx and Frigate.
+args = "-B /prism-frigate.py"
 mounts = ["/config=/var/prism-frigate/config tags=prism-frigate", "/media/frigate=/var/prism-frigate/media tags=prism-frigate", "/media/frigate/recordings=share:frigate-media/prismos-frigate/recordings", "/media/frigate/clips=share:frigate-media/prismos-frigate/clips", "/media/frigate/exports=share:frigate-media/prismos-frigate/exports", "/tmp/cache=memory:cache size=1G", "/dev/shm=memory:shm size=2G", "/tmp/nginx_cache=memory:nginx size=64M"]
 services = ["gpu-detect"]
 # The detection service is the node's own: without this the cluster may place the

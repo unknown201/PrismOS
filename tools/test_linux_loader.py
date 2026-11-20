@@ -179,6 +179,7 @@ def main():
     parser.add_argument('--share-bench', action='store_true', help='benchmark share reads and writes through sharefsd against tools/smb_server.py on the host (port 14450)')
     parser.add_argument('--share-bench-lan', action='store_true', help='benchmark the cloud store share (PRISM_SHARE_CREDENTIALS names its user); writes only in prismos-scratch/')
     parser.add_argument('--share-media', action='store_true', help="Frigate's media layout on a share against tools/smb_server.py: folders, the spool->share copy, statfs, 5-writer throughput and a server outage (tools/fixtures/python-share-media.py)")
+    parser.add_argument('--production', action='store_true', help='boot the production Frigate volume (cargo xtask probe-boot --frigate-production): no test programs or check workloads in it; prism-frigate is the launcher on its pinned archive')
     parser.add_argument('--shares-strict', action='store_true', help='declared shares only (the host turns legacy share:// mounts off): a legacy mount is refused, a declared one works, against tools/smb_server.py')
     parser.add_argument('--share-media-lan', action='store_true', help='the cloud store as Frigate uses it (PRISM_SHARE_CREDENTIALS): makes prismos-frigate/, writes, reads back and deletes a probe file, prints its statfs; lists the top level before and after')
     parser.add_argument('--share-no-credentials', action='store_true', help="Frigate's share layout on a node without the share's credentials: the test server takes only a named user and the node gets none")
@@ -216,10 +217,22 @@ def main():
         share_server = smb_server.Server(bench_root, 'bench', user, password)
         share_server.start('127.0.0.1', 14450)
         smb_server.serve_baseline('127.0.0.1', 14451)
-    probe_directory = 'frigate-probe' if options.frigate else 'native-probe'
+    options.native |= options.production
+    probe_directory = 'frigate-production' if options.production else 'frigate-probe' if options.frigate else 'native-probe'
     with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'initrd.tar')) as archive:
         names = set(archive.getnames())
-    assert 'loader-linux' in names and 'loader-linux-rootfs.tar' in names
+    if options.production:
+        # Audit F5: nothing that tests or probes, and Frigate through its launcher.
+        test_programs = {'gate-probe', 'vlan-probe', 'sqlite-bench', 'gpu-buffer-probe', 'python-probe', 'loader-linux', 'hello-linux', 'frigate-check'}
+        assert not test_programs & names, f'test programs in the production volume: {sorted(test_programs & names)}'
+        assert not [n for n in names if n.endswith('-check.manifest.toml')], 'check workloads in the production volume'
+        with tarfile.open(OUT / probe_directory / 'initrd.tar') as archive:
+            manifest = archive.extractfile('prism-frigate.manifest.toml').read().decode()
+        assert 'args = "-B /prism-frigate.py"' in manifest and 'app-probe' not in manifest.split('[program]', 1)[1], manifest
+        assert 'rootfs_digest = "' in manifest, 'prism-frigate is not pinned to its archive'
+        print('production volume: no test programs or check workloads; prism-frigate runs the launcher, pinned OK', flush=True)
+    else:
+        assert 'loader-linux' in names and 'loader-linux-rootfs.tar' in names
     if options.python: assert 'python-probe' in names and 'python-probe-rootfs.tar' in names
     assert not {'frigate', 'frigate.manifest.toml', 'frigate-rootfs.tar'} & names, 'optional Frigate leaked into boot image'
     varsfile = OUT / 'ovmf-vars-loader.fd'
@@ -300,6 +313,14 @@ def main():
                 return data
 
             until(b'prism> ', 300 if options.frigate else 60)
+            if options.production:
+                # The volume boots; its test programs are not there; prism-frigate's manifest
+                # is valid (procd places it, and refuses: no node here has the GPU it needs).
+                cases_production = [
+                    ('run gpu-buffer-probe', b'not installed and not in the ramdisk'),
+                    ('run prism-frigate', b'procd: workload prism-frigate: '),
+                    ('ps', b'prism> '),
+                ]
             cases = [
                 # Anonymous memory (kernel zero-fill at 4 KiB): one frame per page when
                 # threads on several CPUs touch the same untouched pages at once.
@@ -581,6 +602,8 @@ def main():
                 # Reuse the same IPC pathname and process-history slots without a reboot.
                 for _ in range(3):
                     cases.append(('run python-probe -S -B /frigate-ipc.py', b'python-probe: upstream Frigate IPC dispatch and shutdown OK'))
+            if options.production:
+                cases = cases_production
             if options.only:
                 cases = [(command, expect) for command, expect in cases if options.only in command]
                 assert cases, 'no matching test cases'
