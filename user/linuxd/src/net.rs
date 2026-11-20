@@ -629,11 +629,65 @@ fn read_sockaddr(t: &mut Task, addr: u64, len: u64) -> Result<(u32, u16), i64> {
     Ok((ip, port))
 }
 
+/// The fewest TCP sockets in a set for which `ready_many` asks netd once for all of them.
+/// Below it each connection is asked by a `fetch`, which also brings its bytes (a program
+/// polling one or two streams before every read: FFmpeg on a camera).
+const READY_MANY_FROM: usize = 3;
+
+/// The readiness of every TCP connection and listener among `fds`, in one call per network
+/// (`net::TCP_READY`), sorted for `ready_bits`. Asked one by one, a server waiting on 50
+/// connections made 50 calls to netd at every epoll_wait and again at every wake-up
+/// (redis-benchmark with 50 clients: 1,400 requests a second, 16 ms each). Empty for a
+/// small set, or when netd does not answer (the sockets are then asked one by one).
+fn ready_many(t: &Task, fds: impl Iterator<Item = u64>) -> Vec<((CapSlot, u64), u64)> {
+    let mut keys: Vec<(CapSlot, u64)> = fds
+        .filter_map(|fd| match t.fd(fd).ok()?.kind {
+            FdKind::Socket(si) => {
+                let s = t.sockets.get(si)?.as_ref()?;
+                match s.state {
+                    SockState::Listening(h) | SockState::Connected(h) if !s.dgram => Some((s.ep, h)),
+                    _ => None,
+                }
+            }
+            _ => None,
+        })
+        .collect();
+    if keys.len() < READY_MANY_FROM {
+        return Vec::new();
+    }
+    // Each socket holds its own copy of its network's endpoint. A program with one network
+    // of its own has every handle on that network: one call through the task's endpoint.
+    // Otherwise (the node's address, several networks) sockets sharing an endpoint share a
+    // call.
+    let one = (t.net != 0 && t.nets.is_none()).then_some(t.net);
+    keys.sort_unstable();
+    keys.dedup();
+    let mut out = Vec::with_capacity(keys.len());
+    let mut at = 0;
+    while at < keys.len() {
+        let ep = keys[at].0;
+        let n = keys[at..].iter().take(prism_abi::IPC_DATA_WORDS).take_while(|k| one.is_some() || k.0 == ep).count();
+        let m = keys[at..at + n].iter().fold(ipc::Message::new(net::TCP_READY), |m, k| m.word(k.1));
+        if let Ok(r) = m.call(one.unwrap_or(ep))
+            && r.label() == 0
+            && r.len() >= n
+        {
+            out.extend(keys[at..at + n].iter().enumerate().map(|(i, k)| (*k, r.word(i))));
+        }
+        at += n;
+    }
+    out
+}
+
 /// poll(2)-style readiness bits of any fd. `want` is what the caller asked about: a
 /// connection asked only whether it can be read is answered from the read-ahead buffer
 /// when that holds bytes, and otherwise by taking what netd holds (`fetch`), so that the
 /// read that follows needs no call of its own.
-fn ready_bits(t: &Task, fd: u64, want: u32) -> u32 {
+///
+/// `known` is what `ready_many` learned for the caller's whole set in one call: a socket
+/// found there is answered from it.
+fn ready_bits(t: &Task, fd: u64, want: u32, known: &[((CapSlot, u64), u64)]) -> u32 {
+    let known_bits = |ep: CapSlot, h: u64| known.binary_search_by_key(&(ep, h), |k| k.0).ok().map(|i| known[i].1);
     let Ok(f) = t.fd(fd) else { return 0x20 }; // POLLNVAL
     match &f.kind {
         FdKind::Socket(si) => {
@@ -649,7 +703,7 @@ fn ready_bits(t: &Task, fd: u64, want: u32) -> u32 {
             }
             match s.state {
                 SockState::Listening(h) => {
-                    let i = info(s.ep, h);
+                    let i = known_bits(s.ep, h).map(|bits| [bits, 0, 0, 0, 0, 0]).or_else(|| info(s.ep, h));
                     match i {
                         Some(i) if i[0] & net::READY_RECV != 0 => EPOLLIN,
                         Some(_) => 0,
@@ -658,7 +712,9 @@ fn ready_bits(t: &Task, fd: u64, want: u32) -> u32 {
                 }
                 SockState::Connected(h) => match {
                     let buffered = ahead_len(s.ep, h) > 0;
-                    if want & EPOLLOUT != 0 {
+                    if let Some(bits) = known_bits(s.ep, h) {
+                        Some(bits | if buffered { net::READY_RECV } else { 0 })
+                    } else if want & EPOLLOUT != 0 {
                         info(s.ep, h).map(|i| i[0] | if buffered { net::READY_RECV } else { 0 })
                     } else if buffered {
                         // Errors and a peer's close are reported once the bytes are read.
@@ -1570,7 +1626,7 @@ pub fn describe_epoll(t: &Task, epfd: u64) -> alloc::string::String {
     let Some(Some(ep)) = t.epolls.get(ei) else { return String::from(" (epoll gone)") };
     let mut out = String::from(" items:");
     for item in ep.items.iter().take(12) {
-        let now = ready_bits(t, item.fd, item.events) & (item.events | EPOLLERR | EPOLLHUP);
+        let now = ready_bits(t, item.fd, item.events, &[]) & (item.events | EPOLLERR | EPOLLHUP);
         out.push_str(&alloc::format!(" fd {} want {:#x} last {:#x} now {:#x}", item.fd, item.events, item.last, now));
         if let Ok(FdKind::Socket(si)) = t.fd(item.fd).map(|f| &f.kind)
             && let Some(Some(s)) = t.sockets.get(*si)
@@ -1597,9 +1653,10 @@ fn epoll_wait(t: &mut Task, epfd: u64, events: u64, max: u64, deadline: Option<u
         Some(ep) => ep.items.iter().map(|i| (i.fd, i.events)).collect(),
         None => return Action::Ret(-EBADF),
     };
+    let known = ready_many(t, fds.iter().map(|f| f.0));
     let mut out: Vec<(u32, u64)> = Vec::new();
     for (k, (fd, interest)) in fds.iter().enumerate() {
-        let bits = ready_bits(t, *fd, *interest) & (interest | EPOLLERR | EPOLLHUP);
+        let bits = ready_bits(t, *fd, *interest, &known) & (interest | EPOLLERR | EPOLLHUP);
         let writes = eventfd_writes(t, *fd);
         let ep = t.epolls[ei].as_mut().unwrap();
         let Some(item) = ep.items.get_mut(k) else { continue };
@@ -1645,13 +1702,14 @@ fn poll(t: &mut Task, fds: u64, n: u64, deadline: Option<u64>) -> Action {
         Ok(src) => s[..src.len()].copy_from_slice(src),
         Err(e) => return Action::Ret(-e),
     }
+    let known = ready_many(t, (0..n as usize).filter_map(|i| u64::try_from(i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().unwrap())).ok()));
     let mut ready = 0;
     let mut hot = [(0i32, 0u32); 6];
     let mut hot_n = 0;
     for i in 0..n as usize {
         let fd = i32::from_le_bytes(s[i * 8..i * 8 + 4].try_into().unwrap());
         let want = u16::from_le_bytes(s[i * 8 + 4..i * 8 + 6].try_into().unwrap()) as u32;
-        let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64, want) & (want | EPOLLERR | EPOLLHUP | 0x20) };
+        let revents = if fd < 0 { 0 } else { ready_bits(t, fd as u64, want, &known) & (want | EPOLLERR | EPOLLHUP | 0x20) };
         let _ = t.mm.write_bytes(fds + (i * 8 + 6) as u64, &(revents as u16).to_le_bytes());
         if revents != 0 && hot_n < hot.len() {
             hot[hot_n] = (fd, revents);
@@ -1701,7 +1759,7 @@ fn select(t: &mut Task, nfds: u64, rfds: u64, wfds: u64, efds: u64, deadline: Op
         if !want_r && !want_w {
             continue;
         }
-        let bits = ready_bits(t, fd as u64, if want_w { EPOLLIN | EPOLLOUT } else { EPOLLIN });
+        let bits = ready_bits(t, fd as u64, if want_w { EPOLLIN | EPOLLOUT } else { EPOLLIN }, &[]);
         if bits & 0x20 != 0 {
             return Action::Ret(-EBADF);
         }
