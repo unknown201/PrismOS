@@ -130,6 +130,25 @@ def serve_stream(port):
     threading.Thread(target=accept, daemon=True).start()
 
 
+def bench_script(name, lines):
+    """Console commands that write a Python script to python-probe's /bench mount. The
+    console drops backslashes and a command gets about 128 bytes of arguments, so the file
+    is one line, exec('...') with `|` for a new line and `~` for a tab, written in pieces
+    of 60 characters (`store append` adds exactly what follows it; the console trims spaces
+    at both ends of a line, so no piece starts or ends with one). `lines` may hold neither single quotes, backslashes, `|` nor `~` of their own."""
+    code = '|'.join(lines)
+    assert "'" not in code and chr(92) not in code
+    text = "exec('" + code + "'.replace('|',chr(10)).replace('~',chr(9)))"
+    out, at = [], 0
+    while at < len(text):
+        cut = min(at + 60, len(text))
+        while cut < len(text) and (text[cut] == ' ' or text[cut - 1] == ' '):
+            cut += 1
+        out.append((f"store {'put' if not out else 'append'} /var/python-probe/bench/{name} {text[at:cut]}", f' bytes to /var/python-probe/bench/{name}'.encode()))
+        at = cut
+    return out
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('--python', action='store_true', help='also require the unmodified CPython probe')
@@ -358,6 +377,74 @@ def main():
                 cases.append(('run python-probe', b'python-probe: glibc execve OK'))
                 cases.append(('run python-probe -S -B /shm.py', b'python-probe: eventfd shared across fork OK'))
                 cases.append(('run python-probe -S -B /forkchurn.py', b'python-probe: fork while threads churn memory OK'))
+                # madvise: DONTNEED reads zero, after a fork it drops only the caller's side,
+                # unsupported advice is EINVAL, and a fork/exit loop gives its memory back
+                # (MemFree is linuxd's pool). The script goes to the program's /bench mount
+                # through the store. The console drops backslashes and a command gets about
+                # 128 bytes of arguments, so the file is one line,
+                # exec('...') with `|` for a new line and `~` for a tab, written in pieces
+                # (`store append` adds exactly what follows it; no piece starts with a space).
+                madv = [
+                    'import mmap,os,time',
+                    'P=4096',
+                    'def free():',
+                    '~for l in open("/proc/meminfo"):',
+                    '~~if l.startswith("MemFree"): return int(l.split()[1])',
+                    'm=mmap.mmap(-1,16*P,flags=mmap.MAP_PRIVATE+mmap.MAP_ANONYMOUS)',
+                    'm[0:P]=b"x"*P',
+                    'm.madvise(mmap.MADV_DONTNEED,0,P)',
+                    'assert m[0:P]==bytes(P),"DONTNEED did not zero the page"',
+                    'm[P:2*P]=b"p"*P',
+                    'pid=os.fork()',
+                    'if pid==0: m.madvise(mmap.MADV_DONTNEED,P,P); os._exit(0 if m[P:2*P]==bytes(P) else 3)',
+                    'st=os.waitpid(pid,0)[1]',
+                    'assert st==0,"child after DONTNEED: status %d" % st',
+                    'assert m[P:2*P]==b"p"*P,"the parent lost its page to the child DONTNEED"',
+                    'bad=True',
+                    'try: m.madvise(mmap.MADV_DONTFORK,0,P)',
+                    'except OSError as e: bad=e.errno!=22',
+                    'assert not bad,"MADV_DONTFORK was not EINVAL"',
+                    'b=free()',
+                    'for i in range(20):',
+                    '~pid=os.fork()',
+                    '~if pid==0: x=bytearray(4<<20); os._exit(0)',
+                    '~os.waitpid(pid,0)',
+                    'time.sleep(2)',
+                    'a=free()',
+                    'assert a>=b-2048,"fork/exit loop kept memory: MemFree %d -> %d kB" % (b,a)',
+                    'print("madvise" + "-check: OK (MemFree %d -> %d kB after 20 forks touching 4 MiB)" % (b,a))',
+                ]
+                cases += bench_script('madv.py', madv)
+                cases.append(('run python-probe -S -B /bench/madv.py', b'madvise-check: OK'))
+                # Out of memory in anonymous memory (PRISM_ANON_MEM=1 builds only): a program
+                # exec'd under RLIMIT_DATA 48 MiB gets an object with a budget of its own;
+                # touching 128 MiB must end it with SIGBUS at once (no fault loop) and give
+                # the memory back: three runs, and MemFree after the third may not be below
+                # the second (MemFree is a pool other services draw on too, early on).
+                if os.environ.get('PRISM_ANON_MEM') == '1':
+                    oom = [
+                        'import os,sys,signal,time',
+                        'def free():',
+                        '~for l in open("/proc/meminfo"):',
+                        '~~if l.startswith("MemFree"): return int(l.split()[1])',
+                        'code="b=bytearray(128<<20)"+chr(10)+"for i in range(0,len(b),4096): b[i]=1"+chr(10)+"print(7)"',
+                        'exe=sys.executable or os.readlink("/proc/self/exe")',
+                        'def once():',
+                        '~pid=os.fork()',
+                        '~if pid==0: import resource; resource.setrlimit(resource.RLIMIT_DATA,(48<<20,48<<20)); os.execv(exe,[exe,"-S","-B","-c",code])',
+                        '~t0=time.time()',
+                        '~st=os.waitpid(pid,0)[1]',
+                        '~assert os.WIFSIGNALED(st) and os.WTERMSIG(st)==signal.SIGBUS,"child ended with status %d, not SIGBUS" % st',
+                        '~time.sleep(1)',
+                        '~return time.time()-t0-1,free()',
+                        'runs=[once() for i in range(3)]',
+                        'took=max(r[0] for r in runs)',
+                        'f=[r[1] for r in runs]',
+                        'assert f[2]>=f[1]-2048,"each SIGBUS keeps memory: MemFree after the runs %s kB" % f',
+                        'print("oom" + "-check: OK (3 x SIGBUS, each within %.1f s; MemFree after each %s kB)" % (took,f))',
+                    ]
+                    cases += bench_script('oom.py', oom)
+                    cases.append(('run python-probe -S -B /bench/oom.py', b'oom-check: OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
                 serve_stream(STREAM_PORT)
                 cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
