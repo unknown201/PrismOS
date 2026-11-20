@@ -309,6 +309,8 @@ def main():
                     ('share define bench-rw //10.0.2.2:14450/bench folder prismos-scratch rw', b'bench-rw: //'),
                     ('share define bench-frigate //10.0.2.2:14450/bench folder prismos-frigate rw', b'bench-frigate: //'),
                     ('share shares', b'legacy share:// mounts: allowed'),
+                    # A record's tags never include share:<name> (casd: "shared with <name>").
+                    ('store stat /etc/shares/bench-ro', b'share-record:bench-ro'),
                     ('run share-probe-ro', b'workload share-probe-ro: not allowed'),
                     ('stop share-probe-ro', b'share-probe-ro: stopping'),
                     ('policy allow use share:bench-ro to svc:share-probe-ro', b'rule added'),
@@ -550,6 +552,8 @@ def main():
                         held = f'{int(found[1])} {int(found[2])}'
                     else:
                         assert b'share-steal: OK' in data, data.decode(errors='replace')[-2000:]
+                if command == 'store stat /etc/shares/bench-ro':
+                    assert b' share:bench-ro' not in data and b'\tshare:bench-ro' not in data, data.decode(errors='replace')[-1500:]
                 if command.startswith('run share-probe-'):
                     if b'\n' not in data.rsplit(expect, 1)[1]:
                         data += until(b'\n')

@@ -373,7 +373,7 @@ share shares
 policy allow use share:frigate-media to svc:prism-frigate
 ```
 
-The record (`/etc/shares/<name>`, machine-written, tags `share share:<name> backup`) holds
+The record (`/etc/shares/<name>`, machine-written, tags `share-record share-record:<name> backup`; never `share:<name>`, which casd reads as "shared with <name>") holds
 the target, the folders programs may see, ro or rw, and optionally which line of the host's
 credential file to use (`credential <line>`; the file may now name lines, `<line> user
 password`, besides `server/share user password`).

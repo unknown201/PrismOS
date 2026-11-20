@@ -8,7 +8,9 @@
 //! policy allow use share:frigate-media to svc:prism-frigate
 //! ```
 //!
-//! A record is a store node at `/etc/shares/<name>` tagged `share share:<name> backup`,
+//! A record is a store node at `/etc/shares/<name>` tagged `share-record
+//! share-record:<name> backup` (never `share:<name>`: casd reads that tag as "shared with
+//! the account or group <name>", which would let one named like the record rewrite it),
 //! written by the machine (procd) after authd confirmed the caller is an admin, with the
 //! attributes `target` (`//server[:port]/share`), `folders` (share-relative, comma
 //! separated: all a program may see), `mode` (`ro` or `rw`: whether any program may write)
@@ -39,6 +41,8 @@ use prism_abi::share;
 use prism_store::Cluster;
 
 const DIR: &str = "/etc/shares";
+/// The tag a record carries (with `RECORD:<name>`).
+const RECORD: &str = "share-record";
 
 /// Legacy `share://` mounts allowed (procd's `shares-legacy=1` argument from init).
 pub static LEGACY: AtomicBool = AtomicBool::new(true);
@@ -84,12 +88,12 @@ fn under(path: &str, dir: &str) -> bool {
 /// share by writing a node with these tags.
 fn definitions(s: &Cluster) -> Vec<(Record, Vec<u64>)> {
     let mut out: Vec<(Record, Vec<u64>)> = Vec::new();
-    for id in s.find("share").unwrap_or_default() {
+    for id in s.find(RECORD).unwrap_or_default() {
         let Ok(st) = s.stat(id) else { continue };
         if st.owner >= prism_abi::auth::P_FIRST {
             continue;
         }
-        let Some(name) = st.tag_value("share") else { continue };
+        let Some(name) = st.tag_value(RECORD) else { continue };
         let attr = |k: &str| s.get_attr(id, k).ok().flatten().and_then(|v| String::from_utf8(v).ok()).unwrap_or_default();
         let (target, folders, mode, credential) = (attr("target"), attr("folders"), attr("mode"), attr("credential"));
         let folders: Vec<String> = folders.split(',').filter(|f| !f.is_empty()).map(String::from).collect();
@@ -156,11 +160,18 @@ fn parse_define(words: &[&str]) -> Result<Record, String> {
 fn define(r: Record) -> Result<String, String> {
     let s = store();
     let before = definitions(&s).into_iter().find(|(o, _)| o.name == r.name).map(|(o, _)| o);
-    let tag = alloc::format!("share:{}", r.name);
+    let tag = alloc::format!("{RECORD}:{}", r.name);
     let mode = if r.rw { "rw" } else { "ro" };
     let folders = r.folders.join(",");
     let text = alloc::format!("target=//{}\nfolders={folders}\nmode={mode}\ncredential={}\n", r.target, r.credential);
-    let id = s.write_path(&alloc::format!("{DIR}/{}", r.name), &["share", &tag, "backup"], text.as_bytes()).map_err(|e| e.msg)?;
+    let id = s.write_path(&alloc::format!("{DIR}/{}", r.name), &[RECORD, &tag, "backup"], text.as_bytes()).map_err(|e| e.msg)?;
+    // A record written before the tag changed (`share share:<name>`): gone, so nobody it
+    // was readable to as `share:<name>` keeps it.
+    for old in s.find(&alloc::format!("share share:{}", r.name)).unwrap_or_default() {
+        if old != id && s.stat(old).is_ok_and(|st| st.owner < prism_abi::auth::P_FIRST) {
+            let _ = s.delete(old);
+        }
+    }
     for (k, v) in [("target", r.target.as_str()), ("folders", folders.as_str()), ("mode", mode), ("credential", r.credential.as_str())] {
         s.set_attr(id, k, v.as_bytes()).map_err(|e| e.msg)?;
     }
