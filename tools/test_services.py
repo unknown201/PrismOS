@@ -24,6 +24,10 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
 ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'tcg')
 SERIAL = 14755 + PORTS
+# PRISM_TEST_DISK=nvme: the system disk on an NVMe controller instead of virtio-blk (the
+# bare-metal profile of the roadmap's Stage 6, one device at a time); nvme-small: one that
+# takes 16 KiB a command, so every larger transfer is split.
+DISK = {'nvme': 'nvme,drive=disk0,serial=prism0', 'nvme-small': 'nvme,drive=disk0,serial=prism0,mdts=2'}.get(os.environ.get('PRISM_TEST_DISK', ''), 'virtio-blk-pci,drive=disk0')
 # Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward.
 GUESTS = ['10.0.2.16', '10.0.2.17', '10.0.2.18']
 
@@ -234,7 +238,7 @@ def main():
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
-            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + forwards,
+            '-device', DISK, '-netdev', 'user,id=net0' + forwards,
             '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     if os.environ.get('PRISM_LINUX_INSTANCE'):

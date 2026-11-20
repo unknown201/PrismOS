@@ -85,7 +85,9 @@ pub fn map_region(bar_base: u64, offset: u32, len: u32) -> Option<Mmio> {
     })
 }
 
-fn bind_msi(ntf: CapSlot, bits: u64) -> Option<(CapSlot, u32, u32)> {
+/// A message-signalled interrupt that signals `bits` on `ntf`: (its capability for `IrqAck`,
+/// the address and data to program into the device's MSI-X entry).
+pub fn bind_msi(ntf: CapSlot, bits: u64) -> Option<(CapSlot, u32, u32)> {
     let (r, second) = syscall3_2(Syscall::IrqBindMsi, slots::IRQ_CONTROL as u64, ntf as u64, bits);
     let slot = check(r).ok()? as CapSlot;
     Some((slot, (second >> 32) as u32, second as u32))

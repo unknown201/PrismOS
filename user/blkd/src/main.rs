@@ -1,4 +1,5 @@
-//! `blkd`: virtio-blk driver (spec ADR-008). Stage 3b.
+//! `blkd`: the block service: a virtio-blk driver (spec ADR-008, Stage 3b) and, when the
+//! machine has no virtio disk, an NVMe one (`nvme.rs`).
 //!
 //! Finds the PrismOS partitions in the boot disk's GPT (`boot`, `prism-meta`, `prism-data`)
 //! and serves them (`prism_abi::blk`). Clients never see the rest of the disk, and a
@@ -17,6 +18,8 @@ use alloc::{string::String, collections::BTreeMap, boxed::Box};
 use prism_abi::{CapSlot, Rights, blk, slots};
 use prism_rt::{cap, dprintln, ipc, mem};
 use prism_virtio::{BLK_IDS, Buf, DmaBuf, Transport, Virtqueue};
+
+mod nvme;
 
 prism_rt::entry!(main);
 
@@ -94,6 +97,8 @@ fn report_stats() {
 struct Disk {
     t: Option<Transport>,
     q: Option<Virtqueue>,
+    /// The disk is an NVMe namespace (then `t` and `q` are None).
+    nvme: Option<nvme::Nvme>,
     /// Request area: header (16) at 0, status (1) at 16, data from 512.
     req: Option<DmaBuf>,
     ntf: CapSlot,
@@ -130,7 +135,23 @@ impl Disk {
         self.physical_io(write, lba, data)
     }
     fn physical_io(&mut self, write: bool, lba: u64, data: &mut [u8]) -> Result<(), String> {
-        let req = self.req.as_ref().ok_or("no writable target disk (attach a virtio disk)")?;
+        let req = self.req.as_ref().ok_or("no writable target disk (attach a virtio or NVMe disk)")?;
+        if let Some(n) = self.nvme.as_mut() {
+            let sectors = data.len() / SECTOR;
+            if sectors == 0 || sectors > MAX_SECTORS || !data.len().is_multiple_of(SECTOR) {
+                return Err(String::from("bad length"));
+            }
+            if write {
+                req.as_slice()[512..512 + data.len()].copy_from_slice(data);
+            }
+            let started = prism_rt::sys::uptime_us();
+            n.transfer(&[nvme::Io { write, lba, pa: req.pa + 512, bytes: data.len() }])?;
+            note(if write { 0 } else { 1 }, data.len(), prism_rt::sys::uptime_us() - started);
+            if !write {
+                data.copy_from_slice(&req.as_slice()[512..512 + data.len()]);
+            }
+            return Ok(());
+        }
         let q = self.q.as_mut().ok_or("no target disk")?;
         let t = self.t.as_ref().ok_or("no target disk")?;
         let sectors = data.len() / SECTOR;
@@ -185,6 +206,15 @@ impl Disk {
                 let mut piece = mapped[off..off + sectors * SECTOR].to_vec();
                 self.io(true, lba, &mut piece)?;
             }
+            return Ok(());
+        }
+        if let Some(n) = self.nvme.as_mut() {
+            let ios: alloc::vec::Vec<nvme::Io> = writes.iter().map(|&(lba, sectors, off)| nvme::Io { write: true, lba, pa: frame_pa + off as u64, bytes: sectors * SECTOR }).collect();
+            let started = prism_rt::sys::uptime_us();
+            n.transfer(&ios)?;
+            note(0, ios.iter().map(|io| io.bytes).sum(), prism_rt::sys::uptime_us() - started);
+            VEC_STATS.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+            VEC_STATS.1.fetch_add(writes.len() as u64, core::sync::atomic::Ordering::Relaxed);
             return Ok(());
         }
         let q = self.q.as_mut().ok_or("no target disk")?;
@@ -295,6 +325,10 @@ impl Disk {
 
     /// 1 MiB reads at `lbas` into `buf` (one MiB each, in order), all on the queue at once.
     fn read_many(&mut self, buf: &DmaBuf, lbas: &[u64]) -> Result<(), String> {
+        if let Some(n) = self.nvme.as_mut() {
+            let ios: alloc::vec::Vec<nvme::Io> = lbas.iter().enumerate().map(|(i, &lba)| nvme::Io { write: false, lba, pa: buf.pa + (i as u64) * (1 << 20), bytes: 1 << 20 }).collect();
+            return n.transfer(&ios);
+        }
         let q = self.q.as_mut().ok_or("no target disk")?;
         let t = self.t.as_ref().ok_or("no target disk")?;
         let slots = self.slots.as_ref().ok_or("no request slots")?;
@@ -331,6 +365,12 @@ impl Disk {
         self.physical_flush()
     }
     fn physical_flush(&mut self) -> Result<(), String> {
+        if let Some(n) = self.nvme.as_mut() {
+            let started = prism_rt::sys::uptime_us();
+            n.flush()?;
+            note(2, 0, prism_rt::sys::uptime_us() - started);
+            return Ok(());
+        }
         let req = self.req.as_ref().ok_or("no target disk")?;
         let q = self.q.as_mut().ok_or("no target disk")?;
         let t = self.t.as_ref().ok_or("no target disk")?;
@@ -397,11 +437,13 @@ impl Disk {
             Ok((start, sectors)) => {
                 self.meta_start = start;
                 self.meta_sectors = sectors;
+                let dev = self.t.as_ref().map(|t| t.dev).or(self.nvme.as_ref().map(|n| n.dev));
                 dprintln!(
-                    "blkd: virtio-blk at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
-                    self.t.as_ref().map_or(0, |t| t.dev.bus),
-                    self.t.as_ref().map_or(0, |t| t.dev.slot),
-                    self.t.as_ref().map_or(0, |t| t.dev.func),
+                    "blkd: {} at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
+                    if self.nvme.is_some() { "nvme" } else { "virtio-blk" },
+                    dev.map_or(0, |d| d.bus),
+                    dev.map_or(0, |d| d.slot),
+                    dev.map_or(0, |d| d.func),
                     self.capacity / 2048,
                     if self.flush { ", flush" } else { "" },
                     sectors / 2048,
@@ -454,7 +496,33 @@ impl Disk {
 fn main(_arg: u64) {
     let ntf = ipc::notification_create().expect("blk notification");
     let Some(t) = Transport::open(&BLK_IDS, ntf, BIT_IRQ) else {
-        dprintln!("blkd: no virtio-blk device; serving nothing");
+        // No virtio disk: an NVMe one (real hardware, or QEMU's `-device nvme`).
+        if let Some(n) = nvme::Nvme::open(ntf, BIT_IRQ) {
+            dprintln!("blkd: nvme controller {:?}, namespace 1 of {} MiB, write cache {}", n.model, n.sectors / 2048, n.write_cache);
+            let capacity = n.sectors;
+            let mut disk = Disk {
+                slots: None,
+                t: None,
+                q: None,
+                req: Some(DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer")),
+                flush: n.write_cache,
+                nvme: Some(n),
+                ntf,
+                capacity,
+                physical: capacity,
+                staged: None,
+                meta_start: 0,
+                meta_sectors: 0,
+                esp_start: 0,
+                esp_sectors: 0,
+                data_start: 0,
+                data_sectors: 0,
+            };
+            disk.scan();
+            disk.probe_depth();
+            serve(&mut disk, slots::ARG0);
+        }
+        dprintln!("blkd: no virtio-blk or NVMe device; serving nothing");
         serve_none(slots::ARG0);
     };
     let features = match t.negotiate(F_FLUSH) {
@@ -483,6 +551,7 @@ fn main(_arg: u64) {
         slots: Some(slots),
         t: Some(t),
         q: Some(q),
+        nvme: None,
         req: Some(req),
         ntf,
         capacity,
@@ -502,7 +571,7 @@ fn main(_arg: u64) {
 }
 
 fn serve_none(ep: CapSlot) -> ! {
-    let mut disk = Disk { slots: None, t:None, q:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
+    let mut disk = Disk { slots: None, t:None, q:None, nvme:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
         meta_start:0, meta_sectors:0, esp_start:0, esp_sectors:0, data_start:0, data_sectors:0 };
     serve(&mut disk, ep);
 }
