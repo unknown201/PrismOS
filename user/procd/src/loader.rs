@@ -35,12 +35,12 @@ pub fn write_program_info(process: CapSlot, framebuffer: FramebufferInfo, args: 
         ramdisk_frames: 0,
         memory_pool_frames: 0,
         args_len: 0,
-        args: [0; 128],
+        args: [0; prism_abi::ARGS_MAX],
         node_len: 0,
         node: [0; 32],
     };
     let a = args.as_bytes();
-    let n = a.len().min(128);
+    let n = a.len().min(prism_abi::ARGS_MAX);
     pi.args[..n].copy_from_slice(&a[..n]);
     pi.args_len = n as u32;
     let nb = node.as_bytes();

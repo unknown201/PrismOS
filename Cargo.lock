@@ -1187,6 +1187,7 @@ dependencies = [
 name = "procd"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "prism-abi",
  "prism-elf",
  "prism-netcfg",

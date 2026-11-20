@@ -83,6 +83,21 @@ def check_latency(case, data, limits):
     over = {k: worst[k] for k, limit in limits.items() if worst[k] > limit}
     print(f'stress {case}: linuxd wake-up latency {worst} ms')
     assert not over, f'stress {case}: wake-ups waited longer than allowed: {over} ms (limits {limits})'
+# tools/fixtures over HTTP for `store fetch` (the pin-check archives), on this PC.
+FIXTURE_PORT = 18080 + PORTS
+PIN_A = '333a074a17c27083a8971cfcbc665506c91a091525c1b8152bb2a278e0b076e2'  # pin-check-a.tar, what linux/pin-check pins
+PIN_B = 'b123b1163a63bb76c6bd21bcfb2be0ceb7a92efc9da0b366d5cf056e491d858a'  # pin-check-b.tar, a swapped archive
+
+
+def serve_fixtures():
+    import functools
+    import http.server
+    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(ROOT / 'tools/fixtures'))
+    handler.log_message = lambda *a: None
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', FIXTURE_PORT), handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+
+
 STREAM_PORT = 15999  # the stress fixture in the image knows this one
 STREAM_MIB = int(os.environ.get('PRISM_STREAM_MIB', '24'))
 
@@ -414,6 +429,22 @@ def main():
                 cases += [(f'run stress-linux {case} {seconds}', f'stress-linux: {case} OK'.encode())
                           for case, seconds in STRESS_C_CASES if not chosen or case in chosen]
             elif options.python:
+                # Root file systems by digest (store fetch --blake3, rootfs_digest): no
+                # `installed` without a digest; a wrong digest keeps and tags nothing; a
+                # manifest pinned to one archive refuses another (in the audit trail), and
+                # runs on its own.
+                serve_fixtures()
+                fetch = f'store fetch http://10.0.2.2:{FIXTURE_PORT}/pin-check-%s.tar /lib/linux/pin-check-rootfs.tar %s rootfs:pin-check-rootfs.tar installed'
+                cases += [
+                    (fetch % ('b', ''), b'needs its digest'),
+                    (fetch % ('b', f'--blake3 {PIN_A}'), b'nothing kept or tagged'),
+                    ('store find rootfs:pin-check-rootfs.tar', b' node(s)'),
+                    (fetch % ('b', f'--blake3 {PIN_B}'), b'BLAKE3 verified'),
+                    ('run pin-check', b'the manifest pins'),
+                    ('user audit 5 pin-check', b'rootfs:pin-check-rootfs.tar'),
+                    (fetch % ('a', f'--blake3 {PIN_A}'), b'BLAKE3 verified'),
+                    ('run pin-check', b'hello from a static musl binary'),
+                ]
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
                 cases.append(('stop gpu-linux-denied', b'gpu-linux-denied: stopping'))
@@ -555,6 +586,8 @@ def main():
                         data += until(b'\n')
                     if expect.startswith(b'share-probe: '):
                         assert re.search(rb'share-probe: r[ow] OK', data), data.decode(errors='replace')[-2000:]
+                if command == 'store find rootfs:pin-check-rootfs.tar':
+                    assert b'\n0 node(s)' in data or data.lstrip().startswith(b'0 node(s)') or b'> 0 node(s)' in data or b' 0 node(s)' in data, data.decode(errors='replace')[-1500:]
                 if command.startswith('run signal-target'):
                     # The rest of its line (one write, so it comes whole or nearly).
                     if not re.search(rb'sleeper \d+ waiting', data):

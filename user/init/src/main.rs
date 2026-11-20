@@ -801,12 +801,12 @@ fn spawn(elf_bytes: &[u8], name: &str, args: &str, fb: &FramebufferInfo, grants:
         ramdisk_len: 0,
         ramdisk_frames: 0,
         memory_pool_frames: 0,
-        args_len: args.len().min(128) as u32,
-        args: [0; 128],
+        args_len: args.len().min(prism_abi::ARGS_MAX) as u32,
+        args: [0; prism_abi::ARGS_MAX],
         node_len: 0,
         node: [0; 32],
     };
-    pi.args[..args.len().min(128)].copy_from_slice(&args.as_bytes()[..args.len().min(128)]);
+    pi.args[..args.len().min(prism_abi::ARGS_MAX)].copy_from_slice(&args.as_bytes()[..args.len().min(prism_abi::ARGS_MAX)]);
     // SAFETY: fresh writable page large enough for ProgramInfo.
     unsafe { (info_va as *mut ProgramInfo).write(pi) };
     let _ = mem::unmap_from(0, info_va, 1);
