@@ -953,7 +953,7 @@ fn listen(t: &mut Task, fd: u64, backlog: u64) -> Result<i64, i64> {
     let ip = s.bound_ip;
     // Asked before the request is built: both use this thread's IPC buffer.
     let ep = crate::netsel::pick_bound(t, ip)?.unwrap_or_else(|| netd_of(t));
-    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).word(ip as u64).call(ep).map_err(|_| EIO)?;
+    let r = ipc::Message::new(net::TCP_LISTEN).word(port as u64).word(backlog.clamp(1, 8)).word(ip as u64).word((backlog as u32 as i32).clamp(1, 4096) as u64).call(ep).map_err(|_| EIO)?;
     match r.label() {
         0 => {}
         // No network of its own: nothing may connect to it (`network = ...` in its manifest).
