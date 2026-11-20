@@ -607,6 +607,40 @@ impl Vfs {
 
     /// If `path` (relative to directory node `base`) lies inside the shared file system
     /// mount, the path inside that file system (absolute, starting with `/`).
+    /// `path` (relative to `base` unless absolute) as an absolute Linux path without `.`,
+    /// `..` or doubled slashes.
+    pub fn abs_path(&self, base: usize, path: &str) -> String {
+        let abs = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", self.path_of(base), path) };
+        let mut parts: Vec<&str> = Vec::new();
+        for p in abs.split('/') {
+            match p {
+                "" | "." => {}
+                ".." => {
+                    parts.pop();
+                }
+                x => parts.push(x),
+            }
+        }
+        alloc::format!("/{}", parts.join("/"))
+    }
+
+    /// The Linux path of store (or share) path `rel`: the longest mount target containing it.
+    pub fn linux_path(&self, rel: &str) -> Option<String> {
+        let mut best: Option<(&str, &str)> = None;
+        for (l, f) in &self.mounts {
+            let f = f.as_str();
+            if !f.starts_with(MEMORY_PREFIX)
+                && (rel == f || f == "/" || rel.strip_prefix(f).is_some_and(|r| r.starts_with('/')))
+                && best.is_none_or(|(_, b)| f.len() > b.len())
+            {
+                best = Some((l.as_str(), f));
+            }
+        }
+        let (l, f) = best?;
+        let rest = if f == "/" { rel } else { &rel[f.len()..] };
+        Some(alloc::format!("{}/{}", l.trim_end_matches('/'), rest.trim_start_matches('/')))
+    }
+
     pub fn mount_rel(&self, base: usize, path: &str) -> Option<String> {
         let abs = if path.starts_with('/') { String::from(path) } else { alloc::format!("{}/{}", self.path_of(base), path) };
         let mut parts: Vec<&str> = Vec::new();

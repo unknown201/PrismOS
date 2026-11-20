@@ -1854,14 +1854,29 @@ fn fchdir(t: &mut Task, fd: u64) -> R {
             t.cwd = n;
             Ok(0)
         }
+        // A store folder opened through a mount: its Linux path, as chdir.
+        FdKind::RemoteDir(ref rel) => {
+            let path = t.vfs.linux_path(rel).ok_or(EACCES)?;
+            t.cwd = t.vfs.mkdir_p(&path)?;
+            Ok(0)
+        }
         _ => Err(ENOTDIR),
     }
 }
 
 fn chdir(t: &mut Task, path: u64) -> R {
     let path = t.mm.cstr(path)?;
-    if t.vfs.mount_rel(t.cwd, &path).is_some_and(|r| r != "/") {
-        return Err(EACCES); // the working directory stays in the private tree
+    if let Some(rel) = t.vfs.mount_rel(t.cwd, &path)
+        && rel != "/"
+    {
+        // A folder of a store or share mount (Redis's `dir /data`, a shell's `cd`). The
+        // working directory is a node of the private tree, so the folder gets a placeholder
+        // there; paths relative to it resolve through the mount, which every call asks first.
+        if !remote::stat(&rel)?.is_dir {
+            return Err(ENOTDIR);
+        }
+        t.cwd = t.vfs.mkdir_p(&t.vfs.abs_path(t.cwd, &path))?;
+        return Ok(0);
     }
     let node = t.vfs.resolve(t.cwd, &path, true)?.2.ok_or(ENOENT)?;
     if !t.vfs.nodes[node].is_dir() {
