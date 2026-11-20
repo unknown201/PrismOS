@@ -385,7 +385,7 @@ def main():
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
                 serve_stream(STREAM_PORT)
                 cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
-                cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
+                cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK; flock and prctl OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
                 cases.append(('run loopback-check-a', b'python-probe: localhost TCP exchange OK a'))
