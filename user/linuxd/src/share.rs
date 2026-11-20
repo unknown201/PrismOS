@@ -275,7 +275,7 @@ pub fn fstatfs(ino: u64) -> Result<(u64, u64), i64> {
 }
 
 /// Make the mount's folder on the share and its missing parents, where they may be made
-/// (under a `share::WRITABLE` directory); the server refuses the rest, quietly. Best
+/// (where sharefsd lets this owner write); the rest is refused, quietly. Best
 /// effort at program start: Frigate's `os.makedirs(RECORD_DIR)` assumes the parent exists.
 pub fn ensure_folder(path: &str) {
     let Ok((tree, sub)) = resolve(path) else { return };

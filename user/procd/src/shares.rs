@@ -16,6 +16,9 @@
 //! like the record, then the `server/share` one). Passwords never appear here or in a
 //! manifest: they come from the host (fw_cfg `opt/prism/share-credentials`).
 //!
+//! A native component names what it uses the same way (`mounts = ["spool=share:<record>/
+//! <path>"]`, checked the same) and asks sharefsd for it by label (`share::MOUNT`).
+//!
 //! A component declares each share it uses (`[[component.share]] name = "frigate-media"
 //! mode = "rw"`) and mounts a path inside it (`/media/frigate/recordings=share:frigate-media/
 //! prismos-frigate/recordings`). procd refuses to start it unless the record exists, the
@@ -279,7 +282,15 @@ pub fn check(badge: u64, program: &str, services: Vec<String>) -> Result<Vec<Str
 pub fn register(badge: u64, services: &[String]) -> Result<(), String> {
     for (name, rw) in declared(services) {
         let r = record(name)?;
-        let text = alloc::format!("{}\0{}\0{}\0{}", r.name, r.target, r.folders.join(","), r.credential);
+        // Its mounts in this share, by label (a native program asks for them: share::MOUNT).
+        let prefix = alloc::format!("share://{}{name}/", share::DECLARED);
+        let mounts: Vec<String> = services
+            .iter()
+            .filter_map(|s| s.strip_prefix("mount="))
+            .filter_map(|m| m.split_once('='))
+            .filter_map(|(label, target)| target.split_whitespace().next().and_then(|t| t.strip_prefix(prefix.as_str())).map(|p| alloc::format!("{label}={p}")))
+            .collect();
+        let text = alloc::format!("{}\0{}\0{}\0{}\0{}", r.name, r.target, r.folders.join(","), r.credential, mounts.join(";"));
         let reply = prism_rt::ipc::Message::new(share::GRANT).word(badge).word((rw && r.rw) as u64).bytes(text.as_bytes()).call(crate::SHAREFS);
         match reply {
             Ok(m) if m.label() == 0 => {}

@@ -1559,9 +1559,15 @@ pub mod share {
     pub const STATFS: u64 = 17;
     /// From procd (badge 0) before it starts a program that declares a share: data[0] =
     /// the program's badge, data[1] = 1 when it may write, bytes "name\0server/share\0
-    /// folder,folder\0credential" (from the share record; credential may be empty). The
-    /// program then CONNECTs to `@name` and sees only those folders. Reply 0.
+    /// folder,folder\0credential\0mounts" (from the share record; credential may be
+    /// empty; mounts: the component's `label=path` mounts inside this share, `;`
+    /// separated, for MOUNT). The program then CONNECTs to `@name` and sees only those
+    /// folders. Reply 0.
     pub const GRANT: u64 = 18;
+    /// A native program's mount by its label (the manifest's `mounts = ["spool=share:
+    /// <record>/<path>"]`, checked by procd): bytes = label. Reply: data[0] = tree (the
+    /// record's view, as CONNECT `@record` gives), bytes from data[1] = the path inside it.
+    pub const MOUNT: u64 = 19;
     /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
     pub const DECLARED: char = '@';
 
@@ -1572,13 +1578,6 @@ pub mod share {
     pub const OPEN_DIRECTORY: u64 = 16;
     /// Payload bytes per READ/WRITE/READDIR reply.
     pub const MAX_BYTES: usize = (super::IPC_DATA_WORDS - 2) * 8;
-    /// The top-level directories of a share that may be written (each made by whoever
-    /// uses it first); every other path is read-only, whatever the server allows.
-    pub const WRITABLE: &[&str] = &[SCRATCH, FRIGATE];
-    /// Tests and benchmarks.
-    pub const SCRATCH: &str = "prismos-scratch";
-    /// Frigate's recordings, clips and exports (`linux/frigate/frigate.manifest.toml`).
-    pub const FRIGATE: &str = "prismos-frigate";
     pub const PORT: u16 = 445;
 }
 
