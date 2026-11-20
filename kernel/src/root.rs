@@ -113,7 +113,7 @@ pub fn create(info: &BootInfo) -> Arc<Process> {
             ramdisk_frames: rd_frames as u64,
             memory_pool_frames: pool.remaining.load(core::sync::atomic::Ordering::Relaxed) as u64,
             args_len: 0,
-            args: [0; 128],
+            args: [0; prism_abi::ARGS_MAX],
             node_len: 0,
             node: [0; 32],
         };

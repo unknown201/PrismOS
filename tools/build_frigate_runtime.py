@@ -13,6 +13,7 @@ import tarfile
 import urllib.request
 import io
 import struct
+import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out/frigate-runtime'
@@ -401,6 +402,18 @@ def write_rootfs(index, selected, seed=None):
     (OUT / 'python').write_bytes((OUT / 'content' / index[resolve(index, 'usr/bin/python3.11')]['content']).read_bytes())
     (OUT / 'selected.json').write_text(json.dumps(selected, indent=2) + '\n')
     print(f'Assembled full native runtime: {target.stat().st_size >> 20} MiB, {len(selected)} files.', flush=True)
+    write_digest(target)
+
+
+def write_digest(target):
+    """The archive's BLAKE3 (`cargo xtask digest`), printed and written to `<target>.blake3`:
+    what `store fetch ... --blake3` and a manifest's `rootfs_digest` take (cargo xtask
+    probe-boot pins the manifests it packs with it)."""
+    line = subprocess.run(['cargo', 'xtask', 'digest', str(target)], cwd=ROOT, check=True, capture_output=True, text=True).stdout.split()
+    digest = line[0]
+    (target.parent / (target.name + '.blake3')).write_text(f'{digest}  {target.name}\n')
+    print(f'{target.name}: BLAKE3 {digest}', flush=True)
+    return digest
 
 
 def main():

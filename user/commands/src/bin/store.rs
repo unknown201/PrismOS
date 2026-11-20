@@ -110,15 +110,46 @@ fn put(o: &mut Out, path: &str, text: &str, append: bool) -> Result<(), String> 
     Ok(())
 }
 
-/// `store fetch <url> <path> [tags...]`: an HTTP file into the store as it streams in (a
-/// root file system archive to install: `rootfs:<name> installed`), never held whole here.
-fn fetch(o: &mut Out, url: &str, path: &str, tags: &[&str]) -> Result<(), String> {
+/// `store fetch <url> <path> [--blake3 <hex>] [tags...]`: an HTTP file into the store as it
+/// streams in (a root file system archive to install: `rootfs:<name> installed`), never held
+/// whole here.
+///
+/// With `--blake3` the content must have that BLAKE3 digest (casd's content digest, the one
+/// pkgd and `rootfs_digest` in manifests use): it is written to a node with no path and no
+/// tags, and only when the digest matches does it get its path, its tags and a `blake3`
+/// attribute; otherwise the node is deleted and nothing is tagged. Without a digest the
+/// `installed` tag is refused (spec 5.6: installed code is digest-verified).
+fn fetch(o: &mut Out, url: &str, path: &str, args: &[&str]) -> Result<(), String> {
     use prism_commands::llm::gpu::Gpu;
     use prism_commands::llm::http::Stream;
+    let mut want: Option<String> = None;
+    let mut tags: Vec<&str> = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "--blake3" {
+            let hex = args.get(i + 1).ok_or("--blake3 needs the 64-hex-digit digest")?;
+            if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(String::from("--blake3 needs the 64-hex-digit digest"));
+            }
+            want = Some(hex.to_ascii_lowercase());
+            i += 2;
+        } else {
+            tags.push(args[i]);
+            i += 1;
+        }
+    }
+    if want.is_none() && tags.contains(&"installed") {
+        return Err(String::from("refused: an installed file needs its digest (`store fetch <url> <path> --blake3 <digest> ... installed`)"));
+    }
     let st = s();
     let mut stream = Stream::get(url)?;
     let frame = Gpu::frame(4 << 20)?;
-    let id = st.create(tags, Some(path), true).map_err(|e| alloc::format!("{path}: {}", e.msg))?;
+    // Checked first: no path and no tags until the content is what was asked for.
+    let id = match &want {
+        Some(_) => st.create(&[], None, false),
+        None => st.create(&tags, Some(path), true),
+    }
+    .map_err(|e| alloc::format!("{path}: {}", e.msg))?;
     let (h, _) = st.open(id, prism_abi::store::OPEN_WRITE | prism_abi::store::OPEN_TRUNC).map_err(|e| e.msg)?;
     let t0 = prism_rt::sys::uptime_ms();
     let mut at = 0u64;
@@ -134,10 +165,38 @@ fn fetch(o: &mut Out, url: &str, path: &str, tags: &[&str]) -> Result<(), String
         at += n as u64;
     };
     let closed = st.close(h).map_err(|e| e.msg);
-    result.and(closed)?;
+    if let Err(e) = result.and(closed.map(|_| ())) {
+        if want.is_some() {
+            let _ = st.delete(id);
+        }
+        return Err(e);
+    }
+    if let Some(want) = &want {
+        let got = st.digest(id).map(|d| d.iter().map(|b| alloc::format!("{b:02x}")).collect::<String>());
+        match got {
+            Ok(got) if got == *want => {}
+            got => {
+                let _ = st.delete(id);
+                let got = got.map(|g| alloc::format!("{}..", &g[..16])).unwrap_or_else(|e| e.msg);
+                return Err(alloc::format!("refused: {url} has BLAKE3 {got}, not {}..; nothing kept or tagged", &want[..16]));
+            }
+        }
+        let placed = (|| {
+            st.alias_set(id, path, true)?;
+            st.set_attr(id, "blake3", want.as_bytes())?;
+            for t in &tags {
+                st.tag(id, t)?;
+            }
+            Ok::<_, prism_store::Error>(())
+        })();
+        if let Err(e) = placed {
+            let _ = st.delete(id);
+            return Err(alloc::format!("{path}: {}", e.msg));
+        }
+    }
     let ms = (prism_rt::sys::uptime_ms() - t0).max(1);
-    let _ = write!(o, "fetched {at} bytes into {path} ({}) in {} s, {} MiB/s
-", st.label(id), ms / 1000, at * 1000 / ms >> 20);
+    let _ = write!(o, "fetched {at} bytes into {path} ({}) in {} s, {} MiB/s{}\r\n", st.label(id), ms / 1000, at * 1000 / ms >> 20,
+        if want.is_some() { ", BLAKE3 verified" } else { "" });
     Ok(())
 }
 

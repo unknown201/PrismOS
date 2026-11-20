@@ -777,11 +777,25 @@ fn keep_rootfs(name: &str, source: u64, frame: FileFrame) -> FileFrame {
     }
 }
 
-fn file_frame(name: &str) -> Result<FileFrame, String> {
+/// The BLAKE3 digest a manifest pins its root file system to (`rootfs_digest`), against what
+/// was found: a mismatch refuses the start, and the refusal is in the audit trail.
+fn check_rootfs(name: &str, pin: Option<&str>, got: impl FnOnce() -> Result<[u8; 32], String>, badge: u64) -> Result<(), String> {
+    let Some(pin) = pin else { return Ok(()) };
+    let got: String = got()?.iter().map(|b| alloc::format!("{b:02x}")).collect();
+    if got.eq_ignore_ascii_case(pin) {
+        return Ok(());
+    }
+    prism_rt::auth::note(AUTHD, badge, false, "run", &alloc::format!("rootfs:{name} (BLAKE3 {}.., the manifest pins {}..)", &got[..16], &pin[..pin.len().min(16)]));
+    Err(alloc::format!("{name}: refused: its BLAKE3 is {}.., the manifest pins {}.. (rootfs_digest)", &got[..16], &pin[..pin.len().min(16)]))
+}
+
+fn file_frame(name: &str, pin: Option<&str>, badge: u64) -> Result<FileFrame, String> {
     let store = prism_store::Store(STORE);
     let (prefix, rest, _) = prism_store::identity(name);
     match store.installed(&alloc::format!("{prefix}{rest}")) {
         Ok(Some(id)) => {
+            // casd's content digest (kept with the object: computed once, not per start).
+            check_rootfs(name, pin, || store.digest(id).map_err(|e| alloc::format!("{name}: digest: {e}")), badge)?;
             let size = store.resolve(&alloc::format!("#{id}")).map_err(|e| alloc::format!("{name}: {e}"))?.size;
             let len = usize::try_from(size).map_err(|_| alloc::format!("{name}: too large"))?;
             // linuxd reads it from the store as the program uses its files: nothing of it
@@ -808,6 +822,7 @@ fn file_frame(name: &str) -> Result<FileFrame, String> {
         }
         Ok(None) => {
             let entry = archive().find(name).ok_or_else(|| alloc::format!("{name}: rootfs not found"))?;
+            check_rootfs(name, pin, || Ok(*blake3::hash(entry.data).as_bytes()), badge)?;
             // The ramdisk's own frame, read-only, with where the archive sits in it: no
             // copy (a copy of Frigate's took 1.8 GiB for as long as the program ran).
             let (base, _) = *RAMDISK.lock();
@@ -885,7 +900,8 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
 /// native programs. The program acts in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot], pool: CapSlot, node: &str) -> Result<LinuxSpawn, String> {
-    let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(file_frame).transpose()?;
+    let pin = services.iter().find_map(|s| s.strip_prefix("rootfs-digest="));
+    let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(|name| file_frame(name, pin, badge)).transpose()?;
     let shared = linux_shared(services);
     let (process, linuxd) = if shared {
         let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;

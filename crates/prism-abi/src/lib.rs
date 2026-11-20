@@ -552,6 +552,10 @@ pub mod slots {
 
 pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"
 
+/// The longest command line a program is handed (ProgramInfo::args). 512: a `store fetch`
+/// with a URL, a path, a 64-digit BLAKE3 digest and tags did not fit in the 128 it was.
+pub const ARGS_MAX: usize = 512;
+
 /// Read-only page mapped at `PROGRAM_INFO_ADDR` in every process.
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -564,7 +568,7 @@ pub struct ProgramInfo {
     pub memory_pool_frames: u64,
     /// Command line handed to the program by `procd` (NUL-padded).
     pub args_len: u32,
-    pub args: [u8; 128],
+    pub args: [u8; ARGS_MAX],
     /// Name of the node this process runs on (NUL-padded).
     pub node_len: u32,
     pub node: [u8; 32],
@@ -572,7 +576,7 @@ pub struct ProgramInfo {
 
 impl ProgramInfo {
     pub fn args(&self) -> &str {
-        core::str::from_utf8(&self.args[..(self.args_len as usize).min(128)]).unwrap_or("")
+        core::str::from_utf8(&self.args[..(self.args_len as usize).min(ARGS_MAX)]).unwrap_or("")
     }
     pub fn node(&self) -> &str {
         core::str::from_utf8(&self.node[..(self.node_len as usize).min(32)]).unwrap_or("")
