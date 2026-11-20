@@ -83,14 +83,14 @@ pub const PACKAGES: &[Package] = &[
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
         programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"],
-        manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view"],
+        manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view", "detect-thief"],
         linux: &[
             "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
             "futex-fault", "gpu-linux-denied", "gpu-linux-probe", "isolation-beat", "isolation-hog",
             "isolation-load", "loopback-check-a", "loopback-check-b", "share-bench", "share-bench-lan",
             "share-check", "share-list-lan", "share-local-check", "share-media-check", "share-media-lan",
             "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
-            "signal-isolation", "signal-target", "rec-decode-check", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
+            "signal-isolation", "signal-target", "rec-decode-check", "detect-thief-linux", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
             "madvise-check", "pin-check", "isolation-budget", "isolation-toobig",
         ],
         libs: &["gpu-buffer", "musl-compat"],

@@ -190,6 +190,9 @@ def main():
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018).
+    if os.environ.get('PRISM_LINUX_INSTANCE'):
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
     with open(OUT / 'recorder-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         serial = None
@@ -237,6 +240,19 @@ def main():
                 line = [l for l in text.splitlines() if 'recorder pictures OK' in l][-1]
                 print('recorder: refused until use service:gpu-detect was allowed OK', flush=True)
                 print(f'recorder: {line.strip()}', flush=True)
+                # The recorder keeps putting `test` for rec-decode-check's principal; programs
+                # of other principals, with gpu-detect of their own, must not reach it.
+                command('policy allow use service:gpu-detect to svc:detect-thief', b'rule added', 30)
+                text = command('run detect-thief', b'detect-steal: ', 60)
+                text += until(b'\n', 5).decode(errors='replace')
+                assert 'detect-steal: OK' in text, text[-3000:]
+                print(f"recorder: {[l for l in text.splitlines() if 'detect-steal: OK' in l][-1].strip()}", flush=True)
+                command('policy allow use service:gpu-detect to svc:detect-thief-linux', b'rule added', 30)
+                text = command('run detect-thief-linux', b'python-probe: picture steal', 120)
+                text += until(b'\n', 5).decode(errors='replace')
+                assert 'python-probe: picture steal OK' in text, text[-3000:]
+                print(f"recorder: {[l for l in text.splitlines() if 'picture steal OK' in l][-1].strip()}", flush=True)
+                command('stop detect-thief-linux', b'prism> ', 30)
                 command('stop rec-decode-check', b'prism> ', 30)
                 print("recorder: a detect stream's pictures reach a Linux program of the workload OK", flush=True)
                 return

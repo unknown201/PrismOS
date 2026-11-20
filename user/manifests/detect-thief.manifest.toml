@@ -1,0 +1,13 @@
+# Test (tools/test_recorder.py --decode): beside rec-decode-check, with gpu-detect under a
+# principal of its own, `hello --detect-steal` tries to reach that workload's pictures by
+# naming owners and minting other badges. Needs `policy allow use service:gpu-detect to
+# svc:detect-thief`.
+[program]
+name = "detect-thief"
+
+[[component]]
+name = "detect-thief"
+binary = "hello"
+args = "--detect-steal"
+services = ["gpu-detect"]
+movable = false

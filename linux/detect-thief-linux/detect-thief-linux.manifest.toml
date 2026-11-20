@@ -1,0 +1,19 @@
+# Test (tools/test_recorder.py --decode): a Linux program with gpu-detect under a principal
+# of its own asks for rec-decode-check's picture `test` while the recorder keeps putting it:
+# it must get nothing (detectd keys pictures by the badge procd gave its linuxd, and nothing
+# in the request names an owner). Needs `policy allow use service:gpu-detect to
+# svc:detect-thief-linux`.
+[program]
+name = "detect-thief-linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "detect-thief-linux"
+abi = "linux"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /picture-steal.py test 64 48 5"
+services = ["gpu-detect"]
+movable = false

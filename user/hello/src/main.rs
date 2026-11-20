@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--detect-steal") {
+        say(&match detect_steal() {
+            Ok(s) => alloc::format!("\r\ndetect-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ndetect-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
             Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
@@ -223,6 +230,59 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--detect-steal` (run detect-thief, beside rec-decode-check; tools/test_recorder.py
+// --decode): with the gpu-detect capability procd gave it (ARG7, badged with its own
+// principal), it tries to reach another owner's pictures. The capability must not carry
+// DERIVE (no other badge can be minted from it), naming any owner in the request must change
+// nothing (GET of `test` gives nothing for owners 0..=300), and its PUTs, whatever owner
+// they name, must all land under its own principal.
+fn detect_steal() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::detect::{PICTURE_GET, PICTURE_PUT};
+    let detect = slots::ARG7;
+    let (_, rights) = cap::identify(detect).map_err(|e| alloc::format!("identify ARG7: {e:?}"))?;
+    if rights.contains(Rights::DERIVE) {
+        return Err(alloc::format!("the detect capability carries DERIVE ({rights:?})"));
+    }
+    let other = prism_abi::auth::badge(prism_abi::auth::P_FIRST, 1);
+    if let Ok(c) = cap::mint(0, detect, 0, Rights::SEND | Rights::GRANT, other) {
+        let _ = cap::delete(c);
+        return Err(String::from("minted another badge from the detect capability"));
+    }
+    let len = 64 * 48 * 3 / 2;
+    let (frame, va) = mem::alloc_mapped(2).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    let get = |owner: u64| -> Result<(u64, u64, u8), String> {
+        // SAFETY: two pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile(va as *mut u8, 0) };
+        let r = ipc::Message::new(PICTURE_GET).word(owner).word(0).word(len as u64).bytes(b"test").cap(frame).call(detect).map_err(|e| alloc::format!("GET: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("GET for owner {owner}: error {}", r.label()));
+        }
+        // SAFETY: as above.
+        Ok((r.word(0), r.word(1), unsafe { core::ptr::read_volatile(va as *const u8) }))
+    };
+    for owner in 0..=300u64 {
+        let (sequence, written, _) = get(owner)?;
+        if sequence != 0 || written != 0 {
+            return Err(alloc::format!("GET naming owner {owner} gave picture {sequence}"));
+        }
+    }
+    // SAFETY: as above; `len` bytes fit two pages.
+    unsafe { core::ptr::write_bytes(va as *mut u8, 0xEE, len) };
+    let puts = 40u64;
+    for owner in 0..puts {
+        let r = ipc::Message::new(PICTURE_PUT).word(owner * 7).word(0).word(64).word(48).bytes(b"test").cap(frame).call(detect).map_err(|e| alloc::format!("PUT: {e:?}"))?;
+        if r.label() != 0 {
+            return Err(alloc::format!("PUT naming owner {}: error {}", owner * 7, r.label()));
+        }
+    }
+    let (sequence, written, first) = get(12345)?;
+    let _ = cap::delete(frame);
+    if sequence != puts || written != 1 || first != 0xEE {
+        return Err(alloc::format!("its own picture after {puts} PUTs: sequence {sequence}, written {written}, byte {first:#x}"));
+    }
+    Ok(alloc::format!("rights {rights:?}, mint refused, owners 0..=300 gave nothing, {puts} PUTs naming others all its own"))
+}
 
 fn frame_sub_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::Error;
