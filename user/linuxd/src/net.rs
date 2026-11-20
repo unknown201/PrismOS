@@ -273,6 +273,8 @@ pub struct Socket {
     pub dgram: bool,
     /// The default destination of a connected UDP socket.
     pub peer: Option<(u32, u16)>,
+    /// TCP_NODELAY as the program set it (given to netd once the socket has a handle).
+    pub nodelay: bool,
 }
 
 /// Marks a UDP handle in `SockState::Connected` (netd's UDP handles are a space of their own).
@@ -280,7 +282,7 @@ pub const UDP_TAG: u64 = 1 << 48;
 
 impl Socket {
     fn stream(state: SockState, ep: CapSlot) -> Socket {
-        Socket { state, refs: 1, bound_port: 0, bound_ip: 0, ep, connecting: false, dgram: false, peer: None }
+        Socket { state, refs: 1, bound_port: 0, bound_ip: 0, ep, connecting: false, dgram: false, peer: None, nodelay: false }
     }
 }
 
@@ -887,7 +889,7 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
             }
             r
         }
-        SYS_SETSOCKOPT => sock_of(t, a[0]).map(|_| 0),
+        SYS_SETSOCKOPT => setsockopt(t, a),
         SYS_GETSOCKOPT => getsockopt(t, a),
         SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 => {
             let ei = t.epolls.len();
@@ -1113,7 +1115,11 @@ fn connect(t: &mut Task, fd: u64, addr: u64, len: u64) -> Action {
             s.state = SockState::Connected(h);
             s.ep = hep;
             s.connecting = true;
+            let nodelay = s.nodelay;
             subscribe(hep, h);
+            if nodelay {
+                let _ = ipc::Message::new(net::TCP_NODELAY).word(h).word(1).call(hep);
+            }
         }
         let s = t.sockets[si].as_mut().ok_or(EBADF)?;
         let SockState::Connected(h) = s.state else { return Err(EINVAL) };
@@ -1551,6 +1557,26 @@ fn sockname(t: &mut Task, fd: u64, addr: u64, lenp: u64, peer: bool) -> Result<i
     Ok(0)
 }
 
+/// setsockopt(2): TCP_NODELAY reaches netd; every other option is accepted and has no
+/// effect. Without it a server that writes a response's header and body apart (nginx with
+/// sendfile, every keep-alive connection) had the body wait for the client's delayed
+/// acknowledgement of the header: about 40 ms a request whatever the load.
+fn setsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
+    let si = sock_of(t, a[0])?;
+    if (a[1], a[2]) == (6, 1) && a[4] >= 4 {
+        let on = u32::from_le_bytes(t.mm.slice(a[3], 4)?.try_into().unwrap()) != 0;
+        if let Some(s) = t.sockets[si].as_mut()
+            && !s.dgram
+        {
+            s.nodelay = on;
+            if let SockState::Listening(h) | SockState::Connected(h) = s.state {
+                let _ = ipc::Message::new(net::TCP_NODELAY).word(h).word(on as u64).call(s.ep);
+            }
+        }
+    }
+    Ok(0)
+}
+
 fn getsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     let si = sock_of(t, a[0])?;
     let (level, name, val, lenp) = (a[1], a[2], a[3], a[4]);
@@ -1565,6 +1591,7 @@ fn getsockopt(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
             _ => 0,
         },
         (1, 7) | (1, 8) => 16384,                                              // SO_SNDBUF / SO_RCVBUF
+        (6, 1) => t.sockets[si].as_ref().is_some_and(|s| s.nodelay) as u32,       // TCP_NODELAY
         (1, 30) => matches!(t.sockets[si].as_ref().map(|s| &s.state), Some(SockState::Listening(_))) as u32, // SO_ACCEPTCONN
         _ => 0,
     };
