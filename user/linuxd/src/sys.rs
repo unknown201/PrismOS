@@ -98,7 +98,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         }
         SYS_MPROTECT => ret(t.mm.protect(a[0], a[1], a[2] as u32).map(|_| 0)),
         SYS_MREMAP => ret(Err(ENOMEM)),
-        SYS_MADVISE => ret(Ok(0)),
+        SYS_MADVISE => ret(madvise(t, a[0], a[1], a[2] as i64)),
         SYS_MSYNC => ret(crate::filemap::sync(&mut t.mm, a[0], a[1], a[2])),
         SYS_GETPID => ret(Ok(t.pid as i64)),
         SYS_GETTID => ret(Ok(t.threads[ti].tid as i64)),
@@ -818,6 +818,33 @@ pub fn fill_random(s: &mut [u8]) {
         *b = x as u8;
     }
     *SEED.lock() = x;
+}
+
+/// madvise(2). MADV_DONTNEED zeroes private memory (`Mm::dontneed`). The hints programs
+/// rely on being accepted are no-ops here: NORMAL, RANDOM, SEQUENTIAL, WILLNEED, FREE (Linux
+/// may free the pages lazily or keep their contents: keeping them is allowed), HUGEPAGE,
+/// NOHUGEPAGE, DONTDUMP, DODUMP. Anything else (REMOVE, DONTFORK, MERGEABLE, COLD,
+/// PAGEOUT, WIPEONFORK, ...) is EINVAL, as on a Linux without that feature: a program
+/// learns it was not done instead of being told it was.
+fn madvise(t: &mut Task, addr: u64, len: u64, advice: i64) -> Result<i64, i64> {
+    const NORMAL: i64 = 0;
+    const RANDOM: i64 = 1;
+    const SEQUENTIAL: i64 = 2;
+    const WILLNEED: i64 = 3;
+    const DONTNEED: i64 = 4;
+    const FREE: i64 = 8;
+    const HUGEPAGE: i64 = 14;
+    const NOHUGEPAGE: i64 = 15;
+    const DONTDUMP: i64 = 16;
+    const DODUMP: i64 = 17;
+    if !addr.is_multiple_of(4096) {
+        return Err(EINVAL);
+    }
+    match advice {
+        DONTNEED => t.mm.dontneed(addr, len).map(|_| 0),
+        NORMAL | RANDOM | SEQUENTIAL | WILLNEED | FREE | HUGEPAGE | NOHUGEPAGE | DONTDUMP | DODUMP => Ok(0),
+        _ => Err(EINVAL),
+    }
 }
 
 /// futex calls the kernel passed on, by operation (0-15) and, for waits, why: [16] a

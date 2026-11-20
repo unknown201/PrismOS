@@ -1,0 +1,10 @@
+# madvise(2) as Linux programs use it (linux/madvise-check/madvise_check.rs, built by
+# tools/build_linux_rust.py): `run madvise-check` prints `madvise-check: OK`.
+[program]
+name = "madvise-check"
+abi = "linux"
+
+[[component]]
+name = "madvise-check"
+binary = "madvise-check"
+latency_class = "interactive"
