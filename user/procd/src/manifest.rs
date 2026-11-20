@@ -223,6 +223,14 @@ impl Manifest {
                                 c.services.push(alloc::format!("rootfs={f}"));
                             }
                         }
+                        "rootfs_digest" => {
+                            // The root file system's BLAKE3 (hex): procd refuses another.
+                            let d = parse_string(value).unwrap_or_default();
+                            if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(alloc::format!("line {}: rootfs_digest is a 64-hex-digit BLAKE3 digest", lineno + 1));
+                            }
+                            c.services.push(alloc::format!("rootfs-digest={}", d.to_ascii_lowercase()));
+                        }
                         "mounts" => {
                             // `"/linux/path=/store/path [tags=a+b]"` or `"/linux/path=?query"`:
                             // the store seen from inside the Linux process (default `/data=/`).

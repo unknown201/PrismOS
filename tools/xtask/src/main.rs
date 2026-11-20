@@ -19,12 +19,16 @@
 //!   cargo xtask linux                  build linux/* in the package container into out/linux
 //!   cargo xtask firmware               fetch the Turing GSP firmware into out/firmware
 //!   cargo xtask cuda                   compile gpu/kernels/*.cu to sm_75 cubins in the package container into out/cuda
+//!   cargo xtask digest <file>...       print each file's BLAKE3 (what `store fetch --blake3`
+//!                                      and a manifest's `rootfs_digest` take)
 //!
 //! Output lands in `out/`: prism-core (ELF), initrd.tar, prismos.img.
 
 mod image;
 mod media;
 mod optional;
+mod pin;
+use pin::pin_rootfs;
 mod publish;
 mod ramdisk;
 mod test;
@@ -77,9 +81,52 @@ struct Opts {
     extra: Vec<String>,
 }
 
+/// The BLAKE3 of a built archive: from `<file>.blake3` when it is newer than the file
+/// (the build tool writes it), else computed.
+fn archive_digest(path: &Path) -> String {
+    let side = path.with_extension("tar.blake3");
+    let fresh = |p: &Path| fs::metadata(p).and_then(|m| m.modified()).ok();
+    if let (Some(a), Some(s)) = (fresh(path), fresh(&side))
+        && s >= a
+        && let Ok(t) = fs::read_to_string(&side)
+        && let Some(d) = t.split_whitespace().next().filter(|d| d.len() == 64)
+    {
+        return d.to_string();
+    }
+    blake3_file(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+/// A file's BLAKE3, hex, read in pieces (a root file system is gigabytes).
+pub fn blake3_file(path: &Path) -> std::io::Result<String> {
+    use std::io::Read;
+    let mut f = fs::File::open(path)?;
+    let mut h = blake3::Hasher::new();
+    let mut buf = vec![0u8; 4 << 20];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finalize().to_hex().to_string())
+}
+
 fn main() {
     let mut args = env::args().skip(1);
     let cmd = args.next().unwrap_or_else(|| "build".into());
+    if cmd == "digest" {
+        for path in args {
+            match blake3_file(Path::new(&path)) {
+                Ok(d) => println!("{d}  {path}"),
+                Err(e) => {
+                    eprintln!("xtask: {path}: {e}");
+                    std::process::exit(1);
+                }
+            }
+        }
+        return;
+    }
     let mut opts = Opts {
         release: false,
         display: false,
@@ -146,7 +193,8 @@ fn main() {
                 // PRISM_ROOTFS_IN_STORE=1: the 1.8 GiB root file system stays out of the boot
                 // volume (the kernel keeps the whole ramdisk in memory). The node must have it
                 // installed in its store already: seeded by an earlier boot volume, or
-                // `store fetch <url> /lib/linux/frigate-check-rootfs.tar rootfs:frigate-check-rootfs.tar installed`.
+                // `store fetch <url> /lib/linux/frigate-check-rootfs.tar --blake3 <its digest> rootfs:frigate-check-rootfs.tar installed`
+                // (the digest is in out/frigate-runtime/runtime-rootfs.tar.blake3).
                 if std::env::var("PRISM_ROOTFS_IN_STORE").as_deref() != Ok("1") {
                     tar.add_file("frigate-check-rootfs.tar", &fs::read(out.join("frigate-runtime/runtime-rootfs.tar")).unwrap());
                 }
@@ -154,7 +202,12 @@ fn main() {
                 tar.add_file("frigate-serve-check.manifest.toml", &fs::read(root.join("linux/frigate-serve-check/frigate-serve-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-live-check.manifest.toml", &fs::read(root.join("linux/frigate-live-check/frigate-live-check.manifest.toml")).unwrap());
                 tar.add_file("frigate-gpu-check.manifest.toml", &fs::read(root.join("linux/frigate-gpu-check/frigate-gpu-check.manifest.toml")).unwrap());
-                tar.add_file("prism-frigate.manifest.toml", &fs::read(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap());
+                // Pinned to the runtime this volume was built with (rootfs_digest): a node whose
+                // store holds another archive refuses to start it.
+                let digest = archive_digest(&out.join("frigate-runtime/runtime-rootfs.tar"));
+                let text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap();
+                tar.add_file("prism-frigate.manifest.toml", pin_rootfs(&text, "frigate-check-rootfs.tar", &digest).as_bytes());
+                println!("xtask: prism-frigate pinned to frigate-check-rootfs.tar BLAKE3 {digest}");
                 for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check", "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench"] {
                     tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
                 }

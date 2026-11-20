@@ -1,0 +1,14 @@
+# Test (tools/test_linux_loader.py --python): a Linux program whose root file system is
+# pinned by digest (rootfs_digest, the BLAKE3 of tools/fixtures/pin-check-a.tar). Installed
+# into the store with `store fetch ... --blake3`: procd starts it on that archive and refuses
+# any other (tools/fixtures/pin-check-b.tar), with the refusal in the audit trail.
+[program]
+name = "pin-check"
+abi = "linux"
+
+[[component]]
+name = "pin-check"
+binary = "hello-linux"
+rootfs = "pin-check-rootfs.tar"
+rootfs_digest = "333a074a17c27083a8971cfcbc665506c91a091525c1b8152bb2a278e0b076e2"
+movable = false
