@@ -1,0 +1,216 @@
+"""Local snapshot QEMU check of small Linux services from the Proxmox inventory under linuxd.
+
+Run the service's builder (tools/build_redis_probe.py), cargo xtask build and
+cargo xtask probe-boot --service redis --service redis-bench first. Never
+deploys or uploads; the disk image is opened with snapshot=on. Quick by design: each case
+is seconds of protocol checks and a short load, not a soak.
+"""
+import argparse
+import os
+import shutil
+import socket
+import subprocess
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
+ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'tcg')
+SERIAL = 14755 + PORTS
+# Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward.
+GUESTS = ['10.0.2.16', '10.0.2.17', '10.0.2.18']
+
+
+class Resp:
+    """A minimal Redis client (RESP2) over one connection."""
+    def __init__(self, port, timeout=20):
+        self.s = socket.create_connection(('127.0.0.1', port), timeout)
+        self.s.settimeout(timeout)
+        self.buf = b''
+
+    def send(self, *commands):
+        out = b''
+        for c in commands:
+            parts = [p if isinstance(p, bytes) else str(p).encode() for p in c]
+            out += b'*%d\r\n' % len(parts) + b''.join(b'$%d\r\n%s\r\n' % (len(p), p) for p in parts)
+        self.s.sendall(out)
+
+    def line(self):
+        while b'\r\n' not in self.buf:
+            chunk = self.s.recv(65536)
+            if not chunk: raise ConnectionError('redis closed the connection')
+            self.buf += chunk
+        line, self.buf = self.buf.split(b'\r\n', 1)
+        return line
+
+    def reply(self):
+        line = self.line()
+        kind, rest = line[:1], line[1:]
+        if kind == b'+': return rest
+        if kind == b'-': raise RuntimeError(rest.decode())
+        if kind == b':': return int(rest)
+        if kind == b'$':
+            n = int(rest)
+            if n < 0: return None
+            while len(self.buf) < n + 2:
+                chunk = self.s.recv(65536)
+                if not chunk: raise ConnectionError('redis closed the connection')
+                self.buf += chunk
+            data, self.buf = self.buf[:n], self.buf[n + 2:]
+            return data
+        if kind == b'*': return [self.reply() for _ in range(int(rest))]
+        raise ValueError(line)
+
+    def call(self, *command):
+        self.send(command)
+        return self.reply()
+
+
+def connect(base, wait):
+    """The forwarded port that answers PING (the workload's address is one of GUESTS)."""
+    deadline = time.monotonic() + wait
+    last = None
+    while time.monotonic() < deadline:
+        for i in range(len(GUESTS)):
+            try:
+                r = Resp(base + i, 3)
+                if r.call('PING') == b'PONG': return base + i
+            except (OSError, RuntimeError, ValueError) as e:
+                last = e
+        time.sleep(1)
+    raise AssertionError(f'redis never answered PING on the forwarded ports: {last}')
+
+
+def redis_cases(port, seconds, report):
+    r = Resp(port)
+    assert r.call('SET', 'greeting', 'hello from PrismOS') == b'OK'
+    assert r.call('GET', 'greeting') == b'hello from PrismOS'
+    assert r.call('INCRBY', 'counter', 41) == 41 and r.call('INCR', 'counter') == 42
+    assert r.call('RPUSH', 'list', 'a', 'b', 'c') == 3 and r.call('LRANGE', 'list', 0, -1) == [b'a', b'b', b'c']
+    assert r.call('HSET', 'hash', 'k', 'v') == 1 and r.call('HGETALL', 'hash') == [b'k', b'v']
+    assert r.call('SET', 'short', 'x', 'PX', 200) == b'OK'
+    time.sleep(.6)
+    assert r.call('GET', 'short') is None, 'a key outlived its expiry'
+    big = os.urandom(4 << 20)
+    assert r.call('SET', 'big', big) == b'OK' and r.call('GET', 'big') == big
+    info = r.call('INFO', 'server').decode()
+    report('basics OK (' + next(l for l in info.splitlines() if l.startswith('redis_version')) + ')')
+    # Pipelined load on one connection, then many connections at once.
+    done, start = 0, time.monotonic()
+    while time.monotonic() - start < seconds:
+        r.send(*[('SET', f'k{done + i}', 'v' * 64) for i in range(1000)])
+        assert all(r.reply() == b'OK' for _ in range(1000))
+        done += 1000
+    rate = done / (time.monotonic() - start)
+    report(f'pipelined SET: {done} in {seconds} s, {rate:.0f}/s')
+    clients = [Resp(port) for _ in range(50)]
+    rounds, start = 0, time.monotonic()
+    while time.monotonic() - start < seconds:
+        for i, c in enumerate(clients): c.send(('INCR', 'shared'), ('GET', f'k{i}'))
+        for c in clients:
+            c.reply(); assert c.reply() == b'v' * 64
+        rounds += 1
+    assert r.call('GET', 'shared') == str(rounds * 50).encode()
+    report(f'50 connections: {rounds * 100} commands in {seconds} s, {rounds * 100 / (time.monotonic() - start):.0f}/s')
+    for c in clients: c.s.close()
+    assert r.call('DBSIZE') >= done
+    # A snapshot in the foreground and one from a forked child (copy-on-write under load).
+    assert r.call('SAVE') == b'OK'
+    assert r.call('BGSAVE').startswith(b'Background saving')
+    deadline = time.monotonic() + 60
+    while True:
+        r.call('SET', 'during-save', time.monotonic())
+        persistence = r.call('INFO', 'persistence').decode()
+        if 'rdb_bgsave_in_progress:0' in persistence or time.monotonic() > deadline: break
+        time.sleep(.2)
+    assert 'rdb_bgsave_in_progress:0' in persistence and 'rdb_last_bgsave_status:ok' in persistence, persistence
+    report('SAVE and BGSAVE OK')
+    return done
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--smp', default='2')
+    parser.add_argument('--memory', default='2048')
+    parser.add_argument('--bench', type=int, default=0, help='also run redis-benchmark in the guest with this many requests (needs --service redis-bench on the probe volume)')
+    parser.add_argument('--seconds', type=int, default=10, help='length of each load phase')
+    options = parser.parse_args()
+    varsfile = OUT / 'ovmf-vars-services.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    base = 16379 + PORTS
+    forwards = ''.join(f',hostfwd=tcp:127.0.0.1:{base + i}-{guest}:6379' for i, guest in enumerate(GUESTS))
+    args = [str(QEMU), '-machine', 'q35', '-m', options.memory, '-smp', options.smp, *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + forwards,
+            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    if os.environ.get('PRISM_LINUX_INSTANCE'):
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    args += os.environ.get('PRISM_TEST_QEMU_ARGS', '').split()
+    args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
+             '-device', 'ide-hd,drive=probe-boot,bootindex=0']
+    with open(OUT / 'services-serial.log', 'wb') as log, open(OUT / 'services-qemu.log', 'wb') as errors:
+        process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
+                                   creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        try:
+            deadline = time.monotonic() + 30
+            serial = None
+            while serial is None:
+                try:
+                    serial = socket.create_connection(('127.0.0.1', SERIAL), 1)
+                    serial.settimeout(.2)
+                except OSError:
+                    if process.poll() is not None or time.monotonic() >= deadline: raise
+                    time.sleep(.1)
+
+            def until(marker, timeout=30, need=True):
+                data, deadline = b'', time.monotonic() + timeout
+                while marker not in data and time.monotonic() < deadline:
+                    try:
+                        chunk = serial.recv(65536)
+                        if not chunk: raise RuntimeError('QEMU serial closed')
+                        data += chunk
+                        log.write(chunk); log.flush()
+                    except socket.timeout:
+                        pass
+                assert marker in data or not need, data.decode(errors='replace')[-4000:]
+                return data
+
+            def shell(line, marker=b'prism> ', timeout=30, need=True):
+                serial.sendall(line.encode() + bytes([13]))
+                return until(marker, timeout, need)
+
+            def report(text):
+                print('redis:', text, flush=True)
+
+            until(b'prism> ', 120)
+            shell('run redis', b'Ready to accept connections', 120)
+            port = connect(base, 60)
+            keys = redis_cases(port, options.seconds, report)
+            # A restart reads the snapshot back from the store mount.
+            shell('stop redis', timeout=30, need=False)
+            time.sleep(2)
+            shell('run redis', b'Ready to accept connections', 120)
+            r = Resp(connect(base, 60))
+            assert r.call('GET', 'greeting') == b'hello from PrismOS' and r.call('DBSIZE') >= keys, 'the snapshot was not read back'
+            report('restart keeps the data set (dump.rdb in the store)')
+            if options.bench:
+                # redis-benchmark inside the guest, from a workload of its own to redis's address.
+                address = next(g for i, g in enumerate(GUESTS) if base + i == port)
+                out = shell(f'run redis-bench -h {address} -q -n {options.bench} -c 50 -t set,get', b'GET: ', 300)
+                out += until(bytes([10]), 10, need=False)
+                for line in out.decode(errors='replace').replace(chr(13), chr(10)).splitlines():
+                    if 'requests per second' in line: report('in-guest redis-benchmark, 50 clients, ' + line.strip())
+            print(shell('ps', timeout=10, need=False).decode(errors='replace'))
+            print('redis: OK')
+        finally:
+            process.kill()
+            process.wait()
+
+
+if __name__ == '__main__':
+    main()
