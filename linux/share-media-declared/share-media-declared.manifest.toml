@@ -1,0 +1,19 @@
+# Test: share-media-check with a declared share (`share define bench-frigate
+# //10.0.2.2:14450/bench folder prismos-frigate rw`) instead of legacy share:// mounts.
+[program]
+name = "share-media-declared"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "share-media-declared"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /share-media.py check /media/frigate"
+mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share:bench-frigate/prismos-frigate/recordings", "/media/frigate/clips=share:bench-frigate/prismos-frigate/clips", "/media/frigate/exports=share:bench-frigate/prismos-frigate/exports"]
+movable = false
+
+[[component.share]]
+name = "bench-frigate"
+mode = "rw"

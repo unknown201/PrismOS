@@ -306,7 +306,16 @@ fn main(_arg: u64) {
         Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
     ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
-    start_service(&archive, "sharefsd", "", &[
+    // Legacy `share://server/share` mounts (before declared shares, `share define`): allowed
+    // unless the build says PRISM_SHARES_LEGACY=0, or the host `opt/prism/shares-legacy`
+    // (0 or 1) says otherwise. Off: procd refuses them and sharefsd too.
+    let legacy = match fw_cfg_file("opt/prism/shares-legacy").as_deref().map(|t| t.trim_ascii()) {
+        Some(b"0") => false,
+        Some(b"1") => true,
+        _ => option_env!("PRISM_SHARES_LEGACY") != Some("0"),
+    };
+    let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
+    start_service(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
@@ -329,12 +338,14 @@ fn main(_arg: u64) {
         // their owner: linuxd mints capabilities badged as each program's owner.
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        // Badged as each program's owner by linuxd (sharefsd keys trees and handles by it).
+        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
-    let procd_args = if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" };
-    start_service(&archive, "procd", procd_args, &[
+    let mut procd_args = String::from(if fw_cfg_file("opt/prism/linux-instance").is_some() { "linux-instance" } else { "" });
+    procd_args.push_str(shares_legacy);
+    start_service(&archive, "procd", &procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         // procd publishes a SEND copy of its own endpoint, so it needs SEND too. DERIVE on
@@ -352,7 +363,8 @@ fn main(_arg: u64) {
         Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(detect_ep, slots::FIRST_FREE + 2, Rights::SEND | Rights::GRANT),
         // For the linuxd instance of a Linux program that mounts a share (ADR-018).
-        Grant(share_ep, slots::FIRST_FREE + 3, Rights::SEND | Rights::GRANT),
+        // procd mints a copy badged with each program's principal (never the bare endpoint).
+        Grant(share_ep, slots::FIRST_FREE + 3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
     // The web interface is not started here: it is a workload (webd.manifest.toml:
     // `singleton`, `autostart`), one instance for the machine, placed by procd's leader.

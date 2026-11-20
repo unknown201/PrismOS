@@ -1,6 +1,7 @@
 //! Remote shares (`sharefsd`): a manifest mount whose target is
-//! `share://<server>/<share>[/<path>]` is served by the share service instead of the
-//! store. `remote` routes to here by the `share://` prefix of a path and the `SHARE_INO`
+//! `share://@<record>/<path>` (a declared share: procd rewrites `share:<record>/<path>` to
+//! this after checking it) or, legacy, `share://<server>/<share>[/<path>]` is served by the
+//! share service instead of the store. `remote` routes to here by the `share://` prefix of a path and the `SHARE_INO`
 //! bit of an inode; the syscalls above see the same `Stat`, inode and handle shapes.
 
 use alloc::string::String;
@@ -13,13 +14,42 @@ use spin::Mutex;
 use crate::linux::*;
 use crate::remote::Stat;
 
+/// sharefsd: unbadged (the machine's, with DERIVE) in the node-wide linuxd, which mints a
+/// copy badged as each owner; badged by procd (no DERIVE) in an instance.
 const SHAREFS: CapSlot = slots::ARG4;
 /// Inodes of files on shares carry this bit; the rest is the service's handle.
 pub const SHARE_INO: u64 = 1 << 62;
 pub const PREFIX: &str = "share://";
 
-/// Trees connected so far: ("server/share", tree id).
-static TREES: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
+/// Trees connected so far: (owner, "server/share", tree id). A tree id is the owner's own
+/// (sharefsd answers another badge's with EBADF).
+static TREES: Mutex<Vec<(u64, String, u64)>> = Mutex::new(Vec::new());
+
+/// sharefsd capabilities badged as each owner, minted on first use (as the store's are).
+static CAPS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
+
+/// The capability share calls go through: the current owner's (sharefsd keys trees and
+/// handles by it). No capability for an owner: every call fails.
+fn sharefs() -> CapSlot {
+    let badge = crate::remote::owner();
+    if badge == 0 || crate::state::instance() {
+        return SHAREFS;
+    }
+    let mut caps = CAPS.lock();
+    if let Some(&(_, c)) = caps.iter().find(|c| c.0 == badge) {
+        return c;
+    }
+    match cap::mint(0, SHAREFS, 0, Rights::SEND | Rights::GRANT, badge) {
+        Ok(c) => {
+            caps.push((badge, c));
+            c
+        }
+        Err(e) => {
+            prism_rt::dprintln!("linuxd: no share capability for owner {badge:#x}: {e:?}");
+            CapSlot::MAX
+        }
+    }
+}
 
 pub fn is_share(path: &str) -> bool {
     path.starts_with(PREFIX)
@@ -30,35 +60,45 @@ pub fn is_share_ino(ino: u64) -> bool {
 }
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
-    let r = m.call(SHAREFS).map_err(|_| EIO)?;
+    let r = m.call(sharefs()).map_err(|_| EIO)?;
     if r.label() != 0 {
         return Err(r.word(0) as i64);
     }
     Ok(r)
 }
 
-/// `share://server/share/a/b` -> (tree, "a/b").
+/// `share://@record/a/b` or `share://server/share/a/b` -> (tree, "a/b").
 fn resolve(path: &str) -> Result<(u64, String), i64> {
     let rest = path.strip_prefix(PREFIX).ok_or(ENOENT)?;
-    // `user:password@server/share/...`: the credentials belong to the connection key.
-    let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
-    let (share_name, sub) = match after.split_once('/') {
-        Some((s, p)) => (s, p),
-        None => (after, ""),
+    let (key, sub) = if rest.starts_with(share::DECLARED) {
+        // A declared share: sharefsd knows the record (procd granted it to this owner).
+        let (name, sub) = rest.split_once('/').unwrap_or((rest, ""));
+        if name.len() < 2 {
+            return Err(ENOENT);
+        }
+        (String::from(name), sub)
+    } else {
+        // `user:password@server/share/...`: the credentials belong to the connection key.
+        let (server, after) = rest.split_once('/').ok_or(ENOENT)?;
+        let (share_name, sub) = match after.split_once('/') {
+            Some((s, p)) => (s, p),
+            None => (after, ""),
+        };
+        if server.is_empty() || share_name.is_empty() {
+            return Err(ENOENT);
+        }
+        (alloc::format!("{server}/{share_name}"), sub)
     };
-    if server.is_empty() || share_name.is_empty() {
-        return Err(ENOENT);
-    }
-    let key = alloc::format!("{server}/{share_name}");
+    let owner = crate::remote::owner();
     let tree = {
         let trees = TREES.lock();
-        trees.iter().find(|(k, _)| *k == key).map(|(_, t)| *t)
+        trees.iter().find(|(o, k, _)| *o == owner && *k == key).map(|(_, _, t)| *t)
     };
     let tree = match tree {
         Some(t) => t,
         None => {
             let t = call(ipc::Message::new(share::CONNECT).bytes(key.as_bytes()))?.word(0);
-            TREES.lock().push((key, t));
+            TREES.lock().push((owner, key, t));
             t
         }
     };
@@ -235,7 +275,7 @@ pub fn fstatfs(ino: u64) -> Result<(u64, u64), i64> {
 }
 
 /// Make the mount's folder on the share and its missing parents, where they may be made
-/// (under a `share::WRITABLE` directory); the server refuses the rest, quietly. Best
+/// (where sharefsd lets this owner write); the rest is refused, quietly. Best
 /// effort at program start: Frigate's `os.makedirs(RECORD_DIR)` assumes the parent exists.
 pub fn ensure_folder(path: &str) {
     let Ok((tree, sub)) = resolve(path) else { return };
@@ -245,12 +285,11 @@ pub fn ensure_folder(path: &str) {
             at.push('/');
         }
         at.push_str(part);
-        if !share::WRITABLE.iter().any(|w| at == *w || at.starts_with(w) && at.as_bytes().get(w.len()) == Some(&b'/')) {
-            continue;
-        }
+        // sharefsd says where this owner may write (a declared share's folders, or the
+        // legacy writable ones): a parent it may not make is skipped.
         match call(ipc::Message::new(share::MKDIR).word(tree).bytes(at.as_bytes())) {
             Ok(_) => {}
-            Err(e) if e == EEXIST => {}
+            Err(e) if e == EEXIST || e == EROFS || e == EACCES => {}
             Err(_) => return,
         }
     }

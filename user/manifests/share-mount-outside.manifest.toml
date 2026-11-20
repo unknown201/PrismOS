@@ -1,0 +1,17 @@
+# Test: mounts a folder of bench-rw that its record does not list (only prismos-scratch):
+# procd refuses to start it, even with `use share:bench-rw` allowed.
+[program]
+name = "share-mount-outside"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "share-mount-outside"
+binary = "hello"
+mounts = ["/sample=share:bench-rw/sample"]
+movable = false
+
+[[component.share]]
+name = "bench-rw"
+mode = "rw"

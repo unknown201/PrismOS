@@ -352,3 +352,65 @@ node: no credentials from the host for this share (fw_cfg opt/prism/share-creden
 its mounts answer EACCES`, and then answers EACCES at once for 30 s before it tries again.
 Before this, every call logged three lines and logged in twice, and a directory open
 answered ENOENT (linuxd replaced the share's error).
+
+
+## 11. Status (2026-11-19): declared shares
+
+Sharing is now declared and enforced, never implied by a mount string (the security and
+architecture audit's share findings; branch `sec-shares`).
+
+**Who asks.** Every program and linuxd held the bare sharefsd endpoint, so tree ids and
+open handles were integers anyone could name. procd now gives each program a sharefsd
+capability badged with its principal (the node-wide linuxd mints one per owner, as for the
+store); sharefsd keeps a tree id per badge and an open handle for the badge that opened it
+(another badge: EBADF). `share` is a gated service (`use service:share`).
+
+**Records.** An admin defines a share once per machine; the password stays on the host:
+
+```text
+share define frigate-media //10.20.25.5/skydrive folder prismos-frigate rw
+share shares
+policy allow use share:frigate-media to svc:prism-frigate
+```
+
+The record (`/etc/shares/<name>`, machine-written, tags `share-record share-record:<name> backup`; never `share:<name>`, which casd reads as "shared with <name>") holds
+the target, the folders programs may see, ro or rw, and optionally which line of the host's
+credential file to use (`credential <line>`; the file may now name lines, `<line> user
+password`, besides `server/share user password`).
+
+**Manifests.** A component declares what it uses and mounts paths inside it:
+
+```toml
+mounts = ["/media/frigate/recordings=share:frigate-media/prismos-frigate/recordings"]
+
+[[component.share]]
+name = "frigate-media"
+mode = "rw"
+```
+
+procd refuses to start it unless the record exists, allows the mode, every `share:` mount
+is declared and lies in the record's folders, and the principal may `use share:<name>`
+(closed by default; refusals are in `user audit`). On the node it starts on, procd tells
+sharefsd what that badge may use (`share::GRANT`); sharefsd holds every path to the
+record's folders (EACCES) and every write to its mode (EROFS). A native component names
+its paths the same way (`mounts = ["spool=share:frigate-media/..."]`) and asks sharefsd for
+them by label (`share::MOUNT`): the native recorder's spool comes from there, no longer from
+the file the Frigate launcher writes (whose `spool` line now only switches it on).
+`share::WRITABLE` is gone from prism-abi.
+
+**Legacy mounts.** `share://server/share/path` mounts work only while the node allows them
+(`shares-legacy`: on unless built with `PRISM_SHARES_LEGACY=0` or the host's fw_cfg
+`opt/prism/shares-legacy` says `0`; on in this branch), with a warning per mount at each
+start; off, procd refuses the program and sharefsd refuses legacy connections. Both Frigate
+manifests use the declared form; the test fixtures that predate it still use legacy mounts.
+
+**Before a node runs the converted Frigate manifests** the two commands above (and
+`policy allow use share:frigate-media to svc:frigate` for the `frigate` workload) must have
+been run once: without them the workload does not start.
+
+**Tests.** `python tools/test_linux_loader.py --share-media` (two principals and one
+handle; records; refused without the policy, then held to folder and mode; rw asked of a ro
+record and a mount outside the folders refused at start; Frigate's media layout through a
+declared share), `--shares-strict` (legacy refused, declared works) and
+`python tools/test_recorder.py --share` (the recorder's segments on a declared share, read
+back from the test server's folder).

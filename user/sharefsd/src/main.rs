@@ -1,14 +1,26 @@
 //! `sharefsd`: remote shares for Linux programs. A manifest mounts
 //! `share://<server>/<share>[/<path>]`; linuxd asks this service to connect to the share
 //! (SMB2/3 over `netd` TCP, as a named user, an anonymous or a guest session) and to open,
-//! read, list and, inside the writable top-level directories (`share::WRITABLE`), write
-//! files (`prism_abi::share`).
+//! read, list and, where the share's record allows it, write files (`prism_abi::share`).
 //!
 //! One connection per (server, share), made on first use and remade after a transport
 //! error (open handles on it are then gone: their next use fails with EIO). Every request
 //! is answered within TIMEOUT_MS; for RETRY_MS after a failure the share's requests fail
 //! at once, so a stalled or unreachable server costs a program one wait, not one per call. Directory
 //! listings are cached for a second so a walk does not round-trip per entry.
+//!
+//! Who asks is the badge on the capability a request comes through (procd mints one per
+//! program, badged with its principal; linuxd one per Linux program's owner). A tree id is
+//! a view of a share for one badge, and an open handle belongs to the badge that opened
+//! it: another badge naming either gets EBADF. Connections to a server are shared.
+//!
+//! Declared shares (`share define`, a manifest's `[[component.share]]`): procd, having
+//! checked the policy (`use share:<name>`) and the record, tells this service which
+//! records a badge may use (`share::GRANT`); the program then connects to `@<name>` and
+//! sees only the record's folders, writing only when the record and its manifest both
+//! say `rw`. A legacy connection by `server/share` (a `share://` mount) keeps the old rule
+//! (writes only under LEGACY_WRITABLE) while the node allows legacy mounts
+//! (`shares-legacy`), and is refused otherwise.
 
 #![no_std]
 #![no_main]
@@ -402,7 +414,38 @@ struct Tree {
     refusal_logged: bool,
 }
 
+/// A share as one badge sees it: the id CONNECT returns (its index here).
+struct View {
+    badge: u64,
+    tree: usize,
+    /// A declared share's folders (share-relative) and whether it may write; None: a
+    /// legacy connection by `server/share`.
+    scope: Option<(Vec<String>, bool)>,
+}
+
+/// What procd granted a badge (`share::GRANT`): a declared share record.
+struct Grant {
+    badge: u64,
+    name: String,
+    /// `server[:port]/share`.
+    target: String,
+    folders: Vec<String>,
+    rw: bool,
+    /// The host credential line to use (its first field), or empty: the record's name,
+    /// then `server/share`.
+    credential: String,
+    /// The component's mounts inside this share: (label, path), for MOUNT.
+    mounts: Vec<(String, String)>,
+}
+
+/// Legacy `share://` connections may write only under these top-level folders (the
+/// scratch folder of the tests and Frigate's, as before declared shares); declared shares
+/// say their own.
+const LEGACY_WRITABLE: &[&str] = &["prismos-scratch", "prismos-frigate"];
+
 struct Open {
+    /// Who opened it: only that badge may use or close it.
+    badge: u64,
     tree: usize,
     generation: u64,
     id: FileId,
@@ -432,6 +475,10 @@ struct Listing {
 
 struct Service {
     trees: Vec<Tree>,
+    views: Vec<View>,
+    grants: Vec<Grant>,
+    /// Legacy `server/share` connections are allowed (the node's `shares-legacy`).
+    legacy: bool,
     opens: Vec<Option<Open>>,
     listings: BTreeMap<(usize, String), Listing>,
     /// The host's share credentials (server, share, login), from init once.
@@ -446,7 +493,9 @@ fn parse_credentials(text: &str) -> Vec<(String, String, Credentials)> {
     for line in text.lines().map(str::trim).filter(|l| !l.is_empty() && !l.starts_with('#')) {
         let mut f = line.splitn(3, ' ');
         let (Some(target), Some(login), password) = (f.next(), f.next(), f.next().unwrap_or("")) else { continue };
-        let Some((server, share_name)) = target.trim_matches('/').split_once('/') else { continue };
+        // `server/share user password`, or `<name> user password` for the declared share
+        // records that name that credential (or are called that).
+        let (server, share_name) = target.trim_matches('/').split_once('/').unwrap_or((target, ""));
         let (domain, user) = login.split_once('\\').unwrap_or(("", login));
         out.push((String::from(server), String::from(share_name.trim_matches('/')), Credentials {
             user: String::from(user), domain: String::from(domain), password: String::from(password.trim()), workstation: String::from("prismos"),
@@ -479,9 +528,9 @@ fn clean(path: &str) -> R<String> {
     Ok(parts.join("/"))
 }
 
-/// Only the writable top-level directories and what is under them may change.
-fn writable(path: &str) -> bool {
-    share::WRITABLE.iter().any(|dir| path == *dir || path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/'))
+/// `path` is `dir` or lies under it (share-relative, cleaned).
+fn under(path: &str, dir: &str) -> bool {
+    path == dir || path.starts_with(dir) && path.as_bytes().get(dir.len()) == Some(&b'/')
 }
 
 impl Service {
@@ -560,8 +609,109 @@ impl Service {
         r
     }
 
-    /// `[user[:password]@]server[:port]/share`.
-    fn connect(&mut self, spec: &str) -> R<u64> {
+    /// `[user[:password]@]server[:port]/share`, for `badge`: the id of its view.
+    fn connect(&mut self, spec: &str, badge: u64) -> R<u64> {
+        let (tree, scope) = match spec.strip_prefix('@') {
+            // A declared share: only one procd granted this badge.
+            Some(name) => {
+                let g = self.grants.iter().find(|g| g.badge == badge && g.name == name).ok_or(EACCES)?;
+                let (target, credential, scope) = (g.target.clone(), if g.credential.is_empty() { g.name.clone() } else { g.credential.clone() }, (g.folders.clone(), g.rw));
+                (self.connect_tree_as(&target, Some(&credential))?, Some(scope))
+            }
+            None if !self.legacy => {
+                dprintln!("sharefsd: legacy share {spec} refused (shares-legacy is off: declare the share, `share define`)");
+                return Err(EACCES);
+            }
+            None => (self.connect_tree(spec)?, None),
+        };
+        if let Some(i) = self.views.iter().position(|v| v.badge == badge && v.tree == tree && v.scope == scope) {
+            return Ok(i as u64);
+        }
+        self.views.push(View { badge, tree, scope });
+        Ok(self.views.len() as u64 - 1)
+    }
+
+    /// May the view's badge reach `path` (and change it, `write`)? A declared share: only
+    /// inside its folders (EACCES), writes only when granted rw (EROFS). Legacy: reads
+    /// anywhere, writes under LEGACY_WRITABLE.
+    fn allowed(&self, id: u64, path: &str, write: bool) -> R<()> {
+        let v = self.views.get(id as usize).ok_or(EBADF)?;
+        match &v.scope {
+            Some((folders, rw)) => {
+                if !folders.iter().any(|f| under(path, f)) {
+                    return Err(EACCES);
+                }
+                if write && !rw {
+                    return Err(EROFS);
+                }
+                Ok(())
+            }
+            None if write && !LEGACY_WRITABLE.iter().any(|d| under(path, d)) => Err(EROFS),
+            None => Ok(()),
+        }
+    }
+
+    /// procd's grant: `badge` may use the declared share `name` (replacing an earlier one).
+    fn grant(&mut self, badge: u64, rw: bool, text: &str) -> R<()> {
+        let mut f = text.split('\0');
+        let (name, target, folders, credential, mounts) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        if name.is_empty() || !target.contains('/') {
+            return Err(EINVAL);
+        }
+        let folders: Vec<String> = folders.split(',').filter(|d| !d.is_empty()).map(|d| clean(d)).collect::<R<_>>()?;
+        if folders.is_empty() || folders.iter().any(|d| d.is_empty()) {
+            return Err(EINVAL);
+        }
+        let mut labelled = Vec::new();
+        for m in mounts.split(';').filter(|m| !m.is_empty()) {
+            let (label, path) = m.split_once('=').ok_or(EINVAL)?;
+            let path = clean(path)?;
+            if label.is_empty() || !folders.iter().any(|d| under(&path, d)) {
+                return Err(EINVAL);
+            }
+            labelled.push((String::from(label), path));
+        }
+        self.grants.retain(|g| !(g.badge == badge && g.name == name));
+        // Views already made for the old grant keep it until the program reconnects.
+        self.grants.push(Grant { badge, name: String::from(name), target: String::from(target), folders, rw, credential: String::from(credential), mounts: labelled });
+        Ok(())
+    }
+
+    /// A native program's mount by label: its record's view and the path in it.
+    fn mount(&mut self, label: &str, badge: u64) -> R<(u64, String)> {
+        let (name, path) = self
+            .grants
+            .iter()
+            .filter(|g| g.badge == badge)
+            .find_map(|g| g.mounts.iter().find(|(l, _)| l == label).map(|(_, p)| (g.name.clone(), p.clone())))
+            .ok_or(ENOENT)?;
+        let id = self.connect(&alloc::format!("@{name}"), badge)?;
+        Ok((id, path))
+    }
+
+    fn connect_tree(&mut self, spec: &str) -> R<usize> {
+        self.connect_tree_as(spec, None)
+    }
+
+    /// The tree a view names, when it is `badge`'s.
+    fn view(&self, id: u64, badge: u64) -> R<usize> {
+        match self.views.get(id as usize) {
+            Some(v) if v.badge == badge => Ok(v.tree),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// An open handle, when it is `badge`'s.
+    fn owns(&self, handle: u64, badge: u64) -> R<()> {
+        match handle.checked_sub(1).and_then(|i| self.opens.get(i as usize)).and_then(|o| o.as_ref()) {
+            Some(o) if o.badge == badge => Ok(()),
+            _ => Err(EBADF),
+        }
+    }
+
+    /// `named`: a declared share's credential line (by its first field) before the
+    /// `server/share` one.
+    fn connect_tree_as(&mut self, spec: &str, named: Option<&str>) -> R<usize> {
         let spec = spec.trim_matches('/');
         let (creds, rest) = match spec.rsplit_once('@') {
             Some((auth, rest)) => {
@@ -578,12 +728,14 @@ impl Service {
         }
         // No user in the mount: the host's credential for this share, if it gave one.
         let host_part = server.split(':').next().unwrap_or(server);
-        let creds = match self.credentials.iter().find(|(s, n, _)| (s == server || s == host_part) && n.eq_ignore_ascii_case(share_name)) {
+        let by_name = named.and_then(|k| self.credentials.iter().find(|(s, n, _)| n.is_empty() && s == k));
+        let by_target = || self.credentials.iter().find(|(s, n, _)| (s == server || s == host_part) && n.eq_ignore_ascii_case(share_name));
+        let creds = match by_name.or_else(by_target) {
             Some((_, _, c)) if creds.user.is_empty() => c.clone(),
             _ => creds,
         };
         if let Some(i) = self.trees.iter().position(|t| t.server == server && t.share == share_name && t.creds.user == creds.user) {
-            return Ok(i as u64);
+            return Ok(i);
         }
         let (host, port) = match server.split_once(':') {
             Some((h, p)) => (h, p.parse::<u16>().map_err(|_| EINVAL)?),
@@ -593,7 +745,7 @@ impl Service {
         self.trees.push(Tree { ip, port, server: String::from(server), share: String::from(share_name), creds, conn: None, generation: 0, fs: None, down: (0, 0), refusal_logged: false });
         let i = self.trees.len() - 1;
         self.conn(i)?;
-        Ok(i as u64)
+        Ok(i)
     }
 
     /// Open by path; returns what the server said about the file.
@@ -642,11 +794,8 @@ impl Service {
         Ok(describe(&o))
     }
 
-    fn open(&mut self, tree: usize, flags: u64, path: &str) -> R<[u64; 3]> {
+    fn open(&mut self, tree: usize, flags: u64, path: &str, badge: u64) -> R<[u64; 3]> {
         let write = flags & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
-        if write && !writable(path) {
-            return Err(EROFS);
-        }
         let (desired, disposition, options, attrs) = if flags & share::OPEN_DIRECTORY != 0 {
             (access::LIST, access::OPEN, access::OPT_DIRECTORY_FILE, 0)
         } else {
@@ -670,7 +819,7 @@ impl Service {
             self.opens.len() - 1
         });
         self.opens[slot] = Some(Open {
-            tree, generation, id: o.id, path: String::from(path), dir: o.is_directory(), attrs: describe(&o),
+            badge, tree, generation, id: o.id, path: String::from(path), dir: o.is_directory(), attrs: describe(&o),
             ahead_off: 0, ahead: Vec::new(), eof: None, last_end: 0, window: AHEAD_MIN / 2,
         });
         Ok([slot as u64 + 1, o.end_of_file, o.is_directory() as u64])
@@ -829,18 +978,12 @@ impl Service {
     }
 
     fn mkdir(&mut self, tree: usize, path: &str) -> R<()> {
-        if !writable(path) {
-            return Err(EROFS);
-        }
         self.create_close(tree, path, access::LIST, access::ATTR_DIRECTORY, access::CREATE, access::OPT_DIRECTORY_FILE)?;
         self.forget_listing(tree, path);
         Ok(())
     }
 
     fn unlink(&mut self, tree: usize, path: &str, dir: bool) -> R<()> {
-        if !writable(path) {
-            return Err(EROFS);
-        }
         let options = access::OPT_DELETE_ON_CLOSE | if dir { access::OPT_DIRECTORY_FILE } else { access::OPT_NON_DIRECTORY_FILE };
         let r = self.create_close(tree, path, access::DELETE | access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, options).map(|_| ());
         self.forget_listing(tree, path);
@@ -848,9 +991,6 @@ impl Service {
     }
 
     fn rename(&mut self, tree: usize, from: &str, to: &str) -> R<()> {
-        if !writable(from) || !writable(to) {
-            return Err(EROFS);
-        }
         let o = self.create(tree, from, access::DELETE | access::FILE_READ_ATTRIBUTES | access::SYNCHRONIZE, 0, access::OPEN, 0)?;
         let r = self.with(tree, |c| {
             let req = c.session.rename_request(o.id, to, true);
@@ -956,18 +1096,52 @@ fn handle(svc: &mut Service, msg: &ipc::Reply) -> R<ipc::Message<'static>> {
 
 fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
     let w = |i: usize| msg.word(i);
+    let badge = msg.badge();
+    // Every tree id and handle a request names must be the caller's own.
+    match msg.label() {
+        share::STAT | share::OPEN | share::READDIR | share::UNLINK | share::MKDIR | share::RENAME => {
+            svc.view(w(0), badge)?;
+        }
+        share::STATFS if w(0) != 0 || w(1) == 0 => {
+            svc.view(w(0), badge)?;
+        }
+        share::STATFS | share::CLOSE | share::READ | share::READ_FRAME | share::WRITE | share::WRITE_FRAME | share::TRUNCATE | share::FSTAT | share::FLUSH => {
+            svc.owns(if msg.label() == share::STATFS { w(1) } else { w(0) }, badge)?;
+        }
+        _ => {}
+    }
+    let tree = |svc: &Service| svc.view(w(0), badge);
+    // Where a declared share's badge may go, and change (paths are checked cleaned).
+    match msg.label() {
+        share::STAT => svc.allowed(w(0), &clean(&text(msg, 1)?)?, false)?,
+        share::READDIR => svc.allowed(w(0), &clean(&text(msg, 2)?)?, false)?,
+        share::OPEN => {
+            let write = w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
+            svc.allowed(w(0), &clean(&text(msg, 2)?)?, write)?
+        }
+        share::UNLINK => svc.allowed(w(0), &clean(&text(msg, 2)?)?, true)?,
+        share::MKDIR => svc.allowed(w(0), &clean(&text(msg, 1)?)?, true)?,
+        share::RENAME => {
+            let both = text(msg, 1)?;
+            let (from, to) = both.split_once('\0').ok_or(EINVAL)?;
+            svc.allowed(w(0), &clean(from)?, true)?;
+            svc.allowed(w(0), &clean(to)?, true)?
+        }
+        share::STATFS if w(1) == 0 => svc.allowed(w(0), &clean(&text(msg, 2)?)?, false)?,
+        _ => {}
+    }
     let r = match msg.label() {
         share::CONNECT => {
             let spec = text(msg, 0)?;
-            svc.connect(&spec).map(|t| ipc::Message::new(0).word(t))
+            svc.connect(&spec, badge).map(|t| ipc::Message::new(0).word(t))
         }
         share::STAT => {
             let path = clean(&text(msg, 1)?)?;
-            svc.stat(w(0) as usize, &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
+            svc.stat(tree(svc)?, &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
         }
         share::OPEN => {
             let path = clean(&text(msg, 2)?)?;
-            svc.open(w(0) as usize, w(1), &path).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]))
+            svc.open(tree(svc)?, w(1), &path, badge).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]))
         }
         share::CLOSE => svc.close_handle(w(0)).map(|_| ipc::Message::new(0)),
         share::READ => {
@@ -1001,7 +1175,8 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::READDIR => {
             let path = clean(&text(msg, 2)?)?;
             let start = w(1) as usize;
-            let listing = svc.listing(w(0) as usize, &path)?;
+            let t = tree(svc)?;
+            let listing = svc.listing(t, &path)?;
             let mut out = String::new();
             let mut i = start;
             while i < listing.entries.len() {
@@ -1019,25 +1194,31 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::TRUNCATE => svc.truncate(w(0), w(1)).map(|_| ipc::Message::new(0)),
         share::UNLINK => {
             let path = clean(&text(msg, 2)?)?;
-            svc.unlink(w(0) as usize, &path, w(1) != 0).map(|_| ipc::Message::new(0))
+            svc.unlink(tree(svc)?, &path, w(1) != 0).map(|_| ipc::Message::new(0))
         }
         share::MKDIR => {
             let path = clean(&text(msg, 1)?)?;
-            svc.mkdir(w(0) as usize, &path).map(|_| ipc::Message::new(0))
+            svc.mkdir(tree(svc)?, &path).map(|_| ipc::Message::new(0))
         }
         share::RENAME => {
             let both = text(msg, 1)?;
             let (from, to) = both.split_once('\0').ok_or(EINVAL)?;
             let (from, to) = (clean(from)?, clean(to)?);
-            svc.rename(w(0) as usize, &from, &to).map(|_| ipc::Message::new(0))
+            svc.rename(tree(svc)?, &from, &to).map(|_| ipc::Message::new(0))
         }
         share::FSTAT => svc.fstat(w(0)).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
         share::FLUSH => svc.flush(w(0)).map(|_| ipc::Message::new(0)),
         share::STATFS => {
             let path = clean(&text(msg, 2)?)?;
-            svc.statfs(w(0) as usize, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
+            let t = if w(1) != 0 { 0 } else { tree(svc)? };
+            svc.statfs(t, w(1), &path).map(|v| ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]))
         }
-        share::CREDENTIALS if !svc.credentials_set => {
+        share::MOUNT => {
+            let label = text(msg, 0)?;
+            svc.mount(&label, badge).map(|(t, path)| ipc::Message::new(0).word(t).bytes(path.as_bytes()))
+        }
+        share::GRANT if badge == 0 => svc.grant(w(0), w(1) != 0, &text(msg, 2)?).map(|_| ipc::Message::new(0)),
+        share::CREDENTIALS if !svc.credentials_set && badge == 0 => {
             svc.credentials = parse_credentials(&text(msg, 0)?);
             svc.credentials_set = true;
             dprintln!("sharefsd: {} share credentials from the host", svc.credentials.len());
@@ -1049,8 +1230,9 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
 }
 
 fn main(_arg: u64) {
-    let mut svc = Service { trees: Vec::new(), opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
-    dprintln!("sharefsd: up (SMB2/3 client; writes only under {})", share::WRITABLE.join("/, ") + "/");
+    let legacy = !prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=0");
+    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
+    dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
     let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {

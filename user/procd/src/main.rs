@@ -13,6 +13,7 @@ extern crate alloc;
 mod history;
 mod loader;
 mod manifest;
+mod shares;
 mod networks;
 mod workload;
 
@@ -55,7 +56,7 @@ const SHAREFS: CapSlot = slots::FIRST_FREE + 3;
 const MACHINE_SERVICES: [&str; 7] = ["gpu", "gpu-buffer", "gpu-detect", "svc", "ramdisk", "endpoint", "login"];
 
 /// Services a program may ask for, as the `use` rules name them (`use service:<name>`).
-const GATED: [&str; 14] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login"];
+const GATED: [&str; 15] = ["net", "net-internal", "fabric", "procd", "pkgd", "svc", "store", "gpu", "gpu-buffer", "gpu-detect", "auth", "endpoint", "ramdisk", "login", "share"];
 
 /// Who a program runs as: the `principal=<badge>` entry procd adds to its services (and
 /// carries through remote starts and moves). Absent: the machine (`system`).
@@ -108,9 +109,10 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
             "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
             "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
-            // sharefsd for a native component (the recorder writing into Frigate's share).
-            // A Linux program gets it through its share:// mounts instead.
-            "share" => (SHAREFS, slots::ARG4),
+            // sharefsd for a native component (the recorder writing into Frigate's share),
+            // badged with its principal: sharefsd keeps its trees and handles apart. A Linux
+            // program gets it through its share:// mounts instead.
+            "share" => (badged(SHAREFS, badge, false, made), slots::ARG4),
             "svc" => (badged(slots::ARG5, badge, derive, made), slots::ARG5),
             "store" => (badged(STORE, badge, derive, made), slots::ARG6),
             "auth" => (badged(AUTHD, badge, derive, made), slots::AUTH),
@@ -464,6 +466,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     };
     let fb = *FB.lock();
     let badge = badge_of(services);
+    // Its declared shares, for sharefsd here (checked by `shares::check` when it was placed).
+    shares::register(badge, services)?;
     let user = prism_rt::auth::name_of(AUTHD, badge);
     let pool = match under_process_limit(badge).and_then(|_| pool_for(badge)) {
         Ok(p) => p,
@@ -794,7 +798,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         grants.push(loader::Grant(net, slots::ARG1, Rights::SEND | Rights::GRANT));
     }
     if services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")) {
-        grants.push(loader::Grant(SHAREFS, slots::ARG4, Rights::SEND | Rights::GRANT));
+        grants.push(loader::Grant(badged(SHAREFS, badge, false, &mut made), slots::ARG4, Rights::SEND | Rights::GRANT));
     }
     let r = loader::spawn(&elf, &loader::SpawnSpec {
         binary: &alloc::format!("linuxd:{binary}"),
@@ -1280,7 +1284,7 @@ fn run(program: &str, args: &str, console_ref: &str, hint: &str, console: Option
         let quiet = manifest.kind == "command";
         // May they run it, and which services may it have? (Every component, before any
         // starts: refused means nothing runs.)
-        let mut services = gate(badge, &manifest.name, &c.services)?;
+        let mut services = shares::check(badge, &manifest.name, gate(badge, &manifest.name, &c.services)?)?;
         if !vifs.is_empty() && services.iter().any(|s| s == "net" || s == "linux") {
             services.extend(vifs.iter().cloned());
         }
@@ -1376,6 +1380,10 @@ fn main(_arg: u64) {
     if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-instance")) {
         LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
         dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
+    }
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=0")) {
+        shares::LEGACY.store(false, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: legacy share:// mounts refused (shares-legacy=0): programs use declared shares");
     }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
@@ -1511,6 +1519,14 @@ fn serve(ep: CapSlot) -> ! {
                 let (target, dest) = (field(&mut f).to_string(), field(&mut f).to_string());
                 let allowed = prism_rt::auth::require(AUTHD, caller, "admin", &alloc::format!("move {target}"));
                 match allowed.map_err(|e| alloc::format!("not allowed: {e}")).and_then(|_| move_request(&target, &dest)) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            procd::SHARES => {
+                let n = msg.bytes_at(0, &mut scratch);
+                let line = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
+                match shares::request(caller, &line) {
                     Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }

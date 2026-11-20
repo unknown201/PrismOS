@@ -1,0 +1,16 @@
+# Test: asks to write the read-only share bench-ro: procd refuses to start it.
+[program]
+name = "share-probe-bad"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "share-probe-bad"
+binary = "hello"
+args = "--share-probe rw"
+movable = false
+
+[[component.share]]
+name = "bench-ro"
+mode = "rw"

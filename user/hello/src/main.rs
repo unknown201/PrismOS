@@ -37,14 +37,31 @@ fn main(_arg: u64) {
         });
         return;
     }
+    let words: alloc::vec::Vec<&str> = args.split_whitespace().collect();
+    if let Some(i) = words.iter().position(|a| *a == "--share-hold") {
+        share_hold(words.get(i + 1).copied().unwrap_or(""), words.get(i + 2).copied().unwrap_or(""));
+        return;
+    }
+    if let Some(i) = words.iter().position(|a| *a == "--share-steal") {
+        let n = |k: usize| words.get(i + k).and_then(|w| w.parse::<u64>().ok()).unwrap_or(0);
+        say(&match share_steal(n(1), n(2), words.get(i + 3).copied().unwrap_or("")) {
+            Ok(s) => alloc::format!("\r\nshare-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nshare-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if let Some(i) = words.iter().position(|a| *a == "--share-probe") {
+        let mode = words.get(i + 1).copied().unwrap_or("");
+        say(&match share_probe(mode) {
+            Ok(s) => alloc::format!("\r\nshare-probe: {mode} OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nshare-probe: {mode} FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
-            Ok(s) => alloc::format!("
-capslots: OK {s}
-"),
-            Err(s) => alloc::format!("
-capslots: FAILED {s}
-"),
+            Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ncapslots: FAILED {s}\r\n"),
         });
         return;
     }
@@ -79,6 +96,111 @@ capslots: FAILED {s}
         // where we are now, while `n` keeps counting from before the move.
         let node = ProgramInfo::current().node();
         say(&alloc::format!("[{node}{}{}] alive {n} ({} s)\r\n", if tag.is_empty() { "" } else { " " }, tag, sys::uptime_ms() / 1000));
+    }
+}
+
+// --- share handles belong to their badge (`hello --share-hold`, `--share-steal`) ------------
+//
+// sharefsd keys a share's tree ids and open handles by the badge of the caller's
+// capability (procd mints it with the program's principal). `--share-hold SERVER/SHARE
+// PATH` (as a service: `run share-holder`) opens a file and holds it; `--share-steal TREE
+// HANDLE SERVER/SHARE` (another principal) must get EBADF for both, while its own
+// connection to the same share works.
+
+const SHAREFS: prism_abi::CapSlot = slots::ARG4;
+const EBADF: u64 = 9;
+
+/// A share call: Ok(reply words 0..3) or Err(errno).
+fn share_call(m: ipc::Message) -> Result<[u64; 3], u64> {
+    let r = m.call(SHAREFS).map_err(|_| 5u64)?;
+    if r.label() != 0 {
+        return Err(r.word(0));
+    }
+    Ok([r.word(0), r.word(1), r.word(2)])
+}
+
+fn share_hold(spec: &str, path: &str) {
+    use prism_abi::share;
+    let r = share_call(ipc::Message::new(share::CONNECT).bytes(spec.as_bytes()))
+        .and_then(|t| share_call(ipc::Message::new(share::OPEN).word(t[0]).word(0).bytes(path.as_bytes())).map(|h| (t[0], h[0])));
+    match r {
+        Ok((tree, handle)) => say(&alloc::format!("\r\nshare-hold: tree {tree} handle {handle} open\r\n")),
+        Err(e) => {
+            say(&alloc::format!("\r\nshare-hold: FAILED errno {e}\r\n"));
+            return;
+        }
+    }
+    let ntf = ipc::notification_create().expect("timer notification");
+    loop {
+        let _ = ipc::timer_set(ntf, 60_000, 1);
+        let _ = ipc::wait(ntf);
+    }
+}
+
+fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::share;
+    let mut out = alloc::string::String::new();
+    for (what, r) in [
+        ("STAT on its tree", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b""))),
+        ("READ of its handle", share_call(ipc::Message::new(share::READ).word(handle).word(0).word(16))),
+        ("FSTAT of its handle", share_call(ipc::Message::new(share::FSTAT).word(handle))),
+        ("CLOSE of its handle", share_call(ipc::Message::new(share::CLOSE).word(handle))),
+    ] {
+        if r != Err(EBADF) {
+            return Err(alloc::format!("{what}: {r:?}, want EBADF ({EBADF})"));
+        }
+        out.push_str(what);
+        out.push_str(" EBADF; ");
+    }
+    // Its own view of the same share works.
+    let own = share_call(ipc::Message::new(share::CONNECT).bytes(spec.as_bytes())).map_err(|e| alloc::format!("own CONNECT: errno {e}"))?[0];
+    share_call(ipc::Message::new(share::STAT).word(own).bytes(b"")).map_err(|e| alloc::format!("own STAT: errno {e}"))?;
+    if own == tree {
+        return Err(alloc::format!("got the same tree id {tree} as the other principal"));
+    }
+    out.push_str("own tree works");
+    Ok(out)
+}
+
+// Declared shares (`share define`, `[[component.share]]`): `--share-probe ro` uses the
+// record `bench-ro` (folder `sample`, read-only), `--share-probe rw` the record `bench-rw`
+// (folder `prismos-scratch`, writable). sharefsd must keep each to its folder and mode.
+fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::share;
+    const EACCES: u64 = 13;
+    const EROFS: u64 = 30;
+    let expect = |what: &str, r: Result<[u64; 3], u64>, want: Result<(), u64>| -> Result<[u64; 3], alloc::string::String> {
+        match (r, want) {
+            (Ok(v), Ok(())) => Ok(v),
+            (Err(e), Err(w)) if e == w => Ok([0; 3]),
+            (r, w) => Err(alloc::format!("{what}: {r:?}, want {w:?}")),
+        }
+    };
+    let record = if mode == "rw" { "@bench-rw" } else { "@bench-ro" };
+    let tree = expect("CONNECT", share_call(ipc::Message::new(share::CONNECT).bytes(record.as_bytes())), Ok(()))?[0];
+    // A legacy connection to the same share's root is another matter (shares-legacy):
+    // not tried here.
+    if mode == "rw" {
+        let name = alloc::format!("prismos-scratch/share-probe-{}", sys::uptime_ms());
+        let h = expect("OPEN to write inside", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(name.as_bytes())), Ok(()))?[0];
+        expect("WRITE", share_call(ipc::Message::new(share::WRITE).word(h).word(0).bytes(b"probe")), Ok(()))?;
+        expect("CLOSE", share_call(ipc::Message::new(share::CLOSE).word(h)), Ok(()))?;
+        expect("UNLINK inside", share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(name.as_bytes())), Ok(()))?;
+        expect("STAT outside its folder", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/hello.txt")), Err(EACCES))?;
+        expect("MKDIR outside its folder", share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(b"elsewhere")), Err(EACCES))?;
+        expect("READDIR of the share's root", share_call(ipc::Message::new(share::READDIR).word(tree).word(0).bytes(b"")), Err(EACCES))?;
+        Ok(alloc::string::String::from("(wrote and removed a file in its folder; outside it EACCES)"))
+    } else {
+        let st = expect("STAT inside", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/hello.txt")), Ok(()))?;
+        let h = expect("OPEN to read inside", share_call(ipc::Message::new(share::OPEN).word(tree).word(0).bytes(b"sample/hello.txt")), Ok(()))?[0];
+        expect("READ", share_call(ipc::Message::new(share::READ).word(h).word(0).word(16)), Ok(()))?;
+        expect("CLOSE", share_call(ipc::Message::new(share::CLOSE).word(h)), Ok(()))?;
+        expect("OPEN to write inside (read-only)", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_WRITE | share::OPEN_CREATE).bytes(b"sample/new.txt")), Err(EROFS))?;
+        expect("MKDIR inside (read-only)", share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(b"sample/d")), Err(EROFS))?;
+        expect("UNLINK inside (read-only)", share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(b"sample/hello.txt")), Err(EROFS))?;
+        expect("STAT outside its folder", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"prismos-scratch")), Err(EACCES))?;
+        expect("STAT through ..", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"sample/../prismos-scratch")), Err(EACCES))?;
+        Ok(alloc::format!("(read a {}-byte file; writes EROFS; outside its folder EACCES)", st[1]))
     }
 }
 

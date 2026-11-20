@@ -73,7 +73,7 @@ const CLOSED: [&str; 7] = ["service:gpu", "service:gpu-buffer", "service:gpu-det
 /// Whether `what` needs a rule: the CLOSED services, and every network an admin defined (a
 /// VLAN is a security boundary); the LAN and the internal network are open like today.
 fn closed(what: &str) -> bool {
-    CLOSED.contains(&what) || (what.starts_with("network:") && what != "network:lan" && what != "network:internal")
+    CLOSED.contains(&what) || (what.starts_with("network:") && what != "network:lan" && what != "network:internal") || what.starts_with("share:")
 }
 /// Wrong tokens tolerated per name before a pause.
 const FAIL_LIMIT: u32 = 5;

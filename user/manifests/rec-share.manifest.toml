@@ -1,0 +1,23 @@
+# Test: the native recorder writing to a share spool (tools/test_recorder.py --share): as
+# recorder-check, but its spool is the `spool` mount in the declared share bench-rw (`share
+# define bench-rw //10.0.2.2:14450/bench folder prismos-scratch rw`, the test server on the
+# host), which sharefsd hands it by label; `share-spool` in its arguments switches it on.
+[program]
+name = "rec-share"
+kind = "service"
+singleton = true
+autostart = false
+network = "dhcp"
+reads = ["rec-share"]
+writes = ["rec-share"]
+
+[[component]]
+name = "rec-share"
+binary = "recorderd"
+services = ["net", "store"]
+mounts = ["spool=share:bench-rw/prismos-scratch/rec-spool"]
+movable = false
+
+[[component.share]]
+name = "bench-rw"
+mode = "rw"
