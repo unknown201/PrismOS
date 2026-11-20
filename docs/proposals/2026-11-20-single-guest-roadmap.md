@@ -1,37 +1,63 @@
-# One guest: PrismOS as the only VM on the Proxmox host
+# From one guest to no hypervisor: PrismOS in place of Proxmox on the host
 
-Status: roadmap, revision 1, 2026-11-20, for Josh's review. Written against master ecfba60,
+Status: roadmap, revision 5, 2026-11-20 (the end state is bare metal: Josh's answer of
+that day, Section 1; the host's hardware as read from it that day, read-only, with his
+permission: Stage 6 and Section 6; his answers of that evening on the disks, the GPU and
+the console: Sections 5, 6 and 6.1 and Stage 6 step 5). Written against master ecfba60 and updated at 3902091,
 the Proxmox inventory of 2026-11-20 (35 guests on `host` 10.20.25.5 and `piper`
 10.20.25.4, read only) and the proposals it builds on: container workloads (11-05), cloud
 store shares (11-05), linuxd per program (11-14), forked memory (11-16), minimal base
 (11-16), cluster join (11-03), VLAN networks (11-13) and `docs/frigate-gpu.md`.
-Section 9 lists what only Josh can decide. Section 8 is what the first trial (Redis) found
-and fixed.
+Section 1.1 orders the work by what blocks wiping Proxmox. Section 9 lists what only Josh
+can decide. Section 8 is what the trials found and fixed.
 
 ## 1. The goal and what it means
 
 Josh, 2026-11-20: keep improving PrismOS's performance, and work toward PrismOS being the
-only VM or container needed on the Proxmox host.
+only VM or container needed on the Proxmox host. And, the same day, on which end that is:
 
-Read literally that has three ends, in rising cost:
+> eventually we will format the machine and run our os in place of proxmox, however until
+> we have all functionality moved over we cannot do that
 
-1. **Every service the guests provide runs as a PrismOS workload.** The other guests are
-   stopped one at a time and kept as a fallback until their replacement has run for a while.
-2. **The one PrismOS VM owns the host's hardware**: all the memory and cores that the other
-   guests held, the GPU (as VM 136 holds it today), and the disks or a file protocol to
-   them.
-3. **Proxmox itself goes** and PrismOS boots on the metal. This is optional. PrismOS has
-   virtio drivers only (block, net) plus its own NVIDIA driver; under a hypervisor that is
-   all it needs.
+So the end state is **PrismOS on the metal of `host`, Proxmox gone**. One PrismOS VM that
+has absorbed the other guests is the last stop before it, not the destination. Three things
+follow that revision 1 treated as optional:
 
-This roadmap takes ends 1 and 2 as the goal and treats 3 as a separate decision (Section 9).
+- **Nothing may be left that needs Proxmox.** Revision 1 let appliances stay as guests or
+  move aside. With no hypervisor, every guest on `host` either runs as a PrismOS workload,
+  is replaced by something PrismOS does itself, moves to another machine, or is retired.
+  There is no "keep it as a VM" unless PrismOS itself can run VMs.
+- **The host stops serving storage.** Today Proxmox owns the ZFS pool and exports it over
+  Samba. Wiping Proxmox removes the server every plan so far leaned on (Section 6).
+- **PrismOS needs drivers for real hardware** and a way to be installed, recovered and
+  rolled back without a hypervisor's console and snapshots (Stage 6).
+
+### 1.1 What blocks wiping Proxmox, in the order to remove it
+
+Each blocker is something that must be true before the format. They are ordered so that
+each one is useful on its own while Proxmox is still there, and so that the ones needing
+Josh's decisions or hardware come as late as they can.
+
+| # | Blocker | Done when | Where | Needs Josh |
+| --- | --- | --- | --- | --- |
+| B1 | The Linux services run on PrismOS | Every service guest's check passes in QEMU and it has replaced its guest for its rollback period | Stages 0 to 2 | A go per cutover |
+| B2 | One node carries them all | Per-program isolation and budgets on by default; the PrismOS VM holds the retired guests' memory and cores; calls no longer slow down with more CPUs (Section 8.1) | Stage 0, Stage 6 step 1 | Host memory settings |
+| B3 | The GPU's users run without a Linux GPU stack | Each of Frigate, transcoding, LLM, photo ML has a decided answer and the chosen ones run at once on the card | Stage 3, Section 5 | The CUDA decision |
+| B4 | The data lives where PrismOS can serve it | The pool's contents are on storage PrismOS reads and writes natively, with a second copy, and Windows still reaches its `Z:` | Stage 4, Section 6 | The storage decision and a backup target |
+| B5 | No appliance is left behind | Each non-service guest on `host` is moved, replaced or retired | Stage 5 | A decision per guest |
+| B6 | PrismOS boots and is operable on the host's hardware | The bare-metal profile passes in QEMU, then the live media boots on the real machine without touching its disks, then install | Stage 6 steps 2 to 5 | Hands on the machine; the format itself |
+
+B1 and B2 are engineering with no decision in the way and are where the work is now (two
+of six Stage 1 services run). B6's first half (drivers, tested in QEMU) can run in parallel
+with them from today, because it depends on nothing else. B3, B4 and B5 each wait on a
+decision. B4 has no second copy today, but it is 3.2 TB of data, not the pool's 47 TB,
+and the disks already in the machine are enough for it (Section 6).
 
 Not every guest is a service. The inventory rates hassos, truenas, Windows 11, kali, the
 NAS, tailscale, netboot, prod-prox, mail, code and prism-pkg as not candidates: they are
-whole operating systems or appliances, not Linux programs. "Only VM on the host" is
-reachable only if each of them is moved to `piper`, retired, replaced by something
-PrismOS does natively, or run inside PrismOS by a hypervisor service that does not exist.
-That choice is Josh's, per guest (Section 9).
+whole operating systems or appliances, not Linux programs. Some of them live on `piper`
+(prod-prox, lostintime, prism-pkg), which this goal does not wipe; the ones on `host` are
+blocker B5.
 
 ## 2. Where PrismOS stands
 
@@ -88,10 +114,10 @@ criterion. Stages 1 to 3 need no decision to start. Later ones do.
 Guests: redis 114, lostintime 119 (nginx plus Python), cardorama 116, cloudreve 130,
 bricktag 131, ose 120.
 
-- Redis: **runs today on the branches of Section 8.**
-- lostintime: nginx and CPython both run already. Expected gaps: whatever its WSGI/ASGI
-  server asks for (uvicorn runs inside Frigate), its database driver, static files on a
-  store mount.
+- Redis: **runs** (Section 8, on master).
+- lostintime: **its stack runs** (Section 8.1, on master): nginx in front of a Python
+  standard-library service with SQLite, with a stand-in application. Left: the real
+  application and its data, and uploads, which arrive by `scp` today.
 - cloudreve: one Go binary with SQLite. Go's runtime is proven by go2rtc. Expected gaps:
   large uploads to the store, `fallocate`, `sendfile`, `inotify`.
 - cardorama, bricktag, ose: I have not seen what they run beyond the inventory's rating.
@@ -140,34 +166,155 @@ index of a folder, a Sonarr that talks to a transmission, all in QEMU.
 Guests: frigate (VM 136 today), then jellyfin's transcodes, ollama 123, immich 118,
 openwebui 141. See Section 5: this stage is mostly a decision about CUDA.
 
-### Stage 4: storage
+### Stage 4: storage (blocker B4)
 
-See Section 6. Until it is decided, every stage above uses the SMB share the host exports
-today and nothing on the cloud store changes hands.
+See Section 6. While Proxmox is there, every stage above uses the SMB share the host
+exports and nothing on the cloud store changes hands. Before the format, the data must be
+on storage PrismOS serves itself, because the server goes with Proxmox. This has the
+longest lead time of any blocker and should start as soon as the decision is made.
 
-### Stage 5: the appliances
+### Stage 5: the appliances (blocker B5)
 
-hassos, truenas, Windows 11, kali, mail and the rest of the "not candidates" list. No
-PrismOS work is proposed here until Josh says, per guest, which of move, retire, replace
-or virtualize applies (Section 9). A hypervisor service (`vmd`: VT-x, EPT, virtio devices
-served by PrismOS processes) would cover all of them at once and is the largest single item
-this roadmap could contain; it is listed so the alternative is visible, not recommended.
+hassos, truenas, Windows 11, kali, mail and the rest of the "not candidates" list, as far
+as they run on `host`. With bare metal as the end state each needs one of these answers:
 
-### Stage 6: taking over the host
+| Answer | Fits | Cost |
+| --- | --- | --- |
+| Move to `piper` (stays Proxmox) or another box | Anything small that only needs the LAN: hassos, tailscale, netboot, mail, kali | `piper`'s memory and disk; USB devices (Zigbee sticks) move with hassos |
+| Replace with a PrismOS workload | Home Assistant Core is a Python application and could run under linuxd without its appliance OS; tailscale is a Go binary (but wants a TUN device) | A trial each, as Stage 1; add-ons and supervisor features are lost |
+| Replace with PrismOS itself | truenas (Section 6), netboot (PrismOS already serves iPXE for its own install) | Storage work; small |
+| Retire | Whatever is not used | A decision |
+| A hypervisor service in PrismOS (`vmd`: VT-x, EPT, virtio devices served by PrismOS processes) | Windows 11 and anything that cannot be the above | The largest single item this roadmap could contain |
+
+Windows 11 with the GPU passed through is the hard one: it is not a Linux program, it
+cannot share the card with PrismOS's own driver, and nothing replaces it. It moves to
+other hardware, goes, or waits for `vmd`.
+
+### Stage 6: taking over the host (blockers B2 and B6)
 
 1. **Grow the VM.** As guests retire, their memory and cores go to the PrismOS VM. SMP is
-   measured to 24 vCPUs (`bench_smp.py`); nothing has run above 16 GiB. Quick test: QEMU
-   with `-m 28G -smp 16` running the Stage 1 and 2 checks at once.
-2. **Join, do not reinstall.** With the cluster-join proposal built (node certificates,
-   the data secret delivered after admission), a second PrismOS node can be started on the
-   host beside the first, workloads moved live (W3, already built), and the first retired.
-   This is also how the host's own hardware would be taken over if Proxmox goes: boot the
-   live media on the metal, join, move. Quick test: `test_cluster_setup.py` extended to a
-   join by certificate and a workload move between two QEMU nodes.
-3. **Bare metal (optional).** Needs NVMe and AHCI drivers, the host's NIC (Intel, not
-   virtio), USB input, ACPI power and reset, microcode and firmware handling, and a
-   recovery path that today is "the Proxmox console". Staying a guest of a thin Proxmox
-   costs a few percent and keeps snapshots, a console and a rollback.
+   measured to 24 vCPUs (`bench_smp.py`); nothing has run above 16 GiB, and more CPUs
+   currently make syscall-heavy Linux programs slower (Section 8.1), which has to be fixed
+   before one node carries everything. Quick test: QEMU with `-m 28G -smp 16` running the
+   Stage 1 and 2 checks at once.
+
+2. **Drivers for the metal, tested in QEMU first.** PrismOS drives virtio block and net,
+   COM1, a PS/2 keyboard, the UEFI framebuffer and the NVIDIA card. The host has none of
+   the virtio devices. What it has (read from the host on 2026-11-20): an ASUS ROG
+   Maximus XI Hero (Z390), an i9-9900KF (8 cores, 16 threads, **no integrated graphics**),
+   32 GiB without ECC, six SATA ports of which two are used, two M.2 sockets of which one
+   is used, five free PCIe slots, a PS/2 port, no serial port that answers, and
+
+   | Device on `host` | What it holds | Driver | State | QEMU stand-in |
+   | --- | --- | --- | --- | --- |
+   | Intel SATA controller in RAID mode [8086:2822], which Linux drives as plain AHCI | **Proxmox's own 447 GB SSD (`sda`)** and a 3.6 TB WD Red (`sdb`) that holds nothing | AHCI in `blkd`: found by the RAID class (01:04) as well as the AHCI one (01:06), several ports and so several disks, 48-bit LBA, 512-byte logical sectors on 4 KiB physical ones | **Started** (after NVMe). The machine boots from SATA, and the one unused disk is SATA | q35's built-in `ich9-ahci` |
+   | Samsung 970 EVO NVMe [144d:a808], 931 GB | Part of the `cloud-store` LVM group | NVMe in `blkd` | **Runs in QEMU** (branch `blkd-nvme`): boots from it, the service checks pass. Untried on the real drive | `-device nvme` |
+   | Intel I219-V Ethernet [8086:15bc], the only wired port | The LAN, with VLANs | An e1000e-family driver in netd beside virtio-net | Not started. See the note below: the hard part is not in QEMU | `-device e1000e` (an 82574L) |
+   | Intel xHCI [8086:a36d] | **The 47 TB pool**: its two 23.6 TB disks are external USB drives (Seagate Expansion, USB 3), and so is the 3.6 TB disk of the LVM group (on a USB 2 hub). Also a USB keyboard, though the board has a PS/2 port, which PrismOS already drives | xHCI with hubs, and mass storage both ways Linux uses here (UAS and bulk-only) | Not started. Needed for the bulk of the data unless the disks move to SATA (below) | `-device qemu-xhci -device usb-storage` and `-device usb-uas` |
+   | RTX 2060 [10de:1f08] and its audio, USB and UCSI functions | Compute, and **the only display** | `gpud` (exists; it has driven this card through passthrough) | Runs as a guest. On the metal it also has to leave the console alive, see below | none |
+   | Power, reset | | ACPI beyond table parsing: `_S5` shutdown, the reset register, the power button | Not started | QEMU's ACPI; `system_powerdown` |
+   | Microcode, firmware variables | | Microcode load at boot, UEFI variables for the boot entry | Not started | OVMF |
+   | Disk health | | SMART and NVMe health in `blkd`, with a console and web alert | Not started | QEMU's NVMe reports health |
+   | Wi-Fi (CNVi), audio, the management engine, SMBus, SPI | | None: not needed. SMBus would give temperatures later | | |
+
+   Three things the listing changes:
+
+   - **AHCI comes first.** I had assumed an NVMe system disk. The system disk is a SATA
+     SSD, the NVMe drive is in use as data, and the only disk that holds nothing (`sdb`,
+     an LVM member with all of its space free) is SATA too: it is the natural place to
+     install PrismOS beside Proxmox, once Josh has taken it out of the volume group.
+   - **The data is on USB, and stays there** (Josh, 2026-11-20). The pool is two external
+     USB drives, so PrismOS needs a USB storage stack good enough to run its store through
+     (xHCI, hubs, bulk-only and UAS, recovery when an enclosure resets). Section 6.1.
+   - **The I219-V is not the card QEMU emulates.** `-device e1000e` is an 82574L: the same
+     family's descriptor rings, interrupts and registers, which is most of the driver's
+     code. The I219 is a MAC in the chipset with a separate PHY shared with the management
+     engine, and its bring-up (waking the PHY from low power, the link-speed workarounds
+     Linux's `ich8lan.c` carries) exists only on the real chip. This port also has a
+     history on this host: under sustained transmit it hung until offloads were turned off
+     (the "Detected Hardware Unit Hang" of Linux's e1000e, an earlier note of Josh's).
+     PrismOS's stack does no segmentation offload, which is the configuration that fixed
+     it, but the driver needs a transmit watchdog that resets the port, and this is the
+     device most likely to need several sessions on the machine itself. A second,
+     better-behaved network card in a PCIe slot (an Intel I210, whose driver is also
+     simpler) would be cheap insurance and is worth a thought.
+   - **The console and the GPU are the same device.** The CPU is an F model with no
+     graphics of its own, so the firmware's framebuffer, which is PrismOS's console, is on
+     the RTX 2060, and the screen goes dark when `gpud` takes the card. The board answers
+     on no serial port and has no remote management. Step 5 below works out why that is
+     acceptable and what replaces a console.
+
+   The acceptance stays a **bare-metal profile** in QEMU: the existing checks
+   (`cargo xtask test`, `test_services.py`) on a machine with no virtio device at all
+   (AHCI system and data disks, an NVMe drive, e1000e, an xHCI keyboard), one device at a
+   time: `PRISM_TEST_DISK=nvme` exists. It is quick, needs nobody, and proves the drivers
+   exist, not that they are finished: QEMU's devices are forgiving where real ones are not.
+
+3. **The real machine, without touching it.** `cargo xtask media` already builds a live
+   USB that runs from memory. Booted on `host` (which means the guests are down for that
+   hour, so it is Josh's to schedule and do), it writes nothing and prints a hardware
+   report: every PCI device and whether a driver bound, disks seen with sizes and health,
+   link state, the GPU's ROM and firmware load, memory map, CPU count. Repeated until the
+   report is clean. The live system must refuse every write to a disk it did not format:
+   all five SATA disks and the NVMe drive hold live data.
+
+4. **The VM's disk is the machine's disk.** No second node and no copy at the switch:
+   `sdb` (3.6 TB, SATA, verified to hold nothing on 2026-11-20: no allocated extents, not
+   mounted, SMART passes; it has 61,000 power-on hours, so it is a system disk on
+   probation, not an archive) is taken out of the LVM group and wiped by Josh, then handed
+   whole to the PrismOS VM as a raw disk. PrismOS installs itself there (a blank disk is
+   one of the two kinds it will write to) and from then on lives on a real disk while
+   still a guest. The day the drivers are ready, the same disk is chosen in the firmware's
+   boot menu and PrismOS comes up on the metal with its store, its workloads and its
+   cluster identity as they were: its AHCI driver finds a disk with PrismOS's partitions,
+   which is the other kind it will write to. Proxmox's SSD is untouched and one boot-menu
+   choice away until Josh ends the rollback period; only then is it formatted.
+   Quick test in QEMU: install on a blank disk attached as virtio, shut down, boot the
+   same image attached as SATA with no virtio device (`PRISM_TEST_DISK=ahci` does the
+   second half today).
+
+5. **Operating without a console.** Josh asked whether a console is needed at all. The
+   answer worked out below is no, not as a place to work, and nothing should be bought
+   for one.
+
+   What a console is for, and what does it instead:
+
+   | Need | Today | Without a console |
+   | --- | --- | --- |
+   | Setup, configuration, daily administration | The web interface over HTTPS with passkeys; a web terminal; setup mode on a fresh or locked node serves the setup page on its own address | Already headless. This is how the VMs are run now |
+   | Unlocking the store after a reboot | A passkey from a browser (`cluster slots`) | Already headless. Unattended unlock after a power cut is decision 8 |
+   | Seeing why a boot failed before the network came up | The framebuffer and the serial log | **The gap.** See below |
+   | Recovering from a bad update | `svc reboot` into a kernel package; the previous one is kept | Needs to happen by itself: nobody is there to choose |
+   | A hang | Proxmox's console and reset button | A hardware watchdog |
+
+   The pieces to build, in order of worth:
+
+   1. **A boot that repairs itself.** A counter on the boot partition: the loader counts an
+      attempt, the system clears it once it is up and its admin interface answers. After
+      two uncleared attempts the loader starts the previous kernel and ramdisk. A bad
+      update then costs two reboots and no visit.
+   2. **The chipset's watchdog** (the TCO timer every Intel PCH has): the kernel feeds it;
+      a hang becomes a reset, and a reset goes through 1.
+   3. **The log leaves the machine.** Kernel and service messages go to the store when
+      there is one and, from the moment netd has a link, as datagrams to another node or
+      any syslog listener (a netconsole). The last boot's log is readable from the web
+      interface and from the other node. This covers everything after the network driver.
+   4. **A rescue mode that needs only the network.** Setup mode already comes up with no
+      store. It gains a "this node did not start properly" page: the saved log, the choice
+      of kernel, a shell. With 1 it is where a twice-failed boot lands.
+   5. **The screen, for what is left.** A failure before the network driver works (a
+      kernel panic at start, the I219 not coming up) can only be seen locally. The
+      firmware's framebuffer is on the RTX 2060 and stays valid until `gpud` resets the
+      card, so the early boot is on the monitor exactly as long as it can matter: `gpud`
+      is the last service started, and a rescue boot does not start it. The dark screen
+      afterwards is then not a problem to solve. No serial card, no second graphics card.
+
+   What cannot be had on this board: out-of-band access. It has no management controller
+   and its Intel ME is the consumer kind, so a machine that is powered off, or whose
+   firmware settings need changing, needs a person. That was true under Proxmox too.
+
+`piper` stays a Proxmox node in this plan. Removing `host` from the two-node Proxmox
+cluster changes `piper`'s quorum; that is a host change for Josh at cutover time.
 
 ## 5. GPU sharing
 
@@ -175,15 +322,47 @@ One RTX 2060 (6 GiB). `gpud` is a native driver that owns the card; Linux progra
 it through a buffer broker and service-authorized permits, not through `/dev/nvidia*`.
 Frigate's detector and decoder are native PrismOS paths for that reason.
 
-What several workloads need:
+### 5.1 Why only one process at a time? (Josh's challenge)
 
-- **Scheduling**: a channel per client with time slices, so a long LLM generation does
-  not starve Frigate's detector. Today's measure is "the wait for the card" under load in
-  `docs/frigate-gpu.md`.
-- **VRAM budgets** per workload in its manifest, enforced by gpud, with a clear refusal.
-  6 GiB does not hold a detector, a decoder, a transcode and a 7B model at once.
-- **Cleanup on death**: DMA lifetime across a client's crash (gate 1 of the remaining GPU
-  gates).
+It should not be one, and the card is not the reason. Three different limits were hiding
+behind "the GPU is taken":
+
+| Limit | Real? | What it is |
+| --- | --- | --- |
+| The card runs one program at a time | **No.** | A Turing card holds many channels, each with its own address space, and its firmware time-slices them on a runlist. That is how every desktop runs a game, a browser and a video at once. `gpud` already builds this: a private address space and compute/copy channel per client context, 64 at most, each client's buffers invisible to the others (`docs/frigate-gpu.md`, private buffer channels) |
+| One *driver* owns the card | Yes | Windows in a VM, a Linux VM with NVIDIA's driver, and `gpud` cannot share it: passthrough hands the whole device to one of them. This is the limit Proxmox has today (VM 136 or VM 121 or VM 150), and it goes away when everything that wants the GPU is a PrismOS workload |
+| `gpud` does one thing at a time | Yes, and it is ours to fix | `gpud` is a single loop. A request is submitted and `gpud` then waits for the card, looking at a semaphore on one CPU, with no interrupt from the card; nothing else is accepted meanwhile. A 10 ms detection behind a 3 s model upload waits 3 s. The channels exist; the service in front of them is serial |
+
+So the work is in `gpud`, and it is ordinary driver work:
+
+1. **Completion by interrupt.** The card raises one when a channel's work finishes; `gpud`
+   polls instead (a frame occupies a CPU for its ten milliseconds). With the interrupt,
+   `gpud` submits and returns to its queue.
+2. **Submission without waiting.** Each client's request goes to its own channel at once;
+   replies are sent as completions arrive. Two clients then overlap on the card, sliced
+   by the firmware, instead of queueing in `gpud`.
+3. **Priorities as timeslices.** The runlist takes a timeslice per channel: interactive
+   work (a detector frame, a decode) gets short turns often, a batch job (an LLM
+   generation, photo indexing) long ones rarely. A workload's `latency_class` already
+   says which it is.
+4. **VRAM budgets** per workload in its manifest, enforced by `gpud` with a clear refusal:
+   6 GiB does not hold a detector, a decoder, a transcode and a 7B model at once, and
+   that is a planning question (which model, which quantization), not a sharing one.
+5. **Cleanup on death and recovery**: memory lifetime across a client's crash and across
+   a channel fault (gates 1 and 4 of the remaining GPU gates), so one client's error is
+   that client's.
+6. **Clients' own kernels.** Today clients ask `gpud` for named operations (detect,
+   decode, the `llm` kernels). Letting a client submit its own compute kernels to its own
+   channel is what general sharing means; the address spaces for it exist, the
+   qualification does not (same gates).
+
+Recommendation: do 1 and 2 first. They are the difference between "one at a time" and
+"several at once", they need no decision, and they make Frigate's own detector and
+decoder stop waiting for each other. Quick test: two native clients at once (`detect
+check` in a loop while `llm run` generates) with each one's latency compared to running
+alone; that needs the card, so it is the GPU thread's to run.
+
+What several workloads need beyond that is **what they call**, below.
 
 The hard part is not sharing but **what the applications call**. ollama, immich's machine
 learning and PhotoPrism's TensorFlow call CUDA; Jellyfin's FFmpeg calls NVENC/NVDEC. PrismOS
@@ -194,26 +373,91 @@ enough. The options:
 | --- | --- | --- |
 | Native replacements per job | LLM (`llm` exists), detection (built), decode (in progress), encode (unbuilt) | Each application needs an adapter; immich and PhotoPrism ML stay on the CPU |
 | Implement the CUDA driver contract for Linux programs | Everything, unmodified | Very large and open-ended; tracks NVIDIA's releases |
-| Keep one small Linux VM that owns the GPU for CUDA applications | Everything, today | It is a second VM: the goal is not met, and the card cannot be in both |
+| Keep one small Linux VM that owns the GPU for CUDA applications | Everything, today | Only while Proxmox exists. With bare metal as the end state it needs PrismOS's own hypervisor, and the card still cannot be in both |
 
 Quick tests exist only for the first row: two native clients (detector and `llm`) at once
 on the card with budgets; that needs VM 136's hardware and therefore the GPU thread.
 
 ## 6. Storage
 
-Facts from the inventory: the 47 TB pool holding skydrive and Frigate's recordings is
-striped with no redundancy, `/mnt/photos` is 89% full, and four stopped VMs point at a
-storage that no longer exists. Today the host serves the pool over Samba and virtiofs.
+What is on the machine (read from the host on 2026-11-20):
 
-| Option | What PrismOS must gain | Risk |
+| Disk | Bus | Size | Holds | In use |
+| --- | --- | --- | --- | --- |
+| `sda` Intel SSD | SATA | 447 GB | Proxmox itself and the guests' disks (LVM `pve`, thin) | About 170 GB of guest disks |
+| `sdc`, `sdd` Seagate Expansion | **USB 3** | 23.6 TB each | The ZFS pool `cloud-store`: a stripe of the two, no redundancy, last scrub clean (2026-11-08). `skydrive` and a 1 TB volume (`photos`, `zd0`) | 3.2 TB of files and the 1 TB volume, of 47 TB |
+| `sde` Toshiba external and the Samsung 970 EVO | **USB 2** and NVMe | 3.6 TB and 931 GB | The LVM group `cloud-store` (same name as the pool, a different thing): four ext4 volumes that each span devices | nvr 481 GB, photos 726 GB (89% of its volume), backup 173 GB, faa 121 GB: 1.5 TB |
+| `sdb` WD Red | SATA | 3.6 TB | A member of that LVM group with all of its space free | Nothing |
+
+All the disks present 512-byte logical sectors (4 KiB physical on the spinning ones),
+which is what PrismOS's block layer assumes.
+
+Josh asked why about 6 TB sits outside the pool. Looking closer (read-only, the same day),
+most of it does not need to exist:
+
+| What | Size | What it is |
 | --- | --- | --- |
-| A. Host keeps ZFS and Samba; PrismOS is an SMB client | Signing, named users, reconnect under load (most exists) | None to the data. Proxmox stays a file server, which is fine while it stays a hypervisor |
-| B. The truenas guest's job moves into PrismOS: an SMB server over the store | An SMB2/3 server (`prism-smb` is a client codec), users mapped to PrismOS accounts, the store on large disks with redundancy (CasFS has replicas between nodes, not RAID within one) | The data has to be copied onto disks PrismOS formats. There is no second copy of 47 TB today |
-| C. PrismOS reads ZFS | A ZFS implementation | Rejected in the cloud-store proposal; still right |
+| `skydrive` on the pool | 3.2 TB | **The data.** Every guest, the Samba share and the NFS exports use this tree (`faa` changed today, `nvr` last week) |
+| The four ext4 volumes on the Toshiba and the NVMe drive (`/mnt/nvr`, `/mnt/photos`, `/mnt/backup`, `/mnt/faa`) | 1.5 TB | **Older copies of four of skydrive's folders.** Their newest entries are from November 2025 to January 2026; every top-level entry in each of them is also in the pool's folder of the same name, which is larger and newer (photos 737 GB against 726); no guest's configuration mounts them. They look like what was left behind when the data moved to the pool in January. Compared by top-level names and dates only, not file by file |
+| The 1 TB volume `photos` in the pool (`zd0`) | 1 TB reserved | **Empty.** Created 2026-01-03, 56 KB written. It reserves a terabyte and holds nothing |
 
-Recommendation: A through Stage 3. B only after a backup target exists, as its own
-project, with the copy rehearsed in QEMU on small disks (`-drive` images, kill a disk,
-check the store).
+So there is one copy of the data, 3.2 TB, on a stripe of two USB enclosures: one cable,
+one enclosure's power supply or one disk failing loses all of `skydrive`. The old ext4
+volumes are, by accident, the only other copy of the photos and the backups, a year stale.
+They are worth keeping until something better exists, and worth nothing as a plan.
+
+**Without buying a disk** (Josh's rule), the pieces already in the machine are enough:
+
+1. `sdb` becomes PrismOS's disk (Stage 6 step 4). 3.6 TB holds the system and a full
+   copy of `skydrive`.
+2. PrismOS, still a guest, copies `skydrive` into its store over the SMB share that
+   exists (Proxmox reads ZFS; PrismOS never does). Now there are two copies, on two
+   different buses, for the first time.
+3. PrismOS moves to the metal (Stage 6). The pool's disks are still ZFS and still whole:
+   Proxmox can be booted again and nothing has been lost.
+4. Last, and only on Josh's typed go because it cannot be undone: the two 23.6 TB disks
+   are given to PrismOS's store **as a mirror, not a stripe**, and filled from the copy
+   on `sdb`. 3.2 TB mirrored on two 23.6 TB disks leaves 20 TB free and survives a disk.
+   The Toshiba and the NVMe drive, freed of the stale copies, become PrismOS disks too
+   (a fast tier and a spare).
+
+This needs, from PrismOS: a store over several disks with mirroring within a node (it
+has one data partition today, and replicas between nodes only), USB storage (below), and
+an SMB server for Windows' `Z:`.
+
+### 6.1 The pool stays on USB
+
+Josh: the two 23.6 TB drives stay in their enclosures. So USB storage is a first-class
+driver, not an install-media convenience:
+
+| Layer | What | QEMU stand-in |
+| --- | --- | --- |
+| xHCI (Intel [8086:a36d]) | Controller bring-up, device slots, control and bulk transfers, the event ring, port status changes (a drive that drops and comes back) | `-device qemu-xhci` |
+| Hubs | One of the three drives sits behind a hub today | `-device usb-hub` |
+| Mass storage, bulk-only | SCSI commands in command/data/status wrappers. Linux drives one of the Seagates this way | `-device usb-storage` |
+| UAS | SCSI over four pipes with several commands in flight; Linux drives the other Seagate and the Toshiba this way. Not required (a UAS drive also answers bulk-only) but it is the fast path | `-device usb-uas` |
+| SCSI disk | READ(16)/WRITE(16) for disks over 2 TB, READ CAPACITY(16), SYNCHRONIZE CACHE, sense data | both of the above |
+| The parts a store needs | A drive that resets or disconnects under load must be a recoverable error, not a hang or a silent short write; write-cache flush must really reach the disk (enclosure bridges differ); SMART through the bridge where it passes it | `device_del`/`device_add` in the QEMU monitor mid-transfer |
+
+It plugs into `blkd` as a third kind of disk beside NVMe and AHCI, under the same rule:
+only a disk that is PrismOS's or blank is ever written. A store on USB enclosures is as
+dependable as their bridges and power supplies; the mirror of step 4 is what makes that
+acceptable.
+
+With Proxmox gone nobody serves ZFS. The options, judged against the format:
+
+| Option | What PrismOS must gain | After the format | Risk |
+| --- | --- | --- | --- |
+| A. Host keeps ZFS and Samba; PrismOS is an SMB client | Signing, named users, reconnect under load (most exists) | **Not available**: the transition only | None to the data |
+| B. PrismOS's own store on the disks, served over SMB to Windows | AHCI and USB storage (Stage 6, Section 6.1), a store sized for tens of terabytes over several disks with redundancy within a node (CasFS replicates between nodes, not within one; it uses one data partition today), an SMB2/3 server (`prism-smb` is a client codec), users mapped to PrismOS accounts | The end state | The data (3.2 TB) has to be copied onto disks PrismOS formats, and there is one copy today. `sdb` holds the second copy while the pool's disks change hands |
+| C. The pool moves to a small NAS on its own hardware; PrismOS stays an SMB client | Nothing beyond A | Works, and keeps ZFS | Another machine to buy and own: ruled out by Josh (nothing is to be bought) |
+| D. PrismOS reads and writes ZFS | A ZFS implementation | Would avoid the copy | Rejected in the cloud-store proposal; still right |
+
+Decided by Josh's answers of 2026-11-20: A while Proxmox runs, then B by the four steps
+above, on the disks already in the machine, with the pool's drives staying on USB. To be
+built in QEMU first on small disks: a mirrored store over two USB disks, one pulled
+mid-write (`device_del`), the store checked and resynchronised, the share served to a
+Windows client.
 
 ## 7. Memory
 
@@ -349,22 +593,40 @@ check connects its clients one after the other.
 
 ## 9. What only Josh can decide
 
-1. **Which end** of Section 1: all services on PrismOS with Proxmox kept as a thin layer
-   (recommended), or bare metal as well.
-2. **The appliances**, per guest: hassos, truenas, Windows 11, kali, mail, tailscale,
-   netboot, code, prod-prox, the NAS. Move to piper, retire, replace, or accept that the
-   host keeps more than one guest. And prism-pkg: the package host itself has to live
-   somewhere that is not PrismOS, or PrismOS needs a way to build Linux programs.
-3. **CUDA** (Section 5): native replacements only, with immich/PhotoPrism ML on the CPU and
-   ollama replaced by `llm`; or a long CUDA project; or a GPU VM kept.
-4. **Storage** (Section 6): A now is assumed. Whether B ever happens, and what the backup
-   target is for a 47 TB stripe with no redundancy, regardless of PrismOS.
-5. **The first real cutover**: which guest, when, and how long the old one is kept. Every
-   cutover stops a guest and so needs Josh's go each time.
+Answered on 2026-11-20: the end state is bare metal (Section 1); `sdb` may be used if it
+is empty, which it is (Stage 6 step 4); nothing is to be bought, and the pool's drives
+stay on USB (Sections 6 and 6.1); the GPU is to be shared between processes and a console
+is not assumed (Section 5.1, Stage 6 step 5).
+
+Open, in the order they block work:
+
+1. **Releasing `sdb`** (Stage 6 step 4): it has to leave the LVM group and be wiped before
+   PrismOS can install on it, and it then has to be attached to a PrismOS VM as a raw
+   disk. Each is a change on the host and needs Josh's typed go at the time; the commands
+   are `vgreduce cloud-store /dev/sdb1`, `pvremove /dev/sdb1`, `wipefs -a /dev/sdb`, and
+   a `qm set` on the VM chosen.
+2. **CUDA** (blocker B3, Section 5): native replacements only, with immich/PhotoPrism ML on
+   the CPU and ollama replaced by `llm`; or a long CUDA project. "A GPU VM kept" is no
+   longer an end state.
+3. **The appliances on `host`** (blocker B5, Stage 5), per guest: hassos, truenas,
+   Windows 11, kali, mail, tailscale, netboot, code, the NAS. Move, replace, retire, or
+   wait for a hypervisor in PrismOS. Windows 11 with the GPU is the one without an easy
+   answer.
+4. **The stale copies and the empty volume** (Section 6): the four ext4 volumes are a
+   year-old duplicate and the 1 TB volume in the pool is empty. Nothing needs deciding
+   until step 4 of the storage plan, but they should not be deleted before a current
+   second copy exists: they are the only other copy of the photos.
+5. **The first real cutover** (blocker B1): which guest, when, and how long the old one is
+   kept. Every cutover stops a guest and so needs Josh's go each time.
 6. **Host memory settings** (Section 7.1): the ARC limit, KSM off for the PrismOS VM.
-   Host changes are Josh's.
-7. **Housekeeping the inventory found** (not PrismOS work): the four stopped VMs pointing at
-   the missing `frigate` storage, VM 150's retirement, `/mnt/photos` at 89%, container 127's
-   disk at 99%.
-8. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
-   the guest off), or get a name through the gateway and clients are repointed?
+   Host changes are Josh's. The host had 28 of 31 GiB in use when read.
+7. **`piper`**: it stays Proxmox in this plan and keeps prod-prox, lostintime until it is
+   cut over, and prism-pkg (the package host has to live somewhere that is not PrismOS, or
+   PrismOS needs a way to build Linux programs). Is that right, or is `piper` next?
+8. **Unattended boot**: after a power cut, may the machine unlock its store without a
+   person (Stage 6 step 5)? Without it a power cut waits for a passkey from a browser.
+9. **Converting the pool** (Section 6, step 4): the one step that cannot be undone.
+10. **Housekeeping the inventory found** (not PrismOS work): the four stopped VMs pointing
+    at the missing `frigate` storage, VM 150's retirement, container 127's disk at 99%.
+11. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
+    the guest off), or get a name through the gateway and clients are repointed?
