@@ -127,7 +127,11 @@ fn main() {
                 }
                 None => (opts.extra.iter().any(|a| a == "--frigate"), true),
             };
-            let dir = out.join(if frigate { "frigate-probe" } else { "native-probe" });
+            // --service <name> (repeatable): an optional Linux service (linux/<name>, built
+            // into out/linux by its own tool) on a volume of its own, without the Python probe.
+            let services: Vec<&String> = opts.extra.iter().zip(opts.extra.iter().skip(1)).filter(|(flag, _)| *flag == "--service").map(|(_, name)| name).collect();
+            let python = python && services.is_empty();
+            let dir = out.join(if !services.is_empty() { "service-probe" } else if frigate { "frigate-probe" } else { "native-probe" });
             fs::create_dir_all(&dir).unwrap();
             let base = fs::read(out.join("initrd.tar")).expect("build the base image first");
             let mut tar = prism_tar::write::Builder::new();
@@ -158,6 +162,14 @@ fn main() {
                 for name in ["ffmpeg-check", "ffmpeg-trace", "net-check", "rtsp-check", "py-check", "frigate-rec-check", "frigate-rec-bench", "frigate-ffrec-bench"] {
                     tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
                 }
+            }
+            for name in &services {
+                tar.add_file(name, &fs::read(out.join("linux").join(name)).unwrap_or_else(|e| panic!("out/linux/{name}: {e} (run the service's build tool first)")));
+                // Its own root file system, unless its manifest names another service's.
+                if let Ok(rootfs) = fs::read(out.join("linux").join(format!("{name}-rootfs.tar"))) {
+                    tar.add_file(&format!("{name}-rootfs.tar"), &rootfs);
+                }
+                tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
             }
             let ramdisk = dir.join("initrd.tar");
             fs::write(&ramdisk, tar.finish()).unwrap();

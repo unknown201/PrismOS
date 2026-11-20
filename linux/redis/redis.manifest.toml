@@ -1,0 +1,21 @@
+# Redis 7.2 (unmodified Alpine build, dynamic musl; tools/build_redis_probe.py) under the
+# Linux ABI personality. First small service from the Proxmox inventory (guest 114) tried
+# on PrismOS: `run redis` serves port 6379 on an address of its own.
+[program]
+name = "redis"
+abi = "linux"
+# Never a boot-image seed: a repository package, or `cargo xtask probe-boot --service redis`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "redis"
+binary = "redis"
+args = "/etc/redis.conf"
+rootfs = "redis-rootfs.tar"
+# Its snapshots (dump.rdb) live in its own store folder and survive restarts.
+mounts = ["/data=/var/redis tags=redis"]
+latency_class = "interactive"
+movable = false
+trace = false

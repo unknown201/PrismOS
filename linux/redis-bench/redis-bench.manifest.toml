@@ -1,0 +1,17 @@
+# redis-benchmark (from the same Alpine package as linux/redis) against a running `redis`
+# workload: `run redis-bench -h <its address> -q -n 100000 -c 50 -t set,get`. A figure for
+# the Linux layer's sockets without the test host's network in the way.
+[program]
+name = "redis-bench"
+abi = "linux"
+optional = true
+singleton = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "redis-bench"
+binary = "redis-bench"
+rootfs = "redis-rootfs.tar"
+movable = false
+trace = false
