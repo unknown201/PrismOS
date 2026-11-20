@@ -1,0 +1,16 @@
+# Test (tools/test_linux_loader.py --python): `hello --gpu-steal` with a gpu-buffer permit
+# under a principal of its own (a workload runs as its service principal, not as whoever
+# ran it) tries to bind as another principal and to reach the device.
+# Needs `policy allow use service:gpu-buffer to svc:gpu-thief`.
+[program]
+name = "gpu-thief"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "gpu-thief"
+binary = "hello"
+args = "--gpu-steal"
+services = ["gpu-buffer"]
+movable = false

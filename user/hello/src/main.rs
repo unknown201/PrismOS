@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--gpu-steal") {
+        say(&match gpu_steal() {
+            Ok(s) => alloc::format!("\r\ngpu-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ngpu-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--detect-steal") {
         say(&match detect_steal() {
             Ok(s) => alloc::format!("\r\ndetect-steal: OK {s}\r\n"),
@@ -230,6 +237,54 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--gpu-steal` (run gpu-thief; tools/test_linux_loader.py --python): with the
+// `gpu-buffer` permit procd gave it (ARG7, badged with its principal), it tries to act as
+// another principal at gpud or to reach the device. The permit must not carry DERIVE, mint
+// nothing, refuse every request but BIND (raw GPU labels and buffer requests alike), and a
+// BIND naming the system, console or node principal must give a context owned by its own
+// principal (gpud's INFO says whose), the same one each time.
+fn gpu_steal() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::{auth, gpu, gpu::buffer as p};
+    let permit = slots::ARG7;
+    let (_, rights) = cap::identify(permit).map_err(|e| alloc::format!("identify ARG7: {e:?}"))?;
+    if rights.contains(Rights::DERIVE) {
+        return Err(alloc::format!("the permit carries DERIVE ({rights:?})"));
+    }
+    for badge in [0, p::permit(auth::badge(auth::P_CONSOLE, 1))] {
+        if let Ok(c) = cap::mint(0, permit, 0, Rights::SEND | Rights::GRANT, badge) {
+            let _ = cap::delete(c);
+            return Err(alloc::format!("minted badge {badge:#x} from the permit"));
+        }
+    }
+    for label in [gpu::READ, gpu::WRITE, gpu::MEM_ALLOC, gpu::MEM_MAP, gpu::KERNEL_LOAD, gpu::LAUNCH_LIST, p::INFO, p::ALLOC, p::FREE, p::CLOSE] {
+        let r = ipc::Message::new(label).word(0).call(permit).map_err(|e| alloc::format!("label {label}: {e:?}"))?;
+        if r.label() != 13 {
+            return Err(alloc::format!("label {label} on the permit: errno {}, want EACCES", r.label()));
+        }
+    }
+    let mut owner = None;
+    for named in [auth::P_SYSTEM, auth::P_CONSOLE, auth::P_NODE] {
+        let r = ipc::Message::new(p::BIND).word(named as u64).cap(slots::SELF_PROCESS).call(permit).map_err(|e| alloc::format!("BIND: {e:?}"))?;
+        let context = match (r.label(), r.caps().first().copied()) {
+            (0, Some(c)) => c,
+            (e, _) => return Err(alloc::format!("BIND naming {named}: errno {e}")),
+        };
+        let info = ipc::Message::new(p::INFO).call(context).map_err(|e| alloc::format!("INFO: {e:?}"));
+        let _ = ipc::Message::new(p::CLOSE).call(context);
+        let _ = cap::delete(context);
+        let info = info?;
+        if info.label() != 0 {
+            return Err(alloc::format!("INFO: errno {}", info.label()));
+        }
+        let got = info.word(2) as u32;
+        if got < auth::P_FIRST || owner.is_some_and(|o| o != got) {
+            return Err(alloc::format!("BIND naming principal {named} gave a context of principal {got}"));
+        }
+        owner = Some(got);
+    }
+    Ok(alloc::format!("rights {rights:?}, mint refused, raw and buffer requests EACCES, BIND naming system/console/node gave its own principal {}", owner.unwrap_or(0)))
+}
 
 // `--detect-steal` (run detect-thief, beside rec-decode-check; tools/test_recorder.py
 // --decode): with the gpu-detect capability procd gave it (ARG7, badged with its own

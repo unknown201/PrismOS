@@ -130,17 +130,22 @@ impl Service {
         let mut retained = false;
         let mut handed = None;
         let result = (|| {
-            if context == 0 {
+            // BIND comes on a permit (procd's, badged with the program: the owner is in the
+            // badge, whatever the request names) or on the unbadged endpoint (the machine's
+            // own GPU users, which name the owner). Nothing else does.
+            let permit = context & p::PERMIT != 0;
+            if context == 0 || permit {
                 if msg.label() != p::BIND {
                     return Err(Error::Access);
                 }
-                if caps.len() != 1 || msg.word(0) > u32::MAX as u64 {
+                if caps.len() != 1 || (!permit && msg.word(0) > u32::MAX as u64) {
                     return Err(Error::Invalid);
                 }
+                let owner = if permit { prism_abi::auth::principal_of(context & !p::PERMIT) } else { msg.word(0) as u32 };
                 if !thread::process_info(caps[0]).is_ok_and(|(threads, _)| threads != 0) {
                     return Err(Error::Invalid);
                 }
-                let id = self.core.bind(msg.word(0) as u32, caps[0])?;
+                let id = self.core.bind(owner, caps[0])?;
                 match cap::mint(0, endpoint, 0, Rights::SEND | Rights::GRANT, id) {
                     Ok(client) => {
                         retained = true;

@@ -334,6 +334,11 @@ def main():
                 # Only the boot image's ui/ entries (`ramdisk = ["ui/"]`, as webd has them).
                 ('run ramdisk-view', b'ramdisk-view: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
+                # A gpu-buffer permit (BIND only, for its own principal): naming others and
+                # the device's requests get nothing.
+                ('policy allow use service:gpu-buffer to svc:gpu-thief', b'rule added'),
+                ('run gpu-thief', b'gpu-steal: OK'),
+                ('stop gpu-thief', b'prism> '),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]

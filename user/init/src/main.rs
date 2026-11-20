@@ -389,7 +389,9 @@ fn main(_arg: u64) {
         Grant(linux_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
         Grant(fs_ep, slots::ARG7, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         // The ARG slots are full: the GPU service sits at the first free slot, authd next.
-        Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
+        // DERIVE: procd mints GPU buffer permits (gpu::buffer::permit, badged with the
+        // program) for linuxd and `gpu-buffer` components; programs never get it.
+        Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         // DERIVE: procd mints a copy badged with its principal for a native component
         // granted `gpu-detect` (the recorder), so detectd knows whose pictures it leaves.

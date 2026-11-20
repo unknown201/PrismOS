@@ -301,6 +301,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let gpu = if flags & proto::EXEC_GPU_BUFFER != 0 {
         let index = 3 + rootfs_caps + usize::from(flags & proto::EXEC_NET != 0);
         let endpoint = caps.get(index).copied().ok_or("EXEC missing authorized GPU buffer endpoint")?;
+        // procd's permit: BIND only, for the program's principal, without DERIVE.
+        if cap::identify(endpoint).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)) {
+            return Err(String::from("the GPU buffer capability carries DERIVE: refused"));
+        }
         Some(gpu::Access::authorized(endpoint, owner))
     } else { None };
     let detect = if flags & proto::EXEC_GPU_DETECT != 0 {

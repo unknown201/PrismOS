@@ -132,6 +132,9 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             // netd's badge says which network; gpud does not ask who.
             "net" if net != 0 => (net, slots::ARG1),
             "gpu" => (GPUD, slots::ARG7),
+            // GPU buffers only, for the program's principal: a permit gpud serves BIND on
+            // alone, with the owner from its badge (never procd's raw GPUD).
+            "gpu-buffer" if !services.iter().any(|s| s == "linux") => (badged(GPUD, prism_abi::gpu::buffer::permit(auth::program_badge(badge)), false, made), slots::ARG7),
             // detectd for a native component (the recorder decodes a camera's detect stream
             // and leaves the pictures for Frigate), badged: detectd keeps each owner's
             // pictures apart. In ARG7, as `gpu` is: a component has one or the other.
@@ -586,8 +589,9 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     if let Some(why) = missing_layer(binary, services) {
         return Err(why);
     }
-    if services.iter().any(|s| s == "gpu-buffer") && !services.iter().any(|s| s == "linux") {
-        return Err(String::from("gpu-buffer currently requires a Linux workload"));
+    // gpu-buffer, gpu and gpu-detect are each given at ARG7: one of them per native component.
+    if !services.iter().any(|s| s == "linux") && ["gpu", "gpu-buffer", "gpu-detect"].iter().filter(|n| services.iter().any(|s| s == *n)).count() > 1 {
+        return Err(String::from("a native component has one of gpu, gpu-buffer and gpu-detect (each is given at ARG7)"));
     }
     let node = TABLE.lock().node.clone();
     // A console handed over as a capability (the web interface) beats the name lookup.
@@ -1079,7 +1083,20 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     if net != 0 {
         m = m.cap(reduced(net, Rights::SEND | Rights::GRANT, &mut sent).map_err(|e| fail(e))?);
     }
-    if gpu_buffer { m = m.cap(GPUD); }
+    if gpu_buffer {
+        // A permit for the program's principal (BIND only, the owner from its badge), never
+        // procd's raw GPUD: linuxd (an instance is only as trusted as its program) cannot
+        // drive the device or bind for anyone else.
+        let permit = badged(GPUD, prism_abi::gpu::buffer::permit(auth::program_badge(badge)), false, &mut sent);
+        if permit == 0 {
+            for c in sent {
+                let _ = cap::delete(c);
+            }
+            let _ = cap::delete(elf_frame);
+            return Err(fail(String::from("no GPU buffer permit for the program")));
+        }
+        m = m.cap(permit);
+    }
     if gpu_detect {
         // Badged with the program's principal, without DERIVE: detectd keeps each owner's
         // pictures apart by the badge alone, and neither linuxd (an instance is only as

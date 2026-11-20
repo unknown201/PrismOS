@@ -1400,8 +1400,19 @@ pub mod gpu {
     /// may BIND. The returned endpoint has an immutable context badge and no DERIVE.
     /// This protocol does not implement CUDA, NVDEC, NVENC or kernel submission.
     pub mod buffer {
-        /// data[0] = owner principal; cap[0] = live Process. Reply cap[0] is scoped.
+        /// cap[0] = live Process. Reply cap[0] is scoped (a context of one owner). On a
+        /// permit (a capability badged `permit(..)`: what procd gives linuxd for a Linux
+        /// program and a native component with `gpu-buffer`) the owner is the principal of
+        /// the permit's badge and data[0] is not used; only BIND is served on a permit.
+        /// On gpud's unbadged endpoint (raw GPU access: detectd, `gpu` programs, which the
+        /// machine trusts) data[0] names the owner principal.
         pub const BIND: u64 = 32;
+        /// The badge bit of a permit; the rest is the program's badge (`auth::program_badge`).
+        /// Context badges (gpud's own) never have it.
+        pub const PERMIT: u64 = 1 << 63;
+        pub const fn permit(program_badge: u64) -> u64 {
+            PERMIT | program_badge
+        }
         /// Reply data: version, device count, owner principal, owner bytes in use,
         /// owner limit, retained pool limit, broker healthy, context generation.
         /// No GPU addresses.

@@ -38,7 +38,9 @@ fn call(endpoint: CapSlot, message: ipc::Message<'static>) -> Result<ipc::Reply,
 }
 
 impl Access {
-    /// Takes ownership of procd's transferred endpoint. It is never mapped into a guest.
+    /// Takes ownership of procd's transferred endpoint: a permit badged with the program's
+    /// principal (gpud binds for that principal alone, whatever linuxd says). It is never
+    /// mapped into a guest. `owner` is only to check gpud's answer against.
     pub fn authorized(endpoint: CapSlot, owner: u64) -> Self {
         Self {
             permit: Arc::new(Permit {
@@ -65,7 +67,7 @@ impl Access {
             let reply = call(
                 self.permit.endpoint,
                 ipc::Message::new(p::BIND)
-                    .word(self.permit.owner as u64)
+                    .word(0)
                     .cap(process),
             )?;
             let endpoint = reply.caps().first().copied().ok_or(EIO)?;
