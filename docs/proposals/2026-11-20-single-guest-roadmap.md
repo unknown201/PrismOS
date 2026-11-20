@@ -229,6 +229,29 @@ node pays once. For that to become real numbers:
 - shared program images are counted once (forked-memory step 4 does this within a
   program; across programs it is the image-cache item parked in the per-program proposal).
 
+### 7.1 The host's own memory (hypervisor side)
+
+One large guest changes what the host must leave alone. Seen by the GPU thread on
+2026-11-20 (a correlation, not a controlled test): hours after a start VM 136 slows down
+(Frigate at 3 to 4 of 5 frames, 2.75 host cores) with only TrueNAS beside it. The host's
+ZFS cache (ARC) grows toward its limit of 31 of 32 GiB, Proxmox's `ksmtuned` then turns on
+KSM page merging, and `ksmd` burns about 17% of a CPU to merge 129 MB.
+
+A plan for 32 GiB with one PrismOS VM, to be set by Josh on the host (nothing here was
+changed):
+
+| Consumer | Today | Proposed |
+| --- | --- | --- |
+| PrismOS VM | 12 GiB pinned (GPU passthrough pins all of it) | Grows as guests retire; pinned memory cannot be ballooned or merged, so it is a hard reservation |
+| ZFS ARC | Limit 31 GiB | `zfs_arc_max` at a fixed figure (8 GiB while the host still serves the pool, less once it does not) |
+| KSM | On when the host runs low | Off for the PrismOS VM (`qm set <id> --allow-ksm 0`) or `ksmtuned` stopped: one guest has nothing to merge with |
+| Host and other guests | The rest | 2 to 3 GiB for Proxmox itself; every remaining guest's allocation counted against the total, no overcommit |
+
+The rule: pinned VM memory + ARC limit + other guests + 3 GiB must stay under 32 GiB, or
+the host swaps (as it did with VM 150 running). A PrismOS test for its side: the Frigate
+serve check for an hour in QEMU with host memory pressure simulated is not meaningful;
+this one is measured on the host, by the GPU thread, before and after the change.
+
 Measured here: Redis with 450,000 small keys, 68 MiB of its own; a linuxd instance costs
 about 5 MiB of stacks. A planning table per guest (configured memory in Proxmox, expected
 budget on PrismOS) belongs here once each Stage 1 service has run; the full per-guest
@@ -283,8 +306,10 @@ continues), `LASTSAVE`-style one-second clocks are fine.
    target is for a 47 TB stripe with no redundancy, regardless of PrismOS.
 5. **The first real cutover**: which guest, when, and how long the old one is kept. Every
    cutover stops a guest and so needs Josh's go each time.
-6. **Housekeeping the inventory found** (not PrismOS work): the four stopped VMs pointing at
+6. **Host memory settings** (Section 7.1): the ARC limit, KSM off for the PrismOS VM.
+   Host changes are Josh's.
+7. **Housekeeping the inventory found** (not PrismOS work): the four stopped VMs pointing at
    the missing `frigate` storage, VM 150's retirement, `/mnt/photos` at 89%, container 127's
    disk at 99%.
-7. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
+8. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
    the guest off), or get a name through the gateway and clients are repointed?
