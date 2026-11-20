@@ -1439,18 +1439,19 @@ pub mod detect {
     pub const DECODE_OPEN: u64 = 3;
     pub const DECODE: u64 = 4;
     pub const DECODE_CLOSE: u64 = 5;
-    /// Pictures left for another program of the same owner to fetch (the native recorder
-    /// decodes a camera's detect stream; Frigate, a Linux program, takes the pictures):
-    /// one picture per name, the latest. The owner is the caller's badge (its principal);
-    /// a caller whose capability carries no badge is the machine's own (linuxd) and says
-    /// whose program it acts for in data[0].
-    /// Request: data[0] = owner (see above), [1] = byte offset of the picture in the
-    /// frame, [2] and [3] = its width and height (even); bytes = the name
-    /// (PICTURE_NAME_MAX at most; letters, digits, `_`, `-`, `.`); cap[0] = a Frame holding
-    /// the picture as planar 4:2:0, width * height * 3 / 2 bytes. Reply label 0: data[0] =
-    /// its sequence number.
+    /// Pictures left for another program of the same owner (the native recorder decodes a
+    /// camera's detect stream; Frigate, a Linux program, takes the pictures): one picture
+    /// per name, the latest. The owner is always the principal of the caller's capability's
+    /// badge: procd gives every program (and every Linux program's linuxd) a capability
+    /// badged with the program's principal, a program of the system principal one badged
+    /// `auth::SYSTEM_PROGRAM`. A capability with no badge has no owner and is refused
+    /// (EPERM). data[0] is not used (it once named the owner).
+    /// Request: data[0] = 0, [1] = byte offset of the picture in the frame, [2] and [3] =
+    /// its width and height (even); bytes = the name (PICTURE_NAME_MAX at most; letters,
+    /// digits, `_`, `-`, `.`); cap[0] = a Frame holding the picture as planar 4:2:0, width *
+    /// height * 3 / 2 bytes. Reply label 0: data[0] = its sequence number.
     pub const PICTURE_PUT: u64 = 6;
-    /// Request: data[0] = owner, [1] = the sequence number the caller has (0: none), [2] =
+    /// Request: data[0] = 0, [1] = the sequence number the caller has (0: none), [2] =
     /// bytes the frame may take from byte 0; bytes = the name; cap[0] = a Frame.
     /// Reply label 0: data[0] = the latest picture's sequence number (0: none under that
     /// name), [1] = 1 if it is newer than the caller's and was written, [2] and [3] = its
@@ -1460,6 +1461,13 @@ pub mod detect {
     /// Pictures kept per owner, and the largest one.
     pub const PICTURES_PER_OWNER: usize = 16;
     pub const PICTURE_MAX_BYTES: usize = 8 << 20;
+    /// Bytes of pictures kept per owner, and pictures and bytes kept in all (detectd's own
+    /// memory, charged to nobody else: bounded so no owner, or many, can exhaust it).
+    pub const PICTURE_BYTES_PER_OWNER: usize = 48 << 20;
+    pub const PICTURES_TOTAL: usize = 64;
+    pub const PICTURE_BYTES_TOTAL: usize = 128 << 20;
+    /// A picture not put again for this long goes (its owner's programs ended, or stopped).
+    pub const PICTURE_MAX_AGE_MS: u64 = 60_000;
     pub const VERSION: u64 = 1;
     pub const MAX_BYTES: usize = 200;
     /// The largest frame a client makes for one request.
@@ -1738,6 +1746,18 @@ pub mod auth {
     pub const fn session_node(session: u32) -> u16 {
         (session >> 16) as u16
     }
+    /// The badge a program of the system principal (a `machine = true` workload, a program
+    /// the system starts) gets from procd for the services that key their state by badge
+    /// (detectd's pictures, sharefsd's trees): the system's principal, but not badge 0, which
+    /// only the bare capability carries (init, procd and linuxd hold those) and which those
+    /// services reserve for their trusted callers.
+    pub const SYSTEM_PROGRAM: u64 = badge(P_SYSTEM, 1);
+    /// The badge a program's capability for such a service carries: its own, or
+    /// SYSTEM_PROGRAM for the system principal's (never 0).
+    pub const fn program_badge(badge: u64) -> u64 {
+        if badge == 0 { SYSTEM_PROGRAM } else { badge }
+    }
+
     /// `system` and `console` act for the machine (and may run programs as someone else).
     pub const fn is_machine(badge: u64) -> bool {
         matches!(principal_of(badge), P_SYSTEM | P_CONSOLE)

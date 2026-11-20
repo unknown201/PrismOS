@@ -75,10 +75,22 @@ fn badged(src: CapSlot, badge: u64, derive: bool, made: &mut Vec<CapSlot>) -> Ca
             made.push(c);
             c
         }
-        // Without DERIVE on `src` nobody but the machine may have it.
-        Err(_) if badge == 0 => src,
-        Err(_) => 0,
+        // Never procd's own capability instead (it carries DERIVE: whoever got it could
+        // mint any badge): no capability, and the program goes without the service.
+        Err(e) => {
+            dprintln!("procd: no badged capability ({e:?}): the program goes without the service");
+            0
+        }
     }
+}
+
+/// A copy of `src` with only `rights` (at most its own) for another process: the kernel
+/// hands over a capability with every right its sender's copy has, so nothing procd holds
+/// is sent as it is (its copies of services carry DERIVE and more). Listed in `made`.
+fn reduced(src: CapSlot, rights: Rights, made: &mut Vec<CapSlot>) -> Result<CapSlot, String> {
+    let c = cap::copy(0, src, 0, rights).map_err(|e| alloc::format!("capability copy: {e:?}"))?;
+    made.push(c);
+    Ok(c)
 }
 
 /// Capability grants for a component's declared services, in the shell's slot layout:
@@ -123,14 +135,14 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             // detectd for a native component (the recorder decodes a camera's detect stream
             // and leaves the pictures for Frigate), badged: detectd keeps each owner's
             // pictures apart. In ARG7, as `gpu` is: a component has one or the other.
-            "gpu-detect" if !services.iter().any(|s| s == "linux" || s == "gpu") => (badged(DETECTD, badge, false, made), slots::ARG7),
+            "gpu-detect" if !services.iter().any(|s| s == "linux" || s == "gpu") => (badged(DETECTD, auth::program_badge(badge), false, made), slots::ARG7),
             "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
             "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
             "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
             // sharefsd for a native component (the recorder writing into Frigate's share),
             // badged with its principal: sharefsd keeps its trees and handles apart. A Linux
             // program gets it through its share:// mounts instead.
-            "share" => (badged(SHAREFS, badge, false, made), slots::ARG4),
+            "share" => (badged(SHAREFS, auth::program_badge(badge), false, made), slots::ARG4),
             "svc" => (badged(slots::ARG5, badge, derive, made), slots::ARG5),
             "store" => (badged(STORE, badge, derive, made), slots::ARG6),
             "auth" => (badged(AUTHD, badge, derive, made), slots::AUTH),
@@ -672,6 +684,14 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         let mut grants = service_grants(services, con, net, pool, &mut made);
         // `extra_vifs` is in the order of `extra`.
         let internal_extra = extra_specs.iter().position(|s| networks::is_internal(s)).map(|i| extra_vifs[i]);
+        // Both at ARG7 (recorderd and the internal-network services look there): one would
+        // be lost without a word.
+        if internal_vif.or(internal_extra).is_some() && services.iter().any(|s| s == "gpu-detect") {
+            for c in made {
+                let _ = cap::delete(c);
+            }
+            return Err(String::from("a native component cannot have both gpu-detect and the internal network (both are given at ARG7)"));
+        }
         if let Some((_, c)) = internal_vif.or(internal_extra) {
             grants.push(loader::Grant(c, slots::ARG7, Rights::SEND | Rights::GRANT));
         }
@@ -939,7 +959,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         grants.push(loader::Grant(net, slots::ARG1, Rights::SEND | Rights::GRANT));
     }
     if services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")) {
-        grants.push(loader::Grant(badged(SHAREFS, badge, false, &mut made), slots::ARG4, Rights::SEND | Rights::GRANT));
+        grants.push(loader::Grant(badged(SHAREFS, auth::program_badge(badge), false, &mut made), slots::ARG4, Rights::SEND | Rights::GRANT));
     }
     let r = loader::spawn(&elf, &loader::SpawnSpec {
         binary: &alloc::format!("linuxd:{binary}"),
@@ -1031,6 +1051,8 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         blob.push_str(&m);
         blob.push('\0');
     }
+    // The reduced copies sent with EXEC (deleted after it).
+    let mut sent: Vec<CapSlot> = Vec::new();
     let mut m = ipc::Message::new(prism_abi::linux::EXEC)
         .word(elf.len() as u64)
         .word(rootfs.as_ref().map(|d| d.len).unwrap_or(0) as u64)
@@ -1045,20 +1067,37 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         .bytes(blob.as_bytes());
     // An instance creates the program's process itself.
     if shared {
-        m = m.cap(process);
+        m = m.cap(reduced(process, Rights::ALL & !Rights::DERIVE, &mut sent).map_err(|e| fail(e))?);
     }
-    m = m.cap(con).cap(elf_frame);
+    // Every capability sent with only what linuxd needs (the kernel copies every right the
+    // sender's capability has): the console and the network to send to, the ELF to read
+    // and map, gpu-detect badged with the program's principal.
+    m = m.cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent).map_err(|e| fail(e))?).cap(reduced(elf_frame, Rights::READ | Rights::MAP, &mut sent).map_err(|e| fail(e))?);
     if let Some(f) = rootfs.as_ref().filter(|f| f.node.is_none()) {
         m = m.cap(f.cap);
     }
     if net != 0 {
-        m = m.cap(net);
+        m = m.cap(reduced(net, Rights::SEND | Rights::GRANT, &mut sent).map_err(|e| fail(e))?);
     }
     if gpu_buffer { m = m.cap(GPUD); }
     if gpu_detect {
-        m = m.cap(DETECTD);
+        // Badged with the program's principal, without DERIVE: detectd keeps each owner's
+        // pictures apart by the badge alone, and neither linuxd (an instance is only as
+        // trusted as its program) nor the program can make another badge from it.
+        let detect = badged(DETECTD, auth::program_badge(badge), false, &mut sent);
+        if detect == 0 {
+            for c in sent {
+                let _ = cap::delete(c);
+            }
+            let _ = cap::delete(elf_frame);
+            return Err(fail(String::from("no detect capability for the program")));
+        }
+        m = m.cap(detect);
     }
     let r = m.call(linuxd);
+    for c in sent {
+        let _ = cap::delete(c);
+    }
     let _ = cap::delete(elf_frame);
     let r = r.map_err(|e| fail(alloc::format!("linuxd: {e:?}")))?;
     if r.label() != 0 {
@@ -2014,12 +2053,17 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
-                let frame = cap::copy(0, tr.blob_cap, 0, Rights::ALL).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
-                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).cap(frame).cap(con);
+                // Only what linuxd needs of each (the kernel copies every right sent).
+                let frame = cap::copy(0, tr.blob_cap, 0, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
+                let mut sent = Vec::new();
+                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).cap(frame).cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent)?);
                 if net != 0 {
-                    m = m.cap(net);
+                    m = m.cap(reduced(net, Rights::SEND | Rights::GRANT, &mut sent)?);
                 }
                 let r = m.call(linuxd);
+                for c in sent {
+                    let _ = cap::delete(c);
+                }
                 let _ = cap::delete(frame);
                 let r = r.map_err(|e| alloc::format!("linuxd: {e:?}"))?;
                 return match (r.label(), r.caps().first()) {

@@ -302,7 +302,9 @@ pub fn register(badge: u64, services: &[String]) -> Result<(), String> {
             .filter_map(|(label, target)| target.split_whitespace().next().and_then(|t| t.strip_prefix(prefix.as_str())).map(|p| alloc::format!("{label}={p}")))
             .collect();
         let text = alloc::format!("{}\0{}\0{}\0{}\0{}", r.name, r.target, r.folders.join(","), r.credential, mounts.join(";"));
-        let reply = prism_rt::ipc::Message::new(share::GRANT).word(badge).word((rw && r.rw) as u64).bytes(text.as_bytes()).call(crate::SHAREFS);
+        // For the badge its sharefsd capability carries (never 0: the system's own programs
+        // have auth::SYSTEM_PROGRAM, so no program has the bare capability's power).
+        let reply = prism_rt::ipc::Message::new(share::GRANT).word(prism_abi::auth::program_badge(badge)).word((rw && r.rw) as u64).bytes(text.as_bytes()).call(crate::SHAREFS);
         match reply {
             Ok(m) if m.label() == 0 => {}
             Ok(m) => return Err(alloc::format!("sharefsd refused share {name} (errno {})", m.word(0))),
