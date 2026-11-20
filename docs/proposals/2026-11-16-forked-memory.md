@@ -359,13 +359,20 @@ Tests (QEMU, 2026-11-19/20):
   `--forkstorm 300` 19 s; `--stress` as the base.
 - Host unit tests for the page tree and share counts: `tools/xtask/tests/anon_mem.rs`.
 
+Out of memory: a program's own fault is `FAULT_NO_MEMORY` to linuxd (SIGBUS). The
+kernel's reads and writes of a syscall buffer make it present first (`MemTouch` /
+`prepare_user`): an object out of memory is that call's `OutOfMemory`, an unmapped buffer
+`Fault`, never a fault in the kernel. linuxd touches a budgeted (RLIMIT_DATA) program's
+memory the same way before it copies into or out of it, and answers EFAULT when the
+budget is used up; memory without a budget draws on linuxd's own pool and is not checked
+call by call (when that is empty linuxd itself is out of memory). `oom-check` and
+`hello --anon` test both.
+
 Known open points:
 
 - `framepipe` (mailbox latency, 200 ms limit) is noisy under TCG with the switch on and
   off; `exitbusy`, `steal` and the second `memlife` fail on the base too.
 - An anonymous object is not migrated (`ProcExport` refuses; linuxd says so).
-- Out of memory in a kernel-mode fault on a user buffer still panics (user-mode faults
-  go to the supervisor).
 - The Frigate serve check's "HTTP API OK" marker never comes (the fixture's check waits
   in the launcher process); Frigate itself runs.
 - Not run on a real node yet (VM 136 belongs to another thread).
