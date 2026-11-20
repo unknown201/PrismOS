@@ -81,6 +81,8 @@ struct TcpConn {
     /// connections that may wait for `accept` (`admit_syns` makes sockets up to it).
     backlog_base: u8,
     backlog_limit: u16,
+    /// A listener's TCP_NODELAY, given to the connections it accepts.
+    nodelay: bool,
     /// Closed gracefully; freed once the socket is no longer open.
     closing: bool,
     /// The person who made it (0: the machine), for the per-person limit.
@@ -121,7 +123,7 @@ const WATCH_REPORT_MS: u64 = 3_000;
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
+        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
     }
 }
 
@@ -204,6 +206,7 @@ const ACCEPTED_TX_KIB: usize = 256;
 fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<TcpConn>>, lidx: usize, port: u16) -> bool {
     let mut sock = new_tcp_socket(16, ACCEPTED_TX_KIB);
     let ip = tcp[lidx].as_ref().unwrap().listening_ip;
+    sock.set_nagle_enabled(!tcp[lidx].as_ref().unwrap().nodelay);
     let endpoint = IpListenEndpoint { addr: (ip != 0).then(|| IpAddress::Ipv4(Ipv4Address::from_bits(ip))), port };
     if sock.listen(endpoint).is_err() {
         return false;
@@ -2194,6 +2197,32 @@ fn serve(ep: CapSlot) -> ! {
                         let waiting = if c.listening_port.is_some() { 0 } else { s.recv_queue() };
                         let room = if c.listening_port.is_some() { 0 } else { s.send_capacity() - s.send_queue() };
                         ipc::Message::new(0).word(bits).word(local_ip as u64).word(lport as u64).word(rip as u64).word(rport as u64).word(waiting as u64).word(room as u64)
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            net::TCP_NODELAY => {
+                let (h, on) = (msg.word(0) as usize, msg.word(1) != 0);
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net) {
+                    Some(Net { tcp, sockets, .. }) if tcp.get(h).is_some_and(|c| c.is_some()) => {
+                        let listener = tcp[h].as_ref().unwrap().listening_port.is_some();
+                        if listener {
+                            tcp[h].as_mut().unwrap().nodelay = on;
+                        }
+                        // The connection itself, or a listener's sockets not yet accepted.
+                        for (i, c) in tcp.iter().enumerate() {
+                            if let Some(c) = c
+                                && (i == h && !listener || listener && c.listener_of == Some(h))
+                            {
+                                sockets.get_mut::<tcp::Socket>(c.handle).set_nagle_enabled(!on);
+                            }
+                        }
+                        drop(st);
+                        // What Nagle's algorithm was holding back goes out now.
+                        kick();
+                        ipc::Message::new(0)
                     }
                     _ => ipc::Message::new(1),
                 }

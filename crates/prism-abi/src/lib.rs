@@ -788,6 +788,9 @@ pub mod net {
     /// data[i] = handle, at most IPC_DATA_WORDS. Reply label 0: data[i] = that handle's
     /// readiness bits (READY_*; READY_ERROR alone for a handle that does not exist).
     pub const TCP_READY: u64 = 47;
+    /// TCP_NODELAY: data[0] = handle, data[1] != 0 sends small segments at once (Nagle's
+    /// algorithm off). On a listener it applies to the connections it accepts from then on.
+    pub const TCP_NODELAY: u64 = 48;
     /// The largest datagram payload carried (an Ethernet MTU minus IPv4 and UDP headers).
     pub const UDP_MAX_BYTES: usize = 1472;
 }
