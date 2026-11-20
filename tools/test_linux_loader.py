@@ -468,6 +468,17 @@ def main():
                     (fetch % ('a', f'--blake3 {PIN_A}'), b'BLAKE3 verified'),
                     ('run pin-check', b'hello from a static musl binary'),
                 ]
+                # /config seeded once from this PC into the store (tools/seed_config.py), never
+                # through a boot image: each file by digest, tagged with the workload's name.
+                import importlib.util
+                spec = importlib.util.spec_from_file_location('seed_config', ROOT / 'tools/seed_config.py')
+                seed_config = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(seed_config)
+                seed = ROOT / 'tools/fixtures/seed-example'
+                seeded = seed_config.commands(seed, f'http://10.0.2.2:{FIXTURE_PORT + 10}', 'seed-check')
+                seed_config.serve(seed, '127.0.0.1', FIXTURE_PORT + 10, [rel for rel, _ in seeded])
+                cases += [(command, b'BLAKE3 verified') for _, command in seeded]
+                cases.append(('store stat /var/seed-check/config/config.yml', b'seed-check'))
                 cases.append(('run python-probe -S -B /gpu-linux.py denied', b'gpu-linux: ungranted Linux process denied OK'))
                 cases.append(('run gpu-linux-denied', b'needs the gpu-buffer service'))
                 cases.append(('stop gpu-linux-denied', b'gpu-linux-denied: stopping'))
