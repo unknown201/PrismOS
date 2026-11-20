@@ -297,7 +297,9 @@ fn recv(ep: CapSlot) -> ipc::Reply {
 /// A file or store object on its way to the browser.
 struct Download {
     ino: u64,
+    /// The next byte to send.
     off: u64,
+    /// One past the last byte to send (the file's size, or a range's end).
     size: u64,
 }
 
@@ -1031,20 +1033,21 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
             }
             _ => c.respond("400 Bad Request", "expected a WebSocket upgrade\n"),
         },
-        ("GET", "/file") | ("GET", "/object") => {
+        // A file's content, opened as the caller (the same permission checks as `ls`/`find`).
+        // The type comes from its name, `inline=1` previews media, and a `Range` asks for
+        // part of it (206); only the bytes asked for are read from the store, a frame at a
+        // time (`http::file_head`).
+        ("GET" | "HEAD", "/file") | ("GET" | "HEAD", "/object") => {
             let target = http::query(query, if path == "/file" { "path" } else { "id" });
             let opened = if path == "/file" { ops::open_file(&target) } else { ops::open_object(&target) };
             match opened {
                 Ok((ino, size, name)) => {
-                    let head = alloc::format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {size}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
-                        name.replace('"', "")
-                    );
-                    c.tx.extend_from_slice(head.as_bytes());
-                    if size > 0 {
-                        c.download = Some(Download { ino, off: 0, size });
-                    } else {
-                        c.close_after_flush = true;
+                    let inline = http::query(query, "inline") == "1";
+                    let (head, body) = http::file_head(&name, size, req.range.as_deref(), inline, req.method == "HEAD");
+                    c.tx.extend_from_slice(&head);
+                    match body {
+                        Some((off, end)) => c.download = Some(Download { ino, off, size: end }),
+                        None => c.close_after_flush = true,
                     }
                 }
                 Err(e) => c.respond("404 Not Found", &alloc::format!("{e}\n")),

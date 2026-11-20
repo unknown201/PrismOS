@@ -1196,6 +1196,43 @@ pub mod store {
         tags.iter().any(|t| IDENTITY_PREFIXES.iter().any(|p| t.as_ref().starts_with(p)))
     }
 
+    // --- what the web interface hides until "Show system files" -----------------------------
+    //
+    // The one rule the file browsers (Files and Tags panes) use; webd marks each row with it
+    // and the interface filters on that mark. Hiding is presentation only: a hidden entry is
+    // still read, listed and downloaded under the store's normal permissions.
+    //
+    // * A system tag is a machine tag (`machine_tag`: identity prefixes such as `program:`,
+    //   `ui:`, `rootfs:`, `package:`; `installed`, `ramdisk`, `principal`, `version:` and the
+    //   rest only the machine and admins may set) or a Linux file-system tag (`linux`,
+    //   `linux:<program>`).
+    // * A file is a system file when it carries a machine tag, when its owner is the machine
+    //   (`system`: the system and console principals), or when it is a Linux program's file
+    //   that has no path (an internal blob of linuxd's file system).
+    // * A folder is a system folder when it is, or is under, one of `SYSTEM_FOLDERS`: where
+    //   the machine files programs, libraries, firmware, the web interface and Linux root
+    //   file systems (`identity`), service homes (`/var/<service>`) and backups.
+
+    /// Folders that hold the machine's files (and everything below them).
+    pub const SYSTEM_FOLDERS: &[&str] = &["/bin", "/lib", "/etc", "/var", "/backups"];
+
+    /// A tag the file browsers hide until asked (see the rule above).
+    pub fn system_tag(t: &str) -> bool {
+        machine_tag(t) || t == "linux" || t.starts_with("linux:")
+    }
+
+    /// A file the file browsers hide until asked: its tags, its owner's name and whether
+    /// it has a path (an alias).
+    pub fn hidden_file<S: AsRef<str>>(tags: &[S], owner: &str, has_path: bool) -> bool {
+        tags.iter().any(|t| machine_tag(t.as_ref())) || owner == "system" || (!has_path && tags.iter().any(|t| t.as_ref() == "linux"))
+    }
+
+    /// A folder (absolute path) the file browsers hide until asked.
+    pub fn system_folder(path: &str) -> bool {
+        let p = path.trim_end_matches('/');
+        SYSTEM_FOLDERS.iter().any(|f| p == *f || p.strip_prefix(f).is_some_and(|rest| rest.starts_with('/')))
+    }
+
     /// Sharing tags: `public` (everyone may read), `shared` (every person may read and
     /// write), `share:<name>` (that person, or that group's members, may read and write).
     pub const PUBLIC: &str = "public";
@@ -1722,4 +1759,129 @@ pub mod unlock {
     pub const KEY_CONTEXT: &str = "PrismOS unlock v1";
     /// Slots kept at most.
     pub const MAX_SLOTS: usize = 16;
+}
+
+/// What a file is to a browser, by its name: the Content-Type webd serves it with and how
+/// the web interface shows it. One table for both, so a file the interface offers to preview
+/// is always served with a type the browser renders.
+pub mod media {
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Kind {
+        /// Raster images, shown in an `<img>`.
+        Image,
+        /// SVG: shown in an `<img>` only (scripts in an image never run), served under a
+        /// sandboxing Content-Security-Policy.
+        Svg,
+        /// Shown in a `<video controls>`; formats a browser cannot play fall back to a
+        /// download link.
+        Video,
+        Audio,
+        /// Everything else: served as `application/octet-stream`, never rendered inline.
+        Other,
+    }
+
+    /// Extensions (lower case) to (Content-Type, kind). Text and HTML are deliberately
+    /// absent: a stored file is never served as a document of the admin origin.
+    const TABLE: &[(&str, &str, Kind)] = &[
+        ("png", "image/png", Kind::Image),
+        ("jpg", "image/jpeg", Kind::Image),
+        ("jpeg", "image/jpeg", Kind::Image),
+        ("gif", "image/gif", Kind::Image),
+        ("webp", "image/webp", Kind::Image),
+        ("bmp", "image/bmp", Kind::Image),
+        ("avif", "image/avif", Kind::Image),
+        ("ico", "image/x-icon", Kind::Image),
+        ("svg", "image/svg+xml", Kind::Svg),
+        ("mp4", "video/mp4", Kind::Video),
+        ("m4v", "video/mp4", Kind::Video),
+        ("mov", "video/quicktime", Kind::Video),
+        ("webm", "video/webm", Kind::Video),
+        ("mkv", "video/x-matroska", Kind::Video),
+        ("ogv", "video/ogg", Kind::Video),
+        ("mp3", "audio/mpeg", Kind::Audio),
+        ("m4a", "audio/mp4", Kind::Audio),
+        ("wav", "audio/wav", Kind::Audio),
+        ("ogg", "audio/ogg", Kind::Audio),
+        ("opus", "audio/ogg", Kind::Audio),
+        ("flac", "audio/flac", Kind::Audio),
+    ];
+
+    fn lookup(name: &str) -> Option<&'static (&'static str, &'static str, Kind)> {
+        let base = name.rsplit('/').next().unwrap_or(name);
+        let (stem, ext) = base.rsplit_once('.')?;
+        if stem.is_empty() || ext.len() > 5 {
+            return None;
+        }
+        TABLE.iter().find(|(e, _, _)| e.eq_ignore_ascii_case(ext))
+    }
+
+    /// How the web interface shows a file of this name.
+    pub fn kind(name: &str) -> Kind {
+        lookup(name).map(|e| e.2).unwrap_or(Kind::Other)
+    }
+
+    /// The Content-Type a file of this name is served with.
+    pub fn content_type(name: &str) -> &'static str {
+        lookup(name).map(|e| e.1).unwrap_or("application/octet-stream")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::media::{self, Kind};
+    use super::store::*;
+
+    #[test]
+    fn system_tags() {
+        for t in ["program:gate", "ui:app.wasm", "rootfs:nginx-rootfs.tar", "package:ui", "manifest:gpu", "installed", "ramdisk", "principal", "version:3", "backup-of:12", "linux", "linux:frigate"] {
+            assert!(system_tag(t), "{t}");
+        }
+        for t in ["public", "shared", "share:bob", "file", "model", "gguf", "camera", "linuxish", "programs", "role", "sys"] {
+            assert!(!system_tag(t), "{t}");
+        }
+    }
+
+    #[test]
+    fn hidden_files() {
+        assert!(hidden_file(&["program:gate", "installed"], "system", true));
+        assert!(hidden_file(&["ui:app.wasm"], "admin", true));
+        assert!(hidden_file(&["file"], "system", true), "owned by the machine");
+        assert!(hidden_file(&["linux", "linux:frigate"], "frigate", false), "a Linux blob with no path");
+        assert!(!hidden_file(&["linux", "camera"], "frigate", true), "a Linux program's file at a path");
+        assert!(!hidden_file(&["file", "public"], "admin", true));
+        assert!(!hidden_file::<&str>(&[], "bob", true));
+    }
+
+    #[test]
+    fn system_folders() {
+        for p in ["/bin", "/lib", "/lib/ui", "/lib/linux/", "/etc/manifests", "/var/recorderd", "/backups/node1/home"] {
+            assert!(system_folder(p), "{p}");
+        }
+        for p in ["/", "/home", "/home/admin", "/home/admin/lib", "/library", "/binaries", "/varnish"] {
+            assert!(!system_folder(p), "{p}");
+        }
+    }
+
+    #[test]
+    fn media_types() {
+        assert_eq!(media::content_type("/home/a/cat.PNG"), "image/png");
+        assert_eq!(media::content_type("x.jpeg"), "image/jpeg");
+        assert_eq!(media::content_type("x.jpg"), "image/jpeg");
+        assert_eq!(media::content_type("x.webp"), "image/webp");
+        assert_eq!(media::content_type("x.svg"), "image/svg+xml");
+        assert_eq!(media::content_type("clip.mp4"), "video/mp4");
+        assert_eq!(media::content_type("clip.m4v"), "video/mp4");
+        assert_eq!(media::content_type("clip.mov"), "video/quicktime");
+        assert_eq!(media::content_type("clip.webm"), "video/webm");
+        assert_eq!(media::content_type("clip.mkv"), "video/x-matroska");
+        for other in ["index.html", "a.js", "notes.txt", "noext", ".png", "dir.png/file", "x.exe"] {
+            assert_eq!(media::content_type(other), "application/octet-stream", "{other}");
+            assert_eq!(media::kind(other), Kind::Other, "{other}");
+        }
+        assert_eq!(media::kind("a.gif"), Kind::Image);
+        assert_eq!(media::kind("a.bmp"), Kind::Image);
+        assert_eq!(media::kind("a.Svg"), Kind::Svg);
+        assert_eq!(media::kind("a.MOV"), Kind::Video);
+        assert_eq!(media::kind("a.mp3"), Kind::Audio);
+    }
 }

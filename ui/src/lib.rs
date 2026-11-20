@@ -12,6 +12,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fmt::Write;
 
+use prism_abi::media::{self, Kind};
+use prism_abi::store::system_tag;
+
 #[link(wasm_import_module = "env")]
 unsafe extern "C" {
     fn js_html(id: *const u8, id_len: usize, html: *const u8, html_len: usize);
@@ -164,6 +167,54 @@ impl Pane {
     fn live(self) -> bool {
         matches!(self, Pane::Processes | Pane::Nodes | Pane::Services)
     }
+    /// The column where webd marks a row as the system's (`prism_abi::store::hidden_file`,
+    /// `system_folder`), for the panes that hide those until "Show system files".
+    fn system_col(self) -> Option<usize> {
+        match self {
+            Pane::Files => Some(6),
+            Pane::Store => Some(7),
+            _ => None,
+        }
+    }
+    /// The column of comma-separated tags whose system tags are hidden with them.
+    fn tags_col(self) -> Option<usize> {
+        match self {
+            Pane::Files => Some(4),
+            Pane::Store => Some(3),
+            _ => None,
+        }
+    }
+}
+
+/// What the viewer below a file table shows.
+enum View {
+    /// (path, text) from `cat`.
+    Text(String, String),
+    /// A stored image, video or audio file, rendered by the browser from its URL.
+    Media { title: String, url: String, kind: Kind, file: String },
+}
+
+/// The tags of a row as shown: without the system's own unless they are asked for.
+fn shown_tags(tags: &str, all: bool) -> String {
+    if all {
+        return tags.to_string();
+    }
+    tags.split(',').filter(|t| !t.is_empty() && !system_tag(t)).collect::<Vec<_>>().join(",")
+}
+
+/// The preview of a stored media file: an `<img>` for images and SVG (an image never runs
+/// its scripts; webd also serves it under a sandboxing policy), a `<video>`/`<audio>` with
+/// controls. A format the browser cannot show reveals the download link (app.js).
+fn media_html(url: &str, kind: Kind, file: &str) -> String {
+    let (url, file) = (esc(url), esc(file));
+    let fallback = format!("<div class=\"fallback\" hidden>This browser cannot show {file}. <a class=\"button\" href=\"{url}\" download=\"{file}\">Download</a></div>");
+    let el = match kind {
+        Kind::Image | Kind::Svg => format!("<img class=\"media\" src=\"{url}\" alt=\"{file}\" data-fallback>"),
+        Kind::Video => format!("<video class=\"media\" controls preload=\"metadata\" src=\"{url}\" data-fallback></video>"),
+        Kind::Audio => format!("<audio controls preload=\"metadata\" src=\"{url}\" data-fallback></audio>"),
+        Kind::Other => String::new(),
+    };
+    format!("<div class=\"preview\">{el}{fallback}</div>")
 }
 
 #[derive(Default)]
@@ -204,7 +255,10 @@ struct App {
     notice: String,
     /// The Tags pane's query (empty = every node).
     query: String,
-    viewer: Option<(String, String)>,
+    viewer: Option<View>,
+    /// Show the system's files, folders and tags in the Files and Tags panes (hidden by
+    /// default; see `prism_abi::store`).
+    show_system: bool,
     status: String,
     connected: bool,
     node: String,
@@ -237,6 +291,7 @@ impl App {
             notice: String::new(),
             query: String::new(),
             viewer: None,
+            show_system: false,
             status: String::from("connecting"),
             connected: false,
             node: String::new(),
@@ -337,11 +392,11 @@ impl App {
                 self.running = None;
             }
             (Pending::Cat(path), "ok") => {
-                self.viewer = Some((path, payload.to_string()));
+                self.viewer = Some(View::Text(path, payload.to_string()));
                 self.render_viewer();
             }
             (Pending::Cat(path), _) => {
-                self.viewer = Some((path, format!("error: {payload}")));
+                self.viewer = Some(View::Text(path, format!("error: {payload}")));
                 self.render_viewer();
             }
             (Pending::Action(what, refresh), k) => {
@@ -411,6 +466,9 @@ impl App {
         match kind {
             "tab" => {
                 if let Some(p) = Pane::from_key(a) {
+                    if p != self.pane {
+                        self.viewer = None;
+                    }
                     self.pane = p;
                     if !self.tables[&p].loaded {
                         self.refresh(p);
@@ -444,7 +502,30 @@ impl App {
             }
             "cat" => {
                 let path = format!("{a}{}", if b.is_empty() { String::new() } else { format!(":{b}") });
-                self.request("cat", &path, Pending::Cat(path.clone()));
+                match media::kind(&path) {
+                    Kind::Other => {
+                        self.request("cat", &path, Pending::Cat(path.clone()));
+                    }
+                    kind => {
+                        let file = path.rsplit('/').next().unwrap_or(&path).to_string();
+                        self.viewer = Some(View::Media { title: path.clone(), url: format!("/file?path={}&inline=1", url_encode(&path)), kind, file });
+                        self.render_viewer();
+                    }
+                }
+            }
+            // A store object's preview: `view:<id>:<name>`.
+            "view" => {
+                let file = b.rsplit('/').next().unwrap_or(b).to_string();
+                self.viewer = Some(View::Media { title: b.to_string(), url: format!("/object?id={}&inline=1", url_encode(a)), kind: media::kind(b), file });
+                self.render_viewer();
+            }
+            "closeview" => {
+                self.viewer = None;
+                self.render_viewer();
+            }
+            "sys" => {
+                self.show_system = !self.show_system;
+                self.render_view();
             }
             "rm" => {
                 let path = format!("{a}{}", if b.is_empty() { String::new() } else { format!(":{b}") });
@@ -677,6 +758,7 @@ impl App {
                 let _ = write!(h, "<span class=\"muted\">{}</span>", esc(&self.usage));
                 let _ = write!(h, "<span class=\"grow\"></span><input data-in=\"filter\" data-live placeholder=\"filter\" value=\"{}\">", esc(&t.filter));
                 h.push_str("<input data-in=\"mkdir\" data-clear placeholder=\"new directory ⏎\"><input data-in=\"newfile\" data-clear placeholder=\"new file ⏎\">");
+                h.push_str(&self.system_toggle());
                 h.push_str("<button data-ev=\"upload:files\">Upload…</button><button data-ev=\"refresh:files\">Refresh</button></div>");
                 h.push_str("<div id=\"table\"></div><div id=\"viewer\"></div>");
                 set_html("view", &h);
@@ -691,6 +773,7 @@ impl App {
                 }
                 if p == Pane::Store {
                     let _ = write!(h, "<input data-in=\"query\" placeholder=\"tags: model -tmp, program:* installed ⏎\" value=\"{}\">", esc(&self.query));
+                    h.push_str(&self.system_toggle());
                     h.push_str("<button data-ev=\"upload:store:file\">Upload object…</button><button data-ev=\"upload:store:model,gguf\">Upload model…</button>");
                 }
                 let _ = write!(h, "<button data-ev=\"refresh:{}\">Refresh</button></div>", p.key());
@@ -698,8 +781,14 @@ impl App {
                     let _ = write!(h, "<pre class=\"file\">{}</pre>", esc(&self.notice));
                 }
                 h.push_str("<div id=\"table\"></div>");
+                if p == Pane::Store {
+                    h.push_str("<div id=\"viewer\"></div>");
+                }
                 set_html("view", &h);
                 self.render_table();
+                if p == Pane::Store {
+                    self.render_viewer();
+                }
             }
         }
     }
@@ -713,10 +802,33 @@ impl App {
         scroll("term-out");
     }
 
+    /// The "Show system files" switch of the Files and Tags panes.
+    fn system_toggle(&self) -> String {
+        format!(
+            "<button class=\"toggle{}\" data-ev=\"sys\" aria-pressed=\"{}\" title=\"Programs, packages, the web interface, Linux file systems, service homes, backups and other files of the machine\">{} Show system files</button>",
+            if self.show_system { " on" } else { "" },
+            self.show_system,
+            if self.show_system { "☑" } else { "☐" }
+        )
+    }
+
     fn render_viewer(&self) {
+        let close = "<button data-ev=\"closeview\">Close</button>";
         match &self.viewer {
-            Some((path, text)) => {
-                set_html("viewer", &format!("<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><button data-ev=\"cd:{}\">Close</button></div><pre class=\"file\">{}</pre>", esc(path), esc(&self.path), esc(text)));
+            Some(View::Text(path, text)) => {
+                set_html("viewer", &format!("<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span>{close}</div><pre class=\"file\">{}</pre>", esc(path), esc(text)));
+            }
+            Some(View::Media { title, url, kind, file }) => {
+                set_html(
+                    "viewer",
+                    &format!(
+                        "<div class=\"bar\"><span class=\"title\">{}</span><span class=\"grow\"></span><a class=\"button\" href=\"{}\" download=\"{}\">Download</a>{close}</div>{}",
+                        esc(title),
+                        esc(&url.replace("&inline=1", "")),
+                        esc(file),
+                        media_html(url, *kind, file)
+                    ),
+                );
             }
             None => set_html("viewer", ""),
         }
@@ -734,7 +846,11 @@ impl App {
             let _ = write!(h, "<div class=\"error\">{}</div>", esc(&t.error));
         }
         let filter = t.filter.to_lowercase();
-        let mut rows: Vec<&Vec<String>> = t.rows.iter().filter(|r| filter.is_empty() || r.iter().any(|c| c.to_lowercase().contains(&filter))).collect();
+        // The system's rows stay out unless asked for (webd marks them).
+        let system = |r: &Vec<String>| pane.system_col().is_some_and(|i| r.get(i).map(String::as_str) == Some("1"));
+        let hidden = if self.show_system { 0 } else { t.rows.iter().filter(|r| system(r)).count() };
+        let mut rows: Vec<&Vec<String>> =
+            t.rows.iter().filter(|r| self.show_system || !system(r)).filter(|r| filter.is_empty() || r.iter().any(|c| c.to_lowercase().contains(&filter))).collect();
         if let Some((col, asc)) = t.sort {
             rows.sort_by(|a, b| {
                 let (x, y) = (a.get(col).map(String::as_str).unwrap_or(""), b.get(col).map(String::as_str).unwrap_or(""));
@@ -765,6 +881,7 @@ impl App {
                 Pane::Files => {
                     let (kind, size, name) = (r.first().map(String::as_str).unwrap_or(""), r.get(1).map(String::as_str).unwrap_or(""), r.get(2).map(String::as_str).unwrap_or(""));
                     let tags = r.get(4).map(String::as_str).unwrap_or("");
+                    let shown = shown_tags(tags, self.show_system);
                     let owner = r.get(5).map(String::as_str).unwrap_or("");
                     let full = join(&self.path, name);
                     if kind == "d" {
@@ -775,13 +892,25 @@ impl App {
                         let has = |t: &str| tags.split(',').any(|x| x == t);
                         let toggle = |t: &str, on: &str, off: &str| if has(t) { format!("<button data-ev=\"tagoff:{id}:{t}\">{off}</button>") } else { format!("<button data-ev=\"tagon:{id}:{t}\">{on}</button>") };
                         let share = format!("{}{}", toggle("public", "Make public", "Unpublish"), toggle("shared", "Share", "Unshare"));
-                        let _ = write!(h, "<td>📄</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"muted\">{}</td><td class=\"muted\">{}</td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a>{share}<button data-ev=\"rm:{}\">Delete</button></td>", esc(size), esc(&full), esc(name), esc(tags), esc(owner), esc(&url_encode(&full)), esc(name), esc(&full));
+                        let icon = match media::kind(name) {
+                            Kind::Image | Kind::Svg => "🖼️",
+                            Kind::Video => "🎞️",
+                            Kind::Audio => "🎵",
+                            Kind::Other => "📄",
+                        };
+                        let _ = write!(h, "<td>{icon}</td><td class=\"num\">{}</td><td><a data-ev=\"cat:{}\">{}</a></td><td class=\"muted\">{}</td><td class=\"muted\">{}</td><td class=\"actions\"><a class=\"button\" href=\"/file?path={}\" download=\"{}\">Download</a>{share}<button data-ev=\"rm:{}\">Delete</button></td>", esc(size), esc(&full), esc(name), esc(&shown), esc(owner), esc(&url_encode(&full)), esc(name), esc(&full));
                     }
                 }
                 _ => {
-                    for (i, c) in r.iter().enumerate() {
+                    for (i, c) in r.iter().enumerate().take(cols.len()) {
                         let class = if pane.numeric(i) { " class=\"num\"" } else { "" };
-                        let shown = if pane == Pane::Store && i == 5 && c.len() > 16 { format!("{}…", &c[..16]) } else { c.clone() };
+                        let shown = if pane == Pane::Store && i == 5 && c.len() > 16 {
+                            format!("{}…", &c[..16])
+                        } else if pane.tags_col() == Some(i) {
+                            shown_tags(c, self.show_system)
+                        } else {
+                            c.clone()
+                        };
                         let title = if pane == Pane::Store && i == 5 { format!(" title=\"{}\"", esc(c)) } else { String::new() };
                         let _ = write!(h, "<td{class}{title}>{}</td>", esc(&shown));
                     }
@@ -826,6 +955,9 @@ impl App {
                             let id = r[0].as_str();
                             let name = r.get(2).map(String::as_str).unwrap_or("");
                             let file = name.rsplit('/').next().filter(|n| !n.is_empty() && !n.starts_with('#')).map(String::from).unwrap_or_else(|| format!("node-{}.bin", id.trim_start_matches('#').replace('@', "-")));
+                            if media::kind(name) != Kind::Other {
+                                let _ = write!(h, "<button data-ev=\"view:{}:{}\">View</button>", esc(id), esc(name));
+                            }
                             let _ = write!(h, "<a class=\"button\" href=\"/object?id={}\" download=\"{}\">Download</a>", esc(&url_encode(id)), esc(&file));
                         }
                         _ => {}
@@ -836,7 +968,8 @@ impl App {
             h.push_str("</tr>");
         }
         h.push_str("</tbody></table>");
-        let _ = write!(h, "<div class=\"muted foot\">{} of {} rows{}</div>", rows.len(), t.rows.len(), if t.loaded { "" } else { " · loading" });
+        let hidden = if hidden > 0 { format!(" · {hidden} system {} hidden", if hidden == 1 { "entry" } else { "entries" }) } else { String::new() };
+        let _ = write!(h, "<div class=\"muted foot\">{} of {} rows{hidden}{}</div>", rows.len(), t.rows.len(), if t.loaded { "" } else { " · loading" });
         set_html("table", &h);
     }
 }
