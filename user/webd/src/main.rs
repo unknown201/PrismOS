@@ -543,8 +543,12 @@ extern "C" fn net_thread(ntf: u64) -> ! {
                 }
             } else if c.upload.is_some() {
                 // A body streams straight into the frame, then into the file or the store.
+                // Look again at once only after bytes came: with none waiting, netd's signal
+                // says when there are. Looking without waiting (at this service's priority)
+                // kept the gate, which had the body, from ever sending it.
+                let left = c.remaining();
                 finished = receive_upload(c);
-                busy = true;
+                busy |= c.remaining() != left;
             } else {
                 // Receive everything waiting.
                 loop {
