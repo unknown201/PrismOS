@@ -1,6 +1,8 @@
 //! PrismOS build driver.
 //!
-//!   cargo xtask build [--release]      build kernel + user programs + ramdisk + disk image
+//!   cargo xtask build [--release] [--install <file>]   build kernel + user programs + ramdisk + disk image
+//!                     (the ramdisk holds the base plus the install manifest's packages; default
+//!                     system/full.install.toml, everything)
 //!   cargo xtask run   [--release] [--display] [--kvm] [--setup]   build, then boot in QEMU
 //!                     (with a development cluster key; --setup: without, so a blank disk
 //!                     comes up in setup mode)
@@ -24,6 +26,7 @@ mod image;
 mod media;
 mod optional;
 mod publish;
+mod ramdisk;
 mod test;
 
 use std::env;
@@ -68,6 +71,9 @@ struct Opts {
     /// `live --boot iso|usb|pxe` and `--keep` (the blank disk of the last run).
     boot: Option<String>,
     keep: bool,
+    /// `--install <file>`: the install manifest the ramdisk is packed from (default
+    /// system/full.install.toml).
+    install: Option<PathBuf>,
     extra: Vec<String>,
 }
 
@@ -84,6 +90,7 @@ fn main() {
         setup: false,
         boot: None,
         keep: false,
+        install: None,
         extra: Vec::new(),
     };
     let mut args = args.peekable();
@@ -98,6 +105,7 @@ fn main() {
             "--setup" => opts.setup = true,
             "--boot" => opts.boot = args.next(),
             "--keep" => opts.keep = true,
+            "--install" => opts.install = args.next().map(PathBuf::from),
             other => opts.extra.push(other.to_string()),
         }
     }
@@ -110,7 +118,15 @@ fn main() {
         "probe-boot" => {
             // Local compatibility tests only: a boot volume separate from the fixed
             // production ESP and its installer/deploy layout.
-            let frigate = opts.extra.iter().any(|a| a == "--frigate");
+            // With --install, the manifest says what to add (frigate-check for the frigate
+            // package, the native Python probe for dev-probes); without, as before.
+            let (frigate, python) = match &opts.install {
+                Some(path) => {
+                    let (f, p) = ramdisk::probe_extras(&ramdisk::Selection::load(path));
+                    (f || opts.extra.iter().any(|a| a == "--frigate"), p)
+                }
+                None => (opts.extra.iter().any(|a| a == "--frigate"), true),
+            };
             let dir = out.join(if frigate { "frigate-probe" } else { "native-probe" });
             fs::create_dir_all(&dir).unwrap();
             let base = fs::read(out.join("initrd.tar")).expect("build the base image first");
@@ -120,8 +136,10 @@ fn main() {
                     tar.add_file(e.name, e.data);
                 }
             }
-            for name in ["python-probe", "python-probe-rootfs.tar"] {
-                tar.add_file(name, &fs::read(out.join("native-python").join(name)).expect("build the native Python probe first"));
+            if python {
+                for name in ["python-probe", "python-probe-rootfs.tar"] {
+                    tar.add_file(name, &fs::read(out.join("native-python").join(name)).expect("build the native Python probe first"));
+                }
             }
             if frigate {
                 tar.add_file("frigate-check", &fs::read(out.join("frigate-runtime/python")).expect("assemble the Frigate runtime first"));
@@ -391,105 +409,30 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     let kernel = build_target_pkg(root, "prism-core", opts);
     fs::copy(&kernel, out.join("prism-core")).expect("copy kernel");
 
-    let mut tar = prism_tar::write::Builder::new();
-    for prog in USER_PROGRAMS {
-        let bin = build_target_pkg(root, prog, opts);
-        let data = publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"));
-        tar.add_file(prog, &data);
-    }
-    // The build this ramdisk came from: pkgd treats its programs as installed at this
-    // version, so `pkg update @all` brings a node to the repository without a flash.
-    tar.add_file("build.txt", build_id(root).as_bytes());
-    // Repository address for pkgd, if the operator recorded one.
-    if let Ok(repo) = fs::read_to_string(root.join("vm").join("pkg-repo.txt")) {
-        let repo = repo.trim();
-        if !repo.is_empty() {
-            tar.add_file("pkg.conf", format!("repo={repo}\n").as_bytes());
-        }
-    }
-    // GPU firmware fetched by `cargo xtask firmware` (out/firmware), as fw/<name>.
-    if let Ok(dir) = fs::read_dir(out.join("firmware")) {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&format!("fw/{name}"), &fs::read(&path).expect("read firmware file"));
-            }
-        }
-    }
-    // GPU kernels compiled by `cargo xtask cuda` (out/cuda), as cuda/<name>.
-    if let Ok(dir) = fs::read_dir(out.join("cuda")) {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.is_file() && path.extension().is_some_and(|e| e == "cubin") {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&format!("cuda/{name}"), &fs::read(&path).expect("read cubin"));
-            }
-        }
-    }
-    // Documents for people, found by tag in the store (`store cat readme`): doc/<name>.
-    if let Ok(dir) = fs::read_dir(root.join("docs").join("welcome")) {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&format!("doc/{name}"), &fs::read(&path).expect("read doc"));
-            }
-        }
-    }
-    // The web interface's certificate and key (`cargo xtask cert`), as etc/<name>.
+    // What goes in: the base plus the install manifest's packages (minimal-base proposal).
+    let install = opts.install.clone().unwrap_or_else(|| root.join(ramdisk::DEFAULT_INSTALL));
+    let sel = ramdisk::Selection::load(&install);
+    println!("xtask: ramdisk from install manifest {} ({}: base{})", install.display(), sel.name, sel.packages.iter().map(|p| format!(" + {}", p.name)).collect::<String>());
+    // Folder inputs the plan reads: the certificate, the web interface, Linux root file systems.
     cert_ensure(root, out, false);
-    for name in ["web.crt", "web.key"] {
-        let p = out.join("cert").join(name);
-        if p.is_file() {
-            tar.add_file(&format!("etc/{name}"), &fs::read(&p).expect("read certificate"));
-        }
-    }
-    // The web interface (`ui/`): app.wasm and its loader, served by webd as ui/<name>.
-    if build_ui(root, out)
-        && let Ok(dir) = fs::read_dir(out.join("ui"))
-    {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.is_file() {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&format!("ui/{name}"), &fs::read(&path).expect("read ui file"));
-            }
-        }
-    }
-    // Linux programs built in the package container (`linux/`), when fetched to out/linux;
-    // their root file systems are packed here from the source tree.
+    let ui = build_ui(root, out);
     if out.join("linux").is_dir() {
         pack_rootfs(root, out);
     }
-    let optional = optional::names(root);
-    if let Ok(dir) = fs::read_dir(out.join("linux")) {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.is_file() && !optional::artifact(&entry.file_name().to_string_lossy(), &optional) {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&name, &fs::read(&path).expect("read linux file"));
-            }
+    let mut tar = prism_tar::write::Builder::new();
+    for (name, src) in ramdisk::plan(root, out, USER_PROGRAMS, &build_id(root), &sel) {
+        if !ui && name.starts_with("ui/") {
+            continue;
         }
-    }
-    if let Ok(dir) = fs::read_dir(root.join("linux")) {
-        for entry in dir.flatten() {
-            let manifest = entry.path().join(format!("{}.manifest.toml", entry.file_name().to_string_lossy()));
-            if manifest.is_file() && !optional.contains(&entry.file_name().to_string_lossy().into_owned()) {
-                let name = manifest.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&name, &fs::read(&manifest).expect("read linux manifest"));
+        let data = match src {
+            ramdisk::Src::Program(prog) => {
+                let bin = build_target_pkg(root, prog, opts);
+                publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"))
             }
-        }
-    }
-    // Manifests ride along next to the binaries they describe (spec Section 3.7).
-    if let Ok(dir) = fs::read_dir(root.join("user").join("manifests")) {
-        for entry in dir.flatten() {
-            let path = entry.path();
-            if path.extension().is_some_and(|e| e == "toml") {
-                let name = path.file_name().unwrap().to_string_lossy().into_owned();
-                tar.add_file(&name, &fs::read(&path).expect("read manifest"));
-            }
-        }
+            ramdisk::Src::File(path) => fs::read(&path).unwrap_or_else(|e| panic!("read {}: {e}", path.display())),
+            ramdisk::Src::Bytes(b) => b,
+        };
+        tar.add_file(&name, &data);
     }
     // The installer (setup proposal S6): the ESP template a live boot writes to a disk.
     let efi = image::ensure_uefi_bootloader(out);

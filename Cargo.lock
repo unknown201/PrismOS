@@ -1107,6 +1107,10 @@ name = "prism-h264"
 version = "0.1.0"
 
 [[package]]
+name = "prism-install"
+version = "0.1.0"
+
+[[package]]
 name = "prism-lockfree"
 version = "0.1.0"
 
@@ -1943,6 +1947,7 @@ dependencies = [
  "blake3",
  "fatfs",
  "gpt",
+ "prism-install",
  "prism-netcfg",
  "prism-tar",
 ]
