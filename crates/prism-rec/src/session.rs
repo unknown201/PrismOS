@@ -53,6 +53,11 @@ pub struct Session {
     pub bad_payloads: u64,
     pub packets: u64,
     segment_seconds: u32,
+    /// Whether segments are made (a stream that is only decoded makes none).
+    pub record: bool,
+    /// Some: every picture is also put here as it completes, as a decoder takes it
+    /// (`Frame::annexb`), with whether it is a key picture. The caller drains it.
+    pub pictures: Option<Vec<(bool, Vec<u8>)>>,
 }
 
 /// What a session cannot go on after. The connection is closed and made again.
@@ -84,6 +89,8 @@ impl Session {
             bad_payloads: 0,
             packets: 0,
             segment_seconds: 10,
+            record: true,
+            pictures: None,
         })
     }
 
@@ -197,7 +204,12 @@ impl Session {
             self.bad_payloads += 1;
         }
         for frame in frames {
-            segments.extend(segmenter.push(frame, &assembler.sets));
+            if let Some(pictures) = &mut self.pictures {
+                pictures.push((frame.key, frame.annexb(&assembler.sets)));
+            }
+            if self.record {
+                segments.extend(segmenter.push(frame, &assembler.sets));
+            }
         }
     }
 

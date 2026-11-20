@@ -47,7 +47,8 @@ const STORE: CapSlot = slots::ARG7;
 const GPUD: CapSlot = slots::FIRST_FREE;
 /// `authd`: who a badge is, what they may run and use, their limits.
 const AUTHD: CapSlot = slots::FIRST_FREE + 1;
-/// `detectd`: handed to linuxd for a Linux workload granted `gpu-detect`, never to a program.
+/// `detectd`: handed to linuxd for a Linux workload granted `gpu-detect`, never to a Linux
+/// program; a native component granted `gpu-detect` gets a copy badged with its principal.
 const DETECTD: CapSlot = slots::FIRST_FREE + 2;
 /// `sharefsd`: handed to the linuxd instance of a program that mounts `share://`.
 const SHAREFS: CapSlot = slots::FIRST_FREE + 3;
@@ -106,6 +107,10 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
             // netd's badge says which network; gpud does not ask who.
             "net" if net != 0 => (net, slots::ARG1),
             "gpu" => (GPUD, slots::ARG7),
+            // detectd for a native component (the recorder decodes a camera's detect stream
+            // and leaves the pictures for Frigate), badged: detectd keeps each owner's
+            // pictures apart. In ARG7, as `gpu` is: a component has one or the other.
+            "gpu-detect" if !services.iter().any(|s| s == "linux" || s == "gpu") => (badged(DETECTD, badge, false, made), slots::ARG7),
             "fabric" => (badged(FABRIC, badge, derive, made), slots::ARG2),
             "procd" => (badged(slots::ARG0, badge, derive, made), slots::ARG3),
             "pkgd" => (badged(PKGD, badge, derive, made), slots::ARG4),
@@ -501,9 +506,6 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     }
     if services.iter().any(|s| s == "gpu-buffer") && !services.iter().any(|s| s == "linux") {
         return Err(String::from("gpu-buffer currently requires a Linux workload"));
-    }
-    if services.iter().any(|s| s == "gpu-detect") && !services.iter().any(|s| s == "linux") {
-        return Err(String::from("gpu-detect currently requires a Linux workload"));
     }
     let node = TABLE.lock().node.clone();
     // A console handed over as a capability (the web interface) beats the name lookup.

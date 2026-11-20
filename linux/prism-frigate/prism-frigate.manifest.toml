@@ -57,7 +57,9 @@ mode = "rw"
 name = "recorderd"
 abi = "native"
 binary = "recorderd"
-services = ["net", "store"]
+# gpu-detect: it decodes the cameras' detect streams on the card and leaves the pictures
+# for Frigate (when the launcher switches that on), under the workload's principal.
+services = ["net", "store", "gpu-detect"]
 args = "config=/var/prism-frigate/config media=/var/prism-frigate/media tag=prism-frigate"
 # Beside Frigate, whose spool it fills: left to itself the cluster put it on the other node.
 requires = ["gpu"]

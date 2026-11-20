@@ -1,0 +1,28 @@
+# Fixture (tools/test_recorder.py --decode): the native recorder decodes a detect stream
+# and leaves its pictures for a Linux program of the same workload. In QEMU there is no
+# video decoder, so the recorder makes the pictures up (`fake-pictures`); what is checked
+# is the way from the camera to the Linux program. Needs
+# `policy allow use service:gpu-detect to svc:rec-decode-check`.
+[program]
+name = "rec-decode-check"
+singleton = true
+autostart = false
+machine = false
+network = "dhcp"
+
+[[component]]
+name = "rec-decode-check"
+abi = "linux"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /picture-get.py test 64 48 20"
+services = ["gpu-detect"]
+movable = false
+
+# The camera is tools/fixtures/fake-camera.py on the PC (RECORDER_CAMERA_PORT 18554).
+[[component]]
+name = "recorderd"
+binary = "recorderd"
+services = ["net", "store", "gpu-detect"]
+args = "media=/var/rdc tag=rec-decode-check fake-pictures detect=test,64x48,5,rtsp://admin:secret@10.0.2.2:18554/doorbell_sub"
+movable = false

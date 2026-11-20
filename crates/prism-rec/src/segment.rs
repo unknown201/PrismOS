@@ -45,6 +45,32 @@ pub struct Frame {
     pub data: Vec<u8>,
 }
 
+impl Frame {
+    /// The picture as a decoder takes it from a stream: each NAL unit behind a start code,
+    /// a key picture with the parameter sets in front (they are kept aside here, and a
+    /// decoder that joins at a key picture needs them).
+    pub fn annexb(&self, sets: &ParameterSets) -> Vec<u8> {
+        const START: [u8; 4] = [0, 0, 0, 1];
+        let mut out = Vec::with_capacity(self.data.len() + 128);
+        if self.key {
+            for set in [&sets.vps, &sets.sps, &sets.pps].into_iter().flatten() {
+                out.extend_from_slice(&START);
+                out.extend_from_slice(set);
+            }
+        }
+        let mut at = 0;
+        while at + 4 <= self.data.len() {
+            let len = u32::from_be_bytes([self.data[at], self.data[at + 1], self.data[at + 2], self.data[at + 3]]) as usize;
+            at += 4;
+            let Some(nal) = self.data.get(at..at + len) else { break };
+            out.extend_from_slice(&START);
+            out.extend_from_slice(nal);
+            at += len;
+        }
+        out
+    }
+}
+
 /// NAL units with their RTP timestamps to frames. A frame ends when the timestamp changes
 /// (cameras send every slice of a picture with one timestamp); parameter sets are kept
 /// aside (they go into the file's header), delimiters and the rest stay with their picture.

@@ -157,11 +157,14 @@ def main():
     parser.add_argument('--trim', action='store_true', help='nobody takes the segments: after 100 s the spool holds the newest two and those since')
     parser.add_argument('--audio', action='store_true', help='the fake camera also sends AAC, which the segments must hold')
     parser.add_argument('--share', action='store_true', help='the spool on a declared share (rec-share) served by tools/smb_server.py on this PC')
+    parser.add_argument('--decode', action='store_true', help="a detect stream's pictures from the recorder to a Linux program of its workload (rec-decode-check; pictures made up: QEMU has no decoder)")
     parser.add_argument('--frigate', action='store_true', help='Frigate with the recorder beside it (frigate-rec-check; needs cargo xtask probe-boot --frigate)')
     parser.add_argument('--measure', choices=('native', 'ffmpeg'), help='five cameras in Frigate, a minute of the profiler (needs cargo xtask probe-boot --frigate)')
     options = parser.parse_args()
     if options.frigate or options.measure:
         return with_frigate(options)
+    if options.decode:
+        options.clip = 'doorbell_sub'
     camera = fake_camera(options.clip)
     share_dir = None
     if options.share:
@@ -173,9 +176,10 @@ def main():
         (share_root / 'prismos-scratch').mkdir(parents=True, exist_ok=True)
         smb_server.Server(share_root, 'bench', '', '').start('127.0.0.1', 14450)
     stream = options.clip + ('?audio=1' if options.audio else '')
-    here = on_this_pc(stream, 25, OUT / 'rec-check-pc')
-    assert len(here) >= 2, here
-    print(f'recorder: on this PC: {here}', flush=True)
+    if not options.decode:
+        here = on_this_pc(stream, 25, OUT / 'rec-check-pc')
+        assert len(here) >= 2, here
+        print(f'recorder: on this PC: {here}', flush=True)
 
     varsfile = OUT / 'ovmf-vars-recorder.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
@@ -222,6 +226,20 @@ def main():
 
             until(b'procd: workload webd at', 300 if options.accel == 'tcg' else 90)
             command('')
+            if options.decode:
+                # Not without the grant: the recorder component asks for gpu-detect too.
+                command('run rec-decode-check', b'not allowed', 90)
+                command('stop rec-decode-check', b'prism> ', 30)
+                command('policy allow use service:gpu-detect to svc:rec-decode-check', b'rule added', 30)
+                text = command('run rec-decode-check', b'python-probe: recorder pictures OK', 180)
+                assert 'recorderd: test (detect): decoding' in text, text[-3000:]
+                assert '(made-up pictures: no decoder here)' in text, text[-3000:]
+                line = [l for l in text.splitlines() if 'recorder pictures OK' in l][-1]
+                print('recorder: refused until use service:gpu-detect was allowed OK', flush=True)
+                print(f'recorder: {line.strip()}', flush=True)
+                command('stop rec-decode-check', b'prism> ', 30)
+                print("recorder: a detect stream's pictures reach a Linux program of the workload OK", flush=True)
+                return
             program = 'rec-share' if options.share else 'recorder-check'
             run = f'run {program} media=/var/{program} tag={program} {'keep=2 ' if options.trim else ''}{'share-spool ' if options.share else ''}cam=test,rtsp://admin:secret@10.0.2.2:{CAMERA_PORT}/{stream}'
             if options.share:

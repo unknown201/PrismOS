@@ -237,14 +237,20 @@ RECORDER_PATCHES = {
          '            and ffmpeg_output_args[-1] == "pipe:"\n'
          '            and not any(arg.endswith(".mp4") for arg in ffmpeg_output_args)\n'
          '        ):\n'
+         '            # The native recorder decodes the detect stream of this camera when the\n'
+         '            # launcher handed it over (PRISM_RECORDER_DECODE_CAMERAS).\n'
+         '            recorder = (\n'
+         '                ["--recorder", self.name]\n'
+         '                if self.name in os.environ.get("PRISM_RECORDER_DECODE_CAMERAS", "").split(",")\n'
+         '                else []\n'
+         '            )\n'
          '            cmd = [\n'
          '                __import__("sys").executable,\n'
          '                "/opt/frigate/frigate/prism_decode.py",\n'
          '                str(self.detect.width),\n'
          '                str(self.detect.height),\n'
          '                str(self.detect.fps),\n'
-         '                "--",\n'
-         '            ] + cmd\n'
+         '            ] + recorder + ["--"] + cmd\n'
          '        return cmd\n'),
     ],
     'opt/frigate/frigate/record/maintainer.py': [

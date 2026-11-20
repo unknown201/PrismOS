@@ -138,6 +138,7 @@ class Camera(socketserver.BaseRequestHandler):
                     name = url.rstrip('/').rsplit('/', 1)[-1].split('?')[0]
                     clip = self.server.clips.get(name)
                     if clip is None:
+                        print(f'fake-camera: no stream {name!r} (it serves {sorted(self.server.clips)})', flush=True)
                         self.reply('404 Not Found', cseq)
                         continue
                     sdp = f'v=0\r\no=- 0 0 IN IP4 0.0.0.0\r\ns=fake\r\nt=0 0\r\nm=video 0 RTP/AVP 96\r\na=rtpmap:96 {clip[0]}/90000\r\na=control:track1\r\n'

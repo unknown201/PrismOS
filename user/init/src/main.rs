@@ -385,7 +385,9 @@ fn main(_arg: u64) {
         // The ARG slots are full: the GPU service sits at the first free slot, authd next.
         Grant(gpu_ep, slots::FIRST_FREE, Rights::SEND | Rights::GRANT),
         Grant(auth_ep, slots::FIRST_FREE + 1, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(detect_ep, slots::FIRST_FREE + 2, Rights::SEND | Rights::GRANT),
+        // DERIVE: procd mints a copy badged with its principal for a native component
+        // granted `gpu-detect` (the recorder), so detectd knows whose pictures it leaves.
+        Grant(detect_ep, slots::FIRST_FREE + 2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
         // For the linuxd instance of a Linux program that mounts a share (ADR-018).
         // procd mints a copy badged with each program's principal (never the bare endpoint).
         Grant(share_ep, slots::FIRST_FREE + 3, Rights::SEND | Rights::GRANT | Rights::DERIVE),

@@ -24,6 +24,13 @@ pub const DECODE_OPEN: u64 = 2;
 pub const DECODE: u64 = 3;
 /// args: session.
 pub const DECODE_CLOSE: u64 = 4;
+/// The latest picture another program of the same owner left under a name (the native
+/// recorder decoding a camera's detect stream: `detect::PICTURE_PUT`). args: address and
+/// bytes of the name; the sequence number the caller already has (0: none); address and
+/// bytes for the picture (planar 4:2:0; exactly its width * height * 3 / 2). Returns the
+/// sequence number of the picture written, 0 when there is none newer (or none at all),
+/// -EMSGSIZE when the picture is not of that size.
+pub const PICTURE_GET: u64 = 5;
 /// The largest access unit, in bytes.
 pub const DECODE_MAX_UNIT: usize = 8 << 20;
 /// Sessions a process may hold.

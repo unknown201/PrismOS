@@ -303,3 +303,18 @@ fn a_fragment_without_its_start_is_refused() {
     }
     assert_eq!(got, vec![vec![0x65, 1, 2, 3, 4]]);
 }
+
+#[test]
+fn a_picture_as_a_decoder_takes_it() {
+    let mut assembler = Assembler::new(Codec::H264);
+    let (sps, pps, idr, p) = ([0x67u8, 1, 2, 3], [0x68u8, 9], [0x65u8, 0x88, 5, 5], [0x41u8, 0x9a, 7]);
+    assert!(assembler.push(10, &sps).is_none());
+    assert!(assembler.push(10, &pps).is_none());
+    assert!(assembler.push(10, &idr).is_none());
+    let key = assembler.push(20, &p).expect("the key picture ends when the next begins");
+    let next = assembler.flush().expect("the second picture");
+    // A key picture carries the parameter sets; the one after it does not.
+    assert_eq!(key.annexb(&assembler.sets), [&[0, 0, 0, 1][..], &sps, &[0, 0, 0, 1], &pps, &[0, 0, 0, 1], &idr].concat());
+    assert_eq!(next.annexb(&assembler.sets), [&[0, 0, 0, 1][..], &p].concat());
+    assert!(key.key && !next.key);
+}

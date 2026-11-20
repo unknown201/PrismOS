@@ -87,7 +87,7 @@ pub const PACKAGES: &[Package] = &[
             "isolation-load", "loopback-check-a", "loopback-check-b", "share-bench", "share-bench-lan",
             "share-check", "share-list-lan", "share-local-check", "share-media-check", "share-media-lan",
             "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
-            "signal-isolation", "signal-target", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
+            "signal-isolation", "signal-target", "rec-decode-check", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
         ],
         libs: &["gpu-buffer", "musl-compat"],
         ..pkg("dev-probes", &[])

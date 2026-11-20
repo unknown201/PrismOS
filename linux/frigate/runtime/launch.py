@@ -49,7 +49,7 @@ def load_env_file():
             continue
         key, value = line.split('=', 1)
         key = key.strip()
-        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL', 'PRISM_RECORDER_WATCH'):
+        if re.fullmatch(r'FRIGATE_[A-Z0-9_]+', key) or key in ('TZ', 'PRISM_RECORDER', 'PRISM_GPU_DECODE', 'PRISM_RECORDER_SHARE_SPOOL', 'PRISM_RECORDER_WATCH', 'PRISM_RECORDER_DECODE'):
             os.environ[key] = value.strip().strip('"').strip("'")
     zone = os.environ.get('TZ', '')
     zone_file = f'/usr/share/zoneinfo/{zone}'
@@ -429,6 +429,7 @@ def prepare_recorder(config, enabled):
                 except (KeyError, IndexError, ValueError) as error:
                     log(f'recorder: camera {name}: its record path cannot be filled in ({error!r})')
                 break
+    lines += detect_lines(config, variables)
     spool, share_spool = RECORDER_SPOOL, None
     remote = share_of(RECORDINGS_DIR)
     if remote and os.environ.get('PRISM_RECORDER_SHARE_SPOOL') != '0':
@@ -444,6 +445,49 @@ def prepare_recorder(config, enabled):
     os.replace(RECORDER_CONF + '.new', RECORDER_CONF)
     os.environ['PRISM_RECORDER_SPOOL'] = spool
     log(f'recorder: {len(lines)} camera(s) recorded natively; Frigate takes segments from {spool}')
+
+
+def detect_lines(config, variables):
+    """`detect <camera> <width> <height> <fps> <url>` lines for the recorder: the detect
+    streams it decodes on the card for Frigate, when /config/prism.env says
+    PRISM_RECORDER_DECODE=1 and the card decodes here (PRISM_GPU_DECODE). Frigate's reader
+    for those cameras (frigate/prism_decode.py) then takes the recorder's pictures, and
+    falls back to reading the stream with FFmpeg by itself when none come. Only cameras
+    whose detect input is the camera itself over RTSP and whose detect size is configured:
+    a stream from this workload's own go2rtc, or a size Frigate would have to probe for,
+    stays with FFmpeg."""
+    os.environ.pop('PRISM_RECORDER_DECODE_CAMERAS', None)
+    if os.environ.get('PRISM_RECORDER_DECODE') != '1' or os.environ.get('PRISM_GPU_DECODE') != '1':
+        return []
+    everywhere = config.get('detect') or {}
+    lines, names = [], []
+    for name, camera in (config.get('cameras') or {}).items():
+        camera = camera or {}
+        detect = {**everywhere, **(camera.get('detect') or {})}
+        if camera.get('enabled') is False or detect.get('enabled') is False or not all(c.isalnum() or c in '_-.' for c in name):
+            continue
+        try:
+            width, height, fps = int(detect['width']), int(detect['height']), int(detect.get('fps', 5))
+        except (KeyError, TypeError, ValueError):
+            continue
+        if width <= 0 or height <= 0 or width % 2 or height % 2 or fps <= 0:
+            continue
+        for source in (camera.get('ffmpeg') or {}).get('inputs') or []:
+            if 'detect' not in (source.get('roles') or []):
+                continue
+            try:
+                url = str(source['path']).format(**variables)
+            except (KeyError, IndexError, ValueError):
+                break
+            host = url.split('://', 1)[-1].split('/', 1)[0].rsplit('@', 1)[-1].split(':', 1)[0]
+            if url.startswith('rtsp://') and host not in ('127.0.0.1', 'localhost') and ' ' not in url:
+                lines.append(f'detect {name} {width} {height} {fps} {url}')
+                names.append(name)
+            break
+    if names:
+        os.environ['PRISM_RECORDER_DECODE_CAMERAS'] = ','.join(names)
+        log(f'recorder: it decodes the detect stream of {len(names)} camera(s) on the GPU for Frigate: {" ".join(names)}')
+    return lines
 
 
 RECORDINGS_DIR = '/media/frigate/recordings'

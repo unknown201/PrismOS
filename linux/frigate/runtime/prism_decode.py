@@ -11,6 +11,12 @@ frames Frigate asked for go to standard output as that FFmpeg would have written
 stream that is not H.264, a stream the decoder refuses), the FFmpeg command runs as it was
 given.
 
+With `--recorder <camera>` before the `--`, the pictures come from the native recorder
+instead: it reads the camera's detect stream itself, has the card decode it, and leaves
+each picture Frigate wants under the camera's name (docs/frigate-gpu.md, "the recorder
+feeds the decoder"). No FFmpeg runs then. When no picture arrives the stream is read as
+described above.
+
 `python3 prism_decode.py --file <width> <height> <every> <h264 file>` decodes a recorded
 stream to standard output, one picture in <every>: the check in tools/fixtures uses it.
 """
@@ -26,6 +32,10 @@ SYSCALL = 0x50524701
 DECODE_OPEN = 2
 DECODE = 3
 DECODE_CLOSE = 4
+PICTURE_GET = 5
+# Frigate takes a camera for dead after 20 s without a frame: the recorder's pictures are
+# given this long to start, and to come back, before FFmpeg reads the stream instead.
+RECORDER_WAIT = 12.0
 MAX_UNIT = 8 << 20
 START = b'\x00\x00\x01'
 
@@ -224,13 +234,54 @@ def camera(width, height, fps, command):
     return 0 if code in (0, -signal.SIGTERM) else 1
 
 
+def from_recorder(name, width, height, fps):
+    """The pictures the recorder leaves under `name`, written out as they come. Returns why
+    it stopped: no picture for RECORDER_WAIT seconds, or the call failed."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    label = (ctypes.c_char * len(name)).from_buffer_copy(name)
+    picture = ctypes.create_string_buffer(width * height * 3 // 2)
+    sequence, written, last = 0, 0, time.monotonic()
+    pause = min(0.05, 0.25 / fps)
+    while True:
+        result = libc.syscall(ctypes.c_long(SYSCALL), ctypes.c_long(PICTURE_GET), ctypes.c_void_p(ctypes.addressof(label)), ctypes.c_long(len(name)),
+                              ctypes.c_long(sequence), ctypes.c_void_p(ctypes.addressof(picture)), ctypes.c_long(len(picture)))
+        if result < 0:
+            return written, os.strerror(ctypes.get_errno())
+        now = time.monotonic()
+        if result > 0:
+            sequence, last = result, now
+            try:
+                write_all(1, picture)
+            except BrokenPipeError:
+                return written, None
+            written += 1
+            if written == 1:
+                log(f'{name.decode()}: pictures come from the native recorder ({width}x{height})')
+        elif now - last > RECORDER_WAIT:
+            return written, f'no picture from the recorder for {RECORDER_WAIT:.0f} s'
+        time.sleep(pause)
+
+
 def main(argv):
     if argv[:1] == ['--file']:
         from_file(int(argv[1]), int(argv[2]), int(argv[3]), argv[4])
         return 0
-    width, height, fps = int(argv[0]), int(argv[1]), float(argv[2])
+    width, height, fps = int(argv[0]), int(argv[1]), max(float(argv[2]), 0.1)
     command = argv[argv.index('--') + 1:]
-    return camera(width, height, max(fps, 0.1), command)
+    if argv[3:4] == ['--recorder']:
+        stopping = []
+        signal.signal(signal.SIGTERM, lambda *_: stopping.append(1) or sys.exit(0))
+        written, why = from_recorder(argv[4].encode(), width, height, fps)
+        if why is None:
+            return 0
+        if written:
+            # It worked and stopped: Frigate starts this again, and the recorder gets
+            # another chance before FFmpeg does.
+            log(f'{argv[4]}: {why}')
+            return 1
+        log(f'{argv[4]}: {why}; reading the stream with FFmpeg')
+    return camera(width, height, fps, command)
 
 
 if __name__ == '__main__':

@@ -48,6 +48,148 @@ const STALL_MS: u64 = 10_000;
 struct Camera {
     name: String,
     url: String,
+    /// Some: this is the camera's detect stream. It is not recorded; its pictures are
+    /// decoded on the card and left for Frigate (`Decoder`).
+    detect: Option<Detect>,
+}
+
+/// What Frigate wants of a detect stream: pictures of this size, this many a second.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Detect {
+    width: u32,
+    height: u32,
+    fps: u32,
+}
+
+/// detectd, when the workload's manifest asks for `gpu-detect` (badged with the workload's
+/// principal by procd).
+const DETECT: CapSlot = slots::ARG7;
+/// The check fixture's argument `fake-pictures`: where the card cannot decode (QEMU), a
+/// detect stream's pictures are made up (each byte the picture's number), so the way from
+/// here to a Linux program can be checked without a GPU.
+static FAKE_PICTURES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Pictures left for Frigate, and pictures the card refused, for the minute's line.
+static DECODED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// A camera's detect stream on the card's decoder (docs/frigate-gpu.md, "the recorder
+/// feeds the decoder"): every picture is decoded (later ones refer to it); the ones Frigate
+/// wants, `fps` a second scaled to its detect size, are left with detectd under the
+/// camera's name, where Frigate's reader fetches them (`linux::gpu_detect::PICTURE_GET`).
+struct Decoder {
+    /// 0: made up (FAKE_PICTURES).
+    session: u64,
+    frame: CapSlot,
+    va: u64,
+    pages: u64,
+    picture_at: usize,
+    spec: Detect,
+    /// When the next picture is due (uptime, microseconds).
+    due: u64,
+    count: u64,
+    refused: u64,
+    left: u64,
+}
+
+fn detect_call(m: ipc::Message) -> Result<ipc::Reply, String> {
+    let r = m.call(DETECT).map_err(|e| format!("detectd: {e:?}"))?;
+    if r.label() != 0 {
+        let mut text = [0u8; prism_abi::detect::MAX_BYTES];
+        let n = r.bytes_at(0, &mut text);
+        return Err(format!("{} (errno {})", core::str::from_utf8(&text[..n]).unwrap_or("?"), r.label()));
+    }
+    Ok(r)
+}
+
+impl Decoder {
+    fn open(spec: Detect) -> Result<Decoder, String> {
+        let session = match detect_call(ipc::Message::new(prism_abi::detect::DECODE_OPEN)) {
+            Ok(r) if r.word(0) != 0 => r.word(0),
+            Ok(_) => return Err(String::from("the decoder gave no session")),
+            Err(_) if FAKE_PICTURES.load(Ordering::Relaxed) => 0,
+            Err(e) => return Err(e),
+        };
+        Ok(Decoder { session, frame: 0, va: 0, pages: 0, picture_at: 0, spec, due: 0, count: 0, refused: 0, left: 0 })
+    }
+
+    fn picture_len(&self) -> usize {
+        self.spec.width as usize * self.spec.height as usize * 3 / 2
+    }
+
+    /// One picture of the stream, as the camera sent it. Err: the card refused it (the
+    /// session then waits for the stream's next key picture).
+    fn picture(&mut self, name: &str, unit: &[u8]) -> Result<(), String> {
+        if unit.is_empty() || unit.len() > prism_abi::linux::gpu_detect::DECODE_MAX_UNIT {
+            return Err(format!("a picture of {} bytes", unit.len()));
+        }
+        let picture_len = self.picture_len();
+        if self.pages == 0 || unit.len() > self.picture_at {
+            // Room for units twice this one's size (key pictures are the large ones).
+            let picture_at = (unit.len() * 2).clamp(512 << 10, prism_abi::linux::gpu_detect::DECODE_MAX_UNIT).div_ceil(4096) * 4096;
+            let pages = ((picture_at + picture_len) as u64).div_ceil(4096);
+            let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
+            self.release();
+            (self.frame, self.va, self.pages, self.picture_at) = (frame, va, pages, picture_at);
+        }
+        let now = sys::uptime_us();
+        let wanted = now >= self.due;
+        // SAFETY: `pages` pages are mapped read-write at `va` until `release`; the unit and
+        // the picture after it fit (sized just above).
+        let bytes = unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.pages as usize * 4096) };
+        bytes[..unit.len()].copy_from_slice(unit);
+        self.count += 1;
+        let written = if self.session == 0 {
+            bytes[self.picture_at..self.picture_at + picture_len].fill(self.count as u8);
+            wanted
+        } else {
+            let r = detect_call(
+                ipc::Message::new(prism_abi::detect::DECODE)
+                    .word(self.session)
+                    .word(unit.len() as u64)
+                    .word(self.picture_at as u64)
+                    .word(self.spec.width as u64)
+                    .word(self.spec.height as u64)
+                    .word(wanted as u64)
+                    .cap(self.frame),
+            )
+            .inspect_err(|_| self.refused += 1)?;
+            r.word(0) != 0 && wanted && (r.word(4), r.word(5)) == (self.spec.width as u64, self.spec.height as u64)
+        };
+        if written {
+            detect_call(
+                ipc::Message::new(prism_abi::detect::PICTURE_PUT)
+                    .word(0)
+                    .word(self.picture_at as u64)
+                    .word(self.spec.width as u64)
+                    .word(self.spec.height as u64)
+                    .bytes(name.as_bytes())
+                    .cap(self.frame),
+            )?;
+            self.left += 1;
+            DECODED[0].fetch_add(1, Ordering::Relaxed);
+            // The next one is due a period after this one was; a stream that fell behind
+            // does not make up for it with a burst.
+            let period = 1_000_000 / self.spec.fps.max(1) as u64;
+            self.due = (self.due + period).max(now.saturating_sub(period));
+        }
+        Ok(())
+    }
+
+    fn release(&mut self) {
+        if self.pages != 0 {
+            let _ = mem::unmap_from(0, self.va, self.pages);
+            let _ = cap::delete(self.frame);
+            self.pages = 0;
+        }
+    }
+}
+
+impl Drop for Decoder {
+    fn drop(&mut self) {
+        if self.session != 0 {
+            let _ = ipc::Message::new(prism_abi::detect::DECODE_CLOSE).word(self.session).call(DETECT);
+        }
+        self.release();
+    }
 }
 
 struct Setup {
@@ -388,6 +530,15 @@ fn store_segment(camera: &Camera, segment: &Segment) -> Result<usize, String> {
 /// One connection's life: from the first request until it fails or stalls.
 fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) -> Result<(), String> {
     let mut session = Session::new(&camera.url).ok_or("not an rtsp:// URL")?;
+    // A detect stream: the decoder first (without it there is nothing to connect for).
+    let mut decoder = match camera.detect {
+        Some(spec) => Some(Decoder::open(spec).map_err(|e| format!("no video decoder: {e}"))?),
+        None => None,
+    };
+    if decoder.is_some() {
+        session.record = false;
+        session.pictures = Some(Vec::new());
+    }
     let ip = resolve(session.host(), ntf)?;
     let tcp = Tcp::open(network_for(ip), ip, session.port(), ntf, frame)?;
     STORED[2].fetch_add(1, Ordering::Relaxed);
@@ -424,10 +575,37 @@ fn record(index: usize, camera: &Camera, ntf: CapSlot, frame: (CapSlot, u64)) ->
                     dprintln!("recorderd: {}: a segment was not stored: {e}", camera.name);
                 }
             }
+            if let Some(d) = &mut decoder {
+                let pictures = core::mem::take(session.pictures.get_or_insert_with(Vec::new));
+                for (_, unit) in &pictures {
+                    if let Err(e) = d.picture(&camera.name, unit) {
+                        DECODED[1].fetch_add(1, Ordering::Relaxed);
+                        // A stream the card cannot take is refused at every picture:
+                        // Frigate's reader then decodes it with FFmpeg, as before.
+                        if d.left == 0 && d.refused >= 30 {
+                            return Err(format!("the decoder refuses this stream ({e})"));
+                        }
+                        if d.refused.is_power_of_two() {
+                            dprintln!("recorderd: {} (detect): a picture was not decoded ({e}); {} so far", camera.name, d.refused);
+                        }
+                    }
+                }
+            }
         }
         if session.playing() && !said_playing {
             said_playing = true;
-            dprintln!("recorderd: {}: recording {:?} from {}", camera.name, session.video().map(|v| v.codec), dotted(ip));
+            let codec = session.video().map(|v| v.codec);
+            match &decoder {
+                Some(d) if codec != Some(prism_rec::Codec::H264) => {
+                    let _ = d;
+                    return Err(format!("its detect stream is {codec:?}, which the card's decoder here does not take"));
+                }
+                Some(d) => dprintln!(
+                    "recorderd: {} (detect): decoding {codec:?} from {} on the GPU{}, {}x{} at {} a second for Frigate",
+                    camera.name, dotted(ip), if d.session == 0 { " (made-up pictures: no decoder here)" } else { "" }, d.spec.width, d.spec.height, d.spec.fps
+                ),
+                None => dprintln!("recorderd: {}: recording {codec:?} from {}", camera.name, dotted(ip)),
+            }
         }
         if camera_of(index).as_ref() != Some(camera) {
             // No longer this thread's camera: what is recorded so far is kept.
@@ -480,7 +658,7 @@ extern "C" fn camera_thread(index: u64) -> ! {
                 backoff = 1_000;
                 continue;
             }
-            Err(e) => dprintln!("recorderd: {}: {e}; again in {} s", camera.name, backoff / 1000),
+            Err(e) => dprintln!("recorderd: {}{}: {e}; again in {} s", camera.name, if camera.detect.is_some() { " (detect)" } else { "" }, backoff / 1000),
         }
         // A session that held for a minute starts over at once the next time.
         if sys::uptime_ms().saturating_sub(started) > 60_000 {
@@ -532,7 +710,16 @@ fn cameras_of(text: &str, since: u64) -> Option<Vec<Camera>> {
         text.lines()
             .filter_map(|l| l.trim().split_once(char::is_whitespace))
             .filter(|(name, _)| !name.starts_with('#') && *name != "spool")
-            .map(|(name, url)| Camera { name: name.to_string(), url: url.trim().to_string() })
+            .filter_map(|(name, rest)| match name {
+                // `detect <camera> <width> <height> <fps> <url>`: the camera's detect stream.
+                "detect" => {
+                    let mut f = rest.split_whitespace();
+                    let (name, width, height, fps, url) = (f.next()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?.parse().ok()?, f.next()?);
+                    let fits = width > 0 && height > 0 && width % 2 == 0 && height % 2 == 0 && (width as usize * height as usize * 3 / 2) <= prism_abi::detect::PICTURE_MAX_BYTES;
+                    fits.then(|| Camera { name: name.to_string(), url: url.to_string(), detect: Some(Detect { width, height, fps }) })
+                }
+                _ => Some(Camera { name: name.to_string(), url: rest.trim().to_string(), detect: None }),
+            })
             .collect(),
     )
 }
@@ -553,8 +740,20 @@ fn main(_arg: u64) {
         .args()
         .split_whitespace()
         .filter_map(|a| a.strip_prefix("cam=")?.split_once(','))
-        .map(|(name, url)| Camera { name: name.to_string(), url: url.to_string() })
+        .map(|(name, url)| Camera { name: name.to_string(), url: url.to_string(), detect: None })
+        .chain(
+            // `detect=<name>,<width>x<height>,<fps>,<url>` (the check fixture).
+            info.args().split_whitespace().filter_map(|a| {
+                let mut f = a.strip_prefix("detect=")?.splitn(4, ',');
+                let (name, size, fps, url) = (f.next()?, f.next()?, f.next()?.parse().ok()?, f.next()?);
+                let (width, height) = size.split_once('x')?;
+                Some(Camera { name: name.to_string(), url: url.to_string(), detect: Some(Detect { width: width.parse().ok()?, height: height.parse().ok()?, fps }) })
+            }),
+        )
         .collect();
+    if info.args().split_whitespace().any(|a| a == "fake-pictures") {
+        FAKE_PICTURES.store(true, Ordering::Relaxed);
+    }
     let config = arg("config=").map(|c| format!("{c}/prism-recorder.conf"));
     if info.args().split_whitespace().any(|a| a == "share-spool") {
         *SHARE_SPOOL.lock() = true;
@@ -633,7 +832,11 @@ fn main(_arg: u64) {
         if let Some(wanted) = wanted
             && current.as_ref() != Some(&wanted)
         {
-            dprintln!("recorderd: {} camera(s) to record: {}", wanted.len(), wanted.iter().map(|c| c.name.as_str()).collect::<Vec<_>>().join(" "));
+            let named = |detect: bool| wanted.iter().filter(|c| c.detect.is_some() == detect).map(|c| c.name.as_str()).collect::<Vec<_>>().join(" ");
+            dprintln!("recorderd: {} camera(s) to record: {}", wanted.iter().filter(|c| c.detect.is_none()).count(), named(false));
+            if wanted.iter().any(|c| c.detect.is_some()) {
+                dprintln!("recorderd: {} detect stream(s) to decode for Frigate: {}", wanted.iter().filter(|c| c.detect.is_some()).count(), named(true));
+            }
             {
                 let mut cameras = CAMERAS.lock();
                 let slots = wanted.len().max(cameras.len());
@@ -661,6 +864,10 @@ fn main(_arg: u64) {
                 dprintln!("recorderd: in 60 s: {} segment(s), {} KiB stored, {} connection(s) made", now[0] - last[0], (now[1] - last[1]) >> 10, now[2] - last[2]);
             }
             last = now;
+            let decoded = [DECODED[0].swap(0, Ordering::Relaxed), DECODED[1].swap(0, Ordering::Relaxed)];
+            if decoded != [0, 0] {
+                dprintln!("recorderd: in 60 s: {} picture(s) left for Frigate, {} not decoded", decoded[0], decoded[1]);
+            }
         }
     }
 }

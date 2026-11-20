@@ -620,6 +620,44 @@ detect check http://<host>/models/yolov9-s-320.onnx http://<host>/models/referen
 - One model shape: a single `[1, C, H, W]` float input, batch 1, the operators above.
   Anything else is refused with the node that is not supported.
 
+### The recorder feeds the decoder (built 2026-11-20; run in QEMU only, not yet on the card)
+
+With GPU decode, each camera still had an FFmpeg: it read the detect stream from the
+camera and copied the H.264 out, and `prism_decode.py` passed every picture to the card.
+On VM 136 (five cameras) those five FFmpegs made about 85% of all Linux system calls:
+RTSP over TCP is read a few bytes at a time (the busiest camera: 1,380 `recvfrom` a
+second), each a round trip through linuxd and often netd. The native recorder already
+reads RTSP without any of that, so it now reads the detect streams too:
+
+- The launcher, when `/config/prism.env` says `PRISM_RECORDER_DECODE=1` and the card
+  decodes here, writes `detect <camera> <width> <height> <fps> <url>` lines into the
+  recorder's file for every camera whose detect input is the camera itself over RTSP and
+  whose detect size is configured, and names those cameras to Frigate
+  (`PRISM_RECORDER_DECODE_CAMERAS`).
+- `recorderd` (granted `gpu-detect` in the workload's manifest; its capability is badged
+  with the workload's principal) opens a decode session per stream, has the card decode
+  every picture, and leaves the ones Frigate wants (`fps` a second, at the detect size)
+  with detectd under the camera's name: `detect::PICTURE_PUT`, the latest picture per
+  name and owner.
+- Frigate's reader for such a camera is `prism_decode.py <w> <h> <fps> --recorder
+  <camera> -- <the FFmpeg command>`: it fetches each new picture
+  (`linux::gpu_detect::PICTURE_GET`, a few calls a second) and writes it to Frigate. No
+  FFmpeg runs. If no picture comes for 12 s at its start it reads the stream itself as
+  before (FFmpeg copy and the card, or FFmpeg alone); if the pictures stop later it ends,
+  Frigate starts it again, and the same choice is made anew.
+
+Pictures belong to their owner: detectd keys them by the badge of the capability they
+came through, and for a Linux program by the principal linuxd names (linuxd's capability
+carries no badge; no program holds it). A stream that is not H.264, or that the card
+refuses, is left to FFmpeg as before.
+
+Check without a card: `python tools/test_recorder.py --decode` (workload
+`rec-decode-check`: the recorder with `fake-pictures` makes each picture up, a Python
+program of the same workload fetches twenty and runs the reader; the workload is refused
+until `use service:gpu-detect` is allowed). Off by default; to try it on a node, add
+`PRISM_RECORDER_DECODE=1` to `/config/prism.env` and restart the workload, and remove the
+line to go back.
+
 ## Remaining driver and release gates
 
 1. Complete DMA lifetime/recovery across driver death and device reset, and qualify

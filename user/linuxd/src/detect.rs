@@ -46,10 +46,24 @@ impl Drop for Decode {
     }
 }
 
+/// The frame pictures another program left are fetched in (`api::PICTURE_GET`).
+struct Fetch {
+    frame: CapSlot,
+    address: u64,
+    pages: u64,
+}
+impl Drop for Fetch {
+    fn drop(&mut self) {
+        let _ = mem::unmap_from(0, self.address, self.pages);
+        let _ = cap::delete(self.frame);
+    }
+}
+
 pub struct Access {
     permit: Arc<Permit>,
     shared: Option<Shared>,
     decodes: alloc::vec::Vec<Decode>,
+    fetch: Option<Fetch>,
 }
 impl Drop for Access {
     fn drop(&mut self) {
@@ -72,13 +86,13 @@ fn call(endpoint: CapSlot, message: ipc::Message<'static>) -> Result<ipc::Reply,
 impl Access {
     /// Takes ownership of procd's transferred endpoint. It is never mapped into a guest.
     pub fn authorized(endpoint: CapSlot) -> Self {
-        Self { permit: Arc::new(Permit(endpoint)), shared: None, decodes: alloc::vec::Vec::new() }
+        Self { permit: Arc::new(Permit(endpoint)), shared: None, decodes: alloc::vec::Vec::new(), fetch: None }
     }
 
     /// A child may detect too; its frames travel in a frame of its own, and the streams
     /// its parent decodes stay the parent's.
     pub fn fork(&self) -> Self {
-        Self { permit: self.permit.clone(), shared: None, decodes: alloc::vec::Vec::new() }
+        Self { permit: self.permit.clone(), shared: None, decodes: alloc::vec::Vec::new(), fetch: None }
     }
 }
 
@@ -173,6 +187,37 @@ pub fn syscall(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
             }
             t.mm.output_slice(picture, picture_len as u64)?.copy_from_slice(&bytes[d.picture_at..d.picture_at + picture_len]);
             Ok(2)
+        }
+        api::PICTURE_GET => {
+            let (name, name_len, has, picture, picture_len) = (a[1], a[2], a[3], a[4], a[5] as usize);
+            if name_len == 0 || name_len > p::PICTURE_NAME_MAX as u64 || picture_len == 0 || picture_len > p::PICTURE_MAX_BYTES {
+                return Err(EINVAL);
+            }
+            let mut text = [0u8; p::PICTURE_NAME_MAX];
+            let text = &mut text[..name_len as usize];
+            text.copy_from_slice(t.mm.slice(name, name_len)?);
+            t.mm.output_slice(picture, picture_len as u64)?;
+            let pages = (picture_len as u64).div_ceil(4096);
+            if access.fetch.as_ref().is_none_or(|f| f.pages < pages) {
+                let (frame, address) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+                access.fetch = Some(Fetch { frame, address, pages });
+            }
+            let f = access.fetch.as_ref().unwrap();
+            // The pictures are the program's owner's: detectd is told whose, by linuxd.
+            let owner = prism_abi::auth::principal_of(t.owner) as u64;
+            let reply = call(access.permit.0, ipc::Message::new(p::PICTURE_GET).word(owner).word(has).word(picture_len as u64).bytes(text).cap(f.frame))?;
+            let (sequence, written, width, height) = (reply.word(0), reply.word(1), reply.word(2) as usize, reply.word(3) as usize);
+            if sequence == 0 || sequence == has {
+                return Ok(0);
+            }
+            if written == 0 || width * height * 3 / 2 != picture_len {
+                return Err(EMSGSIZE);
+            }
+            // SAFETY: the frame is mapped at `address` for the life of the `Fetch` and
+            // holds at least `picture_len` bytes.
+            let bytes = unsafe { core::slice::from_raw_parts(f.address as *const u8, picture_len) };
+            t.mm.output_slice(picture, picture_len as u64)?.copy_from_slice(bytes);
+            Ok(sequence.min(i64::MAX as u64) as i64)
         }
         api::DECODE_CLOSE => {
             let i = access.decodes.iter().position(|d| d.session == a[1]).ok_or(EBADF)?;

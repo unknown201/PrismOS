@@ -1429,6 +1429,27 @@ pub mod detect {
     pub const DECODE_OPEN: u64 = 3;
     pub const DECODE: u64 = 4;
     pub const DECODE_CLOSE: u64 = 5;
+    /// Pictures left for another program of the same owner to fetch (the native recorder
+    /// decodes a camera's detect stream; Frigate, a Linux program, takes the pictures):
+    /// one picture per name, the latest. The owner is the caller's badge (its principal);
+    /// a caller whose capability carries no badge is the machine's own (linuxd) and says
+    /// whose program it acts for in data[0].
+    /// Request: data[0] = owner (see above), [1] = byte offset of the picture in the
+    /// frame, [2] and [3] = its width and height (even); bytes = the name
+    /// (PICTURE_NAME_MAX at most; letters, digits, `_`, `-`, `.`); cap[0] = a Frame holding
+    /// the picture as planar 4:2:0, width * height * 3 / 2 bytes. Reply label 0: data[0] =
+    /// its sequence number.
+    pub const PICTURE_PUT: u64 = 6;
+    /// Request: data[0] = owner, [1] = the sequence number the caller has (0: none), [2] =
+    /// bytes the frame may take from byte 0; bytes = the name; cap[0] = a Frame.
+    /// Reply label 0: data[0] = the latest picture's sequence number (0: none under that
+    /// name), [1] = 1 if it is newer than the caller's and was written, [2] and [3] = its
+    /// width and height, [4] = milliseconds since it was put.
+    pub const PICTURE_GET: u64 = 7;
+    pub const PICTURE_NAME_MAX: usize = 64;
+    /// Pictures kept per owner, and the largest one.
+    pub const PICTURES_PER_OWNER: usize = 16;
+    pub const PICTURE_MAX_BYTES: usize = 8 << 20;
     pub const VERSION: u64 = 1;
     pub const MAX_BYTES: usize = 200;
     /// The largest frame a client makes for one request.
