@@ -57,6 +57,27 @@ pub struct Manifest {
     /// On the internal network: the services whose connections it accepts (`accept =
     /// ["gate"]`; none: any internal peer).
     pub accept: Vec<String>,
+    /// The memory the workload's principal draws on, MiB (`memory = "6G"`): the budget
+    /// procd makes for it on a node (ADR-018 step 3). None: authd's limit.
+    pub memory_mib: Option<u64>,
+}
+
+/// `"6G"`, `"512M"`, `"6GiB"`, `"1536MiB"`, `"1T"` (powers of 1024) in MiB; a bare number is
+/// MiB.
+pub fn parse_size_mib(s: &str) -> Option<u64> {
+    let s = s.trim();
+    let digits = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+    let (n, unit) = s.split_at(digits);
+    let n: u64 = n.parse().ok()?;
+    let unit = unit.trim().trim_end_matches("iB").trim_end_matches('B');
+    let mib = match unit {
+        "" | "M" | "m" => n,
+        "G" | "g" => n.checked_mul(1024)?,
+        "T" | "t" => n.checked_mul(1024 * 1024)?,
+        "K" | "k" => n.div_ceil(1024),
+        _ => return None,
+    };
+    (mib > 0).then_some(mib)
 }
 
 /// Marks a component that said `abi = "native"`, until the program's flavour is applied.
@@ -76,6 +97,7 @@ impl Manifest {
             reads: Vec::new(),
             writes: Vec::new(),
             accept: Vec::new(),
+            memory_mib: None,
             components: alloc::vec![Component {
                 name: String::from(program),
                 binary: String::from(program),
@@ -103,6 +125,7 @@ impl Manifest {
             reads: Vec::new(),
             writes: Vec::new(),
             accept: Vec::new(),
+            memory_mib: None,
         };
         #[derive(PartialEq)]
         enum Section {
@@ -176,6 +199,10 @@ impl Manifest {
                     "reads" => m.reads = parse_array(value),
                     "writes" => m.writes = parse_array(value),
                     "accept" => m.accept = parse_array(value),
+                    "memory" => {
+                        let v = parse_string(value).unwrap_or_else(|| String::from(value));
+                        m.memory_mib = Some(parse_size_mib(&v).ok_or_else(|| alloc::format!("line {}: memory is a size such as \"6G\" or \"512M\"", lineno + 1))?);
+                    }
                     "abi" if parse_string(value).as_deref() == Some("linux") => program_services.push(String::from("linux")),
                     _ => {}
                 },
@@ -289,6 +316,12 @@ impl Manifest {
         if m.components.is_empty() {
             // A manifest without components describes a single program of that name.
             m.components = Manifest::single(program, "").components;
+        }
+        if let Some(mib) = m.memory_mib {
+            // Every component's start sizes the principal's budget from it.
+            for c in &mut m.components {
+                c.services.push(alloc::format!("memory={mib}"));
+            }
         }
         for c in &mut m.components {
             // Program-level services and flags apply to every component.

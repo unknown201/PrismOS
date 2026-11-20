@@ -310,7 +310,13 @@ fn main() {
                 // Pinned to the runtime this volume was built with (rootfs_digest): a node whose
                 // store holds another archive refuses to start it.
                 let digest = archive_digest(&archive);
-                let text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap();
+                let mut text = fs::read_to_string(root.join("linux/prism-frigate/prism-frigate.manifest.toml")).unwrap();
+                // PRISM_FRIGATE_INSTANCE=0: Frigate under the node-wide linuxd (the manifest's
+                // `linux_instance = true` left out of this volume's copy).
+                if std::env::var("PRISM_FRIGATE_INSTANCE").as_deref() == Ok("0") {
+                    text = text.lines().filter(|l| l.split('=').next().unwrap_or("").trim() != "linux_instance").map(|l| format!("{l}\n")).collect();
+                    println!("xtask: PRISM_FRIGATE_INSTANCE=0: prism-frigate runs under the node-wide linuxd");
+                }
                 tar.add_file("prism-frigate.manifest.toml", pin_rootfs(&text, "prism-frigate-rootfs.tar", &digest).as_bytes());
                 println!("xtask: prism-frigate pinned to prism-frigate-rootfs.tar BLAKE3 {digest}");
             } else if frigate {
