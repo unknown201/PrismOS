@@ -995,11 +995,13 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
 
 /// Look at an RTSP connection after a poll (see `Watch`).
 fn watch_rtsp(h: usize, c: &mut TcpConn, s: &tcp::Socket) {
-    let now = sys::uptime_ms();
     let peer = match s.remote_endpoint() {
         Some(IpEndpoint { addr: IpAddress::Ipv4(a), port: 554 }) => a,
         _ => return,
     };
+    // The clock only for a watched connection: read first, it was a system call per
+    // connection per poll (a million a second with 100 connections under load).
+    let now = sys::uptime_ms();
     if c.watch.is_none() {
         if s.state() != tcp::State::Established {
             return;
@@ -1078,6 +1080,7 @@ extern "C" fn poll_thread(_arg: u64) -> ! {
         let bits = ipc::wait(ntf).unwrap_or(0);
         if bits & BIT_TIMER != 0 && armed.is_some_and(|at| sys::uptime_ms() >= at) {
             armed = None;
+            ARMED_AT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
         }
         let (delay, pending) = {
             let mut st = STACK.lock();
@@ -1099,12 +1102,30 @@ extern "C" fn poll_thread(_arg: u64) -> ! {
         if armed.is_none_or(|at| due < at) {
             let _ = ipc::timer_set(ntf, delay, BIT_TIMER);
             armed = Some(due);
+            ARMED_AT.store(due, core::sync::atomic::Ordering::Relaxed);
         }
     }
 }
 
 fn kick() {
     let _ = ipc::signal(*POLL_NTF.lock(), BIT_KICK);
+}
+
+/// When the poll thread's timer fires (uptime ms; u64::MAX: none armed), for `poll_here`.
+static ARMED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// Poll in the calling (serve) thread instead of waking the poll thread for it: what a
+/// program just queued goes out, and what that delivers to this node's other interfaces
+/// arrives, before its call returns. A kick cost a signal, a wake-up of the poll thread on
+/// another CPU and its wait for the lock, per send (redis-benchmark between two workloads:
+/// 6.5 signals a request). The poll thread is woken only when this poll wants a timer
+/// sooner than the one it has armed.
+fn poll_here() {
+    let (delay, pending) = poll_once(&mut STACK.lock());
+    let due = sys::uptime_ms() + if pending { 1 } else { delay.unwrap_or(1000).min(1000) };
+    if due < ARMED_AT.load(core::sync::atomic::Ordering::Relaxed) {
+        kick();
+    }
 }
 
 // --- server ------------------------------------------------------------------------------------
@@ -1822,7 +1843,7 @@ fn serve(ep: CapSlot) -> ! {
                 trace_stage(my_net, h, 4, "first send");
                 let n = msg.bytes_at(1, &mut scratch);
                 let queued = with_conn_mut(my_net, h, |s| s.send_slice(&scratch[..n]).unwrap_or(0));
-                kick();
+                poll_here();
                 match queued {
                     Some(q) => ipc::Message::new(0).word(q as u64),
                     None => ipc::Message::new(1),
@@ -1867,6 +1888,31 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     break 'reply ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(0);
                 }
+                // data[4] != 0: a small read may come back in the reply itself (bytes from
+                // data[2]) instead of in the frame: mapping and unmapping the caller's frame
+                // cost more than a request of a few hundred bytes. Taking so little opens
+                // the window by nothing worth an update, so no poll follows unless the
+                // buffer was at least half full.
+                if msg.len() >= 5 && msg.word(4) != 0 {
+                    let small = with_conn_recv(my_net, h, |s| {
+                        let queued = s.recv_queue();
+                        if queued > net::RECV_INLINE_BYTES.min(max) {
+                            return (None, 0);
+                        }
+                        let update = queued * 2 >= s.recv_capacity();
+                        let n = s.recv_slice(&mut scratch[..queued]).unwrap_or(0);
+                        (Some((n == 0 && peer_finished(s), n, if with_bits { ready_bits(s) } else { 0 }, update)), n)
+                    });
+                    if let Some(Some((finished, n, bits, update))) = small {
+                        if let Some(f) = frame {
+                            let _ = cap::delete(f);
+                        }
+                        if update {
+                            kick();
+                        }
+                        break 'reply ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(n as u64).bytes(&scratch[..n]);
+                    }
+                }
                 let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::RW).ok().map(|va| (va, pages))));
                 let reply = match mapped {
                     Some((va, pages)) if off < (pages * 4096) as usize => {
@@ -1906,7 +1952,7 @@ fn serve(ep: CapSlot) -> ! {
                         let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
                         let queued = with_conn_mut(my_net, h, |s| s.send_slice(data).unwrap_or(0));
                         let _ = mem::unmap_from(0, va, pages);
-                        kick();
+                        poll_here();
                         match queued {
                             Some(n) => ipc::Message::new(0).word(n as u64),
                             None => ipc::Message::new(1),

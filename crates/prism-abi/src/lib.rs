@@ -674,7 +674,10 @@ pub mod net {
     /// frame, cap[0] = a Frame to fill. Reply label 0: data[0] = state (TCP_*), data[1] =
     /// bytes written. netd drops its copy of the cap. With data[3] != 0 in the request,
     /// data[0] also carries the connection's readiness after the read (READY_* << 8).
+    /// With data[4] != 0, a read of at most RECV_INLINE_BYTES comes back in the reply
+    /// instead (a byte payload at data[2], the frame untouched).
     pub const TCP_RECV_FRAME: u64 = 19;
+    pub const RECV_INLINE_BYTES: usize = MAX_BYTES - 16;
     /// Bulk send: data[0] = handle, data[1] = bytes, data[2] = byte offset into the frame,
     /// cap[0] = a Frame holding them. Reply label 0: data[0] = bytes queued (0 = the window
     /// is full, try again after a notification). netd drops its copy of the cap.

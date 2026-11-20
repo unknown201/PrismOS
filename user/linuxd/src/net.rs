@@ -159,11 +159,16 @@ fn ahead_of(ep: CapSlot, h: u64) -> Option<Ahead> {
 /// byte, `net::READY_*` above it).
 fn fetch(ep: CapSlot, h: u64, to: Option<(&mut Task, u64, u64)>) -> Result<(usize, usize, u64), i64> {
     with_bulk(|frame, b| {
-        let r = ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(BULK_BYTES as u64).word(0).word(1).cap(frame).call(ep).map_err(|_| EIO)?;
+        let r = ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(BULK_BYTES as u64).word(0).word(1).word(1).cap(frame).call(ep).map_err(|_| EIO)?;
         if r.label() != 0 {
             return Err(ECONNRESET);
         }
         let n = (r.word(1) as usize).min(BULK_BYTES);
+        // A small read arrives in the reply itself (data[4] asked for that): into the
+        // frame's mapping here, so the rest is the same either way.
+        if r.len() > 2 && r.bytes_at(2, &mut b[..n]) != n {
+            return Err(EIO);
+        }
         FETCHES[0].fetch_add(1, Ordering::Relaxed);
         FETCHES[1].fetch_add(n as u64, Ordering::Relaxed);
         let mut give = 0;
