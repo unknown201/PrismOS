@@ -13,6 +13,7 @@ import tarfile
 import urllib.request
 import io
 import struct
+import shutil
 import subprocess
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -348,7 +349,61 @@ def patched(name, data):
     return text.encode('utf-8')
 
 
+# What the production root file system adds to upstream Frigate: the PrismOS launcher and the
+# runtime's own plugins. Nothing that tests or probes (audit F5).
+RUNTIME_EXTRA = [
+    ('prism-frigate.py', 'linux/frigate/runtime/launch.py'),
+    # The PrismOS GPU detector plugin (docs/frigate-gpu.md).
+    ('opt/frigate/frigate/prism_gpu.py', 'linux/frigate/runtime/prism_gpu.py'),
+    ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', 'linux/frigate/runtime/prism_nvidia.py'),
+    # The native detector: the node's GPU through detectd, ONNX on the CPU as the fallback.
+    ('opt/frigate/frigate/prism_detect.py', 'linux/frigate/runtime/prism_detect.py'),
+    # GPU video decode for the detect streams.
+    ('opt/frigate/frigate/prism_decode.py', 'linux/frigate/runtime/prism_decode.py'),
+    ('opt/frigate/frigate/detectors/plugins/prism_native.py', 'linux/frigate/runtime/prism_native.py'),
+]
+# The check root file system adds the fixtures and probes the check workloads run
+# (frigate-check, frigate-live-check, frigate-gpu-check, net-check, rtsp-check, ...).
+CHECK_EXTRA = [
+    ('file-locks.py', 'tools/fixtures/python-file-locks.py'),
+    ('filemap.py', 'tools/fixtures/python-filemap.py'),
+    ('app-probe.py', 'tools/fixtures/frigate-app.py'),
+    ('net-check.py', 'tools/fixtures/net-check.py'),
+    ('rtsp-check.py', 'tools/fixtures/rtsp-check.py'),
+    # A read-only integrity check of Frigate's database (`run frigate-live-check -B /db-check.py`).
+    ('db-check.py', 'tools/fixtures/db-check.py'),
+    # The GPU detector plugin on a still frame (`run frigate-gpu-check -B /gpu-detect.py`).
+    ('gpu-detect.py', 'tools/fixtures/frigate-gpu-detect.py'),
+    # GPU decode on a recorded stream (`run frigate-gpu-check -B /gpu-decode.py`).
+    ('gpu-decode.py', 'tools/fixtures/frigate-gpu-decode.py'),
+    # The GPU qualification check (docs/frigate-gpu.md).
+    ('opt/probe/qualify_gpu.py', 'linux/frigate/qualify_gpu.py'),
+]
+# Never in the production archive (checked after it is written).
+FORBIDDEN_IN_PRODUCTION = [name for name, _ in CHECK_EXTRA] + ['opt/prism/seed/']
+
+
+def add_files(archive, files):
+    for name, source in files:
+        data = source.read_bytes()
+        member = tarfile.TarInfo(name)
+        member.mode, member.size = 0o644, len(data)
+        archive.addfile(member, io.BytesIO(data))
+
+
+def check_production(target):
+    """Fail the build if the production archive holds a fixture, a probe or a seed."""
+    with tarfile.open(target) as archive:
+        bad = [n for n in archive.getnames() if any(n == f or (f.endswith('/') and n.startswith(f)) for f in FORBIDDEN_IN_PRODUCTION)]
+    if bad:
+        target.unlink()
+        raise SystemExit(f'{target.name}: refused, the production root file system holds {len(bad)} test or seed file(s), e.g. {bad[0]}')
+
+
 def write_rootfs(index, selected, seed=None):
+    """runtime-rootfs.tar (production: upstream, the recorder patches, the launcher and the
+    runtime plugins) and check-rootfs.tar (the same with the fixtures and probes, for the
+    check workloads). A development seed goes into the check archive only."""
     target = OUT / 'runtime-rootfs.tar'
     with tarfile.open(target, 'w', format=tarfile.GNU_FORMAT) as archive:
         for name, actual in sorted(selected.items()):
@@ -363,40 +418,21 @@ def write_rootfs(index, selected, seed=None):
             member.size = source.stat().st_size
             with source.open('rb') as data:
                 archive.addfile(member, data)
-        extra = [('prism-frigate.py', ROOT / 'linux/frigate/runtime/launch.py'),
-                 ('file-locks.py', ROOT / 'tools/fixtures/python-file-locks.py'),
-                 ('filemap.py', ROOT / 'tools/fixtures/python-filemap.py'),
-                 ('app-probe.py', ROOT / 'tools/fixtures/frigate-app.py'),
-                 ('net-check.py', ROOT / 'tools/fixtures/net-check.py'),
-                 ('rtsp-check.py', ROOT / 'tools/fixtures/rtsp-check.py'),
-                 # A read-only integrity check of Frigate's database (`run frigate-live-check -B /db-check.py`).
-                 ('db-check.py', ROOT / 'tools/fixtures/db-check.py'),
-                 # The GPU detector plugin on a still frame (`run frigate-gpu-check -B /gpu-detect.py`).
-                 ('gpu-detect.py', ROOT / 'tools/fixtures/frigate-gpu-detect.py'),
-                 # The PrismOS GPU detector plugin and its qualification check (docs/frigate-gpu.md).
-                 ('opt/frigate/frigate/prism_gpu.py', ROOT / 'linux/frigate/runtime/prism_gpu.py'),
-                 ('opt/frigate/frigate/detectors/plugins/prism_nvidia.py', ROOT / 'linux/frigate/runtime/prism_nvidia.py'),
-                 # The native detector: the node's GPU through detectd, ONNX on the CPU as the fallback.
-                 ('opt/frigate/frigate/prism_detect.py', ROOT / 'linux/frigate/runtime/prism_detect.py'),
-                 # GPU video decode for the detect streams, and its check on a recorded stream
-                 # (`run frigate-gpu-check -B /gpu-decode.py`).
-                 ('opt/frigate/frigate/prism_decode.py', ROOT / 'linux/frigate/runtime/prism_decode.py'),
-                 ('gpu-decode.py', ROOT / 'tools/fixtures/frigate-gpu-decode.py'),
-                 ('opt/frigate/frigate/detectors/plugins/prism_native.py', ROOT / 'linux/frigate/runtime/prism_native.py'),
-                 ('opt/probe/qualify_gpu.py', ROOT / 'linux/frigate/qualify_gpu.py')]
+        add_files(archive, [(name, ROOT / source) for name, source in RUNTIME_EXTRA])
+    check_production(target)
+    check = OUT / 'check-rootfs.tar'
+    shutil.copyfile(target, check)
+    with tarfile.open(check, 'a', format=tarfile.GNU_FORMAT) as archive:
+        extra = [(name, ROOT / source) for name, source in CHECK_EXTRA]
         if seed is not None:
             # A development seed: the launcher copies opt/prism/seed/config into an empty /config.
-            for path in sorted(p for p in seed.rglob('*') if p.is_file()):
-                extra.append(('opt/prism/seed/' + path.relative_to(seed).as_posix(), path))
-        for name, source in extra:
-            data = source.read_bytes()
-            member = tarfile.TarInfo(name)
-            member.mode, member.size = 0o644, len(data)
-            archive.addfile(member, io.BytesIO(data))
+            extra += [('opt/prism/seed/' + path.relative_to(seed).as_posix(), path) for path in sorted(p for p in seed.rglob('*') if p.is_file())]
+        add_files(archive, extra)
     (OUT / 'python').write_bytes((OUT / 'content' / index[resolve(index, 'usr/bin/python3.11')]['content']).read_bytes())
     (OUT / 'selected.json').write_text(json.dumps(selected, indent=2) + '\n')
     print(f'Assembled full native runtime: {target.stat().st_size >> 20} MiB, {len(selected)} files.', flush=True)
     write_digest(target)
+    write_digest(check)
 
 
 def write_digest(target):
