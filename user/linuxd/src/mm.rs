@@ -392,8 +392,21 @@ impl Mm {
         }
     }
 
-    /// Map fresh zeroed memory at `addr` (or a free place when `addr` is None).
+    /// Map fresh zeroed private memory at `addr` (or a free place when `addr` is None):
+    /// with `ANON_MEM` a range of the anonymous object like `map_lazy` (the kernel fills
+    /// what is touched, at 4 KiB: ld.so's image, a file's private copy, MAP_POPULATE and
+    /// the signal trampoline are written or read through it at once anyway), else frames
+    /// up front (`map_frames`).
     pub fn map_anon(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
+        if ANON_MEM {
+            return self.map_lazy(addr, len, prot);
+        }
+        self.map_frames(addr, len, prot)
+    }
+
+    /// Fresh zeroed memory with frames up front: private memory without `ANON_MEM`, and
+    /// MAP_SHARED anonymous memory (marked shared by the caller) always.
+    pub fn map_frames(&mut self, addr: Option<u64>, len: u64, prot: u32) -> Result<u64, i64> {
         let _inside = self.enter("map_anon");
         if prot & !(PROT_READ | PROT_WRITE | PROT_EXEC | PROT_GROWSDOWN) != 0 { return Err(EINVAL); }
         let grows_down = prot & PROT_GROWSDOWN != 0;
@@ -468,7 +481,7 @@ impl Mm {
             return Err(EINVAL);
         }
         if len < LAZY_MIN && !ANON_MEM {
-            return self.map_anon(addr, len, prot);
+            return self.map_frames(addr, len, prot);
         }
         let grows_down = prot & PROT_GROWSDOWN != 0;
         let prot = prot & !PROT_GROWSDOWN;

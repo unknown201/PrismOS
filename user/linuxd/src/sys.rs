@@ -467,7 +467,9 @@ fn mmap(t: &mut Task, a: [u64; 6]) -> R {
     // mapping and a file's private copy get their frames now.
     const MAP_POPULATE: u32 = 0x8000;
     let lazy = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED == 0 && flags & MAP_POPULATE == 0;
-    let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else { m.map_anon(at, len, prot) };
+    // MAP_SHARED anonymous memory keeps frames (a fork shares them, `mark_shared`).
+    let shared_anon = flags & MAP_ANONYMOUS != 0 && flags & MAP_SHARED != 0;
+    let map = |m: &mut crate::mm::Mm, at: Option<u64>| if lazy { m.map_lazy(at, len, prot) } else if shared_anon { m.map_frames(at, len, prot) } else { m.map_anon(at, len, prot) };
     let start = if !fixed && addr != 0 && addr.is_multiple_of(4096) && t.mm.range_free(addr, len) {
         // Honour the hint when free (only then: a map at an address replaces what is
         // there, as for MAP_FIXED, and a hint over live memory zeroed it).
