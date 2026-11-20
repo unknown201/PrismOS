@@ -292,6 +292,61 @@ wake-ups look worse than they are.
 Seen and left: `fadvise64` (syscall 221) unsupported, `/proc/self/smaps` missing (Redis
 continues), `LASTSAVE`-style one-second clocks are fine.
 
+### 8.1 Second round (2026-11-20): where a small request goes, and the update site
+
+Profiled with the kernel's profiler (`PRISM_KERNEL_PROF=1`, `PRISM_TEST_PROF=1
+tools/test_services.py --bench`). In the in-guest benchmark netd used 59% of the CPU:
+
+| Found | Fix (branch `netd-request-cost`) |
+| --- | --- |
+| 26.8 million `Uptime` system calls in 25 s: the RTSP stall watch read the clock for every connection at every poll | The clock is read only for a watched connection |
+| 6.5 notification signals per request: every send woke the poll thread (a signal, a wake-up on another CPU, its wait for the lock) | The serve thread polls itself after a send (`poll_here`); the poll thread is woken only for a sooner timer |
+| A frame mapped and unmapped for every read (127,000 of each) | A read of up to 920 bytes comes back in the reply; no poll follows it unless the buffer was half full |
+
+In-guest `redis-benchmark -c 50`: 2,700 requests/s before; 4,300 to 5,600 after on
+2 CPUs (p50 3.9 to 4.9 ms), **9,100 on 1 CPU**, 3,700 on 4. The stress cases gained too
+(`relay` 0.6 to 2.6 MiB/s, `loopsend` 1,652 to 2,312 responses, `notify` 406 to 2,264
+tasks in the same time).
+
+**More CPUs are slower than one.** What remains is calls and wake-ups that cross CPUs: a
+Linux thread on one CPU calls netd's one serve thread on another, and each direction is an
+inter-processor interrupt (5.8 per request). Under WHPX those are very expensive; on KVM
+less so, but the shape is the kernel's: a caller visits the endpoint's CPU and goes home.
+The fix is not in netd: either netd (and casd) serve on every CPU as linuxd does, or a call
+to a waiting server runs it on the caller's CPU. That is a scheduler decision in the SMP
+proposal's territory and I did not change the kernel unattended. It is the next
+performance item, and it should be measured on KVM first.
+
+**TCP_NODELAY** was accepted and ignored (every `setsockopt` was). It now reaches netd
+(`net::TCP_NODELAY`, branch `tcp-nodelay`), for a connection and for the connections a
+listener accepts. Redis, nginx and hiredis all set it. Its effect is not visible in these
+tests (see the packet-rate note below); it is there because a server that writes header
+and body apart otherwise waits for the client's delayed acknowledgement.
+
+**The update site (guest 119, lostintime)** is nginx serving static files and large
+downloads in front of a Python standard-library service with SQLite. `tools/
+build_alpine_service.py site` assembles unmodified nginx 1.26 and Python 3.12 from 20
+Alpine packages (dependencies resolved from Alpine's index, each file pinned by SHA-256
+in a lock file): the profile-driven assembler of Stage 0, one profile so far. The
+application is a stand-in of the same shape (`tools/fixtures/site-app.py`), started with
+nginx by a Python first process. `tools/test_services.py --service site` checks static
+files, gzip, a 404, the proxied service (rows in SQLite on the store mount, WAL), a 32 MiB
+download whole and by range against its digest, 48 keep-alive clients on each kind of
+request, and a restart. **It passed on master as it was**: no linuxd or netd change was
+needed. 13 to 15 MiB/s for the download, 1,100 static requests/s, 500 to 600 proxied.
+
+Those request rates are the test host's, not the guest's: QEMU's user network on this PC
+moves about 12,000 packets a second whatever is on the other end (Redis from the host
+tops out at the same packet rate). Rates through the host are good for "does it work under
+load", not for comparing builds; the in-guest benchmark is the figure to compare.
+
+Seen and left: nginx's `io_setup` (Linux AIO, syscall 206) is unsupported and nginx goes on
+without it; `/proc/self/fd` is missing, so Python's `subprocess` closes descriptors one
+by one; the guest's uploads arrive by `scp` (an sshd), which this trial does not cover:
+PrismOS's own upload path or a share would replace it. The test also found that QEMU's
+forwarded port resets connections made faster than it accepts them, on the host: the
+check connects its clients one after the other.
+
 ## 9. What only Josh can decide
 
 1. **Which end** of Section 1: all services on PrismOS with Proxmox kept as a thin layer

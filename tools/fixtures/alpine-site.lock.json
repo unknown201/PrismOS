@@ -1,0 +1,82 @@
+[
+ {
+  "path": "main/x86_64/gdbm-1.23-r1.apk",
+  "sha256": "664869bd7b4c49112300f7b6685c49b75a7ceefc18710390ee7cb7d1b91361b5"
+ },
+ {
+  "path": "main/x86_64/libbz2-1.0.8-r6.apk",
+  "sha256": "a7572e5cd00630c3d0a2aae657003d072048bb9136be4bbdefd45d22142d9100"
+ },
+ {
+  "path": "main/x86_64/libcrypto3-3.3.7-r0.apk",
+  "sha256": "048d1e5faec26a7dfce40ad7ee8bd05f7cbc1dfead731bf7396038293776f431"
+ },
+ {
+  "path": "main/x86_64/libexpat-2.8.1-r0.apk",
+  "sha256": "514b440245ac0cf973aa8a6bc90e3215bbd0109d70bfb05891861fa3a8fb9abd"
+ },
+ {
+  "path": "main/x86_64/libffi-3.4.6-r0.apk",
+  "sha256": "36c04cd44a9c16cc6d4079abfc50aa36a7de0af840a86795490f169ce8f59f98"
+ },
+ {
+  "path": "main/x86_64/libgcc-13.2.1_git20240309-r1.apk",
+  "sha256": "f348d99e10b5267566afe6f80861661b08cb5aa43a6d4d1c8f1792b5001d0995"
+ },
+ {
+  "path": "main/x86_64/libncursesw-6.4_p20240420-r2.apk",
+  "sha256": "db40dff96b7bb668257e45a5d14cab346bdfc7992598d5c51ee64dfc4ad014d5"
+ },
+ {
+  "path": "main/x86_64/libpanelw-6.4_p20240420-r2.apk",
+  "sha256": "a59804632b5218f73f635b746067fb8fdc94cc806bfc3b0fa8fc39444f4f91e9"
+ },
+ {
+  "path": "main/x86_64/libssl3-3.3.7-r0.apk",
+  "sha256": "ae7bcfa067a0cbe43ece334c0af7c12ac4ca93db8f510f5bb94469110dc67647"
+ },
+ {
+  "path": "main/x86_64/libstdc++-13.2.1_git20240309-r1.apk",
+  "sha256": "af0fe894ef5051116e321bf4753a10fffa85abc2b71f30b2e949467775421ace"
+ },
+ {
+  "path": "main/x86_64/mpdecimal-4.0.0-r0.apk",
+  "sha256": "3c6b10d2a7e61d6da6c887d0036c25673aaa5a4c21c96209d14e34f9be2c7384"
+ },
+ {
+  "path": "main/x86_64/musl-1.2.5-r4.apk",
+  "sha256": "b255cdcf4f64eb301f4dbd40d1fbdc0fcb021613b3f0d124a41eeff62e2bc7d8"
+ },
+ {
+  "path": "main/x86_64/ncurses-terminfo-base-6.4_p20240420-r2.apk",
+  "sha256": "555948e6b67d4bddc213673843a63bbd3d30548133bdff8aff9e66988285ae7e"
+ },
+ {
+  "path": "main/x86_64/nginx-1.26.3-r0.apk",
+  "sha256": "0cb1ca897f34f4313e82261bf51029a070d0ea0d2695b7532fbf5d7a32c18ed5"
+ },
+ {
+  "path": "main/x86_64/pcre-8.45-r3.apk",
+  "sha256": "998e0945061652386ad1a38fc2425513f4ddf47011b0d382f5c802190f1c53e1"
+ },
+ {
+  "path": "main/x86_64/python3-3.12.13-r0.apk",
+  "sha256": "70e91c27c022758c2c57d1c52ba5bb029776161847cc68907f388d79a4426147"
+ },
+ {
+  "path": "main/x86_64/readline-8.2.10-r0.apk",
+  "sha256": "177b9c76718d0a12cd1c27f2a3e422341ad93259ad56d77f55da712563049aed"
+ },
+ {
+  "path": "main/x86_64/sqlite-libs-3.45.3-r3.apk",
+  "sha256": "a810ea3354d426bc4a1a1e67fac877d73c47b0a155ce521c54869684a8896bc6"
+ },
+ {
+  "path": "main/x86_64/xz-libs-5.8.3-r0.apk",
+  "sha256": "219c51fe555788c7cbfa447707b2a407233d6dfd7b46beb0c168d76e64a93ddf"
+ },
+ {
+  "path": "main/x86_64/zlib-1.3.2-r0.apk",
+  "sha256": "39c506b74e5bf4b693179d0aefd10b161278063261ffdaa8fe704d075c64429b"
+ }
+]

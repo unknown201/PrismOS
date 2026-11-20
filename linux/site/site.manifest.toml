@@ -1,0 +1,21 @@
+# nginx in front of a Python standard-library service with SQLite (unmodified Alpine
+# packages; tools/build_alpine_service.py site): the shape of the update site, guest 119.
+# `run site` serves port 80 on an address of its own.
+[program]
+name = "site"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service site`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "site"
+binary = "site"
+args = "-S -B /init.py"
+rootfs = "site-rootfs.tar"
+# Its database and the downloads it serves live in its own store folder.
+mounts = ["/data=/var/site tags=site", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false
