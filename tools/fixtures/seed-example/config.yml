@@ -1,0 +1,4 @@
+mqtt:
+  enabled: false
+cameras: {}
+# a stand-in for a seed: no credentials here

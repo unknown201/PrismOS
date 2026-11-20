@@ -449,8 +449,19 @@ def write_digest(target):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--assemble', action='store_true')
-    parser.add_argument('--seed', help='directory whose files are added under /opt/prism/seed (development only)')
+    parser.add_argument('--seed', help='directory whose files are added under /opt/prism/seed of the CHECK archive (development only; needs --dev-seed-in-image)')
+    parser.add_argument('--dev-seed-in-image', action='store_true',
+                        help='allow --seed: its files (Frigate\'s config, with the camera credentials) end up in a boot volume, which the pool key does not encrypt')
     options = parser.parse_args()
+    if options.seed and not options.dev_seed_in_image:
+        parser.error('--seed puts the seed (camera credentials) into a boot image, which is not encrypted: '
+                     'seed /config once with tools/seed_config.py instead (docs/vm135-setup.md), '
+                     'or add --dev-seed-in-image for a development image')
+    if options.seed:
+        bar = '!' * 78
+        print(f'{bar}\nWARNING: --dev-seed-in-image: {options.seed} goes into check-rootfs.tar under opt/prism/seed.\n'
+              f'Its credentials will be readable by anyone with the boot volume. Development images only;\n'
+              f'never deploy a check volume built this way. (The production archive never holds a seed.)\n{bar}', flush=True)
     OUT.mkdir(parents=True, exist_ok=True)
     registry = Registry()
     manifest = json.loads(registry.fetch(MANIFEST, 'manifests').read_bytes())
