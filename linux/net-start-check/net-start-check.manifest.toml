@@ -1,0 +1,34 @@
+# Test (tools/test_net_start.py): prism-frigate's shape on QEMU's network. A singleton with
+# two networks of its own (the LAN and the `cameras` VLAN), a Linux program in a linuxd
+# instance of its own beside a native component (recorderd), started by an install manifest's
+# [[start]] (system/net-start-check.install.toml) as VM 136 starts prism-frigate. Each
+# component prints the addresses it has: its own interfaces', never the node's.
+[program]
+name = "net-start-check"
+kind = "service"
+singleton = true
+autostart = false
+
+[[network]]
+name = "lan"
+address = "static 10.0.2.61/24 via 10.0.2.2"
+
+[[network]]
+name = "cameras"
+address = "static 10.9.125.21/24"
+
+[[component]]
+name = "net-start-check"
+abi = "linux"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /net-addrs.py"
+linux_instance = true
+movable = false
+
+[[component]]
+name = "recorderd"
+binary = "recorderd"
+services = ["net", "store"]
+args = "media=/var/net-start-check tag=net-start-check config=/var/net-start-check"
+movable = false

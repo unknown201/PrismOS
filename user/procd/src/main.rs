@@ -1686,7 +1686,12 @@ fn serve(ep: CapSlot) -> ! {
                 // service principal, as the workload would, never as whoever asked: an admin
                 // matter, like the workload.
                 let pinned = manifest.as_ref().filter(|m| m.singleton && !hint.is_empty());
-                let r = if let Some(m) = pinned {
+                let r = if pinned.is_some_and(|m| !m.network.trim().is_empty() || !m.networks.is_empty()) {
+                    // Its interfaces (and their MACs, kept for good) are its workload row's:
+                    // only the leader starts it with them. Started here it would run with no
+                    // network of its own (as pkgd's `*` hint once started Frigate).
+                    Err(alloc::format!("{program} has networks of its own: `run {program}` (the machine starts it with its interfaces; `move {program} <node>` places it)"))
+                } else if let Some(m) = pinned {
                     prism_rt::auth::require(AUTHD, badge, "configure", &alloc::format!("workload {program}"))
                         .map_err(|e| alloc::format!("not allowed: {e}"))
                         .and_then(|_| workload_badge(m))

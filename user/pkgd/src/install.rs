@@ -230,8 +230,10 @@ fn add_rule(p: &prism_install::Policy) -> Result<String, String> {
 }
 
 fn start_workload(w: &str) -> Result<String, String> {
-    // `program\0args\0console_ref\0node_hint\0`: no arguments, the local console, any node.
-    let req = alloc::format!("{w}\0\0\0*\0");
+    // `program\0args\0console_ref\0node_hint\0`: no arguments, the local console, no node
+    // hint. No hint: a singleton becomes a workload the leader starts (with its networks:
+    // the interfaces are the workload row's); a hint (`*` too) would be a pinned run.
+    let req = alloc::format!("{w}\0\0\0\0");
     let r = ipc::Message::new(procd::RUN).bytes(req.as_bytes()).call(PROCD_CONSOLE).map_err(|e| alloc::format!("procd: {e:?}"))?;
     if r.label() != 0 {
         let mut b = [0u8; 300];

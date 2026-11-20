@@ -1,0 +1,17 @@
+# Test (tools/test_net_start.py): everything (full.install.toml) plus what VM 136's
+# frigate-vm136.install.toml applies at boot for its workload: a camera VLAN, the policy
+# for it, and a [[start]] of a workload with networks of its own.
+#   cargo xtask build --release --install system/net-start-check.install.toml
+[install]
+name = "net-start-check"
+packages = ["linux", "shares", "gpu", "detect", "recorder", "llm", "nginx", "busybox", "frigate", "linux-tools", "dev-probes"]
+
+[[network]]
+name = "cameras"
+vlan = 125
+
+[[policy]]
+allow = "use network:cameras to svc:net-start-check"
+
+[[start]]
+workload = "net-start-check"

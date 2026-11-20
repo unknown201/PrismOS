@@ -182,13 +182,15 @@ fn alive(node: &str, pid: u64, program: &str, my_node: &str, live: &[String]) ->
 /// a large program takes longer, so the call "fails" while the instance comes up. Without
 /// this the leader started it again (two Frigates on one node, 2026-11-14) and `stop` had
 /// nothing to stop.
-fn find_running(program: &str, my_node: &str, live: &[String]) -> Option<(String, u64)> {
+/// Returns (node, pid, whether it has an interface of its own: always true for another
+/// node's, which its procd's LIST does not say).
+fn find_running(program: &str, my_node: &str, live: &[String]) -> Option<(String, u64, bool)> {
     let is_program = |label: &str| {
         let label = label.split(" (+").next().unwrap_or(label);
         label == program || label.strip_prefix(program).is_some_and(|r| r.starts_with('/'))
     };
     if let Some(p) = crate::TABLE.lock().procs.iter().find(|p| p.state == procd::STATE_RUNNING && is_program(&p.label)) {
-        return Some((String::from(my_node), p.pid));
+        return Some((String::from(my_node), p.pid, p.vif.is_some()));
     }
     for node in live.iter().filter(|n| n.as_str() != my_node) {
         let Some(ep) = procd_at(node) else { continue };
@@ -208,7 +210,7 @@ fn find_running(program: &str, my_node: &str, live: &[String]) -> Option<(String
             let label = core::str::from_utf8(fields.next().unwrap_or(&[])).unwrap_or("");
             let (_, _) = (fields.next(), fields.next());
             if r.word(2 + i * 4) == procd::STATE_RUNNING && is_program(label) {
-                return Some((node.clone(), r.word(1 + i * 4)));
+                return Some((node.clone(), r.word(1 + i * 4), true));
             }
         }
     }
@@ -480,7 +482,18 @@ pub fn reconcile() {
                     continue;
                 }
                 // An instance may be running that the row does not name (see find_running).
-                if let Some((n, p)) = find_running(&r.program, &me, &live) {
+                // One without the interfaces the workload declares was not started by a
+                // leader (a pinned run): it is stopped and started again whole, never kept
+                // running without its network.
+                if let Some((n, p, false)) = find_running(&r.program, &me, &live)
+                    && crate::load_manifest(&r.program, &r.args).is_ok_and(|m| !m.network.trim().is_empty() || !m.networks.is_empty())
+                {
+                    kill(&n, p, &me);
+                    note(&s, r.id, &alloc::format!("{} s: found running on {n} (pid {p}) without its network: stopped, to start again with it", now / 1000));
+                    dprintln!("procd: workload {} was running on {n} (pid {p}) without its network: stopped; it starts again with its interfaces", r.name);
+                    continue;
+                }
+                if let Some((n, p, _)) = find_running(&r.program, &me, &live) {
                     set_started(&r.name, &n, p);
                     let _ = s.set_attr(r.id, "instance", alloc::format!("{n} {p}").as_bytes());
                     note(&s, r.id, &alloc::format!("{} s: found running on {n} (pid {p})", now / 1000));
