@@ -424,5 +424,20 @@ fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
     if after != base {
         return Err(format!("pool {after} of {base} after the object and the image went"));
     }
-    Ok(format!("4 image pages attached read-only, a write copied 1, pool back to {after}"))
+    // A syscall whose buffer lies in untouched memory beyond its object's budget: the
+    // kernel fills the buffer before reading it, and says OutOfMemory (no fault in the
+    // kernel).
+    let small = mem::pool_split(slots::MEMORY_POOL, 2).map_err(|x| e("pool split", x))?;
+    let tight = mem::anon_create(small, 8).map_err(|x| e("create tight", x))?;
+    let tva = mem::reserve_va(8);
+    mem::map_into(0, tight, tva, Rights::RW, 0, 8).map_err(|x| e("map tight", x))?;
+    word(tva, 0).store(1, Ordering::SeqCst);
+    word(tva, 1).store(1, Ordering::SeqCst);
+    let r = prism_rt::sys::syscall2(prism_abi::Syscall::DebugLog, tva + 4 * 4096, 64);
+    mem::unmap_from(0, tva, 8).map_err(|x| e("unmap tight", x))?;
+    cap::delete(tight).map_err(|x| e("delete tight", x))?;
+    if r != prism_abi::Error::OutOfMemory as i64 {
+        return Err(format!("a syscall buffer beyond its object's budget: {r} (want OutOfMemory)"));
+    }
+    Ok(format!("4 image pages attached read-only, a write copied 1, pool back to {after}; a syscall buffer beyond its budget: OutOfMemory"))
 }

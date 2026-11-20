@@ -1041,8 +1041,29 @@ impl Mm {
         if !self.check_range(addr, len, false) {
             return Err(EFAULT);
         }
+        self.pretouch(addr, len, false)?;
         // SAFETY: the whole range is mapped in the mirror (checked above).
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
+    }
+
+    /// Before linuxd reads or writes a program's anonymous memory through the mirror,
+    /// when that memory has a budget of its own (RLIMIT_DATA): the kernel fills (copies,
+    /// for a write) the pages now, so a budget used up is EFAULT for the program's call,
+    /// as Linux's copy to or from user memory fails, not a fault that would kill
+    /// linuxd's thread. Memory without a budget draws on linuxd's own pool: when that is
+    /// empty linuxd is out of memory itself, so it is not checked call by call.
+    fn pretouch(&self, addr: u64, len: u64, write: bool) -> Result<(), i64> {
+        if !ANON_MEM || self.data_limit.is_none() || len == 0 {
+            return Ok(());
+        }
+        let end = addr.saturating_add(len);
+        if !self.range(addr, end).iter().any(|v| v.anon) {
+            return Ok(());
+        }
+        mem::touch(0, self.mirror + addr, len, write).map_err(|e| {
+            prism_rt::dprintln!("linuxd: program memory {addr:#x}+{len} not available to linuxd ({e:?}): EFAULT");
+            EFAULT
+        })
     }
 
     /// A user range as a slice in the mirror.
@@ -1050,6 +1071,7 @@ impl Mm {
         if !self.ensure(addr, len, false) {
             return Err(EFAULT);
         }
+        self.pretouch(addr, len, false)?;
         // SAFETY: the whole range is mapped in the mirror (checked above); the foreign
         // process shares the memory, which is the point.
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
@@ -1061,6 +1083,7 @@ impl Mm {
     pub fn output_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
         if !self.ensure(addr, len, false) || self.range(addr, addr + len).iter().any(|v| v.prot & PROT_WRITE == 0) { return Err(EFAULT); }
         self.break_cow_range(addr, len)?;
+        self.pretouch(addr, len, true)?;
         // SAFETY: coverage and write permission were checked across the whole range.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
     }
@@ -1068,6 +1091,7 @@ impl Mm {
     /// Read backed pages internally, including pages protected from the guest.
     pub fn mapping_bytes(&mut self, addr: u64, len: u64) -> Result<&'static [u8], i64> {
         if !self.ensure(addr, len, true) { return Err(EFAULT); }
+        self.pretouch(addr, len, false)?;
         // SAFETY: every byte has live backing mapped in this task's mirror.
         Ok(unsafe { core::slice::from_raw_parts((self.mirror + addr) as *const u8, len as usize) })
     }
@@ -1076,6 +1100,7 @@ impl Mm {
     pub fn mapping_slice(&mut self, addr: u64, len: u64) -> Result<&'static mut [u8], i64> {
         if !self.ensure(addr, len, true) { return Err(EFAULT); }
         self.break_cow_range(addr, len)?;
+        self.pretouch(addr, len, true)?;
         // SAFETY: every byte has live backing mapped in this task's mirror.
         Ok(unsafe { core::slice::from_raw_parts_mut((self.mirror + addr) as *mut u8, len as usize) })
     }

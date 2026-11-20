@@ -420,7 +420,11 @@ def main():
                 # exec'd under RLIMIT_DATA 48 MiB gets an object with a budget of its own;
                 # touching 128 MiB must end it with SIGBUS at once (no fault loop) and give
                 # the memory back: three runs, and MemFree after the third may not be below
-                # the second (MemFree is a pool other services draw on too, early on).
+                # the second (MemFree is a pool other services draw on too, early on). Then a
+                # read() from /dev/zero into untouched memory (an anonymous mmap: bytearray(n)
+                # would zero it in the program first) beyond the budget: linuxd fills
+                # it, the budget runs out in linuxd's copy, the program gets EFAULT (and
+                # linuxd and the node go on).
                 if os.environ.get('PRISM_ANON_MEM') == '1':
                     oom = [
                         'import os,sys,signal,time',
@@ -441,7 +445,13 @@ def main():
                         'took=max(r[0] for r in runs)',
                         'f=[r[1] for r in runs]',
                         'assert f[2]>=f[1]-2048,"each SIGBUS keeps memory: MemFree after the runs %s kB" % f',
-                        'print("oom" + "-check: OK (3 x SIGBUS, each within %.1f s; MemFree after each %s kB)" % (took,f))',
+                        'Q=chr(34)',
+                        'code2="import os,mmap"+chr(10)+"b=mmap.mmap(-1,128<<20,flags=mmap.MAP_PRIVATE+mmap.MAP_ANONYMOUS)"+chr(10)+"z=open("+Q+"/dev/zero"+Q+","+Q+"rb"+Q+",buffering=0)"+chr(10)+"m=memoryview(b)"+chr(10)+"try:"+chr(10)+chr(9)+"[z.readinto(m[i:i+(1<<20)]) for i in range(0,len(b),1<<20)]"+chr(10)+"except OSError as e: os._exit(42 if e.errno==14 else 43)"+chr(10)+"os._exit(0)"',
+                        'pid=os.fork()',
+                        'if pid==0: import resource; resource.setrlimit(resource.RLIMIT_DATA,(48<<20,48<<20)); os.execv(exe,[exe,"-S","-B","-c",code2])',
+                        'st=os.waitpid(pid,0)[1]',
+                        'assert os.WIFEXITED(st) and os.WEXITSTATUS(st)==42,"read() into memory beyond the budget: status %d (want exit 42: EFAULT)" % st',
+                        'print("oom" + "-check: OK (3 x SIGBUS, each within %.1f s; MemFree after each %s kB; read() beyond the budget: EFAULT)" % (took,f))',
                     ]
                     cases += bench_script('oom.py', oom)
                     cases.append(('run python-probe -S -B /bench/oom.py', b'oom-check: OK'))
