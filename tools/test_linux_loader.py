@@ -456,8 +456,11 @@ def main():
                     cases += bench_script('oom.py', oom)
                     cases.append(('run python-probe -S -B /bench/oom.py', b'oom-check: OK'))
                 cases.append(('run python-probe -S -B /wakeups.py', b'python-probe: targeted wake-ups OK'))
-                serve_stream(STREAM_PORT)
-                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
+                # /stream.py takes the port, so it moves with PRISM_TEST_PORTS: two checkouts'
+                # runs at once each reach their own server (the stress fixture's 15999 is
+                # built into the image).
+                serve_stream(STREAM_PORT + PORTS)
+                cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT + PORTS} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
