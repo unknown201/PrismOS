@@ -461,6 +461,13 @@ impl AddressSpace {
         }
     }
 
+    /// `translate` (which fills an untouched anonymous page): the name futex.rs on
+    /// master uses since anonymous memory step 1.
+    #[allow(dead_code)]
+    pub fn translate_fill(&mut self, vaddr: u64) -> Option<u64> {
+        self.translate(vaddr)
+    }
+
     pub fn unmap(&mut self, vaddr: u64, count: u64) -> Result<Vec<Mapping>, MapError> {
         let end = count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).filter(|end| *end <= USER_END).ok_or(MapError::InvalidAddress)?;
         if !vaddr.is_multiple_of(4096) || count == 0 {
