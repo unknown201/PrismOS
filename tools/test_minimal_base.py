@@ -141,6 +141,54 @@ class Guest:
         print('webd and gate running')
 
 
+def utilities(g):
+    """Each native utility (minimal-base step M5) once, over a small tree in the store."""
+    def check(line, *expect, absent=()):
+        out = g.command(line, b'prism> ', 30)
+        text = out.decode(errors='replace')
+        for e in expect:
+            assert e in text, f'{line}: no {e!r}:\n{text}'
+        for e in absent:
+            assert e not in text, f'{line}: {e!r} should not be there:\n{text}'
+        print(f'{line:<44} ok')
+
+    check('mkdir -p /t/sub')
+    check('store put /t/a.txt alpha\\nbeta gamma\\nGamma delta', 'wrote 28 bytes')
+    check('ls /t', 'a.txt', 'sub/')
+    check('cat /t/a.txt', 'alpha', 'beta gamma', 'Gamma delta')
+    check('head -n 1 /t/a.txt', 'alpha', absent=('beta',))
+    check('tail -n 1 /t/a.txt', 'Gamma delta', absent=('alpha',))
+    check('wc /t/a.txt', '       2       5       28 /t/a.txt')
+    check('wc -l /t/a.txt', '       2 /t/a.txt')
+    check('grep -i gamma /t/a.txt', 'beta gamma', 'Gamma delta', absent=('alpha',))
+    check('grep -n beta /t/a.txt', '2:beta gamma')
+    check('grep -v a /t/a.txt', '(no match)')
+    check('grep ^G.*a$ /t/a.txt', 'Gamma delta', absent=('beta gamma',))
+    check('grep -c -i gamma /t/a.txt', '\r\n2\r\n')
+    check('cp /t/a.txt /t/sub', 'to /t/sub/a.txt')
+    check('grep -r -n delta /t', '/t/a.txt:3:Gamma delta', '/t/sub/a.txt:3:Gamma delta')
+    check('grep -l -r alpha /t', '/t/a.txt', '/t/sub/a.txt')
+    check('mv /t/sub/a.txt /t/b.txt', '/t/sub/a.txt -> /t/b.txt')
+    check('ls /t/sub', '(empty)')
+    check('touch /t/empty', 'created /t/empty')
+    check('stat /t/empty', 'size     0 B')
+    check('stat /t/b.txt', 'blake3:', 'aliases  /t/b.txt')
+    check('du /t', '56 B  /t (3 files)')
+    check('rm /t/b.txt', 'deleted /t/b.txt')
+    check('ls /t', 'a.txt', 'empty', absent=('b.txt',))
+    check('hexdump /t/a.txt', '00000000  61 6c 70 68 61 0a', '|alpha.beta gamma|', '0000001c')
+    check('find readme', '1 node(s)')
+    check('df', 'USE%', '%  ')
+    check('date', 'UTC')
+    t0 = time.monotonic()
+    check('sleep 1')
+    assert time.monotonic() - t0 >= 1, 'sleep 1 returned early'
+    check('help', 'grep [-i -n -v -c -l -F -r]', 'hexdump')
+    check('cat /t/missing', 'cat: /t/missing:')
+    check('store ls /t', 'a.txt')
+    check('store cat /t/a.txt', 'beta gamma')
+
+
 def line_with(out, needle):
     return next(l.strip() for l in out.decode(errors='replace').splitlines() if needle in l)
 
@@ -151,8 +199,9 @@ def main():
     mode.add_argument('--full', action='store_true', help='the default (full) image: the optional services run')
     mode.add_argument('--probes', action='store_true', help='a base + dev-probes image: hello-linux is refused for want of linuxd')
     mode.add_argument('--apply', action='store_true', help='base + linux + busybox: a host manifest applied once, across two boots')
+    parser.add_argument('--utils', action='store_true', help='with the base: each native file utility once')
     options = parser.parse_args()
-    name = 'full' if options.full else 'probes' if options.probes else 'apply' if options.apply else 'base'
+    name ='full' if options.full else 'probes' if options.probes else 'apply' if options.apply else 'base'
 
     names = {m.name for m in tarfile.open(OUT / 'initrd.tar')}
     install = tarfile.open(OUT / 'initrd.tar').extractfile('etc/install.toml').read().decode()
@@ -253,6 +302,8 @@ def main():
                 assert 'not installed' in line_with(out, 'linux ') and 'not installed' in line_with(out, 'linux-tools ')
             g.command('svc start linuxd', b'not installed', 30)
             g.command('svc start webd', b'not an optional service', 30)
+            if options.utils:
+                utilities(g)
         else:
             # The boot media's manifest (full): every group is bundled.
             applied = g.wait_seen(b'pkgd: install manifest full:')

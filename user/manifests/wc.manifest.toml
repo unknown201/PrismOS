@@ -1,0 +1,4 @@
+[program]
+name = "wc"
+kind = "command"
+services = ["store", "fabric"]

@@ -51,6 +51,8 @@ pub const BASE: Package = Package {
         // Commands.
         "route", "store", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps",
         "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "svc", "web", "user", "policy", "cluster",
+        // Utilities over the store (minimal-base proposal Section 5).
+        "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep",
     ],
     ..pkg("base", &[])
 };

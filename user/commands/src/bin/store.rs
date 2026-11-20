@@ -11,9 +11,9 @@ use alloc::string::String;
 use alloc::vec::Vec;
 use core::fmt::Write;
 
-use prism_abi::slots;
+use prism_commands::files::{self, access_of, node, s, size, when};
 use prism_commands::{Console, Out};
-use prism_store::{Cluster, Entry, NODE, hex};
+use prism_store::{NODE, hex};
 
 prism_rt::entry!(main);
 
@@ -32,91 +32,6 @@ const USAGE: &str = "usage: store ls [path] | find [query] | stat <target> | cat
 targets: /alias/path, ~/path (your home), #<node id>, @<digest prefix>, or tags naming one node\r\n\
 \x20        (`store cat readme`); you see your own nodes, what is shared with you and the system's\r\n\
 queries: tags, key:*, -tag\r\n";
-
-/// The machine's store: this node's casd first, every other node's through the fabric.
-fn s() -> Cluster {
-    Cluster::new(slots::ARG6, slots::ARG2)
-}
-
-fn size(n: u64) -> String {
-    match n {
-        n if n >= 1 << 30 => alloc::format!("{:.1} GiB", n as f64 / (1u64 << 30) as f64),
-        n if n >= 1 << 20 => alloc::format!("{:.1} MiB", n as f64 / (1u64 << 20) as f64),
-        n if n >= 1 << 10 => alloc::format!("{} KiB", n >> 10),
-        n => alloc::format!("{n} B"),
-    }
-}
-
-/// The time in pool milliseconds as `YYYY-MM-DD hh:mm` (UTC).
-fn when(ms: u64) -> String {
-    let secs = ms / 1000;
-    let (days, rem) = (secs / 86400, secs % 86400);
-    // Civil from days (Howard Hinnant's algorithm).
-    let z = days as i64 + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z - era * 146_097;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = yoe + era * 400 + (m <= 2) as i64;
-    alloc::format!("{y:04}-{m:02}-{d:02} {:02}:{:02}", rem / 3600, (rem / 60) % 60)
-}
-
-fn node(t: &str) -> Result<u64, String> {
-    // Not a path, an id or a digest: tags, and they must name exactly one node.
-    if !t.starts_with(['/', '~', '#', '@']) {
-        let q = t.replace(',', " ");
-        let mut found = s().find(&q).map_err(|e| alloc::format!("{t}: {}", e.msg))?;
-        // Several versions of the same thing: the installed one(s).
-        if found.len() > 1
-            && let Ok(installed) = s().find(&alloc::format!("{q} installed"))
-            && !installed.is_empty()
-        {
-            found = installed;
-        }
-        // The same content on several nodes (each seeds its own copy of the boot image's
-        // files) is one thing: the first copy, this node's when it has one.
-        if found.len() > 1 {
-            let digests: Vec<Option<[u8; 32]>> = found.iter().map(|&id| s().stat(id).ok().and_then(|st| st.digest)).collect();
-            if digests[0].is_some() && digests.iter().all(|d| *d == digests[0]) {
-                found.truncate(1);
-            }
-        }
-        return match found.as_slice() {
-            [one] => Ok(*one),
-            [] => Err(alloc::format!("{t}: no node has these tags")),
-            many => Err(alloc::format!("{t}: {} nodes have these tags (`store find {t}`)", many.len())),
-        };
-    }
-    s().node(t).map_err(|e| alloc::format!("{t}: {}", e.msg))
-}
-
-/// One line per node: id, size, name (alias or #id), tags.
-fn node_line(o: &mut Out, id: u64) {
-    let Ok(st) = s().stat(id) else { return };
-    let label = s().label(id);
-    let name = st.aliases.first().cloned().unwrap_or_else(|| label.clone());
-    let _ = write!(o, "{:<7} {:>9}  {:<40} {}\r\n", label, size(st.size), name, st.tags.join(" "));
-}
-
-fn ls(o: &mut Out, path: &str) -> Result<(), String> {
-    let st = s();
-    let entries = st.list(path).map_err(|e| alloc::format!("{path}: {}", e.msg))?;
-    if entries.is_empty() {
-        let _ = write!(o, "(empty)\r\n");
-    }
-    for e in entries {
-        if e.folder {
-            let _ = write!(o, "{:>9}  {}/\r\n", "", e.name);
-        } else {
-            let (tags, owner) = st.stat(e.id).map(|x| (x.tags.join(" "), x.owner_name)).unwrap_or_default();
-            let _ = write!(o, "{:>9}  {:<32} {:<7} {:<8} {tags}\r\n", size(e.size), e.name, st.label(e.id), owner);
-        }
-    }
-    Ok(())
-}
 
 fn limit(n: u64, unit: fn(u64) -> String) -> String {
     if n == u64::MAX { String::from("no limit") } else { unit(n) }
@@ -164,58 +79,6 @@ fn share_tag(who: &str) -> String {
         "everyone" | "all" => String::from(prism_abi::store::SHARED),
         name => alloc::format!("{}{name}", prism_abi::store::SHARE_PREFIX),
     }
-}
-
-/// Who besides its owner (and admins) may use a node, from its tags.
-fn access_of(tags: &[String]) -> String {
-    let mut out: Vec<String> = Vec::new();
-    if prism_abi::store::system_file(tags) {
-        out.push(String::from("everyone reads (a system file)"));
-    }
-    for t in tags {
-        if t == prism_abi::store::PUBLIC {
-            out.push(String::from("anyone reads (public)"));
-        } else if t == prism_abi::store::SHARED {
-            out.push(String::from("every account reads and writes (shared)"));
-        } else if let Some(n) = t.strip_prefix(prism_abi::store::SHARE_PREFIX) {
-            out.push(alloc::format!("{n} reads and writes"));
-        }
-    }
-    if out.is_empty() { String::from("private (its owner and admins; policy rules may add readers)") } else { out.join("; ") }
-}
-
-fn stat(o: &mut Out, t: &str) -> Result<(), String> {
-    let st = s();
-    if let Ok(r) = st.resolve(t)
-        && let Entry::Folder(f) = r.entry
-    {
-        let _ = write!(o, "folder {t} (#{f}), {} entries\r\n", r.size);
-        return Ok(());
-    }
-    let id = node(t)?;
-    let x = st.stat(id).map_err(|e| e.msg)?;
-    let _ = write!(o, "node     {}\r\nsize     {} ({} bytes)\r\n", st.label(id), size(x.size), x.size);
-    let _ = write!(o, "content  {}\r\n", x.digest.map(|d| alloc::format!("blake3:{}", hex(&d))).unwrap_or_else(|| String::from("(digest computed on demand: `store verify`)")));
-    let _ = write!(o, "tags     {}\r\n", if x.tags.is_empty() { String::from("(none)") } else { x.tags.join(" ") });
-    let _ = write!(o, "aliases  {}\r\n", if x.aliases.is_empty() { String::from("(none: unfiled)") } else { x.aliases.join("  ") });
-    let _ = write!(o, "owner    {}   created {}   modified {}\r\n", if x.owner_name.is_empty() { alloc::format!("#{}", x.owner) } else { x.owner_name.clone() }, when(x.created), when(x.modified));
-    let _ = write!(o, "access   {}\r\n", access_of(&x.tags));
-    let _ = write!(o, "chunks   {} average\r\n", size(x.chunk_avg as u64));
-    for (k, v) in st.attrs(id).map_err(|e| e.msg)? {
-        let _ = write!(o, "attr     {k} = {}\r\n", String::from_utf8_lossy(&v));
-    }
-    if x.truncated {
-        let _ = write!(o, "(more tags or aliases than fit in one reply)\r\n");
-    }
-    Ok(())
-}
-
-fn cat(o: &mut Out, t: &str) -> Result<(), String> {
-    let data = s().read_all(node(t)?).map_err(|e| e.msg)?;
-    for line in String::from_utf8_lossy(&data[..data.len().min(256 << 10)]).lines() {
-        let _ = write!(o, "{line}\r\n");
-    }
-    Ok(())
 }
 
 /// The last `kib` KiB of a file, from the first whole line (a log's latest entries: a
@@ -316,19 +179,10 @@ fn main(_arg: u64) {
     let st = s();
     let mut o = Out(&con, String::new());
     let r: Result<(), String> = match words.as_slice() {
-        ["ls"] => ls(&mut o, "/"),
-        ["ls", p] => ls(&mut o, p),
-        ["find", ..] => {
-            let q = a.strip_prefix("find").unwrap_or("").trim();
-            st.find(q).map_err(|e| e.msg).map(|ids| {
-                for id in &ids {
-                    node_line(&mut o, *id);
-                }
-                let _ = write!(o, "{} node(s)\r\n", ids.len());
-            })
-        }
-        ["stat", t] => stat(&mut o, t),
-        ["cat", t] => cat(&mut o, t),
+        ["ls", ..] => files::ls(&mut o, a.strip_prefix("ls").unwrap_or("")),
+        ["find", ..] => files::find(&mut o, a.strip_prefix("find").unwrap_or("")),
+        ["stat", t] => files::stat(&mut o, t),
+        ["cat", ..] => files::cat(&mut o, a.strip_prefix("cat").unwrap_or("")),
         ["tail", t] => tail(&mut o, t, 32),
         ["tail", t, kib] => tail(&mut o, t, kib.parse().unwrap_or(32)),
         ["put", p, ..] => put(&mut o, p, text, false),
