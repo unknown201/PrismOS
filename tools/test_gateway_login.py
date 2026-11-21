@@ -261,6 +261,94 @@ def main():
         command('user kick alice');pump(3)
         assert request(authhost,'/session',cookie=second)[2].startswith(b'\n')
         print('PASS: ES256 passkey login, child logout, parent cascade and user kick',flush=True)
+        # D3: each web session acts through capabilities of its own (docs/proposals/2026-11-21-webd-session-badges.md).
+        alice_credential=credential
+        def enroll(name, admin_role):
+            nonlocal credential
+            command(f'user add {name} person' + (' role:admin' if admin_role else ''))
+            code=re.search(rf'invite for {name}: ([A-Z2-9-]+)', command(f'user invite {name}'))[1]
+            credential=os.urandom(32)
+            status,h,data=register(options('enroll',invite=code),code)
+            assert status==200,(name,status,data)
+            return getcookie(h,'signin')
+        def admin_session(signin_cookie):
+            callback,statecookie=flow(cookie=signin_cookie)
+            status,h,data=request(admin,callback,cookie=statecookie)
+            assert status==302,(status,data)
+            return getcookie(h,'admin')
+        def frames(sock, seconds):
+            """Every WebSocket frame for `seconds`: (opcode, payload)."""
+            got=[]; buf=b''; end=time.monotonic()+seconds
+            sock.settimeout(.3)
+            while time.monotonic()<end:
+                try:
+                    b=sock.recv(65536)
+                    if not b: break
+                    buf+=b
+                except (socket.timeout, ssl.SSLWantReadError): pass
+                while len(buf)>=2:
+                    n=buf[1]&127; at=2
+                    if n==126:
+                        if len(buf)<4: break
+                        n=int.from_bytes(buf[2:4],'big'); at=4
+                    elif n==127:
+                        if len(buf)<10: break
+                        n=int.from_bytes(buf[2:10],'big'); at=10
+                    if len(buf)<at+n: break
+                    got.append((buf[0]&15, buf[at:at+n])); buf=buf[at+n:]
+            sock.settimeout(15)
+            return got
+        def send(sock, body):
+            mask=os.urandom(4); n=len(body)
+            head=bytes([0x81,0x80|n]) if n<126 else bytes([0x81,0x80|126])+n.to_bytes(2,'big')
+            sock.sendall(head+mask+bytes(b^mask[i%4] for i,b in enumerate(body)))
+        carol_signin=enroll('carol', True)
+        bob_signin=enroll('bob', False)
+        credential=alice_credential
+        status,h,data=request(authhost,'/passkey/login','POST',assertion(options('login')),origin=ao)
+        assert status==204,(status,data)
+        alice_admin=admin_session(getcookie(h,'signin'))
+        carol_admin=admin_session(carol_signin)
+        # bob is not an admin: a signin session, no admin session.
+        status,h,data=request(admin)
+        assert status==302,(status,data)
+        authorize=urlsplit(h['location'])
+        status,h,data=request(authhost,authorize.path+'?'+authorize.query,cookie=bob_signin)
+        assert status!=302 or 'code=' not in h.get('location',''),(status,h,data)
+        assert request(admin,'/auth',cookie=bob_signin.replace('signin=','admin='))[2]==b'locked'
+        wa=websocket(alice_admin); wc=websocket(carol_admin)
+        assert b'alice' in ws_call(wa,b'1\twhoami\t') and b'carol' in ws_call(wc,b'1\twhoami\t')
+        print('PASS: D3 two admin sessions are each their own person; a non-admin gets no admin session',flush=True)
+        # The same command id in both: each sees its own program's output only.
+        send(wa,b'7\trun\tsleep 20')
+        send(wc,b'7\trun\techo carol-private-output')
+        theirs=frames(wc,6); mine=frames(wa,3)
+        assert any(b'carol-private-output' in f for _,f in theirs),theirs
+        assert not any(b'carol-private-output' in f for _,f in mine),mine
+        assert any(b'7\tstarted' in f for _,f in mine),mine
+        # stdin reaches a program only from the connection that started it.
+        send(wc,b'8\tstdin\t7\tfrom carol')
+        assert any(b'8\terr\tno such program' in f for _,f in frames(wc,3))
+        send(wa,b'8\tstdin\t7\tfrom alice')
+        assert any(b'8\tok' in f for _,f in frames(wa,3))
+        print('PASS: D3 same command id in two sessions: output and input stay with their own',flush=True)
+        # A field forged into procd's request through the command line: refused by webd.
+        send(wa,b'9\trun\tsay forged\x00\x00\x000\x00')
+        reply=frames(wa,3)
+        assert any(b'9\terr\ta command line with a control character' in f for _,f in reply),reply
+        assert not any(b'forged' in f and op==2 for op,f in reply),reply
+        print('PASS: D3 a forged field in a command line is refused',flush=True)
+        wa.close(); wc.close()
+        # carol's browser goes away; her session is ended at the console: webd deletes her
+        # capabilities within 10 s without seeing her cookie again.
+        swept=command('user kick carol', 14)
+        assert re.search(r"webd: carol's session 0x[0-9a-f]+ ended: its capabilities are deleted",swept),swept[-3000:]
+        assert request(admin,'/auth',cookie=carol_admin)[2]==b'locked'
+        assert request(admin,'/object?id=1',cookie=carol_admin)[0]==401
+        assert request(admin,'/auth',cookie=alice_admin)[2]==b'ok'
+        assert request(admin,'/logout','POST',cookie=alice_admin,origin=mo)[0]==204
+        assert request(admin,'/object?id=1',cookie=alice_admin)[0]==401
+        print('PASS: D3 an ended session loses its capabilities, kicked while away or logged out',flush=True)
         # Internal address cannot be reached through the LAN, even with forged headers.
         web=re.search(r'webd\s+.*?(100\.64\.\d+\.\d+)',listing)
         assert web,listing
