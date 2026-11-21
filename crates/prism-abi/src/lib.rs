@@ -1428,6 +1428,15 @@ pub mod gpu {
         pub const fn permit(program_badge: u64) -> u64 {
             PERMIT | program_badge
         }
+        /// The badge bit of a `gpu` program's capability (raw device access, granted by
+        /// `use service:gpu`); the rest is its program badge. gpud serves the device's
+        /// requests on it, and BIND for that principal only (data[0] is not used). The
+        /// unbadged endpoint (detectd) serves the device's requests and never BIND: gpud
+        /// takes no owner from a request.
+        pub const RAW: u64 = 1 << 62;
+        pub const fn raw(program_badge: u64) -> u64 {
+            RAW | program_badge
+        }
         /// Reply data: version, device count, owner principal, owner bytes in use,
         /// owner limit, retained pool limit, broker healthy, context generation.
         /// No GPU addresses.

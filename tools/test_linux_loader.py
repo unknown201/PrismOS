@@ -790,7 +790,9 @@ def main():
                     if expect.startswith(b'share-probe: '):
                         assert re.search(rb'share-probe: r[ow] OK', data), data.decode(errors='replace')[-2000:]
                 if command == 'store find rootfs:pin-check-rootfs.tar':
-                    assert b'\n0 node(s)' in data or data.lstrip().startswith(b'0 node(s)') or b'> 0 node(s)' in data or b' 0 node(s)' in data, data.decode(errors='replace')[-1500:]
+                    # Another program's output may run into the line (`...word in the hole0
+                    # node(s)`): a 0 not after a digit.
+                    assert re.search(rb'(?<![0-9])0 node\(s\)', data), data.decode(errors='replace')[-1500:]
                 if command.startswith('run signal-target'):
                     # The rest of its line (one write, so it comes whole or nearly).
                     if not re.search(rb'sleeper \d+ waiting', data):
