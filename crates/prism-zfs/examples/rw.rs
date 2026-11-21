@@ -4,7 +4,8 @@
 //!   cargo run -p prism-zfs --example rw -- <vdev 0 image>,<vdev 1 image> <command>
 //!
 //! Commands: `touch [n]` commits n transaction groups that each rewrite the meta object
-//! set and nothing else (the smallest real commit).
+//! set and nothing else (the smallest real commit); `put <dataset> <folder> <name>
+//! <local file>` creates a file.
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -61,6 +62,19 @@ fn main() {
                 writer.commit(&mut disks, now).expect("commit");
                 println!("committed; the pool is at txg {}", writer.pool.txg);
             }
+        }
+        // `put <dataset> <folder> <name> <local file>`: a new file with the local file's
+        // contents, written a megabyte at a time, in one transaction group.
+        "put" => {
+            let fs = writer.open_fs(&mut disks, arg(2)).expect("the dataset");
+            let folder = writer.lookup(&mut disks, fs, arg(3)).expect("the folder");
+            let data = std::fs::read(arg(5)).expect("the local file");
+            let file = writer.create_file(&mut disks, fs, folder, arg(4), 0o644, 0, 0, (now, 0)).expect("create");
+            for (i, piece) in data.chunks(1 << 20).enumerate() {
+                writer.write_file(&mut disks, fs, file, (i as u64) << 20, piece, (now, 0)).expect("write");
+            }
+            writer.commit(&mut disks, now).expect("commit");
+            println!("{} bytes in object {file}; the pool is at txg {}", data.len(), writer.pool.txg);
         }
         other => panic!("unknown command {other:?}"),
     }

@@ -180,7 +180,12 @@ fn leaf_entries(leaf: &[u8], out: &mut Vec<Entry>) -> Result<()> {
 
 /// Every entry of the ZAP object `dnode`.
 pub fn entries(disks: &mut dyn Disks, dnode: &Dnode) -> Result<Vec<Entry>> {
-    let first = dnode.block(disks, 0)?;
+    entries_from(dnode.max_block, &mut |id| dnode.block(disks, id))
+}
+
+/// Every entry of a ZAP object given its highest block number and a way to get a block.
+pub fn entries_from(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<Vec<Entry>> {
+    let first = block(0)?;
     let mut out = Vec::new();
     match le64(&first, 0) {
         BLOCK_MICRO => {
@@ -194,8 +199,8 @@ pub fn entries(disks: &mut dyn Disks, dnode: &Dnode) -> Result<Vec<Entry>> {
         }
         BLOCK_HEADER => {
             // Every other block is a leaf or part of the pointer table; leaves say so.
-            for id in 1..=dnode.max_block {
-                let block = dnode.block(disks, id)?;
+            for id in 1..=max_block {
+                let block = block(id)?;
                 if le64(&block, 0) == BLOCK_LEAF && u32::from_le_bytes(block[24..28].try_into().unwrap()) == LEAF_MAGIC {
                     leaf_entries(&block, &mut out)?;
                 }

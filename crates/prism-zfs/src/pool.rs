@@ -56,14 +56,16 @@ pub struct Stat {
 
 /// A file system dataset.
 pub struct Fs {
-    os: ObjSet,
+    pub(crate) os: ObjSet,
     pub root: u64,
     /// System-attribute numbers of the ones read here: mode, size, mtime, links
     /// (None for a file system older than system attributes).
-    attrs: [Option<u16>; 4],
+    pub(crate) attrs: [Option<u16>; 4],
+    /// Every registered attribute: name, number, length (0: variable).
+    pub registry: Vec<(String, u16, u16)>,
     /// Layout number -> the attributes of the layout, in order, with their lengths
     /// (0: variable).
-    layouts: Vec<(u64, Vec<(u16, u16)>)>,
+    pub layouts: Vec<(u64, Vec<(u16, u16)>)>,
 }
 
 impl Pool {
@@ -190,6 +192,40 @@ impl Pool {
         Ok(dir)
     }
 
+    /// The directory objects from dataset `path`'s own up to the root dataset's, and its
+    /// dataset object.
+    pub fn dsl_chain(&self, disks: &mut dyn Disks, path: &str) -> Result<(Vec<u64>, u64)> {
+        let mut object = self.number(disks, 1, "root_dataset")?.ok_or(Error::Corrupt("the pool has no root dataset"))?;
+        let mut chain = vec![object];
+        for part in path.split('/').filter(|p| !p.is_empty()) {
+            let dir = self.mos.object(disks, object)?;
+            let children = le64(dir.bonus.get(32..40).ok_or(Error::Corrupt("dataset directory: short"))?, 0);
+            object = self.number(disks, children, part)?.ok_or(Error::Io(format!("no dataset {part:?}")))?;
+            chain.push(object);
+        }
+        chain.reverse();
+        let dir = self.mos.object(disks, chain[0])?;
+        if dir.bonus_type != dmu::OT_DSL_DIR || dir.bonus.len() < 144 {
+            return Err(Error::Corrupt("not a dataset directory"));
+        }
+        Ok((chain, le64(&dir.bonus, 8)))
+    }
+
+    /// The value of numeric property `name` as it applies to the dataset whose directory
+    /// chain (own first, root last) is `dirs`: the nearest one set, None if none is.
+    pub fn property(&self, disks: &mut dyn Disks, dirs: &[u64], name: &str) -> Result<Option<u64>> {
+        for dir in dirs {
+            let bonus = self.mos.object(disks, *dir)?.bonus;
+            let props = le64(bonus.get(80..88).ok_or(Error::Corrupt("dataset directory: short"))?, 0);
+            if props != 0 {
+                if let Some(e) = self.table(disks, props)?.into_iter().find(|e| e.name == name && e.width == 8) {
+                    return Ok(Some(e.number()));
+                }
+            }
+        }
+        Ok(None)
+    }
+
     /// Every dataset of the pool at its current (head) state: its name ("" is the root
     /// dataset), its directory object and its dataset object.
     pub fn head_datasets(&self, disks: &mut dyn Disks) -> Result<Vec<(String, u64, u64)>> {
@@ -254,7 +290,7 @@ impl Fs {
         let entries = zap::entries(disks, &master)?;
         let find = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.number());
         let root = find("ROOT").ok_or(Error::Corrupt("file system: no root folder"))?;
-        let mut fs = Fs { os, root, attrs: [None; 4], layouts: Vec::new() };
+        let mut fs = Fs { os, root, attrs: [None; 4], registry: Vec::new(), layouts: Vec::new() };
         if let Some(sa) = find("SA_ATTRS") {
             let sa = fs.os.object(disks, sa)?;
             let sa_entries = zap::entries(disks, &sa)?;
@@ -266,6 +302,7 @@ impl Fs {
             for (slot, name) in ["ZPL_MODE", "ZPL_SIZE", "ZPL_MTIME", "ZPL_LINKS"].iter().enumerate() {
                 fs.attrs[slot] = registry.iter().find(|e| e.name == *name).map(|e| e.number() as u16);
             }
+            fs.registry = registry.iter().map(|e| (e.name.clone(), e.number() as u16, (e.number() >> 24) as u16)).collect();
             // The layouts: number -> attribute numbers in order.
             let layouts_dnode = fs.os.object(disks, object("LAYOUTS")?)?;
             for e in zap::entries(disks, &layouts_dnode)? {
@@ -279,6 +316,11 @@ impl Fs {
 
     /// The bytes of system attribute `attr` in a dnode's bonus area.
     fn attribute<'a>(&self, bonus: &'a [u8], attr: u16) -> Result<Option<&'a [u8]>> {
+        Ok(self.attribute_range(bonus, attr)?.and_then(|r| bonus.get(r)))
+    }
+
+    /// Where system attribute `attr` lies in a bonus area (None: its layout lacks it).
+    pub(crate) fn attribute_range(&self, bonus: &[u8], attr: u16) -> Result<Option<core::ops::Range<usize>>> {
         if bonus.len() < 8 || u32::from_le_bytes(bonus[0..4].try_into().unwrap()) != SA_MAGIC {
             return Err(Error::Corrupt("file: no attributes"));
         }
@@ -296,7 +338,7 @@ impl Fs {
                 (u16::from_le_bytes([l[0], l[1]]) as usize).next_multiple_of(8)
             };
             if number == attr {
-                return Ok(bonus.get(at..at + len));
+                return Ok(Some(at..at + len));
             }
             at += len;
         }
@@ -352,6 +394,20 @@ impl Fs {
                 DirEntry { name: e.name, object, kind }
             })
             .collect())
+    }
+
+    /// Object `object` as it is on disk (for inspection).
+    pub fn dnode(&self, disks: &mut dyn Disks, object: u64) -> Result<Dnode> {
+        self.os.object(disks, object)
+    }
+
+    /// The dataset's accounting object `which` (0: space and objects per user, 1: per
+    /// group, 2: per project), if the object set has it.
+    pub fn accounting(&self, which: usize) -> Result<Option<Dnode>> {
+        match self.os.phys.get(1024 + which * 512..1536 + which * 512) {
+            Some(raw) if which < 3 => Dnode::parse(raw),
+            _ => Ok(None),
+        }
     }
 
     /// The object `path` names, from the root ("" or "/" is the root itself).

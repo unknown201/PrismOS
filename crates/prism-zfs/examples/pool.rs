@@ -80,6 +80,32 @@ fn main() {
                 println!("{:?} {:>14} {:o} mtime {} {}", e.kind, st.size, st.mode, st.mtime.0, e.name);
             }
         }
+        // An object as it is on disk: `dnode <dataset> <path or #number>`.
+        "dnode" => {
+            let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
+            let object = match arg(4).strip_prefix('#') {
+                Some(n) => n.parse().expect("a number"),
+                None if arg(4).starts_with('@') => 0,
+                None => fs.lookup(disks, arg(4)).expect("the path"),
+            };
+            // "@0", "@1", "@2": the accounting objects (per user, group, project).
+            let d = match arg(4).strip_prefix('@') {
+                Some(which) => fs.accounting(which.parse().expect("0 to 2")).expect("the object set").expect("an accounting object"),
+                None => fs.dnode(disks, object).expect("the object"),
+            };
+            println!("object {object}: type {} bonus type {} block {} max block {} used {} flags {:#x} spill {}", d.object_type, d.bonus_type, d.block_size, d.max_block, d.used, d.flags(), d.has_spill());
+            println!("bonus ({}): {}", d.bonus.len(), d.bonus.iter().map(|b| format!("{b:02x}")).collect::<String>());
+            let mut registry = fs.registry.clone();
+            registry.sort_by_key(|r| r.1);
+            println!("registry: {registry:?}
+layouts: {:?}", fs.layouts);
+            if let Ok(entries) = prism_zfs::zap::entries(disks, &d) {
+                for e in entries.iter().take(12) {
+                    println!("  {:?} = {:x?} (cd {})", e.name, e.values, e.cd);
+                }
+                println!("  {} entries", entries.len());
+            }
+        }
         "stat" => {
             let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
             let object = fs.lookup(disks, arg(4)).expect("the path");

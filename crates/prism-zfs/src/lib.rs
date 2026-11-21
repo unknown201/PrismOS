@@ -29,6 +29,7 @@ pub mod spacemap;
 pub mod txg;
 pub mod zap;
 pub mod zil;
+pub mod zpl;
 
 use alloc::string::String;
 

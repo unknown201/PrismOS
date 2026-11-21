@@ -52,6 +52,9 @@ pub(crate) struct Sync<'a> {
     pub compress_data: bool,
     /// Store everything as it is (late passes of a commit, so sizes stop changing).
     pub raw: bool,
+    /// Blocks born in this transaction group or earlier are held by a snapshot of the
+    /// dataset at hand: they cannot be freed here (0: nothing is held).
+    pub held_until: u64,
     pub usage: Usage,
 }
 
@@ -61,6 +64,9 @@ impl Sync<'_> {
         let Kind::Stored(dvas) = &bp.kind else { return Ok(()) };
         if bp.dedup {
             return Err(Error::Unsupported("freeing a deduplicated block".into()));
+        }
+        if bp.birth <= self.held_until {
+            return Err(Error::Unsupported("freeing a block that a snapshot holds (deadlists are not built)".into()));
         }
         for dva in dvas {
             self.alloc.free(self.pool, &mut *self.disks, dva, bp.birth == self.txg)?;
@@ -194,6 +200,18 @@ impl Object {
         }
     }
 
+    /// Change the size of the object's one data block (only an object of one block can).
+    pub fn set_block_size(&mut self, disks: &mut dyn Disks, size: usize) -> Result<()> {
+        if self.dnode.max_block != 0 || self.dnode.levels != 1 || size % 512 != 0 {
+            return Err(Error::Corrupt("only a one-block object changes its block size"));
+        }
+        let block = self.load(disks, 0, 0)?;
+        block.data.resize(size, 0);
+        block.dirty = true;
+        self.dnode.block_size = size;
+        Ok(())
+    }
+
     /// `len` bytes of the object's contents from `offset`, as changed so far.
     pub fn read(&mut self, disks: &mut dyn Disks, offset: u64, len: usize) -> Result<Vec<u8>> {
         let size = self.dnode.block_size as u64;
@@ -294,11 +312,24 @@ pub(crate) struct Set {
     pub root: BlkPtr,
     meta: Object,
     objects: BTreeMap<u64, Object>,
+    /// A dataset's accounting objects (space and objects per user, group, project):
+    /// their dnodes are in the object-set block itself, after the first kilobyte.
+    specials: [Option<Object>; 3],
 }
 
 impl Set {
     pub fn open(os: &ObjSet) -> Set {
-        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new() }
+        let special = |i: usize| os.phys.get(1024 + i * DNODE_BYTES..1536 + i * DNODE_BYTES).and_then(|raw| Dnode::parse(raw).ok().flatten()).map(Object::open);
+        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new(), specials: [special(0), special(1), special(2)] }
+    }
+
+    pub fn special(&mut self, which: usize) -> Option<&mut Object> {
+        self.specials.get_mut(which).and_then(|s| s.as_mut())
+    }
+
+    /// Write the changed data of every object (their dnodes then say what they use).
+    pub fn sync_objects(&mut self, ctx: &mut Sync) -> Result<()> {
+        self.objects.values_mut().try_for_each(|o| o.sync(ctx))
     }
 
     /// Make the next sync write the object-set block even if nothing in it changed.
@@ -336,6 +367,17 @@ impl Set {
         for (id, object) in self.objects.iter_mut() {
             object.sync(ctx)?;
             self.meta.write(&mut *ctx.disks, id * DNODE_BYTES as u64, &object.dnode.encode()?)?;
+        }
+        for (i, special) in self.specials.iter_mut().enumerate() {
+            if let Some(object) = special {
+                object.sync(ctx)?;
+                let raw = object.dnode.encode()?;
+                let at = 1024 + i * DNODE_BYTES;
+                if self.phys[at..at + DNODE_BYTES] != raw {
+                    self.phys[at..at + DNODE_BYTES].copy_from_slice(&raw);
+                    self.phys_dirty = true;
+                }
+            }
         }
         self.meta.sync(ctx)?;
         let meta = self.meta.dnode.encode()?;
@@ -379,20 +421,20 @@ pub struct Writer {
     pub pool: Pool,
     /// The transaction group being collected (the pool's last one plus one).
     pub txg: u64,
-    alloc: Allocator,
-    mos: Set,
+    pub(crate) alloc: Allocator,
+    pub(crate) mos: Set,
     usage: Usage,
-    lz4: bool,
+    pub(crate) lz4: bool,
+    pub(crate) filesystems: Vec<crate::zpl::OpenFs>,
     two_word_entries: bool,
     /// The pool's table of log space maps, when it uses them.
     log_zap: Option<u64>,
     /// The table of features needed to write the pool, with their reference counts.
     features_for_write: u64,
-    /// The `$MOS` and root dataset directories (space of the meta object set is charged
-    /// to the first and, as a child's, to the second), and their bonus areas as of the
-    /// last commit.
-    mos_dir: (u64, Vec<u8>),
-    root_dir: (u64, Vec<u8>),
+    /// The `$MOS` and root dataset directories: space of the meta object set is charged
+    /// to the first and, as a child's, to the second.
+    mos_dir: u64,
+    root_dir: u64,
 }
 
 /// What a commit has made so far (its passes repeat the space bookkeeping).
@@ -493,8 +535,9 @@ impl Writer {
                 true => Some(entry("com.delphix:log_spacemap_zap").ok_or(Error::Corrupt("log space maps in use, but the pool has no table of them"))?.number()),
                 false => None,
             },
-            mos_dir: (mos_dir, mos_bonus),
-            root_dir: (root, root_bonus),
+            filesystems: Vec::new(),
+            mos_dir,
+            root_dir: root,
             pool,
         })
     }
@@ -653,23 +696,37 @@ impl Writer {
         Ok(())
     }
 
-    /// Charge the meta object set's space to the `$MOS` directory and, as a child's
-    /// space, to the root directory.
-    fn charge_mos(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
-        let usage = self.usage;
-        for ((object, base), breakdown) in [(&self.mos_dir, BREAKDOWN_HEAD), (&self.root_dir, BREAKDOWN_CHILD)] {
-            let mut bonus = base.clone();
+    /// Charge space to the dataset directories: each dataset's to its own directory and,
+    /// as a child's, to every parent; the meta object set's to `$MOS` and, as a child's,
+    /// to the root. Idempotent: computed from the directories as of the last commit.
+    fn charge_dirs(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
+        let mut charges: BTreeMap<u64, [Usage; 2]> = BTreeMap::new();
+        let mut charge = |dir: u64, child: usize, u: Usage| {
+            let c = &mut charges.entry(dir).or_default()[child];
+            *c = Usage { used: c.used + u.used, compressed: c.compressed + u.compressed, uncompressed: c.uncompressed + u.uncompressed };
+        };
+        charge(self.mos_dir, 0, self.usage);
+        charge(self.root_dir, 1, self.usage);
+        for fs in &self.filesystems {
+            for (i, dir) in fs.dirs.iter().enumerate() {
+                charge(*dir, (i > 0) as usize, fs.usage);
+            }
+        }
+        for (dir, [own, child]) in charges {
+            let mut bonus = self.pool.mos_object(&mut *disks, dir)?.bonus;
+            let breakdown = le64(&bonus, DIR_FLAGS) & 1 != 0;
             let mut add = |at: usize, delta: i64| {
                 let v = (le64(&bonus, at) as i64 + delta).max(0) as u64;
                 bonus[at..at + 8].copy_from_slice(&v.to_le_bytes());
             };
-            add(DIR_USED, usage.used);
-            add(DIR_USED + 8, usage.compressed);
-            add(DIR_USED + 16, usage.uncompressed);
-            if le64(base, DIR_FLAGS) & 1 != 0 {
-                add(DIR_BREAKDOWN + breakdown * 8, usage.used);
+            add(DIR_USED, own.used + child.used);
+            add(DIR_USED + 8, own.compressed + child.compressed);
+            add(DIR_USED + 16, own.uncompressed + child.uncompressed);
+            if breakdown {
+                add(DIR_BREAKDOWN + BREAKDOWN_HEAD * 8, own.used);
+                add(DIR_BREAKDOWN + BREAKDOWN_CHILD * 8, child.used);
             }
-            self.mos.object(&mut *disks, *object)?.dnode.bonus = bonus;
+            self.mos.object(&mut *disks, dir)?.dnode.bonus = bonus;
         }
         Ok(())
     }
@@ -679,6 +736,7 @@ impl Writer {
     /// written it is the pool without any of them. `timestamp`: seconds since 1970.
     pub fn commit(&mut self, disks: &mut dyn DisksMut, timestamp: u64) -> Result<()> {
         let mut state = Commit::default();
+        self.sync_filesystems(&mut *disks)?;
         let mut root = self.mos.root.clone();
         for pass in 0.. {
             if pass > 16 {
@@ -686,8 +744,8 @@ impl Writer {
             }
             let before = (self.alloc.generation, self.usage);
             self.log_space(&mut *disks, &mut state)?;
-            self.charge_mos(&mut *disks)?;
-            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, usage: self.usage };
+            self.charge_dirs(&mut *disks)?;
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, held_until: 0, usage: self.usage };
             root = self.mos.sync(&mut ctx)?;
             self.usage = ctx.usage;
             if (self.alloc.generation, self.usage) == before && pass > 0 {
@@ -723,8 +781,7 @@ impl Writer {
         self.alloc.committed(self.txg, &state.maps, log)?;
         self.mos = Set::open(&self.pool.mos);
         self.usage = Usage::default();
-        self.mos_dir.1 = self.pool.mos_object(&mut *disks, self.mos_dir.0)?.bonus;
-        self.root_dir.1 = self.pool.mos_object(&mut *disks, self.root_dir.0)?.bonus;
+        self.reopen_filesystems(&mut *disks)?;
         self.txg += 1;
         Ok(())
     }
