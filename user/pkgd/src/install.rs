@@ -99,8 +99,10 @@ fn install_one(p: &Package) -> Result<String, String> {
     }
     let mut started = Vec::new();
     for svc in p.programs.iter().filter(|x| packages::SERVICES.contains(x)) {
+        // (init says "<name> started from the ..." when it started one; linuxd with
+        // instances as the default starts nothing.)
         let text = start_service(svc)?;
-        if !text.contains("already running") {
+        if text.contains(" started from the ") {
             started.push(*svc);
         }
     }

@@ -55,6 +55,9 @@ def main():
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
             '-qmp', f'tcp:127.0.0.1:{QMP},server=on,wait=off', '-display', 'none', '-no-reboot']
+    # PRISM_LINUX_INSTANCE=0: the host's fallback, one node-wide linuxd (as test_linux_loader).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     log = open(OUT / 'minimal-config-serial.log', 'wb')
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                                creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -273,7 +276,10 @@ def main():
         command('policy allow use service:gpu to user:alice', 'rule added')
         command('net define cams vlan 7', '')
         assert 'cams' in command('net networks')
-        command('pkg install linux', 'linux bundled')
+        installed = command('pkg install linux', 'linux bundled')
+        # With instances (the default) nothing node-wide starts; the fallback's linuxd runs
+        # from boot. Either way nothing says it was started now.
+        assert 'started linuxd' not in installed, installed[-1500:]
         command('user add bob person', 'bob')
         command('store put /t/sys.txt from the console', 'wrote')
         print('console: the same changes succeed', flush=True)
