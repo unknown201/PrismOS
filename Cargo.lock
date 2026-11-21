@@ -1489,6 +1489,7 @@ dependencies = [
  "prism-abi",
  "prism-rt",
  "prism-smb",
+ "prism-zfs",
 ]
 
 [[package]]
