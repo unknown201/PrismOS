@@ -1674,9 +1674,14 @@ fn serve(ep: CapSlot) -> ! {
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (program, args, console_ref, hint, as_badge) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let (program, args, console_ref, hint) = (program.to_string(), args.to_string(), console_ref.to_string(), hint.to_string());
-                // A login service (the shell, webd) runs programs as whoever logged in.
+                // A login service runs programs as whoever logged in: the shell (its own
+                // badge, auth::SHELL) and webd (the machine's, 0). Never as the system, and
+                // never for a program that was itself started at the console (it has the
+                // console's ordinary badge): that one runs as its caller.
+                let login_service = caller == auth::SHELL || caller == 0;
                 let badge = match as_badge.parse::<u64>() {
-                    Ok(b) if auth::is_machine(caller) => b,
+                    Ok(b) if login_service && b != 0 => b,
+                    _ if caller == auth::SHELL => auth::badge(auth::P_CONSOLE, 0),
                     _ => caller,
                 };
                 let console = msg.caps().first().copied();

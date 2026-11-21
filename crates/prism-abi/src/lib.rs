@@ -1793,6 +1793,11 @@ pub mod auth {
     /// only the bare capability carries (init, procd and linuxd hold those) and which those
     /// services reserve for their trusted callers.
     pub const SYSTEM_PROGRAM: u64 = badge(P_SYSTEM, 1);
+    /// The badge of the shell's procd capability (init): the console, as the one login
+    /// service at the console. procd runs a program as someone else (RUN's `as_badge`) only
+    /// for this badge and for webd (the machine's own, badge 0); the programs typed there
+    /// get the console's ordinary badge, so they cannot do the same.
+    pub const SHELL: u64 = badge(P_CONSOLE, u32::MAX);
     /// The badge a program's capability for such a service carries: its own, or
     /// SYSTEM_PROGRAM for the system principal's (never 0).
     pub const fn program_badge(badge: u64) -> u64 {
