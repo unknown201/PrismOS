@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::dmu::{self, Dnode};
 use crate::pool::Fs;
-use crate::txg::{Object, Set, Sync, Usage, Writer};
+use crate::txg::{Object, Set, Sync, Usage, Writer, zap_add, zap_get, zap_remove};
 use crate::{Disks, DisksMut, Error, Result, le64, zap};
 
 const SA_MAGIC: u32 = 0x2F_505A;
@@ -172,14 +172,7 @@ impl OpenFs {
         if folder.dnode.object_type != dmu::OT_DIRECTORY {
             return Err(Error::Io("not a folder".into()));
         }
-        let size = folder.dnode.block_size;
-        let first = folder.read(disks, 0, size)?;
-        if zap::is_micro(&first) {
-            return Ok(zap::micro_get(&first, name));
-        }
-        let max = folder.dnode.max_block;
-        let entries = zap::entries_from(max, &mut |id| folder.read(disks, id * size as u64, size))?;
-        Ok(entries.into_iter().find(|e| e.name == name).map(|e| e.number()))
+        zap_get(folder, disks, name)
     }
 
     /// Add `name` = `value` to folder `dir`, and bring the folder's size and times along.
@@ -191,26 +184,7 @@ impl OpenFs {
             return Err(Error::Io(format!("{name:?} exists already")));
         }
         let folder = self.object(disks, dir)?;
-        let size = folder.dnode.block_size;
-        let mut block = folder.read(disks, 0, size)?;
-        if !zap::is_micro(&block) {
-            return Err(Error::Unsupported("adding to a large folder (fat ZAP insert is not built)".into()));
-        }
-        if name.len() > zap::MICRO_NAME_MAX {
-            return Err(Error::Unsupported("a name over 49 bytes in a small folder (conversion to a fat ZAP is not built)".into()));
-        }
-        if !zap::micro_add(&mut block, name, value)? {
-            // Full: a micro ZAP's one block doubles, up to 128K.
-            if size * 2 > RECORD_MAX {
-                return Err(Error::Unsupported("a folder outgrowing its micro ZAP (conversion to a fat ZAP is not built)".into()));
-            }
-            folder.set_block_size(disks, size * 2)?;
-            block.resize(size * 2, 0);
-            if !zap::micro_add(&mut block, name, value)? {
-                return Err(Error::Corrupt("zap: no room after growing"));
-            }
-        }
-        folder.write(disks, 0, &block)?;
+        zap_add(folder, disks, name, value)?;
         let mut bonus = folder.dnode.bonus.clone();
         let entries = self.get(&bonus, "ZPL_SIZE")?;
         self.set_words(&mut bonus, "ZPL_SIZE", &[entries + 1])?;
@@ -229,13 +203,9 @@ impl OpenFs {
     fn unlink(&mut self, disks: &mut dyn Disks, dir: u64, name: &str, now: Time) -> Result<u64> {
         let value = self.entry(disks, dir, name)?.ok_or(Error::Io(format!("no {name:?}")))?;
         let folder = self.object(disks, dir)?;
-        let size = folder.dnode.block_size;
-        let mut block = folder.read(disks, 0, size)?;
-        if !zap::is_micro(&block) {
-            return Err(Error::Unsupported("removing from a large folder (fat ZAP remove is not built)".into()));
+        if !zap_remove(folder, disks, name)? {
+            return Err(Error::Corrupt("zap: an entry found and then not found"));
         }
-        zap::micro_remove(&mut block, name);
-        folder.write(disks, 0, &block)?;
         let mut bonus = folder.dnode.bonus.clone();
         let entries = self.get(&bonus, "ZPL_SIZE")?;
         self.set_words(&mut bonus, "ZPL_SIZE", &[entries.saturating_sub(1)])?;

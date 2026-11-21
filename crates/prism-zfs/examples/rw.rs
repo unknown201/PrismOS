@@ -11,6 +11,7 @@
 //!   mkdir <dataset> <folder> <name>
 //!   rm <dataset> <folder> <name>            remove a file
 //!   rmdir <dataset> <folder> <name>         remove an empty folder
+//!   many <dataset> <folder> <prefix> <n>    n small files named <prefix>0, <prefix>1, ...
 //!   commit                                  end the transaction group here
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -98,6 +99,16 @@ fn main() {
                     "mkdir" => drop(writer.mkdir(&mut disks, fs, folder, arg(3), 0o755, 0, 0, when).expect("mkdir")),
                     "rm" => writer.remove_file(&mut disks, fs, folder, arg(3), when).expect("rm"),
                     _ => writer.rmdir(&mut disks, fs, folder, arg(3), when).expect("rmdir"),
+                }
+            }
+            // `many <dataset> <folder> <prefix> <count>`: that many small files.
+            "many" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let folder = writer.lookup(&mut disks, fs, arg(2)).expect("the folder");
+                for i in 0..arg(4).parse::<u64>().expect("a count") {
+                    let file = writer.create_file(&mut disks, fs, folder, &format!("{}{i}", arg(3)), 0o644, 0, 0, when).expect("create");
+                    writer.write_file(&mut disks, fs, file, 0, format!("file {i}
+").as_bytes(), when).expect("write");
                 }
             }
             other => panic!("unknown command {other:?}"),

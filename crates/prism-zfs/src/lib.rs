@@ -20,6 +20,7 @@ extern crate alloc;
 pub mod allocator;
 pub mod blkptr;
 pub mod dmu;
+pub mod fatzap;
 pub mod fletcher;
 pub mod label;
 pub mod lz4;

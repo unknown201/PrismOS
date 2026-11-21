@@ -17,7 +17,7 @@ use crate::label::{self, Uberblock};
 use crate::pool::Pool;
 use crate::spacemap::{self, Batch, Header};
 use crate::space::LogMap;
-use crate::{DATA_START, Disks, DisksMut, Error, Result, fletcher, le64, lz4, zap};
+use crate::{DATA_START, Disks, DisksMut, Error, Result, fatzap, fletcher, le64, lz4, zap};
 
 /// Space charged for blocks born, less blocks freed: bytes on disk (every copy), stored
 /// bytes and logical bytes (one copy each).
@@ -410,12 +410,14 @@ pub(crate) struct Set {
     specials: [Option<Object>; 3],
     /// Objects to free at the next sync.
     deleted: Vec<u64>,
+    /// Where the search for a free object number goes on.
+    next_free: u64,
 }
 
 impl Set {
     pub fn open(os: &ObjSet) -> Set {
         let special = |i: usize| os.phys.get(1024 + i * DNODE_BYTES..1536 + i * DNODE_BYTES).and_then(|raw| Dnode::parse(raw).ok().flatten()).map(Object::open);
-        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new(), specials: [special(0), special(1), special(2)], deleted: Vec::new() }
+        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new(), specials: [special(0), special(1), special(2)], deleted: Vec::new(), next_free: 1 }
     }
 
     pub fn special(&mut self, which: usize) -> Option<&mut Object> {
@@ -457,19 +459,21 @@ impl Set {
         Ok(self.objects.get_mut(&id).unwrap())
     }
 
-    /// Give `dnode` the lowest free object number.
+    /// Give `dnode` a free object number: the lowest at or after the last one given
+    /// (numbers freed below it are found again when the set is next opened).
     pub fn create(&mut self, disks: &mut dyn Disks, dnode: Dnode) -> Result<u64> {
-        let end = (self.meta.dnode.max_block + 2) * (self.meta.dnode.block_size / DNODE_BYTES) as u64;
-        for id in 1..end {
+        for id in self.next_free.max(1)..1 << 47 {
             if self.objects.contains_key(&id) {
                 continue;
             }
+            // Beyond the last dnode block everything reads as zeros: free.
             if self.meta.read(disks, id * DNODE_BYTES as u64, 1)?[0] == 0 {
                 self.objects.insert(id, Object::open(dnode));
+                self.next_free = id + 1;
                 return Ok(id);
             }
         }
-        Err(Error::Corrupt("object set: no free object number where one must be"))
+        Err(Error::Corrupt("object set: no free object number"))
     }
 
     /// Write everything changed and return the pointer to the new object-set block (the
@@ -559,17 +563,71 @@ struct Commit {
     log_entries: Vec<spacemap::Entry>,
 }
 
-/// Add `name` = `value` to a table object.
+/// An object's blocks, as a fat ZAP's code wants them.
+pub(crate) struct ObjectBlocks<'a> {
+    pub object: &'a mut Object,
+    pub disks: &'a mut dyn Disks,
+}
+
+impl fatzap::Blocks for ObjectBlocks<'_> {
+    fn get(&mut self, id: u64) -> Result<Vec<u8>> {
+        let size = self.object.dnode.block_size;
+        self.object.read(self.disks, id * size as u64, size)
+    }
+    fn put(&mut self, id: u64, data: &[u8]) -> Result<()> {
+        let size = self.object.dnode.block_size;
+        if data.len() != size {
+            return Err(Error::Corrupt("zap: a block of the wrong size"));
+        }
+        self.object.write(self.disks, id * size as u64, data)
+    }
+}
+
+/// The number `name` has in a table object (a folder, or any table of numbers).
+pub(crate) fn zap_get(object: &mut Object, disks: &mut dyn Disks, name: &str) -> Result<Option<u64>> {
+    let size = object.dnode.block_size;
+    let first = object.read(disks, 0, size)?;
+    if zap::is_micro(&first) {
+        return Ok(zap::micro_get(&first, name));
+    }
+    fatzap::lookup(&mut ObjectBlocks { object, disks }, name)
+}
+
+/// Add `name` = `value` to a table object. A micro ZAP holds names up to 49 bytes in
+/// one block that grows by 512 bytes up to 128K; beyond either it becomes a fat ZAP
+/// (16K blocks), as OpenZFS makes it.
 pub(crate) fn zap_add(object: &mut Object, disks: &mut dyn Disks, name: &str, value: u64) -> Result<()> {
     let size = object.dnode.block_size;
     let mut block = object.read(disks, 0, size)?;
-    if !zap::is_micro(&block) {
-        return Err(Error::Unsupported("adding to a fat ZAP".into()));
+    if zap::is_micro(&block) && name.len() <= zap::MICRO_NAME_MAX {
+        if !zap::micro_add(&mut block, name, value)? && size + 512 <= 1 << 17 {
+            object.set_block_size(disks, size + 512)?;
+            block.resize(size + 512, 0);
+            if !zap::micro_add(&mut block, name, value)? {
+                return Err(Error::Corrupt("zap: no room after growing"));
+            }
+        }
+        if zap::micro_get(&block, name).is_some() {
+            return object.write(disks, 0, &block);
+        }
     }
-    if !zap::micro_add(&mut block, name, value)? {
-        return Err(Error::Unsupported("growing a micro ZAP".into()));
+    if zap::is_micro(&block) {
+        object.set_block_size(disks, fatzap::DEFAULT_BLOCK)?;
+        fatzap::upgrade(&block, fatzap::DEFAULT_BLOCK, &mut ObjectBlocks { object: &mut *object, disks: &mut *disks })?;
     }
-    object.write(disks, 0, &block)
+    fatzap::add(&mut ObjectBlocks { object, disks }, name, value)
+}
+
+/// Remove `name` from a table object; false if it has no such entry.
+pub(crate) fn zap_remove(object: &mut Object, disks: &mut dyn Disks, name: &str) -> Result<bool> {
+    let size = object.dnode.block_size;
+    let mut block = object.read(disks, 0, size)?;
+    if zap::is_micro(&block) {
+        let found = zap::micro_remove(&mut block, name);
+        object.write(disks, 0, &block)?;
+        return Ok(found);
+    }
+    fatzap::remove(&mut ObjectBlocks { object, disks }, name)
 }
 
 /// Add `delta` to the number `name` has in a table object.
