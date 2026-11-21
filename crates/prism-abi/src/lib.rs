@@ -986,6 +986,15 @@ pub mod blk {
     /// is the barrier). Reply 0 when all are done; blkd drops its copy of the cap.
     pub const WRITE_VEC: u64 = 10;
     pub const MAX_VEC: usize = 59;
+    /// A disk that is not PrismOS's (another system's, or data in a format of its own):
+    /// data[0] = its index, from 0. Reply label 0: data[0] = its sectors, data[1] = how
+    /// many such disks there are, bytes from data[2] = its model; label 1: no such disk.
+    /// Needs `PART_FOREIGN`.
+    pub const FOREIGN_INFO: u64 = 11;
+    /// Read such a disk: data[0] = index, data[1] = lba, data[2] = sectors (at most
+    /// MAX_FRAME_SECTORS), data[3] = byte offset into the frame, cap[0] = a Frame to fill.
+    /// Reply 0 ok. There is no request that writes one. Needs `PART_FOREIGN`.
+    pub const FOREIGN_READ_FRAME: u64 = 12;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
@@ -997,6 +1006,8 @@ pub mod blk {
     pub const PART_DATA: u64 = 2;
     /// The whole disk, LBAs from its start (unbadged capabilities only: init's installer).
     pub const PART_DISK: u64 = 3;
+    /// Not a partition: the right to read the machine's foreign disks (`FOREIGN_*`).
+    pub const PART_FOREIGN: u64 = 7;
     /// Badge bit marking a partition-restricted capability; bit `p` allows partition `p`.
     pub const BADGE_PARTS: u64 = 1 << 63;
 
