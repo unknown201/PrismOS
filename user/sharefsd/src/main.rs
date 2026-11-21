@@ -76,6 +76,13 @@ const EBADF: u64 = 9;
 const ETIMEDOUT: u64 = 110;
 const ECONNRESET: u64 = 104;
 const EHOSTUNREACH: u64 = 113;
+const ENXIO: u64 = 6;
+const EREMOTEIO: u64 = 121;
+/// The server will not open this name as a file: a socket, a device or a symbolic link it
+/// presents as a reparse point (Samba answers IO_REPARSE_TAG_NOT_HANDLED, or
+/// STOPPED_ON_SYMLINK).
+const STATUS_IO_REPARSE_TAG_NOT_HANDLED: u32 = 0xC000_0279;
+const STATUS_STOPPED_ON_SYMLINK: u32 = 0x8000_002D;
 
 type R<T> = core::result::Result<T, u64>;
 
@@ -382,7 +389,12 @@ fn errno_of(e: Smb) -> u64 {
             status::SHARING_VIOLATION => EBUSY,
             status::INVALID_PARAMETER => EINVAL,
             status::USER_SESSION_DELETED | status::NETWORK_NAME_DELETED => ECONNRESET,
-            _ => EIO,
+            STATUS_IO_REPARSE_TAG_NOT_HANDLED | STATUS_STOPPED_ON_SYMLINK => ENXIO,
+            // The server answered: the connection is fine, this request was refused. Not
+            // EIO, which `fatal` takes for a broken transport (a socket file in a folder
+            // being copied ended the connection, and every file after it failed: VM 137's
+            // copy of the skydrive share, 2026-11-21).
+            _ => EREMOTEIO,
         },
         Smb::TooLarge => EINVAL,
         _ => EIO,
