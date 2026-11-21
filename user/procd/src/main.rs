@@ -730,6 +730,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             cap_slots: 0,
             // The system's and the console's own programs (`top`, `gpu`, commands).
             diagnostics: auth::is_machine(badge),
+            spawn: auth::is_machine(badge),
         },
     ).map(LinuxSpawn::Native)
     };
@@ -995,6 +996,8 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         cap_slots: prism_abi::CAP_SLOTS_MAX,
         // An instance is only as trusted as its program.
         diagnostics: auth::is_machine(badge),
+        // It makes its program's process and their forks.
+        spawn: true,
     });
     for c in made {
         let _ = cap::delete(c);

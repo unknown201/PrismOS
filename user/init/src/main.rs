@@ -931,7 +931,9 @@ fn spawn(elf_bytes: &[u8], name: &str, args: &str, fb: &FramebufferInfo, grants:
     // child never gets more than its creator). Every other service: the default.
     let cap_slots = if name == "linuxd" || name == "procd" { prism_abi::CAP_SLOTS_MAX } else { 0 };
     // init's services are the system's: they may read the kernel's diagnostics and log.
-    let process = thread::process_create_with_slots(ProcFlags::DIAGNOSTICS, cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
+    // procd and the node-wide linuxd create processes (programs; Linux programs' forks).
+    let flags = if name == "linuxd" || name == "procd" { ProcFlags::DIAGNOSTICS | ProcFlags::SPAWN } else { ProcFlags::DIAGNOSTICS };
+    let process = thread::process_create_with_slots(flags, cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, name);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

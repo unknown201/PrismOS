@@ -154,7 +154,7 @@ pub fn init_ap() {
 }
 
 fn make_idle() {
-    let kstack = KernelStack::new().expect("idle stack");
+    let kstack = KernelStack::new(None).expect("idle stack");
     let frame_ptr = kstack.frame_slot();
     let rsp = (kstack.top() - 64u64).as_u64() & !0xF;
     // SAFETY: writing the initial frame into the idle thread's own stack.

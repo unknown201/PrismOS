@@ -239,7 +239,7 @@ pub fn start_aps(rsdp: Option<PhysAddr>) -> u32 {
     let mut online = 1;
     for (i, &apic_id) in others.iter().enumerate() {
         let cpu = i + 1;
-        let stack = crate::obj::KernelStack::new().expect("AP boot stack");
+        let stack = crate::obj::KernelStack::new(None).expect("AP boot stack");
         let top = stack.top().as_u64() & !0xF;
         core::mem::forget(stack); // the AP's boot stack, for good
         put64(&raw const ap_tramp_stack, top - 8);

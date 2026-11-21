@@ -424,6 +424,11 @@ bitflags! {
         /// a creator that has it: the kernel gives it to init, init to its services,
         /// procd to the programs of the system and the console.
         const DIAGNOSTICS = 1 << 1;
+        /// May create processes (`ProcCreate`): each has kernel tables and threads of its
+        /// own. Passed on like DIAGNOSTICS: the kernel gives it to init, init to procd and
+        /// the node-wide linuxd, procd to linuxd instances (a Linux program's fork is a
+        /// process its instance makes) and to the console's and the system's programs.
+        const SPAWN = 1 << 2;
     }
 }
 

@@ -132,10 +132,12 @@ fn prune_after(target: &Arc<Process>, gone: &[crate::mm::addrspace::Mapping]) {
     if x86_64::registers::control::Cr3::read().0.start_address().as_u64() == l4 {
         x86_64::instructions::tlb::flush_all();
     }
+    let freed = detached.len();
     for table in detached {
         crate::mm::frame::free_frames(table, 1);
         crate::mm::frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
+    target.space.lock().tables_freed(freed);
 }
 
 /// Run `f` on the caller's buffer `[ptr, ptr + len)` in its own (active) address space.
@@ -570,7 +572,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         // ------------------------------------------------------------------ processes
         Syscall::ProcCreate => {
             let flags = ProcFlags::from_bits_truncate(a);
-            // DIAGNOSTICS is passed on, never made: only a creator that has it gives it.
+            // Creating a process needs SPAWN (audit 2026-11-21, K6/D4): each costs kernel
+            // tables and threads.
+            if !proc_.flags.contains(ProcFlags::SPAWN) {
+                return Err(Error::NoRights);
+            }
+            // DIAGNOSTICS and SPAWN are passed on, never made: only a creator that has one
+            // gives it.
             if flags.contains(ProcFlags::DIAGNOSTICS) && !proc_.flags.contains(ProcFlags::DIAGNOSTICS) {
                 return Err(Error::NoRights);
             }
@@ -584,7 +592,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 _ => return Err(Error::InvalidArgument),
             };
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());
-            let p = Process::with_cap_slots(&name, flags, cap_slots).ok_or(Error::OutOfMemory)?;
+            // Its kernel memory is the creator's to pay (its MEMORY_POOL).
+            let pool = proc_.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(p, _)| p);
+            let p = Process::with_cap_slots(&name, flags, cap_slots, pool).ok_or(Error::OutOfMemory)?;
             if flags.contains(ProcFlags::FOREIGN_ABI) {
                 let mut created = proc_.created.lock();
                 created.retain(|w| w.strong_count() > 0);
@@ -844,7 +854,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
 
         // ------------------------------------------------------------------ IPC
         Syscall::EpCreate => {
-            let ep = Endpoint::new();
+            // Charged to the caller's kernel budget (D4): a program cannot make the kernel
+            // keep more of them than its budget pays for.
+            let ep = match &proc_.kernel_pool {
+                Some(pool) => Endpoint::charged(pool).ok_or(Error::OutOfMemory)?,
+                None => Endpoint::new(),
+            };
             let slot = proc_
                 .caps
                 .lock()
@@ -883,7 +898,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             Ok(ipc::recv(cur, &ep))
         }
         Syscall::NtfCreate => {
-            let ntf = Notification::new();
+            let ntf = match &proc_.kernel_pool {
+                Some(pool) => Notification::charged(pool).ok_or(Error::OutOfMemory)?,
+                None => Notification::new(),
+            };
             let slot = proc_
                 .caps
                 .lock()
@@ -1061,7 +1079,8 @@ pub fn create_thread(
             (*block).thread_index = index;
         }
     }
-    let kstack = KernelStack::new().ok_or(Error::OutOfMemory)?;
+    // Its kernel stack is its process's budget's (D4).
+    let kstack = KernelStack::new(process.kernel_pool.as_ref()).ok_or(Error::OutOfMemory)?;
     let frame_ptr = kstack.frame_slot();
     // SAFETY: writing the initial frame into the new thread's own kernel stack.
     unsafe { frame_ptr.write(TrapFrame::new_user(entry, stack_top, arg, ipc_vaddr)) };
