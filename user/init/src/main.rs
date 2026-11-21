@@ -43,6 +43,9 @@ static LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 static HOST_INSTALL: Mutex<Option<(CapSlot, Vec<u8>)>> = Mutex::new(None);
 /// sharefsd's endpoint: the host's share credentials go to it whenever it starts.
 static SHARE: Mutex<CapSlot> = Mutex::new(0);
+/// The host's fallback (`opt/prism/linux-instance` = 0): one node-wide linuxd. Otherwise
+/// every Linux program has a linuxd instance of its own and there is none to start.
+static LINUX_FALLBACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The services init wires but starts only when their package is installed (minimal-base
 /// proposal 2.1): in the store (`program:<name>`) or bundled in the ramdisk. Their endpoints
@@ -367,6 +370,7 @@ fn main(_arg: u64) {
     // otherwise every Linux program has a linuxd instance of its own, started by procd
     // (ADR-018; design note 2026-11-21-linuxd-instances-default).
     let linux_fallback = fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
+    LINUX_FALLBACK.store(linux_fallback, core::sync::atomic::Ordering::Relaxed);
     if linux_fallback {
     start_optional(&archive, "linuxd", "", &[
         pool.clone(),
@@ -467,6 +471,16 @@ fn start_optional(archive: &prism_tar::Archive, name: &str, args: &str, grants: 
 fn start_pending(name: &str) -> Result<String, String> {
     if !OPTIONAL.contains(&name) {
         return Err(alloc::format!("{name}: not an optional service (those are {})", OPTIONAL.join(", ")));
+    }
+    if name == "linuxd" && !LINUX_FALLBACK.load(core::sync::atomic::Ordering::Relaxed) {
+        // Nothing node-wide runs Linux programs: procd starts a linuxd instance for each
+        // from the installed binary (ADR-018). Installed is all it takes.
+        let ramdisk = SUP.lock().as_ref().unwrap().ramdisk;
+        return if service_bytes(&prism_tar::Archive::new(ramdisk), name).is_some() {
+            Ok(String::from("linuxd: every Linux program starts in a linuxd instance of its own; nothing node-wide to start"))
+        } else {
+            Err(String::from("linuxd: not installed (pkg install it first)"))
+        };
     }
     let (args, grants, ramdisk) = {
         let g = SUP.lock();
