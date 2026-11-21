@@ -328,6 +328,9 @@ def main():
                 # Capability slots: an ordinary process's far destination slot is refused,
                 # its table ends at the default (CAP_SLOTS_DEFAULT).
                 ('run hello --capslots', b'capslots: OK'),
+                # A supervisor's registers: non-canonical or kernel-half rip, rsp and FS base
+                # end the thread (the kernel used to panic); good ones resume it.
+                ('run hello --foreign-regs', b'foreign-regs: OK'),
                 # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
                 # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
                 ('run hello --frame-sub', b'frame-sub: OK'),
