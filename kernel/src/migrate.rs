@@ -275,6 +275,15 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
     if p.caps.lock().len() != 0 {
         return Err(Error::Busy);
     }
+    // Everything the blob makes the kernel allocate is the importer's: its pool pays (a
+    // blob describes up to 4096 mappings of 2^16 pages each, and frame capabilities of as
+    // many again; from the global allocator that was terabytes nobody was charged for), and
+    // a pool capability in the blob is the importer's own, with at most its rights.
+    let (importer_pool, importer_pool_rights) = {
+        let caps = importer.caps.lock();
+        let (pool, cap) = caps.pool(prism_abi::slots::MEMORY_POOL, Rights::empty())?;
+        (pool, cap.rights)
+    };
 
     // Mappings.
     let mut new_frames: Vec<(u64, Arc<FrameObj>)> = Vec::new();
@@ -285,7 +294,7 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
         if count == 0 || count > 1 << 16 || is_private_range(vaddr) {
             return Err(Error::InvalidArgument);
         }
-        let frame = FrameObj::alloc(count, 1).ok_or(Error::OutOfMemory)?;
+        let frame = importer_pool.alloc(count, 1).ok_or(Error::OutOfMemory)?;
         {
             let data = frame.as_slice_mut();
             for page in 0..count {
@@ -335,7 +344,7 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
         // The thread keeps its index: not one a gone thread left (`create_thread` takes
         // those first).
         p.free_thread_indices.lock().clear();
-        let ipc = FrameObj::alloc(1, 1).ok_or(Error::OutOfMemory)?;
+        let ipc = importer_pool.alloc(1, 1).ok_or(Error::OutOfMemory)?;
         let t = crate::syscall::create_thread(p, frame.rip, frame.rsp, 0, ipc)?;
         {
             let mut s = t.sched.borrow();
@@ -360,7 +369,6 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
     p.next_thread_index.store(next_index as u32, core::sync::atomic::Ordering::Relaxed);
 
     // Bind capabilities.
-    let importer_pool = importer.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(pool, _)| pool);
     let mut caps = p.caps.lock();
     *caps = crate::cap::CapTable::with_limit(cap_limit);
     caps.reserve(cap_extent)?;
@@ -369,22 +377,22 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
         if slot < 64 && reserved & (1 << slot) != 0 {
             continue;
         }
-        let rights = Rights::from_bits_truncate(rights as u32);
+        let mut rights = Rights::from_bits_truncate(rights as u32);
         let object = match ObjectKind::from_u32(kind as u32) {
             ObjectKind::Process => Object::Process(p.clone()),
             ObjectKind::Thread => match created.iter().find(|t| t.index as u64 == aux) {
                 Some(t) => Object::Thread(t.clone()),
                 None => continue,
             },
-            ObjectKind::MemoryPool => match &importer_pool {
-                Some(pool) => Object::MemoryPool(pool.clone()),
-                None => continue,
-            },
+            ObjectKind::MemoryPool => {
+                rights &= importer_pool_rights;
+                Object::MemoryPool(importer_pool.clone())
+            }
             ObjectKind::Frame => match new_frames.iter().find(|(v, _)| *v == aux) {
                 Some((_, f)) => Object::Frame(f.clone()),
                 None => {
                     let count = (aux2 as usize).clamp(1, 1 << 16);
-                    Object::Frame(FrameObj::alloc(count, 1).ok_or(Error::OutOfMemory)?)
+                    Object::Frame(importer_pool.alloc(count, 1).ok_or(Error::OutOfMemory)?)
                 }
             },
             // An endpoint it serves comes back empty (its clients find it again); one it only

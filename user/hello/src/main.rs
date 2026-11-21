@@ -93,6 +93,20 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--export-import") {
+        say(&match export_import_test() {
+            Ok(s) => alloc::format!("\r\nexport-import: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nexport-import: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--usercopy-race") {
+        say(&match usercopy_race_test() {
+            Ok(s) => alloc::format!("\r\nusercopy-race: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nusercopy-race: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
             Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
@@ -511,6 +525,102 @@ fn ramdisk_view_test() -> Result<String, String> {
 // explicit destination slot may lie at most `CAP_SLOT_REACH` past the ones in use (further:
 // InvalidArgument), in its own table or another process's: the kernel's table never grows
 // to a far slot at once. A child it creates never gets more slots than it has itself.
+
+// `--export-import` (tools/test_linux_loader.py --python): ProcExport into this program's
+// buffer and ProcImport from it, as a move does: a process with a page of known data is
+// exported, imported into a fresh process, and that one exported again: the same blob size
+// and the same page. The import's frames are paid by the importer's pool (K3): its
+// remaining pages drop by at least the 64 the blob brings.
+fn export_import_test() -> Result<String, String> {
+    const AT: u64 = 0x1000_0000;
+    let src = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    const PAGES: u64 = 64;
+    let (frame, va) = mem::alloc_mapped(PAGES).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..PAGES * 4096 {
+        // SAFETY: PAGES pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, (i * 7 % 251) as u8) };
+    }
+    let _ = mem::unmap_from(0, va, PAGES);
+    mem::map_into(src, frame, AT, Rights::RW, 0, PAGES).map_err(|e| alloc::format!("map: {e:?}"))?;
+    let size = thread::process_export_size(src).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
+    let mut blob = alloc::vec![0u8; size];
+    thread::process_export(src, &mut blob).map_err(|e| alloc::format!("export: {e:?}"))?;
+    let dst = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let before = mem::pool_remaining().unwrap_or(0);
+    thread::process_import(dst, &blob, 0).map_err(|e| alloc::format!("import: {e:?}"))?;
+    let charged = before.saturating_sub(mem::pool_remaining().unwrap_or(0));
+    let again = thread::process_export_size(dst).map_err(|e| alloc::format!("export again: {e:?}"))? as usize;
+    let mut blob2 = alloc::vec![0u8; again];
+    thread::process_export(dst, &mut blob2).map_err(|e| alloc::format!("export again: {e:?}"))?;
+    let _ = thread::process_destroy(src);
+    let _ = thread::process_destroy(dst);
+    // The page data is in both blobs: find the first page's bytes in the second.
+    let page: alloc::vec::Vec<u8> = (0..4096u64).map(|i| (i * 7 % 251) as u8).collect();
+    let found = blob2.windows(page.len()).any(|w| w == page.as_slice());
+    if again != size || !found {
+        return Err(alloc::format!("blob {size} bytes, again {again}, page found {found}"));
+    }
+    if charged < PAGES {
+        return Err(alloc::format!("the import's {PAGES} pages cost the importer's pool {charged}"));
+    }
+    Ok(alloc::format!("a {size}-byte blob out and back in, page intact, {charged} pages charged to the importer"))
+}
+
+// `--usercopy-race` (tools/test_linux_loader.py --python): the kernel reads a syscall's
+// buffer while another thread of the caller unmaps and maps it again, for two seconds
+// (ProcSetName, which reads its name from the caller's memory): every call either works
+// or returns an error; the kernel never faults on the user address (it used to read a
+// slice checked before the unmap). Then map and protect with page counts whose byte size
+// overflows 64 bits are refused.
+static RACE_VA: AtomicU64 = AtomicU64::new(0);
+static RACE_FRAME: AtomicU64 = AtomicU64::new(0);
+static RACE_STOP: AtomicU64 = AtomicU64::new(0);
+static RACE_FLIPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn race_flipper(_: u64) -> ! {
+    let (va, frame) = (RACE_VA.load(Ordering::Relaxed), RACE_FRAME.load(Ordering::Relaxed) as prism_abi::CapSlot);
+    while RACE_STOP.load(Ordering::Relaxed) == 0 {
+        let _ = mem::unmap_from(0, va, 16);
+        let _ = mem::map_into(0, frame, va, Rights::RW, 0, 16);
+        RACE_FLIPS.fetch_add(1, Ordering::Relaxed);
+    }
+    RACE_STOP.store(2, Ordering::Relaxed);
+    sys::thread_exit()
+}
+
+fn usercopy_race_test() -> Result<String, String> {
+    let (frame, va) = mem::alloc_mapped(16).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..16 * 4096u64 {
+        // SAFETY: 16 pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, b'a' + (i % 26) as u8) };
+    }
+    RACE_VA.store(va, Ordering::Relaxed);
+    RACE_FRAME.store(frame as u64, Ordering::Relaxed);
+    let target = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::spawn(race_flipper, 0).map_err(|e| alloc::format!("thread: {e:?}"))?;
+    let started = sys::uptime_ms();
+    let (mut worked, mut refused) = (0u64, 0u64);
+    while sys::uptime_ms() < started + 2000 {
+        // The name's last page: 32 bytes straddling nothing, read while the page flips.
+        let name = va + 15 * 4096 + 100;
+        let r = sys::syscall3(prism_abi::Syscall::ProcSetName, target as u64, name, 32);
+        if r >= 0 { worked += 1 } else { refused += 1 }
+    }
+    RACE_STOP.store(1, Ordering::Relaxed);
+    while RACE_STOP.load(Ordering::Relaxed) != 2 {
+        sys::yield_now();
+    }
+    let _ = thread::process_destroy(target);
+    // Page counts whose byte size wraps: refused, not wrapped into a small range.
+    let huge = (1u64 << 52) + 1;
+    if mem::protect(0, va, huge, Rights::READ, false).is_ok() {
+        return Err(String::from("protect with 2^52+1 pages was accepted"));
+    }
+    if mem::map_into(0, frame, 0x1_0000_0000, Rights::READ, 0, huge).is_ok() {
+        return Err(String::from("map with 2^52+1 pages was accepted"));
+    }
+    Ok(alloc::format!("{worked} reads worked and {refused} were refused across {} unmaps; wrapping page counts refused", RACE_FLIPS.load(Ordering::Relaxed)))
+}
 
 fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::{CAP_SLOTS_DEFAULT, CAP_SLOTS_MAX, Error, ProcFlags};
