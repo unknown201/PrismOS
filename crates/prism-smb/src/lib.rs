@@ -485,7 +485,12 @@ impl Session {
             return Err(Error::Mismatch);
         }
         if h.status == status::PENDING && h.flags & FLAG_ASYNC != 0 {
-            // An interim reply: the real one follows with the same message id.
+            // An interim reply: the real one follows with the same message id. The
+            // request's credits come with this one (MS-SMB2 3.3.4.2: the final reply of
+            // an asynchronous request grants none); not taking them here lost them, and
+            // under load, when the server answers most reads this way, the credits held
+            // sank to one (VM 137's copy of the skydrive share, 2026-11-21).
+            self.credits += h.credits as u32;
             return Err(Error::Status(status::PENDING));
         }
         self.pending = None;
@@ -736,7 +741,9 @@ impl Session {
                 return Err(Error::Mismatch);
             }
             if h.status == status::PENDING && h.flags & FLAG_ASYNC != 0 {
-                // Interim: the final reply for this message id follows.
+                // Interim: the final reply for this message id follows; the credits come
+                // with this one (see `take`).
+                self.credits += h.credits as u32;
             } else if self.compound_create.is_none() && h.message_id == id && h.command == cmd::CREATE {
                 self.credits += h.credits as u32;
                 self.compound_create = Some(if h.status == status::SUCCESS { Self::opened(&one[HEADER_SIZE..]) } else { Err(Error::Status(h.status)) });
@@ -1209,8 +1216,14 @@ mod tests {
         put_u32(&mut b, 0);
         put_u32(&mut b, 0);
         b.extend_from_slice(b"abc");
-        let r = reply(Header { command: cmd::READ, message_id: 1, credits: 16, ..Default::default() }, &b);
+        // The server answers it in two messages: an interim STATUS_PENDING that carries
+        // the credits, then the data with none. The credits are kept.
+        let before = s.credits();
+        let interim = reply(Header { command: cmd::READ, message_id: 1, credits: 16, status: status::PENDING, flags: FLAG_ASYNC, ..Default::default() }, &[9, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(s.on_read(&interim).unwrap_err(), Error::Status(status::PENDING));
+        let r = reply(Header { command: cmd::READ, message_id: 1, credits: 0, flags: FLAG_ASYNC, ..Default::default() }, &b);
         assert_eq!(s.on_read(&r).unwrap(), b"abc");
+        assert_eq!(s.credits(), before + 16);
         assert_eq!(s.next_message_id, 17);
         // A listing with two entries.
         let req = s.query_directory_request(o.id, true).unwrap();
