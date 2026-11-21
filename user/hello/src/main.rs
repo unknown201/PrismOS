@@ -65,6 +65,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--chains") {
+        say(&match chains_test() {
+            Ok(s) => alloc::format!("\r\nchains: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nchains: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--frame-sub") {
         say(&match frame_sub_test() {
             Ok(s) => alloc::format!("\r\nframe-sub: OK {s}\r\n"),
@@ -572,6 +579,39 @@ fn detect_steal() -> Result<alloc::string::String, alloc::string::String> {
         return Err(alloc::format!("its own picture after {puts} PUTs: sequence {sequence}, written {written}, byte {first:#x}"));
     }
     Ok(alloc::format!("rights {rights:?}, mint refused, owners 0..=300 gave nothing, {puts} PUTs naming others all its own"))
+}
+
+// `--chains` (tools/test_linux_loader.py --python): kernel objects that hold the one they
+// were made from. A view of a view of a view... 100 000 deep, each older one dropped, then
+// the last: the kernel used to drop such a chain one link inside another and overflow its
+// stack; views now keep the frame that owns the pages. And a budget split from a split
+// again and again stops at the kernel's depth limit (each charge walks the chain).
+fn chains_test() -> Result<String, String> {
+    let (frame, _va) = mem::alloc_mapped(2).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    let mut view = mem::frame_sub(frame, 0, 2, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("frame_sub: {e:?}"))?;
+    for i in 0..100_000u32 {
+        let next = mem::frame_sub(view, 0, 2, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("frame_sub {i}: {e:?}"))?;
+        let _ = cap::delete(view);
+        view = next;
+    }
+    let at = mem::map_frame(view, 2, Rights::READ).map_err(|e| alloc::format!("map the last view: {e:?}"))?;
+    let _ = mem::unmap_from(0, at, 2);
+    let _ = cap::delete(view);
+    let mut pool = slots::MEMORY_POOL;
+    let mut depth = 0;
+    while depth < 64 {
+        match mem::pool_split(pool, 16) {
+            Ok(sub) => {
+                pool = sub;
+                depth += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    if depth >= 64 {
+        return Err(String::from("64 nested budgets were made"));
+    }
+    Ok(alloc::format!("100 000 views of views made and dropped; budgets nest {depth} deep below this one, no deeper"))
 }
 
 fn frame_sub_test() -> Result<alloc::string::String, alloc::string::String> {

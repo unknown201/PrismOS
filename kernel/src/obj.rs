@@ -99,18 +99,22 @@ impl FrameObj {
     }
 
     /// Pages `first..first + count` of `parent` as a frame of their own (`FrameSub`): what
-    /// maps through it reaches those pages and no others. None outside the parent.
+    /// maps through it reaches those pages and no others. None outside the parent. A view
+    /// of a view keeps the frame that owns the pages, not the view it was cut from: views
+    /// never chain (a chain of them, its links dropped one inside another, would overflow
+    /// the kernel stack), and the pages live as long as any view of them.
     pub fn view(parent: &Arc<FrameObj>, first: usize, count: usize) -> Option<Arc<Self>> {
         if count == 0 || first.checked_add(count)? > parent.count {
             return None;
         }
+        let owner = parent.parent.clone().unwrap_or_else(|| parent.clone());
         Some(Arc::new(FrameObj {
             phys: PhysAddr::new(parent.phys.as_u64() + first as u64 * 4096),
             count,
             device: parent.device,
             pool: None,
             counted: Mutex::new(false),
-            parent: Some(parent.clone()),
+            parent: Some(owner),
         }))
     }
 
@@ -188,7 +192,15 @@ pub struct MemoryPool {
     pub remaining: AtomicUsize,
     pub limit: usize,
     parent: Option<Arc<MemoryPool>>,
+    /// Budgets above this one (0 for the root's): charging and refunding walk them, so it
+    /// is bounded (`MAX_POOL_DEPTH`).
+    depth: u32,
 }
+
+/// The deepest a budget may sit below the root's: init's, procd's, a principal's, a
+/// program's, a linuxd instance's and a few more fit; a chain made by splitting a split
+/// again and again (each charge walks it, its drop recurses) does not.
+pub const MAX_POOL_DEPTH: u32 = 16;
 
 impl MemoryPool {
     pub fn new(frames: usize) -> Arc<Self> {
@@ -196,16 +208,21 @@ impl MemoryPool {
             remaining: AtomicUsize::new(frames),
             limit: frames,
             parent: None,
+            depth: 0,
         })
     }
 
-    /// A budget of `frames` inside this one.
-    pub fn split(self: &Arc<Self>, frames: usize) -> Arc<Self> {
-        Arc::new(MemoryPool {
+    /// A budget of `frames` inside this one; None at `MAX_POOL_DEPTH`.
+    pub fn split(self: &Arc<Self>, frames: usize) -> Option<Arc<Self>> {
+        if self.depth >= MAX_POOL_DEPTH {
+            return None;
+        }
+        Some(Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
             limit: frames,
             parent: Some(self.clone()),
-        })
+            depth: self.depth + 1,
+        }))
     }
 
     /// Take `count` frames from this budget and every one above it, or from none.

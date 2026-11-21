@@ -740,7 +740,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if b == 0 || b > 1 << 32 {
                 return Err(Error::InvalidArgument);
             }
-            let sub = pool.split(b as usize);
+            let sub = pool.split(b as usize).ok_or(Error::InvalidArgument)?;
             let slot = proc_.caps.lock().insert(0, Capability::new(Object::MemoryPool(sub), Rights::ALL))?;
             ok(slot as u64)
         }
