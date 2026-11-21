@@ -28,7 +28,7 @@ use alloc::vec::Vec;
 use prism_abi::svc::ROLLBACK_MS;
 use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
-    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, auth, blk, fabric, slots, store, svc,
+    PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, auth, blk, fabric, procd, slots, store, svc,
 };
 use prism_rt::{cap, dprintln, ipc, mem, sys, thread};
 use spin::Mutex;
@@ -305,6 +305,9 @@ fn main(_arg: u64) {
         Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(fabric::REGISTRANT_AUTH)).expect("authd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(authd_svc, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG4, Rights::SEND | Rights::GRANT),
+        // Ended sessions are told to procd, which stops their web console programs: the
+        // only capability badged so (procd::SESSION_ENDED).
+        Grant(cap::mint(0, procd_ep, 0, Rights::SEND, procd::AUTHD_BADGE).expect("authd procd cap"), slots::ARG5, Rights::SEND),
     ]);
     start_service(&archive, "pkgd", "", &[
         pool.clone(),

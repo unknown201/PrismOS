@@ -76,6 +76,25 @@ the report:
 - (c) Kernel revocation (a capability tree): the real fix for every holder, a kernel
   change of its own.
 
+## Option (a), built on branch `sec2-session-stop` (held until the owner chooses)
+
+- init gives authd one capability to procd, badged `procd::AUTHD_BADGE` (a principal no
+  person has). It carries one request, `procd::SESSION_ENDED` (data[0] = the session's
+  badge); procd refuses it on any other badge.
+- authd's background thread looks at its sessions every 2 s: those gone since the last
+  look have ended, whichever way (logout, `user kick`, an account removed, authd's
+  sessions wiped) and those past their 30 days or whose parent is gone are let go there.
+  For each it tells procd. The notice goes from that thread, never from the thread that
+  answers requests, so authd never waits on procd while procd waits on authd.
+- procd stops the programs started with exactly that badge (principal and session) that
+  are not part of a workload: the web console's commands. Programs of the same person's
+  other sessions, of the console (session 0) and workloads (the machine's, or a
+  principal's session 0) are not touched.
+- Not covered: a web command placed on another node (`@node`) runs under that node's
+  procd, which this node's authd does not tell.
+- A holder of DERIVE on procd's endpoint (init, procd itself, webd for minting a person's
+  capabilities) could mint the badge (K9); authd is the only one given it.
+
 ## Tests (tools/test_gateway_login.py)
 
 - Two people in two sessions: alice (admin) and carol (admin) each see themselves
@@ -88,5 +107,9 @@ the report:
 - A session ended while its browser is away (`user kick carol`): webd deletes its
   capabilities within 10 s (its log says so); her old cookie is `locked` and `/object`
   refuses it.
+- Option (a): a long `sleep` from each of two sessions of alice and one of carol; a
+  notice sent by a web-started program (`session-end-thief`) is refused; `user kick carol`
+  stops hers, alice's logout stops the first session's, the second session's and the gate
+  (a workload) run on.
 - And the suites: test_gateway.py, test_console_config.py, test_iso_setup.py,
   test_cluster_setup.py, test_keyless.py.

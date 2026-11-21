@@ -1,0 +1,11 @@
+# Test (tools/test_gateway_login.py, D3): `hello --session-end`, started from a web
+# session, tells procd a session ended as if it were authd: refused.
+[program]
+name = "session-end-thief"
+
+[[component]]
+name = "session-end-thief"
+binary = "hello"
+args = "--session-end"
+services = ["procd"]
+movable = false

@@ -1697,6 +1697,14 @@ pub mod procd {
     /// `share define|undefine|shares` (the shares proposal, D2): bytes = the line; admins
     /// only. Reply label 0 bytes = text, label 1 bytes = error.
     pub const SHARES: u64 = 18;
+    /// authd: a session ended (logout, `user kick`, expiry). data[0] = its badge
+    /// (principal << 32 | session, the session part never 0). procd stops the programs
+    /// started with exactly that badge that are not part of a workload (the web console's
+    /// commands). Only on the capability badged [`AUTHD_BADGE`], which init gives authd.
+    /// Reply label 0: data[0] = programs stopped; 1: refused.
+    pub const SESSION_ENDED: u64 = 19;
+    /// The badge on authd's procd capability (a person's badges never have this principal).
+    pub const AUTHD_BADGE: u64 = 0xFFFF_FFF2_0000_0000;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

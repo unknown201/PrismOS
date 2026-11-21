@@ -50,7 +50,7 @@ extern crate alloc;
 use alloc::string::{String, ToString};
 use alloc::vec::Vec;
 
-use prism_abi::{CapSlot, Rights, auth, fabric, slots};
+use prism_abi::{CapSlot, Rights, auth, fabric, procd, slots};
 use prism_rt::{cap, dprintln, ipc, sys, thread};
 use prism_store::{Cluster, Store};
 use spin::Mutex;
@@ -65,6 +65,8 @@ prism_rt::entry!(main);
 
 const STORE: CapSlot = slots::ARG1;
 const FABRIC: CapSlot = slots::ARG2;
+/// procd, badged `procd::AUTHD_BADGE`: told of every session that ends.
+const PROCD: CapSlot = slots::ARG5;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
@@ -851,9 +853,28 @@ extern "C" fn access_thread(_: u64) -> ! {
     let mut replicated = false;
     // The unlock record on the ESP (S4): what was last written, and when to look again.
     let (mut unlock_last, mut unlock_every) = (None, 0u64);
+    // The sessions there were at the last pass: those gone since have ended, however
+    // (logout, `user kick`, an account removed, expiry), and procd stops what they started.
+    let mut sessions_before: Vec<u64> = Vec::new();
     loop {
         let _ = ipc::timer_set(ntf, 2000, 1);
         let _ = ipc::wait(ntf);
+        let ended: Vec<u64> = {
+            let mut st = lock_state();
+            // Expired sessions (30 days, or a parent gone) are let go here.
+            let live: Vec<u64> = st.sessions.iter().map(|s| s.badge).filter(|&b| sessions::live(&st, b)).collect();
+            st.sessions.retain(|s| live.contains(&s.badge));
+            let gone = sessions_before.iter().copied().filter(|b| !live.contains(b)).collect();
+            sessions_before = live;
+            gone
+        };
+        for badge in ended {
+            match ipc::Message::new(procd::SESSION_ENDED).word(badge).call(PROCD) {
+                Ok(r) if r.label() == 0 && r.word(0) > 0 => dprintln!("authd: session {badge:#x} ended: procd stopped {} of its program(s)", r.word(0)),
+                Ok(_) => {}
+                Err(e) => dprintln!("authd: session {badge:#x} ended; procd not told ({e:?})"),
+            }
+        }
         let seen = lock_state().loaded_at;
         if seen == 0 || sys::uptime_ms() >= seen + 5000 {
             let found = load_principals();

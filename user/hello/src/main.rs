@@ -93,6 +93,17 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--session-end") {
+        // As if it were authd: "the session (16, 1) ended" (review D3). procd must refuse:
+        // the notice comes only on authd's capability.
+        let r = ipc::Message::new(prism_abi::procd::SESSION_ENDED).word(prism_abi::auth::badge(prism_abi::auth::P_FIRST, 1)).call(slots::ARG3);
+        say(&match r {
+            Ok(r) if r.label() != 0 => String::from("\r\nsession-end: OK refused\r\n"),
+            Ok(r) => alloc::format!("\r\nsession-end: FAILED procd stopped {} program(s) for it\r\n", r.word(0)),
+            Err(e) => alloc::format!("\r\nsession-end: FAILED {e:?}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--kernel-budget") {
         say(&match kernel_budget_test() {
             Ok(s) => alloc::format!("\r\nkernel-budget: OK {s}\r\n"),

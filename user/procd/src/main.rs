@@ -1823,6 +1823,26 @@ fn serve(ep: CapSlot) -> ! {
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
+            procd::SESSION_ENDED => {
+                // authd, and only authd (the one capability badged so): a session ended.
+                // The programs started with exactly its badge, not part of a workload,
+                // stop: the web console's commands (review D3, option a). A badge with no
+                // session part names no session (the console's own, a workload's).
+                let badge = msg.word(0);
+                if caller != procd::AUTHD_BADGE {
+                    dprintln!("procd: a session-ended notice from {caller:#x} refused (not authd)");
+                    ipc::Message::new(1).bytes(b"not allowed: only authd says a session ended")
+                } else if auth::session_of(badge) == 0 {
+                    ipc::Message::new(1).bytes(b"not a session")
+                } else {
+                    let pids: Vec<u64> = TABLE.lock().procs.iter().filter(|p| p.badge == badge && p.group.is_empty() && p.state == procd::STATE_RUNNING).map(|p| p.pid).collect();
+                    let stopped = pids.into_iter().filter(|&pid| kill_local(pid)).count();
+                    if stopped > 0 {
+                        dprintln!("procd: session {badge:#x} ended: {stopped} of its program(s) stopped");
+                    }
+                    ipc::Message::new(0).word(stopped as u64)
+                }
+            }
             procd::SHARES => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let line = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();

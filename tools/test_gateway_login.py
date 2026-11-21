@@ -338,6 +338,24 @@ def main():
         assert any(b'9\terr\ta command line with a control character' in f for _,f in reply),reply
         assert not any(b'forged' in f and op==2 for op,f in reply),reply
         print('PASS: D3 a forged field in a command line is refused',flush=True)
+        # Option (a): a session's web console programs stop when it ends. alice has a second
+        # session; each session and carol start a long program.
+        status,h,data=request(authhost,'/passkey/login','POST',assertion(options('login')),origin=ao)
+        assert status==204,(status,data)
+        alice2_admin=admin_session(getcookie(h,'signin'))
+        wa2=websocket(alice2_admin)
+        def start(sock, id):
+            send(sock, f'{id}\trun\tsleep 600'.encode())
+            for _,f in frames(sock,4):
+                m=re.match(rb'%d\tstarted\t(\d+)\t' % id, f)
+                if m: return int(m[1])
+            raise AssertionError(f'command {id} did not start')
+        a1,a2,c1=start(wa,21),start(wa2,22),start(wc,23)
+        # A notice "a session ended" from anyone but authd is refused.
+        send(wa,b'24\trun\tsession-end-thief')
+        forged=frames(wa,5)
+        assert any(b'session-end: OK refused' in f for _,f in forged),forged
+        def killed(text, pid): return re.search(rf'procd: \S+:{pid} \S+ killed', text)
         wa.close(); wc.close()
         # carol's browser goes away; her session is ended at the console: webd deletes her
         # capabilities within 10 s without seeing her cookie again.
@@ -349,6 +367,17 @@ def main():
         assert request(admin,'/logout','POST',cookie=alice_admin,origin=mo)[0]==204
         assert request(admin,'/object?id=1',cookie=alice_admin)[0]==401
         print('PASS: D3 an ended session loses its capabilities, kicked while away or logged out',flush=True)
+        after=swept+pump(6)
+        assert killed(swept,c1),swept[-3000:]
+        assert killed(after,a1),after[-3000:]
+        assert not killed(after,a2),after[-3000:]
+        listing=command('ps',4)
+        # (ps lists running programs: alice's second session's sleep alone is left.)
+        assert re.findall(r'(?m)^sleep\s+(\S+)',listing)==['alice'],listing[-2500:]
+        assert 'gate' in listing,listing[-2500:]
+        assert b'alice' in ws_call(wa2,b'30\twhoami\t')
+        wa2.close()
+        print("PASS: D3 a session's web programs stop at logout and at a kick; another session's and the workloads run on; a forged notice is refused",flush=True)
         # Internal address cannot be reached through the LAN, even with forged headers.
         web=re.search(r'webd\s+.*?(100\.64\.\d+\.\d+)',listing)
         assert web,listing
