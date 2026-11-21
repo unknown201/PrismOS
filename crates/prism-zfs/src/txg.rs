@@ -196,6 +196,14 @@ impl Object {
         }
     }
 
+    /// Whether the object has a spill block, as changed so far.
+    pub fn has_spill(&self) -> bool {
+        match &self.spill {
+            Some(changed) => changed.is_some(),
+            None => self.dnode.has_spill(),
+        }
+    }
+
     /// Replace the spill block (whole 512-byte sectors), or remove it.
     pub fn set_spill(&mut self, data: Option<Vec<u8>>) {
         self.spill = Some(data);

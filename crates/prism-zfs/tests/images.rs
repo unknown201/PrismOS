@@ -15,6 +15,7 @@ use std::path::PathBuf;
 use prism_zfs::check::check;
 use prism_zfs::pool::{Kind, Pool};
 use prism_zfs::txg::Writer;
+use prism_zfs::zpl::Change;
 use prism_zfs::{Disks, DisksMut, Error, Result};
 
 fn images() -> Option<Vec<PathBuf>> {
@@ -279,6 +280,9 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
     // The model: what the pool must hold under /soak.
     let mut model: BTreeMap<String, Vec<u8>> = BTreeMap::new();
     let mut folders: Vec<String> = vec!["/soak".into()];
+    // Extended attributes per file, and how many symbolic links /soak holds.
+    let mut xattrs: BTreeMap<String, BTreeMap<String, Vec<u8>>> = BTreeMap::new();
+    let mut links = 0u64;
     let mut r = Random(0x5EED_1234_ABCD);
     let rounds: u64 = std::env::var("PRISM_ZFS_SOAK").ok().and_then(|v| v.parse().ok()).unwrap_or(400);
     for round in 0..rounds {
@@ -287,7 +291,7 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
         let parent = writer.lookup(&mut disks, fs, &folder).unwrap();
         let existing: Vec<String> = model.keys().filter(|k| k.rsplit_once('/').unwrap().0 == folder).cloned().collect();
         let pick = |r: &mut Random| existing[r.below(existing.len() as u64) as usize].clone();
-        let op = r.below(10);
+        let op = r.below(14);
         if std::env::var("PRISM_ZFS_TRACE").is_ok() {
             eprintln!("round {round}: op {op} in {folder} ({} files there)", existing.len());
         }
@@ -329,6 +333,54 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
                 let path = pick(&mut r);
                 writer.remove_file(&mut disks, fs, parent, path.rsplit_once('/').unwrap().1, now).unwrap();
                 model.remove(&path);
+                xattrs.remove(&path);
+            }
+            10 if !existing.is_empty() => {
+                // Rename, perhaps into another folder, perhaps to a long name.
+                let path = pick(&mut r);
+                let to_folder = folders[r.below(folders.len() as u64) as usize].clone();
+                let to = writer.lookup(&mut disks, fs, &to_folder).unwrap();
+                let name = format!("{}-{round}", if r.below(4) == 0 { "m".repeat(70) } else { "m".into() });
+                writer.rename(&mut disks, fs, parent, path.rsplit_once('/').unwrap().1, to, &name, now).unwrap();
+                let new = format!("{to_folder}/{name}");
+                let data = model.remove(&path).unwrap();
+                model.insert(new.clone(), data);
+                if let Some(x) = xattrs.remove(&path) {
+                    xattrs.insert(new, x);
+                }
+            }
+            11 if !existing.is_empty() => {
+                // Another owner and group (the space moves to them), and where the file has
+                // no extended attributes another mode.
+                let path = pick(&mut r);
+                let file = writer.lookup(&mut disks, fs, &path).unwrap();
+                let mode = xattrs.get(&path).is_none_or(|x| x.is_empty()).then(|| [0o644, 0o600, 0o755, 0o640][r.below(4) as usize]);
+                let change = Change { mode, uid: Some(r.below(5) * 100), gid: Some(r.below(3) * 10), ..Default::default() };
+                writer.set_attributes(&mut disks, fs, file, change, now).unwrap();
+            }
+            12 if !existing.is_empty() => {
+                // An extended attribute: empty, small (it stays in the dnode), or large
+                // (a spill block).
+                let path = pick(&mut r);
+                let file = writer.lookup(&mut disks, fs, &path).unwrap();
+                let name = format!("user.x{}", r.below(4));
+                let len = [0, 5, 120, 300, 2500][r.below(5) as usize];
+                let value = r.bytes(len);
+                writer.set_xattr(&mut disks, fs, file, &name, &value, now).unwrap();
+                xattrs.entry(path).or_default().insert(name, value);
+            }
+            13 => {
+                // Remove an extended attribute if a file here has one; else a symbolic link.
+                if let Some(path) = existing.iter().find(|p| xattrs.get(*p).is_some_and(|x| !x.is_empty())).cloned() {
+                    let file = writer.lookup(&mut disks, fs, &path).unwrap();
+                    let name = xattrs[&path].keys().next().unwrap().clone();
+                    writer.remove_xattr(&mut disks, fs, file, &name, now).unwrap();
+                    xattrs.get_mut(&path).unwrap().remove(&name);
+                } else {
+                    let soak = writer.lookup(&mut disks, fs, "/soak").unwrap();
+                    writer.symlink(&mut disks, fs, soak, &format!("link{round}"), "some/target", 0, 0, now).unwrap();
+                    links += 1;
+                }
             }
             8 if folders.len() < 12 => {
                 let name = format!("d{round}");
@@ -355,6 +407,14 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
             for (path, data) in &model {
                 assert!(on_disk.get(path) == Some(data), "round {round}: {path} differs ({} bytes expected)", data.len());
             }
+            let reader = writer.pool.filesystem(&mut disks, "skydrive").unwrap();
+            for path in model.keys() {
+                let object = reader.lookup(&mut disks, path).unwrap();
+                let got: BTreeMap<String, Vec<u8>> = reader.xattrs(&mut disks, object).unwrap().into_iter().collect();
+                assert!(got == xattrs.get(path).cloned().unwrap_or_default(), "round {round}: the extended attributes of {path} differ");
+            }
+            let soak = reader.lookup(&mut disks, "/soak").unwrap();
+            assert_eq!(reader.read_dir(&mut disks, soak).unwrap().iter().filter(|e| e.kind == Kind::Symlink).count() as u64, links, "round {round}");
         }
     }
     // For OpenZFS's opinion of the result: PRISM_ZFS_SOAK_OUT=<folder> writes the images.

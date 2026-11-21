@@ -657,9 +657,9 @@ impl Writer {
     /// whose access list is the plain one that follows from the mode are changed here.
     pub fn set_attributes(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, change: Change, now: Time) -> Result<()> {
         let fs = self.fs(fs)?;
-        let dnode = &fs.object(&mut *disks, object)?.dnode;
-        let has_spill = dnode.has_spill();
-        let mut bonus = dnode.bonus.clone();
+        let file = fs.object(&mut *disks, object)?;
+        let has_spill = file.has_spill();
+        let mut bonus = file.dnode.bonus.clone();
         if let Some(mode) = change.mode {
             let (old, flags) = (fs.get(&bonus, "ZPL_MODE")?, fs.get(&bonus, "ZPL_FLAGS")?);
             let aces = fs.range(&bonus, "ZPL_DACL_ACES")?.ok_or(Error::Unsupported("a file without an access list in its attributes".into()))?;

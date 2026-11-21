@@ -280,6 +280,9 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 | Commit (new blocks in free space, 3/2/1 copies, lz4, fletcher4, uberblock to both label pairs with flushes between) | built |
 | Space: allocation, deferred reuse, log space maps written and tended | built |
 | Files: create, write, overwrite, sparse writes, truncate, remove, rename | built |
+| Symbolic links, hard links; mode, owner, group and times (`set_attributes`) | built |
+| Extended attributes kept with the system attributes (`xattr=sa`): in the dnode while they fit, in a spill block otherwise | built |
+| New attribute layouts (the first file, folder or link of a dataset; the first extended attribute) | built |
 | Folders: mkdir, rmdir, micro ZAP growth, conversion to a fat ZAP, fat insert/remove with leaf splits | built |
 | Accounting: per object, dataset, dataset directory (with parents), user, group, project | built, exact |
 | Readiness report (`pool ... ready`): every reason a pool or dataset would be refused | built |
@@ -287,7 +290,7 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 Three judges, all runnable by one command each:
 
 * **OpenZFS itself** (`python tools/test_zfs_rw.py`; OpenZFS 2.4.4 in an Alpine VM made by
-  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): eight
+  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): eleven
   scenarios. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
   import, the expected files by SHA-256 and attributes, the untouched files' hashes,
   per-user object counts against the files that exist, scrub, then OpenZFS writes on top
@@ -302,8 +305,9 @@ Three judges, all runnable by one command each:
   images): a commit cut at each of its 79 writes, under four models of what the write
   cache kept (all, nothing, every other write, the failing write half done), always
   leaves the old pool or the new one, sound, and writable again; 400 random operations
-  with the checker and a file-by-file comparison after every commit; 150 commits keep
-  the number of log space maps bounded.
+  (every kind built, extended attributes and changes of owner included) with the checker
+  and a comparison of every file and its extended attributes after every commit; 150
+  commits keep the number of log space maps bounded.
 
 ### What OpenZFS taught us (where the plan above was wrong or silent)
 
@@ -326,7 +330,11 @@ Three judges, all runnable by one command each:
   panics on reading past it. Extending a file grows the block.
 * Accounting rules: "uncompressed" counts metadata at its stored size and embedded
   data at its logical size; each object charges its owner 512 bytes for its dnode on
-  top of its blocks; the intent log's block is charged to nobody.
+  top of its blocks (and both move with the owner); the intent log's block is charged
+  to nobody.
+* Extended attributes are one attribute: a packed name/value list of byte arrays. Ours
+  is byte for byte OpenZFS's. Beyond the dnode's room it goes alone into a spill block,
+  under a layout of its own, and the dnode's room shrinks by the spill pointer.
 * New files made by OpenZFS get an ACL derived from the mode *before* the umask;
   ours get the one `chmod` to the final mode would give (also a state OpenZFS produces).
 * Fat ZAP blocks of folders are 16K; a micro ZAP grows by 512 bytes up to 128K first.
@@ -339,9 +347,12 @@ Three judges, all runnable by one command each:
   refused. `cloud-store` shows exactly this while Linux has it imported.
 * Freeing a block that a snapshot holds (deadlists), or one in a range with cloned
   blocks (block reference table: read, not updated).
-* Symlinks, hard links, extended attributes, spill blocks, modes that need deny ACL
-  entries, changing owner or mode, registering a new attribute layout (so: a dataset
-  with no file yet cannot get its first one from us), project inheritance.
+* Modes that need deny ACL entries; access lists set by hand, and POSIX ACLs (they are
+  extended attributes that must follow the mode, so changing the mode of a file that has
+  extended attributes is refused); extended attributes kept as files in a hidden folder
+  (the older `xattr=dir` form: neither read nor written; a file that has them is not
+  given new ones); other attributes than extended ones in a spill block; owners from
+  another identity domain; device nodes, fifos and sockets; project inheritance.
 * Growing a fat ZAP's pointer table (folders beyond roughly a hundred thousand entries),
   gang blocks, quotas and reservations (datasets with either are refused), zvols.
 * Pools without `log_spacemap` (the direct path exists in code, with no test pool yet).
