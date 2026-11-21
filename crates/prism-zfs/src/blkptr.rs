@@ -1,0 +1,220 @@
+//! Block pointers (`blkptr_t`, 128 bytes): where a block is, how it is stored and what its
+//! checksum must be; and reading the block a pointer names.
+
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::{DATA_START, Disks, Error, Result, SECTOR, fletcher, le64, lz4};
+
+pub const SIZE: usize = 128;
+
+pub const COMPRESS_OFF: u8 = 2;
+pub const COMPRESS_EMPTY: u8 = 4;
+pub const COMPRESS_LZ4: u8 = 15;
+pub const CHECKSUM_OFF: u8 = 2;
+pub const CHECKSUM_FLETCHER4: u8 = 7;
+
+/// One copy of a block: the top-level vdev it is on, and its byte offset in that vdev's
+/// allocatable space.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Dva {
+    pub vdev: u64,
+    pub offset: u64,
+    pub gang: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Kind {
+    /// Nothing was ever written here: the block reads as zeros.
+    Hole,
+    /// The block's bytes are in the pointer itself (`embedded_data`).
+    Embedded(Vec<u8>),
+    /// The block is on disk: its copies (up to three).
+    Stored(Vec<Dva>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlkPtr {
+    pub kind: Kind,
+    /// Logical (decompressed) and physical (stored) bytes.
+    pub lsize: usize,
+    pub psize: usize,
+    pub compression: u8,
+    pub checksum_kind: u8,
+    /// The DMU object type the block belongs to, and its level in the object's tree
+    /// (0: data, higher: block pointers).
+    pub object_type: u8,
+    pub level: u8,
+    /// The transaction group the block was born in.
+    pub birth: u64,
+    /// For an indirect block, how many non-hole blocks are below it.
+    pub fill: u64,
+    pub checksum: [u64; 4],
+}
+
+impl BlkPtr {
+    pub fn parse(b: &[u8]) -> Result<BlkPtr> {
+        if b.len() < SIZE {
+            return Err(Error::Corrupt("block pointer: short"));
+        }
+        let w = |i: usize| le64(b, i * 8);
+        let prop = w(6);
+        if prop >> 63 == 0 && b[..SIZE].iter().any(|&x| x != 0) {
+            return Err(Error::Unsupported("a big-endian pool".into()));
+        }
+        let (compression, object_type, level) = ((prop >> 32 & 0x7F) as u8, (prop >> 48 & 0xFF) as u8, (prop >> 56 & 0x1F) as u8);
+        let (birth, fill, checksum) = (w(10), w(11), [w(12), w(13), w(14), w(15)]);
+        if prop >> 39 & 1 != 0 {
+            // Embedded: the payload is every word but the properties (6) and the birth (10).
+            let (lsize, psize) = ((prop & 0x1FF_FFFF) as usize + 1, (prop >> 25 & 0x7F) as usize + 1);
+            let mut payload = Vec::with_capacity(112);
+            for i in (0..16).filter(|i| *i != 6 && *i != 10) {
+                payload.extend_from_slice(&b[i * 8..i * 8 + 8]);
+            }
+            if psize > payload.len() {
+                return Err(Error::Corrupt("block pointer: embedded payload too long"));
+            }
+            payload.truncate(psize);
+            return Ok(BlkPtr { kind: Kind::Embedded(payload), lsize, psize, compression, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 1, checksum });
+        }
+        if prop >> 61 & 1 != 0 {
+            return Err(Error::Unsupported("an encrypted block".into()));
+        }
+        let mut dvas = Vec::new();
+        for i in 0..3 {
+            let (a, o) = (w(i * 2), w(i * 2 + 1));
+            if a == 0 && o == 0 {
+                continue;
+            }
+            dvas.push(Dva { vdev: a >> 32, offset: (o & !(1 << 63)) * SECTOR, gang: o >> 63 != 0 });
+        }
+        let (lsize, psize) = (((prop & 0xFFFF) as usize + 1) * SECTOR as usize, ((prop >> 16 & 0xFFFF) as usize + 1) * SECTOR as usize);
+        let kind = if dvas.is_empty() { Kind::Hole } else { Kind::Stored(dvas) };
+        Ok(BlkPtr { kind, lsize, psize, compression, checksum_kind: (prop >> 40 & 0xFF) as u8, object_type, level, birth, fill, checksum })
+    }
+
+    pub fn is_hole(&self) -> bool {
+        self.kind == Kind::Hole
+    }
+
+    fn inflate(&self, physical: &[u8]) -> Result<Vec<u8>> {
+        match self.compression {
+            COMPRESS_OFF => Ok(physical[..self.lsize.min(physical.len())].to_vec()),
+            COMPRESS_EMPTY => Ok(vec![0; self.lsize]),
+            COMPRESS_LZ4 => lz4::decompress(physical, self.lsize),
+            other => Err(Error::Unsupported(format!("compression {other} (only lz4 and none are read)"))),
+        }
+    }
+
+    /// The block's logical bytes (`lsize` of them): read from the first copy that passes
+    /// its checksum, decompressed. A hole is zeros.
+    pub fn read(&self, disks: &mut dyn Disks) -> Result<Vec<u8>> {
+        match &self.kind {
+            Kind::Hole => Ok(vec![0; self.lsize]),
+            Kind::Embedded(payload) => self.inflate(payload),
+            Kind::Stored(dvas) => {
+                let mut last = Error::Corrupt("block pointer: no copies");
+                for dva in dvas {
+                    if dva.gang {
+                        last = Error::Unsupported("a gang block".into());
+                        continue;
+                    }
+                    let mut physical = vec![0u8; self.psize];
+                    if let Err(e) = disks.read(dva.vdev, DATA_START + dva.offset, &mut physical) {
+                        last = e;
+                        continue;
+                    }
+                    match self.checksum_kind {
+                        CHECKSUM_FLETCHER4 => {
+                            if fletcher::fletcher4(&physical) != self.checksum {
+                                last = Error::Corrupt("a block fails its checksum");
+                                continue;
+                            }
+                        }
+                        CHECKSUM_OFF => {}
+                        other => {
+                            last = Error::Unsupported(format!("checksum {other} (only fletcher4 is verified)"));
+                            continue;
+                        }
+                    }
+                    return self.inflate(&physical);
+                }
+                Err(last)
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+
+    /// A pointer to `psize` stored bytes at `offset` of vdev 0, as ZFS would write it.
+    pub fn stored(offset: u64, lsize: usize, physical: &[u8], compression: u8, object_type: u8, level: u8) -> [u8; SIZE] {
+        let mut b = [0u8; SIZE];
+        let put = |b: &mut [u8; SIZE], i: usize, v: u64| b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        put(&mut b, 0, (physical.len() as u64) / SECTOR);
+        put(&mut b, 1, offset / SECTOR);
+        let prop = (lsize as u64 / SECTOR - 1) | (physical.len() as u64 / SECTOR - 1) << 16 | (compression as u64) << 32 | (CHECKSUM_FLETCHER4 as u64) << 40 | (object_type as u64) << 48 | (level as u64) << 56 | 1 << 63;
+        put(&mut b, 6, prop);
+        put(&mut b, 10, 7);
+        put(&mut b, 11, 1);
+        for (i, c) in fletcher::fletcher4(physical).iter().enumerate() {
+            put(&mut b, 12 + i, *c);
+        }
+        b
+    }
+
+    pub struct Mem(pub Vec<u8>);
+
+    impl Disks for Mem {
+        fn read(&mut self, vdev: u64, offset: u64, buf: &mut [u8]) -> Result<()> {
+            if vdev != 0 {
+                return Err(Error::Io("no such vdev".into()));
+            }
+            let src = self.0.get(offset as usize..offset as usize + buf.len()).ok_or(Error::Io("beyond the disk".into()))?;
+            buf.copy_from_slice(src);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn stored_block_is_read_and_verified() {
+        let mut disk = Mem(vec![0u8; DATA_START as usize + 8192]);
+        let data: Vec<u8> = (0..1024u32).map(|i| (i * 7) as u8).collect();
+        disk.0[DATA_START as usize + 4096..DATA_START as usize + 5120].copy_from_slice(&data);
+        let raw = stored(4096, 1024, &data, COMPRESS_OFF, 19, 0);
+        let bp = BlkPtr::parse(&raw).unwrap();
+        assert_eq!((bp.lsize, bp.psize, bp.object_type, bp.level, bp.birth), (1024, 1024, 19, 0, 7));
+        assert_eq!(bp.read(&mut disk).unwrap(), data);
+        // A flipped bit on disk is caught.
+        disk.0[DATA_START as usize + 4100] ^= 1;
+        assert_eq!(bp.read(&mut disk), Err(Error::Corrupt("a block fails its checksum")));
+    }
+
+    #[test]
+    fn holes_and_embedded() {
+        let hole = [0u8; SIZE];
+        let mut raw = hole;
+        raw[6 * 8..7 * 8].copy_from_slice(&(3u64 | 1 << 63).to_le_bytes());
+        let bp = BlkPtr::parse(&raw).unwrap();
+        assert!(bp.is_hole());
+        assert_eq!(bp.read(&mut Mem(Vec::new())).unwrap(), vec![0u8; 2048]);
+        // Embedded: 5 logical bytes stored as 5, uncompressed, in the first payload word.
+        let mut raw = [0u8; SIZE];
+        raw[0..5].copy_from_slice(b"hello");
+        let prop = 4u64 | 4 << 25 | (COMPRESS_OFF as u64) << 32 | 1 << 39 | 1 << 63;
+        raw[6 * 8..7 * 8].copy_from_slice(&prop.to_le_bytes());
+        let bp = BlkPtr::parse(&raw).unwrap();
+        assert_eq!(bp.read(&mut Mem(Vec::new())).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn refuses_what_it_does_not_read() {
+        let data = [1u8; 512];
+        let raw = stored(0, 512, &data, 16, 19, 0); // zstd
+        let mut disk = Mem(vec![1u8; DATA_START as usize + 512]);
+        assert!(matches!(BlkPtr::parse(&raw).unwrap().read(&mut disk), Err(Error::Unsupported(_))));
+    }
+}

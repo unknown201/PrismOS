@@ -1,0 +1,8 @@
+[package]
+name = "prism-zfs"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Read-only ZFS: on-disk formats and a pool reader (sans-I/O) for reading an existing pool in place"
+
+[dependencies]
