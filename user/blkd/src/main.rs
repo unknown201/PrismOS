@@ -1,5 +1,6 @@
 //! `blkd`: the block service: a virtio-blk driver (spec ADR-008, Stage 3b) and, when the
-//! machine has no virtio disk, NVMe and AHCI ones (`nvme.rs`, `ahci.rs`). On such a machine
+//! machine has no virtio disk, NVMe, AHCI and USB ones (`nvme.rs`, `ahci.rs`, `xhci.rs` with
+//! `usbms.rs`). On such a machine
 //! there may be disks that are not PrismOS's: only a disk that carries PrismOS's partitions,
 //! or one that is blank, is ever served (`Owner`); every other disk is left alone, unread
 //! beyond its first megabyte and never written.
@@ -26,6 +27,8 @@ use nvme::Io;
 
 mod ahci;
 mod nvme;
+mod usbms;
+mod xhci;
 
 prism_rt::entry!(main);
 
@@ -104,6 +107,7 @@ fn report_stats() {
 enum Hw {
     Nvme(nvme::Nvme),
     Ahci(ahci::Ahci, usize),
+    Usb(xhci::Xhci, usbms::UsbDisk),
 }
 
 impl Hw {
@@ -111,36 +115,43 @@ impl Hw {
         match self {
             Hw::Nvme(n) => n.transfer(ios),
             Hw::Ahci(a, p) => a.transfer(*p, ios),
+            Hw::Usb(x, d) => d.transfer(x, ios),
         }
     }
     fn flush(&mut self) -> Result<(), String> {
         match self {
             Hw::Nvme(n) => n.flush(),
             Hw::Ahci(a, p) => a.flush(*p),
+            Hw::Usb(x, d) => d.flush(x),
         }
     }
     fn dev(&self) -> prism_virtio::pci::Device {
         match self {
             Hw::Nvme(n) => n.dev,
             Hw::Ahci(a, _) => a.dev,
+            Hw::Usb(x, _) => x.dev,
         }
     }
     fn name(&self) -> &'static str {
         match self {
             Hw::Nvme(_) => "nvme",
             Hw::Ahci(..) => "ahci",
+            Hw::Usb(..) => "usb",
         }
     }
     fn sectors(&self) -> u64 {
         match self {
             Hw::Nvme(n) => n.sectors,
             Hw::Ahci(a, p) => a.ports[*p].sectors,
+            Hw::Usb(_, d) => d.sectors,
         }
     }
     fn write_cache(&self) -> bool {
         match self {
             Hw::Nvme(n) => n.write_cache,
             Hw::Ahci(a, p) => a.ports[*p].write_cache,
+            // Asked to flush always: an enclosure's bridge does not say what its disk caches.
+            Hw::Usb(..) => true,
         }
     }
 }
@@ -186,10 +197,16 @@ fn owner_of(first: &[u8]) -> Owner {
 fn open_hardware(ntf: CapSlot) -> Option<Hw> {
     let first = DmaBuf::new(256)?;
     let read = Io { write: false, lba: 0, pa: first.pa, bytes: 1 << 20 };
-    let mut pick: Option<(Owner, bool, usize)> = None; // (verdict, on the NVMe controller, AHCI port index)
-    let mut consider = |owner: Owner, nvme: bool, port: usize| {
+    #[derive(Clone, Copy)]
+    enum At {
+        Nvme,
+        Ahci(usize),
+        Usb(usize),
+    }
+    let mut pick: Option<(Owner, At)> = None;
+    let mut consider = |owner: Owner, at: At| {
         if owner == Owner::Prism && pick.is_none_or(|p| p.0 != Owner::Prism) || owner == Owner::Blank && pick.is_none() {
-            pick = Some((owner, nvme, port));
+            pick = Some((owner, at));
         }
     };
     let say = |what: &str, model: &str, sectors: u64, owner: Result<Owner, String>| match owner {
@@ -202,19 +219,29 @@ fn open_hardware(ntf: CapSlot) -> Option<Hw> {
     if let Some(n) = nvme.as_mut() {
         let owner = if n.sectors >= 2048 { n.transfer(&[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
         say("nvme", &n.model, n.sectors, owner.clone());
-        consider(owner.unwrap_or(Owner::Foreign), true, 0);
+        consider(owner.unwrap_or(Owner::Foreign), At::Nvme);
     }
     let mut ahci = ahci::Ahci::open(ntf, BIT_IRQ);
     if let Some(a) = ahci.as_mut() {
         for p in 0..a.ports.len() {
             let owner = if a.ports[p].sectors >= 2048 { a.transfer(p, &[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
             say(&alloc::format!("ahci port {}", a.ports[p].number), &a.ports[p].model.clone(), a.ports[p].sectors, owner.clone());
-            consider(owner.unwrap_or(Owner::Foreign), false, p);
+            consider(owner.unwrap_or(Owner::Foreign), At::Ahci(p));
         }
     }
-    match pick? {
-        (_, true, _) => nvme.map(Hw::Nvme),
-        (_, false, p) => ahci.map(|a| Hw::Ahci(a, p)),
+    let mut xhci = xhci::Xhci::open(ntf, BIT_IRQ);
+    let mut usb = xhci.as_mut().map(usbms::UsbDisk::find).unwrap_or_default();
+    if let Some(x) = xhci.as_mut() {
+        for (i, d) in usb.iter_mut().enumerate() {
+            let owner = if d.sectors >= 2048 { d.transfer(x, &[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
+            say(&alloc::format!("usb port {}", d.port), &d.model.clone(), d.sectors, owner.clone());
+            consider(owner.unwrap_or(Owner::Foreign), At::Usb(i));
+        }
+    }
+    match pick?.1 {
+        At::Nvme => nvme.map(Hw::Nvme),
+        At::Ahci(p) => ahci.map(|a| Hw::Ahci(a, p)),
+        At::Usb(i) => Some(Hw::Usb(xhci?, usb.swap_remove(i))),
     }
 }
 
@@ -645,7 +672,7 @@ fn main(_arg: u64) {
             disk.probe_depth();
             serve(&mut disk, slots::ARG0);
         }
-        dprintln!("blkd: no virtio disk, and no NVMe or SATA disk that is PrismOS's or blank; serving nothing");
+        dprintln!("blkd: no virtio disk, and no NVMe, SATA or USB disk that is PrismOS's or blank; serving nothing");
         serve_none(slots::ARG0);
     };
     let features = match t.negotiate(F_FLUSH) {
