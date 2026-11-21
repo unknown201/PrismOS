@@ -103,56 +103,79 @@ fn report_stats() {
     }
 }
 
-/// A disk on real hardware: its driver, and for AHCI which port.
-enum Hw {
-    Nvme(nvme::Nvme),
-    Ahci(ahci::Ahci, usize),
-    Usb(xhci::Xhci, usbms::UsbDisk),
+/// Where a disk on real hardware is: the NVMe namespace, an AHCI port (by index), a USB
+/// disk (by index).
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum At {
+    Nvme,
+    Ahci(usize),
+    Usb(usize),
 }
 
-impl Hw {
-    fn transfer(&mut self, ios: &[nvme::Io]) -> Result<(), String> {
-        match self {
-            Hw::Nvme(n) => n.transfer(ios),
-            Hw::Ahci(a, p) => a.transfer(*p, ios),
-            Hw::Usb(x, d) => d.transfer(x, ios),
+/// The machine's real disk controllers (none of them on a virtio-only machine).
+struct Machine {
+    nvme: Option<nvme::Nvme>,
+    ahci: Option<ahci::Ahci>,
+    xhci: Option<xhci::Xhci>,
+    usb: alloc::vec::Vec<usbms::UsbDisk>,
+    /// Disks that are not PrismOS's, in the order found: readable through
+    /// `blk::FOREIGN_READ_FRAME`, and through nothing that writes.
+    foreign: alloc::vec::Vec<(At, u64, String)>,
+}
+
+impl Machine {
+    fn none() -> Machine {
+        Machine { nvme: None, ahci: None, xhci: None, usb: alloc::vec::Vec::new(), foreign: alloc::vec::Vec::new() }
+    }
+    fn transfer(&mut self, at: At, ios: &[nvme::Io]) -> Result<(), String> {
+        match at {
+            At::Nvme => self.nvme.as_mut().ok_or("no NVMe disk")?.transfer(ios),
+            At::Ahci(p) => self.ahci.as_mut().ok_or("no SATA disk")?.transfer(p, ios),
+            At::Usb(i) => {
+                let x = self.xhci.as_mut().ok_or("no USB disk")?;
+                self.usb.get_mut(i).ok_or("no USB disk")?.transfer(x, ios)
+            }
         }
     }
-    fn flush(&mut self) -> Result<(), String> {
-        match self {
-            Hw::Nvme(n) => n.flush(),
-            Hw::Ahci(a, p) => a.flush(*p),
-            Hw::Usb(x, d) => d.flush(x),
+    fn flush(&mut self, at: At) -> Result<(), String> {
+        match at {
+            At::Nvme => self.nvme.as_mut().ok_or("no NVMe disk")?.flush(),
+            At::Ahci(p) => self.ahci.as_mut().ok_or("no SATA disk")?.flush(p),
+            At::Usb(i) => {
+                let x = self.xhci.as_mut().ok_or("no USB disk")?;
+                self.usb.get_mut(i).ok_or("no USB disk")?.flush(x)
+            }
         }
     }
-    fn dev(&self) -> prism_virtio::pci::Device {
-        match self {
-            Hw::Nvme(n) => n.dev,
-            Hw::Ahci(a, _) => a.dev,
-            Hw::Usb(x, _) => x.dev,
+    fn dev(&self, at: At) -> Option<prism_virtio::pci::Device> {
+        match at {
+            At::Nvme => self.nvme.as_ref().map(|n| n.dev),
+            At::Ahci(_) => self.ahci.as_ref().map(|a| a.dev),
+            At::Usb(_) => self.xhci.as_ref().map(|x| x.dev),
         }
     }
-    fn name(&self) -> &'static str {
-        match self {
-            Hw::Nvme(_) => "nvme",
-            Hw::Ahci(..) => "ahci",
-            Hw::Usb(..) => "usb",
+    fn sectors(&self, at: At) -> u64 {
+        match at {
+            At::Nvme => self.nvme.as_ref().map_or(0, |n| n.sectors),
+            At::Ahci(p) => self.ahci.as_ref().and_then(|a| a.ports.get(p)).map_or(0, |p| p.sectors),
+            At::Usb(i) => self.usb.get(i).map_or(0, |d| d.sectors),
         }
     }
-    fn sectors(&self) -> u64 {
-        match self {
-            Hw::Nvme(n) => n.sectors,
-            Hw::Ahci(a, p) => a.ports[*p].sectors,
-            Hw::Usb(_, d) => d.sectors,
-        }
-    }
-    fn write_cache(&self) -> bool {
-        match self {
-            Hw::Nvme(n) => n.write_cache,
-            Hw::Ahci(a, p) => a.ports[*p].write_cache,
+    fn write_cache(&self, at: At) -> bool {
+        match at {
+            At::Nvme => self.nvme.as_ref().is_some_and(|n| n.write_cache),
+            At::Ahci(p) => self.ahci.as_ref().and_then(|a| a.ports.get(p)).is_some_and(|p| p.write_cache),
             // Asked to flush always: an enclosure's bridge does not say what its disk caches.
-            Hw::Usb(..) => true,
+            At::Usb(_) => true,
         }
+    }
+}
+
+fn name_of(at: At) -> &'static str {
+    match at {
+        At::Nvme => "nvme",
+        At::Ahci(_) => "ahci",
+        At::Usb(_) => "usb",
     }
 }
 
@@ -192,64 +215,57 @@ fn owner_of(first: &[u8]) -> Owner {
     Owner::Foreign
 }
 
-/// The disk to serve on a machine with no virtio disk: the first that is PrismOS's, else
-/// the first blank one. Every disk found is named with its verdict.
-fn open_hardware(ntf: CapSlot) -> Option<Hw> {
-    let first = DmaBuf::new(256)?;
+/// The machine's real disks, each named with its verdict. With `choose`, the disk to
+/// serve: the first that is PrismOS's, else the first blank one (a machine with a virtio
+/// disk serves that and chooses none here). Every disk that is neither is kept as a
+/// foreign one: readable, never written.
+fn open_hardware(ntf: CapSlot, choose: bool) -> (Machine, Option<At>) {
+    let mut m = Machine::none();
+    let Some(first) = DmaBuf::new(256) else { return (m, None) };
     let read = Io { write: false, lba: 0, pa: first.pa, bytes: 1 << 20 };
-    #[derive(Clone, Copy)]
-    enum At {
-        Nvme,
-        Ahci(usize),
-        Usb(usize),
-    }
     let mut pick: Option<(Owner, At)> = None;
-    let mut consider = |owner: Owner, at: At| {
-        if owner == Owner::Prism && pick.is_none_or(|p| p.0 != Owner::Prism) || owner == Owner::Blank && pick.is_none() {
-            pick = Some((owner, at));
-        }
-    };
-    let say = |what: &str, model: &str, sectors: u64, owner: Result<Owner, String>| match owner {
-        Ok(Owner::Prism) => dprintln!("blkd: {what} {model:?}, {} MiB: a PrismOS disk", sectors / 2048),
-        Ok(Owner::Blank) => dprintln!("blkd: {what} {model:?}, {} MiB: blank", sectors / 2048),
-        Ok(Owner::Foreign) => dprintln!("blkd: {what} {model:?}, {} MiB: not PrismOS's; left alone", sectors / 2048),
-        Err(e) => dprintln!("blkd: {what} {model:?}, {} MiB: could not be read ({e}); left alone", sectors / 2048),
-    };
-    let mut nvme = nvme::Nvme::open(ntf, BIT_IRQ);
-    if let Some(n) = nvme.as_mut() {
-        let owner = if n.sectors >= 2048 { n.transfer(&[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
-        say("nvme", &n.model, n.sectors, owner.clone());
-        consider(owner.unwrap_or(Owner::Foreign), At::Nvme);
+    m.nvme = nvme::Nvme::open(ntf, BIT_IRQ);
+    m.ahci = ahci::Ahci::open(ntf, BIT_IRQ);
+    m.xhci = xhci::Xhci::open(ntf, BIT_IRQ);
+    m.usb = m.xhci.as_mut().map(usbms::UsbDisk::find).unwrap_or_default();
+    let mut found: alloc::vec::Vec<(At, String, String)> = alloc::vec::Vec::new();
+    if let Some(n) = m.nvme.as_ref() {
+        found.push((At::Nvme, String::from("nvme"), n.model.clone()));
     }
-    let mut ahci = ahci::Ahci::open(ntf, BIT_IRQ);
-    if let Some(a) = ahci.as_mut() {
-        for p in 0..a.ports.len() {
-            let owner = if a.ports[p].sectors >= 2048 { a.transfer(p, &[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
-            say(&alloc::format!("ahci port {}", a.ports[p].number), &a.ports[p].model.clone(), a.ports[p].sectors, owner.clone());
-            consider(owner.unwrap_or(Owner::Foreign), At::Ahci(p));
+    if let Some(a) = m.ahci.as_ref() {
+        for (p, port) in a.ports.iter().enumerate() {
+            found.push((At::Ahci(p), alloc::format!("ahci port {}", port.number), port.model.clone()));
         }
     }
-    let mut xhci = xhci::Xhci::open(ntf, BIT_IRQ);
-    let mut usb = xhci.as_mut().map(usbms::UsbDisk::find).unwrap_or_default();
-    if let Some(x) = xhci.as_mut() {
-        for (i, d) in usb.iter_mut().enumerate() {
-            let owner = if d.sectors >= 2048 { d.transfer(x, &[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
-            say(&alloc::format!("usb port {}", d.port), &d.model.clone(), d.sectors, owner.clone());
-            consider(owner.unwrap_or(Owner::Foreign), At::Usb(i));
+    for (i, d) in m.usb.iter().enumerate() {
+        found.push((At::Usb(i), alloc::format!("usb port {}", d.port), d.model.clone()));
+    }
+    for (at, what, model) in found {
+        let sectors = m.sectors(at);
+        let owner = if sectors >= 2048 { m.transfer(at, &[read]).map(|_| owner_of(first.as_slice())) } else { Ok(Owner::Foreign) };
+        match &owner {
+            Ok(Owner::Prism) if choose => dprintln!("blkd: {what} {model:?}, {} MiB: a PrismOS disk", sectors / 2048),
+            Ok(Owner::Blank) if choose => dprintln!("blkd: {what} {model:?}, {} MiB: blank", sectors / 2048),
+            Ok(Owner::Prism) | Ok(Owner::Blank) => dprintln!("blkd: {what} {model:?}, {} MiB: not used (the system disk is the virtio one)", sectors / 2048),
+            Ok(Owner::Foreign) => dprintln!("blkd: {what} {model:?}, {} MiB: not PrismOS's; read-only, never written", sectors / 2048),
+            Err(e) => dprintln!("blkd: {what} {model:?}, {} MiB: could not be read ({e}); left alone", sectors / 2048),
+        }
+        match owner {
+            Ok(Owner::Foreign) => m.foreign.push((at, sectors, model)),
+            Ok(o) if choose && (o == Owner::Prism && pick.is_none_or(|p| p.0 != Owner::Prism) || o == Owner::Blank && pick.is_none()) => pick = Some((o, at)),
+            _ => {}
         }
     }
-    match pick?.1 {
-        At::Nvme => nvme.map(Hw::Nvme),
-        At::Ahci(p) => ahci.map(|a| Hw::Ahci(a, p)),
-        At::Usb(i) => Some(Hw::Usb(xhci?, usb.swap_remove(i))),
-    }
+    (m, pick.map(|p| p.1))
 }
 
 struct Disk {
     t: Option<Transport>,
     q: Option<Virtqueue>,
-    /// The disk is on real hardware (then `t` and `q` are None).
-    hw: Option<Hw>,
+    /// The machine's real controllers, and the disk served when it is one of theirs
+    /// (then `t` and `q` are None).
+    machine: Machine,
+    system: Option<At>,
     /// Request area: header (16) at 0, status (1) at 16, data from 512.
     req: Option<DmaBuf>,
     ntf: CapSlot,
@@ -287,7 +303,8 @@ impl Disk {
     }
     fn physical_io(&mut self, write: bool, lba: u64, data: &mut [u8]) -> Result<(), String> {
         let req = self.req.as_ref().ok_or("no writable target disk (attach a virtio or NVMe disk)")?;
-        if let Some(n) = self.hw.as_mut() {
+        if let Some(at) = self.system {
+            let n = &mut self.machine;
             let sectors = data.len() / SECTOR;
             if sectors == 0 || sectors > MAX_SECTORS || !data.len().is_multiple_of(SECTOR) {
                 return Err(String::from("bad length"));
@@ -296,7 +313,7 @@ impl Disk {
                 req.as_slice()[512..512 + data.len()].copy_from_slice(data);
             }
             let started = prism_rt::sys::uptime_us();
-            n.transfer(&[nvme::Io { write, lba, pa: req.pa + 512, bytes: data.len() }])?;
+            n.transfer(at, &[nvme::Io { write, lba, pa: req.pa + 512, bytes: data.len() }])?;
             note(if write { 0 } else { 1 }, data.len(), prism_rt::sys::uptime_us() - started);
             if !write {
                 data.copy_from_slice(&req.as_slice()[512..512 + data.len()]);
@@ -359,10 +376,11 @@ impl Disk {
             }
             return Ok(());
         }
-        if let Some(n) = self.hw.as_mut() {
+        if let Some(at) = self.system {
+            let n = &mut self.machine;
             let ios: alloc::vec::Vec<nvme::Io> = writes.iter().map(|&(lba, sectors, off)| nvme::Io { write: true, lba, pa: frame_pa + off as u64, bytes: sectors * SECTOR }).collect();
             let started = prism_rt::sys::uptime_us();
-            n.transfer(&ios)?;
+            n.transfer(at, &ios)?;
             note(0, ios.iter().map(|io| io.bytes).sum(), prism_rt::sys::uptime_us() - started);
             VEC_STATS.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             VEC_STATS.1.fetch_add(writes.len() as u64, core::sync::atomic::Ordering::Relaxed);
@@ -476,9 +494,10 @@ impl Disk {
 
     /// 1 MiB reads at `lbas` into `buf` (one MiB each, in order), all on the queue at once.
     fn read_many(&mut self, buf: &DmaBuf, lbas: &[u64]) -> Result<(), String> {
-        if let Some(n) = self.hw.as_mut() {
+        if let Some(at) = self.system {
+            let n = &mut self.machine;
             let ios: alloc::vec::Vec<nvme::Io> = lbas.iter().enumerate().map(|(i, &lba)| nvme::Io { write: false, lba, pa: buf.pa + (i as u64) * (1 << 20), bytes: 1 << 20 }).collect();
-            return n.transfer(&ios);
+            return n.transfer(at, &ios);
         }
         let q = self.q.as_mut().ok_or("no target disk")?;
         let t = self.t.as_ref().ok_or("no target disk")?;
@@ -516,9 +535,9 @@ impl Disk {
         self.physical_flush()
     }
     fn physical_flush(&mut self) -> Result<(), String> {
-        if let Some(n) = self.hw.as_mut() {
+        if let Some(at) = self.system {
             let started = prism_rt::sys::uptime_us();
-            n.flush()?;
+            self.machine.flush(at)?;
             note(2, 0, prism_rt::sys::uptime_us() - started);
             return Ok(());
         }
@@ -588,10 +607,10 @@ impl Disk {
             Ok((start, sectors)) => {
                 self.meta_start = start;
                 self.meta_sectors = sectors;
-                let dev = self.t.as_ref().map(|t| t.dev).or(self.hw.as_ref().map(|h| h.dev()));
+                let dev = self.t.as_ref().map(|t| t.dev).or(self.system.and_then(|at| self.machine.dev(at)));
                 dprintln!(
                     "blkd: {} at pci {}:{}.{}, {} MiB{}; prism-meta {} MiB, prism-data {} MiB",
-                    self.hw.as_ref().map_or("virtio-blk", |h| h.name()),
+                    self.system.map_or("virtio-blk", name_of),
                     dev.map_or(0, |d| d.bus),
                     dev.map_or(0, |d| d.slot),
                     dev.map_or(0, |d| d.func),
@@ -647,16 +666,18 @@ impl Disk {
 fn main(_arg: u64) {
     let ntf = ipc::notification_create().expect("blk notification");
     let Some(t) = Transport::open(&BLK_IDS, ntf, BIT_IRQ) else {
-        // No virtio disk: real hardware (or QEMU's NVMe and AHCI devices).
-        if let Some(hw) = open_hardware(ntf) {
-            let capacity = hw.sectors();
+        // No virtio disk: real hardware (or QEMU's NVMe, AHCI and USB devices).
+        let (machine, system) = open_hardware(ntf, true);
+        if let Some(at) = system {
+            let capacity = machine.sectors(at);
             let mut disk = Disk {
                 slots: None,
                 t: None,
                 q: None,
                 req: Some(DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64).expect("request buffer")),
-                flush: hw.write_cache(),
-                hw: Some(hw),
+                flush: machine.write_cache(at),
+                machine,
+                system,
                 ntf,
                 capacity,
                 physical: capacity,
@@ -673,13 +694,13 @@ fn main(_arg: u64) {
             serve(&mut disk, slots::ARG0);
         }
         dprintln!("blkd: no virtio disk, and no NVMe, SATA or USB disk that is PrismOS's or blank; serving nothing");
-        serve_none(slots::ARG0);
+        serve_none(machine, slots::ARG0);
     };
     let features = match t.negotiate(F_FLUSH) {
         Ok(f) => f,
         Err(e) => {
             dprintln!("blkd: {e}");
-            serve_none(slots::ARG0);
+            serve_none(Machine::none(), slots::ARG0);
         }
     };
     let capacity = t.device_cfg.r64(0);
@@ -687,7 +708,7 @@ fn main(_arg: u64) {
     let queues = t.num_queues();
     let Some(q) = Virtqueue::new(&t, 0, 64) else {
         dprintln!("blkd: queue 0 unavailable");
-        serve_none(slots::ARG0);
+        serve_none(Machine::none(), slots::ARG0);
     };
     // What the device offers (what several requests in flight, more queues or its write
     // cache could give): flush (bit 9), write-cache config (11), multiqueue (12), segment
@@ -701,7 +722,10 @@ fn main(_arg: u64) {
         slots: Some(slots),
         t: Some(t),
         q: Some(q),
-        hw: None,
+        // Real disks beside the virtio one are never the system disk; foreign ones are
+        // readable.
+        machine: open_hardware(ntf, false).0,
+        system: None,
         req: Some(req),
         ntf,
         capacity,
@@ -720,8 +744,8 @@ fn main(_arg: u64) {
     serve(&mut disk, slots::ARG0);
 }
 
-fn serve_none(ep: CapSlot) -> ! {
-    let mut disk = Disk { slots: None, t:None, q:None, hw:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
+fn serve_none(machine: Machine, ep: CapSlot) -> ! {
+    let mut disk = Disk { slots: None, t:None, q:None, machine, system:None, req:None, ntf:0, capacity:0, physical:0, staged:None, flush:false,
         meta_start:0, meta_sectors:0, esp_start:0, esp_sectors:0, data_start:0, data_sectors:0 };
     serve(&mut disk, ep);
 }
@@ -788,6 +812,58 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         Ok(()) => ipc::Message::new(0).bytes(&sector),
                         Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                     }
+                }
+            }
+            blk::FOREIGN_INFO | blk::FOREIGN_READ_FRAME if !blk::allows(msg.badge(), blk::PART_FOREIGN) => {
+                if let Some(&frame) = msg.caps().first() {
+                    let _ = cap::delete(frame);
+                }
+                ipc::Message::new(1).bytes(b"foreign disks not granted")
+            }
+            blk::FOREIGN_INFO => match disk.machine.foreign.get(msg.word(0) as usize) {
+                Some((_, sectors, model)) => ipc::Message::new(0).word(*sectors).word(disk.machine.foreign.len() as u64).bytes(model.as_bytes()),
+                None => ipc::Message::new(1).bytes(b"no such disk"),
+            },
+            // Reading a disk that is not PrismOS's (a ZFS pool's member, for the share
+            // service). Through the request buffer: the caller's frame need not be
+            // contiguous. Nothing here, or anywhere, writes such a disk.
+            blk::FOREIGN_READ_FRAME => {
+                let (index, lba, sectors, off) = (msg.word(0) as usize, msg.word(1), msg.word(2) as usize, if msg.len() > 3 { msg.word(3) as usize } else { 0 });
+                let frame = msg.caps().first().copied();
+                let r = (|| -> Result<(), String> {
+                    let frame = frame.ok_or("no frame")?;
+                    let &(at, size, _) = disk.machine.foreign.get(index).ok_or("no such disk")?;
+                    if sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba.checked_add(sectors as u64).is_none_or(|end| end > size) {
+                        return Err(String::from("out of range"));
+                    }
+                    let (_, pages) = mem::frame_info(frame).map_err(|_| "not a frame")?;
+                    if ((pages * 4096) as usize) < off + sectors * SECTOR {
+                        return Err(String::from("frame too small"));
+                    }
+                    if disk.req.is_none() {
+                        disk.req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64);
+                    }
+                    let req_pa = disk.req.as_ref().ok_or("no memory")?.pa;
+                    let va = mem::map_frame(frame, pages, Rights::RW).map_err(|_| "map frame")?;
+                    // SAFETY: pages pages mapped at va until unmapped below; the range checked above.
+                    let data = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, sectors * SECTOR) };
+                    let mut r = Ok(());
+                    for (i, chunk) in data.chunks_mut(MAX_SECTORS * SECTOR).enumerate() {
+                        r = disk.machine.transfer(at, &[Io { write: false, lba: lba + (i * MAX_SECTORS) as u64, pa: req_pa + 512, bytes: chunk.len() }]);
+                        if r.is_err() {
+                            break;
+                        }
+                        chunk.copy_from_slice(&disk.req.as_ref().unwrap().as_slice()[512..512 + chunk.len()]);
+                    }
+                    let _ = mem::unmap_from(0, va, pages);
+                    r
+                })();
+                if let Some(frame) = frame {
+                    let _ = cap::delete(frame);
+                }
+                match r {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             blk::WRITE_FRAME | blk::READ_FRAME => {
