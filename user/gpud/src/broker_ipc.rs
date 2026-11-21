@@ -105,8 +105,10 @@ impl Service {
         }
     }
 
+    /// The broker's: every BIND, and every request on a buffer context or a permit. A
+    /// `gpu` program's raw capability (`p::RAW`) and the unbadged one ask the device itself.
     pub fn handles(msg: &ipc::Reply) -> bool {
-        msg.badge() != 0 || msg.label() == p::BIND
+        msg.label() == p::BIND || (msg.badge() != 0 && msg.badge() & p::RAW == 0)
     }
 
     /// The returned capability is copied in the reply, then deleted by the server.
@@ -130,18 +132,23 @@ impl Service {
         let mut retained = false;
         let mut handed = None;
         let result = (|| {
-            // BIND comes on a permit (procd's, badged with the program: the owner is in the
-            // badge, whatever the request names) or on the unbadged endpoint (the machine's
-            // own GPU users, which name the owner). Nothing else does.
+            // BIND comes on a permit (procd's for a Linux program or a `gpu-buffer`
+            // component) or a `gpu` program's raw capability, both badged with the program:
+            // the owner is the badge's principal, whatever the request names. The unbadged
+            // endpoint (detectd) and buffer contexts do not bind.
             let permit = context & p::PERMIT != 0;
-            if context == 0 || permit {
+            let raw = context & p::RAW != 0;
+            if context == 0 || msg.label() == p::BIND && !permit && !raw {
+                return Err(Error::Access);
+            }
+            if permit || raw {
                 if msg.label() != p::BIND {
                     return Err(Error::Access);
                 }
-                if caps.len() != 1 || (!permit && msg.word(0) > u32::MAX as u64) {
+                if caps.len() != 1 {
                     return Err(Error::Invalid);
                 }
-                let owner = if permit { prism_abi::auth::principal_of(context & !p::PERMIT) } else { msg.word(0) as u32 };
+                let owner = prism_abi::auth::principal_of(context & !(p::PERMIT | p::RAW));
                 if !thread::process_info(caps[0]).is_ok_and(|(threads, _)| threads != 0) {
                     return Err(Error::Invalid);
                 }

@@ -131,7 +131,9 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
         let (src, dst) = match s.as_str() {
             // netd's badge says which network; gpud does not ask who.
             "net" if net != 0 => (net, slots::ARG1),
-            "gpu" => (GPUD, slots::ARG7),
+            // The device itself (machine service, `use service:gpu`), badged with the
+            // program's principal, without DERIVE: the buffers it binds are its own.
+            "gpu" => (badged(GPUD, prism_abi::gpu::buffer::raw(auth::program_badge(badge)), false, made), slots::ARG7),
             // GPU buffers only, for the program's principal: a permit gpud serves BIND on
             // alone, with the owner from its badge (never procd's raw GPUD).
             "gpu-buffer" if !services.iter().any(|s| s == "linux") => (badged(GPUD, prism_abi::gpu::buffer::permit(auth::program_badge(badge)), false, made), slots::ARG7),
