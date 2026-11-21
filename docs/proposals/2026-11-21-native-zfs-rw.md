@@ -287,7 +287,7 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 Three judges, all runnable by one command each:
 
 * **OpenZFS itself** (`python tools/test_zfs_rw.py`; OpenZFS 2.4.4 in an Alpine VM made by
-  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): nine
+  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): eight
   scenarios. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
   import, the expected files by SHA-256 and attributes, the untouched files' hashes,
   per-user object counts against the files that exist, scrub, then OpenZFS writes on top
