@@ -1,7 +1,9 @@
 # Native read-write ZFS (`prism-zfs`)
 
-Status: proposal, 2026-11-21. The read-only reader exists (`crates/prism-zfs`, branch
-`prism-zfs`); nothing of the write path is built yet. This document is the plan for it.
+Status: 2026-11-21. Written as the plan before any of the write path existed; most of it
+is now built and judged by real OpenZFS on test pools (Section 11 says what, what
+OpenZFS taught us on the way, and what is still missing). Where the plan and Section 11
+differ, Section 11 is what the code does. Nothing has been written to a real pool.
 
 ## Goal and limits
 
@@ -265,7 +267,102 @@ repo.
 8. Later, each with its own go: label state (active/exported), ZIL claim and replay,
    deadlists (datasets with snapshots), the PrismOS mount service using the writer.
 
-## 10. What stays out
+## 10. State on 2026-11-21 (branch `zfs-rw`)
+
+### Built, and how it is judged
+
+`crates/prism-zfs` now has, beside the reader: `txg` (objects changed in memory and
+written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`,
+`fatzap`, `zpl` (the file layer), `zil` (only: is a log empty), `check` (the checker).
+
+| Piece | State |
+|---|---|
+| Commit (new blocks in free space, 3/2/1 copies, lz4, fletcher4, uberblock to both label pairs with flushes between) | built |
+| Space: allocation, deferred reuse, log space maps written and tended | built |
+| Files: create, write, overwrite, sparse writes, truncate, remove, rename | built |
+| Folders: mkdir, rmdir, micro ZAP growth, conversion to a fat ZAP, fat insert/remove with leaf splits | built |
+| Accounting: per object, dataset, dataset directory (with parents), user, group, project | built, exact |
+| Readiness report (`pool ... ready`): every reason a pool or dataset would be refused | built |
+
+Three judges, all runnable by one command each:
+
+* **OpenZFS itself** (`python tools/test_zfs_rw.py`; OpenZFS 2.4.4 in an Alpine VM made by
+  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): nine
+  scenarios. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
+  import, the expected files by SHA-256 and attributes, the untouched files' hashes,
+  per-user object counts against the files that exist, scrub, then OpenZFS writes on top
+  (new files, folders, removals), scrubs again, exports, and `zdb -bcc` once more. One
+  scenario is the pool left by 3000 random operations, every file checked by hash.
+* **Our checker** (`check`, also `pool ... check data`): every block reachable from the
+  uberblock against the space maps and log space maps; every checksum; and the space
+  each dnode, dataset record, dataset directory and accounting table claims, recomputed
+  from the blocks and files. On the pool OpenZFS made, every one of these numbers
+  agrees, which is what makes them rules we can hold our own pools to.
+* **Host tests** (`cargo test -p prism-zfs`; writes go to memory over the OpenZFS-made
+  images): a commit cut at each of its 79 writes, under four models of what the write
+  cache kept (all, nothing, every other write, the failing write half done), always
+  leaves the old pool or the new one, sound, and writable again; 400 random operations
+  with the checker and a file-by-file comparison after every commit; 150 commits keep
+  the number of log space maps bounded.
+
+### What OpenZFS taught us (where the plan above was wrong or silent)
+
+* **Log space maps cannot be avoided** (Section 3 planned to). OpenZFS requires a log
+  for every transaction group that a metaslab names as the one its own map is complete
+  up to; a pool without it does not import. So we do what OpenZFS does: each commit
+  writes one log space map with the group's allocations and frees, folds the logs'
+  entries for the longest-waiting metaslab into that metaslab's own map, and removes the
+  logs older than every metaslab's mark. A cleanly exported pool still has one log.
+* Every space map object counts in feature `spacemap_histogram`'s reference count.
+* A dataset's intent log header usually still names one allocated block after a clean
+  unmount, under a fresh salt so that it does not verify: the log is empty. (Section 5's
+  "a hole" would have refused every pool.) We read that block to tell.
+* Every dataset descends from the pool's origin snapshot (transaction group 1): "has a
+  previous snapshot" is the normal case; what matters is whether a block is older than
+  the newest real snapshot.
+* Holes carry no byte-order mark; pointers that embed their data must be written back
+  bit for bit (folders and tiny files have them everywhere).
+* A file of one block that is not a full record must end within that block: OpenZFS
+  panics on reading past it. Extending a file grows the block.
+* Accounting rules: "uncompressed" counts metadata at its stored size and embedded
+  data at its logical size; each object charges its owner 512 bytes for its dnode on
+  top of its blocks; the intent log's block is charged to nobody.
+* New files made by OpenZFS get an ACL derived from the mode *before* the umask;
+  ours get the one `chmod` to the final mode would give (also a state OpenZFS produces).
+* Fat ZAP blocks of folders are 16K; a micro ZAP grows by 512 bytes up to 128K first.
+
+### Not built yet (each is refused with its reason, not approximated)
+
+* Label state (marking the pool active with our host id while open, exported on close).
+  Until then we open only pools whose labels say exported and leave the labels alone.
+* Intent log claim and replay: a pool with un-replayed log records (any dataset) is
+  refused. `cloud-store` shows exactly this while Linux has it imported.
+* Freeing a block that a snapshot holds (deadlists), or one in a range with cloned
+  blocks (block reference table: read, not updated).
+* Symlinks, hard links, extended attributes, spill blocks, modes that need deny ACL
+  entries, changing owner or mode, registering a new attribute layout (so: a dataset
+  with no file yet cannot get its first one from us), project inheritance.
+* Growing a fat ZAP's pointer table (folders beyond roughly a hundred thousand entries),
+  gang blocks, quotas and reservations (datasets with either are refused), zvols.
+* Pools without `log_spacemap` (the direct path exists in code, with no test pool yet).
+* Write-through of file data (today a transaction group's file blocks are written when
+  it commits, and its changed blocks stay in memory until then: callers must commit
+  often) and eviction of clean cached blocks.
+* The mount service for writing, and blkd writing to a foreign disk: neither is started,
+  on purpose (gates 2 and 3).
+
+### What a first real write would need, in order
+
+1. The record of Section 8's item 7: `pool ... ready` and `check` against `cloud-store`
+   exported (today the report says: not exported; `skydrive` has an intent log to
+   replay; both are what a pool imported by Linux looks like).
+2. A current second copy of the data concerned (the copy to sdb).
+3. Scenario runs on a test pool made by OpenZFS **2.3.4** (the host's version; the VM
+   has 2.4.4) and at `cloud-store`'s metaslab size, on a pool aged by OpenZFS (many
+   metaslabs in use, outstanding logs, cloned blocks present).
+4. Josh's typed approval, for a named dataset and operation.
+
+## 11. What stays out
 
 Creating pools, datasets, snapshots or clones; send/receive; scrub and repair; mirror,
 raidz and dRAID; encryption; dedup; zvols (the `photos` volume is empty and is not
