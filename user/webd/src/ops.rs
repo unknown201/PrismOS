@@ -124,7 +124,7 @@ pub fn handle(conn: usize, text: &str) -> Frames {
             Some(t) => ("ok", t.to_string()),
             None => ("started", s),
         }),
-        "stdin" => stdin(rest).map(|_| ("ok", String::new())),
+        "stdin" => stdin(conn, rest).map(|_| ("ok", String::new())),
         "ps" => ps().map(|s| ("rows", s)),
         "nodes" => Ok(("rows", node_rows())),
         "pkgs" => text_call(ipc::Message::new(pkg::LIST), c_pkgd()).map(|t| ("rows", tsv(&t))),
@@ -164,7 +164,18 @@ fn run(conn: usize, id: u64, line: &str) -> Result<String, String> {
     };
     let program = *words.first().ok_or("empty command")?;
     let args = words[1..].join(" ");
-    let con = cap::mint(0, slots::ARG0, 0, Rights::SEND, id).map_err(|e| alloc::format!("console cap: {e:?}"))?;
+    // procd's request is the fields joined by NULs: a command line holds none (nor any other
+    // control character), so it cannot add a field (review D3).
+    if line.chars().any(|c| c.is_control() && c != '\t') {
+        return Err(String::from("a command line with a control character"));
+    }
+    let badge = {
+        let mut sh = SHARED.lock();
+        let b = sh.next_console;
+        sh.next_console += 1;
+        b
+    };
+    let con = cap::mint(0, slots::ARG0, 0, Rights::SEND, badge).map_err(|e| alloc::format!("console cap: {e:?}"))?;
     let blob = alloc::format!("{program}\0{args}\0\0{hint}\0");
     let r = ipc::Message::new(procd::RUN).bytes(blob.as_bytes()).cap(con).call(c_procd());
     let _ = cap::delete(con);
@@ -191,6 +202,7 @@ fn run(conn: usize, id: u64, line: &str) -> Result<String, String> {
     }
     SHARED.lock().sessions.push(Session {
         id,
+        badge,
         conn,
         pid,
         node: node.clone(),
@@ -216,12 +228,12 @@ fn running(pep: CapSlot, pid: u64) -> bool {
 
 /// Mark sessions whose program is no longer running as done.
 pub fn check_exits() {
-    let live: Vec<(u64, u64, CapSlot)> = SHARED.lock().sessions.iter().filter(|s| !s.done).map(|s| (s.id, s.pid, s.procd.unwrap_or(OWN_PROCD))).collect();
-    for (id, pid, pep) in live {
+    let live: Vec<(u64, u64, CapSlot)> = SHARED.lock().sessions.iter().filter(|s| !s.done).map(|s| (s.badge, s.pid, s.procd.unwrap_or(OWN_PROCD))).collect();
+    for (badge, pid, pep) in live {
         let gone = !running(pep, pid);
         if gone {
             let mut sh = SHARED.lock();
-            if let Some(s) = sh.sessions.iter_mut().find(|s| s.id == id) {
+            if let Some(s) = sh.sessions.iter_mut().find(|s| s.badge == badge) {
                 s.done = true;
             }
         }
@@ -238,12 +250,12 @@ pub fn release(s: Session) {
     }
 }
 
-/// "id\ttext": a line of input for a running program.
-fn stdin(rest: &str) -> Result<(), String> {
+/// "id\ttext": a line of input for a running program this connection started.
+fn stdin(conn: usize, rest: &str) -> Result<(), String> {
     let (id, text) = rest.split_once('\t').ok_or("expected id and text")?;
     let id: u64 = id.parse().map_err(|_| "bad id")?;
     let mut sh = SHARED.lock();
-    let s = sh.sessions.iter_mut().find(|s| s.id == id && !s.done).ok_or("no such program")?;
+    let s = sh.sessions.iter_mut().find(|s| s.id == id && s.conn == conn && !s.done).ok_or("no such program")?;
     s.input.extend(text.bytes());
     s.input.push_back(b'\r');
     let subs = s.subs.clone();

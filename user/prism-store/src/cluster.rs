@@ -29,8 +29,11 @@ const TAG_MASK: u64 = 0xffff << TAG_SHIFT;
 /// A node with a store: (tag, node name, its store's endpoint through the fabric).
 pub type Peer = (u16, String, CapSlot);
 
-/// Peers seen, and when (ms).
-static PEERS: Mutex<Option<(u64, Vec<Peer>)>> = Mutex::new(None);
+/// Peers seen through each fabric capability, and when (ms). The endpoints are fabricd's
+/// proxies, badged with the badge of the capability that looked them up: a program acting
+/// for several people (webd) keeps each person's apart, so one person's calls to another
+/// node's store never travel with someone else's badge (review D3).
+static PEERS: Mutex<Vec<(CapSlot, u64, Vec<Peer>)>> = Mutex::new(Vec::new());
 /// This node's (tag, name), and the node name of the program's info page when it was read
 /// (empty for services, which never move).
 static ME: Mutex<Option<(String, u16, String)>> = Mutex::new(None);
@@ -76,7 +79,7 @@ impl Cluster {
         {
             return (t, n);
         }
-        *PEERS.lock() = None;
+        PEERS.lock().clear();
         let m = match ipc::Message::new(fabric::SELF).call(self.fabric) {
             Ok(r) if r.label() == 0 => {
                 let mut b = [0u8; 128];
@@ -93,7 +96,7 @@ impl Cluster {
     /// Every other node with a store: (tag, name, endpoint).
     pub fn peers(&self) -> Vec<Peer> {
         let now = prism_rt::sys::uptime_ms();
-        if let Some((at, p)) = PEERS.lock().as_ref()
+        if let Some((_, at, p)) = PEERS.lock().iter().find(|e| e.0 == self.fabric)
             && now < at + REFRESH_MS
         {
             return p.clone();
@@ -125,7 +128,10 @@ impl Cluster {
                 }
             }
         }
-        let old = PEERS.lock().take().map(|(_, p)| p).unwrap_or_default();
+        let old = {
+            let mut all = PEERS.lock();
+            all.iter().position(|e| e.0 == self.fabric).map(|i| all.swap_remove(i).2).unwrap_or_default()
+        };
         let mut peers = Vec::new();
         for name in with_store.into_iter().filter(|n| *n != my_name) {
             let Some(&(_, id)) = ids.iter().find(|(n, _)| *n == name) else { continue };
@@ -140,8 +146,26 @@ impl Cluster {
                 peers.push((tag_of(id), name, c));
             }
         }
-        *PEERS.lock() = Some((now, peers.clone()));
+        // Proxies of nodes that left are given back.
+        for (_, name, c) in &old {
+            if !peers.iter().any(|(_, n, _)| n == name) {
+                let _ = prism_rt::cap::delete(*c);
+            }
+        }
+        PEERS.lock().push((self.fabric, now, peers.clone()));
         peers
+    }
+
+    /// The other nodes' store endpoints looked up through `fabric` are given back: its holder
+    /// stops acting for whoever it was badged for (webd, when a person's session ends).
+    pub fn forget(fabric: CapSlot) {
+        let gone = {
+            let mut all = PEERS.lock();
+            all.iter().position(|e| e.0 == fabric).map(|i| all.swap_remove(i).2).unwrap_or_default()
+        };
+        for (_, _, c) in gone {
+            let _ = prism_rt::cap::delete(c);
+        }
     }
 
     fn peer(&self, tag: u16) -> R<Store> {

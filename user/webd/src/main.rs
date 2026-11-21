@@ -112,9 +112,33 @@ fn mint_caps(badge: u64) -> Option<Caps> {
     Some(Caps { badge, procd: m(OWN_PROCD)?, pkgd: m(OWN_PKGD)?, svc: m(OWN_SVC)?, store: m(OWN_STORE)?, fabric: m(OWN_FABRIC)? })
 }
 
-fn drop_caps(c: Caps) {
+fn drop_caps(c: Caps, name: &str) {
+    // Other nodes' stores looked up through this person's fabric capability first: those
+    // proxies are badged for them too.
+    prism_store::Cluster::forget(c.fabric);
     for s in [c.procd, c.pkgd, c.svc, c.store, c.fabric] {
         let _ = cap::delete(s);
+    }
+    dprintln!("webd: {name}'s session {:#x} ended: its capabilities are deleted", c.badge as u32);
+}
+
+/// Every session webd holds capabilities for is asked about again; those authd no longer
+/// knows (logout elsewhere, `user kick`, expiry) lose them now, whether or not their
+/// browser is still there (review D3).
+fn sweep_people() {
+    let now = sys::uptime_ms();
+    let due: Vec<String> = PEOPLE.lock().iter().filter(|e| now >= e.3 + RECHECK_MS).map(|e| e.0.clone()).collect();
+    for secret in due {
+        let live = ipc::Message::new(auth::SESSION).bytes(secret.as_bytes()).call(AUTHD).ok().is_some_and(|r| r.label() == 0);
+        let mut people = PEOPLE.lock();
+        let Some(i) = people.iter().position(|e| e.0 == secret) else { continue };
+        if live {
+            people[i].3 = now;
+        } else {
+            let (_, caps, name, _) = people.remove(i);
+            drop(people);
+            drop_caps(caps, &name);
+        }
     }
 }
 
@@ -148,7 +172,8 @@ fn who_is(cookie: Option<&str>) -> Option<(Caps, String)> {
         None => {
             // Ended (logout, `user kick`, authd restarted): forget it.
             if let Some(i) = people.iter().position(|(s, _, _, _)| s == secret) {
-                drop_caps(people.remove(i).1);
+                let (_, caps, name, _) = people.remove(i);
+                drop_caps(caps, &name);
             }
             None
         }
@@ -172,10 +197,12 @@ const FRAME_PAGES: u64 = (FRAME_BYTES / 4096) as u64;
 /// Keep this much of a download queued in the connection.
 const TX_HIGH: usize = 512 << 10;
 
-/// A web-started program's console: the badge on its console cap is the command id the
-/// browser chose, so its output finds its way back.
+/// A web-started program's console. The badge on its console cap is webd's own, unique
+/// (`next_console`); the browser's command id only labels its output on the connection
+/// that started it (review D3: two tabs or two people choosing the same id see their own).
 pub struct Session {
     pub id: u64,
+    pub badge: u64,
     pub conn: usize,
     pub pid: u64,
     pub node: String,
@@ -189,6 +216,8 @@ pub struct Session {
 
 pub struct Shared {
     pub sessions: Vec<Session>,
+    /// The console badge of the next web-started program (never 0: that is the machine).
+    pub next_console: u64,
     pub net_ntf: CapSlot,
     pub node: String,
     /// A certificate was found and port 443 is open.
@@ -197,7 +226,7 @@ pub struct Shared {
     pub cluster: String,
 }
 
-pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), net_ntf: 0, node: String::new(), https: false, cluster: String::new() });
+pub static SHARED: Mutex<Shared> = Mutex::new(Shared { sessions: Vec::new(), next_console: 1, net_ntf: 0, node: String::new(), https: false, cluster: String::new() });
 
 // --- the console side: programs talk to us like they talk to the console service --------------
 
@@ -226,7 +255,7 @@ fn main(_arg: u64) {
                 // or a keyed node's procd through the fabric) may land in the latest one; a
                 // program's write naming no live session is dropped, never put into someone
                 // else's terminal.
-                let i = sh.sessions.iter().position(|s| s.id == badge && !s.done).or_else(|| if badge == 0 { sh.sessions.iter().rposition(|s| !s.done) } else { None });
+                let i = sh.sessions.iter().position(|s| s.badge == badge && !s.done).or_else(|| if badge == 0 { sh.sessions.iter().rposition(|s| !s.done) } else { None });
                 if let Some(i) = i {
                     sh.sessions[i].out.extend_from_slice(&scratch[..n]);
                 }
@@ -239,7 +268,7 @@ fn main(_arg: u64) {
                 let badge = msg.badge();
                 let mut sh = SHARED.lock();
                 let mut n = 0;
-                if let Some(s) = sh.sessions.iter_mut().find(|s| s.id == badge) {
+                if let Some(s) = sh.sessions.iter_mut().find(|s| s.badge == badge) {
                     n = s.input.len().min(console::MAX_BYTES - 8);
                     for (i, b) in s.input.drain(..n).enumerate() {
                         scratch[i] = b;
@@ -254,7 +283,7 @@ fn main(_arg: u64) {
                 match r {
                     Ok((n, mine)) => {
                         let mut sh = SHARED.lock();
-                        if let Some(s) = sh.sessions.iter_mut().find(|s| s.id == badge) {
+                        if let Some(s) = sh.sessions.iter_mut().find(|s| s.badge == badge) {
                             s.subs.push(mine);
                         }
                         drop(sh);
@@ -266,7 +295,7 @@ fn main(_arg: u64) {
             console::CLEAR => {
                 let badge = msg.badge();
                 let mut sh = SHARED.lock();
-                if let Some(s) = sh.sessions.iter_mut().find(|s| s.id == badge) {
+                if let Some(s) = sh.sessions.iter_mut().find(|s| s.badge == badge) {
                     s.out.extend_from_slice(b"\x1b[2J");
                 }
                 let ntf = sh.net_ntf;
@@ -518,6 +547,7 @@ extern "C" fn net_thread(ntf: u64) -> ! {
         // Programs that finished (procd signalled, or once a second).
         if !setup && bits & (BIT_EXIT | BIT_TIMER) != 0 {
             ops::check_exits();
+            sweep_people();
         }
 
         for (i, slot) in conns.iter_mut().enumerate() {
@@ -1020,7 +1050,9 @@ fn handle_request(c: &mut Conn, req: &http::Request, body_start: usize, files: &
                 let _ = ipc::Message::new(auth::LOGOUT).word(caps.badge).call(AUTHD);
                 let mut people = PEOPLE.lock();
                 if let Some(i) = people.iter().position(|e| e.1.badge == caps.badge) {
-                    drop_caps(people.remove(i).1);
+                    let (_, caps, name, _) = people.remove(i);
+                    drop(people);
+                    drop_caps(caps, &name);
                 }
             }
             c.who = None;
