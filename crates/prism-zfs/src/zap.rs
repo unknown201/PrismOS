@@ -61,6 +61,81 @@ impl Entry {
     }
 }
 
+/// Longest name a micro ZAP entry holds (50 bytes with its NUL).
+pub const MICRO_NAME_MAX: usize = 49;
+
+fn micro_name(entry: &[u8]) -> &[u8] {
+    let end = entry[14..64].iter().position(|&b| b == 0).unwrap_or(50);
+    &entry[14..14 + end]
+}
+
+/// Add `name` = `value` to a micro ZAP's block. False: the block is full (the caller
+/// grows it, or converts the object). A name already there is an error.
+pub fn micro_add(block: &mut [u8], name: &str, value: u64) -> Result<bool> {
+    if le64(block, 0) != BLOCK_MICRO {
+        return Err(Error::Corrupt("zap: not a micro ZAP"));
+    }
+    if name.is_empty() || name.len() > MICRO_NAME_MAX || name.as_bytes().contains(&0) {
+        return Err(Error::Unsupported("a name too long for a micro ZAP".into()));
+    }
+    let salt = le64(block, 8);
+    let h = hash(salt, name.as_bytes());
+    // Entries with the same hash are told apart by a number: take the lowest unused.
+    let (mut free, mut taken) = (None, Vec::new());
+    for (i, e) in block[64..].chunks_exact(64).enumerate() {
+        if e[14] == 0 {
+            free = free.or(Some(i));
+            continue;
+        }
+        if micro_name(e) == name.as_bytes() {
+            return Err(Error::Io(alloc::format!("{name:?} exists already")));
+        }
+        if hash(salt, micro_name(e)) == h {
+            taken.push(u32::from_le_bytes(e[8..12].try_into().unwrap()));
+        }
+    }
+    let Some(slot) = free else { return Ok(false) };
+    let cd = (0u32..).find(|c| !taken.contains(c)).unwrap();
+    let e = &mut block[64 + slot * 64..128 + slot * 64];
+    e.fill(0);
+    e[0..8].copy_from_slice(&value.to_le_bytes());
+    e[8..12].copy_from_slice(&cd.to_le_bytes());
+    e[14..14 + name.len()].copy_from_slice(name.as_bytes());
+    Ok(true)
+}
+
+/// The value of `name` in a micro ZAP's block.
+pub fn micro_get(block: &[u8], name: &str) -> Option<u64> {
+    block[64..].chunks_exact(64).find(|e| e[14] != 0 && micro_name(e) == name.as_bytes()).map(|e| le64(e, 0))
+}
+
+/// Set the value of `name` in a micro ZAP's block; false if it has no such entry.
+pub fn micro_set(block: &mut [u8], name: &str, value: u64) -> bool {
+    for e in block[64..].chunks_exact_mut(64) {
+        if e[14] != 0 && micro_name(e) == name.as_bytes() {
+            e[0..8].copy_from_slice(&value.to_le_bytes());
+            return true;
+        }
+    }
+    false
+}
+
+/// Remove `name` from a micro ZAP's block; false if it has no such entry.
+pub fn micro_remove(block: &mut [u8], name: &str) -> bool {
+    for e in block[64..].chunks_exact_mut(64) {
+        if e[14] != 0 && micro_name(e) == name.as_bytes() {
+            e.fill(0);
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a ZAP object's first block is a micro ZAP's.
+pub fn is_micro(first_block: &[u8]) -> bool {
+    le64(first_block, 0) == BLOCK_MICRO
+}
+
 /// Bytes of a chunk chain in a leaf: `len` bytes starting at chunk `first`.
 fn chain(leaf: &[u8], chunks_at: usize, count: usize, first: u16, len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(len);

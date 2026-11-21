@@ -65,7 +65,10 @@ impl BlkPtr {
         }
         let w = |i: usize| le64(b, i * 8);
         let prop = w(6);
-        if prop >> 63 == 0 && b[..SIZE].iter().any(|&x| x != 0) {
+        // A hole carries no byte-order mark (OpenZFS sets only its size, type, level and
+        // birth); anything stored or embedded does.
+        let hole = b[..16].iter().all(|&x| x == 0) && prop >> 39 & 1 == 0;
+        if prop >> 63 == 0 && !hole {
             return Err(Error::Unsupported("a big-endian pool".into()));
         }
         let (compression, object_type, level) = ((prop >> 32 & 0x7F) as u8, (prop >> 48 & 0xFF) as u8, (prop >> 56 & 0x1F) as u8);
@@ -122,7 +125,8 @@ impl BlkPtr {
                 if self.birth == 0 {
                     return Ok(b); // never written: all zeros
                 }
-                put(&mut b, 6, sectors(self.lsize)? | (COMPRESS_OFF as u64) << 32 | (CHECKSUM_OFF as u64) << 40 | common);
+                // As OpenZFS writes a hole: size, type and level only.
+                put(&mut b, 6, sectors(self.lsize)? | (self.object_type as u64) << 48 | (self.level as u64 & 0x1F) << 56);
                 put(&mut b, 10, self.birth);
             }
             Kind::Stored(dvas) => {

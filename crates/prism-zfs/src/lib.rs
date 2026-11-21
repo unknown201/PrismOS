@@ -1,7 +1,9 @@
-//! Read-only ZFS, sans I/O: the on-disk formats of an OpenZFS pool and a reader over
-//! whatever gives it sectors (`Disks`). PrismOS reads an existing pool in place with this
-//! (single-guest roadmap, Section 6: the host's 47 TB pool on two USB drives) and never
-//! writes one: nothing in this crate can.
+//! ZFS, sans I/O: the on-disk formats of an OpenZFS pool, a reader over whatever gives it
+//! sectors (`Disks`), and a writer (`txg::Writer`) over what can also store them
+//! (`DisksMut`). PrismOS reads an existing pool in place with this (single-guest roadmap,
+//! Section 6: the host's 47 TB pool on two USB drives). Writing is under construction
+//! (docs/proposals/2026-11-21-native-zfs-rw.md) and is only ever given image files of
+//! test pools: a service that holds a `Disks` cannot write.
 //!
 //! Scope, set by that pool: single-disk top-level vdevs (a stripe; no mirror or raidz),
 //! lz4 or no compression, fletcher4 and SHA-256 checksums, embedded block pointers,
@@ -15,6 +17,7 @@
 
 extern crate alloc;
 
+pub mod allocator;
 pub mod blkptr;
 pub mod dmu;
 pub mod fletcher;
@@ -23,7 +26,9 @@ pub mod lz4;
 pub mod pool;
 pub mod space;
 pub mod spacemap;
+pub mod txg;
 pub mod zap;
+pub mod zil;
 
 use alloc::string::String;
 
@@ -54,6 +59,8 @@ pub trait Disks {
 /// returns once everything written so far is on stable storage (a commit depends on it).
 pub trait DisksMut: Disks {
     fn write(&mut self, vdev: u64, offset: u64, data: &[u8]) -> Result<()>;
+    /// Bytes of the whole device (its last two labels are found from it).
+    fn size(&mut self, vdev: u64) -> Result<u64>;
     fn flush(&mut self) -> Result<()>;
 }
 

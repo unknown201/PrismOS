@@ -190,6 +190,42 @@ impl Pool {
         Ok(dir)
     }
 
+    /// Every dataset of the pool at its current (head) state: its name ("" is the root
+    /// dataset), its directory object and its dataset object.
+    pub fn head_datasets(&self, disks: &mut dyn Disks) -> Result<Vec<(String, u64, u64)>> {
+        let root = self.number(disks, 1, "root_dataset")?.ok_or(Error::Corrupt("the pool has no root dataset"))?;
+        let mut out = Vec::new();
+        let mut todo = vec![(String::new(), root)];
+        while let Some((name, object)) = todo.pop() {
+            let dir = self.mos.object(disks, object)?;
+            if dir.bonus_type != dmu::OT_DSL_DIR || dir.bonus.len() < 40 {
+                return Err(Error::Corrupt("not a dataset directory"));
+            }
+            if le64(&dir.bonus, 8) != 0 {
+                out.push((name.clone(), object, le64(&dir.bonus, 8)));
+            }
+            for child in self.table(disks, le64(&dir.bonus, 32))? {
+                if !child.name.starts_with('$') {
+                    let path = if name.is_empty() { child.name.clone() } else { format!("{name}/{}", child.name) };
+                    todo.push((path, child.number()));
+                }
+            }
+            if out.len() + todo.len() > 100_000 {
+                return Err(Error::Corrupt("dataset directories loop"));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The object set of dataset object `dataset` (a file system's or a volume's).
+    pub fn dataset_objset(&self, disks: &mut dyn Disks, dataset: u64) -> Result<ObjSet> {
+        let dataset = self.mos.object(disks, dataset)?;
+        if dataset.bonus_type != dmu::OT_DSL_DATASET || dataset.bonus.len() < 256 {
+            return Err(Error::Corrupt("not a dataset"));
+        }
+        ObjSet::open(disks, &BlkPtr::parse(&dataset.bonus[128..])?)
+    }
+
     /// The names of the datasets directly under `path`.
     pub fn datasets(&self, disks: &mut dyn Disks, path: &str) -> Result<Vec<String>> {
         let dir = self.dsl_dir(disks, path)?;

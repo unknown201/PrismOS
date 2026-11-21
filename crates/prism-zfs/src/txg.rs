@@ -1,0 +1,731 @@
+//! The write path's core: objects whose blocks are changed in memory and written out
+//! copy-on-write, object sets of such objects, and the writer that commits a transaction
+//! group (space maps, the meta object set, the uberblock).
+//!
+//! Nothing here overwrites a block the pool's current uberblock can reach: new blocks go
+//! to space the space maps call free, and the uberblock written last is the commit.
+
+use alloc::collections::BTreeMap;
+use alloc::format;
+use alloc::vec;
+use alloc::vec::Vec;
+
+use crate::allocator::Allocator;
+use crate::blkptr::{self, BlkPtr, Kind};
+use crate::dmu::{self, DNODE_BYTES, Dnode, ObjSet};
+use crate::label::{self, Uberblock};
+use crate::pool::Pool;
+use crate::spacemap::{self, Batch, Header};
+use crate::space::LogMap;
+use crate::{DATA_START, Disks, DisksMut, Error, Result, fletcher, le64, lz4, zap};
+
+/// Space charged for blocks born, less blocks freed: bytes on disk (every copy), stored
+/// bytes and logical bytes (one copy each).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Usage {
+    pub used: i64,
+    pub compressed: i64,
+    pub uncompressed: i64,
+}
+
+impl Usage {
+    fn count(&mut self, bp: &BlkPtr, sign: i64) {
+        if let Kind::Stored(_) = bp.kind {
+            self.used += sign * bp.asize() as i64;
+            self.compressed += sign * bp.psize as i64;
+            self.uncompressed += sign * bp.lsize as i64;
+        }
+    }
+}
+
+/// What writing blocks needs: the disks, the allocator, the transaction group, and how
+/// blocks of the object set at hand are stored.
+pub(crate) struct Sync<'a> {
+    pub disks: &'a mut dyn DisksMut,
+    pub pool: &'a Pool,
+    pub alloc: &'a mut Allocator,
+    pub txg: u64,
+    /// The meta object set: three copies of everything.
+    pub mos: bool,
+    /// Whether lz4 may be used at all, and for file data.
+    pub lz4: bool,
+    pub compress_data: bool,
+    /// Store everything as it is (late passes of a commit, so sizes stop changing).
+    pub raw: bool,
+    pub usage: Usage,
+}
+
+impl Sync<'_> {
+    /// A block is no longer referenced: give its space back.
+    pub fn kill(&mut self, bp: &BlkPtr) -> Result<()> {
+        let Kind::Stored(dvas) = &bp.kind else { return Ok(()) };
+        if bp.dedup {
+            return Err(Error::Unsupported("freeing a deduplicated block".into()));
+        }
+        for dva in dvas {
+            self.alloc.free(self.pool, &mut *self.disks, dva, bp.birth == self.txg)?;
+        }
+        self.usage.count(bp, -1);
+        Ok(())
+    }
+
+    /// Store `data` as the new contents of the block `old` points to, and return its new
+    /// pointer. A block already written in this transaction group is rewritten in place
+    /// when its stored size allows; anything older is left untouched and freed.
+    pub fn write_block(&mut self, old: &BlkPtr, data: &[u8], object_type: u8, level: u8, fill: u64, metadata: bool) -> Result<BlkPtr> {
+        let lsize = data.len();
+        if lsize == 0 || lsize % 512 != 0 {
+            return Err(Error::Corrupt("a block that is not whole sectors"));
+        }
+        if object_type != dmu::OT_OBJSET && data.iter().all(|b| *b == 0) {
+            if old.is_hole() {
+                return Ok(old.clone());
+            }
+            self.kill(old)?;
+            return Ok(BlkPtr::hole(lsize, object_type, level, self.txg));
+        }
+        let sector = self.alloc.sector() as usize;
+        // Compressed only if that saves an eighth, as OpenZFS decides; stored sizes are
+        // whole sectors of the pool.
+        let limit = (lsize - (lsize >> 3)) / sector * sector;
+        let packed = if !self.raw && self.lz4 && (metadata || self.compress_data) && limit >= sector { lz4::compress(data, limit) } else { None };
+        let (compression, mut physical) = match packed {
+            Some(p) => (blkptr::COMPRESS_LZ4, p),
+            None => (blkptr::COMPRESS_OFF, data.to_vec()),
+        };
+        if compression == blkptr::COMPRESS_LZ4 {
+            physical.resize(physical.len().next_multiple_of(sector), 0);
+        }
+        let psize = physical.len();
+        let checksum = fletcher::fletcher4(&physical);
+        physical.resize(psize.next_multiple_of(sector), 0);
+        let asize = physical.len() as u64;
+        let copies = if self.mos { 3 } else if metadata { 2 } else { 1 };
+        let reuse = match &old.kind {
+            Kind::Stored(dvas) if old.birth == self.txg && dvas.len() == copies && dvas.iter().all(|d| d.asize == asize && !d.gang) => Some(dvas.clone()),
+            _ => None,
+        };
+        let dvas = match reuse {
+            Some(dvas) => {
+                self.usage.count(old, -1);
+                dvas
+            }
+            None => {
+                self.kill(old)?;
+                let mut dvas: Vec<blkptr::Dva> = Vec::new();
+                for _ in 0..copies {
+                    let avoid: Vec<u64> = dvas.iter().map(|d| d.vdev).collect();
+                    dvas.push(self.alloc.alloc(self.pool, &mut *self.disks, asize, &avoid)?);
+                }
+                dvas
+            }
+        };
+        for dva in &dvas {
+            self.disks.write(dva.vdev, DATA_START + dva.offset, &physical)?;
+        }
+        let bp = BlkPtr { kind: Kind::Stored(dvas), lsize, psize, compression, checksum_kind: blkptr::CHECKSUM_FLETCHER4, object_type, level, birth: self.txg, fill, checksum, dedup: false };
+        self.usage.count(&bp, 1);
+        Ok(bp)
+    }
+}
+
+struct Block {
+    data: Vec<u8>,
+    dirty: bool,
+}
+
+/// An object being read and changed: its dnode and the blocks touched so far, by
+/// (level, block number). Blocks stay here for the whole transaction group, so a block
+/// written out early can be changed again.
+pub(crate) struct Object {
+    pub dnode: Dnode,
+    blocks: BTreeMap<(u8, u64), Block>,
+}
+
+impl Object {
+    pub fn open(dnode: Dnode) -> Object {
+        Object { dnode, blocks: BTreeMap::new() }
+    }
+
+    /// The pointer to a block, as things stand in memory.
+    fn bp(&mut self, disks: &mut dyn Disks, level: u8, id: u64) -> Result<BlkPtr> {
+        if level + 1 >= self.dnode.levels {
+            let hole = BlkPtr::hole(self.dnode.size_at(level), self.dnode.object_type, level, 0);
+            return Ok(usize::try_from(id).ok().and_then(|i| self.dnode.pointers.get(i)).cloned().unwrap_or(hole));
+        }
+        let shift = self.dnode.fanout_shift();
+        let slot = (id & ((1 << shift) - 1)) as usize * blkptr::SIZE;
+        let parent = self.load(disks, level + 1, id >> shift)?;
+        BlkPtr::parse(&parent.data[slot..slot + blkptr::SIZE])
+    }
+
+    fn load(&mut self, disks: &mut dyn Disks, level: u8, id: u64) -> Result<&mut Block> {
+        if !self.blocks.contains_key(&(level, id)) {
+            let bp = self.bp(disks, level, id)?;
+            let size = self.dnode.size_at(level);
+            let mut data = if bp.is_hole() { Vec::new() } else { bp.read(disks)? };
+            data.resize(size, 0);
+            self.blocks.insert((level, id), Block { data, dirty: false });
+        }
+        Ok(self.blocks.get_mut(&(level, id)).unwrap())
+    }
+
+    /// Add a level: the dnode's pointers move into a new indirect block.
+    fn grow(&mut self) -> Result<()> {
+        let level = self.dnode.levels;
+        let mut data = vec![0u8; 1 << self.dnode.indirect_shift];
+        for (i, p) in self.dnode.pointers.iter_mut().enumerate() {
+            data[i * blkptr::SIZE..(i + 1) * blkptr::SIZE].copy_from_slice(&p.encode()?);
+            *p = BlkPtr::hole(data.len(), self.dnode.object_type, level, 0);
+        }
+        self.blocks.insert((level, 0), Block { data, dirty: true });
+        self.dnode.levels += 1;
+        Ok(())
+    }
+
+    /// Make the tree tall enough for data block `id`.
+    fn reach(&mut self, id: u64) -> Result<()> {
+        loop {
+            let span = (self.dnode.levels as u32 - 1) * self.dnode.fanout_shift();
+            if span >= 64 || id >> span < self.dnode.pointers.len() as u64 {
+                return Ok(());
+            }
+            self.grow()?;
+        }
+    }
+
+    /// `len` bytes of the object's contents from `offset`, as changed so far.
+    pub fn read(&mut self, disks: &mut dyn Disks, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let size = self.dnode.block_size as u64;
+        let mut out = Vec::with_capacity(len);
+        let mut at = offset;
+        while out.len() < len {
+            let within = (at % size) as usize;
+            let take = (size as usize - within).min(len - out.len());
+            out.extend_from_slice(&self.load(disks, 0, at / size)?.data[within..within + take]);
+            at += take as u64;
+        }
+        Ok(out)
+    }
+
+    /// Change `data.len()` bytes of the object's contents at `offset`. The object grows
+    /// (in whole blocks) to hold them.
+    pub fn write(&mut self, disks: &mut dyn Disks, offset: u64, data: &[u8]) -> Result<()> {
+        if data.is_empty() {
+            return Ok(());
+        }
+        let size = self.dnode.block_size as u64;
+        let last = (offset + data.len() as u64 - 1) / size;
+        self.reach(last)?;
+        let (mut at, mut done) = (offset, 0);
+        while done < data.len() {
+            let within = (at % size) as usize;
+            let take = (size as usize - within).min(data.len() - done);
+            let piece = &data[done..done + take];
+            let id = at / size;
+            if take == size as usize && !self.blocks.contains_key(&(0, id)) {
+                // A whole block: what was there need not be read.
+                self.blocks.insert((0, id), Block { data: piece.to_vec(), dirty: true });
+            } else {
+                let block = self.load(disks, 0, id)?;
+                if &block.data[within..within + take] != piece {
+                    block.data[within..within + take].copy_from_slice(piece);
+                    block.dirty = true;
+                }
+            }
+            at += take as u64;
+            done += take;
+        }
+        self.dnode.max_block = self.dnode.max_block.max(last);
+        Ok(())
+    }
+
+    /// Write every changed block, lowest level first; the dnode then points at the new
+    /// tree and counts its space.
+    pub fn sync(&mut self, ctx: &mut Sync) -> Result<()> {
+        let shift = self.dnode.fanout_shift();
+        let object_type = self.dnode.object_type;
+        let metadata_object = !matches!(object_type, dmu::OT_PLAIN_FILE | dmu::OT_ZVOL);
+        for level in 0..self.dnode.levels {
+            let ids: Vec<u64> = self.blocks.range((level, 0)..=(level, u64::MAX)).filter(|(_, b)| b.dirty).map(|(k, _)| k.1).collect();
+            for id in ids {
+                let old = self.bp(&mut *ctx.disks, level, id)?;
+                let block = self.blocks.get_mut(&(level, id)).unwrap();
+                block.dirty = false;
+                let fill = if level > 0 {
+                    let mut fill = 0;
+                    for raw in block.data.chunks_exact(blkptr::SIZE) {
+                        let child = BlkPtr::parse(raw)?;
+                        if !child.is_hole() {
+                            fill += child.fill;
+                        }
+                    }
+                    fill
+                } else if object_type == dmu::OT_DNODE {
+                    block.data.chunks_exact(DNODE_BYTES).filter(|d| d[0] != 0).count() as u64
+                } else {
+                    1
+                };
+                let new = ctx.write_block(&old, &block.data, object_type, level, fill, level > 0 || metadata_object)?;
+                self.dnode.used = (self.dnode.used + new.asize()).saturating_sub(old.asize());
+                if level + 1 >= self.dnode.levels {
+                    let slot = self.dnode.pointers.get_mut(id as usize).ok_or(Error::Corrupt("a block beyond its object's tree"))?;
+                    *slot = new;
+                } else {
+                    let raw = new.encode()?;
+                    let slot = (id & ((1 << shift) - 1)) as usize * blkptr::SIZE;
+                    let parent = self.load(&mut *ctx.disks, level + 1, id >> shift)?;
+                    if parent.data[slot..slot + blkptr::SIZE] != raw {
+                        parent.data[slot..slot + blkptr::SIZE].copy_from_slice(&raw);
+                        parent.dirty = true;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+/// An object set being changed: its objects by number, written through its meta dnode
+/// into a new object-set block.
+pub(crate) struct Set {
+    phys: Vec<u8>,
+    phys_dirty: bool,
+    pub root: BlkPtr,
+    meta: Object,
+    objects: BTreeMap<u64, Object>,
+}
+
+impl Set {
+    pub fn open(os: &ObjSet) -> Set {
+        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new() }
+    }
+
+    /// Make the next sync write the object-set block even if nothing in it changed.
+    pub fn touch(&mut self) {
+        self.phys_dirty = true;
+    }
+
+    pub fn object(&mut self, disks: &mut dyn Disks, id: u64) -> Result<&mut Object> {
+        if !self.objects.contains_key(&id) {
+            let raw = self.meta.read(disks, id * DNODE_BYTES as u64, DNODE_BYTES)?;
+            let dnode = Dnode::parse(&raw)?.ok_or(Error::Io(format!("object {id} does not exist")))?;
+            self.objects.insert(id, Object::open(dnode));
+        }
+        Ok(self.objects.get_mut(&id).unwrap())
+    }
+
+    /// Give `dnode` the lowest free object number.
+    pub fn create(&mut self, disks: &mut dyn Disks, dnode: Dnode) -> Result<u64> {
+        let end = (self.meta.dnode.max_block + 2) * (self.meta.dnode.block_size / DNODE_BYTES) as u64;
+        for id in 1..end {
+            if self.objects.contains_key(&id) {
+                continue;
+            }
+            if self.meta.read(disks, id * DNODE_BYTES as u64, 1)?[0] == 0 {
+                self.objects.insert(id, Object::open(dnode));
+                return Ok(id);
+            }
+        }
+        Err(Error::Corrupt("object set: no free object number where one must be"))
+    }
+
+    /// Write everything changed and return the pointer to the new object-set block (the
+    /// old pointer if nothing changed).
+    pub fn sync(&mut self, ctx: &mut Sync) -> Result<BlkPtr> {
+        for (id, object) in self.objects.iter_mut() {
+            object.sync(ctx)?;
+            self.meta.write(&mut *ctx.disks, id * DNODE_BYTES as u64, &object.dnode.encode()?)?;
+        }
+        self.meta.sync(ctx)?;
+        let meta = self.meta.dnode.encode()?;
+        if self.phys[..DNODE_BYTES] != meta {
+            self.phys[..DNODE_BYTES].copy_from_slice(&meta);
+            self.phys_dirty = true;
+        }
+        if self.phys_dirty {
+            let fill = self.meta.dnode.pointers.iter().filter(|p| !p.is_hole()).map(|p| p.fill).sum();
+            self.root = ctx.write_block(&self.root.clone(), &self.phys, dmu::OT_OBJSET, 0, fill, true)?;
+            self.phys_dirty = false;
+        }
+        Ok(self.root.clone())
+    }
+}
+
+/// Features that may be active "for write" on a pool we write, because the write path
+/// maintains what they stand for (design doc, Section 7).
+const WRITABLE: [&str; 9] = [
+    "com.delphix:empty_bpobj",
+    "com.delphix:spacemap_histogram",
+    "com.delphix:enabled_txg",
+    "org.zfsonlinux:userobj_accounting",
+    "org.zfsonlinux:project_quota",
+    "com.delphix:spacemap_v2",
+    "com.delphix:log_spacemap",
+    "org.openzfs:zilsaxattr",
+    "com.fudosecurity:block_cloning",
+];
+
+// dsl_dir_phys, in a dataset directory's bonus area.
+const DIR_USED: usize = 40;
+const DIR_RESERVED: usize = 72;
+const DIR_FLAGS: usize = 96;
+const DIR_BREAKDOWN: usize = 104;
+const BREAKDOWN_HEAD: usize = 0;
+const BREAKDOWN_CHILD: usize = 2;
+
+/// A pool open for writing.
+pub struct Writer {
+    pub pool: Pool,
+    /// The transaction group being collected (the pool's last one plus one).
+    pub txg: u64,
+    alloc: Allocator,
+    mos: Set,
+    usage: Usage,
+    lz4: bool,
+    two_word_entries: bool,
+    /// The pool's table of log space maps, when it uses them.
+    log_zap: Option<u64>,
+    /// The table of features needed to write the pool, with their reference counts.
+    features_for_write: u64,
+    /// The `$MOS` and root dataset directories (space of the meta object set is charged
+    /// to the first and, as a child's, to the second), and their bonus areas as of the
+    /// last commit.
+    mos_dir: (u64, Vec<u8>),
+    root_dir: (u64, Vec<u8>),
+}
+
+/// What a commit has made so far (its passes repeat the space bookkeeping).
+#[derive(Default)]
+struct Commit {
+    /// Metaslab space maps written or made: (vdev, metaslab) -> (object, header).
+    maps: BTreeMap<(u64, u64), (u64, Header)>,
+    /// The group's log space map: its object and the bytes of entries written.
+    log: Option<(u64, usize)>,
+    log_entries: Vec<spacemap::Entry>,
+}
+
+/// Add `name` = `value` to a table object.
+pub(crate) fn zap_add(object: &mut Object, disks: &mut dyn Disks, name: &str, value: u64) -> Result<()> {
+    let size = object.dnode.block_size;
+    let mut block = object.read(disks, 0, size)?;
+    if !zap::is_micro(&block) {
+        return Err(Error::Unsupported("adding to a fat ZAP".into()));
+    }
+    if !zap::micro_add(&mut block, name, value)? {
+        return Err(Error::Unsupported("growing a micro ZAP".into()));
+    }
+    object.write(disks, 0, &block)
+}
+
+/// Add `delta` to the number `name` has in a table object.
+pub(crate) fn zap_change(object: &mut Object, disks: &mut dyn Disks, name: &str, delta: i64) -> Result<()> {
+    let size = object.dnode.block_size;
+    let mut block = object.read(disks, 0, size)?;
+    if !zap::is_micro(&block) {
+        return Err(Error::Unsupported("changing a number in a fat ZAP".into()));
+    }
+    let old = zap::micro_get(&block, name).ok_or(Error::Corrupt("a table lacks an entry it must have"))?;
+    zap::micro_set(&mut block, name, old.checked_add_signed(delta).ok_or(Error::Corrupt("a count below zero"))?);
+    object.write(disks, 0, &block)
+}
+
+fn why(what: &str) -> Error {
+    Error::Unsupported(format!("not opened for writing: {what}"))
+}
+
+impl Writer {
+    /// Open the pool on `disks` for writing, or say why not. Nothing is written here.
+    pub fn open(disks: &mut dyn DisksMut) -> Result<Writer> {
+        let pool = Pool::open(&mut *disks)?;
+        for l in &pool.labels {
+            if l.state != label::STATE_EXPORTED {
+                return Err(why(&format!("the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.hostname)));
+            }
+            if let Some(special) = l.special {
+                return Err(why(special));
+            }
+            if l.ashift != pool.labels[0].ashift || !(9..=13).contains(&l.ashift) {
+                return Err(why("vdevs with different or unusual sector sizes"));
+            }
+        }
+        let (read, write) = pool.active_features(&mut *disks)?;
+        if let Some(f) = write.iter().find(|f| !WRITABLE.contains(&f.as_str())) {
+            return Err(why(&format!("feature {f} is in use")));
+        }
+        let directory = pool.table(&mut *disks, 1)?;
+        let entry = |name: &str| directory.iter().find(|e| e.name == name);
+        if entry("com.delphix:zpool_checkpoint").is_some() {
+            return Err(why("the pool has a checkpoint"));
+        }
+        if entry("scan").is_some_and(|e| e.values.get(1) == Some(&1)) {
+            return Err(why("a scrub or resilver is in progress"));
+        }
+        let datasets = pool.head_datasets(&mut *disks)?;
+        for (name, _, dataset) in &datasets {
+            let log = pool.dataset_objset(&mut *disks, *dataset)?.intent_log()?;
+            if !crate::zil::is_empty(&mut *disks, &log)? {
+                return Err(why(&format!("dataset {name:?} has an intent log to replay")));
+            }
+        }
+        let root = entry("root_dataset").ok_or(Error::Corrupt("the pool has no root dataset"))?.number();
+        let root_bonus = pool.mos_object(&mut *disks, root)?.bonus;
+        let children = le64(root_bonus.get(32..40).ok_or(Error::Corrupt("dataset directory: short"))?, 0);
+        let mos_dir = pool.table(&mut *disks, children)?.into_iter().find(|e| e.name == "$MOS").ok_or(Error::Corrupt("the pool has no $MOS directory"))?.number();
+        let mos_bonus = pool.mos_object(&mut *disks, mos_dir)?.bonus;
+        if root_bonus.len() < 144 || mos_bonus.len() < 144 {
+            return Err(Error::Corrupt("dataset directory: short"));
+        }
+        if le64(&root_bonus, DIR_RESERVED) != 0 {
+            return Err(why("the root dataset has a reservation"));
+        }
+        let alloc = Allocator::new(&pool, &mut *disks)?;
+        let mos = Set::open(&pool.mos);
+        Ok(Writer {
+            txg: pool.txg + 1,
+            alloc,
+            mos,
+            usage: Usage::default(),
+            lz4: read.iter().any(|f| f == "org.illumos:lz4_compress"),
+            two_word_entries: write.iter().any(|f| f == "com.delphix:spacemap_v2"),
+            features_for_write: entry("features_for_write").ok_or(Error::Corrupt("the pool has no feature table"))?.number(),
+            log_zap: match write.iter().any(|f| f == "com.delphix:log_spacemap") {
+                true => Some(entry("com.delphix:log_spacemap_zap").ok_or(Error::Corrupt("log space maps in use, but the pool has no table of them"))?.number()),
+                false => None,
+            },
+            mos_dir: (mos_dir, mos_bonus),
+            root_dir: (root, root_bonus),
+            pool,
+        })
+    }
+
+    /// Make the next commit write a new meta object set even if nothing changed (the
+    /// smallest real transaction group: for tests of the commit itself).
+    pub fn touch(&mut self) {
+        self.mos.touch();
+    }
+
+    /// Record what this transaction group allocated and freed in the space maps of the
+    /// metaslabs concerned. Idempotent: every call rebuilds the group's entries from the
+    /// maps as they were at the last commit.
+    /// A new, empty space map object with blocks of `block` bytes. Feature
+    /// `spacemap_histogram` counts the space maps that have a histogram: ours do.
+    fn new_space_map(&mut self, disks: &mut dyn DisksMut, block: usize) -> Result<u64> {
+        let dnode = Dnode::new(dmu::OT_SPACE_MAP, block, dmu::OT_SPACE_MAP_HEADER, vec![0; spacemap::HEADER_BYTES], 1)?;
+        let object = self.mos.create(&mut *disks, dnode)?;
+        let features = self.features_for_write;
+        zap_change(self.mos.object(&mut *disks, features)?, &mut *disks, "com.delphix:spacemap_histogram", 1)?;
+        Ok(object)
+    }
+
+    fn log_space(&mut self, disks: &mut dyn DisksMut, state: &mut Commit) -> Result<()> {
+        match self.log_zap {
+            Some(zap) => self.log_space_in_a_log(disks, state, zap),
+            None => self.log_space_in_maps(disks, &mut state.maps),
+        }
+    }
+
+    /// With log space maps (`log_spacemap` in use), as OpenZFS does it: the group's
+    /// allocations and frees on every vdev go into one new space map object, entered
+    /// under the group's number in the pool's table of logs; the metaslabs' own maps are
+    /// not touched. OpenZFS requires that table to have a log for every group a metaslab
+    /// names as the one its own map is complete up to, so a metaslab used for the first
+    /// time gets its (empty) map and that mark in the same group.
+    fn log_space_in_a_log(&mut self, disks: &mut dyn DisksMut, state: &mut Commit, zap: u64) -> Result<()> {
+        if !self.two_word_entries {
+            return Err(Error::Unsupported("log space maps without spacemap_v2".into()));
+        }
+        let fresh: Vec<(u64, u64, u64)> = self.alloc.loaded().filter(|(_, _, l)| l.touched() && l.ms.unflushed_txg == 0).map(|(v, id, l)| (v, id, l.ms.map_object)).collect();
+        for (vdev, id, map_object) in fresh {
+            if state.maps.contains_key(&(vdev, id)) {
+                continue;
+            }
+            let object = if map_object == 0 {
+                let object = self.new_space_map(&mut *disks, 1 << 17)?;
+                let header = Header { object, length: 0, alloc: 0, histogram: Some([0; spacemap::HISTOGRAM_BUCKETS]) };
+                self.mos.object(&mut *disks, object)?.dnode.bonus = header.encode();
+                let array = self.pool.labels[vdev as usize].metaslab_array;
+                self.mos.object(&mut *disks, array)?.write(&mut *disks, id * 8, &object.to_le_bytes())?;
+                state.maps.insert((vdev, id), (object, header));
+                object
+            } else {
+                map_object
+            };
+            let _ = object;
+            let unflushed = self.pool.unflushed_object(&mut *disks, vdev)?.ok_or(Error::Corrupt("log space maps in use, but a vdev does not track its metaslabs"))?;
+            self.mos.object(&mut *disks, unflushed)?.write(&mut *disks, id * 8, &self.txg.to_le_bytes())?;
+        }
+        let object = match state.log {
+            Some((object, _)) => object,
+            None => {
+                let object = self.new_space_map(&mut *disks, 1 << 17)?;
+                zap_add(self.mos.object(&mut *disks, zap)?, &mut *disks, &format!("{:x}", self.txg), object)?;
+                state.log = Some((object, 0));
+                object
+            }
+        };
+        let (mut data, mut net) = (Vec::new(), 0i64);
+        for vdev in 0..self.pool.labels.len() as u64 {
+            for alloc in [true, false] {
+                let runs: Vec<(u64, u64)> = self.alloc.loaded().filter(|(v, _, _)| *v == vdev).flat_map(|(_, _, l)| if alloc { &l.allocated } else { &l.freed }.iter().map(|(s, len)| (l.ms.start + s, len))).collect();
+                if !runs.is_empty() {
+                    net += runs.iter().map(|r| r.1 as i64).sum::<i64>() * if alloc { 1 } else { -1 };
+                    spacemap::append(&mut data, 1 << 17, 9, true, Batch { alloc, txg: self.txg, pass: 1 }, Some(vdev), &runs)?;
+                }
+            }
+        }
+        let header = Header { object, length: data.len() as u64, alloc: net, histogram: Some([0; spacemap::HISTOGRAM_BUCKETS]) };
+        let earlier = state.log.map_or(0, |l| l.1);
+        let map = self.mos.object(&mut *disks, object)?;
+        map.write(&mut *disks, 0, &data)?;
+        if earlier > data.len() {
+            map.write(&mut *disks, data.len() as u64, &vec![0u8; earlier - data.len()])?;
+        }
+        map.dnode.bonus = header.encode();
+        state.log = Some((object, data.len()));
+        state.log_entries = spacemap::decode(&data, 9)?;
+        Ok(())
+    }
+
+    /// Without log space maps: each metaslab's own map gets the group's entries.
+    fn log_space_in_maps(&mut self, disks: &mut dyn DisksMut, flushed: &mut BTreeMap<(u64, u64), (u64, Header)>) -> Result<()> {
+        let touched: Vec<(u64, u64)> = self.alloc.loaded().filter(|(_, _, l)| l.touched() || flushed.contains_key(&(l.ms.vdev, l.ms.id))).map(|(v, id, _)| (v, id)).collect();
+        for (vdev, id) in touched {
+            let ashift = self.pool.labels[vdev as usize].ashift;
+            let array = self.pool.labels[vdev as usize].metaslab_array;
+            let loaded = self.alloc.loaded().find(|(v, i, _)| (*v, *i) == (vdev, id)).unwrap().2;
+            // The map object: the metaslab's own, the one made for it earlier in this
+            // commit, or a new one.
+            let object = match (loaded.ms.map_object, flushed.get(&(vdev, id))) {
+                (0, Some((object, _))) => *object,
+                (0, None) => {
+                    let object = self.new_space_map(&mut *disks, 1 << 14)?;
+                    self.mos.object(&mut *disks, array)?.write(&mut *disks, id * 8, &object.to_le_bytes())?;
+                    object
+                }
+                (object, _) => object,
+            };
+            let loaded = self.alloc.loaded().find(|(v, i, _)| (*v, *i) == (vdev, id)).unwrap().2;
+            let base = loaded.ms.header.clone().unwrap_or(Header { object, length: 0, alloc: 0, histogram: Some([0; spacemap::HISTOGRAM_BUCKETS]) });
+            let block = self.mos.object(&mut *disks, object)?.dnode.block_size;
+            // The tail: what waited in log space maps for this metaslab (in its order),
+            // then this group's allocations and frees.
+            let mut tail = vec![0u8; base.length as usize % block];
+            let skip = tail.len();
+            let mut net = 0i64;
+            let mut runs: Vec<(u64, u64)> = Vec::new();
+            let mut kind = None;
+            let pending: Vec<(bool, u64, u64)> = loaded.ms.unflushed.iter().map(|e| (e.alloc, e.offset, e.run)).chain(loaded.allocated.iter().map(|(s, l)| (true, s, l))).chain(loaded.freed.iter().map(|(s, l)| (false, s, l))).collect();
+            for (alloc, start, len) in pending.iter().copied().chain([(false, 0, 0)]) {
+                if (kind != Some(alloc) || len == 0) && !runs.is_empty() {
+                    spacemap::append(&mut tail, block, ashift, self.two_word_entries, Batch { alloc: kind.unwrap(), txg: self.txg, pass: 1 }, None, &runs)?;
+                    runs.clear();
+                }
+                if len != 0 {
+                    kind = Some(alloc);
+                    runs.push((start, len));
+                    net += if alloc { len as i64 } else { -(len as i64) };
+                }
+            }
+            tail.drain(..skip);
+            // The histogram is of the space that is free once this group is on disk.
+            let mut free = loaded.ms.free.clone();
+            for (start, len) in loaded.held.iter().chain(loaded.freed.iter()) {
+                free.add(start, len)?;
+            }
+            let header = Header { object, length: base.length + tail.len() as u64, alloc: base.alloc + net, histogram: base.histogram.map(|_| free.histogram(ashift)) };
+            let map = self.mos.object(&mut *disks, object)?;
+            map.write(&mut *disks, base.length, &tail)?;
+            // An earlier pass of this commit may have written a longer tail.
+            if let Some((_, earlier)) = flushed.get(&(vdev, id)) {
+                if earlier.length > header.length {
+                    map.write(&mut *disks, header.length, &vec![0u8; (earlier.length - header.length) as usize])?;
+                }
+            }
+            // A pool older than the histogram keeps its short header.
+            let mut bonus = header.encode();
+            if base.histogram.is_none() {
+                bonus.truncate(map.dnode.bonus.len().max(24));
+            }
+            map.dnode.bonus = bonus;
+            flushed.insert((vdev, id), (object, header));
+        }
+        Ok(())
+    }
+
+    /// Charge the meta object set's space to the `$MOS` directory and, as a child's
+    /// space, to the root directory.
+    fn charge_mos(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
+        let usage = self.usage;
+        for ((object, base), breakdown) in [(&self.mos_dir, BREAKDOWN_HEAD), (&self.root_dir, BREAKDOWN_CHILD)] {
+            let mut bonus = base.clone();
+            let mut add = |at: usize, delta: i64| {
+                let v = (le64(&bonus, at) as i64 + delta).max(0) as u64;
+                bonus[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            };
+            add(DIR_USED, usage.used);
+            add(DIR_USED + 8, usage.compressed);
+            add(DIR_USED + 16, usage.uncompressed);
+            if le64(base, DIR_FLAGS) & 1 != 0 {
+                add(DIR_BREAKDOWN + breakdown * 8, usage.used);
+            }
+            self.mos.object(&mut *disks, *object)?.dnode.bonus = bonus;
+        }
+        Ok(())
+    }
+
+    /// Commit the open transaction group: after this returns, the pool on disk is the
+    /// pool with every change made since the last commit, and before the uberblock is
+    /// written it is the pool without any of them. `timestamp`: seconds since 1970.
+    pub fn commit(&mut self, disks: &mut dyn DisksMut, timestamp: u64) -> Result<()> {
+        let mut state = Commit::default();
+        let mut root = self.mos.root.clone();
+        for pass in 0.. {
+            if pass > 16 {
+                return Err(Error::Corrupt("a commit does not settle"));
+            }
+            let before = (self.alloc.generation, self.usage);
+            self.log_space(&mut *disks, &mut state)?;
+            self.charge_mos(&mut *disks)?;
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, usage: self.usage };
+            root = self.mos.sync(&mut ctx)?;
+            self.usage = ctx.usage;
+            if (self.alloc.generation, self.usage) == before && pass > 0 {
+                break;
+            }
+        }
+        if root == self.pool.uberblock.root {
+            return Ok(()); // nothing changed: no transaction group
+        }
+        // Everything new is in free space. Make it durable, then switch the root: the
+        // uberblock goes to the first label pair of every disk, then to the second.
+        disks.flush()?;
+        let slot = self.pool.uberblock.next(self.txg, timestamp, &root)?;
+        let at = Uberblock::slot_offset(Uberblock::slot_of(self.txg, slot.len()), slot.len()) as u64;
+        for pair in [[0usize, 2], [1, 3]] {
+            for vdev in 0..self.pool.labels.len() as u64 {
+                let labels = label::label_offsets(disks.size(vdev)?);
+                for l in pair {
+                    let mut sealed = slot.clone();
+                    label::tail_seal(&mut sealed, labels[l] + at);
+                    disks.write(vdev, labels[l] + at, &sealed)?;
+                }
+            }
+            disks.flush()?;
+        }
+        // Start the next group from what is now on disk.
+        let pool = Pool::open(&mut *disks)?;
+        if pool.txg != self.txg || pool.uberblock.root != root {
+            return Err(Error::Corrupt("the uberblock just written is not the pool's newest"));
+        }
+        self.pool = pool;
+        let log = state.log.map(|(object, _)| LogMap { txg: self.txg, object, entries: state.log_entries });
+        self.alloc.committed(self.txg, &state.maps, log)?;
+        self.mos = Set::open(&self.pool.mos);
+        self.usage = Usage::default();
+        self.mos_dir.1 = self.pool.mos_object(&mut *disks, self.mos_dir.0)?.bonus;
+        self.root_dir.1 = self.pool.mos_object(&mut *disks, self.root_dir.0)?.bonus;
+        self.txg += 1;
+        Ok(())
+    }
+}

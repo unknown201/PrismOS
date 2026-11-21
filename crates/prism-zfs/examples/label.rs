@@ -8,7 +8,7 @@ fn main() {
         for (i, raw) in data.chunks_exact(LABEL_BYTES).enumerate() {
             match Label::parse(raw) {
                 Ok(l) => {
-                    let ubs = l.uberblocks(raw);
+                    let ubs = l.uberblocks(raw, 0);
                     println!("{path} label {i}: pool {:?} guid {:#x}, vdev {} of {}, ashift {}, label txg {}, features for read {:?}", l.pool, l.pool_guid, l.vdev_id, l.vdev_children, l.ashift, l.txg, l.features_for_read);
                     println!("  {} uberblocks, txg {}..{}", ubs.len(), ubs.last().map_or(0, |u| u.txg), ubs.first().map_or(0, |u| u.txg));
                     if let Some(u) = ubs.first() {
