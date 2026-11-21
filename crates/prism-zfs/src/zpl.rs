@@ -146,7 +146,128 @@ pub fn check_owners(fs: &Fs, disks: &mut dyn Disks) -> Result<Vec<String>> {
     Ok(out)
 }
 
+/// Extended attributes as OpenZFS packs them into one system attribute: a name/value
+/// list (XDR) whose values are byte arrays.
+pub fn pack_xattrs(list: &[(String, Vec<u8>)]) -> Vec<u8> {
+    let mut out = vec![1, 1, 0, 0]; // XDR, written on a little-endian machine
+    out.extend_from_slice(&0u32.to_be_bytes()); // version
+    out.extend_from_slice(&1u32.to_be_bytes()); // names are unique
+    for (name, value) in list {
+        let (name_padded, value_padded) = (name.len().next_multiple_of(4), value.len().next_multiple_of(4));
+        // The pair's size here, and in memory once unpacked (a 16-byte header, the name
+        // with its NUL, the value; each rounded up to 8).
+        out.extend_from_slice(&((20 + name_padded + value_padded) as u32).to_be_bytes());
+        out.extend_from_slice(&(((16 + name.len() + 1).next_multiple_of(8) + value.len().next_multiple_of(8)) as u32).to_be_bytes());
+        out.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.resize(out.len() + name_padded - name.len(), 0);
+        out.extend_from_slice(&10u32.to_be_bytes()); // a byte array
+        out.extend_from_slice(&(value.len() as u32).to_be_bytes());
+        out.extend_from_slice(value);
+        out.resize(out.len() + value_padded - value.len(), 0);
+    }
+    out.extend_from_slice(&[0; 8]);
+    out
+}
+
+/// The reverse of `pack_xattrs`.
+pub fn unpack_xattrs(packed: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+    let short = Error::Corrupt("extended attributes: cut short");
+    let word = |at: usize| packed.get(at..at + 4).map(|b| u32::from_be_bytes(b.try_into().unwrap()) as usize).ok_or(short.clone());
+    if packed.len() < 12 || packed[0] != 1 {
+        return Err(Error::Corrupt("extended attributes: not an XDR name/value list"));
+    }
+    let (mut at, mut out) = (12, Vec::new());
+    loop {
+        let size = word(at)?;
+        if size == 0 {
+            return Ok(out);
+        }
+        let name_len = word(at + 8)?;
+        let name = packed.get(at + 12..at + 12 + name_len).ok_or(short.clone())?;
+        let value_at = at + 12 + name_len.next_multiple_of(4);
+        let (kind, len) = (word(value_at)?, word(value_at + 4)?);
+        if kind != 10 {
+            return Err(Error::Unsupported("an extended attribute that is not a byte array".into()));
+        }
+        let value = packed.get(value_at + 8..value_at + 8 + len).ok_or(short.clone())?;
+        out.push((String::from_utf8_lossy(name).into_owned(), value.to_vec()));
+        if size < 20 || out.len() > 4096 {
+            return Err(Error::Corrupt("extended attributes: an impossible entry"));
+        }
+        at += size;
+    }
+}
+
 impl OpenFs {
+    /// Change the extended attributes of `object`: `value` None removes `name`.
+    fn change_xattr(&mut self, disks: &mut dyn Disks, object: u64, name: &str, value: Option<&[u8]>, now: Time) -> Result<()> {
+        if name.is_empty() || name.len() > 255 || name.contains('\0') || !name.contains('.') {
+            return Err(Error::Io(format!("{name:?} is not an extended attribute's name (it needs a namespace, as in user.note)")));
+        }
+        let dx = self.attr("ZPL_DXATTR")?;
+        let file = self.object(disks, object)?;
+        let (bonus, spill) = (file.dnode.bonus.clone(), file.read_spill(disks)?);
+        if self.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) {
+            return Err(Error::Unsupported("a file whose extended attributes are kept in a hidden folder (the older form)".into()));
+        }
+        let take = |area: &[u8], info: &Fs| -> Result<Vec<(u16, Vec<u8>)>> { Ok(info.attribute_lengths(area)?.into_iter().map(|(n, r)| (n, area[r].to_vec())).collect()) };
+        let mut in_bonus = take(&bonus, &self.info)?;
+        let in_spill = match &spill {
+            Some(block) => take(block, &self.info)?,
+            None => Vec::new(),
+        };
+        if in_spill.iter().any(|a| a.0 != dx) {
+            return Err(Error::Unsupported("a file with other attributes than extended ones in its spill block".into()));
+        }
+        let packed = in_bonus.iter().chain(in_spill.iter()).find(|a| a.0 == dx).map(|a| a.1.clone());
+        let mut list = match &packed {
+            Some(p) => unpack_xattrs(p)?,
+            None => Vec::new(),
+        };
+        let had = list.iter().position(|e| e.0 == name);
+        match (value, had) {
+            (Some(v), Some(i)) => list[i].1 = v.to_vec(),
+            (Some(v), None) => list.push((name.to_string(), v.to_vec())),
+            (None, Some(i)) => drop(list.remove(i)),
+            (None, None) => return Err(Error::Io(format!("no extended attribute {name:?}"))),
+        }
+        in_bonus.retain(|a| a.0 != dx);
+        let packed = pack_xattrs(&list);
+        if packed.len() > 60_000 {
+            return Err(Error::Unsupported("more than 60 KB of extended attributes on one file".into()));
+        }
+        // With the other attributes in the dnode while they fit (and no spill block
+        // exists); in a spill block of their own otherwise.
+        let mut new_spill = None;
+        let new_bonus = if list.is_empty() {
+            self.build_numbered(disks, &in_bonus)?
+        } else {
+            let mut with = in_bonus.clone();
+            with.push((dx, packed.clone()));
+            let together = self.build_numbered(disks, &with)?;
+            if spill.is_none() && together.len() <= 320 {
+                together
+            } else {
+                let mut block = self.build_numbered(disks, &[(dx, packed)])?;
+                block.resize(block.len().next_multiple_of(512), 0);
+                new_spill = Some(block);
+                self.build_numbered(disks, &in_bonus)?
+            }
+        };
+        if new_spill.is_some() && new_bonus.len() > 192 {
+            return Err(Error::Unsupported("a file whose other attributes do not fit beside a spill block".into()));
+        }
+        let mut new_bonus = new_bonus;
+        self.set_words(&mut new_bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        let file = self.set.object(disks, object)?;
+        if new_spill.is_some() || spill.is_some() {
+            file.set_spill(new_spill);
+        }
+        file.dnode.bonus = new_bonus;
+        Ok(())
+    }
+
     fn attr(&self, name: &str) -> Result<u16> {
         self.info.registry.iter().find(|r| r.0 == name).map(|r| r.1).ok_or(Error::Corrupt("file system: an attribute is not registered"))
     }
@@ -194,10 +315,16 @@ impl OpenFs {
     /// A bonus area holding `values` (attribute name, bytes) in a layout the dataset has;
     /// a set of attributes it has no layout for yet gets one, in the order given.
     fn build(&mut self, disks: &mut dyn Disks, values: &[(&str, Vec<u8>)]) -> Result<Vec<u8>> {
-        let mut wanted: Vec<(u16, &Vec<u8>)> = Vec::new();
+        let mut numbered: Vec<(u16, Vec<u8>)> = Vec::new();
         for (name, value) in values {
-            wanted.push((self.attr(name)?, value));
+            numbered.push((self.attr(name)?, value.clone()));
         }
+        self.build_numbered(disks, &numbered)
+    }
+
+    /// As `build`, with the attributes given by number.
+    fn build_numbered(&mut self, disks: &mut dyn Disks, values: &[(u16, Vec<u8>)]) -> Result<Vec<u8>> {
+        let wanted: Vec<(u16, &Vec<u8>)> = values.iter().map(|v| (v.0, &v.1)).collect();
         let fits = |layout: &(u64, Vec<(u16, u16)>)| layout.1.len() == wanted.len() && layout.1.iter().all(|a| wanted.iter().any(|w| w.0 == a.0));
         if !self.info.layouts.iter().any(fits) {
             // Register it: the next number, with the attributes' numbers as its value.
@@ -336,7 +463,7 @@ impl OpenFs {
         }
         let bonus = self.build(disks, &values)?;
         if bonus.len() > 320 {
-            return Err(Error::Unsupported("a link target too long for the bonus area (spill blocks are not built)".into()));
+            return Err(Error::Unsupported("a link target too long for the dnode".into()));
         }
         let mut dnode = Dnode::new(if dir { dmu::OT_DIRECTORY } else { dmu::OT_PLAIN_FILE }, 512, dmu::OT_SA, bonus, 1)?;
         dnode.set_flags(dnode.flags() | DNODE_ACCOUNTED);
@@ -531,9 +658,7 @@ impl Writer {
     pub fn set_attributes(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, change: Change, now: Time) -> Result<()> {
         let fs = self.fs(fs)?;
         let dnode = &fs.object(&mut *disks, object)?.dnode;
-        if dnode.has_spill() {
-            return Err(Error::Unsupported("changing a file with attributes in a spill block".into()));
-        }
+        let has_spill = dnode.has_spill();
         let mut bonus = dnode.bonus.clone();
         if let Some(mode) = change.mode {
             let (old, flags) = (fs.get(&bonus, "ZPL_MODE")?, fs.get(&bonus, "ZPL_FLAGS")?);
@@ -543,7 +668,7 @@ impl Writer {
             if flags & FLAG_ACL_TRIVIAL == 0 || fs.get(&bonus, "ZPL_DACL_COUNT")? != 3 || aces.len() != 24 {
                 return Err(Error::Unsupported("changing the mode of a file with an access list of its own".into()));
             }
-            if fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) || fs.range(&bonus, "ZPL_DXATTR")?.is_some() {
+            if has_spill || fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) || fs.range(&bonus, "ZPL_DXATTR")?.is_some() {
                 return Err(Error::Unsupported("changing the mode of a file with extended attributes (it may carry a POSIX ACL)".into()));
             }
             let mode = mode as u64 & 0o7777;
@@ -578,9 +703,6 @@ impl Writer {
         let file = fs.object(&mut *disks, object)?;
         if file.dnode.object_type != dmu::OT_PLAIN_FILE || file.dnode.bonus_type != dmu::OT_SA {
             return Err(Error::Io("not a file".into()));
-        }
-        if file.dnode.has_spill() {
-            return Err(Error::Unsupported("a file with attributes in a spill block".into()));
         }
         let mut bonus = file.dnode.bonus.clone();
         let size = fs.get(&bonus, "ZPL_SIZE")?;
@@ -633,9 +755,6 @@ impl Writer {
         }
         let id = value & 0xFFFF_FFFF_FFFF;
         let file = fs.object(&mut *disks, id)?;
-        if file.dnode.has_spill() {
-            return Err(Error::Unsupported("removing a file with attributes in a spill block".into()));
-        }
         let mut bonus = file.dnode.bonus.clone();
         if fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) {
             return Err(Error::Unsupported("removing a file with extended attributes".into()));
@@ -664,7 +783,7 @@ impl Writer {
         let id = value & 0xFFFF_FFFF_FFFF;
         let folder = fs.object(&mut *disks, id)?;
         let bonus = folder.dnode.bonus.clone();
-        if folder.dnode.object_type != dmu::OT_DIRECTORY || folder.dnode.has_spill() {
+        if folder.dnode.object_type != dmu::OT_DIRECTORY {
             return Err(Error::Unsupported("removing this kind of folder".into()));
         }
         if fs.get(&bonus, "ZPL_SIZE")? > 2 {
@@ -713,13 +832,23 @@ impl Writer {
         Ok(())
     }
 
+    /// Set extended attribute `name` (with its namespace, as in `user.note`) of `object`.
+    pub fn set_xattr(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, name: &str, value: &[u8], now: Time) -> Result<()> {
+        self.fs(fs)?.change_xattr(&mut *disks, object, name, Some(value), now)
+    }
+
+    /// Remove extended attribute `name` of `object`.
+    pub fn remove_xattr(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, name: &str, now: Time) -> Result<()> {
+        self.fs(fs)?.change_xattr(&mut *disks, object, name, None, now)
+    }
+
     /// Set file `object`'s size: cut it, or let it end in a hole.
     pub fn truncate(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, size: u64, now: Time) -> Result<()> {
         let txg = self.txg;
         let fs = self.fs(fs)?;
         let record = fs.record;
         let file = fs.object(&mut *disks, object)?;
-        if file.dnode.object_type != dmu::OT_PLAIN_FILE || file.dnode.has_spill() {
+        if file.dnode.object_type != dmu::OT_PLAIN_FILE {
             return Err(Error::Io("not a file".into()));
         }
         let mut bonus = file.dnode.bonus.clone();
@@ -798,5 +927,27 @@ mod tests {
         // The group or others above the owner would need deny entries.
         assert!(trivial_acl(0o077, false).is_err());
         assert!(trivial_acl(0o604, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod xattr_tests {
+    use super::*;
+
+    #[test]
+    fn xattrs_pack_as_openzfs_packs_them() {
+        // Bytes read from files OpenZFS set attributes on (setfattr): one, two, and a
+        // one-byte value under a name of eight letters.
+        let hex = |s: &str| (0..s.len() / 2).map(|i| u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).unwrap()).collect::<Vec<u8>>();
+        let one = hex("010100000000000000000001000000280000002800000009757365722e6e6f74650000000000000a0000000568656c6c6f0000000000000000000000");
+        let two = hex("010100000000000000000001000000280000002800000009757365722e6e6f74650000000000000a0000000568656c6c6f00000000000028000000280000000b757365722e7365636f6e64000000000a0000000501020304050000000000000000000000");
+        let dir = hex("010100000000000000000001000000200000002800000008757365722e6469720000000a00000001760000000000000000000000");
+        let note = ("user.note".to_string(), b"hello".to_vec());
+        assert_eq!(pack_xattrs(&[note.clone()]), one);
+        assert_eq!(pack_xattrs(&[note.clone(), ("user.second".to_string(), vec![1, 2, 3, 4, 5])]), two);
+        assert_eq!(pack_xattrs(&[("user.dir".to_string(), b"v".to_vec())]), dir);
+        assert_eq!(unpack_xattrs(&two).unwrap(), [note, ("user.second".to_string(), vec![1, 2, 3, 4, 5])]);
+        assert_eq!(unpack_xattrs(&pack_xattrs(&[])).unwrap(), []);
+        assert!(unpack_xattrs(&two[..50]).is_err());
     }
 }

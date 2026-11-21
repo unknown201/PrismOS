@@ -16,6 +16,8 @@
 //!   symlink <dataset> <folder> <name> <target>
 //!   chmod <dataset> <path> <octal mode>
 //!   chown <dataset> <path> <uid> <gid>
+//!   setxattr <dataset> <path> <name> <local file with the value>
+//!   rmxattr <dataset> <path> <name>
 //!   many <dataset> <folder> <prefix> <n>    n small files named <prefix>0, <prefix>1, ...
 //!   commit                                  end the transaction group here
 use std::fs::{File, OpenOptions};
@@ -127,6 +129,15 @@ fn main() {
                     _ => prism_zfs::zpl::Change { uid: Some(arg(3).parse().expect("a uid")), gid: Some(arg(4).parse().expect("a gid")), ..Default::default() },
                 };
                 writer.set_attributes(&mut disks, fs, object, change, when).expect("change");
+            }
+            // `setxattr <dataset> <path> <name> <local file with the value>`, `rmxattr <dataset> <path> <name>`.
+            "setxattr" | "rmxattr" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let object = writer.lookup(&mut disks, fs, arg(2)).expect("the path");
+                match arg(0) {
+                    "setxattr" => writer.set_xattr(&mut disks, fs, object, arg(3), &std::fs::read(arg(4)).expect("the value's file"), when).expect("setxattr"),
+                    _ => writer.remove_xattr(&mut disks, fs, object, arg(3), when).expect("rmxattr"),
+                }
             }
             "mv" => {
                 let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");

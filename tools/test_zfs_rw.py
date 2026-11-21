@@ -52,6 +52,9 @@ def inputs():
         'mid.bin': r.randbytes(70000),                                       # one block, not compressible
         'big.bin': r.randbytes(900000) + b'compressible ' * 60000,           # many blocks, half compressible
         'patch.bin': r.randbytes(200000),
+        'x-small': b'hello',                                                 # extended attribute values:
+        'x-300': bytes(r.randrange(33, 127) for _ in range(300)),            # beyond what a dnode holds
+        'x-2000': r.randbytes(2000),
         'zeros.bin': bytes(400000),                                          # holes
         'huge.bin': b''.join(r.randbytes(1 << 16) + bytes(1 << 16) for _ in range(160)),  # 20 MiB: a second tree level
     }
@@ -72,7 +75,7 @@ def base_hash(paths):
         for n, image in enumerate(copies):
             shutil.copyfile(VM / f'base{n}.img', image)
         done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--disk', str(copies[0]), '--disk', str(copies[1]), '--',
-                               'zpool import -o readonly=on -d /dev/loop0 -d /dev/loop1 tank', UNTOUCHED.format(paths=paths), 'zpool export tank'], capture_output=True, text=True)
+                               'zpool import -o readonly=on -d /dev/loop0 -d /dev/loop1 tank', UNTOUCHED.format(paths=paths), '-sleep 1; zpool export tank'], capture_output=True, text=True)
         digests = [l for l in done.stdout.splitlines() if len(l) == 64 and all(c in '0123456789abcdef' for c in l)]
         if done.returncode != 0 or len(digests) != 1:
             raise SystemExit('could not hash the base pool: ' + done.stdout[-2000:])
@@ -177,6 +180,21 @@ def scenarios():
                     # OpenZFS then makes its own files there, with and beside our layouts.
                     "cd /tank/backup && echo by openzfs > theirs.txt && mkdir theirs && ln -s theirs.txt theirs-link && chmod 600 ours-first.bin && setfattr -n user.note -v hello ours-first.bin 2>/dev/null; sync; zpool sync tank; cat theirs-link | grep -q openzfs",
                     "[ $(zfs userspace -H -p -o objused tank/backup | awk '{s+=$1} END {print s}') -eq $(find /tank/backup -exec stat -c %i {} + | sort -u | wc -l) ]"]),
+        'xattrs': dict(
+            what='extended attributes: in the dnode, in a spill block, changed, removed, and the file removed',
+            untouched='link many photos/2024',
+            ops=[f"setxattr skydrive /hello.txt user.note {i('x-small')} then setxattr skydrive /hello.txt user.second {i('x-small')} then setxattr skydrive /empty user.big {i('x-300')} "
+                 f"then setxattr skydrive /code user.dir {i('x-small')} then put skydrive / ours-x.bin {i('mid.bin')} then setxattr skydrive /ours-x.bin user.big {i('x-2000')} then commit "
+                 f"then setxattr skydrive /empty user.more {i('x-2000')} then rmxattr skydrive /hello.txt user.note then setxattr skydrive /photos/small.bin user.temp {i('x-small')} "
+                 f"then rmxattr skydrive /photos/small.bin user.temp then rm skydrive / ours-x.bin then put skydrive / ours-y.bin {i('small.txt')} then setxattr skydrive /ours-y.bin user.big {i('x-300')} "
+                 f"then setxattr skydrive /ours-y.bin user.big {i('x-small')} then write skydrive /empty 0 {i('small.txt')}",
+                 f"rmxattr skydrive /empty user.big then setxattr skydrive /code/text.log trusted.sys {i('x-300')} then rmxattr skydrive /code/text.log trusted.sys"],
+            checks=["ip link set eth0 up; udhcpc -i eth0 -q -n >/dev/null 2>&1; apk add -q attr >/dev/null 2>&1; which getfattr > /dev/null",
+                    "cd /tank/skydrive && [ \"$(getfattr --only-values -n user.second hello.txt)\" = hello ] && ! getfattr -n user.note hello.txt 2>/dev/null && [ \"$(getfattr --only-values -n user.dir code)\" = hello ]",
+                    f"cd /tank/skydrive && [ $(getfattr --only-values -n user.more empty | sha256sum | cut -d' ' -f1) = {sha(f['x-2000'])} ] && ! getfattr -n user.big empty 2>/dev/null && [ \"$(cat empty)\" = 'written by prism-zfs' ]",
+                    "cd /tank/skydrive && [ ! -e ours-x.bin ] && [ \"$(getfattr --only-values -n user.big ours-y.bin)\" = hello ] && [ -z \"$(getfattr -d -m - photos/small.bin code/text.log 2>/dev/null)\" ]",
+                    # OpenZFS changes them in its turn: grows one of ours out of the dnode, shrinks one back, removes one.
+                    "cd /tank/skydrive && setfattr -n user.theirs -v $(head -c 400 /dev/zero | tr '\\0' y) hello.txt && setfattr -x user.more empty && setfattr -n user.small -v s empty && setfattr -x user.dir code && sync && zpool sync tank && [ \"$(getfattr --only-values -n user.second hello.txt)\" = hello ] && [ $(getfattr --only-values -n user.theirs hello.txt | wc -c) -eq 400 ]"]),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],

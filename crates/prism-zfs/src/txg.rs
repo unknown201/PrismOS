@@ -177,11 +177,28 @@ pub(crate) struct Object {
     blocks: BTreeMap<(u8, u64), Block>,
     /// Blocks cut out of the tree (by `truncate`): freed when the object is next synced.
     doomed: Vec<BlkPtr>,
+    /// A change to the spill block (attributes that do not fit the dnode): its new
+    /// contents, or None for "no spill block any more".
+    spill: Option<Option<Vec<u8>>>,
 }
 
 impl Object {
     pub fn open(dnode: Dnode) -> Object {
-        Object { dnode, blocks: BTreeMap::new(), doomed: Vec::new() }
+        Object { dnode, blocks: BTreeMap::new(), doomed: Vec::new(), spill: None }
+    }
+
+    /// The spill block's contents as changed so far (None: the object has none).
+    pub fn read_spill(&mut self, disks: &mut dyn Disks) -> Result<Option<Vec<u8>>> {
+        match (&self.spill, self.dnode.spill()?) {
+            (Some(changed), _) => Ok(changed.clone()),
+            (None, Some(bp)) => bp.read(disks).map(Some),
+            (None, None) => Ok(None),
+        }
+    }
+
+    /// Replace the spill block (whole 512-byte sectors), or remove it.
+    pub fn set_spill(&mut self, data: Option<Vec<u8>>) {
+        self.spill = Some(data);
     }
 
     /// Put `bp` where the tree points to block `id` of `level`.
@@ -381,6 +398,24 @@ impl Object {
             ctx.kill(&bp)?;
             self.dnode.used = self.dnode.used.saturating_sub(bp.asize());
         }
+        if let Some(change) = self.spill.take() {
+            let old = self.dnode.spill()?;
+            match change {
+                Some(data) => {
+                    let previous = old.unwrap_or(BlkPtr::hole(data.len(), dmu::OT_SA, 0, 0));
+                    let bp = ctx.write_block(&previous, &data, dmu::OT_SA, 0, 1, true)?;
+                    self.dnode.used = (self.dnode.used + bp.asize()).saturating_sub(previous.asize());
+                    self.dnode.set_spill(Some(&bp))?;
+                }
+                None => {
+                    if let Some(old) = old {
+                        ctx.kill(&old)?;
+                        self.dnode.used = self.dnode.used.saturating_sub(old.asize());
+                    }
+                    self.dnode.set_spill(None)?;
+                }
+            }
+        }
         let object_type = self.dnode.object_type;
         let metadata_object = !matches!(object_type, dmu::OT_PLAIN_FILE | dmu::OT_ZVOL);
         for level in 0..self.dnode.levels {
@@ -441,7 +476,9 @@ impl Set {
 
     /// Free object `id`: its blocks and its number (at the next sync).
     pub fn delete(&mut self, disks: &mut dyn Disks, id: u64, txg: u64) -> Result<()> {
-        self.object(disks, id)?.truncate(disks, 0, txg)?;
+        let object = self.object(disks, id)?;
+        object.truncate(disks, 0, txg)?;
+        object.set_spill(None);
         self.deleted.push(id);
         Ok(())
     }

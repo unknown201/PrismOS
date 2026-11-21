@@ -404,6 +404,55 @@ impl Fs {
         self.os.object(disks, object)
     }
 
+    /// The extended attributes of `object` that are kept with its system attributes
+    /// (`xattr=sa`), by name. Those kept as files in a hidden folder (`xattr=dir`, the
+    /// older form) are not read here.
+    pub fn xattrs(&self, disks: &mut dyn Disks, object: u64) -> Result<Vec<(String, Vec<u8>)>> {
+        let dnode = self.os.object(disks, object)?;
+        let Some(attr) = self.registry.iter().find(|r| r.0 == "ZPL_DXATTR").map(|r| r.1) else { return Ok(Vec::new()) };
+        if dnode.bonus_type != dmu::OT_SA {
+            return Ok(Vec::new());
+        }
+        if let Some(packed) = self.attribute(&dnode.bonus, attr)? {
+            return crate::zpl::unpack_xattrs(packed);
+        }
+        // Attributes that do not fit the dnode are in its spill block.
+        if let Some(spill) = dnode.spill()? {
+            let block = spill.read(disks)?;
+            if let Some(range) = self.attribute_lengths(&block)?.into_iter().find(|a| a.0 == attr).map(|a| a.1) {
+                return crate::zpl::unpack_xattrs(&block[range]);
+            }
+        }
+        Ok(Vec::new())
+    }
+
+    /// Every attribute of a system-attribute area (a bonus area or a spill block): its
+    /// number and where its bytes are (exactly, without padding).
+    pub(crate) fn attribute_lengths(&self, area: &[u8]) -> Result<Vec<(u16, core::ops::Range<usize>)>> {
+        if area.len() < 8 || u32::from_le_bytes(area[0..4].try_into().unwrap()) != SA_MAGIC {
+            return Err(Error::Corrupt("file: no attributes"));
+        }
+        let info = u16::from_le_bytes([area[4], area[5]]);
+        let (layout, header) = ((info & 0x3FF) as u64, (info >> 10) as usize * 8);
+        let attrs = &self.layouts.iter().find(|l| l.0 == layout).ok_or(Error::Corrupt("file: unknown attribute layout"))?.1;
+        let (mut at, mut variable, mut out) = (header, 0, Vec::new());
+        for &(number, fixed) in attrs {
+            let len = if fixed != 0 {
+                fixed as usize
+            } else {
+                let l = area.get(6 + variable * 2..8 + variable * 2).ok_or(Error::Corrupt("file: attribute lengths short"))?;
+                variable += 1;
+                u16::from_le_bytes([l[0], l[1]]) as usize
+            };
+            if at + len > area.len() {
+                return Err(Error::Corrupt("file: attributes beyond their area"));
+            }
+            out.push((number, at..at + len));
+            at += len.next_multiple_of(8);
+        }
+        Ok(out)
+    }
+
     /// One more than the highest object number the dataset can have.
     pub fn object_count(&self) -> u64 {
         (self.os.meta.max_block + 1) * (self.os.meta.block_size / dmu::DNODE_BYTES) as u64

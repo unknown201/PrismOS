@@ -125,6 +125,30 @@ impl Dnode {
         self.raw[7] & FLAG_SPILL != 0
     }
 
+    /// The pointer to the dnode's spill block, if it has one: the dnode's last 128 bytes.
+    pub fn spill(&self) -> Result<Option<BlkPtr>> {
+        if !self.has_spill() {
+            return Ok(None);
+        }
+        BlkPtr::parse(&self.raw[DNODE_BYTES - blkptr::SIZE..]).map(Some)
+    }
+
+    /// Give the dnode a spill block, or take it away. With one, the bonus area is 128
+    /// bytes shorter.
+    pub(crate) fn set_spill(&mut self, bp: Option<&BlkPtr>) -> Result<()> {
+        match bp {
+            Some(bp) => {
+                self.raw[7] |= FLAG_SPILL;
+                self.raw[DNODE_BYTES - blkptr::SIZE..].copy_from_slice(&bp.encode()?);
+            }
+            None => {
+                self.raw[7] &= !FLAG_SPILL;
+                self.raw[DNODE_BYTES - blkptr::SIZE..].fill(0);
+            }
+        }
+        Ok(())
+    }
+
     /// Dnode flag bits (accounting marks among them).
     pub fn flags(&self) -> u8 {
         self.raw[7]
