@@ -84,7 +84,14 @@ impl BlkPtr {
                 return Err(Error::Corrupt("block pointer: embedded payload too long"));
             }
             payload.truncate(psize);
-            return Ok(BlkPtr { kind: Kind::Embedded(payload), lsize, psize, compression, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 1, checksum, dedup: false });
+            // For an embedded pointer `checksum_kind` holds what kind of payload it is
+            // (0: data); there is no checksum.
+            let parsed = BlkPtr { kind: Kind::Embedded(payload), lsize, psize, compression, checksum_kind: (prop >> 40 & 0xFF) as u8, object_type, level, birth, fill: 1, checksum, dedup: false };
+            // A pointer we cannot write back bit for bit must not be rewritten by us.
+            if parsed.encode().ok().as_ref().map(|e| &e[..]) != Some(&b[..SIZE]) {
+                return Err(Error::Unsupported("an embedded block pointer of an unknown form".into()));
+            }
+            return Ok(parsed);
         }
         if prop >> 61 & 1 != 0 {
             return Err(Error::Unsupported("an encrypted block".into()));
@@ -108,7 +115,7 @@ impl BlkPtr {
         BlkPtr { kind: Kind::Hole, lsize, psize: SECTOR as usize, compression: COMPRESS_OFF, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 0, checksum: [0; 4], dedup: false }
     }
 
-    /// The pointer's 128 bytes. Embedded pointers are not written (none of ours are).
+    /// The pointer's 128 bytes.
     pub fn encode(&self) -> Result<[u8; SIZE]> {
         let mut b = [0u8; SIZE];
         let put = |b: &mut [u8; SIZE], i: usize, v: u64| b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
@@ -120,7 +127,19 @@ impl BlkPtr {
         };
         let common = (self.object_type as u64) << 48 | (self.level as u64 & 0x1F) << 56 | 1 << 63;
         match &self.kind {
-            Kind::Embedded(_) => return Err(Error::Unsupported("writing an embedded block pointer".into())),
+            Kind::Embedded(payload) => {
+                if payload.len() > 112 || self.psize != payload.len() || self.lsize == 0 || self.lsize > 1 << 25 {
+                    return Err(Error::Corrupt("block pointer: an impossible embedded payload"));
+                }
+                // The payload fills every word but the properties (6) and the birth (10).
+                let mut padded = [0u8; 112];
+                padded[..payload.len()].copy_from_slice(payload);
+                for (n, i) in (0..16).filter(|i| *i != 6 && *i != 10).enumerate() {
+                    b[i * 8..i * 8 + 8].copy_from_slice(&padded[n * 8..n * 8 + 8]);
+                }
+                put(&mut b, 6, (self.lsize as u64 - 1) | (self.psize as u64 - 1) << 25 | (self.compression as u64 & 0x7F) << 32 | 1 << 39 | (self.checksum_kind as u64) << 40 | common);
+                put(&mut b, 10, self.birth);
+            }
             Kind::Hole => {
                 if self.birth == 0 {
                     return Ok(b); // never written: all zeros

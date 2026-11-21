@@ -3,9 +3,15 @@
 //!
 //!   cargo run -p prism-zfs --example rw -- <vdev 0 image>,<vdev 1 image> <command>
 //!
-//! Commands: `touch [n]` commits n transaction groups that each rewrite the meta object
-//! set and nothing else (the smallest real commit); `put <dataset> <folder> <name>
-//! <local file>` creates a file.
+//! Commands, any number of them separated by the word `then`, with a commit at the end:
+//!   touch                                   rewrite the meta object set and nothing else
+//!   put <dataset> <folder> <name> <local>   a new file with a local file's contents
+//!   write <dataset> <path> <offset> <local> a local file's bytes into an existing file
+//!   truncate <dataset> <path> <size>
+//!   mkdir <dataset> <folder> <name>
+//!   rm <dataset> <folder> <name>            remove a file
+//!   rmdir <dataset> <folder> <name>         remove an empty folder
+//!   commit                                  end the transaction group here
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -54,28 +60,49 @@ fn main() {
     let mut writer = Writer::open(&mut disks).expect("open for writing");
     println!("pool {:?} open for writing at txg {}", writer.pool.name, writer.txg);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
-    let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
-    match arg(1) {
-        "touch" => {
-            for _ in 0..arg(2).parse().unwrap_or(1) {
-                writer.touch();
+    let when = (now, 0);
+    for op in args[1..].split(|a| a == "then") {
+        let arg = |i: usize| op.get(i).map(String::as_str).unwrap_or("");
+        match arg(0) {
+            "touch" => writer.touch(),
+            "commit" => {
                 writer.commit(&mut disks, now).expect("commit");
                 println!("committed; the pool is at txg {}", writer.pool.txg);
             }
-        }
-        // `put <dataset> <folder> <name> <local file>`: a new file with the local file's
-        // contents, written a megabyte at a time, in one transaction group.
-        "put" => {
-            let fs = writer.open_fs(&mut disks, arg(2)).expect("the dataset");
-            let folder = writer.lookup(&mut disks, fs, arg(3)).expect("the folder");
-            let data = std::fs::read(arg(5)).expect("the local file");
-            let file = writer.create_file(&mut disks, fs, folder, arg(4), 0o644, 0, 0, (now, 0)).expect("create");
-            for (i, piece) in data.chunks(1 << 20).enumerate() {
-                writer.write_file(&mut disks, fs, file, (i as u64) << 20, piece, (now, 0)).expect("write");
+            "put" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let folder = writer.lookup(&mut disks, fs, arg(2)).expect("the folder");
+                let data = std::fs::read(arg(4)).expect("the local file");
+                let file = writer.create_file(&mut disks, fs, folder, arg(3), 0o644, 0, 0, when).expect("create");
+                // A megabyte at a time, as a copy would arrive.
+                for (i, piece) in data.chunks(1 << 20).enumerate() {
+                    writer.write_file(&mut disks, fs, file, (i as u64) << 20, piece, when).expect("write");
+                }
+                println!("{} bytes in new object {file}", data.len());
             }
-            writer.commit(&mut disks, now).expect("commit");
-            println!("{} bytes in object {file}; the pool is at txg {}", data.len(), writer.pool.txg);
+            "write" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let file = writer.lookup(&mut disks, fs, arg(2)).expect("the file");
+                let data = std::fs::read(arg(4)).expect("the local file");
+                writer.write_file(&mut disks, fs, file, arg(3).parse().expect("an offset"), &data, when).expect("write");
+            }
+            "truncate" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let file = writer.lookup(&mut disks, fs, arg(2)).expect("the file");
+                writer.truncate(&mut disks, fs, file, arg(3).parse().expect("a size"), when).expect("truncate");
+            }
+            "mkdir" | "rm" | "rmdir" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let folder = writer.lookup(&mut disks, fs, arg(2)).expect("the folder");
+                match arg(0) {
+                    "mkdir" => drop(writer.mkdir(&mut disks, fs, folder, arg(3), 0o755, 0, 0, when).expect("mkdir")),
+                    "rm" => writer.remove_file(&mut disks, fs, folder, arg(3), when).expect("rm"),
+                    _ => writer.rmdir(&mut disks, fs, folder, arg(3), when).expect("rmdir"),
+                }
+            }
+            other => panic!("unknown command {other:?}"),
         }
-        other => panic!("unknown command {other:?}"),
     }
+    writer.commit(&mut disks, now).expect("commit");
+    println!("done; the pool is at txg {}", writer.pool.txg);
 }

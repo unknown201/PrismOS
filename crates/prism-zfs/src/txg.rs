@@ -55,7 +55,17 @@ pub(crate) struct Sync<'a> {
     /// Blocks born in this transaction group or earlier are held by a snapshot of the
     /// dataset at hand: they cannot be freed here (0: nothing is held).
     pub held_until: u64,
+    /// Per vdev, the pool's table of cloned blocks, if it has any (`block_cloning`).
+    pub clones: &'a [Option<Clones>],
     pub usage: Usage,
+}
+
+/// A vdev's block reference table, as far as a free must know it: the object whose data
+/// counts the cloned blocks per range of the vdev.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct Clones {
+    object: u64,
+    range: u64,
 }
 
 impl Sync<'_> {
@@ -69,6 +79,15 @@ impl Sync<'_> {
             return Err(Error::Unsupported("freeing a block that a snapshot holds (deadlists are not built)".into()));
         }
         for dva in dvas {
+            // A block that other files share (a clone) is un-referenced, not freed:
+            // that is not built, so such a free is refused.
+            if let Some(Some(clones)) = self.clones.get(dva.vdev as usize) {
+                let counts = self.pool.mos_object(&mut *self.disks, clones.object)?;
+                let at = dva.offset / clones.range * 2;
+                if at + 2 <= (counts.max_block + 1) * counts.block_size as u64 && counts.read(&mut *self.disks, at, 2)? != [0, 0] {
+                    return Err(Error::Unsupported("freeing a block in a range with cloned blocks (the block reference table is only read)".into()));
+                }
+            }
             self.alloc.free(self.pool, &mut *self.disks, dva, bp.birth == self.txg)?;
         }
         self.usage.count(bp, -1);
@@ -146,11 +165,93 @@ struct Block {
 pub(crate) struct Object {
     pub dnode: Dnode,
     blocks: BTreeMap<(u8, u64), Block>,
+    /// Blocks cut out of the tree (by `truncate`): freed when the object is next synced.
+    doomed: Vec<BlkPtr>,
 }
 
 impl Object {
     pub fn open(dnode: Dnode) -> Object {
-        Object { dnode, blocks: BTreeMap::new() }
+        Object { dnode, blocks: BTreeMap::new(), doomed: Vec::new() }
+    }
+
+    /// Put `bp` where the tree points to block `id` of `level`.
+    fn set_bp(&mut self, disks: &mut dyn Disks, level: u8, id: u64, bp: BlkPtr) -> Result<()> {
+        if level + 1 >= self.dnode.levels {
+            *self.dnode.pointers.get_mut(id as usize).ok_or(Error::Corrupt("a block beyond its object's tree"))? = bp;
+            return Ok(());
+        }
+        let raw = bp.encode()?;
+        let shift = self.dnode.fanout_shift();
+        let slot = (id & ((1 << shift) - 1)) as usize * blkptr::SIZE;
+        let parent = self.load(disks, level + 1, id >> shift)?;
+        if parent.data[slot..slot + blkptr::SIZE] != raw {
+            parent.data[slot..slot + blkptr::SIZE].copy_from_slice(&raw);
+            parent.dirty = true;
+        }
+        Ok(())
+    }
+
+    /// Mark a block and everything below it as to be freed.
+    fn doom(&mut self, disks: &mut dyn Disks, level: u8, id: u64, bp: &BlkPtr) -> Result<()> {
+        if level > 0 {
+            // What is in memory is the tree's truth (an earlier cut may have emptied
+            // slots whose blocks are doomed already).
+            let data = match self.blocks.remove(&(level, id)) {
+                Some(block) => block.data,
+                None => bp.read(disks)?,
+            };
+            let shift = self.dnode.fanout_shift();
+            for (i, raw) in data.chunks_exact(blkptr::SIZE).enumerate() {
+                let child = BlkPtr::parse(raw)?;
+                if !child.is_hole() {
+                    self.doom(disks, level - 1, (id << shift) + i as u64, &child)?;
+                }
+            }
+        }
+        self.blocks.remove(&(level, id));
+        self.doomed.push(bp.clone());
+        Ok(())
+    }
+
+    fn prune(&mut self, disks: &mut dyn Disks, level: u8, id: u64, keep: u64, txg: u64) -> Result<()> {
+        // Data blocks under this one: [start, end).
+        let span = level as u32 * self.dnode.fanout_shift();
+        let start = if span >= 64 { if id == 0 { 0 } else { u64::MAX } } else { id.checked_mul(1 << span).unwrap_or(u64::MAX) };
+        let end = if span >= 64 { u64::MAX } else { start.saturating_add(1 << span) };
+        if end <= keep {
+            return Ok(());
+        }
+        let bp = self.bp(disks, level, id)?;
+        if start >= keep {
+            if !bp.is_hole() {
+                self.doom(disks, level, id, &bp)?;
+                let hole = BlkPtr::hole(self.dnode.size_at(level), self.dnode.object_type, level, txg);
+                self.set_bp(disks, level, id, hole)?;
+            }
+            // Whatever was cached below is gone with it.
+            let shift = self.dnode.fanout_shift();
+            self.blocks.retain(|(l, i), _| !(*l <= level && (level - *l) as u32 * shift < 64 && *i >> ((level - *l) as u32 * shift) == id));
+            return Ok(());
+        }
+        if bp.is_hole() && !self.blocks.contains_key(&(level, id)) {
+            return Ok(());
+        }
+        let shift = self.dnode.fanout_shift();
+        for child in 0..1u64 << shift {
+            self.prune(disks, level - 1, (id << shift) + child, keep, txg)?;
+        }
+        Ok(())
+    }
+
+    /// Cut the object down to its first `keep` data blocks: the rest become holes (born
+    /// in `txg`) and their space is freed at the next sync.
+    pub fn truncate(&mut self, disks: &mut dyn Disks, keep: u64, txg: u64) -> Result<()> {
+        let top = self.dnode.levels - 1;
+        for i in 0..self.dnode.pointers.len() as u64 {
+            self.prune(disks, top, i, keep, txg)?;
+        }
+        self.dnode.max_block = self.dnode.max_block.min(keep.saturating_sub(1));
+        Ok(())
     }
 
     /// The pointer to a block, as things stand in memory.
@@ -261,7 +362,10 @@ impl Object {
     /// Write every changed block, lowest level first; the dnode then points at the new
     /// tree and counts its space.
     pub fn sync(&mut self, ctx: &mut Sync) -> Result<()> {
-        let shift = self.dnode.fanout_shift();
+        for bp in core::mem::take(&mut self.doomed) {
+            ctx.kill(&bp)?;
+            self.dnode.used = self.dnode.used.saturating_sub(bp.asize());
+        }
         let object_type = self.dnode.object_type;
         let metadata_object = !matches!(object_type, dmu::OT_PLAIN_FILE | dmu::OT_ZVOL);
         for level in 0..self.dnode.levels {
@@ -286,18 +390,7 @@ impl Object {
                 };
                 let new = ctx.write_block(&old, &block.data, object_type, level, fill, level > 0 || metadata_object)?;
                 self.dnode.used = (self.dnode.used + new.asize()).saturating_sub(old.asize());
-                if level + 1 >= self.dnode.levels {
-                    let slot = self.dnode.pointers.get_mut(id as usize).ok_or(Error::Corrupt("a block beyond its object's tree"))?;
-                    *slot = new;
-                } else {
-                    let raw = new.encode()?;
-                    let slot = (id & ((1 << shift) - 1)) as usize * blkptr::SIZE;
-                    let parent = self.load(&mut *ctx.disks, level + 1, id >> shift)?;
-                    if parent.data[slot..slot + blkptr::SIZE] != raw {
-                        parent.data[slot..slot + blkptr::SIZE].copy_from_slice(&raw);
-                        parent.dirty = true;
-                    }
-                }
+                self.set_bp(&mut *ctx.disks, level, id, new)?;
             }
         }
         Ok(())
@@ -315,20 +408,38 @@ pub(crate) struct Set {
     /// A dataset's accounting objects (space and objects per user, group, project):
     /// their dnodes are in the object-set block itself, after the first kilobyte.
     specials: [Option<Object>; 3],
+    /// Objects to free at the next sync.
+    deleted: Vec<u64>,
 }
 
 impl Set {
     pub fn open(os: &ObjSet) -> Set {
         let special = |i: usize| os.phys.get(1024 + i * DNODE_BYTES..1536 + i * DNODE_BYTES).and_then(|raw| Dnode::parse(raw).ok().flatten()).map(Object::open);
-        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new(), specials: [special(0), special(1), special(2)] }
+        Set { phys: os.phys.clone(), phys_dirty: false, root: os.root.clone(), meta: Object::open(os.meta.clone()), objects: BTreeMap::new(), specials: [special(0), special(1), special(2)], deleted: Vec::new() }
     }
 
     pub fn special(&mut self, which: usize) -> Option<&mut Object> {
         self.specials.get_mut(which).and_then(|s| s.as_mut())
     }
 
-    /// Write the changed data of every object (their dnodes then say what they use).
+    /// Free object `id`: its blocks and its number (at the next sync).
+    pub fn delete(&mut self, disks: &mut dyn Disks, id: u64, txg: u64) -> Result<()> {
+        self.object(disks, id)?.truncate(disks, 0, txg)?;
+        self.deleted.push(id);
+        Ok(())
+    }
+
+    /// Write the changed data of every object (their dnodes then say what they use), and
+    /// free the deleted ones.
     pub fn sync_objects(&mut self, ctx: &mut Sync) -> Result<()> {
+        for id in core::mem::take(&mut self.deleted) {
+            let mut object = self.objects.remove(&id).ok_or(Error::Corrupt("a deleted object that was not open"))?;
+            object.sync(ctx)?;
+            if object.dnode.pointers.iter().any(|p| !p.is_hole()) {
+                return Err(Error::Corrupt("a deleted object still has blocks"));
+            }
+            self.meta.write(&mut *ctx.disks, id * DNODE_BYTES as u64, &[0u8; DNODE_BYTES])?;
+        }
         self.objects.values_mut().try_for_each(|o| o.sync(ctx))
     }
 
@@ -426,6 +537,7 @@ pub struct Writer {
     usage: Usage,
     pub(crate) lz4: bool,
     pub(crate) filesystems: Vec<crate::zpl::OpenFs>,
+    pub(crate) clones: Vec<Option<Clones>>,
     two_word_entries: bool,
     /// The pool's table of log space maps, when it uses them.
     log_zap: Option<u64>,
@@ -521,6 +633,22 @@ impl Writer {
         if le64(&root_bonus, DIR_RESERVED) != 0 {
             return Err(why("the root dataset has a reservation"));
         }
+        // The block reference tables: one object per vdev whose bonus area starts with
+        // (entries table, size, byte order, total count, range size).
+        let mut clones = Vec::new();
+        for vdev in 0..pool.labels.len() {
+            let table = match entry(&format!("com.fudosecurity:brt:vdev:{vdev}")) {
+                Some(e) => {
+                    let bonus = pool.mos_object(&mut *disks, e.number())?.bonus;
+                    if bonus.len() < 40 || le64(&bonus, 32) == 0 {
+                        return Err(Error::Corrupt("block reference table: short"));
+                    }
+                    (le64(&bonus, 24) != 0).then_some(Clones { object: e.number(), range: le64(&bonus, 32) })
+                }
+                None => None,
+            };
+            clones.push(table);
+        }
         let alloc = Allocator::new(&pool, &mut *disks)?;
         let mos = Set::open(&pool.mos);
         Ok(Writer {
@@ -536,6 +664,7 @@ impl Writer {
                 false => None,
             },
             filesystems: Vec::new(),
+            clones,
             mos_dir,
             root_dir: root,
             pool,
@@ -745,7 +874,7 @@ impl Writer {
             let before = (self.alloc.generation, self.usage);
             self.log_space(&mut *disks, &mut state)?;
             self.charge_dirs(&mut *disks)?;
-            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, held_until: 0, usage: self.usage };
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, held_until: 0, clones: &[], usage: self.usage };
             root = self.mos.sync(&mut ctx)?;
             self.usage = ctx.usage;
             if (self.alloc.generation, self.usage) == before && pass > 0 {

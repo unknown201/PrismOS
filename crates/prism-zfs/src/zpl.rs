@@ -47,6 +47,8 @@ pub(crate) struct OpenFs {
     record: usize,
     /// The transaction group of the dataset's newest snapshot.
     held_until: u64,
+    /// Objects deleted since the last commit.
+    gone: Vec<u64>,
     /// Objects touched since the last commit, as they were then: bytes used and the
     /// owner, group and project they were charged to (None: did not exist).
     before: BTreeMap<u64, Option<(u64, [u64; 3])>>,
@@ -222,6 +224,31 @@ impl OpenFs {
         Ok(())
     }
 
+    /// Remove `name` from folder `dir`, and bring the folder's size and times along.
+    /// Returns the entry's value.
+    fn unlink(&mut self, disks: &mut dyn Disks, dir: u64, name: &str, now: Time) -> Result<u64> {
+        let value = self.entry(disks, dir, name)?.ok_or(Error::Io(format!("no {name:?}")))?;
+        let folder = self.object(disks, dir)?;
+        let size = folder.dnode.block_size;
+        let mut block = folder.read(disks, 0, size)?;
+        if !zap::is_micro(&block) {
+            return Err(Error::Unsupported("removing from a large folder (fat ZAP remove is not built)".into()));
+        }
+        zap::micro_remove(&mut block, name);
+        folder.write(disks, 0, &block)?;
+        let mut bonus = folder.dnode.bonus.clone();
+        let entries = self.get(&bonus, "ZPL_SIZE")?;
+        self.set_words(&mut bonus, "ZPL_SIZE", &[entries.saturating_sub(1)])?;
+        if value >> 60 == 4 {
+            let links = self.get(&bonus, "ZPL_LINKS")?;
+            self.set_words(&mut bonus, "ZPL_LINKS", &[links.saturating_sub(1)])?;
+        }
+        self.set_words(&mut bonus, "ZPL_MTIME", &[now.0, now.1])?;
+        self.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        self.set.object(disks, dir)?.dnode.bonus = bonus;
+        Ok(value)
+    }
+
     /// A new file or folder object with its attributes; returns its number.
     fn make(&mut self, disks: &mut dyn Disks, txg: u64, parent: u64, dir: bool, mode: u64, uid: u64, gid: u64, now: Time) -> Result<u64> {
         let parent_bonus = self.object(disks, parent)?.dnode.bonus.clone();
@@ -276,7 +303,19 @@ impl OpenFs {
         self.set.sync_objects(ctx)?;
         // Per accounting object (user, group, project): name -> change.
         let mut changes: [BTreeMap<String, i64>; 3] = Default::default();
+        let gone = core::mem::take(&mut self.gone);
         for (id, was) in core::mem::take(&mut self.before) {
+            if gone.contains(&id) {
+                // What it used and its count leave the tables (nothing, if it was made
+                // in this same group).
+                if let Some((used, ids)) = was {
+                    for which in 0..3 {
+                        *changes[which].entry(format!("{:x}", ids[which])).or_default() -= used as i64;
+                        *changes[which].entry(format!("obj-{:x}", ids[which])).or_default() -= 1;
+                    }
+                }
+                continue;
+            }
             let dnode = self.set.object(&mut *ctx.disks, id)?.dnode.clone();
             let now = (dnode.used, self.ids(&dnode.bonus)?);
             for which in 0..3 {
@@ -351,7 +390,7 @@ impl Writer {
             return Err(refuse("a file system older than system attributes"));
         }
         let set = Set::open(&info.os);
-        self.filesystems.push(OpenFs { path: path.to_string(), dataset, dirs, set, info, usage: Usage::default(), compress, record, held_until, before: BTreeMap::new() });
+        self.filesystems.push(OpenFs { path: path.to_string(), dataset, dirs, set, info, usage: Usage::default(), compress, record, held_until, gone: Vec::new(), before: BTreeMap::new() });
         Ok(self.filesystems.len() - 1)
     }
 
@@ -414,12 +453,112 @@ impl Writer {
         Ok(())
     }
 
+    /// Create an empty folder `name` in folder `parent`; returns its object number.
+    pub fn mkdir(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, mode: u32, uid: u64, gid: u64, now: Time) -> Result<u64> {
+        let txg = self.txg;
+        let fs = self.fs(fs)?;
+        if fs.entry(&mut *disks, parent, name)?.is_some() {
+            return Err(Error::Io(format!("{name:?} exists already")));
+        }
+        let id = fs.make(&mut *disks, txg, parent, true, mode as u64, uid, gid, now)?;
+        // An empty folder is a micro ZAP of one 512-byte block: its kind, a salt for the
+        // name hash (any number; OpenZFS takes an odd one), no entries.
+        let mut block = vec![0u8; 512];
+        block[0..8].copy_from_slice(&(1u64 << 63 | 3).to_le_bytes());
+        block[8..16].copy_from_slice(&((txg.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ id << 1) | 1).to_le_bytes());
+        fs.set.object(&mut *disks, id)?.write(&mut *disks, 0, &block)?;
+        fs.link(&mut *disks, parent, name, 4 << 60 | id, now)?;
+        Ok(id)
+    }
+
+    /// Remove file `name` from folder `parent`. The file's space is freed when its last
+    /// name goes.
+    pub fn remove_file(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, now: Time) -> Result<()> {
+        let txg = self.txg;
+        let fs = self.fs(fs)?;
+        let value = fs.entry(&mut *disks, parent, name)?.ok_or(Error::Io(format!("no {name:?}")))?;
+        if value >> 60 == 4 {
+            return Err(Error::Io(format!("{name:?} is a folder")));
+        }
+        let id = value & 0xFFFF_FFFF_FFFF;
+        let file = fs.object(&mut *disks, id)?;
+        if file.dnode.has_spill() {
+            return Err(Error::Unsupported("removing a file with attributes in a spill block".into()));
+        }
+        let mut bonus = file.dnode.bonus.clone();
+        if fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) {
+            return Err(Error::Unsupported("removing a file with extended attributes".into()));
+        }
+        let links = fs.get(&bonus, "ZPL_LINKS")?;
+        fs.unlink(&mut *disks, parent, name, now)?;
+        if links > 1 {
+            fs.set_words(&mut bonus, "ZPL_LINKS", &[links - 1])?;
+            fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+            fs.set.object(&mut *disks, id)?.dnode.bonus = bonus;
+        } else {
+            fs.set.delete(&mut *disks, id, txg)?;
+            fs.gone.push(id);
+        }
+        Ok(())
+    }
+
+    /// Remove the empty folder `name` from folder `parent`.
+    pub fn rmdir(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, now: Time) -> Result<()> {
+        let txg = self.txg;
+        let fs = self.fs(fs)?;
+        let value = fs.entry(&mut *disks, parent, name)?.ok_or(Error::Io(format!("no {name:?}")))?;
+        if value >> 60 != 4 {
+            return Err(Error::Io(format!("{name:?} is not a folder")));
+        }
+        let id = value & 0xFFFF_FFFF_FFFF;
+        let folder = fs.object(&mut *disks, id)?;
+        let bonus = folder.dnode.bonus.clone();
+        if folder.dnode.object_type != dmu::OT_DIRECTORY || folder.dnode.has_spill() {
+            return Err(Error::Unsupported("removing this kind of folder".into()));
+        }
+        if fs.get(&bonus, "ZPL_SIZE")? > 2 {
+            return Err(Error::Io(format!("{name:?} is not empty")));
+        }
+        if fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) {
+            return Err(Error::Unsupported("removing a folder with extended attributes".into()));
+        }
+        fs.unlink(&mut *disks, parent, name, now)?;
+        fs.set.delete(&mut *disks, id, txg)?;
+        fs.gone.push(id);
+        Ok(())
+    }
+
+    /// Set file `object`'s size: cut it, or let it end in a hole.
+    pub fn truncate(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, size: u64, now: Time) -> Result<()> {
+        let txg = self.txg;
+        let fs = self.fs(fs)?;
+        let file = fs.object(&mut *disks, object)?;
+        if file.dnode.object_type != dmu::OT_PLAIN_FILE || file.dnode.has_spill() {
+            return Err(Error::Io("not a file".into()));
+        }
+        let mut bonus = file.dnode.bonus.clone();
+        let block = file.dnode.block_size as u64;
+        if size < fs.get(&bonus, "ZPL_SIZE")? {
+            let file = fs.set.object(&mut *disks, object)?;
+            file.truncate(&mut *disks, size.div_ceil(block), txg)?;
+            // What is left of the last block beyond the new end reads as zeros.
+            if size % block != 0 && size / block <= file.dnode.max_block {
+                file.write(&mut *disks, size, &vec![0u8; (block - size % block) as usize])?;
+            }
+        }
+        fs.set_words(&mut bonus, "ZPL_SIZE", &[size])?;
+        fs.set_words(&mut bonus, "ZPL_MTIME", &[now.0, now.1])?;
+        fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        fs.set.object(&mut *disks, object)?.dnode.bonus = bonus;
+        Ok(())
+    }
+
     /// Write every open file system's changes and hang the new object sets into the
     /// pool's dataset records (part of a commit, before the meta object set is written).
     pub(crate) fn sync_filesystems(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
         for i in 0..self.filesystems.len() {
             let fs = &mut self.filesystems[i];
-            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, usage: fs.usage };
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &self.clones, usage: fs.usage };
             let root = fs.sync(&mut ctx)?;
             fs.usage = ctx.usage;
             let (dataset, usage) = (fs.dataset, fs.usage);
@@ -443,6 +582,7 @@ impl Writer {
             fs.set = Set::open(&fs.info.os);
             fs.usage = Usage::default();
             fs.before.clear();
+            fs.gone.clear();
         }
         Ok(())
     }
