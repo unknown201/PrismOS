@@ -1,0 +1,13 @@
+# Test (tools/test_linux_loader.py --python): `hello --diag` as a workload (its own service
+# principal): the kernel's diagnostics are refused and its kernel log line carries its name.
+[program]
+name = "diag-thief"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "diag-thief"
+binary = "hello"
+args = "--diag"
+movable = false

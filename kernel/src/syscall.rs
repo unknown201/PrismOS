@@ -202,7 +202,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             // At most 4 KiB a call: the console prints with interrupts off.
             let bytes = copy_from_user(a, b.min(4096))?;
             let s = core::str::from_utf8(&bytes).unwrap_or("<invalid utf8>");
-            crate::kprint!("{s}");
+            if proc_.flags.contains(ProcFlags::DIAGNOSTICS) {
+                crate::kprint!("{s}");
+            } else {
+                // Its name first: a program's line never reads as the kernel's or a service's.
+                crate::kprint!("[{}] {s}", proc_.name.lock());
+            }
             ok(0)
         }
         Syscall::SerialWrite => {
@@ -236,6 +241,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.rsi = busy;
             ok(idle)
         }
+        // Diagnostics: other processes' names and addresses, the kernel's counters, the
+        // profiler. A process holding DIAGNOSTICS only (see ProcFlags).
+        Syscall::LockStats | Syscall::FutexReport | Syscall::KernelStats | Syscall::Prof if !proc_.flags.contains(ProcFlags::DIAGNOSTICS) => Err(Error::NoRights),
         Syscall::LockStats => {
             let (waited, taken) = crate::cpu::lock_stats();
             f.rdx = taken;
@@ -562,6 +570,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         // ------------------------------------------------------------------ processes
         Syscall::ProcCreate => {
             let flags = ProcFlags::from_bits_truncate(a);
+            // DIAGNOSTICS is passed on, never made: only a creator that has it gives it.
+            if flags.contains(ProcFlags::DIAGNOSTICS) && !proc_.flags.contains(ProcFlags::DIAGNOSTICS) {
+                return Err(Error::NoRights);
+            }
             // Its capability slots: the default, or as many as its creator asks for, never
             // more than the creator may have itself (init has the most, `MAX_SLOTS`, and
             // gives them to procd and linuxd; procd to linuxd instances).

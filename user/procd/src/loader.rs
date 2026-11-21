@@ -23,6 +23,9 @@ pub struct SpawnSpec<'a> {
     /// The most capability slots it may hold (0: the kernel's default; a linuxd instance
     /// gets `prism_abi::CAP_SLOTS_MAX`).
     pub cap_slots: u64,
+    /// May read the kernel's diagnostics and log raw lines (ProcFlags::DIAGNOSTICS): the
+    /// system's and the console's programs.
+    pub diagnostics: bool,
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -66,7 +69,8 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
     let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
-    let process = thread::process_create_with_slots(ProcFlags::empty(), spec.cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let flags = if spec.diagnostics { ProcFlags::DIAGNOSTICS } else { ProcFlags::empty() };
+    let process = thread::process_create_with_slots(flags, spec.cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

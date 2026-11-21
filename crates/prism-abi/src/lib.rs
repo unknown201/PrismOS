@@ -417,6 +417,13 @@ bitflags! {
         /// Syscalls from this process are delivered to its supervisor endpoint instead of
         /// being interpreted (spec Section 4.2).
         const FOREIGN_ABI = 1 << 0;
+        /// May read the kernel's diagnostics (FutexReport: other processes' names and
+        /// futex addresses; KernelStats, LockStats; Prof) and write raw kernel log lines
+        /// (DebugLog; without it each line is prefixed with the process's name, so a
+        /// program cannot pass its words off as the kernel's or a service's). Given by
+        /// a creator that has it: the kernel gives it to init, init to its services,
+        /// procd to the programs of the system and the console.
+        const DIAGNOSTICS = 1 << 1;
     }
 }
 

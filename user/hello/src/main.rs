@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--diag") {
+        say(&match diag_test() {
+            Ok(s) => alloc::format!("\r\ndiag: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ndiag: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--run-as") {
         say(&match run_as_test() {
             Ok(s) => alloc::format!("\r\nrun-as: OK {s}\r\n"),
@@ -409,6 +416,26 @@ fn console_steal() -> Result<String, String> {
         return Err(alloc::format!("writing through it failed ({write})"));
     }
     Ok(String::from("READ and SUBSCRIBE refused through the fabric's console, WRITE works"))
+}
+
+// `--diag` (tools/test_linux_loader.py --python): the kernel's diagnostics (KernelStats,
+// LockStats, FutexReport) are a process's only with ProcFlags::DIAGNOSTICS, which procd
+// gives the console's and the system's programs, not a workload's. Says which it found
+// (all allowed or all refused, never a mix) and writes a kernel log line, which the
+// harness expects raw from the console's program and prefixed with the process's name
+// from a workload's.
+fn diag_test() -> Result<String, String> {
+    use prism_abi::Syscall;
+    let stats = sys::syscall0(Syscall::KernelStats);
+    let locks = sys::syscall0(Syscall::LockStats);
+    let futex = sys::syscall1(Syscall::FutexReport, 1_000_000);
+    let allowed = [stats, locks, futex].map(|r| r >= 0);
+    sys::debug_log("diag-probe: a line for the kernel log\n");
+    match allowed {
+        [true, true, true] => Ok(String::from("diagnostics allowed")),
+        [false, false, false] => Ok(String::from("diagnostics refused")),
+        _ => Err(alloc::format!("a mix: KernelStats {stats}, LockStats {locks}, FutexReport {futex}")),
+    }
 }
 
 // `--run-as` (run run-as-thief; tools/test_linux_loader.py --python): a program started at
