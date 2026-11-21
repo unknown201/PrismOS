@@ -58,9 +58,9 @@ pub struct Stat {
 pub struct Fs {
     os: ObjSet,
     pub root: u64,
-    /// System-attribute numbers of the ones read here: mode, size, mtime, links
-    /// (None for a file system older than system attributes).
-    attrs: [Option<u16>; 4],
+    /// System-attribute numbers of the ones read here: mode, size, mtime, links, symlink
+    /// target (None for a file system older than system attributes).
+    attrs: [Option<u16>; 5],
     /// Layout number -> the attributes of the layout, in order, with their lengths
     /// (0: variable).
     layouts: Vec<(u64, Vec<(u16, u16)>)>,
@@ -254,7 +254,7 @@ impl Fs {
         let entries = zap::entries(disks, &master)?;
         let find = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.number());
         let root = find("ROOT").ok_or(Error::Corrupt("file system: no root folder"))?;
-        let mut fs = Fs { os, root, attrs: [None; 4], layouts: Vec::new() };
+        let mut fs = Fs { os, root, attrs: [None; 5], layouts: Vec::new() };
         if let Some(sa) = find("SA_ATTRS") {
             let sa = fs.os.object(disks, sa)?;
             let sa_entries = zap::entries(disks, &sa)?;
@@ -263,7 +263,7 @@ impl Fs {
             let registry_dnode = fs.os.object(disks, object("REGISTRY")?)?;
             let registry = zap::entries(disks, &registry_dnode)?;
             let lengths: Vec<(u16, u16)> = registry.iter().map(|e| (e.number() as u16, (e.number() >> 24) as u16)).collect();
-            for (slot, name) in ["ZPL_MODE", "ZPL_SIZE", "ZPL_MTIME", "ZPL_LINKS"].iter().enumerate() {
+            for (slot, name) in ["ZPL_MODE", "ZPL_SIZE", "ZPL_MTIME", "ZPL_LINKS", "ZPL_SYMLINK"].iter().enumerate() {
                 fs.attrs[slot] = registry.iter().find(|e| e.name == *name).map(|e| e.number() as u16);
             }
             // The layouts: number -> attribute numbers in order.
@@ -296,7 +296,8 @@ impl Fs {
                 (u16::from_le_bytes([l[0], l[1]]) as usize).next_multiple_of(8)
             };
             if number == attr {
-                return Ok(bonus.get(at..at + len));
+                // The last attribute's padding may lie beyond the bonus area's recorded length.
+                return Ok(bonus.get(at..(at + len).min(bonus.len())));
             }
             at += len;
         }
@@ -330,6 +331,33 @@ impl Fs {
             _ => Kind::Other,
         };
         Ok(Stat { object, kind, size, mode: (mode & 0o7777) as u32, mtime, links })
+    }
+
+    /// Where symbolic link `object` points.
+    pub fn readlink(&self, disks: &mut dyn Disks, object: u64) -> Result<String> {
+        let dnode = self.os.object(disks, object)?;
+        let st = self.stat_of(object, &dnode)?;
+        if st.kind != Kind::Symlink {
+            return Err(Error::Io("not a symbolic link".into()));
+        }
+        let len = st.size as usize;
+        let target = if dnode.bonus_type == dmu::OT_SA {
+            // The target is a variable-length attribute beside the others; one too long
+            // for the dnode lives in a spill block, which is not read.
+            let attr = self.attrs[4].ok_or(Error::Corrupt("file system: no symlink attribute"))?;
+            match self.attribute(&dnode.bonus, attr)? {
+                Some(b) if b.len() >= len => b[..len].to_vec(),
+                _ => return Err(Error::Unsupported("a symbolic link whose target is in a spill block".into())),
+            }
+        } else {
+            // Before system attributes: after the fixed attributes when it fits, else the
+            // link's first data block.
+            match dnode.bonus.get(264..264 + len) {
+                Some(b) => b.to_vec(),
+                None => dnode.read(disks, 0, len)?,
+            }
+        };
+        Ok(String::from_utf8_lossy(&target).into_owned())
     }
 
     /// The entries of folder `object`.
