@@ -8,7 +8,7 @@ use alloc::vec::Vec;
 
 use crate::blkptr::BlkPtr;
 use crate::dmu::{self, Dnode, ObjSet};
-use crate::label::{LABEL_BYTES, Label};
+use crate::label::{LABEL_BYTES, Label, Uberblock, Value, find, nvlist};
 use crate::{Disks, Error, Result, le64, zap};
 
 /// Features a pool may need "for read" that this reader handles.
@@ -20,7 +20,10 @@ pub struct Pool {
     pub guid: u64,
     /// The transaction group of the root in use.
     pub txg: u64,
-    mos: ObjSet,
+    /// The uberblock in use, and every disk's label (by vdev id).
+    pub uberblock: Uberblock,
+    pub labels: Vec<Label>,
+    pub(crate) mos: ObjSet,
 }
 
 /// What a directory entry or a path names.
@@ -78,7 +81,8 @@ impl Pool {
                 return Err(Error::Unsupported(format!("the pool needs {f} to be read")));
             }
         }
-        let mut uberblocks = label.uberblocks(&raw);
+        let mut uberblocks = label.uberblocks(&raw, 0);
+        let mut labels = alloc::vec![label.clone()];
         for vdev in 1..label.vdev_children {
             let mut other = vec![0u8; LABEL_BYTES];
             disks.read(vdev, 0, &mut other)?;
@@ -86,18 +90,83 @@ impl Pool {
             if l.pool_guid != label.pool_guid || l.vdev_id != vdev {
                 return Err(Error::Corrupt("a disk belongs to another pool, or is in the wrong place"));
             }
-            uberblocks.extend(l.uberblocks(&other));
+            uberblocks.extend(l.uberblocks(&other, 0));
+            labels.push(l);
         }
         uberblocks.sort_by(|a, b| b.txg.cmp(&a.txg));
         uberblocks.dedup_by_key(|u| u.txg);
         let mut last = Error::Corrupt("no uberblock");
         for ub in uberblocks.iter().take(8) {
             match ObjSet::open(disks, &ub.root) {
-                Ok(mos) => return Ok(Pool { name: label.pool, guid: label.pool_guid, txg: ub.txg, mos }),
+                Ok(mos) => {
+                    let mut pool = Pool { name: label.pool, guid: label.pool_guid, txg: ub.txg, uberblock: ub.clone(), labels, mos };
+                    pool.read_config(disks)?;
+                    return Ok(pool);
+                }
                 Err(e) => last = e,
             }
         }
         Err(last)
+    }
+
+    /// The pool's configuration as the MOS holds it (the labels carry a copy of most of
+    /// it): a packed name/value list in object `config`.
+    pub fn config(&self, disks: &mut dyn Disks) -> Result<Vec<(String, Value)>> {
+        let object = self.number(disks, 1, "config")?.ok_or(Error::Corrupt("the pool has no configuration object"))?;
+        let dnode = self.mos.object(disks, object)?;
+        let size = le64(dnode.bonus.get(..8).ok_or(Error::Corrupt("configuration: no size"))?, 0) as usize;
+        if size > 1 << 24 {
+            return Err(Error::Corrupt("configuration: an impossible size"));
+        }
+        nvlist(&dnode.read(disks, 0, size)?)
+    }
+
+    /// Check the labels against the MOS configuration, and take from it what labels do
+    /// not carry (each vdev's own table).
+    fn read_config(&mut self, disks: &mut dyn Disks) -> Result<()> {
+        let config = self.config(disks)?;
+        let Some(Value::List(tree)) = find(&config, "vdev_tree") else { return Err(Error::Corrupt("configuration: no vdev tree")) };
+        let Some(Value::Lists(children)) = find(tree, "children") else { return Err(Error::Corrupt("configuration: no vdevs")) };
+        if children.len() != self.labels.len() {
+            return Err(Error::Corrupt("configuration: the labels name a different number of vdevs"));
+        }
+        let number = |list: &[(String, Value)], name: &str| match find(list, name) {
+            Some(Value::U64(v)) => *v,
+            _ => 0,
+        };
+        for child in children {
+            let label = self.labels.get_mut(number(child, "id") as usize).ok_or(Error::Corrupt("configuration: a vdev the labels do not have"))?;
+            if number(child, "metaslab_array") != label.metaslab_array || number(child, "metaslab_shift") != label.metaslab_shift as u64 || number(child, "ashift") != label.ashift as u64 {
+                return Err(Error::Corrupt("configuration: a label disagrees with the pool about its vdev"));
+            }
+            // A vdev can have grown since its label was written; the MOS is the newer.
+            label.asize = number(child, "asize");
+            label.top_zap = number(child, "com.delphix:vdev_zap_top");
+        }
+        Ok(())
+    }
+
+    /// Object `id` of the pool's meta object set.
+    pub fn mos_object(&self, disks: &mut dyn Disks, id: u64) -> Result<Dnode> {
+        self.mos.object(disks, id)
+    }
+
+    /// The entries of the MOS table (ZAP) object `id`; object 1 is the pool's directory.
+    pub fn table(&self, disks: &mut dyn Disks, id: u64) -> Result<Vec<zap::Entry>> {
+        let dnode = self.mos.object(disks, id)?;
+        zap::entries(disks, &dnode)
+    }
+
+    /// The pool's features that are in use (reference count above zero), by the table
+    /// they are in: needed to read the pool at all, or only to write it.
+    pub fn active_features(&self, disks: &mut dyn Disks) -> Result<(Vec<String>, Vec<String>)> {
+        let mut out = (Vec::new(), Vec::new());
+        for (name, into) in [("features_for_read", &mut out.0), ("features_for_write", &mut out.1)] {
+            if let Some(object) = self.number(disks, 1, name)? {
+                into.extend(self.table(disks, object)?.into_iter().filter(|e| e.number() > 0).map(|e| e.name));
+            }
+        }
+        Ok(out)
     }
 
     fn number(&self, disks: &mut dyn Disks, zap_object: u64, name: &str) -> Result<Option<u64>> {

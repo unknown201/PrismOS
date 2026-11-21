@@ -21,6 +21,8 @@ pub mod fletcher;
 pub mod label;
 pub mod lz4;
 pub mod pool;
+pub mod space;
+pub mod spacemap;
 pub mod zap;
 
 use alloc::string::String;
@@ -45,6 +47,26 @@ pub type Result<T> = core::result::Result<T, Error>;
 /// whole device (labels included). Reads are whole sectors.
 pub trait Disks {
     fn read(&mut self, vdev: u64, offset: u64, buf: &mut [u8]) -> Result<()>;
+}
+
+/// Disks that can be written: what the write path needs, and what a reader is never
+/// given. `write` stores whole sectors at byte `offset` of the whole device; `flush`
+/// returns once everything written so far is on stable storage (a commit depends on it).
+pub trait DisksMut: Disks {
+    fn write(&mut self, vdev: u64, offset: u64, data: &[u8]) -> Result<()>;
+    fn flush(&mut self) -> Result<()>;
+}
+
+/// SHA-256 as ZFS keeps it in a checksum: four words, each the big-endian reading of
+/// eight bytes of the digest.
+pub(crate) fn sha256_words(data: &[u8]) -> [u64; 4] {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(data);
+    let mut words = [0u64; 4];
+    for (w, c) in words.iter_mut().zip(digest.chunks_exact(8)) {
+        *w = u64::from_be_bytes(c.try_into().unwrap());
+    }
+    words
 }
 
 pub(crate) fn le64(b: &[u8], at: usize) -> u64 {

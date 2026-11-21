@@ -83,6 +83,40 @@ fn main() {
             std::fs::write(arg(5), &data).expect("write the local file");
             println!("{} bytes of {:?} written to {}", data.len(), arg(4), arg(5));
         }
+        // Check our name hash against every entry of MOS table `object` (a fat one records
+        // each entry's hash): `zaphash <object>`.
+        "zaphash" => {
+            let dnode = pool.mos_object(&mut disks, arg(3).parse().expect("object")).expect("the object");
+            let salt = prism_zfs::zap::salt(&dnode.block(&mut disks, 0).expect("its first block")).expect("a table");
+            let entries = prism_zfs::zap::entries(&mut disks, &dnode).expect("entries");
+            let agree = entries.iter().filter(|e| prism_zfs::zap::hash(salt, e.name.as_bytes()) == e.hash).count();
+            println!("salt {salt:#x}: {agree} of {} entries have the hash we compute", entries.len());
+        }
+        // What a writer must know before it may write: `space [vdev metaslab]`.
+        "space" => {
+            for l in &pool.labels {
+                println!("vdev {}: state {} host {:?} ashift {} asize {} metaslabs {} of 2^{} array {} top zap {} special {:?}", l.vdev_id, l.state, l.hostname, l.ashift, l.asize, l.asize >> l.metaslab_shift, l.metaslab_shift, l.metaslab_array, l.top_zap, l.special);
+            }
+            let (read, write) = pool.active_features(&mut disks).expect("features");
+            println!("active for read: {read:?}\nactive for write: {write:?}");
+            let mut directory = pool.table(&mut disks, 1).expect("the directory");
+            directory.sort_by(|a, b| a.name.cmp(&b.name));
+            for e in &directory {
+                println!("  {} = {}", e.name, e.number());
+            }
+            let logs = pool.log_maps(&mut disks).expect("log space maps");
+            println!("{} log space maps, txg {:?} to {:?}, {} entries", logs.len(), logs.first().map(|l| l.txg), logs.last().map(|l| l.txg), logs.iter().map(|l| l.entries.len()).sum::<usize>());
+            if !arg(4).is_empty() {
+                let (vdev, id) = (arg(3).parse().expect("vdev"), arg(4).parse().expect("metaslab"));
+                let ms = pool.metaslab(&mut disks, vdev, id, &logs).expect("the metaslab");
+                println!("metaslab {vdev}/{id}: map object {} header {:?}", ms.map_object, ms.header.as_ref().map(|h| (h.length, h.alloc)));
+                println!("  unflushed txg {}, {} log entries applied, free {} of {} bytes in {} runs", ms.unflushed_txg, ms.unflushed.len(), ms.free.bytes(), ms.size, ms.free.iter().count());
+                if let Some(h) = ms.header.as_ref().and_then(|h| h.histogram) {
+                    println!("  histogram on disk  {:?}", h);
+                    println!("  histogram computed {:?}", ms.free.histogram(pool.labels[vdev as usize].ashift));
+                }
+            }
+        }
         _ => {}
     }
     println!("{} block reads, {} KiB", disks.reads, disks.bytes >> 10);

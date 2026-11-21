@@ -6,3 +6,4 @@ license.workspace = true
 description = "Read-only ZFS: on-disk formats and a pool reader (sans-I/O) for reading an existing pool in place"
 
 [dependencies]
+sha2 = { version = "0.10", default-features = false }

@@ -14,6 +14,7 @@ pub const COMPRESS_EMPTY: u8 = 4;
 pub const COMPRESS_LZ4: u8 = 15;
 pub const CHECKSUM_OFF: u8 = 2;
 pub const CHECKSUM_FLETCHER4: u8 = 7;
+pub const CHECKSUM_SHA256: u8 = 8;
 
 /// One copy of a block: the top-level vdev it is on, and its byte offset in that vdev's
 /// allocatable space.
@@ -21,6 +22,8 @@ pub const CHECKSUM_FLETCHER4: u8 = 7;
 pub struct Dva {
     pub vdev: u64,
     pub offset: u64,
+    /// Bytes allocated for this copy (the stored size rounded up to the vdev's sector).
+    pub asize: u64,
     pub gang: bool,
 }
 
@@ -51,6 +54,8 @@ pub struct BlkPtr {
     /// For an indirect block, how many non-hole blocks are below it.
     pub fill: u64,
     pub checksum: [u64; 4],
+    /// The block is in the dedup table (its space is not freed by its pointer alone).
+    pub dedup: bool,
 }
 
 impl BlkPtr {
@@ -76,7 +81,7 @@ impl BlkPtr {
                 return Err(Error::Corrupt("block pointer: embedded payload too long"));
             }
             payload.truncate(psize);
-            return Ok(BlkPtr { kind: Kind::Embedded(payload), lsize, psize, compression, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 1, checksum });
+            return Ok(BlkPtr { kind: Kind::Embedded(payload), lsize, psize, compression, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 1, checksum, dedup: false });
         }
         if prop >> 61 & 1 != 0 {
             return Err(Error::Unsupported("an encrypted block".into()));
@@ -87,11 +92,67 @@ impl BlkPtr {
             if a == 0 && o == 0 {
                 continue;
             }
-            dvas.push(Dva { vdev: a >> 32, offset: (o & !(1 << 63)) * SECTOR, gang: o >> 63 != 0 });
+            dvas.push(Dva { vdev: a >> 32, offset: (o & !(1 << 63)) * SECTOR, asize: (a & 0xFF_FFFF) * SECTOR, gang: o >> 63 != 0 });
         }
         let (lsize, psize) = (((prop & 0xFFFF) as usize + 1) * SECTOR as usize, ((prop >> 16 & 0xFFFF) as usize + 1) * SECTOR as usize);
         let kind = if dvas.is_empty() { Kind::Hole } else { Kind::Stored(dvas) };
-        Ok(BlkPtr { kind, lsize, psize, compression, checksum_kind: (prop >> 40 & 0xFF) as u8, object_type, level, birth, fill, checksum })
+        Ok(BlkPtr { kind, lsize, psize, compression, checksum_kind: (prop >> 40 & 0xFF) as u8, object_type, level, birth, fill, checksum, dedup: prop >> 62 & 1 != 0 })
+    }
+
+    /// A hole of `lsize` logical bytes born in `birth` (0: never written), as an indirect
+    /// block or a dnode holds where nothing is stored.
+    pub fn hole(lsize: usize, object_type: u8, level: u8, birth: u64) -> BlkPtr {
+        BlkPtr { kind: Kind::Hole, lsize, psize: SECTOR as usize, compression: COMPRESS_OFF, checksum_kind: CHECKSUM_OFF, object_type, level, birth, fill: 0, checksum: [0; 4], dedup: false }
+    }
+
+    /// The pointer's 128 bytes. Embedded pointers are not written (none of ours are).
+    pub fn encode(&self) -> Result<[u8; SIZE]> {
+        let mut b = [0u8; SIZE];
+        let put = |b: &mut [u8; SIZE], i: usize, v: u64| b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        let sectors = |bytes: usize| -> Result<u64> {
+            if bytes == 0 || bytes % SECTOR as usize != 0 || bytes > 0x1_0000 * SECTOR as usize {
+                return Err(Error::Corrupt("block pointer: a size that is not whole sectors"));
+            }
+            Ok(bytes as u64 / SECTOR - 1)
+        };
+        let common = (self.object_type as u64) << 48 | (self.level as u64 & 0x1F) << 56 | 1 << 63;
+        match &self.kind {
+            Kind::Embedded(_) => return Err(Error::Unsupported("writing an embedded block pointer".into())),
+            Kind::Hole => {
+                if self.birth == 0 {
+                    return Ok(b); // never written: all zeros
+                }
+                put(&mut b, 6, sectors(self.lsize)? | (COMPRESS_OFF as u64) << 32 | (CHECKSUM_OFF as u64) << 40 | common);
+                put(&mut b, 10, self.birth);
+            }
+            Kind::Stored(dvas) => {
+                if dvas.is_empty() || dvas.len() > 3 {
+                    return Err(Error::Corrupt("block pointer: one to three copies"));
+                }
+                for (i, d) in dvas.iter().enumerate() {
+                    if d.asize == 0 || d.asize % SECTOR != 0 || d.asize / SECTOR > 0xFF_FFFF || d.offset % SECTOR != 0 || d.vdev > 0xFF_FFFF {
+                        return Err(Error::Corrupt("block pointer: an impossible copy"));
+                    }
+                    put(&mut b, i * 2, d.vdev << 32 | d.asize / SECTOR);
+                    put(&mut b, i * 2 + 1, d.offset / SECTOR | (d.gang as u64) << 63);
+                }
+                put(&mut b, 6, sectors(self.lsize)? | sectors(self.psize)? << 16 | (self.compression as u64 & 0x7F) << 32 | (self.checksum_kind as u64) << 40 | (self.dedup as u64) << 62 | common);
+                put(&mut b, 10, self.birth);
+                put(&mut b, 11, self.fill);
+                for (i, c) in self.checksum.iter().enumerate() {
+                    put(&mut b, 12 + i, *c);
+                }
+            }
+        }
+        Ok(b)
+    }
+
+    /// The bytes this pointer's copies occupy on disk, all copies together.
+    pub fn asize(&self) -> u64 {
+        match &self.kind {
+            Kind::Stored(dvas) => dvas.iter().map(|d| d.asize).sum(),
+            _ => 0,
+        }
     }
 
     pub fn is_hole(&self) -> bool {
@@ -132,9 +193,15 @@ impl BlkPtr {
                                 continue;
                             }
                         }
+                        CHECKSUM_SHA256 => {
+                            if crate::sha256_words(&physical) != self.checksum {
+                                last = Error::Corrupt("a block fails its checksum");
+                                continue;
+                            }
+                        }
                         CHECKSUM_OFF => {}
                         other => {
-                            last = Error::Unsupported(format!("checksum {other} (only fletcher4 is verified)"));
+                            last = Error::Unsupported(format!("checksum {other} (only fletcher4 and sha256 are verified)"));
                             continue;
                         }
                     }
@@ -208,6 +275,29 @@ pub(crate) mod tests {
         raw[6 * 8..7 * 8].copy_from_slice(&prop.to_le_bytes());
         let bp = BlkPtr::parse(&raw).unwrap();
         assert_eq!(bp.read(&mut Mem(Vec::new())).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn encode_is_parse_backwards() {
+        let data = [9u8; 4096];
+        // The test helper builds pointers by hand: the encoder must agree with it.
+        let raw = stored(1 << 20, 131072, &data, COMPRESS_LZ4, 19, 0);
+        let bp = BlkPtr::parse(&raw).unwrap();
+        assert_eq!(bp.encode().unwrap(), raw);
+        // Three copies, sha256, an indirect level, a fill count.
+        let copies = vec![Dva { vdev: 0, offset: 0x1000, asize: 0x2000, gang: false }, Dva { vdev: 1, offset: 0x40_0000_0000, asize: 0x2000, gang: false }, Dva { vdev: 1, offset: 0x7000, asize: 0x2000, gang: false }];
+        let bp = BlkPtr { kind: Kind::Stored(copies), lsize: 131072, psize: 0x1E00, compression: COMPRESS_LZ4, checksum_kind: CHECKSUM_SHA256, object_type: 10, level: 2, birth: 123456, fill: 77, checksum: [1, 2, 3, u64::MAX], dedup: false };
+        assert_eq!(BlkPtr::parse(&bp.encode().unwrap()).unwrap(), bp);
+        assert_eq!(bp.asize(), 0x6000);
+        // Holes: one never written is zeros; one with a birth keeps its size, type and level.
+        assert_eq!(BlkPtr::hole(131072, 19, 0, 0).encode().unwrap(), [0u8; SIZE]);
+        let hole = BlkPtr::hole(131072, 19, 1, 55);
+        let back = BlkPtr::parse(&hole.encode().unwrap()).unwrap();
+        assert!(back.is_hole());
+        assert_eq!((back.lsize, back.object_type, back.level, back.birth), (131072, 19, 1, 55));
+        // Sizes that are not whole sectors are refused, not rounded.
+        let odd = BlkPtr { psize: 1000, ..bp };
+        assert!(odd.encode().is_err());
     }
 
     #[test]

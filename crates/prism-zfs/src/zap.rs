@@ -25,6 +25,33 @@ pub struct Entry {
     pub name: String,
     pub width: u8,
     pub values: Vec<u64>,
+    /// In a fat ZAP: the name's hash as the leaf records it. Entries whose hashes are
+    /// equal are told apart by `cd`.
+    pub hash: u64,
+    pub cd: u32,
+}
+
+/// ZFS's name hash: CRC-64 (the ECMA polynomial, reflected) started from the object's
+/// salt, of which the top 28 bits are kept.
+pub fn hash(salt: u64, name: &[u8]) -> u64 {
+    let mut h = salt;
+    for &c in name {
+        let mut t = (h ^ c as u64) & 0xFF;
+        for _ in 0..8 {
+            t = (t >> 1) ^ (0u64.wrapping_sub(t & 1) & 0xC96C_5795_D787_0F42);
+        }
+        h = (h >> 8) ^ t;
+    }
+    h & !((1u64 << (64 - 28)) - 1)
+}
+
+/// The salt of a ZAP object (it seeds `hash`), from its first block.
+pub fn salt(first_block: &[u8]) -> Result<u64> {
+    match le64(first_block, 0) {
+        BLOCK_MICRO => Ok(le64(first_block, 8)),
+        BLOCK_HEADER => Ok(le64(first_block, 80)),
+        _ => Err(Error::Corrupt("zap: not a ZAP object")),
+    }
 }
 
 impl Entry {
@@ -71,7 +98,7 @@ fn leaf_entries(leaf: &[u8], out: &mut Vec<Entry>) -> Result<()> {
         let raw = chain(leaf, chunks_at, count, value_chunk, value_count * width as usize)?;
         // Values are stored big-endian whatever the pool's byte order.
         let values = raw.chunks_exact(width as usize).map(|v| v.iter().fold(0u64, |n, b| n << 8 | *b as u64)).collect();
-        out.push(Entry { name: String::from_utf8_lossy(&name).into_owned(), width, values });
+        out.push(Entry { name: String::from_utf8_lossy(&name).into_owned(), width, values, hash: le64(c, 16), cd: u32::from_le_bytes(c[12..16].try_into().unwrap()) });
     }
     Ok(())
 }
@@ -87,7 +114,7 @@ pub fn entries(disks: &mut dyn Disks, dnode: &Dnode) -> Result<Vec<Entry>> {
                     continue;
                 }
                 let end = e[14..64].iter().position(|&b| b == 0).unwrap_or(50);
-                out.push(Entry { name: String::from_utf8_lossy(&e[14..14 + end]).into_owned(), width: 8, values: alloc::vec![le64(e, 0)] });
+                out.push(Entry { name: String::from_utf8_lossy(&e[14..14 + end]).into_owned(), width: 8, values: alloc::vec![le64(e, 0)], hash: 0, cd: u32::from_le_bytes(e[8..12].try_into().unwrap()) });
             }
         }
         BLOCK_HEADER => {
