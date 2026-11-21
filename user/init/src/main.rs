@@ -360,6 +360,11 @@ fn main(_arg: u64) {
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
+    // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
+    // otherwise every Linux program has a linuxd instance of its own, started by procd
+    // (ADR-018; design note 2026-11-21-linuxd-instances-default).
+    let linux_fallback = fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
+    if linux_fallback {
     start_optional(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
@@ -371,15 +376,14 @@ fn main(_arg: u64) {
         // Badged as each program's owner by linuxd (sharefsd keys trees and handles by it).
         Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
+    } else {
+        dprintln!("init: no node-wide linuxd: every Linux program runs in a linuxd instance of its own");
+    }
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
     // `0` there: never an instance, not even for a manifest that asks for one (the fallback
     // to the node-wide linuxd, ADR-018 step 3).
-    let mut procd_args = String::from(match fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) {
-        Some(b"0") => "linux-instance=0",
-        Some(_) => "linux-instance",
-        None => "",
-    });
+    let mut procd_args = String::from(if linux_fallback { "linux-instance=0" } else { "linux-instance" });
     procd_args.push_str(shares_legacy);
     start_service(&archive, "procd", &procd_args, &[
         pool.clone(),

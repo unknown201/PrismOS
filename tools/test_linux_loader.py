@@ -250,10 +250,11 @@ def main():
     # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
     # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
     # cloud store).
-    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018);
-    # without it, the node-wide linuxd (the default until S4.4).
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     # Legacy share:// mounts are off unless the host turns them on: the modes that test
     # them (their manifests mount share://server/share) do; --shares-strict says 0.
     if options.shares_strict:
@@ -700,7 +701,7 @@ def main():
                 assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
                 print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
                 cases = []
-            if os.environ.get('PRISM_LINUX_INSTANCE'):
+            if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
                 # Every Linux program in an instance of its own: the attacker's and the target's
                 # pids are different spaces (ESRCH is as good as EPERM there), and `gone` (which
                 # tells a live process by EPERM) has nothing to see across instances.

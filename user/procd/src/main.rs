@@ -588,9 +588,14 @@ fn missing_layer(binary: &str, services: &[String]) -> Option<String> {
         return None;
     }
     let running = running_services()?;
+    // The Linux layer in instances is the linuxd program, not a running service: each
+    // program gets its own; only the fallback needs the node-wide one running.
+    let present = |l: &&(&str, &str, &str, &str)| {
+        running.iter().any(|r| r == l.1) || (l.1 == "linuxd" && !LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) && file_bytes("linuxd").is_some())
+    };
     wanted
         .into_iter()
-        .find(|l| !running.iter().any(|r| r == l.1))
+        .find(|l| !present(l))
         .map(|l| alloc::format!("{binary} needs {}, which is not installed on this node: pkg install {}", l.2, l.3))
 }
 
@@ -1591,19 +1596,20 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
     fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
 }
 
-/// Every Linux program in a linuxd instance of its own (procd started with
-/// `linux-instance`). Off by default until S4.4 and until the principals' memory limits fit
-/// their programs (Frigate's on VM 135): Linux programs then run under the node-wide linuxd
-/// unless their manifest asks for an instance.
-static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Every Linux program in a linuxd instance of its own (ADR-018, S4.4; design note
+/// 2026-11-21-linuxd-instances-default): the default. An instance holds only capabilities
+/// minted for its one principal, and draws on that principal's budget (`pool_for`).
+static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// No Linux program in an instance, whatever its manifest says (procd started with
 /// `linux-instance=0`: the host's `opt/prism/linux-instance` is `0`): the fallback to the
 /// node-wide linuxd without editing a manifest.
 static LINUX_INSTANCE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether a Linux program with these services runs under the node-wide linuxd.
+/// Whether a Linux program with these services runs under the node-wide linuxd: only when
+/// the host asks for the fallback (`linux-instance=0`). A manifest cannot ask for it (its
+/// `linux-shared` is not honoured: a program does not choose a weaker boundary).
 fn linux_shared(services: &[String]) -> bool {
-    if services.iter().any(|s| s == "linux-shared") || LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+    if LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     !(LINUX_INSTANCE.load(core::sync::atomic::Ordering::Relaxed) || services.iter().any(|s| s == "linux-instance"))
