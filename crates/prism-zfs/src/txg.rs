@@ -558,6 +558,29 @@ pub struct Writer {
     root_dir: u64,
 }
 
+/// Space map entries for `pending` (allocation?, offset, length; in order) as they are
+/// appended to a map whose last block already holds `used` bytes: the bytes, and the net
+/// bytes allocated.
+fn map_tail(used: usize, block: usize, shift: u32, two_words: bool, txg: u64, pending: &[(bool, u64, u64)]) -> Result<(Vec<u8>, i64)> {
+    let mut tail = vec![0u8; used];
+    let mut net = 0i64;
+    let mut runs: Vec<(u64, u64)> = Vec::new();
+    let mut kind = None;
+    for (alloc, start, len) in pending.iter().copied().chain([(false, 0, 0)]) {
+        if (kind != Some(alloc) || len == 0) && !runs.is_empty() {
+            spacemap::append(&mut tail, block, shift, two_words, Batch { alloc: kind.unwrap(), txg, pass: 1 }, None, &runs)?;
+            runs.clear();
+        }
+        if len != 0 {
+            kind = Some(alloc);
+            runs.push((start, len));
+            net += if alloc { len as i64 } else { -(len as i64) };
+        }
+    }
+    tail.drain(..used);
+    Ok((tail, net))
+}
+
 /// What a commit has made so far (its passes repeat the space bookkeeping).
 #[derive(Default)]
 struct Commit {
@@ -566,6 +589,10 @@ struct Commit {
     /// The group's log space map: its object and the bytes of entries written.
     log: Option<(u64, usize)>,
     log_entries: Vec<spacemap::Entry>,
+    /// Metaslabs whose waiting log entries were folded into their own maps, and the
+    /// transaction groups of the logs that nothing needs any more and were removed.
+    flushed: Vec<(u64, u64)>,
+    retired: Vec<u64>,
 }
 
 /// An object's blocks, as a fat ZAP's code wants them.
@@ -767,6 +794,67 @@ impl Writer {
         }
     }
 
+    /// Keep the log space maps from piling up, as OpenZFS does in every transaction
+    /// group: fold what the logs hold for the metaslab that has waited longest into its
+    /// own map ("flush" it: its map is then complete up to this group), and remove the
+    /// logs older than every metaslab's mark, which nothing reads any more.
+    fn tend_logs(&mut self, disks: &mut dyn DisksMut, state: &mut Commit, zap: u64) -> Result<()> {
+        // Every metaslab's mark: the group its own map is complete up to (0: never used).
+        let mut marks: Vec<(u64, u64, u64)> = Vec::new();
+        for vdev in 0..self.pool.labels.len() as u64 {
+            let Some(object) = self.pool.unflushed_object(&mut *disks, vdev)? else { continue };
+            let dnode = self.pool.mos_object(&mut *disks, object)?;
+            let count = self.pool.metaslab_count(vdev)?.min((dnode.max_block + 1) * dnode.block_size as u64 / 8);
+            let raw = dnode.read(&mut *disks, 0, count as usize * 8)?;
+            marks.extend((0..count).map(|id| (le64(&raw, id as usize * 8), vdev, id)).filter(|m| m.0 != 0));
+        }
+        let Some(&(oldest, vdev, id)) = marks.iter().min() else { return Ok(()) };
+        if oldest >= self.txg {
+            return Err(Error::Corrupt("a metaslab is marked complete beyond the pool's last transaction group"));
+        }
+        let ashift = self.pool.labels[vdev as usize].ashift;
+        let loaded = self.alloc.metaslab(&self.pool, &mut *disks, vdev, id)?;
+        let (object, base) = match (loaded.ms.map_object, &loaded.ms.header) {
+            (object, Some(header)) if object != 0 => (object, header.clone()),
+            _ => return Err(Error::Corrupt("a metaslab is marked but has no space map")),
+        };
+        let pending: Vec<(bool, u64, u64)> = loaded.ms.unflushed.iter().map(|e| (e.alloc, e.offset, e.run)).collect();
+        let mut free = loaded.ms.free.clone();
+        for (start, len) in loaded.held.iter().chain(loaded.freed.iter()).chain(loaded.allocated.iter()) {
+            free.add(start, len)?;
+        }
+        let map = self.mos.object(&mut *disks, object)?;
+        let block = map.dnode.block_size;
+        let (tail, net) = map_tail(base.length as usize % block, block, ashift, self.two_word_entries, self.txg, &pending)?;
+        map.write(&mut *disks, base.length, &tail)?;
+        let header = Header { object, length: base.length + tail.len() as u64, alloc: base.alloc + net, histogram: base.histogram.map(|_| free.histogram(ashift)) };
+        let mut bonus = header.encode();
+        if base.histogram.is_none() {
+            bonus.truncate(map.dnode.bonus.len().max(24));
+        }
+        map.dnode.bonus = bonus;
+        let unflushed = self.pool.unflushed_object(&mut *disks, vdev)?.ok_or(Error::Corrupt("a vdev stopped tracking its metaslabs"))?;
+        self.mos.object(&mut *disks, unflushed)?.write(&mut *disks, id * 8, &self.txg.to_le_bytes())?;
+        state.maps.insert((vdev, id), (object, header));
+        state.flushed.push((vdev, id));
+        // Logs older than the oldest mark that is left are read by nothing.
+        let needed = marks.iter().filter(|m| (m.1, m.2) != (vdev, id)).map(|m| m.0).min().unwrap_or(self.txg);
+        let old: Vec<(u64, u64)> = self.alloc.logs().iter().filter(|l| l.txg < needed).map(|l| (l.txg, l.object)).collect();
+        for (txg, object) in old {
+            let has_histogram = self.pool.mos_object(&mut *disks, object)?.bonus.len() >= spacemap::HEADER_BYTES;
+            self.mos.delete(&mut *disks, object, self.txg)?;
+            if !zap_remove(self.mos.object(&mut *disks, zap)?, &mut *disks, &format!("{txg:x}"))? {
+                return Err(Error::Corrupt("a log space map that is not in the pool's table of them"));
+            }
+            if has_histogram {
+                let features = self.features_for_write;
+                zap_change(self.mos.object(&mut *disks, features)?, &mut *disks, "com.delphix:spacemap_histogram", -1)?;
+            }
+            state.retired.push(txg);
+        }
+        Ok(())
+    }
+
     /// With log space maps (`log_spacemap` in use), as OpenZFS does it: the group's
     /// allocations and frees on every vdev go into one new space map object, entered
     /// under the group's number in the pool's table of logs; the metaslabs' own maps are
@@ -852,24 +940,8 @@ impl Writer {
             let block = self.mos.object(&mut *disks, object)?.dnode.block_size;
             // The tail: what waited in log space maps for this metaslab (in its order),
             // then this group's allocations and frees.
-            let mut tail = vec![0u8; base.length as usize % block];
-            let skip = tail.len();
-            let mut net = 0i64;
-            let mut runs: Vec<(u64, u64)> = Vec::new();
-            let mut kind = None;
             let pending: Vec<(bool, u64, u64)> = loaded.ms.unflushed.iter().map(|e| (e.alloc, e.offset, e.run)).chain(loaded.allocated.iter().map(|(s, l)| (true, s, l))).chain(loaded.freed.iter().map(|(s, l)| (false, s, l))).collect();
-            for (alloc, start, len) in pending.iter().copied().chain([(false, 0, 0)]) {
-                if (kind != Some(alloc) || len == 0) && !runs.is_empty() {
-                    spacemap::append(&mut tail, block, ashift, self.two_word_entries, Batch { alloc: kind.unwrap(), txg: self.txg, pass: 1 }, None, &runs)?;
-                    runs.clear();
-                }
-                if len != 0 {
-                    kind = Some(alloc);
-                    runs.push((start, len));
-                    net += if alloc { len as i64 } else { -(len as i64) };
-                }
-            }
-            tail.drain(..skip);
+            let (tail, net) = map_tail(base.length as usize % block, block, ashift, self.two_word_entries, self.txg, &pending)?;
             // The histogram is of the space that is free once this group is on disk.
             let mut free = loaded.ms.free.clone();
             for (start, len) in loaded.held.iter().chain(loaded.freed.iter()) {
@@ -936,6 +1008,9 @@ impl Writer {
     pub fn commit(&mut self, disks: &mut dyn DisksMut, timestamp: u64) -> Result<()> {
         let mut state = Commit::default();
         self.sync_filesystems(&mut *disks)?;
+        if let Some(zap) = self.log_zap {
+            self.tend_logs(&mut *disks, &mut state, zap)?;
+        }
         let mut root = self.mos.root.clone();
         for pass in 0.. {
             if pass > 16 {
@@ -977,7 +1052,7 @@ impl Writer {
         }
         self.pool = pool;
         let log = state.log.map(|(object, _)| LogMap { txg: self.txg, object, entries: state.log_entries });
-        self.alloc.committed(self.txg, &state.maps, log)?;
+        self.alloc.committed(self.txg, &state.maps, log, &state.flushed, &state.retired)?;
         self.mos = Set::open(&self.pool.mos);
         self.usage = Usage::default();
         self.reopen_filesystems(&mut *disks)?;

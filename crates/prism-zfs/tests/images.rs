@@ -367,3 +367,38 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
         std::fs::write(dir.join("soak.sha256"), listing.join("\n") + "\n").unwrap();
     }
 }
+
+#[test]
+fn log_space_maps_do_not_pile_up() {
+    let Some(paths) = images() else { return };
+    let mut disks = Overlay::new(&paths);
+    let mut writer = Writer::open(&mut disks).unwrap();
+    let fs = writer.open_fs(&mut disks, "skydrive").unwrap();
+    let root = writer.lookup(&mut disks, fs, "/").unwrap();
+    let metaslabs = writer.pool.metaslab_count(0).unwrap() + writer.pool.metaslab_count(1).unwrap();
+    let mut most = 0;
+    for round in 0..150u64 {
+        // Something real in every third group, so that metaslabs keep changing.
+        if round % 3 == 0 {
+            let file = writer.create_file(&mut disks, fs, root, &format!("t{round}"), 0o644, 0, 0, (round, 0)).unwrap();
+            writer.write_file(&mut disks, fs, file, 0, &vec![round as u8; 9000], (round, 0)).unwrap();
+        } else {
+            writer.touch();
+        }
+        writer.commit(&mut disks, round).unwrap();
+        most = most.max(writer.pool.log_maps(&mut disks).unwrap().len());
+        if round % 10 == 9 {
+            sound(&writer.pool, &mut disks, false);
+        }
+    }
+    // One log per group is written and old ones are retired: never more than about one
+    // per metaslab in use, however many groups there were.
+    assert!(most as u64 <= metaslabs + 2, "{most} logs at once, {metaslabs} metaslabs");
+    sound(&writer.pool, &mut disks, true);
+    // A second writer, coming to the pool as it is on disk, agrees.
+    drop(writer);
+    let mut writer = Writer::open(&mut disks).unwrap();
+    writer.touch();
+    writer.commit(&mut disks, 999).unwrap();
+    sound(&writer.pool, &mut disks, false);
+}

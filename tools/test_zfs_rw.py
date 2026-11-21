@@ -140,6 +140,10 @@ def scenarios():
         'soak': dict(
             what='the pool left by 3000 random operations of the host soak test',
             rounds=3000, ops=[], checks=[]),
+        'groups': dict(
+            what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
+            ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],
+            checks=[expect('ours-a', f['mid.bin'])]),
         'reuse': dict(
             what='space freed by us is used again two transaction groups later, across runs',
             ops=[f"put skydrive / ours-1 {i('big.bin')} then commit then rm skydrive / ours-1 then commit then put skydrive / ours-2 {i('big.bin')} then commit "

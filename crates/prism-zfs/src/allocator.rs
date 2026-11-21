@@ -137,6 +137,16 @@ impl Allocator {
         Ok(())
     }
 
+    /// The pool's log space maps as of the last commit, oldest first.
+    pub fn logs(&self) -> &[LogMap] {
+        &self.logs
+    }
+
+    /// Metaslab `id` of `vdev`, loaded if it was not.
+    pub fn metaslab(&mut self, pool: &Pool, disks: &mut dyn Disks, vdev: u64, id: u64) -> Result<&Loaded> {
+        self.load(pool, disks, vdev as usize, id).map(|l| &*l)
+    }
+
     /// Every loaded metaslab, by (vdev, metaslab).
     pub fn loaded(&self) -> impl Iterator<Item = (u64, u64, &Loaded)> {
         self.vdevs.iter().enumerate().flat_map(|(v, vdev)| vdev.loaded.iter().map(move |(id, l)| (v as u64, *id, l)))
@@ -145,8 +155,11 @@ impl Allocator {
     /// The open transaction group is on disk: `flushed` gives, per metaslab whose own
     /// space map was written or made, its object and header. What was freed becomes held,
     /// what was held becomes free.
-    pub fn committed(&mut self, txg: u64, flushed: &BTreeMap<(u64, u64), (u64, crate::spacemap::Header)>, log: Option<LogMap>) -> Result<()> {
-        // A log space map written for this group applies to metaslabs loaded from now on.
+    pub fn committed(&mut self, txg: u64, flushed: &BTreeMap<(u64, u64), (u64, crate::spacemap::Header)>, log: Option<LogMap>, folded: &[(u64, u64)], retired: &[u64]) -> Result<()> {
+        // A log space map written for this group applies to metaslabs loaded from now on;
+        // retired logs to none.
+        let logged = log.is_some();
+        self.logs.retain(|l| !retired.contains(&l.txg));
         self.logs.extend(log);
         for (v, vdev) in self.vdevs.iter_mut().enumerate() {
             for (id, l) in vdev.loaded.iter_mut() {
@@ -155,6 +168,16 @@ impl Allocator {
                     l.ms.header = Some(header.clone());
                     l.ms.unflushed_txg = txg;
                     vdev.maps[*id as usize] = *object;
+                }
+                // What waits in logs for this metaslab: nothing older once it was folded
+                // into its map, and from now on this group's entries.
+                if folded.contains(&(v as u64, *id)) {
+                    l.ms.unflushed.clear();
+                }
+                if logged {
+                    let entry = |alloc: bool| move |(offset, run): (u64, u64)| crate::spacemap::Entry { alloc, vdev: None, offset, run };
+                    l.ms.unflushed.extend(l.allocated.iter().map(entry(true)));
+                    l.ms.unflushed.extend(l.freed.iter().map(entry(false)));
                 }
                 let held = core::mem::take(&mut l.held);
                 for (start, len) in held.iter() {
