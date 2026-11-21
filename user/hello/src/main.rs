@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--foreign-regs") {
+        say(&match foreign_regs_test() {
+            Ok(s) => alloc::format!("\r\nforeign-regs: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nforeign-regs: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--gpu-steal") {
         say(&match gpu_steal() {
             Ok(s) => alloc::format!("\r\ngpu-steal: OK {s}\r\n"),
@@ -237,6 +244,86 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--foreign-regs` (tools/test_linux_loader.py --python): any process may create a
+// FOREIGN_ABI child and supervise it. As its supervisor, reply to a syscall with registers
+// the kernel must never load: a non-canonical FS base, a kernel-half rip, a non-canonical
+// rsp. Each must end that thread (the kernel used to panic at the next switch, or fault
+// in ring 0 on iretq); good registers must still resume it.
+fn foreign_regs_test() -> Result<String, String> {
+    use prism_abi::foreign::{R_COUNT, R_FS_BASE, R_RIP, R_RSP, REPLY_KILL, REPLY_REGISTERS, SYSCALL};
+    const CODE_AT: u64 = 0x40_0000;
+    let ep = ipc::endpoint_create().map_err(|e| alloc::format!("endpoint: {e:?}"))?;
+    let child = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::process_set_supervisor(child, ep).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+    // `syscall; jmp -4`: every return makes the next syscall.
+    let (code, va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("code: {e:?}"))?;
+    for (i, b) in [0x0fu8, 0x05, 0xeb, 0xfc].iter().enumerate() {
+        // SAFETY: one page mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i as u64) as *mut u8, *b) };
+    }
+    let _ = mem::unmap_from(0, va, 1);
+    mem::map_into(child, code, CODE_AT, Rights::READ | Rights::EXEC, 0, 1).map_err(|e| alloc::format!("map code: {e:?}"))?;
+    // One syscall from a new thread: its registers.
+    let start = || -> Result<[u64; R_COUNT], String> {
+        let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
+        let t = thread::create(child, CODE_AT, 0, 0, ipc_frame).map_err(|e| alloc::format!("thread: {e:?}"))?;
+        thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
+        let _ = cap::delete(t);
+        let _ = cap::delete(ipc_frame);
+        let m = ipc::recv(ep).map_err(|e| alloc::format!("recv: {e:?}"))?;
+        if m.label() != SYSCALL {
+            return Err(alloc::format!("label {} from the child, not a syscall", m.label()));
+        }
+        let mut regs = [0u64; R_COUNT];
+        for (i, r) in regs.iter_mut().enumerate() {
+            *r = m.word(i);
+        }
+        Ok(regs)
+    };
+    let reply = |regs: &[u64; R_COUNT]| {
+        let mut m = ipc::Message::new(REPLY_REGISTERS);
+        for r in regs {
+            m = m.word(*r);
+        }
+        let _ = m.reply();
+    };
+    let gone = || {
+        let ntf = ipc::notification_create().ok();
+        for _ in 0..100 {
+            if thread::process_info(child).is_ok_and(|(threads, _)| threads == 0) {
+                return true;
+            }
+            if let Some(n) = ntf {
+                let _ = ipc::timer_set(n, 10, 1);
+                let _ = ipc::wait(n);
+            }
+        }
+        false
+    };
+    let mut out = String::new();
+    for (what, at, value) in [("FS base", R_FS_BASE, 0xdead_0000_0000_0000u64), ("kernel rip", R_RIP, 0xffff_8000_0000_1000), ("rsp", R_RSP, 0x8000_0000_0000)] {
+        let mut regs = start()?;
+        regs[at] = value;
+        reply(&regs);
+        if !gone() {
+            return Err(alloc::format!("the thread given a {what} of {value:#x} still runs"));
+        }
+        out.push_str(what);
+        out.push_str(" refused; ");
+    }
+    // Good registers resume it: it makes its next syscall.
+    let regs = start()?;
+    reply(&regs);
+    let m = ipc::recv(ep).map_err(|e| alloc::format!("recv: {e:?}"))?;
+    if m.label() != SYSCALL || m.word(R_RIP) != regs[R_RIP] {
+        return Err(alloc::format!("after good registers: label {}, rip {:#x}", m.label(), m.word(R_RIP)));
+    }
+    let _ = ipc::Message::new(REPLY_KILL).reply();
+    let _ = thread::process_destroy(child);
+    out.push_str("good registers resume it");
+    Ok(out)
+}
 
 // `--gpu-steal` (run gpu-thief; tools/test_linux_loader.py --python): with the
 // `gpu-buffer` permit procd gave it (ARG7, badged with its principal), it tries to act as
