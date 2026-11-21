@@ -1,0 +1,110 @@
+//! ZAP objects: ZFS's name-to-value tables (directories, the pool's object directory,
+//! dataset children, attribute registries). Two forms: a micro ZAP is one block of fixed
+//! 64-byte entries each holding one number; a fat ZAP is a header block and leaf blocks of
+//! chained 24-byte chunks.
+//!
+//! Every entry is read (`entries`); a lookup scans them. A reader that serves directory
+//! listings needs the whole table anyway, and it keeps this free of ZFS's hash function.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use crate::dmu::Dnode;
+use crate::{Disks, Error, Result, le64};
+
+const BLOCK_MICRO: u64 = 1 << 63 | 3;
+const BLOCK_HEADER: u64 = 1 << 63 | 1;
+const BLOCK_LEAF: u64 = 1 << 63;
+const LEAF_MAGIC: u32 = 0x2AB1_EAF;
+const CHUNK_ENTRY: u8 = 252;
+const CHUNK_END: u16 = 0xFFFF;
+
+/// An entry: its name, and its value as integers of `width` bytes each.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    pub name: String,
+    pub width: u8,
+    pub values: Vec<u64>,
+}
+
+impl Entry {
+    /// The first (usually the only) number of the value.
+    pub fn number(&self) -> u64 {
+        self.values.first().copied().unwrap_or(0)
+    }
+}
+
+/// Bytes of a chunk chain in a leaf: `len` bytes starting at chunk `first`.
+fn chain(leaf: &[u8], chunks_at: usize, count: usize, first: u16, len: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::with_capacity(len);
+    let mut next = first;
+    while out.len() < len {
+        if next == CHUNK_END || next as usize >= count {
+            return Err(Error::Corrupt("zap: a chunk chain ends early"));
+        }
+        let c = &leaf[chunks_at + next as usize * 24..chunks_at + next as usize * 24 + 24];
+        let take = (len - out.len()).min(21);
+        out.extend_from_slice(&c[1..1 + take]);
+        next = u16::from_le_bytes([c[22], c[23]]);
+    }
+    Ok(out)
+}
+
+fn leaf_entries(leaf: &[u8], out: &mut Vec<Entry>) -> Result<()> {
+    // After the 48-byte header: a hash table of 2-byte chunk numbers, then the chunks.
+    let hash_entries = leaf.len() >> 5;
+    let chunks_at = 48 + hash_entries * 2;
+    let count = (leaf.len() - chunks_at) / 24;
+    for i in 0..count {
+        let c = &leaf[chunks_at + i * 24..chunks_at + i * 24 + 24];
+        if c[0] != CHUNK_ENTRY {
+            continue;
+        }
+        let width = c[1];
+        let (name_chunk, name_len) = (u16::from_le_bytes([c[4], c[5]]), u16::from_le_bytes([c[6], c[7]]) as usize);
+        let (value_chunk, value_count) = (u16::from_le_bytes([c[8], c[9]]), u16::from_le_bytes([c[10], c[11]]) as usize);
+        if !matches!(width, 1 | 2 | 4 | 8) || name_len == 0 {
+            return Err(Error::Corrupt("zap: an impossible entry"));
+        }
+        let mut name = chain(leaf, chunks_at, count, name_chunk, name_len)?;
+        name.pop(); // the terminating NUL
+        let raw = chain(leaf, chunks_at, count, value_chunk, value_count * width as usize)?;
+        // Values are stored big-endian whatever the pool's byte order.
+        let values = raw.chunks_exact(width as usize).map(|v| v.iter().fold(0u64, |n, b| n << 8 | *b as u64)).collect();
+        out.push(Entry { name: String::from_utf8_lossy(&name).into_owned(), width, values });
+    }
+    Ok(())
+}
+
+/// Every entry of the ZAP object `dnode`.
+pub fn entries(disks: &mut dyn Disks, dnode: &Dnode) -> Result<Vec<Entry>> {
+    let first = dnode.block(disks, 0)?;
+    let mut out = Vec::new();
+    match le64(&first, 0) {
+        BLOCK_MICRO => {
+            for e in first[64..].chunks_exact(64) {
+                if e[14] == 0 {
+                    continue;
+                }
+                let end = e[14..64].iter().position(|&b| b == 0).unwrap_or(50);
+                out.push(Entry { name: String::from_utf8_lossy(&e[14..14 + end]).into_owned(), width: 8, values: alloc::vec![le64(e, 0)] });
+            }
+        }
+        BLOCK_HEADER => {
+            // Every other block is a leaf or part of the pointer table; leaves say so.
+            for id in 1..=dnode.max_block {
+                let block = dnode.block(disks, id)?;
+                if le64(&block, 0) == BLOCK_LEAF && u32::from_le_bytes(block[24..28].try_into().unwrap()) == LEAF_MAGIC {
+                    leaf_entries(&block, &mut out)?;
+                }
+            }
+        }
+        _ => return Err(Error::Corrupt("zap: not a ZAP object")),
+    }
+    Ok(out)
+}
+
+/// The entry called `name`, if the object has one.
+pub fn lookup(disks: &mut dyn Disks, dnode: &Dnode, name: &str) -> Result<Option<Entry>> {
+    Ok(entries(disks, dnode)?.into_iter().find(|e| e.name == name))
+}

@@ -16,9 +16,12 @@
 extern crate alloc;
 
 pub mod blkptr;
+pub mod dmu;
 pub mod fletcher;
 pub mod label;
 pub mod lz4;
+pub mod pool;
+pub mod zap;
 
 use alloc::string::String;
 
