@@ -351,6 +351,9 @@ def main():
                 ('policy allow use service:gpu-buffer to svc:gpu-thief', b'rule added'),
                 ('run gpu-thief', b'gpu-steal: OK'),
                 ('stop gpu-thief', b'prism> '),
+                # The console's input is its own: a program reaching it through the fabric
+                # may write, not read what is typed.
+                ('run console-thief', b'console-steal: OK'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
