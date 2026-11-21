@@ -1,0 +1,34 @@
+[
+ {
+  "path": "main/x86_64/libacl-2.3.2-r0.apk",
+  "sha256": "b3eb449a668462735f9c55004e9384352964a96079134af9f33f564d2547e7b9"
+ },
+ {
+  "path": "main/x86_64/libxxhash-0.8.2-r2.apk",
+  "sha256": "57bafa0e4c466a1fe439d03a260ea0667585cc737a1e945193b370bd8740619e"
+ },
+ {
+  "path": "main/x86_64/lz4-libs-1.9.4-r5.apk",
+  "sha256": "62ba32a501b23c6542f6790e330efd165da4e441b9ed765e99cbe30b6de2add9"
+ },
+ {
+  "path": "main/x86_64/musl-1.2.5-r4.apk",
+  "sha256": "b255cdcf4f64eb301f4dbd40d1fbdc0fcb021613b3f0d124a41eeff62e2bc7d8"
+ },
+ {
+  "path": "main/x86_64/popt-1.19-r3.apk",
+  "sha256": "51cee2f028e61d1b020a70da44ae36bb28b4a8f0edc0b47fba45de783976b0fb"
+ },
+ {
+  "path": "main/x86_64/rsync-3.4.3-r0.apk",
+  "sha256": "8a3a54528b910884551a13280375e94cd7a944fa927ca42c8e6acd519a4a8a44"
+ },
+ {
+  "path": "main/x86_64/zlib-1.3.2-r0.apk",
+  "sha256": "39c506b74e5bf4b693179d0aefd10b161278063261ffdaa8fe704d075c64429b"
+ },
+ {
+  "path": "main/x86_64/zstd-libs-1.5.6-r0.apk",
+  "sha256": "69793fd27f1b83c4ab1b31e02bc3f8b5a6d4f9c3508aece8a259f475e196c475"
+ }
+]

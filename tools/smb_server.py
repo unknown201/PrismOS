@@ -445,7 +445,10 @@ class Connection:
                 h.cursor += 1
                 continue
             encoded = utf16(name)
-            entry = bytearray(struct.pack('<IIQQQQQQII', 0, 0, *self.info(st), len(encoded)) + encoded)
+            # A directory entry has the end of file before the allocation size (the CREATE
+            # response has them the other way round): listed sizes were rounded up to 4 KiB.
+            i = self.info(st)
+            entry = bytearray(struct.pack('<IIQQQQQQII', 0, 0, *i[:4], i[5], i[4], i[6], len(encoded)) + encoded)
             entry += b'\0' * (-len(entry) % 8)
             if total + len(entry) > out_len and entries:
                 break

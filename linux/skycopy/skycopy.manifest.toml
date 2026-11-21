@@ -1,0 +1,32 @@
+# rsync (unmodified, from Alpine; tools/build_alpine_service.py skycopy) copying folders of
+# the declared share `skydrive` into the store: the host's data moving onto PrismOS's own
+# disk (single-guest roadmap, Section 6). The share is read-only here; nothing on it changes.
+#
+# Once, as an admin:
+#   share define skydrive //10.20.25.5/skydrive folder photos folder backup folder faa folder nvr folder code folder config folder torrent folder images
+#   policy allow use share:skydrive to svc:skycopy
+#   user limit skycopy store 3600000
+# Then one folder at a time; a run that is stopped is run again and goes on where it was:
+#   run skycopy -rt --partial --info=stats1 /src/photos/ /dst/photos/
+# And to check, reading both sides whole (prints every file that differs; nothing is written):
+#   run skycopy -rtcn --info=name1 /src/photos/ /dst/photos/
+[program]
+name = "skycopy"
+abi = "linux"
+# Never a boot-image seed: a repository package, or `cargo xtask probe-boot --service skycopy`.
+optional = true
+singleton = false
+machine = false
+
+[[component]]
+name = "skycopy"
+binary = "skycopy"
+args = "--version"
+rootfs = "skycopy-rootfs.tar"
+mounts = ["/dst=/skydrive tags=skydrive", "/src/photos=share:skydrive/photos", "/src/backup=share:skydrive/backup", "/src/faa=share:skydrive/faa", "/src/nvr=share:skydrive/nvr", "/src/code=share:skydrive/code", "/src/config=share:skydrive/config", "/src/torrent=share:skydrive/torrent", "/src/images=share:skydrive/images"]
+movable = false
+trace = false
+
+[[component.share]]
+name = "skydrive"
+mode = "ro"

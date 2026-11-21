@@ -71,6 +71,8 @@ pub const PACKAGES: &[Package] = &[
     Package { repo: &["redis", "redis-bench"], ..pkg("redis", &["linux"]) },
     // nginx and Python from Alpine (tools/build_alpine_service.py site), as redis.
     Package { repo: &["site"], ..pkg("site", &["linux"]) },
+    // rsync from Alpine (tools/build_alpine_service.py skycopy): a share copied into the store.
+    Package { repo: &["skycopy"], ..pkg("skycopy", &["linux", "shares"]) },
     Package {
         repo: &["frigate"],
         linux: &[

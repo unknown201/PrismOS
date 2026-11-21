@@ -79,6 +79,15 @@ PROFILES = {
             'var/www/latest.json': json.dumps({'version': '1.0.0', 'build': 'builds/big.bin', 'notes': 'x' * 2000}).encode(),
         },
     },
+    # rsync, to copy a tree from an SMB share into the store (linux/skycopy): the move of
+    # the host's data onto PrismOS's own disk (roadmap Section 6).
+    'skycopy': {
+        'packages': ['rsync'],
+        'skip': ['busybox', 'busybox-binsh', 'alpine-baselayout', 'alpine-baselayout-data'],
+        'binary': 'usr/bin/rsync',
+        'drop': ('usr/share/', 'etc/'),
+        'files': {},
+    },
 }
 
 

@@ -263,7 +263,27 @@ pub fn fstat(ino: u64) -> Result<Stat, i64> {
     let x = if a & NODE == 0 { st.stat(abi::HANDLE | a) } else { st.stat(ino) }.map_err(errno)?;
     let mode = if a & NODE != 0 { st.get_attr(ino, "posix.mode").ok().flatten() } else { None };
     let mode = mode.and_then(|v| u32::from_str_radix(core::str::from_utf8(&v).ok()?.trim(), 8).ok()).unwrap_or(0);
-    Ok(Stat { is_dir: false, size: x.size, ino, mtime: x.modified / 1000, mode })
+    let set = if a & NODE != 0 { st.get_attr(ino, "posix.mtime").ok().flatten().and_then(|v| abi::set_mtime(&v, x.modified)) } else { None };
+    Ok(Stat { is_dir: false, size: x.size, ino, mtime: set.unwrap_or(x.modified) / 1000, mode })
+}
+
+/// `utimensat`/`futimens`: the modification time a program gives a store file, kept as the
+/// `posix.mtime` attribute beside the store's own time at that moment (`abi::set_mtime`).
+/// A copy that keeps times (rsync -t, cp -p) depends on it: without it every file looked
+/// changed to the next run, and a photo's date became the day it was copied.
+pub fn set_mtime(ino: u64, ms: u64) -> Result<(), i64> {
+    if share::is_share_ino(ino) || ino & DIR_INO != 0 {
+        return Ok(()); // a share's times are its server's; folders keep none
+    }
+    let st = s();
+    // The store stamps a node when its written bytes become its contents, which is after
+    // the write and may be after the close: that has to have happened before its stamp is
+    // read, or the time set here would look stale a moment later (rsync sets the time
+    // right after writing). Asking for the digest settles the node without a commit.
+    crate::filemap::flush_inode(ino)?;
+    st.digest(ino).map_err(errno)?;
+    let now = st.stat(ino).map_err(errno)?.modified;
+    st.set_attr(ino, "posix.mtime", alloc::format!("{ms}@{now}").as_bytes()).map_err(errno)
 }
 
 /// `chmod`: the permission bits as the `posix.mode` attribute (octal).

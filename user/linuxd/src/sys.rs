@@ -352,7 +352,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         // shutil.copystat lists them and accepts ENODATA/ENOTSUP, not ENOSYS).
         // utimensat: times are not kept (stat reports the store's mtime or now); the file
         // must exist (shutil.copystat sets the copy's times after copying).
-        280 => ret(if a[1] == 0 { t.fd(a[0]).map(|_| 0) } else { access(t, a[0], a[1]) }),
+        280 => ret(utimensat(t, a[0], a[1], a[2])),
         188..=190 => ret(Err(EOPNOTSUPP)),
         191..=193 => ret(Err(61)),
         194..=196 => ret(Ok(0)),
@@ -1801,6 +1801,38 @@ fn statx(t: &mut Task, a: [u64; 6]) -> R {
     s[32..40].copy_from_slice(&ino.to_le_bytes());
     s[40..48].copy_from_slice(&size.to_le_bytes());
     Ok(0)
+}
+
+/// utimensat(2) and futimens: a store file's modification time is kept
+/// (`remote::set_mtime`); elsewhere times are not kept and the file only has to exist.
+/// The access time is never kept.
+fn utimensat(t: &mut Task, dirfd: u64, path: u64, times: u64) -> R {
+    // times[1] is the modification time; NULL and UTIME_NOW mean now, UTIME_OMIT leaves it.
+    let set = if times == 0 {
+        None
+    } else {
+        let ts = t.mm.slice(times + 16, 16)?;
+        let (sec, nsec) = (i64::from_le_bytes(ts[0..8].try_into().unwrap()), i64::from_le_bytes(ts[8..16].try_into().unwrap()));
+        (nsec != 0x3fff_ffff && nsec != 0x3fff_fffe && sec >= 0).then(|| sec as u64 * 1000 + (nsec.clamp(0, 999_999_999) / 1_000_000) as u64)
+    };
+    if path == 0 {
+        let kind = t.fd(dirfd)?.kind.clone();
+        if let (FdKind::Remote(ino, _), Some(ms)) = (kind, set) {
+            remote::set_mtime(ino, ms)?;
+        }
+        return Ok(0);
+    }
+    if let Some(ms) = set {
+        let name = t.mm.cstr(path)?;
+        if let Some(rel) = remote_path(t, dirfd, &name)? {
+            let st = remote::stat(&rel)?;
+            if !st.is_dir {
+                remote::set_mtime(st.ino, ms)?;
+            }
+            return Ok(0);
+        }
+    }
+    access(t, dirfd, path)
 }
 
 fn access(t: &mut Task, dirfd: u64, path: u64) -> R {

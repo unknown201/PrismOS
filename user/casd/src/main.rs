@@ -996,7 +996,10 @@ impl Server<'_> {
                 Entry::Node(n) => {
                     let st = self.pool.stat(n).map_err(errno)?;
                     let mode = self.pool.get_attr(n, "posix.mode").ok().flatten().and_then(|v| u64::from_str_radix(core::str::from_utf8(&v).ok()?.trim(), 8).ok()).unwrap_or(0);
-                    Ok(words(&[s::KIND_NODE, n, st.size, st.modified, mode]))
+                    // A time a program set (`posix.mtime`, "<its ms>@<the store's ms then>")
+                    // stands until the node is modified again.
+                    let modified = self.pool.get_attr(n, "posix.mtime").ok().flatten().and_then(|v| prism_abi::store::set_mtime(&v, st.modified)).unwrap_or(st.modified);
+                    Ok(words(&[s::KIND_NODE, n, st.size, modified, mode]))
                 }
             },
             s::STAT if w[0] & s::FOLDER != 0 => {

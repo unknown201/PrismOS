@@ -1028,9 +1028,18 @@ pub mod blk {
 /// 22 EINVAL, 28 ENOSPC, 39 ENOTEMPTY) and the bytes are the message. Lists of strings in
 /// requests and replies are separated by `\n`; pairs by `\0`.
 pub mod store {
+    /// The modification time a program set on a node (utimensat), from its `posix.mtime`
+    /// attribute: "<the time, ms>@<the store's own modified time when it was set, ms>".
+    /// None once the store's time has moved on (the node was written again), so a set
+    /// time never outlives the contents it described.
+    pub fn set_mtime(attr: &[u8], modified: u64) -> Option<u64> {
+        let (time, then) = core::str::from_utf8(attr).ok()?.trim().split_once('@')?;
+        (then.parse::<u64>().ok()? == modified).then(|| time.parse::<u64>().ok()).flatten()
+    }
     /// Request bytes: an alias path, `#<node id>` or `@<object digest prefix>`. Reply:
     /// data[0] = KIND_*, data[1] = id (a folder's carries FOLDER), data[2] = size (a folder:
-    /// its entries), data[3] = modified (ms), data[4] = the `posix.mode` attribute (octal
+    /// its entries), data[3] = modified (ms; the `posix.mtime` attribute while it is current,
+    /// see `set_mtime`), data[4] = the `posix.mode` attribute (octal
     /// text in the store) as a number, 0 when unset.
     pub const RESOLVE: u64 = 1;
     /// Request: data[0] = id (a folder id with FOLDER). Reply: data[0] = KIND_*, [1] size,
