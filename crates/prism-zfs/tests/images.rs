@@ -146,6 +146,7 @@ impl Random {
 fn sound(pool: &Pool, disks: &mut dyn Disks, data: bool) {
     let report = check(pool, disks, data).expect("the checker runs");
     assert!(report.problems.is_empty(), "the pool is not sound at txg {}:\n{}", pool.txg, report.problems.join("\n"));
+    assert!(report.accounting.is_empty(), "space accounting is off at txg {}:\n{}", pool.txg, report.accounting.join("\n"));
 }
 
 /// Every file of `path` in dataset "skydrive", by path, with its contents.

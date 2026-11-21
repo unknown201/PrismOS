@@ -401,6 +401,11 @@ impl Fs {
         self.os.object(disks, object)
     }
 
+    /// One more than the highest object number the dataset can have.
+    pub fn object_count(&self) -> u64 {
+        (self.os.meta.max_block + 1) * (self.os.meta.block_size / dmu::DNODE_BYTES) as u64
+    }
+
     /// The dataset's accounting object `which` (0: space and objects per user, 1: per
     /// group, 2: per project), if the object set has it.
     pub fn accounting(&self, which: usize) -> Result<Option<Dnode>> {

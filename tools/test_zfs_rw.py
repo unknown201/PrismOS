@@ -187,6 +187,12 @@ def run(name, scenario, keep):
         if done.returncode != 0:
             print(done.stdout[-2000:], done.stderr[-3000:])
             return False
+    # Our own checker first: every block against the space maps, every checksum, and
+    # the space each object and dataset claims against the blocks it has.
+    ours = subprocess.run([str(RW.with_name('pool.exe')), 'file', images, 'check', 'data'], capture_output=True, text=True)
+    if ours.returncode != 0 or 'accounting:' in ours.stdout or 'sound' not in ours.stdout:
+        print(ours.stdout[-3000:], ours.stderr[-2000:])
+        return False
     paths = scenario.get('untouched', EVERYTHING)
     untouched = [f"[ $({UNTOUCHED.format(paths=paths)}) = {base_hash(paths)} ]"]
     commands = [ZDB, 'zpool import -d /dev/loop0 -d /dev/loop1 tank', *scenario['checks'], *untouched, OBJECTS,
@@ -230,7 +236,7 @@ def main():
     for n in (0, 1):
         if not (VM / f'base{n}.img').exists():
             raise SystemExit('the base pool is missing: see tools/fixtures/zfs-base.sh')
-    subprocess.run(['cargo', 'build', '-q', '-p', 'prism-zfs', '--example', 'rw'], cwd=ROOT, check=True)
+    subprocess.run(['cargo', 'build', '-q', '-p', 'prism-zfs', '--examples'], cwd=ROOT, check=True)
     failed = []
     for name in options.names or all_scenarios:
         ok = run(name, all_scenarios[name], options.keep)

@@ -170,6 +170,18 @@ impl BlkPtr {
         Ok(b)
     }
 
+    /// Whether the block is metadata: anything but the contents of files and volumes.
+    pub fn is_metadata(&self) -> bool {
+        let data = if self.object_type & 0x80 != 0 { self.object_type & 0x40 == 0 } else { matches!(self.object_type, 9 | 19 | 23 | 25 | 26) };
+        self.level > 0 || !data
+    }
+
+    /// The block's size as space accounting counts "uncompressed": the logical size of
+    /// data, but the stored size of metadata (so that compression ratios are the data's).
+    pub fn accounted_logical(&self) -> u64 {
+        if self.is_metadata() { self.psize as u64 } else { self.lsize as u64 }
+    }
+
     /// The bytes this pointer's copies occupy on disk, all copies together.
     pub fn asize(&self) -> u64 {
         match &self.kind {

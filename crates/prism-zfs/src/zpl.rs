@@ -16,6 +16,8 @@ use crate::txg::{Object, Set, Sync, Usage, Writer, zap_add, zap_get, zap_remove}
 use crate::{Disks, DisksMut, Error, Result, le64, zap};
 
 const SA_MAGIC: u32 = 0x2F_505A;
+/// What an object is charged to its owner beyond its blocks: its dnode's 512 bytes.
+const DNODE_CHARGE: u64 = 512;
 /// Dnode flags: the object's space and the object itself are in the accounting objects.
 const DNODE_ACCOUNTED: u8 = 0x2 | 0x8;
 // File flags (ZPL_FLAGS), as OpenZFS sets them on what it creates.
@@ -88,6 +90,46 @@ pub fn trivial_acl(mode: u64, dir: bool) -> Result<Vec<u8>> {
         out.extend_from_slice(&0u16.to_le_bytes()); // allow
         out.extend_from_slice(&who.to_le_bytes());
         out.extend_from_slice(&mask.to_le_bytes());
+    }
+    Ok(out)
+}
+
+/// Compare a file system's accounting objects (bytes and object counts per user, group
+/// and project) with its files; returns what differs.
+pub fn check_owners(fs: &Fs, disks: &mut dyn Disks) -> Result<Vec<String>> {
+    let attr = |name: &str| fs.registry.iter().find(|r| r.0 == name).map(|r| r.1);
+    let (Some(uid), Some(gid)) = (attr("ZPL_UID"), attr("ZPL_GID")) else { return Ok(Vec::new()) };
+    let project = attr("ZPL_PROJID");
+    // What the files add up to: per table, name -> number.
+    let mut found: [BTreeMap<String, u64>; 3] = Default::default();
+    // Dnode block by dnode block (a hole is a block of free object numbers).
+    for block in 0..=fs.os.meta.max_block {
+        if fs.os.meta.pointer(disks, 0, block)?.is_hole() {
+            continue;
+        }
+        for raw in fs.os.meta.block(disks, block)?.chunks_exact(dmu::DNODE_BYTES) {
+            let Ok(Some(dnode)) = Dnode::parse(raw) else { continue };
+            if dnode.bonus_type != dmu::OT_SA {
+                continue;
+            }
+            let number = |a: u16| fs.attribute_range(&dnode.bonus, a).ok().flatten().and_then(|r| dnode.bonus.get(r)).map_or(0, |b| le64(b, 0));
+            let ids = [number(uid), number(gid), project.map_or(0, number)];
+            for which in 0..3 {
+                *found[which].entry(format!("{:x}", ids[which])).or_default() += dnode.used + DNODE_CHARGE;
+                *found[which].entry(format!("obj-{:x}", ids[which])).or_default() += 1;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (which, what) in ["user", "group", "project"].iter().enumerate() {
+        let Some(table) = fs.accounting(which)? else { continue };
+        let mut recorded: BTreeMap<String, u64> = zap::entries(disks, &table)?.into_iter().map(|e| (e.name.clone(), e.number())).collect();
+        // The table keeps no entry for zero.
+        found[which].retain(|_, v| *v != 0);
+        recorded.retain(|_, v| *v != 0);
+        if recorded != found[which] {
+            out.push(format!("the {what} accounting says {recorded:?}, the files add up to {:?}", found[which]));
+        }
     }
     Ok(out)
 }
@@ -280,7 +322,7 @@ impl OpenFs {
                 // in this same group).
                 if let Some((used, ids)) = was {
                     for which in 0..3 {
-                        *changes[which].entry(format!("{:x}", ids[which])).or_default() -= used as i64;
+                        *changes[which].entry(format!("{:x}", ids[which])).or_default() -= (used + DNODE_CHARGE) as i64;
                         *changes[which].entry(format!("obj-{:x}", ids[which])).or_default() -= 1;
                     }
                 }
@@ -293,6 +335,7 @@ impl OpenFs {
                     *changes[which].entry(format!("{:x}", ids[which])).or_default() -= used as i64;
                 } else {
                     *changes[which].entry(format!("obj-{:x}", now.1[which])).or_default() += 1;
+                    *changes[which].entry(format!("{:x}", now.1[which])).or_default() += DNODE_CHARGE as i64;
                 }
                 *changes[which].entry(format!("{:x}", now.1[which])).or_default() += now.0 as i64;
             }

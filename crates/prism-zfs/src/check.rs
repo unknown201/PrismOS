@@ -31,6 +31,10 @@ pub struct Report {
     pub objects: u64,
     /// What is wrong; empty for a sound pool.
     pub problems: Vec<String>,
+    /// Where the space a dnode or a dataset record claims differs from the blocks found
+    /// under it (kept apart from `problems`: a pool is readable and writable with these,
+    /// but `zfs list` and quotas would be off).
+    pub accounting: Vec<String>,
 }
 
 struct Walk<'a> {
@@ -39,6 +43,9 @@ struct Walk<'a> {
     data: bool,
     referenced: Vec<Ranges>,
     report: Report,
+    /// Running totals of what `visit` saw: bytes on disk, stored bytes, and bytes as
+    /// accounting counts "uncompressed".
+    seen: [u64; 3],
 }
 
 impl Walk<'_> {
@@ -49,8 +56,12 @@ impl Walk<'_> {
     }
 
     fn visit(&mut self, bp: &BlkPtr, what: &str) {
+        if matches!(bp.kind, Kind::Embedded(_)) && !bp.is_metadata() {
+            self.seen[2] += bp.lsize as u64;
+        }
         let Kind::Stored(dvas) = &bp.kind else { return };
         self.report.blocks += 1;
+        self.seen = [self.seen[0] + bp.asize(), self.seen[1] + bp.psize as u64, self.seen[2] + bp.accounted_logical()];
         for dva in dvas {
             self.report.bytes += dva.asize;
             if dva.gang {
@@ -76,6 +87,9 @@ impl Walk<'_> {
             return Ok(());
         }
         self.visit(bp, what);
+        if matches!(bp.kind, Kind::Embedded(_)) && !read_leaves {
+            return Ok(());
+        }
         if bp.level == 0 && !read_leaves && !self.data {
             return Ok(());
         }
@@ -100,6 +114,7 @@ impl Walk<'_> {
 
     fn dnode(&mut self, dnode: &Dnode, raw: &[u8], held: u64, what: &str) -> Result<()> {
         self.report.objects += 1;
+        let before = self.seen[0];
         for bp in dnode.pointers.clone() {
             self.tree(&bp, held, what, false, &mut |_, _| Ok(()))?;
         }
@@ -108,6 +123,10 @@ impl Walk<'_> {
                 Ok(spill) => self.tree(&spill, held, what, false, &mut |_, _| Ok(()))?,
                 Err(e) => self.problem(format!("{what}: its spill pointer: {e:?}")),
             }
+        }
+        // Only where nothing was left out as an earlier snapshot's.
+        if held <= 1 && dnode.used != self.seen[0] - before && self.report.accounting.len() < 50 {
+            self.report.accounting.push(format!("{what}: an object of type {} says it uses {} bytes, its blocks take {}", dnode.object_type, dnode.used, self.seen[0] - before));
         }
         Ok(())
     }
@@ -128,7 +147,10 @@ impl Walk<'_> {
         // The intent log's first block is allocated even when the log is empty.
         match os.intent_log() {
             Ok(log) => {
+                // (Allocated, but not charged to the dataset.)
+                let seen = self.seen;
                 self.visit(&log, what);
+                self.seen = seen;
                 if !zil::is_empty(self.disks, &log).unwrap_or(false) {
                     self.problem(format!("{what}: an intent log with records (its further blocks are not walked)"));
                 }
@@ -174,18 +196,54 @@ impl Walk<'_> {
 
 /// Check the pool. `data`: also read every file block (every checksum, as a scrub does).
 pub fn check(pool: &Pool, disks: &mut dyn Disks, data: bool) -> Result<Report> {
-    let mut walk = Walk { disks, data, referenced: pool.labels.iter().map(|_| Ranges::new()).collect(), report: Report::default() };
+    let mut walk = Walk { disks, data, referenced: pool.labels.iter().map(|_| Ranges::new()).collect(), report: Report::default(), seen: [0; 3] };
     // The meta object set, noting the datasets and the lists of deferred frees.
-    let mut datasets: Vec<(u64, BlkPtr, u64)> = Vec::new();
+    let mut datasets: Vec<(u64, BlkPtr, u64, [u64; 3])> = Vec::new();
     walk.objset(&pool.uberblock.root, 0, "the meta object set", &mut |_, number, d| {
         if d.bonus_type == dmu::OT_DSL_DATASET && d.bonus.len() >= 256 {
-            datasets.push((number, BlkPtr::parse(&d.bonus[128..])?, le64(&d.bonus, 16)));
+            // The record: the root, the newest snapshot's group, and the bytes it says
+            // it refers to (on disk, stored, logical).
+            datasets.push((number, BlkPtr::parse(&d.bonus[128..])?, le64(&d.bonus, 16), [le64(&d.bonus, 72), le64(&d.bonus, 80), le64(&d.bonus, 88)]));
         }
         Ok(())
     })?;
-    for (number, bp, held) in datasets {
+    for (number, bp, held, claimed) in datasets {
         walk.report.datasets += 1;
-        walk.objset(&bp, held, &format!("dataset object {number}"), &mut |_, _, _| Ok(()))?;
+        let before = walk.seen;
+        let what = format!("dataset object {number}");
+        walk.objset(&bp, held, &what, &mut |_, _, _| Ok(()))?;
+        let found = [walk.seen[0] - before[0], walk.seen[1] - before[1], walk.seen[2] - before[2]];
+        if held <= 1 && !bp.is_hole() && found != claimed {
+            walk.report.accounting.push(format!("{what}: its record says {claimed:?} bytes (on disk, stored, logical), its blocks are {found:?}"));
+        }
+    }
+    // The dataset directories: what each says it uses is its dataset's space plus its
+    // children's (where no snapshot or reservation adds to it).
+    let mos_bytes = walk.seen;
+    let _ = mos_bytes;
+    for (name, dir, dataset) in pool.head_datasets(walk.disks)? {
+        let bonus = pool.mos_object(walk.disks, dir)?.bonus;
+        let record = pool.mos_object(walk.disks, dataset)?.bonus;
+        if bonus.len() < 144 || record.len() < 256 || le64(&record, 16) > 1 || le64(&bonus, 72) != 0 {
+            continue;
+        }
+        let mut expected = [le64(&record, 72), le64(&record, 80), le64(&record, 88)];
+        for child in pool.table(walk.disks, le64(&bonus, 32))? {
+            let c = pool.mos_object(walk.disks, child.number())?.bonus;
+            if c.len() >= 64 {
+                expected = [expected[0] + le64(&c, 40), expected[1] + le64(&c, 48), expected[2] + le64(&c, 56)];
+            }
+        }
+        let claimed = [le64(&bonus, 40), le64(&bonus, 48), le64(&bonus, 56)];
+        if claimed != expected {
+            walk.report.accounting.push(format!("dataset {name:?}: its directory says {claimed:?} bytes (on disk, stored, logical), its dataset and children add up to {expected:?}"));
+        }
+        // Per user, group and project: the bytes and the number of the files they own.
+        if let Ok(fs) = pool.filesystem(walk.disks, &name) {
+            for line in crate::zpl::check_owners(&fs, walk.disks)? {
+                walk.report.accounting.push(format!("dataset {name:?}: {line}"));
+            }
+        }
     }
     let directory = pool.table(walk.disks, 1)?;
     for name in ["free_bpobj", "sync_bplist"] {

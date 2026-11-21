@@ -143,6 +143,9 @@ layouts: {:?}", fs.layouts);
             for p in &report.problems {
                 println!("PROBLEM: {p}");
             }
+            for a in &report.accounting {
+                println!("accounting: {a}");
+            }
             if report.problems.is_empty() {
                 println!("sound: every block is referenced once and the space maps agree");
             } else {

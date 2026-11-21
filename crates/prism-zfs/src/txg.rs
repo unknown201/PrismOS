@@ -20,7 +20,8 @@ use crate::space::LogMap;
 use crate::{DATA_START, Disks, DisksMut, Error, Result, fatzap, fletcher, le64, lz4, zap};
 
 /// Space charged for blocks born, less blocks freed: bytes on disk (every copy), stored
-/// bytes and logical bytes (one copy each).
+/// bytes, and "uncompressed" bytes as OpenZFS counts them (logical for file data, stored
+/// for metadata).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Usage {
     pub used: i64,
@@ -30,10 +31,15 @@ pub struct Usage {
 
 impl Usage {
     fn count(&mut self, bp: &BlkPtr, sign: i64) {
-        if let Kind::Stored(_) = bp.kind {
-            self.used += sign * bp.asize() as i64;
-            self.compressed += sign * bp.psize as i64;
-            self.uncompressed += sign * bp.lsize as i64;
+        match bp.kind {
+            Kind::Stored(_) => {
+                self.used += sign * bp.asize() as i64;
+                self.compressed += sign * bp.psize as i64;
+                self.uncompressed += sign * bp.accounted_logical() as i64;
+            }
+            // Data kept in the pointer itself takes no space but counts as logical bytes.
+            Kind::Embedded(_) if !bp.is_metadata() => self.uncompressed += sign * bp.lsize as i64,
+            _ => {}
         }
     }
 }
@@ -71,7 +77,10 @@ pub(crate) struct Clones {
 impl Sync<'_> {
     /// A block is no longer referenced: give its space back.
     pub fn kill(&mut self, bp: &BlkPtr) -> Result<()> {
-        let Kind::Stored(dvas) = &bp.kind else { return Ok(()) };
+        let Kind::Stored(dvas) = &bp.kind else {
+            self.usage.count(bp, -1);
+            return Ok(());
+        };
         if bp.dedup {
             return Err(Error::Unsupported("freeing a deduplicated block".into()));
         }
