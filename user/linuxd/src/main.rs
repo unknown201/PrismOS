@@ -400,6 +400,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let slot = st.free_slot_now().ok_or("too many Linux processes")?;
     let pid = state::next_pid();
     let mut m = mm::Mm::new(slot, process);
+    m.pool = remote::pool_of(owner);
     let loaded = loader::load(&mut m, &prepared, None, &argv, &envp, &random)?;
     let priority = priority.clamp(1, 11);
     attach_supervisors(process);
@@ -1374,8 +1375,10 @@ fn serve(ep: CapSlot) -> ! {
             proto::OWNER if msg.badge() == 0 && !state::instance() => {
                 let caps = msg.caps().to_vec();
                 match caps.as_slice() {
-                    [store, fabric, rest @ ..] if rest.len() <= 1 => {
-                        let refused = caps.iter().any(|&c| cap::identify(c).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)));
+                    [store, fabric, pool, rest @ ..] if rest.len() <= 1 => {
+                        // (The budget may be split (RLIMIT_DATA): DERIVE on it hands out
+                        // part of the owner's own memory, nothing else.)
+                        let refused = caps.iter().filter(|&c| c != pool).any(|&c| cap::identify(c).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)));
                         if refused {
                             for c in caps {
                                 let _ = cap::delete(c);
@@ -1383,6 +1386,7 @@ fn serve(ep: CapSlot) -> ! {
                             ipc::Message::new(1).bytes(b"an owner's capability carries DERIVE: refused")
                         } else {
                             remote::adopt_owner(msg.word(0), *store, *fabric);
+                            remote::adopt_pool(msg.word(0), *pool);
                             if let Some(&share) = rest.first() {
                                 share::adopt_owner(msg.word(0), share);
                             }
@@ -1393,7 +1397,7 @@ fn serve(ep: CapSlot) -> ! {
                         for c in caps {
                             let _ = cap::delete(c);
                         }
-                        ipc::Message::new(1).bytes(b"OWNER needs the store and fabric capabilities")
+                        ipc::Message::new(1).bytes(b"OWNER needs the store, fabric and memory budget capabilities")
                     }
                 }
             }

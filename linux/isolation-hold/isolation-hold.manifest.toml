@@ -1,0 +1,15 @@
+# Isolation acceptance: fills its budget and holds it; the console must still start `stop`.
+[program]
+name = "isolation-hold"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /isolation.py hold"
+movable = false
+linux_instance = true

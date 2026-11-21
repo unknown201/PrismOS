@@ -926,9 +926,10 @@ pub mod linux {
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;
     /// To the node-wide linuxd (the host's fallback), before EXEC or IMPORT of a program:
-    /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, sharefsd
-    /// (when the program mounts a share)], each badged as that owner by procd, SEND|GRANT
-    /// only. linuxd acts as the owner through these and nothing else: it holds no
+    /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, the
+    /// program's memory budget, sharefsd (when the program mounts a share)], the services'
+    /// badged as that owner by procd, SEND|GRANT only. linuxd charges the owner's
+    /// processes and anonymous memory to the budget, not to its own (the node's). linuxd acts as the owner through these and nothing else: it holds no
     /// capability it could mint another owner's from (design note
     /// 2026-11-21-linuxd-instances-default). Only procd's (badge 0). Reply label 0.
     pub const OWNER: u64 = 0x106;

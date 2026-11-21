@@ -252,6 +252,8 @@ pub struct Mm {
     /// program's start, after exec) draws on a budget of its own of that size: touching
     /// beyond it is SIGBUS (the kernel's FAULT_NO_MEMORY), not a node out of memory.
     pub data_limit: Option<u64>,
+    /// The budget its anonymous memory is charged to: its owner's (`remote::pool_of`).
+    pub pool: CapSlot,
     pub brk_start: u64,
     pub brk: u64,
     mmap_cursor: u64,
@@ -317,6 +319,7 @@ impl Mm {
             decommits: Vec::new(),
             decommit_pages: 0,
             data_limit: None,
+            pool: slots::MEMORY_POOL,
             brk_start: 0,
             brk: 0,
             mmap_cursor: MMAP_TOP,
@@ -436,7 +439,7 @@ impl Mm {
             // processes come and go); the size found is kept for the next piece.
             let (frame, pages) = loop {
                 let pages = ((len - done) / PAGE_SIZE).min(chunk);
-                match mem::alloc_frames(pages) {
+                match mem::alloc_frames_from(self.pool, pages, 1) {
                     Ok(f) => break (f, pages),
                     Err(_) if chunk > 1 => chunk /= 2,
                     Err(_) => {
@@ -513,13 +516,13 @@ impl Mm {
         // A budget of its own under RLIMIT_DATA (the object holds it; the capability
         // goes again at once).
         let budget = match self.data_limit {
-            Some(limit) => Some(mem::pool_split(slots::MEMORY_POOL, (limit / PAGE_SIZE).max(1)).map_err(|e| {
+            Some(limit) => Some(mem::pool_split(self.pool, (limit / PAGE_SIZE).max(1)).map_err(|e| {
                 prism_rt::dprintln!("linuxd: RLIMIT_DATA budget of {} KiB: {e:?}", limit >> 10);
                 ENOMEM
             })?),
             None => None,
         };
-        let made = mem::anon_create(budget.unwrap_or(slots::MEMORY_POOL), USER_LIMIT / PAGE_SIZE);
+        let made = mem::anon_create(budget.unwrap_or(self.pool), USER_LIMIT / PAGE_SIZE);
         if let Some(b) = budget {
             let _ = cap::delete(b);
         }
@@ -621,11 +624,11 @@ impl Mm {
         let (start, end, frame) = loop {
             let start = vstart.max(addr / chunk * chunk);
             let end = vend.min((addr / chunk + 1) * chunk);
-            match mem::alloc_frames((end - start) / PAGE_SIZE) {
+            match mem::alloc_frames_from(self.pool, (end - start) / PAGE_SIZE, 1) {
                 Ok(f) => break (start, end, f),
                 Err(_) if chunk > PAGE_SIZE => chunk /= 2,
                 Err(_) => {
-                    prism_rt::dprintln!("linuxd: out of memory populating {addr:#x}, pool {:?}", mem::pool_remaining());
+                    prism_rt::dprintln!("linuxd: out of memory populating {addr:#x}, its budget {:?}", mem::pool_remaining_in(self.pool));
                     return Err(ENOMEM);
                 }
             }
@@ -1206,7 +1209,7 @@ impl Mm {
             if last {
                 break (start, end, None);
             }
-            match mem::alloc_frames((end - start) / PAGE_SIZE) {
+            match mem::alloc_frames_from(self.pool, (end - start) / PAGE_SIZE, 1) {
                 Ok(f) => break (start, end, Some(f)),
                 Err(_) if chunk > PAGE_SIZE => chunk /= 2,
                 Err(_) => return Err(ENOMEM),
@@ -1322,6 +1325,7 @@ impl Mm {
         };
         let mut m = Mm::new(slot, process);
         m.data_limit = self.data_limit;
+        m.pool = self.pool;
         m.brk_start = self.brk_start;
         m.brk = self.brk;
         m.mmap_cursor = self.mmap_cursor;

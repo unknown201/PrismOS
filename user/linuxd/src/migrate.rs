@@ -674,13 +674,16 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, ex
                 zombies.push((r.u64()? as u32, r.u64()? as u32, r.u64()? as i64 as i32));
             }
 
-            let process = thread::process_create(ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+            // Charged to the owner's budget (its processes and memory), not linuxd's.
+            let pool = remote::pool_of(owner);
+            let process = thread::process_create_charged(ProcFlags::FOREIGN_ABI, 0, pool).map_err(|e| alloc::format!("process: {e:?}"))?;
             built.push((slot, alloc::vec![process]));
             let _ = thread::process_set_name(process, &name);
             thread::process_set_supervisor(process, crate::syscall_fallback()).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
             crate::attach_supervisors(process);
             let kpid = thread::process_kernel_pid(process).map_err(|e| alloc::format!("process pid: {e:?}"))?;
             let mut m = mm::Mm::new(slot, process);
+            m.pool = pool;
             let layout = (r.u64()?, r.u64()?, r.u64()?);
             for _ in 0..r.n()? {
                 let (start, end, prot) = (r.u64()?, r.u64()?, r.u64()? as u32);

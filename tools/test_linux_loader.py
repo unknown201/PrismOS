@@ -499,6 +499,10 @@ def main():
                          # (linuxd then faults the program, as Linux's OOM killer would end it).
                          ('run isolation-hog', b'linuxd: out of memory populating'),
                          ('stop isolation-hog', b'isolation-hog: stopping'),
+                         # A program holding its budget full: the console's `stop` loads from
+                         # the node's memory, not that budget, in both modes.
+                         ('run isolation-hold', b'python-probe: isolation hold full'),
+                         ('stop isolation-hold', b'isolation-hold: stopping'),
                          # ADR-018 step 3: a budget the manifest declares (`memory = "192M"`)
                          # is the instance's: it runs out there alone. One no node can cover
                          # is refused at start, in the audit trail.

@@ -690,13 +690,19 @@ fn write_rlimit(t: &mut Task, res: u64, addr: u64) -> R {
 fn sysinfo(t: &mut Task, addr: u64) -> R {
     let s = t.mm.output_slice(addr, 112)?;
     s.fill(0);
-    let (free, total) = prism_rt::mem::pool_info().map_err(|_| EIO)?;
+    // The program's memory is its budget (its owner's: an instance's own, or the one procd
+    // gave the node-wide linuxd), as a container sees its cgroup's.
+    let (free, total) = prism_rt::mem::pool_info_in(t.mm.pool).map_err(|_| EIO)?;
     let (total, free) = (total * 4096, free * 4096);
     s[0..8].copy_from_slice(&((now_us() / 1_000_000) as i64).to_le_bytes());
     s[32..40].copy_from_slice(&total.to_le_bytes());
     s[40..48].copy_from_slice(&free.to_le_bytes());
-    s[72..74].copy_from_slice(&1u16.to_le_bytes()); // procs
-    s[96..100].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
+    // struct sysinfo on x86_64: uptime, loads[3], totalram, freeram, sharedram, bufferram,
+    // totalswap, freeswap (8 bytes each, 0..80), procs (u16 at 80), totalhigh, freehigh
+    // (88, 96), mem_unit (u32 at 104). (procs and mem_unit were at 72 and 96: freeswap and
+    // freehigh; a mem_unit of 0 made glibc's free page count 0.)
+    s[80..82].copy_from_slice(&1u16.to_le_bytes()); // procs
+    s[104..108].copy_from_slice(&1u32.to_le_bytes()); // mem_unit
     Ok(0)
 }
 

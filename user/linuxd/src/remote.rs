@@ -62,6 +62,38 @@ pub fn adopt_owner(badge: u64, store: CapSlot, fabric: CapSlot) {
     caps.push((badge, store, fabric));
 }
 
+/// Each owner's memory budget, from procd with its capabilities (`linux::OWNER`): the
+/// node-wide linuxd charges an owner's programs' memory (their processes and anonymous
+/// memory) to it, as an instance is charged to the one it is given, never to linuxd's own
+/// (the node's: what the console's and the system's programs load from).
+static POOLS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
+
+/// procd's budget for `badge`'s programs. One already held is kept (its programs' memory is
+/// charged to it): the new one is dropped.
+pub fn adopt_pool(badge: u64, pool: CapSlot) {
+    let mut pools = POOLS.lock();
+    if pools.iter().any(|p| p.0 == badge) {
+        let _ = cap::delete(pool);
+        return;
+    }
+    pools.push((badge, pool));
+}
+
+/// The budget a program of `badge` is charged to: an instance's own (its MEMORY_POOL, the
+/// program's), or under the node-wide linuxd the one procd gave for that owner.
+pub fn pool_of(badge: u64) -> CapSlot {
+    if crate::state::instance() {
+        return prism_abi::slots::MEMORY_POOL;
+    }
+    match POOLS.lock().iter().find(|p| p.0 == badge) {
+        Some(&(_, p)) => p,
+        None => {
+            dprintln!("linuxd: no memory budget for owner {badge:#x} (procd gave none): linuxd's own");
+            prism_abi::slots::MEMORY_POOL
+        }
+    }
+}
+
 fn caps_for(badge: u64) -> (CapSlot, CapSlot) {
     // An instance holds capabilities procd minted for its one principal (no DERIVE): every
     // call goes through them, whoever the task says it is.

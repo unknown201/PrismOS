@@ -1022,16 +1022,23 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
 /// To the node-wide linuxd: the store, fabric and (with a share mount) sharefsd
 /// capabilities of `badge`'s programs, badged as that owner and without DERIVE
 /// (`linux::OWNER`). linuxd keeps the first it got for an owner.
-fn send_owner(badge: u64, services: &[String]) -> Result<(), String> {
+fn send_owner(badge: u64, services: &[String], pool: CapSlot) -> Result<(), String> {
     let mut made = Vec::new();
+    // The program's budget (`pool_for`): the node-wide linuxd charges its memory there, so
+    // a program filling it fails alone and the node's memory stays for everyone else's
+    // (the console's `stop` among them).
+    let budget = cap::copy(0, pool, 0, Rights::ALL).unwrap_or(0);
+    if budget != 0 {
+        made.push(budget);
+    }
     let as_owner = auth::program_badge(badge);
     let store = badged(STORE, as_owner, false, &mut made);
     let fabric = badged(FABRIC, as_owner, false, &mut made);
     let share = services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")).then(|| badged(SHAREFS, as_owner, false, &mut made));
-    let r = if store == 0 || fabric == 0 || share == Some(0) {
+    let r = if store == 0 || fabric == 0 || budget == 0 || share == Some(0) {
         Err(String::from("no capabilities for the program's owner"))
     } else {
-        let mut m = ipc::Message::new(prism_abi::linux::OWNER).word(badge).cap(store).cap(fabric);
+        let mut m = ipc::Message::new(prism_abi::linux::OWNER).word(badge).cap(store).cap(fabric).cap(budget);
         if let Some(s) = share {
             m = m.cap(s);
         }
@@ -1075,7 +1082,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     // The node-wide linuxd acts as the program's owner only through capabilities procd
     // gives it (it holds none it could mint another owner's from).
     if shared {
-        send_owner(badge, services).map_err(|e| fail(e))?;
+        send_owner(badge, services, pool).map_err(|e| fail(e))?;
     }
     // Several networks (VLAN proposal V4): linuxd has the table before the program runs.
     if eps.len() > 1 {
@@ -2144,7 +2151,9 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 }
                 let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
                 if instance.is_none() {
-                    send_owner(badge_of(&tr.services), &tr.services)?;
+                    let badge = badge_of(&tr.services);
+                    let pool = pool_for(badge, declared_memory(&tr.services))?;
+                    send_owner(badge, &tr.services, pool)?;
                 }
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
