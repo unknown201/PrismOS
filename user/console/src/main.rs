@@ -184,7 +184,13 @@ fn main(_arg: u64) {
     let mut scratch = [0u8; MAX_BYTES];
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
+        // Keystrokes go only to the console's own capability (badge 0: the shell, and the
+        // programs procd starts from it, which get a copy). One reached through the fabric
+        // (`console@node`) carries its caller's badge: it may write, never read what is
+        // typed (`store unlock <secret>`, a login).
+        let reader = msg.badge() == 0;
         let reply = match msg.label() {
+            READ | SUBSCRIBE if !reader => ipc::Message::new(1).bytes(b"not allowed: the console's input is its own"),
             WRITE => {
                 let n = msg.bytes_at(0, &mut scratch);
                 serial_write(&scratch[..n]);

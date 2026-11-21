@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--console-steal") {
+        say(&match console_steal() {
+            Ok(s) => alloc::format!("\r\nconsole-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nconsole-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--gpu-steal") {
         say(&match gpu_steal() {
             Ok(s) => alloc::format!("\r\ngpu-steal: OK {s}\r\n"),
@@ -237,6 +244,29 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--console-steal` (run console-thief; tools/test_linux_loader.py --python): a program
+// with the fabric looks the console up (`console`, as any program on any node could reach
+// `console@node`) and asks for what is typed: refused (READ and SUBSCRIBE), while writing
+// still works. Its own console (ARG0, procd's copy) is not what it asks with.
+fn console_steal() -> Result<String, String> {
+    use prism_abi::{console, fabric};
+    let r = ipc::Message::new(fabric::LOOKUP).bytes(b"console").call(slots::ARG2).map_err(|e| alloc::format!("lookup: {e:?}"))?;
+    let Some(&con) = r.caps().first().filter(|_| r.label() == 0) else {
+        return Err(alloc::format!("lookup of the console: label {}", r.label()));
+    };
+    let read = ipc::Message::new(console::READ).word(64).call(con).map_err(|e| alloc::format!("READ: {e:?}"))?.label();
+    let subscribe = ipc::Message::new(console::SUBSCRIBE).call(con).map_err(|e| alloc::format!("SUBSCRIBE: {e:?}"))?.label();
+    let write = ipc::Message::new(console::WRITE).bytes(b"\r\nconsole-steal: written through the fabric's console\r\n").call(con).map_err(|e| alloc::format!("WRITE: {e:?}"))?.label();
+    let _ = cap::delete(con);
+    if read == 0 || subscribe == 0 {
+        return Err(alloc::format!("the fabric's console let it read (READ {read}, SUBSCRIBE {subscribe})"));
+    }
+    if write != 0 {
+        return Err(alloc::format!("writing through it failed ({write})"));
+    }
+    Ok(String::from("READ and SUBSCRIBE refused through the fabric's console, WRITE works"))
+}
 
 // `--gpu-steal` (run gpu-thief; tools/test_linux_loader.py --python): with the
 // `gpu-buffer` permit procd gave it (ARG7, badged with its principal), it tries to act as
