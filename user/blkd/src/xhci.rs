@@ -44,6 +44,7 @@ const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
+const TRB_EVALUATE_CONTEXT: u32 = 13;
 const TRB_RESET_ENDPOINT: u32 = 14;
 const TRB_SET_DEQUEUE: u32 = 16;
 const EV_TRANSFER: u32 = 32;
@@ -105,10 +106,19 @@ pub struct Endpoint {
     ring: Ring,
 }
 
-/// An addressed device on a root port.
+/// An addressed device, on a root port or behind hubs.
 pub struct UsbDevice {
     pub slot: u8,
+    /// The root port it is on or under.
     pub port: u8,
+    /// The hub ports from the root port down to it, four bits each (0: on the root port).
+    pub route: u32,
+    /// For a low- or full-speed device behind a high-speed hub: that hub's slot and port.
+    pub tt: Option<(u8, u8)>,
+    /// A hub's number of ports, once it is known (0: not a hub).
+    pub hub_ports: u8,
+    /// The device descriptor's class (9: a hub).
+    pub class: u8,
     /// 1 full, 2 low, 3 high, 4 SuperSpeed.
     pub speed: u8,
     ep0: Ring,
@@ -139,6 +149,8 @@ pub struct Xhci {
     ntf: CapSlot,
     irq: Option<CapSlot>,
     buf: DmaBuf,
+    /// Hubs with devices under them: theirs for as long as the controller runs.
+    pub hubs: Vec<UsbDevice>,
 }
 
 // SAFETY: raw MMIO pointers valid for the process lifetime; blkd serves on one thread.
@@ -222,7 +234,7 @@ impl Xhci {
             dprintln!("xhci: the controller did not start");
             return None;
         }
-        Some(Xhci { dev, op, rt, db, ctx: if hcc1 & 1 << 2 != 0 { 64 } else { 32 }, max_ports, dcbaa, _scratch: scratch, cmd, events, _erst: erst, ev_at: 0, ev_cycle: 1, ntf, irq, buf: DmaBuf::new(1)? })
+        Some(Xhci { dev, op, rt, db, ctx: if hcc1 & 1 << 2 != 0 { 64 } else { 32 }, max_ports, dcbaa, _scratch: scratch, cmd, events, _erst: erst, ev_at: 0, ev_cycle: 1, ntf, irq, buf: DmaBuf::new(1)?, hubs: Vec::new() })
     }
 
     /// Take the controller from the firmware (the USB legacy support capability), which
@@ -380,8 +392,31 @@ impl Xhci {
         &mut mem.as_slice()[index * self.ctx..(index + 1) * self.ctx]
     }
 
-    /// Give the device on `port` an address and read its descriptors.
+    /// The slot context of `d` in its input context, `entries` its highest endpoint context.
+    fn write_slot(&self, d: &UsbDevice, entries: u32) {
+        let slot_ctx = self.ctx_slice(&d.in_ctx, 1);
+        slot_ctx[0..4].copy_from_slice(&(d.route | (d.speed as u32) << 20 | ((d.hub_ports != 0) as u32) << 26 | entries << 27).to_le_bytes());
+        slot_ctx[4..8].copy_from_slice(&((d.port as u32) << 16 | (d.hub_ports as u32) << 24).to_le_bytes());
+        let (tt_slot, tt_port) = d.tt.unwrap_or((0, 0));
+        slot_ctx[8..12].copy_from_slice(&(tt_slot as u32 | (tt_port as u32) << 8).to_le_bytes());
+    }
+
+    /// Endpoint 0's context of `d` in its input context, with `packet` its packet size.
+    fn write_ep0(&self, d: &UsbDevice, packet: u32) {
+        let ep = self.ctx_slice(&d.in_ctx, 2);
+        ep[4..8].copy_from_slice(&(3 << 1 | 4 << 3 | packet << 16).to_le_bytes());
+        ep[8..16].copy_from_slice(&(d.ep0.mem.pa | 1).to_le_bytes());
+        ep[16..20].copy_from_slice(&8u32.to_le_bytes());
+    }
+
+    /// Give the device on root port `port` an address and read its descriptors.
     pub fn attach(&mut self, port: u8, speed: u8) -> Result<UsbDevice, String> {
+        self.attach_at(port, 0, speed, None)
+    }
+
+    /// Give a device an address and read its descriptors: the one on root port `port`, or
+    /// under it by `route` (see `UsbDevice`), behind the transaction translator `tt`.
+    pub fn attach_at(&mut self, port: u8, route: u32, speed: u8, tt: Option<(u8, u8)>) -> Result<UsbDevice, String> {
         let slot = self.command(0, TRB_ENABLE_SLOT << 10)?;
         let (out_ctx, in_ctx) = (DmaBuf::new(1).ok_or("xhci: no memory")?, DmaBuf::new(1).ok_or("xhci: no memory")?);
         out_ctx.as_slice().fill(0);
@@ -394,19 +429,28 @@ impl Xhci {
             2 => 8,
             _ => 64,
         };
+        let mut d = UsbDevice { slot, port, route, tt, hub_ports: 0, class: 0, speed, ep0, _out_ctx: out_ctx, in_ctx, vendor: 0, product: 0, config: Vec::new() };
         // Input control context: the slot and endpoint 0 are added.
-        self.ctx_slice(&in_ctx, 0)[4..8].copy_from_slice(&3u32.to_le_bytes());
-        let slot_ctx = self.ctx_slice(&in_ctx, 1);
-        slot_ctx[0..4].copy_from_slice(&((speed as u32) << 20 | 1 << 27).to_le_bytes());
-        slot_ctx[4..8].copy_from_slice(&((port as u32) << 16).to_le_bytes());
-        let ep = self.ctx_slice(&in_ctx, 2);
-        ep[4..8].copy_from_slice(&(3 << 1 | 4 << 3 | packet << 16).to_le_bytes());
-        ep[8..16].copy_from_slice(&(ep0.mem.pa | 1).to_le_bytes());
-        ep[16..20].copy_from_slice(&8u32.to_le_bytes());
-        self.command(in_ctx.pa, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24)?;
-        let mut d = UsbDevice { slot, port, speed, ep0, _out_ctx: out_ctx, in_ctx, vendor: 0, product: 0, config: Vec::new() };
+        self.ctx_slice(&d.in_ctx, 0)[4..8].copy_from_slice(&3u32.to_le_bytes());
+        self.write_slot(&d, 1);
+        self.write_ep0(&d, packet);
+        self.command(d.in_ctx.pa, TRB_ADDRESS_DEVICE << 10 | (slot as u32) << 24)?;
+        if speed == 1 {
+            // A full-speed device says what endpoint 0's packet size is (8 to 64) in the
+            // first eight bytes of its descriptor.
+            let mut head = [0u8; 8];
+            self.control(&mut d, 0x80, 6, 0x0100, 0, &mut head, false)?;
+            if matches!(head[7], 8 | 16 | 32) {
+                d.in_ctx.as_slice().fill(0);
+                self.ctx_slice(&d.in_ctx, 0)[4..8].copy_from_slice(&2u32.to_le_bytes());
+                self.write_slot(&d, 1);
+                self.write_ep0(&d, head[7] as u32);
+                self.command(d.in_ctx.pa, TRB_EVALUATE_CONTEXT << 10 | (slot as u32) << 24)?;
+            }
+        }
         let mut desc = [0u8; 18];
         self.control(&mut d, 0x80, 6, 0x0100, 0, &mut desc, false)?;
+        d.class = desc[4];
         d.vendor = u16::from_le_bytes([desc[8], desc[9]]);
         d.product = u16::from_le_bytes([desc[10], desc[11]]);
         let mut head = [0u8; 9];
@@ -447,7 +491,8 @@ impl Xhci {
     }
 
     /// Configure the device's bulk endpoints (address with bit 7 for IN, max packet size,
-    /// SuperSpeed burst) and select its configuration.
+    /// SuperSpeed burst) and select its configuration. A hub (`hub_ports` set) has none
+    /// asked for: its ports are read with requests, and the controller learns it is a hub.
     pub fn configure(&mut self, d: &mut UsbDevice, configuration: u8, endpoints: &[(u8, u16, u8)]) -> Result<Vec<Endpoint>, String> {
         let mut made = Vec::new();
         d.in_ctx.as_slice().fill(0);
@@ -466,9 +511,7 @@ impl Xhci {
             made.push(Endpoint { dci, ring });
         }
         self.ctx_slice(&d.in_ctx, 0)[4..8].copy_from_slice(&add.to_le_bytes());
-        let slot_ctx = self.ctx_slice(&d.in_ctx, 1);
-        slot_ctx[0..4].copy_from_slice(&((d.speed as u32) << 20 | highest << 27).to_le_bytes());
-        slot_ctx[4..8].copy_from_slice(&((d.port as u32) << 16).to_le_bytes());
+        self.write_slot(d, highest);
         self.command(d.in_ctx.pa, TRB_CONFIGURE_ENDPOINT << 10 | (d.slot as u32) << 24)?;
         self.control(d, 0x00, 9, configuration as u16, 0, &mut [], true)?;
         Ok(made)

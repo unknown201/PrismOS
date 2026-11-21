@@ -32,7 +32,8 @@ pub struct UsbDisk {
     pub sectors: u64,
     block: u32,
     pub model: String,
-    pub port: u8,
+    /// Where it is: a root port, or `port.hub port` behind hubs.
+    pub port: String,
 }
 
 /// The mass-storage interface of a configuration, bulk-only: (configuration value,
@@ -79,31 +80,26 @@ fn find_interface(config: &[u8]) -> Option<(u8, u8, (u8, u16, u8), (u8, u16, u8)
 }
 
 impl UsbDisk {
-    /// Every disk on the controller's root ports that speaks bulk-only mass storage.
+    /// Every disk on the controller, on a root port or behind hubs, that speaks bulk-only
+    /// mass storage.
     pub fn find(x: &mut Xhci) -> Vec<UsbDisk> {
         let mut disks = Vec::new();
-        for (port, speed) in x.connected() {
-            let mut dev = match x.attach(port, speed) {
-                Ok(d) => d,
-                Err(e) => {
-                    dprintln!("usb: port {port}: {e}");
-                    continue;
-                }
-            };
+        for mut dev in crate::usbhub::devices(x) {
+            let at = crate::usbhub::place(&dev);
             let Some((value, interface, inp, out)) = find_interface(&dev.config) else { continue };
             let mut eps = match x.configure(&mut dev, value, &[out, inp]) {
                 Ok(e) => e,
                 Err(e) => {
-                    dprintln!("usb: port {port} ({:04x}:{:04x}): {e}", dev.vendor, dev.product);
+                    dprintln!("usb: port {at} ({:04x}:{:04x}): {e}", dev.vendor, dev.product);
                     continue;
                 }
             };
             let (inp, out) = (eps.pop().unwrap(), eps.pop().unwrap());
             let Some(buf) = DmaBuf::new(1) else { continue };
-            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port };
+            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone() };
             match disk.identify(x) {
                 Ok(()) => disks.push(disk),
-                Err(e) => dprintln!("usb: port {port}: a mass-storage device that is not a usable disk ({e})"),
+                Err(e) => dprintln!("usb: port {at}: a mass-storage device that is not a usable disk ({e})"),
             }
         }
         disks

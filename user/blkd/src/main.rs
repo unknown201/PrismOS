@@ -27,6 +27,7 @@ use nvme::Io;
 
 mod ahci;
 mod nvme;
+mod usbhub;
 mod usbms;
 mod xhci;
 
