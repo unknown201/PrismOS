@@ -75,7 +75,9 @@ impl StoredFile {
     fn load(&self) -> Option<Arc<crate::mm::SharedFrame>> {
         let image = crate::mm::SharedFrame::new(self.len as u64).ok()?;
         let frame = image.frame_cap();
-        let store = prism_store::Store(crate::remote::STORE);
+        // Read as the program's owner (the node-wide linuxd holds no store capability
+        // of its own).
+        let store = prism_store::Store(crate::remote::store_cap());
         let mut done = 0;
         while done < self.len {
             let want = (self.len - done).min(32 << 20);

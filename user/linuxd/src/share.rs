@@ -25,8 +25,18 @@ pub const PREFIX: &str = "share://";
 /// (sharefsd answers another badge's with EBADF).
 static TREES: Mutex<Vec<(u64, String, u64)>> = Mutex::new(Vec::new());
 
-/// sharefsd capabilities badged as each owner, minted on first use (as the store's are).
+/// sharefsd capabilities badged as each owner, from procd (`linux::OWNER`), never minted.
 static CAPS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
+
+/// procd's sharefsd capability for `badge`'s programs (kept if one is there already).
+pub fn adopt_owner(badge: u64, share: CapSlot) {
+    let mut caps = CAPS.lock();
+    if caps.iter().any(|c| c.0 == badge) {
+        let _ = cap::delete(share);
+        return;
+    }
+    caps.push((badge, share));
+}
 
 /// The capability share calls go through: the current owner's (sharefsd keys trees and
 /// handles by it). No capability for an owner: every call fails.
@@ -35,20 +45,10 @@ fn sharefs() -> CapSlot {
     if crate::state::instance() {
         return SHAREFS;
     }
-    // The system's own programs too get a badged capability (auth::SYSTEM_PROGRAM): the
-    // bare one is linuxd's, whose requests sharefsd trusts (badge 0).
-    let badge = prism_abi::auth::program_badge(badge);
-    let mut caps = CAPS.lock();
-    if let Some(&(_, c)) = caps.iter().find(|c| c.0 == badge) {
-        return c;
-    }
-    match cap::mint(0, SHAREFS, 0, Rights::SEND | Rights::GRANT, badge) {
-        Ok(c) => {
-            caps.push((badge, c));
-            c
-        }
-        Err(e) => {
-            prism_rt::dprintln!("linuxd: no share capability for owner {badge:#x}: {e:?}");
+    match CAPS.lock().iter().find(|c| c.0 == badge) {
+        Some(&(_, c)) => c,
+        None => {
+            prism_rt::dprintln!("linuxd: no share capability for owner {badge:#x} (procd gave none)");
             CapSlot::MAX
         }
     }

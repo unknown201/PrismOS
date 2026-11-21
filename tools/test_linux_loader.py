@@ -317,7 +317,15 @@ def main():
                 assert marker in data, data.decode(errors='replace')[-5000:]
                 return data
 
-            until(b'prism> ', 300 if options.frigate else 60)
+            boot = until(b'prism> ', 300 if options.frigate else 60)
+            if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+                # The fallback's node-wide linuxd holds no capability it could act as
+                # another owner with (design note 2026-11-21-linuxd-instances-default).
+                said = boot if b'linuxd: node-wide, ' in boot else until(b'linuxd: node-wide, ', 60)
+                if not re.search(rb'linuxd: node-wide, [^\n]*\n', said):
+                    said += until(b'\n', 5)
+                assert b'linuxd: node-wide, with no store, fabric or sharefsd capability of its own' in said, said.decode(errors='replace')[-1000:]
+                print('linuxd: the node-wide linuxd holds no store, fabric or sharefsd capability OK', flush=True)
             if options.production:
                 # The volume boots; its test programs are not there; prism-frigate's manifest
                 # is valid (procd places it, and refuses: no node here has the GPU it needs).

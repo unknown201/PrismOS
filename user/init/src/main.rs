@@ -369,12 +369,9 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        // Linux programs see the whole machine's store (other nodes through the fabric), as
-        // their owner: linuxd mints capabilities badged as each program's owner.
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        // Badged as each program's owner by linuxd (sharefsd keys trees and handles by it).
-        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        // No store, fabric or sharefsd capability: procd gives it each owner's, badged and
+        // without DERIVE, before it starts that owner's program (`linux::OWNER`). It cannot
+        // act as anyone procd did not name.
     ]);
     } else {
         dprintln!("init: no node-wide linuxd: every Linux program runs in a linuxd instance of its own");

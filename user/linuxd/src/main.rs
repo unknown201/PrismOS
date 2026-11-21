@@ -88,6 +88,9 @@ fn main(_arg: u64) {
     if args.split_whitespace().next() == Some(proto::INSTANCE_ARG) {
         state::INSTANCE.store(true, Ordering::Relaxed);
     }
+    // What init gave it in the store, fabric and sharefsd slots, before anything of its own
+    // can land there (reported once it is up).
+    let held_at_start: Vec<CapSlot> = [slots::ARG2, slots::ARG3, slots::ARG4].into_iter().filter(|&s| cap::identify(s).is_ok()).collect();
     remote::act_as(0);
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
@@ -131,6 +134,16 @@ fn main(_arg: u64) {
         }
     }
     dprintln!("linuxd: up (Linux x86_64 personality, build {}, {cpus} CPUs)", option_env!("PRISM_BUILD").unwrap_or("dev"));
+    if !state::instance() {
+        // The node-wide linuxd acts as each owner only through capabilities procd gives it
+        // (`linux::OWNER`): it holds no store, fabric or sharefsd capability of its own.
+        let own = &held_at_start;
+        if own.is_empty() {
+            dprintln!("linuxd: node-wide, with no store, fabric or sharefsd capability of its own");
+        } else {
+            dprintln!("linuxd: node-wide, and it holds capabilities in slots {own:?} it should not");
+        }
+    }
     // The fallback endpoint (EXEC, LIST, migration, a process's calls before its CPU
     // endpoints are attached) is served at the same priority as every other linuxd thread:
     // served by this first thread at the default priority, it could hold one of linuxd's
@@ -1357,6 +1370,33 @@ fn serve(ep: CapSlot) -> ! {
             }
             INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
+            // procd's capabilities for an owner's programs (the node-wide linuxd only).
+            proto::OWNER if msg.badge() == 0 && !state::instance() => {
+                let caps = msg.caps().to_vec();
+                match caps.as_slice() {
+                    [store, fabric, rest @ ..] if rest.len() <= 1 => {
+                        let refused = caps.iter().any(|&c| cap::identify(c).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)));
+                        if refused {
+                            for c in caps {
+                                let _ = cap::delete(c);
+                            }
+                            ipc::Message::new(1).bytes(b"an owner's capability carries DERIVE: refused")
+                        } else {
+                            remote::adopt_owner(msg.word(0), *store, *fabric);
+                            if let Some(&share) = rest.first() {
+                                share::adopt_owner(msg.word(0), share);
+                            }
+                            ipc::Message::new(0)
+                        }
+                    }
+                    _ => {
+                        for c in caps {
+                            let _ = cap::delete(c);
+                        }
+                        ipc::Message::new(1).bytes(b"OWNER needs the store and fabric capabilities")
+                    }
+                }
+            }
             proto::NETWORKS if msg.badge() == 0 => match netsel::add_pending(&msg) {
                 Ok(()) => ipc::Message::new(0),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

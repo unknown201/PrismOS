@@ -918,6 +918,13 @@ pub mod linux {
     /// names, NUL separated; caps = the n endpoints, in manifest order. Repeated for more
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;
+    /// To the node-wide linuxd (the host's fallback), before EXEC or IMPORT of a program:
+    /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, sharefsd
+    /// (when the program mounts a share)], each badged as that owner by procd, SEND|GRANT
+    /// only. linuxd acts as the owner through these and nothing else: it holds no
+    /// capability it could mint another owner's from (design note
+    /// 2026-11-21-linuxd-instances-default). Only procd's (badge 0). Reply label 0.
+    pub const OWNER: u64 = 0x106;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).
