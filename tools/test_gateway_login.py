@@ -17,7 +17,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL, QMP, HTTPS, HTTP = 14555, 14556, 18443, 18080
+# PRISM_TEST_PORTS=n moves every port by n (two checkouts at once), as the other tests.
+PORTS = int(os.environ.get("PRISM_TEST_PORTS", "0"))
+SERIAL, QMP, HTTPS, HTTP = 14555 + PORTS, 14556 + PORTS, 18443 + PORTS, 18080 + PORTS
 
 def connect(port):
     deadline = time.monotonic() + 60
