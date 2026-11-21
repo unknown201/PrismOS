@@ -4,12 +4,12 @@ files through the share service, which reads the pool in place (crates/prism-zfs
 
     python tools/test_zfs_mount.py <folder>
 
-<folder> holds the pool's disks as vdev0.qcow2, vdev1.qcow2, ... (attached writable, and
+<folder> holds the pool's disks as vdev0.img, vdev1.img, ... (raw, or .qcow2; attached writable, and
 required to be byte-identical afterwards), `pool.txt` with one line `<pool>:<dataset>
 <folder> <folder>...` (what to define the share as), and `expected.sha256` (sha256sum
-lines for files under those folders, relative to the dataset). Such a folder is made from
-a real pool by recording what a walk reads: `cargo run -p prism-zfs --example pool` with
-PRISM_ZFS_RECORD. Never deploys; needs `cargo xtask build`.
+lines for files under those folders, relative to the dataset). The base test pool is made
+by real OpenZFS (tools/zfs_vm.py with tools/fixtures/zfs-base.sh). Never deploys; needs
+`cargo xtask build`.
 """
 import hashlib
 import os
@@ -39,7 +39,7 @@ def digest(path):
 
 def main():
     folder = Path(sys.argv[1]).resolve()
-    disks = sorted(folder.glob('vdev*.qcow2'))
+    disks = sorted(list(folder.glob('vdev*.qcow2')) + list(folder.glob('vdev*.img')))
     target, *folders = (folder / 'pool.txt').read_text().split()
     expected = [l.split(None, 1) for l in (folder / 'expected.sha256').read_text().splitlines() if l.strip()]
     before = [digest(d) for d in disks]
@@ -54,7 +54,7 @@ def main():
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot',
             '-device', 'qemu-xhci,id=xhci']
     for i, d in enumerate(disks):
-        args += ['-drive', f'if=none,id=pool{i},format=qcow2,file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
+        args += ['-drive', f'if=none,id=pool{i},format={'qcow2' if d.suffix == '.qcow2' else 'raw'},file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
     with open(OUT / 'zfs-mount-serial.log', 'wb') as log:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
@@ -102,6 +102,11 @@ def main():
                 got = re.search(r'\b([0-9a-f]{64})\b', out)
                 assert got and got[1] == want, f'{path}: expected {want}, read {out.strip()[-200:]}'
                 print(f'zfs-mount: {path}: checksum equal to the pool host\'s', flush=True)
+            # A folder of thousands of entries (a fat ZAP) lists whole, when the pool has one.
+            if 'many' in folders:
+                names = set(re.findall(r'file-with-a-long-enough-name-\d+\.txt', run('ls /pool/many', 300)))
+                assert len(names) == 3000, f'{len(names)} of 3000 entries listed'
+                print('zfs-mount: a folder of 3000 entries lists whole', flush=True)
             # Nothing there can be changed.
             out = run(f'touch /pool/{folders[0]}/prismos-was-here')
             assert 'Read-only' in out or 'denied' in out or 'rror' in out, out

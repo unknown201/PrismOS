@@ -140,7 +140,7 @@ impl Mount {
                 Ok(l) if l.pool == pool_name => members.push((l.vdev_id, index, l.vdev_children)),
                 Ok(_) => {}
                 // Not a ZFS disk, or one this reader does not handle: said once per mount.
-                Err(e) => dprintln!("sharefsd: zfs: foreign disk {index}: no usable ZFS label ({e:?}) DBG {:02x?} / {:02x?} / {:02x?}", &label[16384..16400], &label[0..8], &label[65536..65544]),
+                Err(e) => dprintln!("sharefsd: zfs: foreign disk {index}: no usable ZFS label ({e:?})"),
             }
             index += 1;
         }
