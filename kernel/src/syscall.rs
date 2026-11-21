@@ -138,33 +138,39 @@ fn prune_after(target: &Arc<Process>, gone: &[crate::mm::addrspace::Mapping]) {
     }
 }
 
-/// Validate a user pointer range inside the current address space.
-fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], Error> {
+/// Run `f` on the caller's buffer `[ptr, ptr + len)` in its own (active) address space.
+///
+/// The pages are filled first (`prepare_user`), then the caller's space lock is taken and
+/// every page is looked up again under it (present, and writable for `write`): the lock
+/// is held while `f` runs, so another thread of the caller cannot unmap or decommit the
+/// buffer in between. (A plain slice handed back after the check let a sibling's unmap
+/// fault the kernel on a user address, which halts the node: there are no fault fixups.)
+/// `f` must not take the caller's space lock itself.
+fn with_user<R>(ptr: u64, len: u64, write: bool, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(f(&mut []));
     }
     let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
     if end > USER_END || len > 64 << 20 {
         return Err(Error::InvalidArgument);
     }
-    prepare_user(ptr, len, false)?;
-    // SAFETY: range checked to be in user space of the current (active) address space,
-    // and every page of it present (`prepare_user`).
-    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+    prepare_user(ptr, len, write)?;
+    let p = sched::current().and_then(|t| t.process.clone()).ok_or(Error::Fault)?;
+    let mut space = p.space.lock();
+    if !space.range_present(ptr, end, write) {
+        return Err(Error::Fault);
+    }
+    // SAFETY: every page of the range is mapped (writable for a write) in the active
+    // address space, and stays so while `space` is held.
+    let buf = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
+    let r = f(buf);
+    drop(space);
+    Ok(r)
 }
 
-fn user_slice_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Error> {
-    if len == 0 {
-        return Ok(&mut []);
-    }
-    let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
-    if end > USER_END || len > 64 << 20 {
-        return Err(Error::InvalidArgument);
-    }
-    prepare_user(ptr, len, true)?;
-    // SAFETY: range checked to lie in the current address space's user half, every page
-    // present and writable (`prepare_user`).
-    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+/// A copy of the caller's buffer (small ones: names, log lines).
+fn copy_from_user(ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, Error> {
+    with_user(ptr, len, false, |b| b.to_vec())
 }
 
 /// Before the kernel reads (or writes) a syscall's buffer in the caller's own space:
@@ -193,16 +199,18 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
     match n {
         // ------------------------------------------------------------------ misc
         Syscall::DebugLog => {
-            let bytes = user_slice(a, b)?;
-            let s = core::str::from_utf8(bytes).unwrap_or("<invalid utf8>");
+            // At most 4 KiB a call: the console prints with interrupts off.
+            let bytes = copy_from_user(a, b.min(4096))?;
+            let s = core::str::from_utf8(&bytes).unwrap_or("<invalid utf8>");
             crate::kprint!("{s}");
             ok(0)
         }
         Syscall::SerialWrite => {
             // Queued for the UART (serial.rs); a program's bytes stop at the ring's
             // high-water mark. Returns how many were taken.
-            let bytes = user_slice(a, b)?;
-            ok(crate::arch::x86_64::serial::write(bytes, true) as u64)
+            // The ring takes what fits; the caller writes the rest again.
+            let bytes = copy_from_user(a, b.min(64 << 10))?;
+            ok(crate::arch::x86_64::serial::write(&bytes, true) as u64)
         }
         Syscall::Yield => {
             sched::yield_current();
@@ -687,8 +695,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let needed = if c == 0 {
                 crate::migrate::export(&target, None)?
             } else {
-                let buf = user_slice_mut(b, c)?;
-                let n = crate::migrate::export(&target, Some(buf))?;
+                let n = with_user(b, c, true, |buf| crate::migrate::export(&target, Some(buf)))??;
                 if n > c as usize {
                     return Err(Error::OutOfMemory);
                 }
@@ -701,8 +708,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if Arc::ptr_eq(&target, &proc_) {
                 return Err(Error::InvalidArgument);
             }
-            let blob = user_slice(b, c)?;
-            ok(crate::migrate::import(&target, &proc_, blob, d)?)
+            ok(with_user(b, c, false, |blob| crate::migrate::import(&target, &proc_, blob, d))??)
         }
         Syscall::Reboot => {
             proc_.caps.lock().irq_control(a as u32)?;
@@ -726,8 +732,8 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::ProcSetName => {
             let target = target_process(cur, a)?;
-            let bytes = user_slice(b, c.min(32))?;
-            let name = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgument)?;
+            let bytes = copy_from_user(b, c.min(32))?;
+            let name = core::str::from_utf8(&bytes).map_err(|_| Error::InvalidArgument)?;
             *target.name.lock() = alloc::string::String::from(name);
             ok(0)
         }

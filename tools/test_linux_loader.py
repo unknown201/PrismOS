@@ -328,6 +328,9 @@ def main():
                 # Capability slots: an ordinary process's far destination slot is refused,
                 # its table ends at the default (CAP_SLOTS_DEFAULT).
                 ('run hello --capslots', b'capslots: OK'),
+                # Syscall buffers read while another thread unmaps them, and page counts
+                # whose byte size wraps: errors, never a kernel fault (K2, K4).
+                ('run hello --usercopy-race', b'usercopy-race: OK'),
                 # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
                 # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
                 ('run hello --frame-sub', b'frame-sub: OK'),

@@ -296,6 +296,23 @@ impl AddressSpace {
         self.deferred.iter().any(|m| m.vaddr < end && vaddr < m.vaddr + m.count * 4096)
     }
 
+    /// Whether every page of `[start, end)` has a page-table entry now (writable ones for
+    /// `write`): checked under the space lock before the kernel reads or writes a
+    /// syscall's buffer, so nothing unmaps it meanwhile.
+    pub fn range_present(&mut self, start: u64, end: u64, write: bool) -> bool {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let mut table = self.table();
+        let mut va = start & !0xFFF;
+        while va < end {
+            match table.translate(VirtAddr::new(va)) {
+                TranslateResult::Mapped { flags, .. } if !write || flags.contains(PageTableFlags::WRITABLE) => {}
+                _ => return false,
+            }
+            va += 4096;
+        }
+        true
+    }
+
     fn table(&mut self) -> OffsetPageTable<'static> {
         // SAFETY: l4 is a valid level-4 table; `&mut self` serialises access.
         unsafe { OffsetPageTable::new(&mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>(), phys_offset()) }
@@ -324,7 +341,7 @@ impl AddressSpace {
         count: u64,
         rights: Rights,
     ) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         // `offset` comes straight from a syscall register: checked, or a wrapped sum would
@@ -391,7 +408,7 @@ impl AddressSpace {
     /// Map `count` pages of `obj` from page `offset` at `vaddr`, lazily: a record only,
     /// no page-table entries (`fill` adds them on first touch). The range must be free.
     pub fn map_anon(&mut self, vaddr: u64, obj: &Arc<AnonMem>, offset: u64, count: u64, rights: Rights) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         if offset.checked_add(count).is_none_or(|end| end > obj.pages) {
@@ -753,7 +770,7 @@ impl AddressSpace {
     /// the rights in `rights` that they had. (Giving access is a map with the frame's
     /// capability, which is what checks it.) The caller shoots down other CPUs.
     pub fn protect(&mut self, vaddr: u64, count: u64, rights: Rights) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         use x86_64::structures::paging::mapper::TranslateResult;

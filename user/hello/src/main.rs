@@ -86,6 +86,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--usercopy-race") {
+        say(&match usercopy_race_test() {
+            Ok(s) => alloc::format!("\r\nusercopy-race: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nusercopy-race: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--capslots") {
         say(&match capslots_test() {
             Ok(s) => alloc::format!("\r\ncapslots: OK {s}\r\n"),
@@ -424,6 +431,62 @@ fn ramdisk_view_test() -> Result<String, String> {
 // explicit destination slot may lie at most `CAP_SLOT_REACH` past the ones in use (further:
 // InvalidArgument), in its own table or another process's: the kernel's table never grows
 // to a far slot at once. A child it creates never gets more slots than it has itself.
+
+// `--usercopy-race` (tools/test_linux_loader.py --python): the kernel reads a syscall's
+// buffer while another thread of the caller unmaps and maps it again, for two seconds
+// (ProcSetName, which reads its name from the caller's memory): every call either works
+// or returns an error; the kernel never faults on the user address (it used to read a
+// slice checked before the unmap). Then map and protect with page counts whose byte size
+// overflows 64 bits are refused.
+static RACE_VA: AtomicU64 = AtomicU64::new(0);
+static RACE_FRAME: AtomicU64 = AtomicU64::new(0);
+static RACE_STOP: AtomicU64 = AtomicU64::new(0);
+static RACE_FLIPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn race_flipper(_: u64) -> ! {
+    let (va, frame) = (RACE_VA.load(Ordering::Relaxed), RACE_FRAME.load(Ordering::Relaxed) as prism_abi::CapSlot);
+    while RACE_STOP.load(Ordering::Relaxed) == 0 {
+        let _ = mem::unmap_from(0, va, 16);
+        let _ = mem::map_into(0, frame, va, Rights::RW, 0, 16);
+        RACE_FLIPS.fetch_add(1, Ordering::Relaxed);
+    }
+    RACE_STOP.store(2, Ordering::Relaxed);
+    sys::thread_exit()
+}
+
+fn usercopy_race_test() -> Result<String, String> {
+    let (frame, va) = mem::alloc_mapped(16).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..16 * 4096u64 {
+        // SAFETY: 16 pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, b'a' + (i % 26) as u8) };
+    }
+    RACE_VA.store(va, Ordering::Relaxed);
+    RACE_FRAME.store(frame as u64, Ordering::Relaxed);
+    let target = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::spawn(race_flipper, 0).map_err(|e| alloc::format!("thread: {e:?}"))?;
+    let started = sys::uptime_ms();
+    let (mut worked, mut refused) = (0u64, 0u64);
+    while sys::uptime_ms() < started + 2000 {
+        // The name's last page: 32 bytes straddling nothing, read while the page flips.
+        let name = va + 15 * 4096 + 100;
+        let r = sys::syscall3(prism_abi::Syscall::ProcSetName, target as u64, name, 32);
+        if r >= 0 { worked += 1 } else { refused += 1 }
+    }
+    RACE_STOP.store(1, Ordering::Relaxed);
+    while RACE_STOP.load(Ordering::Relaxed) != 2 {
+        sys::yield_now();
+    }
+    let _ = thread::process_destroy(target);
+    // Page counts whose byte size wraps: refused, not wrapped into a small range.
+    let huge = (1u64 << 52) + 1;
+    if mem::protect(0, va, huge, Rights::READ, false).is_ok() {
+        return Err(String::from("protect with 2^52+1 pages was accepted"));
+    }
+    if mem::map_into(0, frame, 0x1_0000_0000, Rights::READ, 0, huge).is_ok() {
+        return Err(String::from("map with 2^52+1 pages was accepted"));
+    }
+    Ok(alloc::format!("{worked} reads worked and {refused} were refused across {} unmaps; wrapping page counts refused", RACE_FLIPS.load(Ordering::Relaxed)))
+}
 
 fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::{CAP_SLOTS_DEFAULT, CAP_SLOTS_MAX, Error, ProcFlags};
