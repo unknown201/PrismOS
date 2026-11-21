@@ -357,6 +357,10 @@ def main():
                 # Only a login service runs a program as someone it names: a program
                 # started at the console asking for the system gets the console.
                 ('run run-as-thief', b'run-as: OK'),
+                # The kernel's diagnostics: the console's programs have them, a workload not.
+                ('run hello --diag', b'diag: OK diagnostics allowed'),
+                ('run diag-thief', b'diag: OK diagnostics refused'),
+                ('stop diag-thief', b'prism> '),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
