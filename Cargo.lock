@@ -794,6 +794,7 @@ dependencies = [
  "blake3",
  "prism-abi",
  "prism-elf",
+ "prism-h264",
  "prism-netcfg",
  "prism-rt",
  "prism-store",
@@ -1262,6 +1263,7 @@ name = "recorderd"
 version = "0.1.0"
 dependencies = [
  "prism-abi",
+ "prism-h264",
  "prism-rec",
  "prism-rt",
  "prism-store",

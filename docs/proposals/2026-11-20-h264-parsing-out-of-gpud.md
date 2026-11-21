@@ -1,87 +1,107 @@
-# H.264 parsing out of gpud (audit F8)
+# H.264 parsing out of gpud (audit F8, review D1)
 
-Status: proposal, 2026-11-20. Nothing here is built yet except the host robustness test
-(`crates/prism-h264/tests/robustness.rs`).
+Status: design note for what is built on branch `sec2-video-parse` (2026-11-21). It
+replaces the 2026-11-20 proposal, which put the parser in a helper process per session
+under detectd; why the parser goes to the client instead is in "Where the parser goes".
 
 ## What happens today
 
-GPU video decode for Frigate's detect streams runs this path:
+GPU video decode for Frigate's detect streams and the native recorder's:
 
-1. Frigate's `prism_decode` (in the Linux program) hands an H.264 access unit (Annex B
-   bytes, as the camera sent them) to linuxd (`user/linuxd/src/detect.rs`).
-2. linuxd passes it to detectd (`detect::DECODE`), which forwards it unchanged to gpud
-   (`gpu::NVDEC_PICTURE`, `user/detectd/src/main.rs`).
-3. gpud (`user/gpud/src/chan.rs`, `nvdec_unit`) splits the unit into NAL units, parses
-   SPS, PPS and slice headers with `prism-h264`, keeps the session's parameter sets and
-   DPB, builds the NVDEC picture setup (`nvdec::h264_pic_setup`), copies the slice data
-   into DMA buffers and starts the engine.
+1. The client hands an H.264 access unit (Annex B bytes, as the camera sent them) on:
+   Frigate's `prism_decode` through linuxd (`user/linuxd/src/detect.rs`), the recorder
+   (`user/recorderd`) directly, each in a frame, with `detect::DECODE`.
+2. detectd forwards it unchanged to gpud (`gpu::NVDEC_PICTURE`).
+3. gpud (`user/gpud/src/chan.rs`, `nvdec_unit`) splits the unit into NAL units, parses SPS,
+   PPS and slice headers with `prism-h264`, keeps the session's parameter sets and DPB,
+   builds the engine's picture setup (`nvdec::h264_pic_setup`), copies the slice data into
+   DMA buffers and starts the decoder.
 
-So bytes from the LAN (a camera, or anything that can talk RTSP to Frigate) are parsed,
-bit by bit, inside gpud: the one process that holds the GPU's BARs, its DMA memory and
-every client's sessions. A parser bug there (a panic, an out-of-range index, an arithmetic
-overflow that sizes a copy) takes the GPU away from every client (the detector, the LLM)
-or worse, corrupts DMA state. gpud should take only structures it can check cheaply.
+Bytes from the LAN (a camera, or anything that can talk RTSP to Frigate) are parsed bit by
+bit inside gpud, the process that holds the GPU's BARs, its DMA memory and every client's
+sessions. The buffer sizes gpud allocates come from the stream's SPS.
 
-## Proposal
+## Where the parser goes
 
-### Where the parser moves
+**Into the client of the decode session**: the program's own linuxd instance (Frigate's
+decoder runs in it) and the native recorder. Both already hold the stream's bytes (the
+recorder depacketizes RTSP itself), neither holds any GPU capability (a linuxd instance has
+the program's gpu-detect and GPU buffer permits, badged, no DERIVE; the recorder its
+gpu-detect permit), and a parser fault there ends that program's own decoding and nothing
+else's. In the default mode (every Linux program in an instance of its own) the parser
+runs in a process exactly as trusted as the program that owns the stream.
 
-**detectd**, in a decode helper per session. detectd already sits between the clients and
-gpud, owns the decode sessions' life (`DECODE_OPEN` / `DECODE_CLOSE`) and runs as its own
-service principal with no hardware capabilities. Each `DECODE_OPEN` starts (or takes from
-a small pool) a helper process, `h264-session`, holding only: its session's endpoint to
-detectd, a frame for the access units, and a frame for its output. The helper runs
-`prism-h264` (the parameter sets, slice headers, the DPB and picture order counts, and
-`h264_pic_setup`), and produces one **validated picture** per access unit. A crash or a
-runaway in one helper ends one camera's GPU decode; detectd answers that client ENODEV
-(Frigate's fallback is FFmpeg on the CPU) and nothing else notices.
+The proposal's helper process per session would add a hop per picture (client, detectd,
+helper, detectd, gpud: an IPC round trip and a copy of the unit more) for containment the
+client already gives. This way costs nothing per picture: the client still sends one
+request with one frame; it parses before it sends, and gpud parses nothing. A unit before
+the stream's first key picture is not sent at all (today it goes to gpud to be dropped).
 
-A helper per session rather than a thread in detectd: the parser's state is per stream
-anyway, a fault is contained by the kernel, and detectd's own memory never holds a
-camera's bytes.
+In the host's fallback (`linux-instance=0`, the node-wide linuxd) the parser runs in the
+node-wide linuxd, which already runs every Linux program's system calls; since D2 it holds
+no capability beyond what procd gave it for each program.
 
-### What gpud accepts instead
+## What gpud accepts instead
 
-`gpu::NVDEC_PICTURE` (version 2) takes a fixed structure and a frame:
+`gpu::NVDEC_PICTURE` takes, in the frame, a **picture record** (`prism_h264::wire`):
 
-| Field | gpud checks |
-|---|---|
-| `pic_setup`: `nvdec::PIC_SETUP_BYTES` (0x2FC) bytes, the engine's `nvdec_h264_pic_s` | the fields that address memory or size work: surface index and every DPB entry's surface `< SURFACES` and allocated for this session; picture size (in macroblocks) equal to the size fixed at `NVDEC_OPEN` (the surfaces were sized for it); `stream_len` and `slice_count` within the slice buffer and `MAX_SLICES`; the rest (flags, QP, weights) is the engine's to interpret and cannot address memory |
-| slice data: start-code-prefixed slices, `stream_len` bytes, in the frame | `stream_len` within the frame and the session's slice buffer; the 16-byte end sequence present |
-| slice offsets: `slice_count` u32s | each `< stream_len`, increasing |
-| output: surface to display, size to scale to | surface allocated; scaled size within the output frame |
+| Bytes | What | gpud |
+|---|---|---|
+| 0..64 | header: magic `NVD2`, width and height in macroblocks, surfaces, the target surface, the shown size and crop, slice count, stream length | every field checked (below) |
+| 64..64+0x300 | the engine's `nvdec_h264_pic_s` (0x2FC bytes) | every field that addresses memory or sizes work **overwritten** with gpud's own value; the reference entries' surface indexes checked |
+| then | slice offsets, `slice_count + 1` u32s | each in the stream, increasing, the last the end sequence's |
+| then | slice data, `stream_len` bytes (each slice behind `00 00 01`, then the 16-byte end sequence) | its length within the record and the session's data buffer |
 
-gpud keeps the session's surfaces, DMA buffers and fences; it no longer keeps SPS, PPS or a
-DPB, and links no H.264 code. The picture size and profile are fixed at `NVDEC_OPEN`
-(width, height, chroma format, max references: the helper reads them from the first SPS);
-a stream that changes them closes and reopens its session.
+Checks (`prism_h264::wire::check`, run by gpud on every record):
 
-What remains untrusted inside gpud is the slice data itself: the engine parses it (CABAC
-or CAVLC) in hardware, which is what the hardware is for; gpud bounds where the engine
-reads and writes, which is what the checks above are.
+- width and height in macroblocks 1..=256 (4096 pixels) each: the session's buffers are
+  sized from them, so they bound what a stream makes gpud allocate (today an SPS could ask
+  for any size);
+- surfaces 2..=17 (the target and up to 16 references), the target below it;
+- the shown size and crop inside the coded picture, even;
+- slice count 1..=1023, stream length within the session's data buffer
+  (`max(width x height, 256 KiB)`) and within the record, offsets increasing and inside the
+  stream, the end sequence where the last offset says;
+- in the picture setup, gpud writes: stream length, slice count, width and height, the
+  surface format, both pitches, the mbhist and history sizes (computed from the size), the
+  current picture's surface and co-located index (the target), frame-only (no field or
+  MBAFF bits) and 4:2:0. Each of the 16 reference entries' surface and co-located indexes
+  must be below the surfaces. The rest (QP, weights, flags) is the engine's to interpret
+  and addresses no memory.
 
-### Steps
+gpud keeps only the session's buffers (chosen by the checked size), its fences and picture
+count; no SPS, PPS or DPB, and no H.264 parsing is called. The engine still parses the
+slice data (CABAC/CAVLC) in hardware, which is what the hardware is for; gpud bounds where
+it reads and writes.
 
-1. `prism-h264`: a `Picture` builder that returns the setup, the slice blob and offsets
-   (most of it is `nvdec_unit` today), host-tested against the clips.
-2. `h264-session` helper and detectd's pool; `NVDEC_PICTURE` v2 in gpud with the checks
-   above and a host test of the checks (every out-of-range field refused).
-3. Remove the parser from gpud; v1 refused.
+The client keeps the parameter sets, the DPB and the picture order counts
+(`prism_h264::client::Stream`). If gpud refuses or fails a picture, the client waits for
+the next key picture, as gpud did.
+
+## Performance
+
+Per picture: the same IPC (one request, one frame), the same number of copies of the
+slice data (client: unit to frame; gpud: frame to DMA). The parsing work moves from gpud to
+the client: gpud's CPU per picture goes down by it, the client's (linuxd instance,
+recorderd) up by it. Units before the first key picture no longer cost a round trip. No
+switch: the safe way is not slower.
+
+Measured on the build host (release, one core): the client's parse and record for a
+picture of 30 KB takes 18 us, of 150 KB 49 us (mostly the copy of the slice data, which
+gpud made before); gpud's check takes 0.1 us whatever the size (it reads the header,
+offsets and setup, not the slice data). Five cameras at 20 pictures a second of 150 KB
+move about 5 ms of CPU a second from gpud to the clients.
 
 ## Tests
 
-- **Now:** `cargo test -p prism-h264 --test robustness`: random streams with start codes
-  and the unit types the parser acts on, every truncation of a real-looking SPS, PPS and
-  IDR slice, and single-byte changes of them go through every entry point gpud and detect
-  use (`nal_units`, `rbsp`, `access_units`, `starts_picture`, `slice_pps_id`,
-  `Sps::parse`, `Pps::parse`, `SliceHeader::parse`, `nvdec::sizes`, `slice_data`,
-  `h264_pic_setup`); none may panic. It found none.
-- **Fuzzing:** a `cargo fuzz` target (`crates/prism-h264/fuzz/fuzz_targets/access_unit.rs`,
-  libFuzzer, nightly) running the same entry points on one input split into NAL units,
-  seeded with the access units of `out/nvdec/clips/*.h264` (the camera recordings, not in
-  the repository) and with the robustness test's units; run for an hour per change to the
-  parser, crashes kept as regression inputs under `crates/prism-h264/tests/corpus/`. Also
-  under `-Zsanitizer=address` for the copies sized from stream values.
-- **gpud v2 checks:** a host test feeding `NVDEC_PICTURE` v2 structures with each field
-  out of range (surface, DPB entries, sizes, offsets, lengths) to the validator, expecting
-  a refusal and no state change.
+- `cargo test -p prism-h264`: the robustness sweep (random streams, every truncation and
+  single-byte change of a real SPS, PPS and IDR slice) runs through the client parser
+  (`client::Stream::unit`) as well as every entry point; none may panic. The record check
+  is tested with every field out of range (each refused) and records cut short. On a
+  genuine stream gpud's overwrites leave the parser's picture setup byte for byte (gpud
+  decodes what it decoded before); hostile records between a good client's pictures leave
+  what is checked of those unchanged (gpud keeps no stream state a record can reach).
+- The clips test (`tests/clips.rs`, camera recordings not in the repository) builds records
+  with the client and checks them as gpud does.
+- QEMU has no decoder: the end-to-end decode is checked on VM 136 (see the report for what
+  to measure).

@@ -12,8 +12,10 @@ extern crate alloc;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+pub mod client;
 pub mod dpb;
 pub mod nvdec;
+pub mod wire;
 
 pub type Result<T> = core::result::Result<T, String>;
 

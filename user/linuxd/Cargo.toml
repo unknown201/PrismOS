@@ -18,5 +18,6 @@ prism-netcfg.workspace = true
 prism-store.workspace = true
 prism-tar.workspace = true
 prism-elf.workspace = true
+prism-h264.workspace = true
 spin.workspace = true
 blake3 = { version = "1", default-features = false, features = ["pure"] }

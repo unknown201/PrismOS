@@ -78,6 +78,9 @@ static DECODED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 struct Decoder {
     /// 0: made up (FAKE_PICTURES).
     session: u64,
+    /// The stream's parser: the camera's bytes are parsed here, and gpud gets the records
+    /// it makes (audit F8; gpud parses nothing).
+    stream: prism_h264::client::Stream,
     frame: CapSlot,
     va: u64,
     pages: u64,
@@ -108,7 +111,7 @@ impl Decoder {
             Err(_) if FAKE_PICTURES.load(Ordering::Relaxed) => 0,
             Err(e) => return Err(e),
         };
-        Ok(Decoder { session, frame: 0, va: 0, pages: 0, picture_at: 0, spec, due: 0, count: 0, refused: 0, left: 0 })
+        Ok(Decoder { session, stream: prism_h264::client::Stream::new(), frame: 0, va: 0, pages: 0, picture_at: 0, spec, due: 0, count: 0, refused: 0, left: 0 })
     }
 
     fn picture_len(&self) -> usize {
@@ -122,9 +125,25 @@ impl Decoder {
             return Err(format!("a picture of {} bytes", unit.len()));
         }
         let picture_len = self.picture_len();
-        if self.pages == 0 || unit.len() > self.picture_at {
-            // Room for units twice this one's size (key pictures are the large ones).
-            let picture_at = (unit.len() * 2).clamp(512 << 10, prism_abi::linux::gpu_detect::DECODE_MAX_UNIT).div_ceil(4096) * 4096;
+        // The unit made the record gpud decodes. None: no picture in it, or before the
+        // stream's first key picture; nothing is sent.
+        let record = if self.session == 0 {
+            None
+        } else {
+            match self.stream.unit(unit) {
+                Ok(Some(record)) => Some(record),
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    self.stream.failed();
+                    self.refused += 1;
+                    return Err(e);
+                }
+            }
+        };
+        let len = record.as_ref().map_or(unit.len(), |r| r.len());
+        if self.pages == 0 || len > self.picture_at {
+            // Room for records twice this one's size (key pictures are the large ones).
+            let picture_at = (len * 2).clamp(512 << 10, prism_abi::linux::gpu_detect::DECODE_MAX_UNIT * 2).div_ceil(4096) * 4096;
             let pages = ((picture_at + picture_len) as u64).div_ceil(4096);
             let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
             self.release();
@@ -135,24 +154,28 @@ impl Decoder {
         // SAFETY: `pages` pages are mapped read-write at `va` until `release`; the unit and
         // the picture after it fit (sized just above).
         let bytes = unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.pages as usize * 4096) };
-        bytes[..unit.len()].copy_from_slice(unit);
         self.count += 1;
-        let written = if self.session == 0 {
-            bytes[self.picture_at..self.picture_at + picture_len].fill(self.count as u8);
-            wanted
-        } else {
+        let written = if let Some(record) = record {
+            record.write(&mut bytes[..self.picture_at]).ok_or("a record larger than its frame")?;
             let r = detect_call(
                 ipc::Message::new(prism_abi::detect::DECODE)
                     .word(self.session)
-                    .word(unit.len() as u64)
+                    .word(len as u64)
                     .word(self.picture_at as u64)
                     .word(self.spec.width as u64)
                     .word(self.spec.height as u64)
                     .word(wanted as u64)
                     .cap(self.frame),
             )
-            .inspect_err(|_| self.refused += 1)?;
+            .inspect_err(|_| {
+                // What follows cannot refer to this picture: wait for the next key picture.
+                self.stream.failed();
+                self.refused += 1;
+            })?;
             r.word(0) != 0 && wanted && (r.word(4), r.word(5)) == (self.spec.width as u64, self.spec.height as u64)
+        } else {
+            bytes[self.picture_at..self.picture_at + picture_len].fill(self.count as u8);
+            wanted
         };
         if written {
             detect_call(
