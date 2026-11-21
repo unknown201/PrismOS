@@ -222,7 +222,11 @@ fn main(_arg: u64) {
                 let n = msg.bytes_at(0, &mut scratch);
                 let badge = msg.badge();
                 let mut sh = SHARED.lock();
-                let i = sh.sessions.iter().position(|s| s.id == badge && !s.done).or_else(|| sh.sessions.iter().rposition(|s| !s.done));
+                // The session the badge names. Only the machine's own writes (badge 0: procd,
+                // or a keyed node's procd through the fabric) may land in the latest one; a
+                // program's write naming no live session is dropped, never put into someone
+                // else's terminal.
+                let i = sh.sessions.iter().position(|s| s.id == badge && !s.done).or_else(|| if badge == 0 { sh.sessions.iter().rposition(|s| !s.done) } else { None });
                 if let Some(i) = i {
                     sh.sessions[i].out.extend_from_slice(&scratch[..n]);
                 }
