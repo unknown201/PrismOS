@@ -242,7 +242,7 @@ def main():
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
             '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
-            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     # PRISM_TEST_QEMU_ARGS: extra QEMU arguments (diagnostics: `-d cpu_reset,guest_errors -D
     # out/qemu-debug.log -no-shutdown` records the CPU state when the guest resets).

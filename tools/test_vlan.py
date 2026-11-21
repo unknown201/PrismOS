@@ -109,7 +109,7 @@ def main():
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
             '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0',
-            '-device', 'virtio-net-pci,netdev=net0',
+            '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0',
             '-object', f'filter-dump,id=wire,netdev=net0,file={PCAP}',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
