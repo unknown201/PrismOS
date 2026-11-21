@@ -94,12 +94,9 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
     for path in sorted_files(&root.join("docs").join("welcome")) {
         v.push((format!("doc/{}", file_name(&path)), Src::File(path)));
     }
-    for name in ["web.crt", "web.key"] {
-        let p = out.join("cert").join(name);
-        if p.is_file() {
-            v.push((format!("etc/{name}"), Src::File(p)));
-        }
-    }
+    // No TLS certificate or key in the boot image: nothing reads them there (webd and the
+    // gate serve the store's `web-cert` and `web-key`), and the image is readable by every
+    // holder of the whole ramdisk (procd, pkgd, gpud, setup webd).
     v.push(("etc/install.toml".into(), Src::Bytes(sel.text.clone().into_bytes())));
     for path in sorted_files(&out.join("ui")) {
         v.push((format!("ui/{}", file_name(&path)), Src::File(path)));
@@ -187,6 +184,16 @@ mod tests {
         v
     }
 
+    /// No boot image carries a TLS certificate or key (audit 2026-11-21, M1): they are the
+    /// store's records, and the image is readable by every holder of the ramdisk.
+    #[test]
+    fn no_tls_key_in_any_image() {
+        for (file, tag) in [("system/full.install.toml", "full-key"), ("system/frigate-vm136.install.toml", "vm136-key"), ("system/base.install.toml", "base-key")] {
+            let have = names(file, tag);
+            assert!(!have.iter().any(|n| n.starts_with("etc/web.")), "{file}: a TLS file in the image");
+        }
+    }
+
     /// Every file VM 136 runs Frigate from today (out/initrd.tar of the GPU build plus what
     /// `probe-boot --frigate` adds; inventory of 2026-11-15), except the dev probes.
     #[test]
@@ -202,7 +209,7 @@ mod tests {
         for f in ["fw/booter_load-535.113.01.bin", "fw/booter_unload-535.113.01.bin", "fw/bootloader-535.113.01.bin", "fw/gsp-535.113.01.bin", "fw/acr_bl.bin"] {
             need.push(f.into());
         }
-        for f in ["cuda/llama.cubin", "cuda/render.cubin", "cuda/detect.cubin", "build.txt", "ui/app.wasm", "etc/web.crt", "etc/web.key", "etc/install.toml"] {
+        for f in ["cuda/llama.cubin", "cuda/render.cubin", "cuda/detect.cubin", "build.txt", "ui/app.wasm", "etc/install.toml"] {
             need.push(f.into());
         }
         for m in [
