@@ -40,7 +40,7 @@ ZDB = ("zdb -e -p /dev/loop0 -p /dev/loop1 -bcc tank > /tmp/zdb.txt 2>&1; grep -
 # One hash over the files (made by zfs-base.sh) that a scenario leaves alone.
 UNTOUCHED = "cd /tank/skydrive && find {paths} -type f | grep -v '/ours-' | sort | xargs sha256sum | sha256sum | cut -d' ' -f1"
 EVERYTHING = 'code empty link many photos hello.txt'
-OBJECTS = "[ $(zfs userspace -H -p -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive | wc -l) ]"
+OBJECTS = "[ $(zfs userspace -H -p -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive -exec stat -c %i {} + | sort -u | wc -l) ]"
 
 
 def inputs():
@@ -152,6 +152,22 @@ def scenarios():
                     "cd /tank/skydrive && [ \"$(stat -c '%h %s' photos)\" = '3 3' ] && [ \"$(stat -c '%h %s' photos/year-in-photos)\" = '3 5' ] && [ \"$(stat -c '%h %s' photos/year-in-photos/deep)\" = '2 2' ] && [ $(ls many | wc -l) -eq 3001 ]",
                     # The parent each moved object records is what `..` and path lookups from it use.
                     "cd /tank/skydrive/photos/year-in-photos/deep && [ \"$(cd .. && pwd)\" = /tank/skydrive/photos/year-in-photos ] && find /tank/skydrive -inum $(stat -c %i /tank/skydrive/many/moved-small.bin) | grep -q moved-small"]),
+        'attributes': dict(
+            what='symbolic links, hard links, chmod and chown (space moves to the new owner)',
+            untouched='empty link many photos',
+            ops=[f"symlink skydrive / ours-link photos/2024/random.bin then symlink skydrive /photos ours-dangling ../no/such/place then ln skydrive /hello.txt /photos ours-hello-again "
+                 f"then ln skydrive /hello.txt /many ours-hello-third then chmod skydrive /hello.txt 600 then chmod skydrive /code 750 then chown skydrive /code/text.log 1234 5678 "
+                 f"then commit then put skydrive / ours-owned.bin {i('mid.bin')} then chown skydrive /ours-owned.bin 4321 4321 then chmod skydrive /ours-owned.bin 444 then rm skydrive / hello.txt "
+                 f"then ln skydrive /link /code ours-link-to-link then chmod skydrive /photos/2024 755"],
+            checks=["cd /tank/skydrive && [ \"$(readlink ours-link)\" = photos/2024/random.bin ] && [ $(stat -L -c %s ours-link) -eq 3072000 ] && [ \"$(readlink photos/ours-dangling)\" = ../no/such/place ] && [ \"$(stat -c '%a %s' ours-link)\" = '777 22' ]",
+                    "cd /tank/skydrive && [ ! -e hello.txt ] && [ \"$(cat photos/ours-hello-again)\" = 'hello from openzfs' ] && [ \"$(stat -c '%h %a %i' photos/ours-hello-again)\" = \"$(stat -c '%h %a %i' many/ours-hello-third)\" ] && [ $(stat -c %h many/ours-hello-third) -eq 2 ] && [ $(stat -c %a many/ours-hello-third) -eq 600 ]",
+                    "cd /tank/skydrive && [ \"$(stat -c '%a %u %g' code)\" = '750 1000 1000' ] && [ \"$(stat -c '%a %u %g' code/text.log)\" = '644 1234 5678' ] && [ \"$(stat -c '%a %u %g' ours-owned.bin)\" = '444 4321 4321' ]",
+                    "cd /tank/skydrive && [ \"$(readlink code/ours-link-to-link)\" = hello.txt ] && [ $(stat -c %h link) -eq 2 ]",
+                    # Access as OpenZFS enforces it from what we wrote (mode and access list): another user may read 444, not 600.
+                    "cd /tank/skydrive && su -s /bin/sh nobody -c 'cat ours-owned.bin > /dev/null' && ! su -s /bin/sh nobody -c 'cat many/ours-hello-third' 2>/dev/null && ! su -s /bin/sh nobody -c 'ls code' 2>/dev/null",
+                    # The space of what changed hands is charged to the new owners, to the byte.
+                    "[ \"$(zfs userspace -H -p -o name,objused tank/skydrive | sort | tr '\\n\\t' '  ')\" = '1000 1 1234 1 4321 1 root 3011 ' ]",
+                    "zfs groupspace -H -p -o name,used,objused tank/skydrive | grep -q '^5678' && zfs userspace -H -p -o name,used tank/skydrive | grep -q '^4321'"]),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],

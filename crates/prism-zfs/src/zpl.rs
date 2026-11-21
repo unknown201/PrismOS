@@ -29,11 +29,23 @@ const FLAG_AV_MODIFIED: u64 = 0x400_0000_0000;
 const FLAG_PROJID: u64 = 0x8000_0000_0000;
 const S_IFREG: u64 = 0o100000;
 const S_IFDIR: u64 = 0o040000;
+const S_IFLNK: u64 = 0o120000;
 /// The largest record this writer makes (the pool's default `recordsize`).
 const RECORD_MAX: usize = 1 << 17;
 
 /// A point in time: seconds since 1970 and nanoseconds.
 pub type Time = (u64, u64);
+
+/// What `Writer::set_attributes` changes; None leaves a thing as it is.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Change {
+    /// Permission bits (the file's kind stays).
+    pub mode: Option<u32>,
+    pub uid: Option<u64>,
+    pub gid: Option<u64>,
+    pub atime: Option<Time>,
+    pub mtime: Option<Time>,
+}
 
 /// A file system dataset open for writing.
 pub(crate) struct OpenFs {
@@ -262,7 +274,7 @@ impl OpenFs {
     }
 
     /// A new file or folder object with its attributes; returns its number.
-    fn make(&mut self, disks: &mut dyn Disks, txg: u64, parent: u64, dir: bool, mode: u64, uid: u64, gid: u64, now: Time) -> Result<u64> {
+    fn make(&mut self, disks: &mut dyn Disks, txg: u64, parent: u64, dir: bool, mode: u64, uid: u64, gid: u64, now: Time, symlink: Option<&[u8]>) -> Result<u64> {
         let parent_bonus = self.object(disks, parent)?.dnode.bonus.clone();
         if self.ids(&parent_bonus)?[2] != 0 {
             return Err(refuse("the folder belongs to a project (project inheritance is not built)"));
@@ -271,7 +283,9 @@ impl OpenFs {
         let acl = trivial_acl(mode, dir)?;
         let word = |v: u64| v.to_le_bytes().to_vec();
         let time: Vec<u8> = [now.0.to_le_bytes(), now.1.to_le_bytes()].concat();
-        let with_project = self.info.layouts.iter().any(|l| l.1.iter().any(|a| Some(a.0) == self.attr("ZPL_PROJID").ok()) && l.1.iter().all(|a| Some(a.0) != self.attr("ZPL_SYMLINK").ok()));
+        // Files and folders carry a project where the dataset counts by project;
+        // symbolic links never do.
+        let with_project = symlink.is_none() && self.info.layouts.iter().any(|l| l.1.iter().any(|a| Some(a.0) == self.attr("ZPL_PROJID").ok()) && l.1.iter().all(|a| Some(a.0) != self.attr("ZPL_SYMLINK").ok()));
         let mut flags = FLAG_ACL_TRIVIAL | FLAG_ARCHIVE | FLAG_AV_MODIFIED;
         if dir {
             flags |= FLAG_ACL_AUTO_INHERIT;
@@ -283,8 +297,8 @@ impl OpenFs {
             flags |= FLAG_PROJID;
         }
         let mut values = vec![
-            ("ZPL_MODE", word(mode | if dir { S_IFDIR } else { S_IFREG })),
-            ("ZPL_SIZE", word(if dir { 2 } else { 0 })),
+            ("ZPL_MODE", word(mode | if dir { S_IFDIR } else if symlink.is_some() { S_IFLNK } else { S_IFREG })),
+            ("ZPL_SIZE", word(if dir { 2 } else { symlink.map_or(0, |t| t.len() as u64) })),
             ("ZPL_GEN", word(txg)),
             ("ZPL_UID", word(uid)),
             ("ZPL_GID", word(gid)),
@@ -301,7 +315,14 @@ impl OpenFs {
         if with_project {
             values.push(("ZPL_PROJID", word(0)));
         }
+        if let Some(target) = symlink {
+            // The target is an attribute like the others, in the bonus area.
+            values.push(("ZPL_SYMLINK", target.to_vec()));
+        }
         let bonus = self.build(&values)?;
+        if bonus.len() > 320 {
+            return Err(Error::Unsupported("a link target too long for the bonus area (spill blocks are not built)".into()));
+        }
         let mut dnode = Dnode::new(if dir { dmu::OT_DIRECTORY } else { dmu::OT_PLAIN_FILE }, 512, dmu::OT_SA, bonus, 1)?;
         dnode.set_flags(dnode.flags() | DNODE_ACCOUNTED);
         let id = self.set.create(disks, dnode)?;
@@ -330,14 +351,15 @@ impl OpenFs {
             }
             let dnode = self.set.object(&mut *ctx.disks, id)?.dnode.clone();
             let now = (dnode.used, self.ids(&dnode.bonus)?);
+            // An object counts, with its blocks and the 512 bytes of its dnode, for
+            // whoever owns it now; and no longer for whoever owned it before.
             for which in 0..3 {
                 if let Some((used, ids)) = was {
-                    *changes[which].entry(format!("{:x}", ids[which])).or_default() -= used as i64;
-                } else {
-                    *changes[which].entry(format!("obj-{:x}", now.1[which])).or_default() += 1;
-                    *changes[which].entry(format!("{:x}", now.1[which])).or_default() += DNODE_CHARGE as i64;
+                    *changes[which].entry(format!("{:x}", ids[which])).or_default() -= (used + DNODE_CHARGE) as i64;
+                    *changes[which].entry(format!("obj-{:x}", ids[which])).or_default() -= 1;
                 }
-                *changes[which].entry(format!("{:x}", now.1[which])).or_default() += now.0 as i64;
+                *changes[which].entry(format!("{:x}", now.1[which])).or_default() += (now.0 + DNODE_CHARGE) as i64;
+                *changes[which].entry(format!("obj-{:x}", now.1[which])).or_default() += 1;
             }
         }
         for (which, changes) in changes.iter().enumerate() {
@@ -345,20 +367,17 @@ impl OpenFs {
                 continue;
             }
             let table = self.set.special(which).ok_or(refuse("it lacks an accounting object"))?;
-            let size = table.dnode.block_size;
-            let mut block = table.read(&mut *ctx.disks, 0, size)?;
-            if !zap::is_micro(&block) {
-                return Err(Error::Unsupported("accounting for very many users (a fat ZAP)".into()));
-            }
             for (name, change) in changes.iter().filter(|c| *c.1 != 0) {
-                let value = zap::micro_get(&block, name).unwrap_or(0).checked_add_signed(*change).ok_or(Error::Corrupt("accounting below zero"))?;
-                if value == 0 {
-                    zap::micro_remove(&mut block, name);
-                } else if !zap::micro_set(&mut block, name, value) && !zap::micro_add(&mut block, name, value)? {
-                    return Err(Error::Unsupported("accounting for more users than the table's block holds".into()));
+                let old = zap_get(table, &mut *ctx.disks, name)?;
+                let value = old.unwrap_or(0).checked_add_signed(*change).ok_or(Error::Corrupt("accounting below zero"))?;
+                // The table keeps no entry for nothing.
+                if old.is_some() {
+                    zap_remove(table, &mut *ctx.disks, name)?;
+                }
+                if value != 0 {
+                    zap_add(table, &mut *ctx.disks, name, value)?;
                 }
             }
-            table.write(&mut *ctx.disks, 0, &block)?;
         }
         self.set.sync(ctx)
     }
@@ -399,13 +418,8 @@ pub fn dataset_obstacles(pool: &crate::pool::Pool, disks: &mut dyn Disks, path: 
         out.push("a file system older than system attributes".into());
     }
     for which in 0..3 {
-        match info.accounting(which)? {
-            None => out.push("it lacks an accounting object".into()),
-            Some(table) => {
-                if !zap::is_micro(&table.block(disks, 0)?) {
-                    out.push("accounting for very many users (a fat ZAP)".into());
-                }
-            }
+        if info.accounting(which)?.is_none() {
+            out.push("it lacks an accounting object".into());
         }
     }
     out.dedup();
@@ -458,9 +472,88 @@ impl Writer {
         if fs.entry(&mut *disks, parent, name)?.is_some() {
             return Err(Error::Io(format!("{name:?} exists already")));
         }
-        let id = fs.make(&mut *disks, txg, parent, false, mode as u64, uid, gid, now)?;
+        let id = fs.make(&mut *disks, txg, parent, false, mode as u64, uid, gid, now, None)?;
         fs.link(&mut *disks, parent, name, 8 << 60 | id, now)?;
         Ok(id)
+    }
+
+    /// Create the symbolic link `name` in folder `parent`, pointing at `target`.
+    pub fn symlink(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, target: &str, uid: u64, gid: u64, now: Time) -> Result<u64> {
+        let txg = self.txg;
+        let fs = self.fs(fs)?;
+        if target.is_empty() || target.contains('\0') {
+            return Err(Error::Io("not a link target".into()));
+        }
+        if fs.entry(&mut *disks, parent, name)?.is_some() {
+            return Err(Error::Io(format!("{name:?} exists already")));
+        }
+        let id = fs.make(&mut *disks, txg, parent, false, 0o777, uid, gid, now, Some(target.as_bytes()))?;
+        fs.link(&mut *disks, parent, name, 10 << 60 | id, now)?;
+        Ok(id)
+    }
+
+    /// Give file `object` one more name: `name` in folder `parent` (a hard link).
+    pub fn hard_link(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, parent: u64, name: &str, now: Time) -> Result<()> {
+        let fs = self.fs(fs)?;
+        let mut bonus = fs.object(&mut *disks, object)?.dnode.bonus.clone();
+        let kind = match fs.get(&bonus, "ZPL_MODE")? & 0o170000 {
+            S_IFREG => 8u64,
+            S_IFLNK => 10,
+            S_IFDIR => return Err(Error::Io("a folder has one name only".into())),
+            _ => return Err(Error::Unsupported("linking this kind of file".into())),
+        };
+        fs.link(&mut *disks, parent, name, kind << 60 | object, now)?;
+        let links = fs.get(&bonus, "ZPL_LINKS")?;
+        fs.set_words(&mut bonus, "ZPL_LINKS", &[links + 1])?;
+        fs.set_words(&mut bonus, "ZPL_PARENT", &[parent])?;
+        fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        fs.set.object(&mut *disks, object)?.dnode.bonus = bonus;
+        Ok(())
+    }
+
+    /// Change `object`'s permission bits, owner, group or times. Only files and folders
+    /// whose access list is the plain one that follows from the mode are changed here.
+    pub fn set_attributes(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, change: Change, now: Time) -> Result<()> {
+        let fs = self.fs(fs)?;
+        let dnode = &fs.object(&mut *disks, object)?.dnode;
+        if dnode.has_spill() {
+            return Err(Error::Unsupported("changing a file with attributes in a spill block".into()));
+        }
+        let mut bonus = dnode.bonus.clone();
+        if let Some(mode) = change.mode {
+            let (old, flags) = (fs.get(&bonus, "ZPL_MODE")?, fs.get(&bonus, "ZPL_FLAGS")?);
+            let aces = fs.range(&bonus, "ZPL_DACL_ACES")?.ok_or(Error::Unsupported("a file without an access list in its attributes".into()))?;
+            // (An access list set by hand, or POSIX ACLs kept as extended attributes,
+            // would have to follow the mode: not built.)
+            if flags & FLAG_ACL_TRIVIAL == 0 || fs.get(&bonus, "ZPL_DACL_COUNT")? != 3 || aces.len() != 24 {
+                return Err(Error::Unsupported("changing the mode of a file with an access list of its own".into()));
+            }
+            if fs.range(&bonus, "ZPL_XATTR")?.is_some_and(|r| le64(&bonus[r], 0) != 0) || fs.range(&bonus, "ZPL_DXATTR")?.is_some() {
+                return Err(Error::Unsupported("changing the mode of a file with extended attributes (it may carry a POSIX ACL)".into()));
+            }
+            let mode = mode as u64 & 0o7777;
+            bonus[aces].copy_from_slice(&trivial_acl(mode, old & 0o170000 == S_IFDIR)?);
+            fs.set_words(&mut bonus, "ZPL_MODE", &[old & 0o170000 | mode])?;
+            let flags = if mode & 0o111 == 0o111 { flags | FLAG_NO_EXECS_DENIED } else { flags & !FLAG_NO_EXECS_DENIED };
+            fs.set_words(&mut bonus, "ZPL_FLAGS", &[flags])?;
+        }
+        for (name, id) in [("ZPL_UID", change.uid), ("ZPL_GID", change.gid)] {
+            if let Some(id) = id {
+                // Ids above 32 bits are another domain's (kept in a table we do not write).
+                if id > u32::MAX as u64 {
+                    return Err(Error::Unsupported("an owner from another identity domain".into()));
+                }
+                fs.set_words(&mut bonus, name, &[id])?;
+            }
+        }
+        for (name, time) in [("ZPL_ATIME", change.atime), ("ZPL_MTIME", change.mtime)] {
+            if let Some(time) = time {
+                fs.set_words(&mut bonus, name, &[time.0, time.1])?;
+            }
+        }
+        fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        fs.set.object(&mut *disks, object)?.dnode.bonus = bonus;
+        Ok(())
     }
 
     /// Write `data` at byte `offset` of file `object`, growing it as needed.
@@ -503,7 +596,7 @@ impl Writer {
         if fs.entry(&mut *disks, parent, name)?.is_some() {
             return Err(Error::Io(format!("{name:?} exists already")));
         }
-        let id = fs.make(&mut *disks, txg, parent, true, mode as u64, uid, gid, now)?;
+        let id = fs.make(&mut *disks, txg, parent, true, mode as u64, uid, gid, now, None)?;
         // An empty folder is a micro ZAP of one 512-byte block: its kind, a salt for the
         // name hash (any number; OpenZFS takes an odd one), no entries.
         let mut block = vec![0u8; 512];

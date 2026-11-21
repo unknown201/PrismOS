@@ -12,6 +12,10 @@
 //!   rm <dataset> <folder> <name>            remove a file
 //!   rmdir <dataset> <folder> <name>         remove an empty folder
 //!   mv <dataset> <folder> <name> <folder> <name>   rename or move
+//!   ln <dataset> <file path> <folder> <name>       a hard link
+//!   symlink <dataset> <folder> <name> <target>
+//!   chmod <dataset> <path> <octal mode>
+//!   chown <dataset> <path> <uid> <gid>
 //!   many <dataset> <folder> <prefix> <n>    n small files named <prefix>0, <prefix>1, ...
 //!   commit                                  end the transaction group here
 use std::fs::{File, OpenOptions};
@@ -101,6 +105,28 @@ fn main() {
                     "rm" => writer.remove_file(&mut disks, fs, folder, arg(3), when).expect("rm"),
                     _ => writer.rmdir(&mut disks, fs, folder, arg(3), when).expect("rmdir"),
                 }
+            }
+            // `ln <dataset> <file path> <folder> <name>`, `symlink <dataset> <folder> <name> <target>`,
+            // `chmod <dataset> <path> <octal mode>`, `chown <dataset> <path> <uid> <gid>`.
+            "ln" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let file = writer.lookup(&mut disks, fs, arg(2)).expect("the file");
+                let folder = writer.lookup(&mut disks, fs, arg(3)).expect("the folder");
+                writer.hard_link(&mut disks, fs, file, folder, arg(4), when).expect("ln");
+            }
+            "symlink" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let folder = writer.lookup(&mut disks, fs, arg(2)).expect("the folder");
+                writer.symlink(&mut disks, fs, folder, arg(3), arg(4), 0, 0, when).expect("symlink");
+            }
+            "chmod" | "chown" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let object = writer.lookup(&mut disks, fs, arg(2)).expect("the path");
+                let change = match arg(0) {
+                    "chmod" => prism_zfs::zpl::Change { mode: Some(u32::from_str_radix(arg(3), 8).expect("an octal mode")), ..Default::default() },
+                    _ => prism_zfs::zpl::Change { uid: Some(arg(3).parse().expect("a uid")), gid: Some(arg(4).parse().expect("a gid")), ..Default::default() },
+                };
+                writer.set_attributes(&mut disks, fs, object, change, when).expect("change");
             }
             "mv" => {
                 let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
