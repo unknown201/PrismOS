@@ -93,6 +93,36 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--kernel-budget") {
+        say(&match kernel_budget_test() {
+            Ok(s) => alloc::format!("\r\nkernel-budget: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nkernel-budget: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--spawn") {
+        let r = thread::process_create(prism_abi::ProcFlags::empty());
+        say(&alloc::format!("\r\nspawn: {}\r\n", match r {
+            Ok(_) => String::from("a process was created"),
+            Err(e) => alloc::format!("refused ({e:?})"),
+        }));
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--exhaust") {
+        // Notifications until the budget refuses one: the program fails alone.
+        let mut n = 0u64;
+        let why = loop {
+            match ipc::notification_create() {
+                Ok(_) => n += 1,
+                Err(e) => break alloc::format!("{e:?}"),
+            }
+            if n >= 10_000_000 {
+                break String::from("no limit reached");
+            }
+        };
+        say(&alloc::format!("\r\nexhaust: {n} notifications, then {why}\r\n"));
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--timers") {
         say(&match timers_test() {
             Ok(s) => alloc::format!("\r\ntimers: OK {s}\r\n"),
@@ -293,6 +323,91 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--kernel-budget` (tools/test_linux_loader.py --python): what a process makes the kernel
+// keep is charged to the budget its creator names (D4), class by class: the process
+// (record and L4), its threads' kernel stacks, its page tables, its capability table as it
+// grows; then a budget too small for a thread refuses it with OutOfMemory. Each class's
+// charge must show in the budget and come back when the process goes.
+fn kernel_budget_test() -> Result<String, String> {
+    let e = |what: &str, err: prism_abi::Error| alloc::format!("{what}: {err:?}");
+    let pool = mem::pool_split(slots::MEMORY_POOL, 4096).map_err(|x| e("pool split", x))?;
+    let left = || mem::pool_remaining_in(pool).map_err(|x| e("pool", x));
+    let base = left()?;
+    let mut out = String::new();
+    // Processes.
+    let mut kids = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        kids.push(thread::process_create_charged(prism_abi::ProcFlags::empty(), 0, pool).map_err(|x| e("process", x))?);
+    }
+    let procs = base - left()?;
+    if procs < 4 * 2 {
+        return Err(alloc::format!("4 processes cost the budget {procs} frames (want at least 8)"));
+    }
+    out.push_str(&alloc::format!("4 processes {procs} frames; "));
+    // A thread's kernel stack.
+    let child = kids[0];
+    let before = left()?;
+    let ipc = mem::alloc_frames(1).map_err(|x| e("ipc frame", x))?;
+    let t = thread::create(child, 0x40_0000, 0, 0, ipc).map_err(|x| e("thread", x))?;
+    let stack = before - left()?;
+    if stack < 8 {
+        return Err(alloc::format!("a thread cost the budget {stack} frames (want its 8-frame stack)"));
+    }
+    out.push_str(&alloc::format!("a thread {stack}; "));
+    let _ = cap::delete(t);
+    // Page tables: one page mapped 1 GiB apart, 32 times, each in tables of its own.
+    let frame = mem::alloc_frames(1).map_err(|x| e("frame", x))?;
+    let before = left()?;
+    for i in 0..32u64 {
+        mem::map_into(kids[1], frame, 0x10_0000_0000 + i * (1 << 30), Rights::READ, 0, 1).map_err(|x| e("map", x))?;
+    }
+    let tables = before - left()?;
+    if tables < 32 {
+        return Err(alloc::format!("32 sparse mappings cost the budget {tables} table frames (want at least 32)"));
+    }
+    out.push_str(&alloc::format!("32 sparse mappings {tables}; "));
+    // A capability table growing: copies into slots up to 3000.
+    let before = left()?;
+    for slot in (100..3000u64).step_by(100) {
+        cap::copy(kids[2], frame, slot as prism_abi::CapSlot, Rights::READ).map_err(|x| e("copy", x))?;
+    }
+    let caps = before - left()?;
+    if caps == 0 {
+        return Err(String::from("a capability table grown to 3000 slots cost the budget nothing"));
+    }
+    out.push_str(&alloc::format!("a table grown to 3000 slots {caps}; "));
+    // Everything back when the processes go.
+    for k in kids {
+        let _ = thread::process_destroy(k);
+        let _ = cap::delete(k);
+    }
+    let _ = cap::delete(frame);
+    let _ = cap::delete(ipc);
+    let back = left()?;
+    if back != base {
+        return Err(alloc::format!("budget {back} of {base} after the processes went"));
+    }
+    // A budget with room for a process but not a thread's stack.
+    let tiny = mem::pool_split(slots::MEMORY_POOL, 6).map_err(|x| e("tiny split", x))?;
+    let p = thread::process_create_charged(prism_abi::ProcFlags::empty(), 0, tiny).map_err(|x| e("tiny process", x))?;
+    let ipc = mem::alloc_frames(1).map_err(|x| e("ipc frame", x))?;
+    let refused = match thread::create(p, 0x40_0000, 0, 0, ipc) {
+        Err(prism_abi::Error::OutOfMemory) => true,
+        Ok(t) => {
+            let _ = cap::delete(t);
+            false
+        }
+        Err(x) => return Err(e("tiny thread", x)),
+    };
+    let _ = thread::process_destroy(p);
+    let _ = cap::delete(p);
+    if !refused {
+        return Err(String::from("a thread was made beyond its process's budget"));
+    }
+    out.push_str("all back when they went; a thread beyond the budget: OutOfMemory");
+    Ok(out)
+}
 
 // `--timers` (tools/test_linux_loader.py --python): one pending kernel timer per
 // (notification, bits), at most 16 per notification. A 5 s timer and then a 50 ms one

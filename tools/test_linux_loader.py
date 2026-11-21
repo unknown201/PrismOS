@@ -346,6 +346,15 @@ def main():
                 ('run hello --foreign-regs', b'foreign-regs: OK'),
                 # One pending kernel timer per notification (earliest deadline, bits merged).
                 ('run hello --timers', b'timers: OK'),
+                # Kernel memory a process causes is its budget's (D4): each class charged and
+                # given back; a workload creates no process (no SPAWN); a workload at its
+                # budget fails alone and the node carries on.
+                ('run hello --kernel-budget', b'kernel-budget: OK'),
+                ('run spawn-thief', b'spawn: refused (NoRights)'),
+                ('stop spawn-thief', b'prism> '),
+                ('run exhaust-thief', b'then OutOfMemory'),
+                ('stop exhaust-thief', b'prism> '),
+                ('run hello after-exhaust', b'hello v2'),
                 # Syscall buffers read while another thread unmaps them, and page counts
                 # whose byte size wraps: errors, never a kernel fault (K2, K4).
                 ('run hello --usercopy-race', b'usercopy-race: OK'),
