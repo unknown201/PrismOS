@@ -363,6 +363,8 @@ def main():
                 ('run hello --diag', b'diag: OK diagnostics allowed'),
                 ('run diag-thief', b'diag: OK diagnostics refused'),
                 ('stop diag-thief', b'prism> '),
+                # Two services given in one slot (pkgd and share at ARG4): refused.
+                ('run slot-clash', b'in the same slot'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 # `trace = true` from a workload's manifest: not traced (the console's).
                 ('run trace-thief', b'not traced'),
