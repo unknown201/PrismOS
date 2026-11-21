@@ -68,7 +68,20 @@ const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
-const CLOSED: [&str; 7] = ["service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
+const CLOSED: [&str; 12] = [
+    "service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login",
+    // The machine's own interfaces: running and stopping programs, installing packages,
+    // reaching every node's services, asking about people and sessions, a second (internal)
+    // address. A program that needs one says so and an admin allows it (audit 2026-11-21,
+    // N13); the base package's gate has them built in (BUILT_IN).
+    "service:procd", "service:pkgd", "service:fabric", "service:auth", "service:net-internal",
+];
+
+/// What the base package's own services may use without a rule: the gate fronts every
+/// application (it starts nothing, but asks procd where workloads are, authd about
+/// sessions, the fabric for other nodes' gates, and holds the internal network). Bound to
+/// the service's name, as casd's `web-key` exception is (review N6, deferred by Josh).
+const BUILT_IN: [(&str, &str); 4] = [("gate", "service:procd"), ("gate", "service:auth"), ("gate", "service:fabric"), ("gate", "service:net-internal")];
 
 /// Whether `what` needs a rule: the CLOSED services, and every network an admin defined (a
 /// VLAN is a security boundary); the LAN and the internal network are open like today.
@@ -701,6 +714,9 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
         return if admin { Ok(name) } else { Err(alloc::format!("{name} is not an admin")) };
     }
     if admin {
+        return Ok(name);
+    }
+    if verb == "use" && BUILT_IN.contains(&(name.as_str(), what)) && auth::session_of(badge) == 0 {
         return Ok(name);
     }
     let mut st = lock_state();

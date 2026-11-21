@@ -17,7 +17,9 @@ import time
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL, QMP, HTTPS, HTTP = 14555, 14556, 18443, 18080
+# PRISM_TEST_PORTS=n moves every port by n (two checkouts at once), as the other tests.
+PORTS = int(os.environ.get("PRISM_TEST_PORTS", "0"))
+SERIAL, QMP, HTTPS, HTTP = 14555 + PORTS, 14556 + PORTS, 18443 + PORTS, 18080 + PORTS
 
 def connect(port):
     deadline = time.monotonic() + 60
@@ -72,6 +74,9 @@ def main():
             return data
         command('cluster name gateway.test')
         command('cluster local', 4)
+        # The fabric is closed by default (audit 2026-11-21, N13): the backends say so.
+        command('policy allow use service:fabric to svc:gate-one', 3)
+        command('policy allow use service:fabric to svc:gate-two', 3)
         command('run gate-one', 3)
         command('run gate-two', 3)
         assert 'added' in command('route add one --to workload:gate-one:8080 --auth public --expose internet')
