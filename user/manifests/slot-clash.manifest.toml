@@ -1,0 +1,10 @@
+# Test (tools/test_linux_loader.py --python): a native component listing two services
+# that are given in the same slot (pkgd and share, both at ARG4) is refused.
+[program]
+name = "slot-clash"
+
+[[component]]
+name = "slot-clash"
+binary = "hello"
+services = ["pkgd", "share"]
+movable = false

@@ -359,6 +359,8 @@ def main():
                 # Only a login service runs a program as someone it names: a program
                 # started at the console asking for the system gets the console.
                 ('run run-as-thief', b'run-as: OK'),
+                # Two services given in one slot (pkgd and share at ARG4): refused.
+                ('run slot-clash', b'in the same slot'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
