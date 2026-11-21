@@ -23,6 +23,7 @@ seconds. Nothing here can reach a real disk: the writer opens regular files only
 """
 import argparse
 import hashlib
+import os
 import json
 import random
 import shutil
@@ -136,6 +137,9 @@ def scenarios():
                     "[ $(ls /tank/skydrive/photos/2024 | wc -l) -eq 10 ] && [ $(stat -c %s /tank/skydrive/d) -eq 3001 ]",
                     # Every name resolves (a folder's hash table and its listing agree).
                     "cd /tank/skydrive/many && ls | xargs stat -c %i > /dev/null && cd ../d && ls | xargs stat -c %i > /dev/null"]),
+        'soak': dict(
+            what='the pool left by 3000 random operations of the host soak test',
+            rounds=3000, ops=[], checks=[]),
         'reuse': dict(
             what='space freed by us is used again two transaction groups later, across runs',
             ops=[f"put skydrive / ours-1 {i('big.bin')} then commit then rm skydrive / ours-1 then commit then put skydrive / ours-2 {i('big.bin')} then commit "
@@ -146,10 +150,33 @@ def scenarios():
     }
 
 
+def soak(rounds):
+    """The host soak test's final pool (thousands of random operations, each commit
+    checked by our own checker) written out as soak0.img and soak1.img, with the hashes
+    its files must have on a third small image that the VM reads as a disk."""
+    env = dict(os.environ, PRISM_ZFS_SOAK=str(rounds), PRISM_ZFS_SOAK_OUT=str(VM))
+    done = subprocess.run(['cargo', 'test', '-q', '-p', 'prism-zfs', '--test', 'images', 'random_operations'], cwd=ROOT, env=env, capture_output=True, text=True)
+    if done.returncode != 0:
+        print(done.stdout[-3000:], done.stderr[-2000:])
+        return None
+    listing = (VM / 'soak.sha256').read_bytes()
+    (VM / 'soak-list.img').write_bytes(listing + bytes((-len(listing)) % 512 + 1024 * 1024))
+    return listing.count(b'\n')
+
+
 def run(name, scenario, keep):
     work = [VM / f'{name}0.img', VM / f'{name}1.img']
-    for n, image in enumerate(work):
-        shutil.copyfile(VM / f'base{n}.img', image)
+    extra = []
+    if name == 'soak':
+        files = soak(scenario['rounds'])
+        if files is None:
+            return False
+        extra = [VM / 'soak-list.img']
+        scenario = dict(scenario, checks=["tr -d '\\0' < /dev/loop2 > /tmp/list && [ $(wc -l < /tmp/list) -eq %d ] && sha256sum -c -s /tmp/list" % files,
+                                          "[ $(find /tank/skydrive/soak -type f | wc -l) -eq %d ]" % files])
+    else:
+        for n, image in enumerate(work):
+            shutil.copyfile(VM / f'base{n}.img', image)
     images = ','.join(str(p) for p in work)
     for ops in scenario['ops']:
         done = subprocess.run([str(RW), images, *ops.split()], capture_output=True, text=True)
@@ -166,7 +193,7 @@ def run(name, scenario, keep):
                 "zpool scrub -w tank && zpool status tank | grep -q 'errors: No known data errors'",
                 'zpool export tank', ZDB]
     args = [sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--log', str(VM / f'{name}-console.log')]
-    for image in work:
+    for image in work + extra:
         args += ['--disk', str(image)]
     done = subprocess.run(args + ['--'] + commands, capture_output=True, text=True)
     (VM / f'{name}-judge.log').write_text(done.stdout + done.stderr)

@@ -502,11 +502,20 @@ impl Writer {
     pub fn truncate(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, size: u64, now: Time) -> Result<()> {
         let txg = self.txg;
         let fs = self.fs(fs)?;
+        let record = fs.record;
         let file = fs.object(&mut *disks, object)?;
         if file.dnode.object_type != dmu::OT_PLAIN_FILE || file.dnode.has_spill() {
             return Err(Error::Io("not a file".into()));
         }
         let mut bonus = file.dnode.bonus.clone();
+        // A file of one block that is not a full record cannot be longer than that
+        // block (OpenZFS refuses to read beyond it): growing the file grows the block.
+        if file.dnode.max_block == 0 && file.dnode.block_size < record {
+            let wanted = if size as usize > record { record } else { (size as usize).next_multiple_of(512).max(512) };
+            if wanted > file.dnode.block_size {
+                file.set_block_size(&mut *disks, wanted)?;
+            }
+        }
         let block = file.dnode.block_size as u64;
         if size < fs.get(&bonus, "ZPL_SIZE")? {
             let file = fs.set.object(&mut *disks, object)?;

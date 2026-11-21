@@ -135,6 +135,20 @@ layouts: {:?}", fs.layouts);
             let agree = entries.iter().filter(|e| prism_zfs::zap::hash(salt, e.name.as_bytes()) == e.hash).count();
             println!("salt {salt:#x}: {agree} of {} entries have the hash we compute", entries.len());
         }
+        // Walk every block and compare with the space maps: `check [data]` (with `data`,
+        // file contents are read and checksummed too).
+        "check" => {
+            let report = prism_zfs::check::check(&pool, disks, arg(3) == "data").expect("check");
+            println!("{} blocks, {} bytes on disk, {} datasets, {} objects", report.blocks, report.bytes, report.datasets, report.objects);
+            for p in &report.problems {
+                println!("PROBLEM: {p}");
+            }
+            if report.problems.is_empty() {
+                println!("sound: every block is referenced once and the space maps agree");
+            } else {
+                std::process::exit(1);
+            }
+        }
         // What a writer must know before it may write: `space [vdev metaslab]`.
         "space" => {
             for l in &pool.labels {

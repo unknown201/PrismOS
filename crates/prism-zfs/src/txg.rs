@@ -191,25 +191,28 @@ impl Object {
         Ok(())
     }
 
-    /// Mark a block and everything below it as to be freed.
-    fn doom(&mut self, disks: &mut dyn Disks, level: u8, id: u64, bp: &BlkPtr) -> Result<()> {
+    /// Mark a block and everything below it as to be freed. `bp` is None for a block
+    /// that exists only in memory (a new top level not written yet): its children may
+    /// well be on disk.
+    fn doom(&mut self, disks: &mut dyn Disks, level: u8, id: u64, bp: Option<&BlkPtr>) -> Result<()> {
         if level > 0 {
             // What is in memory is the tree's truth (an earlier cut may have emptied
             // slots whose blocks are doomed already).
-            let data = match self.blocks.remove(&(level, id)) {
-                Some(block) => block.data,
-                None => bp.read(disks)?,
+            let data = match (self.blocks.remove(&(level, id)), bp) {
+                (Some(block), _) => block.data,
+                (None, Some(bp)) => bp.read(disks)?,
+                (None, None) => Vec::new(),
             };
             let shift = self.dnode.fanout_shift();
             for (i, raw) in data.chunks_exact(blkptr::SIZE).enumerate() {
                 let child = BlkPtr::parse(raw)?;
                 if !child.is_hole() {
-                    self.doom(disks, level - 1, (id << shift) + i as u64, &child)?;
+                    self.doom(disks, level - 1, (id << shift) + i as u64, Some(&child))?;
                 }
             }
         }
         self.blocks.remove(&(level, id));
-        self.doomed.push(bp.clone());
+        self.doomed.extend(bp.cloned());
         Ok(())
     }
 
@@ -224,9 +227,11 @@ impl Object {
         let bp = self.bp(disks, level, id)?;
         if start >= keep {
             if !bp.is_hole() {
-                self.doom(disks, level, id, &bp)?;
+                self.doom(disks, level, id, Some(&bp))?;
                 let hole = BlkPtr::hole(self.dnode.size_at(level), self.dnode.object_type, level, txg);
                 self.set_bp(disks, level, id, hole)?;
+            } else if level > 0 && self.blocks.contains_key(&(level, id)) {
+                self.doom(disks, level, id, None)?;
             }
             // Whatever was cached below is gone with it.
             let shift = self.dnode.fanout_shift();
@@ -733,6 +738,13 @@ impl Writer {
     /// smallest real transaction group: for tests of the commit itself).
     pub fn touch(&mut self) {
         self.mos.touch();
+    }
+
+    /// Take `bytes` of space and reference it from nothing: a leak, for testing that a
+    /// checker finds one.
+    #[doc(hidden)]
+    pub fn leak_for_test(&mut self, disks: &mut dyn DisksMut, bytes: u64) -> Result<()> {
+        self.alloc.alloc(&self.pool, &mut *disks, bytes, &[]).map(|_| ())
     }
 
     /// Record what this transaction group allocated and freed in the space maps of the
