@@ -343,13 +343,15 @@ fn main(_arg: u64) {
         Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
     ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
-    // Legacy `share://server/share` mounts (before declared shares, `share define`): allowed
-    // unless the build says PRISM_SHARES_LEGACY=0, or the host `opt/prism/shares-legacy`
-    // (0 or 1) says otherwise. Off: procd refuses them and sharefsd too.
+    // Legacy `share://server/share` mounts (before declared shares, `share define`): off
+    // unless the host's `opt/prism/shares-legacy` is 1 or the build says
+    // PRISM_SHARES_LEGACY=1. They name no share record and need no grant or policy, and
+    // use the host's credentials for whatever server and share a manifest names. Off:
+    // procd refuses them and sharefsd too.
     let legacy = match fw_cfg_file("opt/prism/shares-legacy").as_deref().map(|t| t.trim_ascii()) {
         Some(b"0") => false,
         Some(b"1") => true,
-        _ => option_env!("PRISM_SHARES_LEGACY") != Some("0"),
+        _ => option_env!("PRISM_SHARES_LEGACY") == Some("1"),
     };
     let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
     *SHARE.lock() = share_ep;

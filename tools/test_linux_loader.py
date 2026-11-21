@@ -254,8 +254,12 @@ def main():
     # without it, the node-wide linuxd (the default until S4.4).
     if os.environ.get('PRISM_LINUX_INSTANCE'):
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Legacy share:// mounts are off unless the host turns them on: the modes that test
+    # them (their manifests mount share://server/share) do; --shares-strict says 0.
     if options.shares_strict:
         args += ['-fw_cfg', 'name=opt/prism/shares-legacy,string=0']
+    elif options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials:
+        args += ['-fw_cfg', 'name=opt/prism/shares-legacy,string=1']
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
@@ -350,6 +354,10 @@ def main():
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
+            if not (options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials or options.shares_strict):
+                # Legacy share:// mounts are off unless the host turns them on: a manifest
+                # mounting share://server/share does not start.
+                cases.append(('run share-check', b'legacy mount '))
             # Futex waits on unmapped memory (tools/build_linux_rust.py; the kernel must
             # answer EFAULT, never fault itself).
             if 'futex-fault' in names:
