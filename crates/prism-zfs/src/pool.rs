@@ -66,6 +66,8 @@ pub struct Fs {
     /// Layout number -> the attributes of the layout, in order, with their lengths
     /// (0: variable).
     pub layouts: Vec<(u64, Vec<(u16, u16)>)>,
+    /// The object holding the layouts (0: a file system without system attributes).
+    pub layouts_object: u64,
 }
 
 impl Pool {
@@ -290,7 +292,7 @@ impl Fs {
         let entries = zap::entries(disks, &master)?;
         let find = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.number());
         let root = find("ROOT").ok_or(Error::Corrupt("file system: no root folder"))?;
-        let mut fs = Fs { os, root, attrs: [None; 4], registry: Vec::new(), layouts: Vec::new() };
+        let mut fs = Fs { os, root, attrs: [None; 4], registry: Vec::new(), layouts: Vec::new(), layouts_object: 0 };
         if let Some(sa) = find("SA_ATTRS") {
             let sa = fs.os.object(disks, sa)?;
             let sa_entries = zap::entries(disks, &sa)?;
@@ -304,7 +306,8 @@ impl Fs {
             }
             fs.registry = registry.iter().map(|e| (e.name.clone(), e.number() as u16, (e.number() >> 24) as u16)).collect();
             // The layouts: number -> attribute numbers in order.
-            let layouts_dnode = fs.os.object(disks, object("LAYOUTS")?)?;
+            fs.layouts_object = object("LAYOUTS")?;
+            let layouts_dnode = fs.os.object(disks, fs.layouts_object)?;
             for e in zap::entries(disks, &layouts_dnode)? {
                 let Ok(number) = e.name.parse::<u64>() else { continue };
                 let attrs = e.values.iter().map(|a| (*a as u16, lengths.iter().find(|l| l.0 == *a as u16).map_or(0, |l| l.1))).collect();

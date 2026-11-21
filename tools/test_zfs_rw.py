@@ -168,6 +168,15 @@ def scenarios():
                     # The space of what changed hands is charged to the new owners, to the byte.
                     "[ \"$(zfs userspace -H -p -o name,objused tank/skydrive | sort | tr '\\n\\t' '  ')\" = '1000 1 1234 1 4321 1 root 3011 ' ]",
                     "zfs groupspace -H -p -o name,used,objused tank/skydrive | grep -q '^5678' && zfs userspace -H -p -o name,used tank/skydrive | grep -q '^4321'"]),
+        'layouts': dict(
+            what='the first file, folder and symbolic link of a dataset that had none (new attribute layouts)',
+            ops=[f"put backup / ours-first.bin {i('mid.bin')} then mkdir backup / ours-dir then symlink backup /ours-dir ours-link ../ours-first.bin then commit "
+                 f"then put backup /ours-dir ours-second.txt {i('small.txt')} then chown backup /ours-dir/ours-second.txt 77 88"],
+            checks=[expect('../backup/ours-first.bin', f['mid.bin']), expect('../backup/ours-dir/ours-second.txt', f['small.txt']),
+                    "cd /tank/backup && [ \"$(readlink ours-dir/ours-link)\" = ../ours-first.bin ] && cmp ours-dir/ours-link ours-first.bin && [ \"$(stat -c '%a %u %g' ours-dir/ours-second.txt)\" = '644 77 88' ]",
+                    # OpenZFS then makes its own files there, with and beside our layouts.
+                    "cd /tank/backup && echo by openzfs > theirs.txt && mkdir theirs && ln -s theirs.txt theirs-link && chmod 600 ours-first.bin && setfattr -n user.note -v hello ours-first.bin 2>/dev/null; sync; zpool sync tank; cat theirs-link | grep -q openzfs",
+                    "[ $(zfs userspace -H -p -o objused tank/backup | awk '{s+=$1} END {print s}') -eq $(find /tank/backup -exec stat -c %i {} + | sort -u | wc -l) ]"]),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],

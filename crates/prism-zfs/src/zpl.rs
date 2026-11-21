@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 
 use crate::dmu::{self, Dnode};
 use crate::pool::Fs;
-use crate::txg::{Object, Set, Sync, Usage, Writer, zap_add, zap_get, zap_remove};
+use crate::txg::{Object, Set, Sync, Usage, Writer, zap_add, zap_add_array, zap_get, zap_remove};
 use crate::{Disks, DisksMut, Error, Result, le64, zap};
 
 const SA_MAGIC: u32 = 0x2F_505A;
@@ -191,14 +191,28 @@ impl OpenFs {
         self.set.object(disks, id)
     }
 
-    /// A bonus area holding `values` (attribute name, bytes) in a layout the dataset has.
-    fn build(&self, values: &[(&str, Vec<u8>)]) -> Result<Vec<u8>> {
+    /// A bonus area holding `values` (attribute name, bytes) in a layout the dataset has;
+    /// a set of attributes it has no layout for yet gets one, in the order given.
+    fn build(&mut self, disks: &mut dyn Disks, values: &[(&str, Vec<u8>)]) -> Result<Vec<u8>> {
         let mut wanted: Vec<(u16, &Vec<u8>)> = Vec::new();
         for (name, value) in values {
             wanted.push((self.attr(name)?, value));
         }
-        let fits = |layout: &&(u64, Vec<(u16, u16)>)| layout.1.len() == wanted.len() && layout.1.iter().all(|a| wanted.iter().any(|w| w.0 == a.0));
-        let Some((number, attrs)) = self.info.layouts.iter().find(fits) else { return Err(refuse("it has no attribute layout for this kind of file yet (registering one is not built)")) };
+        let fits = |layout: &(u64, Vec<(u16, u16)>)| layout.1.len() == wanted.len() && layout.1.iter().all(|a| wanted.iter().any(|w| w.0 == a.0));
+        if !self.info.layouts.iter().any(fits) {
+            // Register it: the next number, with the attributes' numbers as its value.
+            // (0 and 1 are the fixed layouts of file systems before system attributes.)
+            let number = self.info.layouts.iter().map(|l| l.0).max().unwrap_or(1).max(1) + 1;
+            if number > 0x3FF || self.info.layouts_object == 0 {
+                return Err(refuse("it cannot take another attribute layout"));
+            }
+            let value: Vec<u8> = wanted.iter().flat_map(|w| w.0.to_be_bytes()).collect();
+            let table = self.set.object(disks, self.info.layouts_object)?;
+            zap_add_array(table, disks, &format!("{number}"), 2, &value)?;
+            let lengths: Vec<(u16, u16)> = wanted.iter().map(|w| (w.0, self.info.registry.iter().find(|r| r.1 == w.0).map_or(0, |r| r.2))).collect();
+            self.info.layouts.push((number, lengths));
+        }
+        let (number, attrs) = self.info.layouts.iter().find(|l| fits(l)).unwrap();
         let variable: Vec<&Vec<u8>> = attrs.iter().filter(|a| a.1 == 0).map(|a| wanted.iter().find(|w| w.0 == a.0).unwrap().1).collect();
         let header = (6 + variable.len() * 2).next_multiple_of(8);
         let mut out = Vec::new();
@@ -309,17 +323,18 @@ impl OpenFs {
             ("ZPL_CTIME", time.clone()),
             ("ZPL_CRTIME", time),
             ("ZPL_LINKS", word(if dir { 2 } else { 1 })),
-            ("ZPL_DACL_COUNT", word(3)),
-            ("ZPL_DACL_ACES", acl),
         ];
+        // (The order is OpenZFS's for a new file, which a new layout then records.)
         if with_project {
             values.push(("ZPL_PROJID", word(0)));
         }
+        values.push(("ZPL_DACL_COUNT", word(3)));
+        values.push(("ZPL_DACL_ACES", acl));
         if let Some(target) = symlink {
             // The target is an attribute like the others, in the bonus area.
             values.push(("ZPL_SYMLINK", target.to_vec()));
         }
-        let bonus = self.build(&values)?;
+        let bonus = self.build(disks, &values)?;
         if bonus.len() > 320 {
             return Err(Error::Unsupported("a link target too long for the bonus area (spill blocks are not built)".into()));
         }

@@ -660,6 +660,18 @@ pub(crate) fn zap_add(object: &mut Object, disks: &mut dyn Disks, name: &str, va
     fatzap::add(&mut ObjectBlocks { object, disks }, name, value)
 }
 
+/// Add `name` with a value of several integers of `width` bytes (given big-endian) to a
+/// table object. Only a fat ZAP holds such values: a micro ZAP is converted first.
+pub(crate) fn zap_add_array(object: &mut Object, disks: &mut dyn Disks, name: &str, width: u8, value: &[u8]) -> Result<()> {
+    let size = object.dnode.block_size;
+    let block = object.read(disks, 0, size)?;
+    if zap::is_micro(&block) {
+        object.set_block_size(disks, fatzap::DEFAULT_BLOCK)?;
+        fatzap::upgrade(&block, fatzap::DEFAULT_BLOCK, &mut ObjectBlocks { object: &mut *object, disks: &mut *disks })?;
+    }
+    fatzap::add_value(&mut ObjectBlocks { object, disks }, name, width, value)
+}
+
 /// Remove `name` from a table object; false if it has no such entry.
 pub(crate) fn zap_remove(object: &mut Object, disks: &mut dyn Disks, name: &str) -> Result<bool> {
     let size = object.dnode.block_size;

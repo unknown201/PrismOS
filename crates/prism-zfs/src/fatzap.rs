@@ -432,6 +432,15 @@ fn add_raw(blocks: &mut dyn Blocks, table: &mut Table, mut e: Raw, cd: Option<u3
 
 /// Add `name` = `value` (one 64-bit number). A name already there is an error.
 pub fn add(blocks: &mut dyn Blocks, name: &str, value: u64) -> Result<()> {
+    add_value(blocks, name, 8, &value.to_be_bytes())
+}
+
+/// Add `name` with a value of integers of `width` bytes each, given big-endian one after
+/// the other. A name already there is an error.
+pub fn add_value(blocks: &mut dyn Blocks, name: &str, width: u8, value: &[u8]) -> Result<()> {
+    if !matches!(width, 1 | 2 | 4 | 8) || value.is_empty() || value.len() % width as usize != 0 || value.len() / width as usize > 0xFFFF {
+        return Err(Error::Corrupt("zap: an impossible value"));
+    }
     if name.is_empty() || name.len() > 255 || name.as_bytes().contains(&0) {
         return Err(Error::Io(String::from("not a name a ZAP holds")));
     }
@@ -444,7 +453,7 @@ pub fn add(blocks: &mut dyn Blocks, name: &str, value: u64) -> Result<()> {
     }
     let mut bytes = name.as_bytes().to_vec();
     bytes.push(0);
-    add_raw(blocks, &mut table, Raw { hash: h, cd: 0, name: bytes, width: 8, value: value.to_be_bytes().to_vec() }, None)?;
+    add_raw(blocks, &mut table, Raw { hash: h, cd: 0, name: bytes, width, value: value.to_vec() }, None)?;
     blocks.put(0, &table.header)
 }
 
