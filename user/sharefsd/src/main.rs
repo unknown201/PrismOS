@@ -1230,7 +1230,8 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
 }
 
 fn main(_arg: u64) {
-    let legacy = !prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=0");
+    // Off unless init says the host turned them on.
+    let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
     let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
     let mut stats = Stats::new();

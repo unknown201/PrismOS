@@ -1609,9 +1609,9 @@ fn main(_arg: u64) {
         LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
         dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
     }
-    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=0")) {
-        shares::LEGACY.store(false, core::sync::atomic::Ordering::Relaxed);
-        dprintln!("procd: legacy share:// mounts refused (shares-legacy=0): programs use declared shares");
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=1")) {
+        shares::LEGACY.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: legacy share:// mounts allowed (shares-legacy=1, the host's opt/prism/shares-legacy)");
     }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
