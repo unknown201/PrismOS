@@ -1,0 +1,11 @@
+# Test (tools/test_linux_loader.py --python): `hello --run-as`, started at the console,
+# asks procd to run a program as the system: it runs as the console.
+[program]
+name = "run-as-thief"
+
+[[component]]
+name = "run-as-thief"
+binary = "hello"
+args = "--run-as"
+services = ["procd"]
+movable = false

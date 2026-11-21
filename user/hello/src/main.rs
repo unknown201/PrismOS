@@ -72,6 +72,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--run-as") {
+        say(&match run_as_test() {
+            Ok(s) => alloc::format!("\r\nrun-as: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nrun-as: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--foreign-regs") {
         say(&match foreign_regs_test() {
             Ok(s) => alloc::format!("\r\nforeign-regs: OK {s}\r\n"),
@@ -367,6 +374,41 @@ fn console_steal() -> Result<String, String> {
         return Err(alloc::format!("writing through it failed ({write})"));
     }
     Ok(String::from("READ and SUBSCRIBE refused through the fabric's console, WRITE works"))
+}
+
+// `--run-as` (run run-as-thief; tools/test_linux_loader.py --python): a program started at
+// the console has a procd capability with the console's badge, and asks procd to RUN
+// another program as badge 0 (the system), as only a login service may name someone: the
+// program procd starts runs as the console, never as the system.
+fn run_as_test() -> Result<String, String> {
+    use prism_abi::procd;
+    let blob = b"hello\0run-as-victim\0\0\0\x30\0";
+    let r = ipc::Message::new(procd::RUN).bytes(blob).call(slots::ARG3).map_err(|e| alloc::format!("RUN: {e:?}"))?;
+    if r.label() != 0 {
+        let mut b = [0u8; 200];
+        let n = r.bytes_at(0, &mut b);
+        return Ok(alloc::format!("RUN as the system refused: {}", String::from_utf8_lossy(&b[..n])));
+    }
+    let pid = r.word(0);
+    let list = ipc::Message::new(procd::LIST).call(slots::ARG3).map_err(|e| alloc::format!("LIST: {e:?}"))?;
+    let n = (list.word(0) as usize).min(8);
+    let pids: alloc::vec::Vec<u64> = (0..n).map(|i| list.word(1 + i * 4)).collect();
+    let mut text = [0u8; 700];
+    let len = list.bytes_at(1 + n * 4, &mut text);
+    let mut fields = text[..len].split(|&b| b == 0);
+    for p in pids {
+        let (label, _reason, user) = (fields.next().unwrap_or(&[]), fields.next(), fields.next().unwrap_or(&[]));
+        if p == pid {
+            let user = core::str::from_utf8(user).unwrap_or("?");
+            let label = core::str::from_utf8(label).unwrap_or("?");
+            return if user == "system" {
+                Err(alloc::format!("{label} (pid {pid}) runs as the system"))
+            } else {
+                Ok(alloc::format!("{label} (pid {pid}) runs as {user}, not as the system it asked for"))
+            };
+        }
+    }
+    Err(alloc::format!("pid {pid} not in procd's list"))
 }
 
 // `--gpu-steal` (run gpu-thief; tools/test_linux_loader.py --python): with the

@@ -354,6 +354,9 @@ def main():
                 # The console's input is its own: a program reaching it through the fabric
                 # may write, not read what is typed.
                 ('run console-thief', b'console-steal: OK'),
+                # Only a login service runs a program as someone it names: a program
+                # started at the console asking for the system gets the console.
+                ('run run-as-thief', b'run-as: OK'),
                 ('run hello-linux', b'hello from a static musl binary'),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]

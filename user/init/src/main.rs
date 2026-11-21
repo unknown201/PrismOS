@@ -411,7 +411,9 @@ fn main(_arg: u64) {
     // The shell is the console: whatever it asks for (and every program typed there) is
     // asked as `console`, until someone logs in with `login`.
     let as_console = |ep: CapSlot| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("console cap");
-    let (sh_fabric, sh_procd, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(procd_ep), as_console(pkgd_ep), as_console(auth_ep));
+    let (sh_fabric, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(pkgd_ep), as_console(auth_ep));
+    // procd knows the shell by its own badge: it may run programs as whoever logs in there.
+    let sh_procd = cap::mint(0, procd_ep, 0, Rights::SEND | Rights::GRANT, auth::SHELL).expect("shell procd cap");
     start_service(&archive, "shell", "", &[
         pool.clone(),
         Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
