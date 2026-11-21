@@ -84,7 +84,8 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     if spec.spawn {
         flags |= ProcFlags::SPAWN;
     }
-    let process = thread::process_create_with_slots(flags, spec.cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
+    // Its kernel memory is its own budget's (D4), not procd's.
+    let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

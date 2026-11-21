@@ -488,7 +488,7 @@ impl Process {
             name: Mutex::new(String::from(name)),
             flags,
             space: crate::cpu::Lock::new(space),
-            caps: crate::cpu::Lock::new(CapTable::with_limit(cap_slots)),
+            caps: crate::cpu::Lock::new(CapTable::charged_to(cap_slots, pool.clone())),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),

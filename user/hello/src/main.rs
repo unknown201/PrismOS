@@ -883,6 +883,9 @@ fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
 // return to the pool when the object goes.
 
 const ANON_PAGES: u64 = 256;
+/// What an object's page tree costs its pool besides its pages (D4), for one of up to 1024
+/// pages: the top table 2 frames, a middle one 2, a leaf 1.
+const ANON_TABLES: u64 = 5;
 const ANON_ROUNDS: u64 = 4;
 static ANON_VA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ANON_DONE: AtomicU64 = AtomicU64::new(0);
@@ -966,8 +969,8 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     let st = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
     let (present, fills) = (st.present, st.fills);
     let pool_used = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
-    if present != ANON_PAGES || pool_used != ANON_PAGES {
-        return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} each)"));
+    if present != ANON_PAGES || pool_used != ANON_PAGES + ANON_TABLES {
+        return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} present, {} charged with its tree)", ANON_PAGES + ANON_TABLES));
     }
     // Pages a record still maps are not decommitted.
     if mem::anon_decommit(obj, 0, 16) != Err(prism_abi::Error::Busy) {
@@ -983,7 +986,7 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     let (pd, _) = mem::query(0, d + 9 * 4096).map_err(|x| e("query d", x))?;
     let (pa9, _) = mem::query(0, a + 9 * 4096).map_err(|x| e("query a", x))?;
     let used2 = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
-    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * ANON_PAGES {
+    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * (ANON_PAGES + ANON_TABLES) {
         return Err(format!("copy: {copied} pages, page 9 {v9} vs {d9}, frames {pd:#x} vs {pa9:#x}, {used2} charged"));
     }
     mem::unmap_from(0, d, ANON_PAGES).map_err(|x| e("unmap d", x))?;
@@ -1081,7 +1084,8 @@ fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
     }
     let (c, shared) = mem::anon_clone(p).map_err(|x| e("clone", x))?;
     let used = base - left()?;
-    if shared != FORK_PAGES || used != FORK_PAGES || st(p)?.shared != FORK_PAGES || st(c)?.shared != FORK_PAGES {
+    // The parent's pages and tree, and the clone's tree (its pages are shared).
+    if shared != FORK_PAGES || used != FORK_PAGES + 2 * ANON_TABLES || st(p)?.shared != FORK_PAGES || st(c)?.shared != FORK_PAGES {
         return Err(format!("clone: {shared} shared, {used} charged, parent {:?}", st(p)?));
     }
     mem::map_into(0, c, ca, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map child", x))?;
@@ -1119,7 +1123,7 @@ fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
     let copies = st(p)?.copies - copies0;
     let used = base - left()?;
     let (sp, sc) = (st(p)?, st(c)?);
-    if copies != FORK_PAGES || used != 2 * FORK_PAGES || sp.shared != 0 || sc.shared != 0 || sp.present != FORK_PAGES || sc.present != FORK_PAGES {
+    if copies != FORK_PAGES || used != 2 * FORK_PAGES + 2 * ANON_TABLES || sp.shared != 0 || sc.shared != 0 || sp.present != FORK_PAGES || sc.present != FORK_PAGES {
         return Err(format!("after the writes: {copies} copies, {used} charged, parent {sp:?}, child {sc:?}"));
     }
     // A second clone; three of its "threads" and the parent write page 5 at once.
@@ -1229,7 +1233,8 @@ fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
     // A syscall whose buffer lies in untouched memory beyond its object's budget: the
     // kernel fills the buffer before reading it, and says OutOfMemory (no fault in the
     // kernel).
-    let small = mem::pool_split(slots::MEMORY_POOL, 2).map_err(|x| e("pool split", x))?;
+    // Two pages and the object's page tree (D4).
+    let small = mem::pool_split(slots::MEMORY_POOL, 2 + ANON_TABLES).map_err(|x| e("pool split", x))?;
     let tight = mem::anon_create(small, 8).map_err(|x| e("create tight", x))?;
     let tva = mem::reserve_va(8);
     mem::map_into(0, tight, tva, Rights::RW, 0, 8).map_err(|x| e("map tight", x))?;

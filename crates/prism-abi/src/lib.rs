@@ -88,7 +88,9 @@ pub enum Syscall {
     PoolInfo = 24,
 
     // Processes and threads
-    /// (flags, cap slot limit; 0 = CAP_SLOTS_DEFAULT, at most CAP_SLOTS_MAX) -> Process cap
+    /// (flags, cap slot limit; 0 = CAP_SLOTS_DEFAULT, at most CAP_SLOTS_MAX, the memory pool
+    /// its kernel memory is charged to; 0 = the caller's MEMORY_POOL) -> Process cap.
+    /// Needs ProcFlags::SPAWN.
     ProcCreate = 30,
     ProcDestroy = 31,
     /// (process | 0 = self, entry, stack_top, arg, ipc_frame) -> Thread cap

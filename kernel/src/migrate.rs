@@ -370,7 +370,7 @@ pub fn import(p: &Arc<Process>, importer: &Arc<Process>, blob: &[u8], reserved: 
 
     // Bind capabilities.
     let mut caps = p.caps.lock();
-    *caps = crate::cap::CapTable::with_limit(cap_limit);
+    *caps = crate::cap::CapTable::charged_to(cap_limit, p.kernel_pool.clone());
     caps.reserve(cap_extent)?;
     for r in cap_records {
         let [slot, kind, rights, badge, aux, aux2] = r;

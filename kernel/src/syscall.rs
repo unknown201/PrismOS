@@ -592,8 +592,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 _ => return Err(Error::InvalidArgument),
             };
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());
-            // Its kernel memory is the creator's to pay (its MEMORY_POOL).
-            let pool = proc_.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(p, _)| p);
+            // Its kernel memory is paid by the pool the creator names (procd: the program's
+            // budget), else the creator's own (its MEMORY_POOL).
+            let pool = match c {
+                0 => proc_.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(p, _)| p),
+                slot => Some(proc_.caps.lock().pool(slot as u32, Rights::empty())?.0),
+            };
             let p = Process::with_cap_slots(&name, flags, cap_slots, pool).ok_or(Error::OutOfMemory)?;
             if flags.contains(ProcFlags::FOREIGN_ABI) {
                 let mut created = proc_.created.lock();
@@ -662,7 +666,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 p.parked.lock().clear();
                 p.created.lock().clear();
                 let mut caps = p.caps.lock();
-                *caps = crate::cap::CapTable::with_limit(caps.limit());
+                *caps = crate::cap::CapTable::charged_to(caps.limit(), caps.pool_charged());
                 drop(caps);
                 p.space.lock().release_tables();
             }

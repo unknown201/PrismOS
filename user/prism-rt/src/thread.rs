@@ -13,7 +13,14 @@ pub fn process_create(flags: prism_abi::ProcFlags) -> Result<CapSlot> {
 /// `process_create` for a process that may hold up to `cap_slots` capabilities (0: the
 /// default, `prism_abi::CAP_SLOTS_DEFAULT`; at most `prism_abi::CAP_SLOTS_MAX`).
 pub fn process_create_with_slots(flags: prism_abi::ProcFlags, cap_slots: u64) -> Result<CapSlot> {
-    check(syscall2(Syscall::ProcCreate, flags.bits(), cap_slots)).map(|v| v as CapSlot)
+    check(syscall3(Syscall::ProcCreate, flags.bits(), cap_slots, 0)).map(|v| v as CapSlot)
+}
+
+/// `process_create_with_slots` whose kernel memory (its record, page tables, threads'
+/// kernel stacks, endpoints and notifications, capability table) is charged to `pool`
+/// (the program's budget) rather than the caller's own.
+pub fn process_create_charged(flags: prism_abi::ProcFlags, cap_slots: u64, pool: CapSlot) -> Result<CapSlot> {
+    check(syscall3(Syscall::ProcCreate, flags.bits(), cap_slots, pool as u64)).map(|v| v as CapSlot)
 }
 
 /// Name a process (0 = self) for kernel diagnostics.

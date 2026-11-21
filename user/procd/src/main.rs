@@ -1056,7 +1056,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(|name| file_frame(name, pin, badge)).transpose()?;
     let shared = linux_shared(services);
     let (process, linuxd) = if shared {
-        let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+        let process = thread::process_create_charged(prism_abi::ProcFlags::FOREIGN_ABI, 0, pool).map_err(|e| alloc::format!("process: {e:?}"))?;
         let _ = thread::process_set_name(process, binary);
         thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
         (process, LINUXD)
