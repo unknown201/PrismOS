@@ -3,7 +3,13 @@
 //!
 //!   cargo run -p prism-zfs --example pool -- "<ssh command>" <vdev 0 device>,<vdev 1 device> <command>
 //!
-//! Commands: `datasets [path]`, `ls <dataset> <folder>`, `stat <dataset> <path>`,
+//! With PRISM_ZFS_RECORD=<folder>, every block read is also kept as
+//! `<folder>/vdev<N>/<byte offset>.bin`: what one run looked at, from which a partial image
+//! of the pool is assembled for tests that need real disks (`walk` reads several paths in
+//! one run, so under one uberblock).
+//!
+//! Commands: `walk <dataset> <path>...` (stat each; list a folder and stat its entries;
+//! read a file whole), `datasets [path]`, `ls <dataset> <folder>`, `stat <dataset> <path>`,
 //! `cat <dataset> <path> <local file>` (writes the file's contents locally).
 //! The pool may be imported and in use there: a reader sees the tree of the newest
 //! uberblock it read, whose blocks are not reused for some transaction groups.
@@ -17,6 +23,7 @@ struct Ssh {
     ssh: Vec<String>,
     devices: Vec<String>,
     cache: HashMap<(u64, u64, usize), Vec<u8>>,
+    record: Option<std::path::PathBuf>,
     reads: u64,
     bytes: u64,
 }
@@ -37,6 +44,13 @@ impl Disks for Ssh {
             return Err(Error::Io(format!("{} of {} bytes: {}", out.stdout.len(), buf.len(), String::from_utf8_lossy(&out.stderr))));
         }
         buf.copy_from_slice(&out.stdout);
+        if let Some(dir) = &self.record {
+            // One file per block, named by its place: a pool's disks are larger than a file
+            // may be on some file systems, so the image is assembled from these (qcow2).
+            let folder = dir.join(format!("vdev{vdev}"));
+            std::fs::create_dir_all(&folder).expect("create the folder");
+            std::fs::write(folder.join(format!("{offset}.bin")), &*buf).expect("record the block");
+        }
         self.cache.insert((vdev, offset, buf.len()), out.stdout);
         self.reads += 1;
         self.bytes += buf.len() as u64;
@@ -47,11 +61,38 @@ impl Disks for Ssh {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let ssh: Vec<String> = args[0].split_whitespace().map(String::from).collect();
-    let mut disks = Ssh { ssh, devices: args[1].split(',').map(String::from).collect(), cache: HashMap::new(), reads: 0, bytes: 0 };
+    let mut disks = Ssh { ssh, devices: args[1].split(',').map(String::from).collect(), cache: HashMap::new(), record: std::env::var_os("PRISM_ZFS_RECORD").map(Into::into), reads: 0, bytes: 0 };
     let pool = Pool::open(&mut disks).expect("open the pool");
     println!("pool {:?} at txg {}", pool.name, pool.txg);
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(2) {
+        "walk" => {
+            let fs = pool.filesystem(&mut disks, arg(3)).expect("the dataset");
+            for path in &args[4..] {
+                let object = fs.lookup(&mut disks, path).expect("the path");
+                let st = fs.stat(&mut disks, object).expect("stat");
+                match st.kind {
+                    prism_zfs::pool::Kind::Dir => {
+                        let entries = fs.read_dir(&mut disks, object).expect("its entries");
+                        for e in &entries {
+                            fs.stat(&mut disks, e.object).expect("stat");
+                        }
+                        println!("{path}: a folder of {} entries", entries.len());
+                    }
+                    _ => {
+                        let mut read = 0u64;
+                        while read < st.size {
+                            let piece = fs.read(&mut disks, object, read, 1 << 20).expect("read");
+                            if piece.is_empty() {
+                                break;
+                            }
+                            read += piece.len() as u64;
+                        }
+                        println!("{path}: {read} bytes");
+                    }
+                }
+            }
+        }
         "datasets" => println!("{:?}", pool.datasets(&mut disks, arg(3)).expect("datasets")),
         "ls" => {
             let fs = pool.filesystem(&mut disks, arg(3)).expect("the dataset");
