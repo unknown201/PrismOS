@@ -442,22 +442,26 @@ fn ramdisk_view_test() -> Result<String, String> {
 // `--export-import` (tools/test_linux_loader.py --python): ProcExport into this program's
 // buffer and ProcImport from it, as a move does: a process with a page of known data is
 // exported, imported into a fresh process, and that one exported again: the same blob size
-// and the same page.
+// and the same page. The import's frames are paid by the importer's pool (K3): its
+// remaining pages drop by at least the 64 the blob brings.
 fn export_import_test() -> Result<String, String> {
     const AT: u64 = 0x1000_0000;
     let src = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
-    let (frame, va) = mem::alloc_mapped(2).map_err(|e| alloc::format!("alloc: {e:?}"))?;
-    for i in 0..2 * 4096u64 {
-        // SAFETY: two pages mapped read-write at va.
+    const PAGES: u64 = 64;
+    let (frame, va) = mem::alloc_mapped(PAGES).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..PAGES * 4096 {
+        // SAFETY: PAGES pages mapped read-write at va.
         unsafe { core::ptr::write_volatile((va + i) as *mut u8, (i * 7 % 251) as u8) };
     }
-    let _ = mem::unmap_from(0, va, 2);
-    mem::map_into(src, frame, AT, Rights::RW, 0, 2).map_err(|e| alloc::format!("map: {e:?}"))?;
+    let _ = mem::unmap_from(0, va, PAGES);
+    mem::map_into(src, frame, AT, Rights::RW, 0, PAGES).map_err(|e| alloc::format!("map: {e:?}"))?;
     let size = thread::process_export_size(src).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
     let mut blob = alloc::vec![0u8; size];
     thread::process_export(src, &mut blob).map_err(|e| alloc::format!("export: {e:?}"))?;
     let dst = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let before = mem::pool_remaining().unwrap_or(0);
     thread::process_import(dst, &blob, 0).map_err(|e| alloc::format!("import: {e:?}"))?;
+    let charged = before.saturating_sub(mem::pool_remaining().unwrap_or(0));
     let again = thread::process_export_size(dst).map_err(|e| alloc::format!("export again: {e:?}"))? as usize;
     let mut blob2 = alloc::vec![0u8; again];
     thread::process_export(dst, &mut blob2).map_err(|e| alloc::format!("export again: {e:?}"))?;
@@ -469,7 +473,10 @@ fn export_import_test() -> Result<String, String> {
     if again != size || !found {
         return Err(alloc::format!("blob {size} bytes, again {again}, page found {found}"));
     }
-    Ok(alloc::format!("a {size}-byte blob out and back in, page intact"))
+    if charged < PAGES {
+        return Err(alloc::format!("the import's {PAGES} pages cost the importer's pool {charged}"));
+    }
+    Ok(alloc::format!("a {size}-byte blob out and back in, page intact, {charged} pages charged to the importer"))
 }
 
 // `--usercopy-race` (tools/test_linux_loader.py --python): the kernel reads a syscall's
