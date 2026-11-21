@@ -282,7 +282,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if b > 1 << 32 {
                 return Err(Error::InvalidArgument);
             }
-            crate::timer::set(ntf, b, c);
+            if !crate::timer::set(ntf, b, c) {
+                return Err(Error::OutOfMemory);
+            }
             ok(0)
         }
 

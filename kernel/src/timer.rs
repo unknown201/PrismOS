@@ -23,9 +23,34 @@ pub fn init() {
     TIMERS.assign_owners();
 }
 
-pub fn set(ntf: Arc<Notification>, ms: u64, bits: u64) {
-    let deadline = uptime_us() + ms.max(1) * 1000;
-    TIMERS.borrow().push(Timer { deadline, ntf, bits });
+/// Pending timers per notification on one CPU, at most (each with other bits).
+pub const PER_NOTIFICATION: usize = 16;
+
+/// One pending timer per (notification, bits) on a CPU: setting it again keeps the earlier
+/// deadline (a wake-up never comes later than asked; an early one is one any notification
+/// can have, its holders signal it too). Different bits are different timers (the shell
+/// waits for a program's exit and for its own timeout on one notification), at most
+/// `PER_NOTIFICATION` of them: a program cannot grow this list, scanned with interrupts off
+/// on every tick from the kernel heap, beyond that per notification it holds. False: too
+/// many.
+pub fn set(ntf: Arc<Notification>, ms: u64, bits: u64) -> bool {
+    let deadline = uptime_us().saturating_add(ms.max(1).saturating_mul(1000));
+    let mut t = TIMERS.borrow();
+    if let Some(x) = t.iter_mut().find(|x| Arc::ptr_eq(&x.ntf, &ntf) && x.bits == bits) {
+        x.deadline = x.deadline.min(deadline);
+        return true;
+    }
+    if t.iter().filter(|x| Arc::ptr_eq(&x.ntf, &ntf)).count() >= PER_NOTIFICATION {
+        return false;
+    }
+    t.push(Timer { deadline, ntf, bits });
+    true
+}
+
+/// Timers pending on this CPU (a test's measure).
+#[allow(dead_code)]
+pub fn pending() -> usize {
+    TIMERS.borrow().len()
 }
 
 /// Called from the timer interrupt. Fires every expired timer.

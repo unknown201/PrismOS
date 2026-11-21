@@ -79,6 +79,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--timers") {
+        say(&match timers_test() {
+            Ok(s) => alloc::format!("\r\ntimers: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ntimers: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--foreign-regs") {
         say(&match foreign_regs_test() {
             Ok(s) => alloc::format!("\r\nforeign-regs: OK {s}\r\n"),
@@ -272,6 +279,34 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // FrameSub gives pages of a frame as a capability of their own (procd hands linuxd only a
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
+
+// `--timers` (tools/test_linux_loader.py --python): one pending kernel timer per
+// (notification, bits), at most 16 per notification. A 5 s timer and then a 50 ms one
+// with the same bits: the wait ends after about 50 ms. 100 000 sets of one pair add
+// nothing; a 17th distinct bit pattern on one notification is refused.
+fn timers_test() -> Result<String, String> {
+    let n = ipc::notification_create().map_err(|e| alloc::format!("notification: {e:?}"))?;
+    let _ = ipc::poll(n);
+    let started = sys::uptime_ms();
+    ipc::timer_set(n, 5000, 1 << 1).map_err(|e| alloc::format!("timer: {e:?}"))?;
+    ipc::timer_set(n, 50, 1 << 1).map_err(|e| alloc::format!("timer: {e:?}"))?;
+    let bits = ipc::wait(n).map_err(|e| alloc::format!("wait: {e:?}"))?;
+    let took = sys::uptime_ms() - started;
+    if bits != 1 << 1 || took > 1000 {
+        return Err(alloc::format!("after {took} ms bits {bits:#x}, want 0x2 after about 50 ms"));
+    }
+    for i in 0..100_000u64 {
+        ipc::timer_set(n, 60_000 - (i % 1000), 1 << 2).map_err(|e| alloc::format!("set {i}: {e:?}"))?;
+    }
+    let mut accepted = 1;
+    for b in 3..40u64 {
+        if ipc::timer_set(n, 60_000, 1 << b).is_ok() { accepted += 1 } else { break }
+    }
+    if accepted != 16 {
+        return Err(alloc::format!("{accepted} distinct timers on one notification, want 16"));
+    }
+    Ok(alloc::format!("earlier deadline kept ({took} ms); 100 000 sets of one pair; 16 per notification, the 17th refused"))
+}
 
 // `--foreign-regs` (tools/test_linux_loader.py --python): any process may create a
 // FOREIGN_ABI child and supervise it. As its supervisor, reply to a syscall with registers

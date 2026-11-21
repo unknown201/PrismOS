@@ -335,6 +335,8 @@ def main():
                 # A supervisor's registers: non-canonical or kernel-half rip, rsp and FS base
                 # end the thread (the kernel used to panic); good ones resume it.
                 ('run hello --foreign-regs', b'foreign-regs: OK'),
+                # One pending kernel timer per notification (earliest deadline, bits merged).
+                ('run hello --timers', b'timers: OK'),
                 # Syscall buffers read while another thread unmaps them, and page counts
                 # whose byte size wraps: errors, never a kernel fault (K2, K4).
                 ('run hello --usercopy-race', b'usercopy-race: OK'),
