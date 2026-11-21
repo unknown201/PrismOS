@@ -1,0 +1,147 @@
+"""A node without a cluster key takes part in no cluster (Josh, 2026-11-21: "a node
+without a key can only join the network in setup mode; nothing else is valid until it is
+set up with a key"). Isolated QEMU snapshot, booted with no `opt/prism/pool-key`; run after
+`cargo xtask build`.
+
+From this PC, through a forwarded UDP port to the node's fabric port (7700), datagrams in
+the clear claiming badge 0: a HELLO (to become a peer) and REQUESTs to the node's console
+(WRITE, whose text would appear on the serial line), procd, store and auth. The node is in
+setup mode; fabricd must say it is not set up, run none of the requests, take no peer, and
+count what it dropped. Then the setup flow itself is `tools/test_cluster_setup.py`.
+"""
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import struct
+import subprocess
+import sys
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
+SERIAL, FABRIC = 14930 + PORTS, 14931 + PORTS
+MARK = b'FORGED-BY-THE-HOST'
+# (On master, in the clear, the forged HELLO made this PC a peer: the node sent it PINGs.)
+
+
+def lstr(s):
+    b = s.encode()
+    return bytes([len(b)]) + b
+
+
+def request(req, service, label, words, badge):
+    # PRSM, REQUEST (4), sender id, req, service, label, len:u16, words, the caller's badge.
+    body = b'PRSM' + bytes([4]) + struct.pack('<Q', 0x1234_5678_9abc_def0) + struct.pack('<Q', req) + lstr(service)
+    body += struct.pack('<Q', label) + struct.pack('<H', len(words)) + b''.join(struct.pack('<Q', w) for w in words)
+    return body + struct.pack('<Q', badge)
+
+
+def text_words(b):
+    # Message::bytes: a length word, then the bytes packed little-endian.
+    words = [len(b)]
+    for i in range(0, len(b), 8):
+        words.append(int.from_bytes(b[i:i + 8].ljust(8, b'\0'), 'little'))
+    return words
+
+
+def hello():
+    body = b'PRSM' + bytes([1]) + struct.pack('<Q', 0x1234_5678_9abc_def0) + struct.pack('<QQ', 77, 5000) + lstr('forger')
+    body += bytes([3]) + lstr('store') + lstr('procd') + lstr('auth') + struct.pack('<Q', 4096) + bytes([8, 0, 0, 0])
+    return body
+
+
+def main():
+    varsfile = OUT / 'ovmf-vars-keyless.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(QEMU), '-accel', 'whpx', '-machine', 'q35', '-m', '2048', '-smp', '4',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
+            '-netdev', f'user,id=net0,hostfwd=udp:127.0.0.1:{FABRIC}-:7700', '-device', 'virtio-net-pci,netdev=net0',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    log_path = OUT / 'keyless-serial.log'
+    with open(log_path, 'wb') as log:
+        p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+        data = b''
+        try:
+            end = time.monotonic() + 30
+            while True:
+                try:
+                    s = socket.create_connection(('127.0.0.1', SERIAL), 1)
+                    s.settimeout(.2)
+                    break
+                except OSError:
+                    if time.monotonic() > end or p.poll() is not None:
+                        raise
+                    time.sleep(.1)
+
+            def read_for(seconds):
+                nonlocal data
+                end = time.monotonic() + seconds
+                while time.monotonic() < end:
+                    try:
+                        c = s.recv(65536)
+                    except socket.timeout:
+                        continue
+                    if not c:
+                        raise RuntimeError('serial closed')
+                    data += c
+                    log.write(c)
+                    log.flush()
+
+            def until(pattern, timeout):
+                nonlocal data
+                end = time.monotonic() + timeout
+                while time.monotonic() < end:
+                    m = re.search(pattern, data)
+                    if m:
+                        return m
+                    read_for(0.3)
+                raise AssertionError(f'no {pattern!r} in {timeout} s:\n' + data.decode(errors='replace')[-3000:])
+
+            until(rb'setup code: ', 120)
+            until(rb'fabric: no cluster key: this node is not set up', 10)
+            print('keyless: setup mode, and fabricd says the node is not set up OK', flush=True)
+            udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            # What the node sends to 10.0.2.2:7700 (a PING to a peer, a REPLY) reaches this
+            # PC's 127.0.0.1:7700: nothing may.
+            back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            back.bind(('127.0.0.1', 7700))
+            back.settimeout(0.05)
+            answers = []
+            forged = [hello()]
+            forged += [request(1, 'console', 1, text_words(MARK + b'\r\n'), 0)]
+            forged += [request(2 + i, svc, label, [0, 0, 0], 0) for i, (svc, label) in enumerate([('procd', 1), ('store', 1), ('auth', 1), ('procd', 2)])]
+            for _ in range(20):
+                for d in forged:
+                    udp.sendto(d, ('127.0.0.1', FABRIC))
+                read_for(0.25)
+                try:
+                    while True:
+                        answers.append(back.recv(4096))
+                except OSError:
+                    pass
+            sent = 20 * len(forged)
+            print(f'keyless: {sent} forged datagrams sent (HELLO, console WRITE, procd, store, auth requests with badge 0)', flush=True)
+            # The report comes at most every 30 s.
+            m = until(rb'fabric: (\d+) datagram\(s\) from other nodes ignored so far: this node is not set up', 45)
+            dropped = int(m.group(1))
+            assert dropped >= sent // 2, f'only {dropped} of {sent} counted'
+            text = data.decode(errors='replace')
+            assert MARK.decode() not in text, 'a forged console WRITE was run'
+            assert 'forger' not in text, 'the forged HELLO made a peer'
+            assert not answers, f'the node sent {len(answers)} datagram(s) to the forger (a peer, or replies)'
+            print(f'keyless: {dropped} datagrams ignored and counted; nothing run, no peer OK', flush=True)
+            print('keyless: a node without a cluster key takes part in no cluster OK', flush=True)
+        finally:
+            p.kill()
+            p.wait()
+
+
+if __name__ == '__main__':
+    sys.exit(main())

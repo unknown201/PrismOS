@@ -227,6 +227,10 @@ fn main(_arg: u64) {
                 dprintln!("init: live setup in RAM; target disk is untouched until Finish and install");
             }
             dprintln!("init: setup mode ({}): open the setup page (the console shows its address and code)", state.text(blk_ep));
+            // No cluster key yet: fabricd takes part in no cluster (sends nothing, drops what
+            // other nodes send) until setup gives one (Josh: "a node without a key can only
+            // join the network in setup mode").
+            send_fabric_key(fabric_ep, &[]);
             let own = ipc::endpoint_create().expect("setup webd endpoint");
             let svc_cap = cap::mint(0, svc_ep, 0, Rights::SEND | Rights::GRANT, svc::SETUP_BADGE).expect("setup svc cap");
             let auth_cap = cap::mint(0, auth_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("setup auth cap");
