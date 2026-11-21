@@ -44,37 +44,54 @@ impl Disks for Ssh {
     }
 }
 
+/// Pool image files (what tools/zfs_vm.py gives real OpenZFS as disks), read only.
+struct Files(Vec<std::fs::File>);
+
+impl Disks for Files {
+    fn read(&mut self, vdev: u64, offset: u64, buf: &mut [u8]) -> Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let file = self.0.get_mut(vdev as usize).ok_or(Error::Io(format!("no image for vdev {vdev}")))?;
+        file.seek(SeekFrom::Start(offset)).and_then(|_| file.read_exact(buf)).map_err(|e| Error::Io(e.to_string()))
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let ssh: Vec<String> = args[0].split_whitespace().map(String::from).collect();
-    let mut disks = Ssh { ssh, devices: args[1].split(',').map(String::from).collect(), cache: HashMap::new(), reads: 0, bytes: 0 };
-    let pool = Pool::open(&mut disks).expect("open the pool");
+    let devices: Vec<String> = args[1].split(',').map(String::from).collect();
+    // "file" as the ssh command: the devices are local image files.
+    let mut disks: Box<dyn Disks> = if args[0] == "file" {
+        Box::new(Files(devices.iter().map(|d| std::fs::File::open(d).expect("open an image")).collect()))
+    } else {
+        Box::new(Ssh { ssh: args[0].split_whitespace().map(String::from).collect(), devices, cache: HashMap::new(), reads: 0, bytes: 0 })
+    };
+    let disks = disks.as_mut();
+    let pool = Pool::open(disks).expect("open the pool");
     println!("pool {:?} at txg {}", pool.name, pool.txg);
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(2) {
-        "datasets" => println!("{:?}", pool.datasets(&mut disks, arg(3)).expect("datasets")),
+        "datasets" => println!("{:?}", pool.datasets(disks, arg(3)).expect("datasets")),
         "ls" => {
-            let fs = pool.filesystem(&mut disks, arg(3)).expect("the dataset");
-            let folder = fs.lookup(&mut disks, arg(4)).expect("the folder");
-            let mut entries = fs.read_dir(&mut disks, folder).expect("its entries");
+            let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
+            let folder = fs.lookup(disks, arg(4)).expect("the folder");
+            let mut entries = fs.read_dir(disks, folder).expect("its entries");
             entries.sort_by(|a, b| a.name.cmp(&b.name));
             for e in entries {
-                let st = fs.stat(&mut disks, e.object).expect("stat");
+                let st = fs.stat(disks, e.object).expect("stat");
                 println!("{:?} {:>14} {:o} mtime {} {}", e.kind, st.size, st.mode, st.mtime.0, e.name);
             }
         }
         "stat" => {
-            let fs = pool.filesystem(&mut disks, arg(3)).expect("the dataset");
-            let object = fs.lookup(&mut disks, arg(4)).expect("the path");
-            println!("{:?}", fs.stat(&mut disks, object).expect("stat"));
+            let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
+            let object = fs.lookup(disks, arg(4)).expect("the path");
+            println!("{:?}", fs.stat(disks, object).expect("stat"));
         }
         "cat" => {
-            let fs = pool.filesystem(&mut disks, arg(3)).expect("the dataset");
-            let object = fs.lookup(&mut disks, arg(4)).expect("the path");
-            let st = fs.stat(&mut disks, object).expect("stat");
+            let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
+            let object = fs.lookup(disks, arg(4)).expect("the path");
+            let st = fs.stat(disks, object).expect("stat");
             let mut data = Vec::new();
             while (data.len() as u64) < st.size {
-                let piece = fs.read(&mut disks, object, data.len() as u64, 1 << 20).expect("read");
+                let piece = fs.read(disks, object, data.len() as u64, 1 << 20).expect("read");
                 if piece.is_empty() {
                     break;
                 }
@@ -86,9 +103,9 @@ fn main() {
         // Check our name hash against every entry of MOS table `object` (a fat one records
         // each entry's hash): `zaphash <object>`.
         "zaphash" => {
-            let dnode = pool.mos_object(&mut disks, arg(3).parse().expect("object")).expect("the object");
-            let salt = prism_zfs::zap::salt(&dnode.block(&mut disks, 0).expect("its first block")).expect("a table");
-            let entries = prism_zfs::zap::entries(&mut disks, &dnode).expect("entries");
+            let dnode = pool.mos_object(disks, arg(3).parse().expect("object")).expect("the object");
+            let salt = prism_zfs::zap::salt(&dnode.block(disks, 0).expect("its first block")).expect("a table");
+            let entries = prism_zfs::zap::entries(disks, &dnode).expect("entries");
             let agree = entries.iter().filter(|e| prism_zfs::zap::hash(salt, e.name.as_bytes()) == e.hash).count();
             println!("salt {salt:#x}: {agree} of {} entries have the hash we compute", entries.len());
         }
@@ -97,18 +114,18 @@ fn main() {
             for l in &pool.labels {
                 println!("vdev {}: state {} host {:?} ashift {} asize {} metaslabs {} of 2^{} array {} top zap {} special {:?}", l.vdev_id, l.state, l.hostname, l.ashift, l.asize, l.asize >> l.metaslab_shift, l.metaslab_shift, l.metaslab_array, l.top_zap, l.special);
             }
-            let (read, write) = pool.active_features(&mut disks).expect("features");
+            let (read, write) = pool.active_features(disks).expect("features");
             println!("active for read: {read:?}\nactive for write: {write:?}");
-            let mut directory = pool.table(&mut disks, 1).expect("the directory");
+            let mut directory = pool.table(disks, 1).expect("the directory");
             directory.sort_by(|a, b| a.name.cmp(&b.name));
             for e in &directory {
                 println!("  {} = {}", e.name, e.number());
             }
-            let logs = pool.log_maps(&mut disks).expect("log space maps");
+            let logs = pool.log_maps(disks).expect("log space maps");
             println!("{} log space maps, txg {:?} to {:?}, {} entries", logs.len(), logs.first().map(|l| l.txg), logs.last().map(|l| l.txg), logs.iter().map(|l| l.entries.len()).sum::<usize>());
             if !arg(4).is_empty() {
                 let (vdev, id) = (arg(3).parse().expect("vdev"), arg(4).parse().expect("metaslab"));
-                let ms = pool.metaslab(&mut disks, vdev, id, &logs).expect("the metaslab");
+                let ms = pool.metaslab(disks, vdev, id, &logs).expect("the metaslab");
                 println!("metaslab {vdev}/{id}: map object {} header {:?}", ms.map_object, ms.header.as_ref().map(|h| (h.length, h.alloc)));
                 println!("  unflushed txg {}, {} log entries applied, free {} of {} bytes in {} runs", ms.unflushed_txg, ms.unflushed.len(), ms.free.bytes(), ms.size, ms.free.iter().count());
                 if let Some(h) = ms.header.as_ref().and_then(|h| h.histogram) {
@@ -119,5 +136,4 @@ fn main() {
         }
         _ => {}
     }
-    println!("{} block reads, {} KiB", disks.reads, disks.bytes >> 10);
 }
