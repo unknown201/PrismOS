@@ -202,8 +202,9 @@ fn main(_arg: u64) {
         // casd's timer thread calls its own endpoint, so it needs SEND too.
         Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
-        // Backups go to other nodes' stores through the fabric.
-        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // Backups go to other nodes' stores through the fabric (a service's badge: it
+        // registers no name, so it cannot take one over).
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("casd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
         // What the store refuses people goes to the audit trail.
         Grant(auth_ep, slots::ARG3, Rights::SEND),
     ]);
@@ -239,7 +240,7 @@ fn main(_arg: u64) {
                 Grant(own, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
                 // The node's own address (unbadged): the setup page is there, not on a workload's.
                 Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-                Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+                Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("setup webd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
                 // Where the interface (the workload) ends up, for the page's last step.
                 Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
                 Grant(svc_cap, slots::ARG5, Rights::SEND | Rights::GRANT),
@@ -300,7 +301,8 @@ fn main(_arg: u64) {
         // authd registers a copy with the fabric for other nodes' authd (DERIVE: see above).
         Grant(auth_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fs_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // Badged as the registrant of `auth` (fabric N8): no other holder takes the name.
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(fabric::REGISTRANT_AUTH)).expect("authd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(authd_svc, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
@@ -311,7 +313,8 @@ fn main(_arg: u64) {
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        // Badged as the registrant of `pkgd` (fabric N8).
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(fabric::REGISTRANT_PKGD)).expect("pkgd fabric cap"), slots::ARG4, Rights::SEND | Rights::GRANT),
         // The object store lives on the shared file system.
         Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
         // Installs, updates and removals are for admins.
@@ -330,7 +333,7 @@ fn main(_arg: u64) {
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("gpud fabric cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         // Firmware and CUDA kernels come from the store (a package may replace them).
         Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
@@ -360,26 +363,27 @@ fn main(_arg: u64) {
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
+    // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
+    // otherwise every Linux program has a linuxd instance of its own, started by procd
+    // (ADR-018; design note 2026-11-21-linuxd-instances-default).
+    let linux_fallback = fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
+    if linux_fallback {
     start_optional(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        // Linux programs see the whole machine's store (other nodes through the fabric), as
-        // their owner: linuxd mints capabilities badged as each program's owner.
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        // Badged as each program's owner by linuxd (sharefsd keys trees and handles by it).
-        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        // No store, fabric or sharefsd capability: procd gives it each owner's, badged and
+        // without DERIVE, before it starts that owner's program (`linux::OWNER`). It cannot
+        // act as anyone procd did not name.
     ]);
+    } else {
+        dprintln!("init: no node-wide linuxd: every Linux program runs in a linuxd instance of its own");
+    }
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
     // `0` there: never an instance, not even for a manifest that asks for one (the fallback
     // to the node-wide linuxd, ADR-018 step 3).
-    let mut procd_args = String::from(match fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) {
-        Some(b"0") => "linux-instance=0",
-        Some(_) => "linux-instance",
-        None => "",
-    });
+    let mut procd_args = String::from(if linux_fallback { "linux-instance=0" } else { "linux-instance" });
     procd_args.push_str(shares_legacy);
     start_service(&archive, "procd", &procd_args, &[
         pool.clone(),

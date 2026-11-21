@@ -89,8 +89,11 @@ def main():
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot',
             '-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
             '-device', 'ide-hd,drive=probe-boot,bootindex=0']
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     with open(OUT / 'skycopy-serial.log', 'wb') as log, open(OUT / 'skycopy-qemu.log', 'wb') as errors:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:

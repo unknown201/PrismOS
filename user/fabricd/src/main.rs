@@ -117,6 +117,9 @@ struct State {
     peers: Vec<Peer>,
     /// Local services: name -> SEND cap to the real endpoint.
     registry: Vec<(String, CapSlot)>,
+    /// Who registered each name (the badge of its REGISTER): only that badge, or init's
+    /// (0), registers it again.
+    registrants: Vec<(String, u64)>,
     proxies: Vec<Arc<Proxy>>,
     next_req: u64,
     work: VecDeque<InboundRequest>,
@@ -142,6 +145,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     ip: 0,
     peers: Vec::new(),
     registry: Vec::new(),
+    registrants: Vec::new(),
     proxies: Vec::new(),
     next_req: 1,
     work: VecDeque::new(),
@@ -797,7 +801,7 @@ fn serve(ep: CapSlot) -> ! {
         // (system, or someone at the console). fabricd never asks authd: authd calls the
         // fabric itself, so waiting on it here could deadlock.
         if matches!(msg.label(), fabric::SET_NAME | fabric::REGISTER | fabric::SET_KEY | fabric::FEATURE_ADD | fabric::FEATURE_DEL)
-            && !(auth::is_machine(caller) && (caller == 0 || !matches!(msg.label(), fabric::REGISTER | fabric::SET_KEY)))
+            && !(auth::is_machine(caller) && (caller == 0 || (msg.label() == fabric::REGISTER && fabric::may_register(caller)) || !matches!(msg.label(), fabric::REGISTER | fabric::SET_KEY)))
         {
             for &c in msg.caps() {
                 let _ = cap::delete(c);
@@ -874,11 +878,23 @@ fn serve(ep: CapSlot) -> ! {
                 match msg.caps().first() {
                     Some(&c) if !name.is_empty() => {
                         let mut st = STATE.lock();
-                        if st.registry.len() >= fabric::MAX_SERVICES_PER_NODE {
+                        let taken = st.registrants.iter().find(|(n, _)| n == name).is_some_and(|&(_, b)| b != caller && caller != 0);
+                        if taken {
+                            // Another service's name: its requests (and their callers' badges)
+                            // stay with it.
+                            let _ = cap::delete(c);
+                            dprintln!("fabric: service {name}: refused, registered by another service");
+                            ipc::Message::new(1).bytes(b"the name is registered by another service")
+                        } else if st.registry.len() >= fabric::MAX_SERVICES_PER_NODE {
                             ipc::Message::new(1)
                         } else {
-                            st.registry.retain(|(n, _)| n != name);
+                            if let Some(i) = st.registry.iter().position(|(n, _)| n == name) {
+                                let (_, old) = st.registry.remove(i);
+                                let _ = cap::delete(old);
+                            }
                             st.registry.push((String::from(name), c));
+                            st.registrants.retain(|(n, _)| n != name);
+                            st.registrants.push((String::from(name), caller));
                             dprintln!("fabric: service {name} registered");
                             ipc::Message::new(0)
                         }

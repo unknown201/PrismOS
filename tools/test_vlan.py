@@ -114,10 +114,11 @@ def main():
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
             '-display', 'none', '-no-reboot']
-    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018);
-    # without it, the node-wide linuxd (the default until S4.4).
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     log = open(OUT / 'vlan-serial.log', 'wb')
     errors = open(OUT / 'vlan-qemu.log', 'wb')
     process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,

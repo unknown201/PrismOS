@@ -918,6 +918,13 @@ pub mod linux {
     /// names, NUL separated; caps = the n endpoints, in manifest order. Repeated for more
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;
+    /// To the node-wide linuxd (the host's fallback), before EXEC or IMPORT of a program:
+    /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, sharefsd
+    /// (when the program mounts a share)], each badged as that owner by procd, SEND|GRANT
+    /// only. linuxd acts as the owner through these and nothing else: it holds no
+    /// capability it could mint another owner's from (design note
+    /// 2026-11-21-linuxd-instances-default). Only procd's (badge 0). Reply label 0.
+    pub const OWNER: u64 = 0x106;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).
@@ -1559,6 +1566,21 @@ pub mod pkg {
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).
 pub mod fabric {
+    /// The services' own fabric capabilities (init's grants): the system's principal with a
+    /// session of this range, so a service that registers a name is known by its badge and
+    /// no other holder can take the name over (audit 2026-11-21, N8). Their other calls are
+    /// the machine's as before (principal 0).
+    pub const SERVICE_SESSION: u32 = 0x8000_0000;
+    pub const fn service(id: u32) -> u64 {
+        crate::auth::badge(crate::auth::P_SYSTEM, SERVICE_SESSION | id)
+    }
+    /// Services that register a name of their own (`REGISTER`): id 0 registers none.
+    pub const REGISTRANT_AUTH: u32 = 1;
+    pub const REGISTRANT_PKGD: u32 = 2;
+    /// A badge that may register a name: init's (0, and procd's) or a registrant's.
+    pub const fn may_register(badge: u64) -> bool {
+        badge == 0 || (crate::auth::principal_of(badge) == crate::auth::P_SYSTEM && badge as u32 & SERVICE_SESSION != 0 && badge as u32 & !SERVICE_SESSION != 0)
+    }
     /// Reply: data[0] = node count n; then per node 5 words: id (u64, MAC), ipv4 (u32),
     /// rtt_us (u64, u64::MAX = unknown), uptime_ms, last_seen_ms_ago; then names as a
     /// byte payload: each name NUL-terminated, in order.

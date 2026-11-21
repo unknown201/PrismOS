@@ -60,7 +60,8 @@ static STORED_ROOTFS: spin::Mutex<Vec<((u64, u64), Vec<RootfsFile>)>> = spin::Mu
 /// where its data starts, its size). Only the headers are read, a window at a time.
 fn stored_tar_index(node: u64, len: u64) -> Result<Vec<(String, u32, u64, usize)>, String> {
     const WINDOW: usize = 1 << 20;
-    let store = prism_store::Store(crate::remote::STORE);
+    // Read as the program's owner (the node-wide linuxd holds no store capability of its own).
+    let store = prism_store::Store(crate::remote::store_cap());
     let (frame, va) = prism_rt::mem::alloc_mapped((WINDOW / 4096) as u64).map_err(|e| alloc::format!("window: {e:?}"))?;
     // SAFETY: WINDOW bytes are mapped read-write at va until the unmap below.
     let window = unsafe { core::slice::from_raw_parts(va as *const u8, WINDOW) };

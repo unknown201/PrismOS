@@ -588,9 +588,14 @@ fn missing_layer(binary: &str, services: &[String]) -> Option<String> {
         return None;
     }
     let running = running_services()?;
+    // The Linux layer in instances is the linuxd program, not a running service: each
+    // program gets its own; only the fallback needs the node-wide one running.
+    let present = |l: &&(&str, &str, &str, &str)| {
+        running.iter().any(|r| r == l.1) || (l.1 == "linuxd" && !LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) && file_bytes("linuxd").is_some())
+    };
     wanted
         .into_iter()
-        .find(|l| !running.iter().any(|r| r == l.1))
+        .find(|l| !present(l))
         .map(|l| alloc::format!("{binary} needs {}, which is not installed on this node: pkg install {}", l.2, l.3))
 }
 
@@ -1011,6 +1016,38 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
 /// keep the process (or instance) capability, so exit tracking, `ps` and `kill` work as for
 /// native programs. The program acts in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
+/// To the node-wide linuxd: the store, fabric and (with a share mount) sharefsd
+/// capabilities of `badge`'s programs, badged as that owner and without DERIVE
+/// (`linux::OWNER`). linuxd keeps the first it got for an owner.
+fn send_owner(badge: u64, services: &[String]) -> Result<(), String> {
+    let mut made = Vec::new();
+    let as_owner = auth::program_badge(badge);
+    let store = badged(STORE, as_owner, false, &mut made);
+    let fabric = badged(FABRIC, as_owner, false, &mut made);
+    let share = services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")).then(|| badged(SHAREFS, as_owner, false, &mut made));
+    let r = if store == 0 || fabric == 0 || share == Some(0) {
+        Err(String::from("no capabilities for the program's owner"))
+    } else {
+        let mut m = ipc::Message::new(prism_abi::linux::OWNER).word(badge).cap(store).cap(fabric);
+        if let Some(s) = share {
+            m = m.cap(s);
+        }
+        match m.call(LINUXD) {
+            Ok(r) if r.label() == 0 => Ok(()),
+            Ok(r) => {
+                let mut b = [0u8; 120];
+                let n = r.bytes_at(0, &mut b);
+                Err(alloc::format!("linuxd: {}", String::from_utf8_lossy(&b[..n])))
+            }
+            Err(e) => Err(alloc::format!("linuxd: {e:?}")),
+        }
+    };
+    for c in made {
+        let _ = cap::delete(c);
+    }
+    r
+}
+
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot], pool: CapSlot, node: &str) -> Result<LinuxSpawn, String> {
     let pin = services.iter().find_map(|s| s.strip_prefix("rootfs-digest="));
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(|name| file_frame(name, pin, badge)).transpose()?;
@@ -1032,6 +1069,11 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         }
         e
     };
+    // The node-wide linuxd acts as the program's owner only through capabilities procd
+    // gives it (it holds none it could mint another owner's from).
+    if shared {
+        send_owner(badge, services).map_err(|e| fail(e))?;
+    }
     // Several networks (VLAN proposal V4): linuxd has the table before the program runs.
     if eps.len() > 1 {
         networks::send_to_linuxd(linuxd, if shared { process } else { 0 }, services, eps).map_err(|e| fail(e))?;
@@ -1591,19 +1633,20 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
     fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
 }
 
-/// Every Linux program in a linuxd instance of its own (procd started with
-/// `linux-instance`). Off by default until S4.4 and until the principals' memory limits fit
-/// their programs (Frigate's on VM 135): Linux programs then run under the node-wide linuxd
-/// unless their manifest asks for an instance.
-static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Every Linux program in a linuxd instance of its own (ADR-018, S4.4; design note
+/// 2026-11-21-linuxd-instances-default): the default. An instance holds only capabilities
+/// minted for its one principal, and draws on that principal's budget (`pool_for`).
+static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// No Linux program in an instance, whatever its manifest says (procd started with
 /// `linux-instance=0`: the host's `opt/prism/linux-instance` is `0`): the fallback to the
 /// node-wide linuxd without editing a manifest.
 static LINUX_INSTANCE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether a Linux program with these services runs under the node-wide linuxd.
+/// Whether a Linux program with these services runs under the node-wide linuxd: only when
+/// the host asks for the fallback (`linux-instance=0`). A manifest cannot ask for it (its
+/// `linux-shared` is not honoured: a program does not choose a weaker boundary).
 fn linux_shared(services: &[String]) -> bool {
-    if services.iter().any(|s| s == "linux-shared") || LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+    if LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     !(LINUX_INSTANCE.load(core::sync::atomic::Ordering::Relaxed) || services.iter().any(|s| s == "linux-instance"))
@@ -2097,6 +2140,9 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                     return Err(String::from("the Linux layer is not installed on this node: pkg install linux"));
                 }
                 let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
+                if instance.is_none() {
+                    send_owner(badge_of(&tr.services), &tr.services)?;
+                }
                 // linuxd builds the program (and its descendants) and starts it.
                 let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
                 // Only what linuxd needs of each (the kernel copies every right sent).

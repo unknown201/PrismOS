@@ -250,10 +250,11 @@ def main():
     # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
     # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
     # cloud store).
-    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018);
-    # without it, the node-wide linuxd (the default until S4.4).
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     # Legacy share:// mounts are off unless the host turns them on: the modes that test
     # them (their manifests mount share://server/share) do; --shares-strict says 0.
     if options.shares_strict:
@@ -316,7 +317,15 @@ def main():
                 assert marker in data, data.decode(errors='replace')[-5000:]
                 return data
 
-            until(b'prism> ', 300 if options.frigate else 60)
+            boot = until(b'prism> ', 300 if options.frigate else 60)
+            if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+                # The fallback's node-wide linuxd holds no capability it could act as
+                # another owner with (design note 2026-11-21-linuxd-instances-default).
+                said = boot if b'linuxd: node-wide, ' in boot else until(b'linuxd: node-wide, ', 60)
+                if not re.search(rb'linuxd: node-wide, [^\n]*\n', said):
+                    said += until(b'\n', 5)
+                assert b'linuxd: node-wide, with no store, fabric or sharefsd capability of its own' in said, said.decode(errors='replace')[-1000:]
+                print('linuxd: the node-wide linuxd holds no store, fabric or sharefsd capability OK', flush=True)
             if options.production:
                 # The volume boots; its test programs are not there; prism-frigate's manifest
                 # is valid (procd places it, and refuses: no node here has the GPU it needs).
@@ -700,7 +709,7 @@ def main():
                 assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
                 print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
                 cases = []
-            if os.environ.get('PRISM_LINUX_INSTANCE'):
+            if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
                 # Every Linux program in an instance of its own: the attacker's and the target's
                 # pids are different spaces (ESRCH is as good as EPERM there), and `gone` (which
                 # tells a live process by EPERM) has nothing to see across instances.
