@@ -7,7 +7,12 @@ SERIAL=14655;HTTP=18580
 
 def main():
  disk=OUT/'iso-install-test.img'
- with disk.open('wb') as f:f.truncate(8*1024**3)
+ # PRISM_ISO_TEST_GIB: the target's size (8 unless given). A large one is a sparse file:
+ # only what the install writes takes space on the host.
+ gib=int(os.environ.get('PRISM_ISO_TEST_GIB','8'))
+ disk.write_bytes(b'')
+ if os.name=='nt':subprocess.run(['fsutil','sparse','setflag',str(disk)],check=True,stdout=subprocess.DEVNULL)
+ with disk.open('r+b') as f:f.seek(gib*1024**3-1);f.write(bytes(1))
  sentinel=b'UNTOUCHED TARGET DISK'+bytes(512-21)
  with disk.open('r+b') as f:f.write(sentinel)
  variables=OUT/'iso-test-vars.fd';shutil.copyfile(Q.parent/'share/edk2-i386-vars.fd',variables)

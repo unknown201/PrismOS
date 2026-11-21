@@ -20,8 +20,19 @@ use prism_rt::{ipc, mem};
 const SECTOR: u64 = 512;
 /// The ESP starts at 1 MiB, every partition on a 1 MiB boundary.
 const ALIGN: u64 = 2048;
-/// prism-meta's size (as xtask's image: META_MIB).
-const META_SECTORS: u64 = 256 * 2048;
+/// prism-meta's smallest size (as xtask's image: META_MIB), and its share of a larger disk.
+/// The store's metadata grows with what it holds: measured 0.45 MiB for each GiB of large
+/// files (two 4 KiB pages a MiB short of every 512 KiB chunk's records), more for small
+/// files, which live in the metadata whole. A fixed 256 MiB filled at about 500 GiB. One
+/// part in 200 of the disk leaves ten times the large-file figure; 64 GiB at most.
+const META_MIN_SECTORS: u64 = 256 * 2048;
+const META_MAX_SECTORS: u64 = 64 * 1024 * 2048;
+const META_SHARE: u64 = 200;
+
+/// prism-meta's sectors on a disk of `sectors`.
+fn meta_sectors(sectors: u64) -> u64 {
+    (sectors / META_SHARE / ALIGN * ALIGN).clamp(META_MIN_SECTORS, META_MAX_SECTORS)
+}
 /// Partition entries: 128 of 128 bytes (32 sectors).
 const ENTRIES: usize = 128;
 const ENTRY_SECTORS: u64 = 32;
@@ -92,7 +103,7 @@ pub fn install(blk_ep: CapSlot, archive: &prism_tar::Archive, ramdisk: &[u8]) ->
 
     // The partitions.
     let esp = (ALIGN, layout.esp_bytes / SECTOR);
-    let meta = (align(esp.0 + esp.1), META_SECTORS);
+    let meta = (align(esp.0 + esp.1), meta_sectors(sectors));
     let data_start = align(meta.0 + meta.1);
     let last_usable = sectors - 1 - 1 - ENTRY_SECTORS;
     let data = (data_start, (last_usable + 1) / ALIGN * ALIGN - data_start);
