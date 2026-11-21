@@ -23,10 +23,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 VM = ROOT / 'out' / 'zfs-vm'
-ISO_URL = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/releases/x86_64/alpine-virt-3.24.4-x86_64.iso'
-ISO_SHA256 = '157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f'
-REPOSITORY = 'https://dl-cdn.alpinelinux.org/alpine/v3.24/main'
-SYSTEM = VM / 'alpine.qcow2'
+# Which OpenZFS judges: PRISM_ZFS_VM=2.4 (the default; Alpine 3.24, OpenZFS 2.4.x) or
+# PRISM_ZFS_VM=2.3 (Alpine 3.22, OpenZFS 2.3.x: the series the Proxmox host runs).
+RELEASES = {
+    '2.4': ('3.24', 'alpine-virt-3.24.4-x86_64.iso', '157d353f8e54252cad2d9812a0d56bb7fa2231fc154a110e1d180d7480ef8b4f', 'alpine.qcow2'),
+    '2.3': ('3.22', 'alpine-virt-3.22.8-x86_64.iso', '93ccf2243ee4fc19c78063774f92ff3d328390bae76bda5bfeaf42db46ce5059', 'alpine-zfs-2.3.qcow2'),
+}
+ALPINE, ISO, ISO_SHA256, IMAGE = RELEASES[os.environ.get('PRISM_ZFS_VM', '2.4')]
+ISO_URL = f'https://dl-cdn.alpinelinux.org/alpine/v{ALPINE}/releases/x86_64/{ISO}'
+REPOSITORY = f'https://dl-cdn.alpinelinux.org/alpine/v{ALPINE}/main'
+SYSTEM = VM / IMAGE
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
 ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'whpx')
 MARK = '@@done'
