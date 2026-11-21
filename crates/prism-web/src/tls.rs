@@ -1,7 +1,7 @@
 //! TLS 1.3 for the web interface: rustls with a pure-Rust crypto provider, so nothing
 //! outside the Rust toolchain is needed to build it for the node. The certificate and key
-//! (DER) come from `/etc/web.crt` and `/etc/web.key` on the shared file system or from the
-//! ramdisk (`etc/web.crt`, `etc/web.key`), made by `cargo xtask cert`.
+//! (DER) come from the store's `web-cert` and `web-key` records (`certs`), never from the
+//! boot image.
 //!
 //! rustls's unbuffered API is driven from the socket loop: encrypted bytes from the socket
 //! go in through `feed`, `pump` turns them into application data and turns the application's
