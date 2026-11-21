@@ -424,9 +424,29 @@ impl Object {
                 }
             }
         }
+        self.write_dirty(ctx, self.dnode.levels)
+    }
+
+    /// Write the object's changed data blocks now (their pointers go into the indirect
+    /// blocks in memory), and forget the data blocks that are on disk: a large file is
+    /// written as it arrives, not held until the commit. What is written lies in free
+    /// space and is part of the pool only once the transaction group commits.
+    pub fn flush_data(&mut self, ctx: &mut Sync) -> Result<()> {
+        self.write_dirty(ctx, 1)?;
+        self.blocks.retain(|key, block| key.0 > 0 || block.dirty);
+        Ok(())
+    }
+
+    /// Bytes of the object's blocks held in memory.
+    pub fn cached_bytes(&self) -> usize {
+        self.blocks.values().map(|b| b.data.len()).sum()
+    }
+
+    /// Write the changed blocks of the levels below `levels`, lowest level first.
+    fn write_dirty(&mut self, ctx: &mut Sync, levels: u8) -> Result<()> {
         let object_type = self.dnode.object_type;
         let metadata_object = !matches!(object_type, dmu::OT_PLAIN_FILE | dmu::OT_ZVOL);
-        for level in 0..self.dnode.levels {
+        for level in 0..levels {
             let ids: Vec<u64> = self.blocks.range((level, 0)..=(level, u64::MAX)).filter(|(_, b)| b.dirty).map(|(k, _)| k.1).collect();
             for id in ids {
                 let old = self.bp(&mut *ctx.disks, level, id)?;
@@ -480,6 +500,17 @@ impl Set {
 
     pub fn special(&mut self, which: usize) -> Option<&mut Object> {
         self.specials.get_mut(which).and_then(|s| s.as_mut())
+    }
+
+    /// Write the changed contents of files now and drop them from memory (see
+    /// `Object::flush_data`).
+    pub fn flush_file_data(&mut self, ctx: &mut Sync) -> Result<()> {
+        self.objects.values_mut().filter(|o| o.dnode.object_type == dmu::OT_PLAIN_FILE).try_for_each(|o| o.flush_data(ctx))
+    }
+
+    /// Bytes of blocks held in memory for this object set.
+    pub fn cached_bytes(&self) -> usize {
+        self.objects.values().map(|o| o.cached_bytes()).sum::<usize>() + self.meta.cached_bytes()
     }
 
     /// Free object `id`: its blocks and its number (at the next sync).

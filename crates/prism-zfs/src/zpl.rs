@@ -32,6 +32,8 @@ const S_IFDIR: u64 = 0o040000;
 const S_IFLNK: u64 = 0o120000;
 /// The largest record this writer makes (the pool's default `recordsize`).
 const RECORD_MAX: usize = 1 << 17;
+/// How much file data is held in memory before it is written out.
+const FLUSH_BYTES: usize = 8 << 20;
 
 /// A point in time: seconds since 1970 and nanoseconds.
 pub type Time = (u64, u64);
@@ -63,6 +65,8 @@ pub(crate) struct OpenFs {
     held_until: u64,
     /// Objects deleted since the last commit.
     gone: Vec<u64>,
+    /// Bytes of file contents written since they were last flushed to disk.
+    unflushed: usize,
     /// Objects touched since the last commit, as they were then: bytes used and the
     /// owner, group and project they were charged to (None: did not exist).
     before: BTreeMap<u64, Option<(u64, [u64; 3])>>,
@@ -589,7 +593,7 @@ impl Writer {
         // reads it, the pointer says what was done).
         let compress = self.pool.property(disks, &dirs, "compression")? != Some(2);
         let set = Set::open(&info.os);
-        self.filesystems.push(OpenFs { path: path.to_string(), dataset, dirs, set, info, usage: Usage::default(), compress, record, held_until, gone: Vec::new(), before: BTreeMap::new() });
+        self.filesystems.push(OpenFs { path: path.to_string(), dataset, dirs, set, info, usage: Usage::default(), compress, record, held_until, gone: Vec::new(), unflushed: 0, before: BTreeMap::new() });
         Ok(self.filesystems.len() - 1)
     }
 
@@ -698,6 +702,7 @@ impl Writer {
 
     /// Write `data` at byte `offset` of file `object`, growing it as needed.
     pub fn write_file(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, offset: u64, data: &[u8], now: Time) -> Result<()> {
+        let index = fs;
         let fs = self.fs(fs)?;
         let record = fs.record;
         let file = fs.object(&mut *disks, object)?;
@@ -723,7 +728,29 @@ impl Writer {
         let flags = fs.get(&bonus, "ZPL_FLAGS")?;
         fs.set_words(&mut bonus, "ZPL_FLAGS", &[flags | FLAG_ARCHIVE | FLAG_AV_MODIFIED])?;
         fs.set.object(&mut *disks, object)?.dnode.bonus = bonus;
+        // File contents go to disk as they arrive, a few megabytes at a time.
+        fs.unflushed += data.len();
+        if fs.unflushed >= FLUSH_BYTES {
+            self.flush_data(disks, index)?;
+        }
         Ok(())
+    }
+
+    /// Write the file contents changed so far in file system `fs` to disk (into free
+    /// space: they belong to the pool only once the transaction group commits).
+    pub fn flush_data(&mut self, disks: &mut dyn DisksMut, fs: usize) -> Result<()> {
+        let fs = self.filesystems.get_mut(fs).ok_or(Error::Io("no such open file system".into()))?;
+        let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &self.clones, usage: fs.usage };
+        fs.set.flush_file_data(&mut ctx)?;
+        fs.usage = ctx.usage;
+        fs.unflushed = 0;
+        Ok(())
+    }
+
+    /// Bytes of blocks held in memory for file system `fs` (for tests of the bound).
+    #[doc(hidden)]
+    pub fn cached_bytes(&self, fs: usize) -> usize {
+        self.filesystems.get(fs).map_or(0, |f| f.set.cached_bytes())
     }
 
     /// Create an empty folder `name` in folder `parent`; returns its object number.
@@ -906,6 +933,7 @@ impl Writer {
             fs.usage = Usage::default();
             fs.before.clear();
             fs.gone.clear();
+            fs.unflushed = 0;
         }
         Ok(())
     }

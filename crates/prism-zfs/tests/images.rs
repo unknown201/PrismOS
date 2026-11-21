@@ -463,3 +463,36 @@ fn log_space_maps_do_not_pile_up() {
     writer.commit(&mut disks, 999).unwrap();
     sound(&writer.pool, &mut disks, false);
 }
+
+#[test]
+fn a_large_file_is_written_as_it_arrives() {
+    let Some(paths) = images() else { return };
+    let mut disks = Overlay::new(&paths);
+    let mut writer = Writer::open(&mut disks).unwrap();
+    let fs = writer.open_fs(&mut disks, "skydrive").unwrap();
+    let root = writer.lookup(&mut disks, fs, "/").unwrap();
+    let file = writer.create_file(&mut disks, fs, root, "large", 0o644, 0, 0, (1, 0)).unwrap();
+    // 150 MiB in one transaction group, a megabyte at a time: mostly noise, some text.
+    let mut r = Random(42);
+    let piece = |r: &mut Random, i: u64| -> Vec<u8> { if i % 5 == 0 { vec![b'a' + (i % 20) as u8; 1 << 20] } else { (0..1 << 20).map(|_| r.next() as u8).collect() } };
+    let mut held = 0;
+    for i in 0..150u64 {
+        let data = piece(&mut r, i);
+        writer.write_file(&mut disks, fs, file, i << 20, &data, (1, 0)).unwrap();
+        held = held.max(writer.cached_bytes(fs));
+    }
+    // Rewrite a stretch whose blocks are on disk already (still the same group), and
+    // read some of it back before the commit.
+    let again = piece(&mut r, 1000);
+    writer.write_file(&mut disks, fs, file, 3 << 20, &again, (1, 0)).unwrap();
+    assert!(held < 24 << 20, "{held} bytes were held in memory at once");
+    writer.commit(&mut disks, 1).unwrap();
+    sound(&writer.pool, &mut disks, true);
+    let reader = writer.pool.filesystem(&mut disks, "skydrive").unwrap();
+    assert_eq!(reader.stat(&mut disks, file).unwrap().size, 150 << 20);
+    let mut r = Random(42);
+    for i in 0..150u64 {
+        let expected = if i == 3 { piece(&mut r, i); again.clone() } else { piece(&mut r, i) };
+        assert!(reader.read(&mut disks, file, i << 20, 1 << 20).unwrap() == expected, "megabyte {i} differs");
+    }
+}
