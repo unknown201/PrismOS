@@ -1,0 +1,16 @@
+# Test (tools/test_linux_loader.py --python): a workload (its own principal) asking for
+# `trace = true` is not traced: tracing writes every system call to the node's console,
+# the console's to ask for.
+[program]
+name = "trace-thief"
+kind = "service"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "trace-thief"
+abi = "linux"
+binary = "hello-linux"
+trace = true
+movable = false

@@ -360,6 +360,9 @@ def main():
                 # started at the console asking for the system gets the console.
                 ('run run-as-thief', b'run-as: OK'),
                 ('run hello-linux', b'hello from a static musl binary'),
+                # `trace = true` from a workload's manifest: not traced (the console's).
+                ('run trace-thief', b'not traced'),
+                ('stop trace-thief', b'prism> '),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
             if not (options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials or options.shares_strict):
