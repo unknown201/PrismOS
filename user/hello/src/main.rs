@@ -86,6 +86,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--export-import") {
+        say(&match export_import_test() {
+            Ok(s) => alloc::format!("\r\nexport-import: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nexport-import: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--usercopy-race") {
         say(&match usercopy_race_test() {
             Ok(s) => alloc::format!("\r\nusercopy-race: OK {s}\r\n"),
@@ -431,6 +438,39 @@ fn ramdisk_view_test() -> Result<String, String> {
 // explicit destination slot may lie at most `CAP_SLOT_REACH` past the ones in use (further:
 // InvalidArgument), in its own table or another process's: the kernel's table never grows
 // to a far slot at once. A child it creates never gets more slots than it has itself.
+
+// `--export-import` (tools/test_linux_loader.py --python): ProcExport into this program's
+// buffer and ProcImport from it, as a move does: a process with a page of known data is
+// exported, imported into a fresh process, and that one exported again: the same blob size
+// and the same page.
+fn export_import_test() -> Result<String, String> {
+    const AT: u64 = 0x1000_0000;
+    let src = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let (frame, va) = mem::alloc_mapped(2).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..2 * 4096u64 {
+        // SAFETY: two pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, (i * 7 % 251) as u8) };
+    }
+    let _ = mem::unmap_from(0, va, 2);
+    mem::map_into(src, frame, AT, Rights::RW, 0, 2).map_err(|e| alloc::format!("map: {e:?}"))?;
+    let size = thread::process_export_size(src).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
+    let mut blob = alloc::vec![0u8; size];
+    thread::process_export(src, &mut blob).map_err(|e| alloc::format!("export: {e:?}"))?;
+    let dst = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::process_import(dst, &blob, 0).map_err(|e| alloc::format!("import: {e:?}"))?;
+    let again = thread::process_export_size(dst).map_err(|e| alloc::format!("export again: {e:?}"))? as usize;
+    let mut blob2 = alloc::vec![0u8; again];
+    thread::process_export(dst, &mut blob2).map_err(|e| alloc::format!("export again: {e:?}"))?;
+    let _ = thread::process_destroy(src);
+    let _ = thread::process_destroy(dst);
+    // The page data is in both blobs: find the first page's bytes in the second.
+    let page: alloc::vec::Vec<u8> = (0..4096u64).map(|i| (i * 7 % 251) as u8).collect();
+    let found = blob2.windows(page.len()).any(|w| w == page.as_slice());
+    if again != size || !found {
+        return Err(alloc::format!("blob {size} bytes, again {again}, page found {found}"));
+    }
+    Ok(alloc::format!("a {size}-byte blob out and back in, page intact"))
+}
 
 // `--usercopy-race` (tools/test_linux_loader.py --python): the kernel reads a syscall's
 // buffer while another thread of the caller unmaps and maps it again, for two seconds

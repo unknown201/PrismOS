@@ -331,6 +331,8 @@ def main():
                 # Syscall buffers read while another thread unmaps them, and page counts
                 # whose byte size wraps: errors, never a kernel fault (K2, K4).
                 ('run hello --usercopy-race', b'usercopy-race: OK'),
+                # ProcExport into and ProcImport from a program's buffer (a move's path).
+                ('run hello --export-import', b'export-import: OK'),
                 # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
                 # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
                 ('run hello --frame-sub', b'frame-sub: OK'),
