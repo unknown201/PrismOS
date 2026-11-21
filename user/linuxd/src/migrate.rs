@@ -581,7 +581,10 @@ pub fn export_end(st: &mut State, kpid: u64, commit: bool) -> bool {
 
 /// Build a moved program here. `console` and `net` are this node's (copied per task).
 /// Returns the root's Linux pid and a capability to its process (for procd).
-pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) -> Result<(u32, CapSlot), String> {
+/// `owner`: the program's badge as procd gives it; every process in the blob must be that
+/// principal's (an exporting linuxd, an instance only as trusted as its program, could
+/// write the console's or the system's instead).
+pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, expected: u64) -> Result<(u32, CapSlot), String> {
     let mut r = R { b: blob, at: 0 };
     if r.u64()? != MAGIC {
         return Err(String::from("not a Linux program blob"));
@@ -642,6 +645,9 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot) ->
             for _ in 0..r.n()? { argv.push(r.str()?); }
             let started_us = now.saturating_sub(r.u64()?);
             let owner = r.u64()?;
+            if prism_abi::auth::principal_of(owner) != prism_abi::auth::principal_of(expected) {
+                return Err(alloc::format!("the blob's process {pid} belongs to principal {}, not the program's {}", prism_abi::auth::principal_of(owner), prism_abi::auth::principal_of(expected)));
+            }
             // Its files reopen as their owner.
             remote::act_as(owner);
             let (umask, cwd, priority, trace, syscalls) = (r.u64()? as u32, r.n()?, r.u64()?, r.u64()? != 0, r.u64()?);

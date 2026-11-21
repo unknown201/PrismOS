@@ -898,9 +898,11 @@ pub mod linux {
     /// Request: data[0] = the kernel pid given to EXPORT, data[1] = 1 commit (end the held
     /// originals: they live on elsewhere) or 0 abort (they run on here).
     pub const EXPORT_END: u64 = 0x103;
-    /// Request: data[0] = blob bytes, data[1] = flags (EXEC_NET); caps = [blob Frame,
-    /// console, network endpoint (with EXEC_NET)]. Reply label 0: data[0] = the root's Linux
-    /// pid, cap = its process; label 1 bytes = error.
+    /// Request: data[0] = blob bytes, data[1] = flags (EXEC_NET), data[2] = the program's
+    /// badge (procd's, from the services it was started with); caps = [blob Frame,
+    /// console, network endpoint (with EXEC_NET)]. A blob whose processes belong to another
+    /// principal is refused (the blob comes from the linuxd that exported it). Reply label
+    /// 0: data[0] = the root's Linux pid, cap = its process; label 1 bytes = error.
     pub const IMPORT: u64 = 0x104;
     /// A program's networks when it has several (VLAN proposal V4), sent by procd before
     /// its EXEC: data[0] = the process's kernel pid, data[1] = n (1..=6), then per network

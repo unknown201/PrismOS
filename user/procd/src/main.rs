@@ -2093,7 +2093,9 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                 // Only what linuxd needs of each (the kernel copies every right sent).
                 let frame = cap::copy(0, tr.blob_cap, 0, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
                 let mut sent = Vec::new();
-                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).cap(frame).cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent)?);
+                // The owner is procd's to say (the services it started the program with),
+                // not the blob's: linuxd refuses one naming another principal.
+                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).word(badge_of(&tr.services)).cap(frame).cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent)?);
                 if net != 0 {
                     m = m.cap(reduced(net, Rights::SEND | Rights::GRANT, &mut sent)?);
                 }

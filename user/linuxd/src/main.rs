@@ -1323,12 +1323,12 @@ fn serve(ep: CapSlot) -> ! {
                 ipc::Message::new(if found { 0 } else { 1 })
             }
             proto::IMPORT => {
-                let (len, flags) = (msg.word(0) as usize, msg.word(1));
+                let (len, flags, owner) = (msg.word(0) as usize, msg.word(1), msg.word(2));
                 let caps = msg.caps().to_vec();
                 let net = if flags & proto::EXEC_NET != 0 { caps.get(2).copied().unwrap_or(0) } else { 0 };
                 let r = match (caps.first(), caps.get(1)) {
                     (Some(&frame), Some(&console)) => match take_frame(frame, len) {
-                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net),
+                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net, owner),
                         None => Err(String::from("cannot map the blob")),
                     },
                     _ => Err(String::from("IMPORT needs the blob and a console")),
