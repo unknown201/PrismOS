@@ -1037,7 +1037,12 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         networks::send_to_linuxd(linuxd, if shared { process } else { 0 }, services, eps).map_err(|e| fail(e))?;
     }
     let elf_frame = frame_with(elf).map_err(|e| fail(e))?;
-    let trace = services.iter().any(|s| s == "trace");
+    // Tracing writes every system call (paths, arguments, sometimes secrets) to the node's
+    // console: the console's and the system's programs only, never a manifest's own say.
+    let trace = services.iter().any(|s| s == "trace") && auth::is_machine(badge);
+    if services.iter().any(|s| s == "trace") && !trace {
+        dprintln!("procd: {binary}: `trace = true` is the console's (an admin runs it there): not traced");
+    }
     let gpu_buffer = services.iter().any(|s| s == "gpu-buffer");
     let gpu_detect = services.iter().any(|s| s == "gpu-detect");
     // argv: the program name, then the manifest/command-line words.

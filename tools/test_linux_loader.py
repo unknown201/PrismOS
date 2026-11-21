@@ -364,6 +364,9 @@ def main():
                 ('run diag-thief', b'diag: OK diagnostics refused'),
                 ('stop diag-thief', b'prism> '),
                 ('run hello-linux', b'hello from a static musl binary'),
+                # `trace = true` from a workload's manifest: not traced (the console's).
+                ('run trace-thief', b'not traced'),
+                ('stop trace-thief', b'prism> '),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
             if not (options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials or options.shares_strict):
