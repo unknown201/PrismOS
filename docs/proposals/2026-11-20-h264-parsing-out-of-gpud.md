@@ -86,12 +86,21 @@ the client: gpud's CPU per picture goes down by it, the client's (linuxd instanc
 recorderd) up by it. Units before the first key picture no longer cost a round trip. No
 switch: the safe way is not slower.
 
+Measured on the build host (release, one core): the client's parse and record for a
+picture of 30 KB takes 18 us, of 150 KB 49 us (mostly the copy of the slice data, which
+gpud made before); gpud's check takes 0.1 us whatever the size (it reads the header,
+offsets and setup, not the slice data). Five cameras at 20 pictures a second of 150 KB
+move about 5 ms of CPU a second from gpud to the clients.
+
 ## Tests
 
 - `cargo test -p prism-h264`: the robustness sweep (random streams, every truncation and
   single-byte change of a real SPS, PPS and IDR slice) runs through the client parser
   (`client::Stream::unit`) as well as every entry point; none may panic. The record check
-  is tested with every field out of range (each refused) and records cut short.
+  is tested with every field out of range (each refused) and records cut short. On a
+  genuine stream gpud's overwrites leave the parser's picture setup byte for byte (gpud
+  decodes what it decoded before); hostile records between a good client's pictures leave
+  what is checked of those unchanged (gpud keeps no stream state a record can reach).
 - The clips test (`tests/clips.rs`, camera recordings not in the repository) builds records
   with the client and checks them as gpud does.
 - QEMU has no decoder: the end-to-end decode is checked on VM 136 (see the report for what
