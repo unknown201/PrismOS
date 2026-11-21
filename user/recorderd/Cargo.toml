@@ -16,4 +16,5 @@ prism-rt.workspace = true
 prism-abi.workspace = true
 prism-store.workspace = true
 prism-rec.workspace = true
+prism-h264.workspace = true
 spin.workspace = true

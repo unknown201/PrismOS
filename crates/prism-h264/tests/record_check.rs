@@ -142,3 +142,47 @@ fn random_records_never_panic() {
         let _ = std::panic::catch_unwind(|| check(&rec).map(|c| c.data.len())).expect("check panicked");
     }
 }
+
+/// On a genuine stream gpud's overwrites change nothing: the setup it hands the engine is
+/// the one the parser made, byte for byte (what gpud decoded when it parsed the stream).
+#[test]
+fn gpuds_values_agree_with_the_parser() {
+    let rec = good();
+    let c = check(&rec).unwrap();
+    assert_eq!(&c.setup[..], &rec[wire::SETUP_AT..wire::SETUP_AT + nvdec::PIC_SETUP_BYTES]);
+    // And for each picture of a longer stream: the IDR again and again (each restarts the
+    // references, so the target and POC follow the client's DPB).
+    let mut s = Stream::new();
+    for i in 0..40 {
+        let unit = if i == 0 { annex_b(&[SPS, PPS, IDR]) } else { annex_b(&[IDR]) };
+        let Some(r) = s.unit(&unit).unwrap() else { continue };
+        let mut buf = vec![0u8; r.len()];
+        r.write(&mut buf).unwrap();
+        let c = check(&buf).unwrap_or_else(|e| panic!("picture {i}: {e}"));
+        assert_eq!(&c.setup[..], &buf[wire::SETUP_AT..wire::SETUP_AT + nvdec::PIC_SETUP_BYTES], "picture {i}");
+    }
+}
+
+/// gpud keeps no stream state a record could corrupt: a hostile client's records, refused
+/// or not, between one good client's pictures leave what is checked of those the same.
+#[test]
+fn hostile_records_do_not_disturb_another_session() {
+    let base = good();
+    let expected = check(&base).unwrap().setup;
+    let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+    for round in 0..2000 {
+        let mut bad = base.clone();
+        for _ in 0..1 + round % 8 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            let at = (seed >> 8) as usize % bad.len();
+            bad[at] = seed as u8;
+        }
+        if round % 3 == 0 {
+            bad.truncate((seed >> 20) as usize % bad.len());
+        }
+        let _ = check(&bad);
+        assert_eq!(check(&base).unwrap().setup, expected, "round {round}");
+    }
+}

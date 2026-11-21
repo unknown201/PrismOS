@@ -30,16 +30,23 @@ impl Drop for Shared {
     }
 }
 
-/// A stream the process decodes on the card: the frame its units go in and its pictures
-/// come back in (the picture from `picture_at`).
+/// A stream the process decodes on the card: the parser that makes its access units the
+/// records gpud decodes (audit F8: the camera's bytes are parsed here, in the program's own
+/// linuxd, never in gpud), and the frame the records go in and the pictures come back in.
 struct Decode {
     session: u64,
+    stream: prism_h264::client::Stream,
+    frame: Option<DecodeFrame>,
+}
+
+/// A decode's frame: the record at its start, the picture from `picture_at`.
+struct DecodeFrame {
     frame: CapSlot,
     address: u64,
     pages: u64,
     picture_at: usize,
 }
-impl Drop for Decode {
+impl Drop for DecodeFrame {
     fn drop(&mut self) {
         let _ = mem::unmap_from(0, self.address, self.pages);
         let _ = cap::delete(self.frame);
@@ -150,8 +157,8 @@ pub fn syscall(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
             if session == 0 || session > i64::MAX as u64 {
                 return Err(EIO);
             }
-            // The frame comes with the first unit, which says how large it has to be.
-            access.decodes.push(Decode { session, frame: 0, address: 0, pages: 0, picture_at: 0 });
+            // The frame comes with the first picture, which says how large it has to be.
+            access.decodes.push(Decode { session, stream: prism_h264::client::Stream::new(), frame: None });
             Ok(session as i64)
         }
         api::DECODE => {
@@ -163,29 +170,49 @@ pub fn syscall(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
             }
             let picture_len = if wanted { width * height * 3 / 2 } else { 0 };
             let d = access.decodes.iter_mut().find(|d| d.session == session).ok_or(EBADF)?;
-            if d.pages == 0 || unit_len > d.picture_at || d.picture_at + picture_len > d.pages as usize * 4096 {
-                // Room for units twice this one's size (key pictures are the large ones).
-                let picture_at = (unit_len * 2).clamp(512 << 10, api::DECODE_MAX_UNIT).div_ceil(4096) * 4096;
-                let pages = ((picture_at + picture_len.max(1)) as u64).div_ceil(4096);
-                let (frame, address) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
-                *d = Decode { session, frame, address, pages, picture_at };
-            }
             if wanted {
                 t.mm.output_slice(picture, picture_len as u64)?;
             }
+            // The unit is parsed here, into the record gpud checks and decodes. A unit with no
+            // picture, or before the stream's first IDR picture, is not sent.
+            let record = match d.stream.unit(t.mm.slice(unit, unit_len as u64)?) {
+                Ok(Some(record)) => record,
+                Ok(None) => return Ok(0),
+                Err(_) => {
+                    d.stream.failed();
+                    return Err(EIO);
+                }
+            };
+            let record_len = record.len();
+            if d.frame.as_ref().is_none_or(|f| record_len > f.picture_at || f.picture_at + picture_len > f.pages as usize * 4096) {
+                // Room for records twice this one's size (key pictures are the large ones).
+                let picture_at = (record_len * 2).clamp(512 << 10, api::DECODE_MAX_UNIT * 2).div_ceil(4096) * 4096;
+                let pages = ((picture_at + picture_len.max(1)) as u64).div_ceil(4096);
+                d.frame = None;
+                let (frame, address) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+                d.frame = Some(DecodeFrame { frame, address, pages, picture_at });
+            }
+            let f = d.frame.as_ref().unwrap();
             // SAFETY: the frame is mapped writable at `address` for the life of the
-            // `Decode`, and both ranges were checked against its size above.
-            let bytes = unsafe { core::slice::from_raw_parts_mut(d.address as *mut u8, d.pages as usize * 4096) };
-            bytes[..unit_len].copy_from_slice(t.mm.slice(unit, unit_len as u64)?);
-            let request = ipc::Message::new(p::DECODE).word(session).word(unit_len as u64).word(d.picture_at as u64).word(width as u64).word(height as u64).word(wanted as u64).cap(d.frame);
-            let reply = call(access.permit.0, request)?;
+            // `DecodeFrame`, and both ranges were checked against its size above.
+            let bytes = unsafe { core::slice::from_raw_parts_mut(f.address as *mut u8, f.pages as usize * 4096) };
+            record.write(&mut bytes[..f.picture_at]).ok_or(EIO)?;
+            let request = ipc::Message::new(p::DECODE).word(session).word(record_len as u64).word(f.picture_at as u64).word(width as u64).word(height as u64).word(wanted as u64).cap(f.frame);
+            let reply = match call(access.permit.0, request) {
+                Ok(reply) => reply,
+                Err(e) => {
+                    // What follows cannot refer to this picture: wait for the next IDR.
+                    d.stream.failed();
+                    return Err(e);
+                }
+            };
             if reply.word(0) == 0 {
                 return Ok(0);
             }
             if !wanted || (reply.word(4) as usize, reply.word(5) as usize) != (width, height) {
                 return Ok(1);
             }
-            t.mm.output_slice(picture, picture_len as u64)?.copy_from_slice(&bytes[d.picture_at..d.picture_at + picture_len]);
+            t.mm.output_slice(picture, picture_len as u64)?.copy_from_slice(&bytes[f.picture_at..f.picture_at + picture_len]);
             Ok(2)
         }
         api::PICTURE_GET => {
