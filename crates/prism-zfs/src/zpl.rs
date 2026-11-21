@@ -364,6 +364,54 @@ impl OpenFs {
     }
 }
 
+/// Everything that keeps dataset `path` from being written, beyond what keeps the whole
+/// pool from it (empty: nothing does). Only reads.
+pub fn dataset_obstacles(pool: &crate::pool::Pool, disks: &mut dyn Disks, path: &str) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    let (dirs, dataset) = pool.dsl_chain(disks, path)?;
+    let info = match pool.filesystem(disks, path) {
+        Ok(info) => info,
+        Err(Error::Unsupported(what)) => return Ok(vec![what]),
+        Err(e) => return Err(e),
+    };
+    if le64(&pool.mos_object(disks, dataset)?.bonus, 16) > 1 {
+        out.push("it has snapshots: blocks they hold cannot be freed yet (new files can be written, old ones not changed)".into());
+    }
+    for dir in &dirs {
+        let bonus = pool.mos_object(disks, *dir)?.bonus;
+        if le64(&bonus, 64) != 0 || le64(&bonus, 72) != 0 {
+            out.push("it or a parent has a quota or a reservation".into());
+            break;
+        }
+    }
+    for (name, allowed, what) in [("checksum", &[1u64, 7][..], "a checksum other than fletcher4"), ("copies", &[1][..], "more than one copy of data"), ("dnodesize", &[0][..], "large dnodes"), ("redundant_metadata", &[0][..], "redundant_metadata other than all"), ("encryption", &[0][..], "encryption"), ("refquota", &[0][..], "a quota"), ("refreservation", &[0][..], "a reservation")] {
+        if let Some(v) = pool.property(disks, &dirs, name)? {
+            if !allowed.contains(&v) {
+                out.push(what.into());
+            }
+        }
+    }
+    let record = pool.property(disks, &dirs, "recordsize")?.unwrap_or(RECORD_MAX as u64) as usize;
+    if !record.is_power_of_two() || !(512..=RECORD_MAX).contains(&record) {
+        out.push("a record size above 128K".into());
+    }
+    if info.registry.is_empty() {
+        out.push("a file system older than system attributes".into());
+    }
+    for which in 0..3 {
+        match info.accounting(which)? {
+            None => out.push("it lacks an accounting object".into()),
+            Some(table) => {
+                if !zap::is_micro(&table.block(disks, 0)?) {
+                    out.push("accounting for very many users (a fat ZAP)".into());
+                }
+            }
+        }
+    }
+    out.dedup();
+    Ok(out)
+}
+
 impl Writer {
     /// Open file system dataset `path` ("" is the root dataset) for writing, or say why
     /// it is not written. Returns a handle for the calls below.
@@ -372,36 +420,18 @@ impl Writer {
             return Ok(i);
         }
         let disks: &mut dyn Disks = &mut *disks;
+        if let Some(obstacle) = dataset_obstacles(&self.pool, disks, path)?.first() {
+            return Err(refuse(obstacle));
+        }
         let (dirs, dataset) = self.pool.dsl_chain(disks, path)?;
         let info = self.pool.filesystem(disks, path)?;
-        let phys = self.pool.mos_object(disks, dataset)?.bonus;
         // Every dataset descends from the pool's origin snapshot (transaction group 1);
         // a later one is a real snapshot, whose blocks must not be freed.
-        let held_until = le64(&phys, 16);
-        for dir in &dirs {
-            let bonus = self.pool.mos_object(disks, *dir)?.bonus;
-            if le64(&bonus, 64) != 0 || le64(&bonus, 72) != 0 {
-                return Err(refuse("it or a parent has a quota or a reservation"));
-            }
-        }
-        let property = |pool: &crate::pool::Pool, disks: &mut dyn Disks, name: &str| pool.property(disks, &dirs, name);
-        for (name, allowed, what) in [("checksum", &[1u64, 7][..], "a checksum other than fletcher4"), ("copies", &[1][..], "more than one copy of data"), ("dnodesize", &[0][..], "large dnodes"), ("redundant_metadata", &[0][..], "redundant_metadata other than all"), ("encryption", &[0][..], "encryption"), ("refquota", &[0][..], "a quota"), ("refreservation", &[0][..], "a reservation")] {
-            if let Some(v) = property(&self.pool, disks, name)? {
-                if !allowed.contains(&v) {
-                    return Err(refuse(what));
-                }
-            }
-        }
-        let record = property(&self.pool, disks, "recordsize")?.unwrap_or(RECORD_MAX as u64) as usize;
-        if !record.is_power_of_two() || !(512..=RECORD_MAX).contains(&record) {
-            return Err(refuse("a record size above 128K"));
-        }
+        let held_until = le64(&self.pool.mos_object(disks, dataset)?.bonus, 16);
+        let record = self.pool.property(disks, &dirs, "recordsize")?.unwrap_or(RECORD_MAX as u64) as usize;
         // Compression 2 is "off"; whatever else is asked for, we store lz4 (any reader
         // reads it, the pointer says what was done).
-        let compress = property(&self.pool, disks, "compression")? != Some(2);
-        if info.registry.is_empty() {
-            return Err(refuse("a file system older than system attributes"));
-        }
+        let compress = self.pool.property(disks, &dirs, "compression")? != Some(2);
         let set = Set::open(&info.os);
         self.filesystems.push(OpenFs { path: path.to_string(), dataset, dirs, set, info, usage: Usage::default(), compress, record, held_until, gone: Vec::new(), before: BTreeMap::new() });
         Ok(self.filesystems.len() - 1)
@@ -538,6 +568,40 @@ impl Writer {
         fs.unlink(&mut *disks, parent, name, now)?;
         fs.set.delete(&mut *disks, id, txg)?;
         fs.gone.push(id);
+        Ok(())
+    }
+
+    /// Move `name` of folder `parent` to `new_name` in folder `new_parent` (the same
+    /// folder to only rename). A name that exists there already is an error: nothing is
+    /// replaced.
+    pub fn rename(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, new_parent: u64, new_name: &str, now: Time) -> Result<()> {
+        let fs = self.fs(fs)?;
+        let value = fs.entry(&mut *disks, parent, name)?.ok_or(Error::Io(format!("no {name:?}")))?;
+        if fs.entry(&mut *disks, new_parent, new_name)?.is_some() {
+            return Err(Error::Io(format!("{new_name:?} exists already")));
+        }
+        let id = value & 0xFFFF_FFFF_FFFF;
+        if value >> 60 == 4 && new_parent != parent {
+            // A folder cannot move into itself or anything below itself.
+            let mut up = new_parent;
+            for _ in 0..4096 {
+                if up == id {
+                    return Err(Error::Io(format!("{name:?} cannot move into itself")));
+                }
+                let bonus = fs.object(&mut *disks, up)?.dnode.bonus.clone();
+                let above = fs.get(&bonus, "ZPL_PARENT")?;
+                if above == up {
+                    break;
+                }
+                up = above;
+            }
+        }
+        fs.unlink(&mut *disks, parent, name, now)?;
+        fs.link(&mut *disks, new_parent, new_name, value, now)?;
+        let mut bonus = fs.object(&mut *disks, id)?.dnode.bonus.clone();
+        fs.set_words(&mut bonus, "ZPL_PARENT", &[new_parent])?;
+        fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
+        fs.set.object(&mut *disks, id)?.dnode.bonus = bonus;
         Ok(())
     }
 

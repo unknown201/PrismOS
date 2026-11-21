@@ -7,6 +7,7 @@
 
 use alloc::collections::BTreeMap;
 use alloc::format;
+use alloc::string::String;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -683,6 +684,42 @@ pub(crate) fn zap_change(object: &mut Object, disks: &mut dyn Disks, name: &str,
     object.write(disks, 0, &block)
 }
 
+/// Everything about the pool as a whole that keeps it from being opened for writing
+/// (empty: nothing does). Only reads.
+pub fn pool_obstacles(pool: &Pool, disks: &mut dyn Disks) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for l in &pool.labels {
+        if l.state != label::STATE_EXPORTED {
+            out.push(format!("vdev {}: the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.vdev_id, l.hostname));
+        }
+        if let Some(special) = l.special {
+            out.push(format!("vdev {}: {special}", l.vdev_id));
+        }
+        if l.ashift != pool.labels[0].ashift || !(9..=13).contains(&l.ashift) {
+            out.push(format!("vdev {}: vdevs with different or unusual sector sizes", l.vdev_id));
+        }
+    }
+    let (_, write) = pool.active_features(disks)?;
+    for f in write.iter().filter(|f| !WRITABLE.contains(&f.as_str())) {
+        out.push(format!("feature {f} is in use"));
+    }
+    let directory = pool.table(disks, 1)?;
+    let entry = |name: &str| directory.iter().find(|e| e.name == name);
+    if entry("com.delphix:zpool_checkpoint").is_some() {
+        out.push("the pool has a checkpoint".into());
+    }
+    if entry("scan").is_some_and(|e| e.values.get(1) == Some(&1)) {
+        out.push("a scrub or resilver is in progress".into());
+    }
+    for (name, _, dataset) in pool.head_datasets(disks)? {
+        let log = pool.dataset_objset(disks, dataset)?.intent_log()?;
+        if !crate::zil::is_empty(disks, &log)? {
+            out.push(format!("dataset {name:?} has an intent log to replay"));
+        }
+    }
+    Ok(out)
+}
+
 fn why(what: &str) -> Error {
     Error::Unsupported(format!("not opened for writing: {what}"))
 }
@@ -691,36 +728,12 @@ impl Writer {
     /// Open the pool on `disks` for writing, or say why not. Nothing is written here.
     pub fn open(disks: &mut dyn DisksMut) -> Result<Writer> {
         let pool = Pool::open(&mut *disks)?;
-        for l in &pool.labels {
-            if l.state != label::STATE_EXPORTED {
-                return Err(why(&format!("the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.hostname)));
-            }
-            if let Some(special) = l.special {
-                return Err(why(special));
-            }
-            if l.ashift != pool.labels[0].ashift || !(9..=13).contains(&l.ashift) {
-                return Err(why("vdevs with different or unusual sector sizes"));
-            }
+        if let Some(obstacle) = pool_obstacles(&pool, &mut *disks)?.first() {
+            return Err(why(obstacle));
         }
         let (read, write) = pool.active_features(&mut *disks)?;
-        if let Some(f) = write.iter().find(|f| !WRITABLE.contains(&f.as_str())) {
-            return Err(why(&format!("feature {f} is in use")));
-        }
         let directory = pool.table(&mut *disks, 1)?;
         let entry = |name: &str| directory.iter().find(|e| e.name == name);
-        if entry("com.delphix:zpool_checkpoint").is_some() {
-            return Err(why("the pool has a checkpoint"));
-        }
-        if entry("scan").is_some_and(|e| e.values.get(1) == Some(&1)) {
-            return Err(why("a scrub or resilver is in progress"));
-        }
-        let datasets = pool.head_datasets(&mut *disks)?;
-        for (name, _, dataset) in &datasets {
-            let log = pool.dataset_objset(&mut *disks, *dataset)?.intent_log()?;
-            if !crate::zil::is_empty(&mut *disks, &log)? {
-                return Err(why(&format!("dataset {name:?} has an intent log to replay")));
-            }
-        }
         let root = entry("root_dataset").ok_or(Error::Corrupt("the pool has no root dataset"))?.number();
         let root_bonus = pool.mos_object(&mut *disks, root)?.bonus;
         let children = le64(root_bonus.get(32..40).ok_or(Error::Corrupt("dataset directory: short"))?, 0);

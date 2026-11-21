@@ -11,6 +11,7 @@
 //!   mkdir <dataset> <folder> <name>
 //!   rm <dataset> <folder> <name>            remove a file
 //!   rmdir <dataset> <folder> <name>         remove an empty folder
+//!   mv <dataset> <folder> <name> <folder> <name>   rename or move
 //!   many <dataset> <folder> <prefix> <n>    n small files named <prefix>0, <prefix>1, ...
 //!   commit                                  end the transaction group here
 use std::fs::{File, OpenOptions};
@@ -100,6 +101,12 @@ fn main() {
                     "rm" => writer.remove_file(&mut disks, fs, folder, arg(3), when).expect("rm"),
                     _ => writer.rmdir(&mut disks, fs, folder, arg(3), when).expect("rmdir"),
                 }
+            }
+            "mv" => {
+                let fs = writer.open_fs(&mut disks, arg(1)).expect("the dataset");
+                let from = writer.lookup(&mut disks, fs, arg(2)).expect("the folder");
+                let to = writer.lookup(&mut disks, fs, arg(4)).expect("the target folder");
+                writer.rename(&mut disks, fs, from, arg(3), to, arg(5), when).expect("mv");
             }
             // `many <dataset> <folder> <prefix> <count>`: that many small files.
             "many" => {

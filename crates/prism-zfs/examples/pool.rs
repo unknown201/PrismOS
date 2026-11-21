@@ -152,6 +152,21 @@ layouts: {:?}", fs.layouts);
                 std::process::exit(1);
             }
         }
+        // Could this pool be written, and each of its datasets: `ready` (only reads).
+        "ready" => {
+            let obstacles = prism_zfs::txg::pool_obstacles(&pool, disks).expect("the pool's state");
+            println!("the pool: {}", if obstacles.is_empty() { "nothing in the way".into() } else { format!("{} obstacle(s)", obstacles.len()) });
+            for o in &obstacles {
+                println!("  {o}");
+            }
+            for (name, _, _) in pool.head_datasets(disks).expect("datasets") {
+                match prism_zfs::zpl::dataset_obstacles(&pool, disks, &name) {
+                    Ok(o) if o.is_empty() => println!("dataset {name:?}: nothing in the way"),
+                    Ok(o) => println!("dataset {name:?}: {}", o.join("; ")),
+                    Err(e) => println!("dataset {name:?}: cannot be examined: {e:?}"),
+                }
+            }
+        }
         // What a writer must know before it may write: `space [vdev metaslab]`.
         "space" => {
             for l in &pool.labels {

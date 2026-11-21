@@ -140,6 +140,18 @@ def scenarios():
         'soak': dict(
             what='the pool left by 3000 random operations of the host soak test',
             rounds=3000, ops=[], checks=[]),
+        'rename': dict(
+            what='rename and move files and folders, within and between small and large folders',
+            untouched='code empty link',
+            ops=[f"mv skydrive / hello.txt / hello-renamed.txt then mv skydrive /photos small.bin /many moved-small.bin then mv skydrive /photos 2024 / year "
+                 f"then mv skydrive /many file-with-a-long-enough-name-9.txt /year nine.txt then commit then mkdir skydrive /year deep then mv skydrive / year /photos year-in-photos "
+                 f"then put skydrive /photos/year-in-photos/deep ours-new.bin {i('mid.bin')} then mv skydrive /photos/year-in-photos/deep ours-new.bin /many {long_name}"],
+            checks=["cd /tank/skydrive && [ \"$(cat hello-renamed.txt)\" = 'hello from openzfs' ] && [ ! -e hello.txt ] && [ $(stat -c %s many/moved-small.bin) -eq 700 ] && [ ! -e photos/small.bin ]",
+                    "cd /tank/skydrive && [ \"$(cat photos/year-in-photos/nine.txt)\" = 9 ] && [ $(stat -c %s photos/year-in-photos/random.bin) -eq 3072000 ] && [ ! -e year ] && [ ! -e photos/2024 ]",
+                    expect(f'many/{long_name}', f['mid.bin']),
+                    "cd /tank/skydrive && [ \"$(stat -c '%h %s' photos)\" = '3 3' ] && [ \"$(stat -c '%h %s' photos/year-in-photos)\" = '3 5' ] && [ \"$(stat -c '%h %s' photos/year-in-photos/deep)\" = '2 2' ] && [ $(ls many | wc -l) -eq 3001 ]",
+                    # The parent each moved object records is what `..` and path lookups from it use.
+                    "cd /tank/skydrive/photos/year-in-photos/deep && [ \"$(cd .. && pwd)\" = /tank/skydrive/photos/year-in-photos ] && find /tank/skydrive -inum $(stat -c %i /tank/skydrive/many/moved-small.bin) | grep -q moved-small"]),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],
