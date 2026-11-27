@@ -20,7 +20,9 @@ use prism_zfs::{Disks, DisksMut, Error, Result};
 
 fn images() -> Option<Vec<PathBuf>> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/zfs-vm");
-    let paths = vec![dir.join("base0.img"), dir.join("base1.img")];
+    // PRISM_ZFS_BASE=aged runs the same tests on the aged pool (tools/fixtures/zfs-aged.sh).
+    let base = std::env::var("PRISM_ZFS_BASE").unwrap_or("base".into());
+    let paths = vec![dir.join(format!("{base}0.img")), dir.join(format!("{base}1.img"))];
     if paths.iter().all(|p| p.exists()) {
         Some(paths)
     } else {

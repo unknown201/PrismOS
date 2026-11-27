@@ -152,6 +152,18 @@ layouts: {:?}", fs.layouts);
                 std::process::exit(1);
             }
         }
+        // The blocks that files share (cloned): `clones`.
+        "clones" => {
+            for vdev in 0..pool.labels.len() as u64 {
+                match prism_zfs::brt::Table::open(&pool, disks, vdev).expect("the table") {
+                    None => println!("vdev {vdev}: no cloned blocks"),
+                    Some(mut table) => {
+                        let all = table.all(&pool, disks).expect("its entries");
+                        println!("vdev {vdev}: {} shared blocks, {} references beyond the first; e.g. {:x?}", all.len(), all.values().sum::<u64>(), all.iter().take(4).collect::<Vec<_>>());
+                    }
+                }
+            }
+        }
         // Could this pool be written, and each of its datasets: `ready` (only reads).
         "ready" => {
             let obstacles = prism_zfs::txg::pool_obstacles(&pool, disks).expect("the pool's state");

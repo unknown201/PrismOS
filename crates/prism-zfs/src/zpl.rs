@@ -740,7 +740,7 @@ impl Writer {
     /// space: they belong to the pool only once the transaction group commits).
     pub fn flush_data(&mut self, disks: &mut dyn DisksMut, fs: usize) -> Result<()> {
         let fs = self.filesystems.get_mut(fs).ok_or(Error::Io("no such open file system".into()))?;
-        let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &self.clones, usage: fs.usage };
+        let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &mut self.clones, unshared: &mut self.unshared, usage: fs.usage };
         fs.set.flush_file_data(&mut ctx)?;
         fs.usage = ctx.usage;
         fs.unflushed = 0;
@@ -908,7 +908,7 @@ impl Writer {
     pub(crate) fn sync_filesystems(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
         for i in 0..self.filesystems.len() {
             let fs = &mut self.filesystems[i];
-            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &self.clones, usage: fs.usage };
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: false, lz4: self.lz4, compress_data: fs.compress, raw: false, held_until: fs.held_until, clones: &mut self.clones, unshared: &mut self.unshared, usage: fs.usage };
             let root = fs.sync(&mut ctx)?;
             fs.usage = ctx.usage;
             let (dataset, usage) = (fs.dataset, fs.usage);

@@ -9,6 +9,7 @@
 //! holds; the first block of each dataset's intent log; and the blocks waiting in the
 //! pool's lists of deferred frees.
 
+use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
@@ -43,6 +44,9 @@ struct Walk<'a> {
     data: bool,
     referenced: Vec<Ranges>,
     report: Report,
+    /// Blocks that files share, per vdev: offset -> (references beyond the first that the
+    /// pool's table records, such references met, the block's bytes on that vdev).
+    shared: Vec<BTreeMap<u64, (u64, u64, u64)>>,
     /// Running totals of what `visit` saw: bytes on disk, stored bytes, and bytes as
     /// accounting counts "uncompressed".
     seen: [u64; 3],
@@ -70,8 +74,15 @@ impl Walk<'_> {
             }
             match self.referenced.get_mut(dva.vdev as usize) {
                 Some(r) => {
+                    if let Some(entry) = self.shared.get_mut(dva.vdev as usize).and_then(|s| s.get_mut(&dva.offset)) {
+                        entry.2 = dva.asize;
+                    }
                     if r.add(dva.offset, dva.asize).is_err() {
-                        self.problem(format!("{what}: vdev {} offset {:#x} is referenced twice", dva.vdev, dva.offset));
+                        // Twice is right for a block the table of shared blocks lists.
+                        match self.shared.get_mut(dva.vdev as usize).and_then(|s| s.get_mut(&dva.offset)) {
+                            Some(entry) => entry.1 += 1,
+                            None => self.problem(format!("{what}: vdev {} offset {:#x} is referenced twice", dva.vdev, dva.offset)),
+                        }
                     }
                 }
                 None => self.problem(format!("{what}: a block on vdev {} which the pool does not have", dva.vdev)),
@@ -196,7 +207,14 @@ impl Walk<'_> {
 
 /// Check the pool. `data`: also read every file block (every checksum, as a scrub does).
 pub fn check(pool: &Pool, disks: &mut dyn Disks, data: bool) -> Result<Report> {
-    let mut walk = Walk { disks, data, referenced: pool.labels.iter().map(|_| Ranges::new()).collect(), report: Report::default(), seen: [0; 3] };
+    let mut shared = Vec::new();
+    for vdev in 0..pool.labels.len() as u64 {
+        shared.push(match crate::brt::Table::open(pool, disks, vdev)? {
+            Some(mut table) => table.all(pool, disks)?.iter().map(|(offset, extra)| (*offset, (*extra, 0, 0))).collect(),
+            None => BTreeMap::new(),
+        });
+    }
+    let mut walk = Walk { disks, data, referenced: pool.labels.iter().map(|_| Ranges::new()).collect(), report: Report::default(), shared, seen: [0; 3] };
     // The meta object set, noting the datasets and the lists of deferred frees.
     let mut datasets: Vec<(u64, BlkPtr, u64, [u64; 3])> = Vec::new();
     walk.objset(&pool.uberblock.root, 0, "the meta object set", &mut |_, number, d| {
@@ -244,6 +262,35 @@ pub fn check(pool: &Pool, disks: &mut dyn Disks, data: bool) -> Result<Report> {
                 walk.report.accounting.push(format!("dataset {name:?}: {line}"));
             }
         }
+    }
+    // The tables' own totals: shared blocks, their bytes and the bytes sharing saves
+    // (a block's bytes once per reference beyond the first), and the count of shared
+    // blocks per stretch of the vdev.
+    for vdev in 0..pool.labels.len() as u64 {
+        let Some(table) = crate::brt::Table::open(pool, walk.disks, vdev)? else { continue };
+        let entries = &walk.shared[vdev as usize];
+        let found = [entries.len() as u64, entries.values().map(|e| e.2).sum::<u64>(), entries.values().map(|e| e.0 * e.2).sum::<u64>()];
+        let claimed = [table.total, table.used_bytes, table.saved_bytes];
+        if found != claimed {
+            walk.report.accounting.push(format!("vdev {vdev}: the table of shared blocks says {claimed:?} (blocks, bytes shared, bytes saved), its entries add up to {found:?}"));
+        }
+        let counts = pool.mos_object(walk.disks, table.counts)?;
+        let mut per_stretch: BTreeMap<u64, u64> = BTreeMap::new();
+        for offset in entries.keys() {
+            *per_stretch.entry(offset / table.stretch).or_default() += 1;
+        }
+        let stored = counts.read(walk.disks, 0, ((counts.max_block + 1) * counts.block_size as u64) as usize)?;
+        for (i, raw) in stored.chunks_exact(2).enumerate() {
+            let (has, want) = (u16::from_le_bytes([raw[0], raw[1]]) as u64, per_stretch.get(&(i as u64)).copied().unwrap_or(0));
+            if has != want && walk.report.accounting.len() < 50 {
+                walk.report.accounting.push(format!("vdev {vdev}: stretch {i} of the table of shared blocks counts {has} blocks, it has {want} entries there"));
+            }
+        }
+    }
+    // Every shared block is referenced as often as its table entry says.
+    let off: Vec<String> = walk.shared.iter().enumerate().flat_map(|(v, s)| s.iter().filter(|(_, e)| e.0 != e.1).map(move |(o, e)| format!("vdev {v} offset {o:#x}: the table of shared blocks says {} references beyond the first, {} were found", e.0, e.1))).take(10).collect();
+    for line in off {
+        walk.problem(line);
     }
     let directory = pool.table(walk.disks, 1)?;
     for name in ["free_bpobj", "sync_bplist"] {

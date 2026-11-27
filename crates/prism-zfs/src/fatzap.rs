@@ -375,6 +375,88 @@ impl Table {
     }
 }
 
+/// Every entry of a fat ZAP whose keys are 64-bit numbers (not names), as (key, first
+/// number of the value). `block` gives a block of the object by number.
+pub fn number_keys(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<Vec<(u64, u64)>> {
+    let header = block(0)?;
+    if header.len() < 1024 || le64(&header, 0) != BLOCK_HEADER || le64(&header, 8) != HEADER_MAGIC {
+        return Err(Error::Corrupt("zap: not a fat ZAP"));
+    }
+    // Flag 2: the keys are arrays of 64-bit numbers.
+    if le64(&header, 96) & 2 == 0 {
+        return Err(Error::Corrupt("zap: its keys are names, not numbers"));
+    }
+    let mut out = Vec::new();
+    for id in 1..=max_block {
+        let b = block(id)?;
+        if b.len() < 1024 || le64(&b, 0) != BLOCK_LEAF || u32::from_le_bytes(b[24..28].try_into().unwrap()) != LEAF_MAGIC {
+            continue; // part of the pointer table, or never used
+        }
+        let leaf = Leaf { b };
+        for i in 0..leaf.chunks() as u16 {
+            let at = leaf.chunk(i);
+            if leaf.b[at] != CHUNK_ENTRY {
+                continue;
+            }
+            // A key of one number: eight bytes, big-endian like every array in a leaf.
+            let (width, count) = (leaf.b[at + 1], le16(&leaf.b, at + 10));
+            if le16(&leaf.b, at + 6) != 1 || !matches!((width, count), (8, 1..) | (1, 8)) {
+                return Err(Error::Unsupported(alloc::format!("a number-keyed ZAP entry of an unexpected shape (key of {} numbers, value of {count} numbers of {width} bytes)", le16(&leaf.b, at + 6))));
+            }
+            let key = leaf.array(le16(&leaf.b, at + 4), 8)?;
+            let value: [u8; 8] = leaf.array(le16(&leaf.b, at + 8), 8)?.try_into().unwrap();
+            // A value stored as eight single bytes is a number as the writing machine
+            // held it (little-endian here); one stored as a number is big-endian.
+            let value = if width == 1 { u64::from_le_bytes(value) } else { u64::from_be_bytes(value) };
+            out.push((u64::from_be_bytes(key.try_into().unwrap()), value));
+        }
+    }
+    Ok(out)
+}
+
+/// In a fat ZAP whose keys are numbers: give `key` the value `value`, or remove it
+/// (None). The entry must exist. (It is found by looking through the leaves, so this
+/// does not depend on how number keys are hashed.)
+pub fn number_key_set(blocks: &mut dyn Blocks, max_block: u64, key: u64, value: Option<u64>) -> Result<()> {
+    let mut header = blocks.get(0)?;
+    if header.len() < 1024 || le64(&header, 0) != BLOCK_HEADER || le64(&header, 8) != HEADER_MAGIC || le64(&header, 96) & 2 == 0 {
+        return Err(Error::Corrupt("zap: not a fat ZAP with number keys"));
+    }
+    for id in 1..=max_block {
+        let b = blocks.get(id)?;
+        if b.len() < 1024 || le64(&b, 0) != BLOCK_LEAF || u32::from_le_bytes(b[24..28].try_into().unwrap()) != LEAF_MAGIC {
+            continue;
+        }
+        let mut leaf = Leaf { b };
+        for i in 0..leaf.chunks() as u16 {
+            let at = leaf.chunk(i);
+            if leaf.b[at] != CHUNK_ENTRY || le16(&leaf.b, at + 6) != 1 || leaf.array(le16(&leaf.b, at + 4), 8)? != key.to_be_bytes() {
+                continue;
+            }
+            match value {
+                Some(v) => {
+                    let (width, count) = (leaf.b[at + 1], le16(&leaf.b, at + 10));
+                    let bytes = match (width, count) {
+                        (1, 8) => v.to_le_bytes(),
+                        (8, 1) => v.to_be_bytes(),
+                        _ => return Err(Error::Unsupported("a number-keyed ZAP entry of an unexpected shape".into())),
+                    };
+                    let chunk = leaf.checked(le16(&leaf.b, at + 8))?;
+                    leaf.b[chunk + 1..chunk + 9].copy_from_slice(&bytes);
+                }
+                None => {
+                    leaf.remove(i)?;
+                    let entries = le64(&header, 72).checked_sub(1).ok_or(Error::Corrupt("zap: fewer entries than it has"))?;
+                    put64(&mut header, 72, entries);
+                    blocks.put(0, &header)?;
+                }
+            }
+            return blocks.put(id, &leaf.b);
+        }
+    }
+    Err(Error::Corrupt("zap: a number key that is not there"))
+}
+
 /// The value (its first number) of `name`, if the object has it.
 pub fn lookup(blocks: &mut dyn Blocks, name: &str) -> Result<Option<u64>> {
     let table = Table::open(blocks)?;

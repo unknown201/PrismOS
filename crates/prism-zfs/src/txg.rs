@@ -62,17 +62,13 @@ pub(crate) struct Sync<'a> {
     /// Blocks born in this transaction group or earlier are held by a snapshot of the
     /// dataset at hand: they cannot be freed here (0: nothing is held).
     pub held_until: u64,
-    /// Per vdev, the pool's table of cloned blocks, if it has any (`block_cloning`).
-    pub clones: &'a [Option<Clones>],
+    /// Per vdev, the pool's table of blocks that files share, if it has any
+    /// (`block_cloning`).
+    pub clones: &'a mut [Option<crate::brt::Table>],
+    /// Shared blocks a file let go of here: (vdev, offset, bytes, references beyond the
+    /// first that are left). The commit takes them out of the pool's table.
+    pub unshared: &'a mut Vec<(u64, u64, u64, u64)>,
     pub usage: Usage,
-}
-
-/// A vdev's block reference table, as far as a free must know it: the object whose data
-/// counts the cloned blocks per range of the vdev.
-#[derive(Debug, Clone, Copy)]
-pub(crate) struct Clones {
-    object: u64,
-    range: u64,
 }
 
 impl Sync<'_> {
@@ -91,11 +87,21 @@ impl Sync<'_> {
         for dva in dvas {
             // A block that other files share (a clone) is un-referenced, not freed:
             // that is not built, so such a free is refused.
-            if let Some(Some(clones)) = self.clones.get(dva.vdev as usize) {
-                let counts = self.pool.mos_object(&mut *self.disks, clones.object)?;
-                let at = dva.offset / clones.range * 2;
-                if at + 2 <= (counts.max_block + 1) * counts.block_size as u64 && counts.read(&mut *self.disks, at, 2)? != [0, 0] {
-                    return Err(Error::Unsupported("freeing a block in a range with cloned blocks (the block reference table is only read)".into()));
+            // A block that other files share is not freed: it has one reference less.
+            if let Some(Some(table)) = self.clones.get_mut(dva.vdev as usize) {
+                let extra = table.extra_references(self.pool, &mut *self.disks, dva.offset)?;
+                if extra > 0 {
+                    let entries = table.loaded.as_mut().ok_or(Error::Corrupt("the table of shared blocks is not loaded"))?;
+                    if extra == 1 && entries.len() == 1 {
+                        return Err(Error::Unsupported("letting go of the last shared block of a vdev (removing its table is not built)".into()));
+                    }
+                    if extra == 1 {
+                        entries.remove(&dva.offset);
+                    } else {
+                        entries.insert(dva.offset, extra - 1);
+                    }
+                    self.unshared.push((dva.vdev, dva.offset, dva.asize, extra - 1));
+                    continue;
                 }
             }
             self.alloc.free(self.pool, &mut *self.disks, dva, bp.birth == self.txg)?;
@@ -632,7 +638,8 @@ pub struct Writer {
     usage: Usage,
     pub(crate) lz4: bool,
     pub(crate) filesystems: Vec<crate::zpl::OpenFs>,
-    pub(crate) clones: Vec<Option<Clones>>,
+    pub(crate) clones: Vec<Option<crate::brt::Table>>,
+    pub(crate) unshared: Vec<(u64, u64, u64, u64)>,
     two_word_entries: bool,
     /// The pool's table of log space maps, when it uses them.
     log_zap: Option<u64>,
@@ -837,17 +844,7 @@ impl Writer {
         // (entries table, size, byte order, total count, range size).
         let mut clones = Vec::new();
         for vdev in 0..pool.labels.len() {
-            let table = match entry(&format!("com.fudosecurity:brt:vdev:{vdev}")) {
-                Some(e) => {
-                    let bonus = pool.mos_object(&mut *disks, e.number())?.bonus;
-                    if bonus.len() < 40 || le64(&bonus, 32) == 0 {
-                        return Err(Error::Corrupt("block reference table: short"));
-                    }
-                    (le64(&bonus, 24) != 0).then_some(Clones { object: e.number(), range: le64(&bonus, 32) })
-                }
-                None => None,
-            };
-            clones.push(table);
+            clones.push(crate::brt::Table::open(&pool, &mut *disks, vdev as u64)?);
         }
         let alloc = Allocator::new(&pool, &mut *disks)?;
         let mos = Set::open(&pool.mos);
@@ -865,6 +862,7 @@ impl Writer {
             },
             filesystems: Vec::new(),
             clones,
+            unshared: Vec::new(),
             mos_dir,
             root_dir: root,
             pool,
@@ -1077,6 +1075,36 @@ impl Writer {
         Ok(())
     }
 
+    /// Take the shared blocks that files let go of in this transaction group out of the
+    /// pool's table: the entry's count (or the entry), the count of its stretch of the
+    /// vdev, and the table's totals.
+    fn settle_unshared(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
+        for (vdev, offset, bytes, left) in core::mem::take(&mut self.unshared) {
+            let table = self.clones[vdev as usize].as_ref().ok_or(Error::Corrupt("a shared block on a vdev without a table"))?;
+            let (counts, entries, stretch) = (table.counts, table.entries, table.stretch);
+            let object = self.mos.object(&mut *disks, entries)?;
+            let max = object.dnode.max_block;
+            fatzap::number_key_set(&mut ObjectBlocks { object, disks: &mut *disks }, max, offset, (left > 0).then_some(left))?;
+            let object = self.mos.object(&mut *disks, counts)?;
+            let gone = (left == 0) as u64;
+            // The reference's bytes are no longer saved; and with the last reference
+            // beyond the first gone, the block is no longer a shared one: one entry less
+            // in its stretch of the vdev and in all, its bytes no longer shared.
+            if gone == 1 {
+                let at = offset / stretch * 2;
+                let count = u16::from_le_bytes(object.read(&mut *disks, at, 2)?.try_into().unwrap()).checked_sub(1).ok_or(Error::Corrupt("the table of shared blocks counts fewer than it holds"))?;
+                object.write(&mut *disks, at, &count.to_le_bytes())?;
+            }
+            let mut bonus = object.dnode.bonus.clone();
+            for (at, less) in [(24, gone), (48, bytes), (40, gone * bytes)] {
+                let v = le64(&bonus, at).checked_sub(less).ok_or(Error::Corrupt("the table of shared blocks totals less than it holds"))?;
+                bonus[at..at + 8].copy_from_slice(&v.to_le_bytes());
+            }
+            object.dnode.bonus = bonus;
+        }
+        Ok(())
+    }
+
     /// Charge space to the dataset directories: each dataset's to its own directory and,
     /// as a child's, to every parent; the meta object set's to `$MOS` and, as a child's,
     /// to the root. Idempotent: computed from the directories as of the last commit.
@@ -1118,6 +1146,7 @@ impl Writer {
     pub fn commit(&mut self, disks: &mut dyn DisksMut, timestamp: u64) -> Result<()> {
         let mut state = Commit::default();
         self.sync_filesystems(&mut *disks)?;
+        self.settle_unshared(&mut *disks)?;
         if let Some(zap) = self.log_zap {
             self.tend_logs(&mut *disks, &mut state, zap)?;
         }
@@ -1129,7 +1158,7 @@ impl Writer {
             let before = (self.alloc.generation, self.usage);
             self.log_space(&mut *disks, &mut state)?;
             self.charge_dirs(&mut *disks)?;
-            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, held_until: 0, clones: &[], usage: self.usage };
+            let mut ctx = Sync { disks: &mut *disks, pool: &self.pool, alloc: &mut self.alloc, txg: self.txg, mos: true, lz4: self.lz4, compress_data: true, raw: pass >= 3, held_until: 0, clones: &mut [], unshared: &mut Vec::new(), usage: self.usage };
             root = self.mos.sync(&mut ctx)?;
             self.usage = ctx.usage;
             if (self.alloc.generation, self.usage) == before && pass > 0 {
@@ -1166,6 +1195,9 @@ impl Writer {
         self.mos = Set::open(&self.pool.mos);
         self.usage = Usage::default();
         self.reopen_filesystems(&mut *disks)?;
+        for vdev in 0..self.clones.len() {
+            self.clones[vdev] = crate::brt::Table::open(&self.pool, &mut *disks, vdev as u64)?;
+        }
         self.txg += 1;
         Ok(())
     }
