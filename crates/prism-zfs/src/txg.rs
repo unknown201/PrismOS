@@ -644,6 +644,11 @@ const DIR_BREAKDOWN: usize = 104;
 const BREAKDOWN_HEAD: usize = 0;
 const BREAKDOWN_CHILD: usize = 2;
 
+/// How a pool we have open names its holder in its labels: OpenZFS refuses to import a
+/// pool that is in use by a host with another id unless it is forced to.
+pub const HOST_ID: u64 = 0x5072_6973;
+pub const HOST_NAME: &str = "prismos";
+
 /// A pool open for writing.
 pub struct Writer {
     pub pool: Pool,
@@ -809,7 +814,10 @@ pub fn pool_obstacles(pool: &Pool, disks: &mut dyn Disks) -> Result<Vec<String>>
 fn obstacles(pool: &Pool, disks: &mut dyn Disks, crashed: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for l in &pool.labels {
-        if l.state != label::STATE_EXPORTED && !(crashed && l.state == label::STATE_ACTIVE) {
+        // In use by us is our own unfinished business (we stopped without exporting;
+        // we leave no intent logs): it is ours to open again.
+        let ours = l.state == label::STATE_ACTIVE && l.hostid == HOST_ID;
+        if l.state != label::STATE_EXPORTED && !ours && !(crashed && l.state == label::STATE_ACTIVE) {
             out.push(format!("vdev {}: the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.vdev_id, l.hostname));
         }
         if let Some(special) = l.special {
@@ -908,7 +916,7 @@ impl Writer {
             }
         }
         let mos = Set::open(&pool.mos);
-        Ok(Writer {
+        let mut writer = Writer {
             txg: pool.txg + 1,
             alloc,
             mos,
@@ -927,7 +935,54 @@ impl Writer {
             mos_dir,
             root_dir: root,
             pool,
-        })
+        };
+        // From here on the pool is ours: its labels say so before anything else is
+        // written.
+        writer.mark(disks, label::STATE_ACTIVE)?;
+        Ok(writer)
+    }
+
+    /// Write the pool's state and its holder into every label of every disk: the first
+    /// and third label of each, a flush, then the second and fourth (as OpenZFS orders
+    /// label writes: a crash leaves one of each pair whole).
+    fn mark(&mut self, disks: &mut dyn DisksMut, state: u64) -> Result<()> {
+        use label::{CONFIG_AT, CONFIG_BYTES, NewValue};
+        let edits = [("state", NewValue::Number(state)), ("txg", NewValue::Number(self.pool.txg)), ("hostid", NewValue::Number(HOST_ID)), ("hostname", NewValue::Text(HOST_NAME))];
+        for pair in [[0usize, 2], [1, 3]] {
+            for vdev in 0..self.pool.labels.len() as u64 {
+                let offsets = label::label_offsets(disks.size(vdev)?);
+                // The configuration as any whole label of this disk has it.
+                let mut current = None;
+                for at in offsets {
+                    let mut region = vec![0u8; CONFIG_BYTES];
+                    disks.read(vdev, at + CONFIG_AT as u64, &mut region)?;
+                    if label::tail_verifies(&region, at + CONFIG_AT as u64) {
+                        current = Some(region);
+                        break;
+                    }
+                }
+                let current = current.ok_or(Error::Corrupt("label: no whole label on a disk"))?;
+                for l in pair {
+                    let at = offsets[l] + CONFIG_AT as u64;
+                    let mut region = label::edit_config(&current, &edits)?;
+                    label::tail_seal(&mut region, at);
+                    disks.write(vdev, at, &region)?;
+                }
+            }
+            disks.flush()?;
+        }
+        for l in self.pool.labels.iter_mut() {
+            (l.state, l.hostid, l.hostname) = (state, HOST_ID, HOST_NAME.into());
+        }
+        Ok(())
+    }
+
+    /// Commit what is open and hand the pool back: its labels say "exported", and any
+    /// system may import it. (A writer that is dropped without this leaves the pool
+    /// marked as ours; we open it again, OpenZFS only when forced.)
+    pub fn export(mut self, disks: &mut dyn DisksMut, timestamp: u64) -> Result<()> {
+        self.commit(&mut *disks, timestamp)?;
+        self.mark(disks, label::STATE_EXPORTED)
     }
 
     /// Make the next commit write a new meta object set even if nothing changed (the

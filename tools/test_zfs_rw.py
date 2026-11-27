@@ -210,6 +210,11 @@ def scenarios():
         'replay': dict(
             what='a pool whose machine stopped dead: its intent log replayed by us gives what OpenZFS gives replaying the same pool',
             source='crashed', untouched='', ops=['replay'], checks=[], **{'import': '-f'}),
+        'held': dict(
+            what='a pool we stopped using without exporting it: OpenZFS refuses it as in use by another system until forced',
+            ops=[f"put skydrive / ours-held.bin {i('mid.bin')} then leave-open"],
+            before=["! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; cat /tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid=50726973 /tmp/refused"],
+            checks=[expect('ours-held.bin', f['mid.bin'])], **{'import': '-f'}),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],
@@ -280,7 +285,10 @@ def run(name, scenario, keep):
         return False
     paths = scenario.get('untouched', EVERYTHING)
     untouched = [f"[ $({UNTOUCHED.format(paths=paths)}) = {base_hash(paths)} ]"] if paths else []
-    commands = [ZDB, f'zpool import {scenario.get("import", "")} -d /dev/loop0 -d /dev/loop1 tank', *scenario['checks'], *untouched, OBJECTS,
+    # The VM gets a host id of its own, so that OpenZFS tells "exported" from "in use by
+    # another system" (ours is another).
+    commands = ['zgenhostid -f 0a0b0c0d', ZDB, *scenario.get('before', []),
+                f'zpool import {scenario.get("import", "")} -d /dev/loop0 -d /dev/loop1 tank', *scenario['checks'], *untouched, OBJECTS,
                 "zpool scrub -w tank && zpool status tank | grep -q 'errors: No known data errors' && ! zpool status tank | grep -q 'repaired [1-9]'",
                 # OpenZFS's turn to write: new data, a folder tree, and a removal.
                 'cd /tank/skydrive && dd if=/dev/urandom of=by-openzfs.bin bs=1k count=900 status=none && mkdir -p x/y/z && cp code/text.log x/y/ && rm -r photos && sync && zpool sync tank',

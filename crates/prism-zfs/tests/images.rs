@@ -231,7 +231,8 @@ fn a_crash_at_any_write_leaves_the_old_pool_or_the_new() {
     let old_txg = Pool::open(&mut clean).unwrap().txg;
     work(&mut clean).unwrap();
     let (writes, flushes) = (clean.writes, clean.flushes);
-    assert!(writes > 20 && flushes == 3, "{writes} writes, {flushes} flushes");
+    // Two flushes to mark the pool as ours (one per label pair), three for the commit.
+    assert!(writes > 20 && flushes == 5, "{writes} writes, {flushes} flushes");
     let (mut olds, mut news) = (0, 0);
     for k in 0..writes {
         // What survives of the write cache: all of it, none of it, every other write,
@@ -573,4 +574,47 @@ fn a_crashed_pool_is_replayed_or_left_exactly_as_it_was() {
             assert!(Writer::open_crashed(&mut disks).unwrap().replay_logs(&mut disks, (7, 0)).unwrap() == 0);
         }
     }
+}
+
+#[test]
+fn the_labels_say_who_has_the_pool() {
+    let Some(paths) = images() else { return };
+    let mut disks = Overlay::new(&paths);
+    // As OpenZFS left it: exported. Rewriting an entry with the value it has gives the
+    // very bytes OpenZFS wrote (our packing of an entry is its packing).
+    let pool = Pool::open(&mut disks).unwrap();
+    assert_eq!(pool.labels[0].state, prism_zfs::label::STATE_EXPORTED);
+    let (at, len) = (prism_zfs::label::CONFIG_AT, prism_zfs::label::CONFIG_BYTES);
+    let mut region = vec![0u8; len];
+    disks.read(1, at as u64, &mut region).unwrap();
+    let l = &pool.labels[1];
+    let same = prism_zfs::label::edit_config(&region, &[("state", prism_zfs::label::NewValue::Number(l.state)), ("hostname", prism_zfs::label::NewValue::Text(&l.hostname)), ("txg", prism_zfs::label::NewValue::Number(l.txg))]).unwrap();
+    assert!(same[..len - 40] == region[..len - 40], "an entry rewritten with its own value changed the label");
+
+    // Open for writing: ours, in all four labels of both disks.
+    let mut writer = Writer::open(&mut disks).unwrap();
+    let pool = Pool::open(&mut disks).unwrap();
+    assert!(pool.labels.iter().all(|l| l.state == prism_zfs::label::STATE_ACTIVE && l.hostid == prism_zfs::txg::HOST_ID && l.hostname == "prismos"));
+    for vdev in 0..2u64 {
+        let size = disks.size(vdev).unwrap();
+        for label in prism_zfs::label::label_offsets(size) {
+            let mut region = vec![0u8; len];
+            disks.read(vdev, label + at as u64, &mut region).unwrap();
+            assert!(prism_zfs::label::tail_verifies(&region, label + at as u64), "vdev {vdev} label at {label}");
+        }
+    }
+    // A pool marked as ours is ours to open again (we stopped without exporting); a
+    // first label torn by a crash is read past.
+    writer.touch();
+    writer.commit(&mut disks, 3).unwrap();
+    drop(writer);
+    let garbage = vec![0xA5u8; 4096];
+    disks.write(0, at as u64 + 8192, &garbage).unwrap();
+    assert_eq!(Pool::open(&mut disks).unwrap().labels[0].hostname, "prismos");
+    let writer = Writer::open(&mut disks).unwrap();
+    // Exported: anyone's again, and sound.
+    writer.export(&mut disks, 4).unwrap();
+    let pool = Pool::open(&mut disks).unwrap();
+    assert!(pool.labels.iter().all(|l| l.state == prism_zfs::label::STATE_EXPORTED));
+    sound(&pool, &mut disks, false);
 }

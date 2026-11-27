@@ -21,6 +21,7 @@
 //!   rmxattr <dataset> <path> <name>
 //!   many <dataset> <folder> <prefix> <n>    n small files named <prefix>0, <prefix>1, ...
 //!   commit                                  end the transaction group here
+//!   leave-open                              (last) do not export the pool at the end
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 
@@ -77,6 +78,7 @@ fn main() {
         let arg = |i: usize| op.get(i).map(String::as_str).unwrap_or("");
         match arg(0) {
             "touch" => writer.touch(),
+            "leave-open" => {}
             "replay" => println!("{} intent log records replayed", writer.replay_logs(&mut disks, when).expect("replay")),
             "commit" => {
                 writer.commit(&mut disks, now).expect("commit");
@@ -163,6 +165,14 @@ fn main() {
             other => panic!("unknown command {other:?}"),
         }
     }
-    writer.commit(&mut disks, now).expect("commit");
-    println!("done; the pool is at txg {}", writer.pool.txg);
+    // The pool is handed back exported, unless the last command was `leave-open` (then
+    // it stays marked as in use by us, as after a stop without warning).
+    if args.last().map(String::as_str) == Some("leave-open") {
+        writer.commit(&mut disks, now).expect("commit");
+        println!("done; the pool is at txg {} and still marked as ours", writer.pool.txg);
+    } else {
+        let txg = writer.txg;
+        writer.export(&mut disks, now).expect("commit and export");
+        println!("done; the pool is exported (last transaction group at most {txg})");
+    }
 }

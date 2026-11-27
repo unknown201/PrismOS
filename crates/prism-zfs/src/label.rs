@@ -123,6 +123,97 @@ impl Xdr<'_> {
     }
 }
 
+/// Where a label's configuration (its name/value list with a checksum in its tail) lies
+/// in the label, and how long it is.
+pub const CONFIG_AT: usize = NVLIST_AT;
+pub const CONFIG_BYTES: usize = NVLIST_BYTES;
+
+/// A new value for a top-level entry of a label's configuration.
+pub enum NewValue<'a> {
+    Number(u64),
+    Text(&'a str),
+}
+
+/// A label's configuration with some top-level entries changed (or added): the pool's
+/// state, the host that has it, the transaction group of the change. Everything else is
+/// carried over byte for byte. The tail's checksum is left for the caller to seal
+/// (`tail_seal`), since it depends on where the label lies.
+pub fn edit_config(region: &[u8], edits: &[(&str, NewValue)]) -> Result<Vec<u8>> {
+    if region.len() != CONFIG_BYTES || region[0] != 1 {
+        return Err(Error::Corrupt("label: not an XDR name/value list"));
+    }
+    let pad = |out: &mut Vec<u8>| out.resize(out.len().next_multiple_of(4), 0);
+    let pair = |name: &str, value: &NewValue| -> Vec<u8> {
+        let mut body = Vec::new();
+        body.extend_from_slice(&(name.len() as u32).to_be_bytes());
+        body.extend_from_slice(name.as_bytes());
+        pad(&mut body);
+        // In memory an entry is a 16-byte header, its name with a NUL, and its value,
+        // each rounded up to 8: that size travels with the entry.
+        let unpacked = (16 + name.len() + 1).next_multiple_of(8)
+            + match value {
+                NewValue::Number(v) => {
+                    body.extend_from_slice(&8u32.to_be_bytes());
+                    body.extend_from_slice(&1u32.to_be_bytes());
+                    body.extend_from_slice(&v.to_be_bytes());
+                    8
+                }
+                NewValue::Text(t) => {
+                    body.extend_from_slice(&9u32.to_be_bytes());
+                    body.extend_from_slice(&1u32.to_be_bytes());
+                    body.extend_from_slice(&(t.len() as u32).to_be_bytes());
+                    body.extend_from_slice(t.as_bytes());
+                    pad(&mut body);
+                    (t.len() + 1).next_multiple_of(8)
+                }
+            };
+        let mut out = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        out.extend_from_slice(&(unpacked as u32).to_be_bytes());
+        out.extend_from_slice(&body);
+        out
+    };
+    // The top-level entries, each with the bytes it spans (nested lists included).
+    let mut x = Xdr { b: region, at: 12 };
+    let mut out = region[..12].to_vec();
+    let mut done = alloc::vec![false; edits.len()];
+    loop {
+        let start = x.at;
+        let (encoded, decoded) = (x.u32()? as usize, x.u32()?);
+        if encoded == 0 && decoded == 0 {
+            break;
+        }
+        let name = x.string()?;
+        let (kind, count) = (x.u32()?, x.u32()?);
+        match kind {
+            19 => drop(x.list(1)?),
+            20 => {
+                for _ in 0..count {
+                    x.list(1)?;
+                }
+            }
+            _ => x.at = start + encoded,
+        }
+        match edits.iter().position(|e| e.0 == name) {
+            Some(i) => {
+                done[i] = true;
+                out.extend_from_slice(&pair(&name, &edits[i].1));
+            }
+            None => out.extend_from_slice(region.get(start..x.at).ok_or(Error::Corrupt("label: name/value list cut short"))?),
+        }
+    }
+    for (i, e) in edits.iter().enumerate() {
+        if !done[i] {
+            out.extend_from_slice(&pair(e.0, &e.1));
+        }
+    }
+    out.extend_from_slice(&[0; 8]);
+    if out.len() > CONFIG_BYTES - TAIL_BYTES {
+        return Err(Error::Unsupported("a label configuration that no longer fits".into()));
+    }
+    out.resize(CONFIG_BYTES, 0);
+    Ok(out)
+}
+
 /// Decode a packed name/value list (XDR encoding, as labels hold).
 pub fn nvlist(b: &[u8]) -> Result<Vec<(String, Value)>> {
     if b.len() < 4 || b[0] != 1 {
@@ -157,8 +248,9 @@ pub struct Label {
     pub features_for_read: Vec<String>,
     /// `STATE_ACTIVE` or `STATE_EXPORTED` (other values: destroyed, a spare, a cache).
     pub state: u64,
-    /// The host that last had the pool imported.
+    /// The host that last had the pool imported: its name and its 32-bit id.
     pub hostname: String,
+    pub hostid: u64,
     /// Bytes of allocatable space, and how it is cut into metaslabs: `1 << metaslab_shift`
     /// bytes each, their space maps listed in MOS object `metaslab_array`.
     pub asize: u64,
@@ -252,6 +344,7 @@ impl Label {
         Ok(Label {
             state: optional(&list, "state"),
             hostname: text("hostname"),
+            hostid: optional(&list, "hostid"),
             asize: optional(tree, "asize"),
             metaslab_shift: optional(tree, "metaslab_shift") as u32,
             metaslab_array: optional(tree, "metaslab_array"),
@@ -366,6 +459,14 @@ mod tests {
         assert_eq!((l.pool.as_str(), l.pool_guid, l.vdev_id, l.vdev_children, l.ashift, l.txg), ("cloud-store", 0xDEAD_BEEF_0000_0001, 1, 2, 12, 4242));
         assert_eq!(l.features_for_read, ["org.zfsonlinux:large_dnode"]);
         assert_eq!((l.state, l.hostname.as_str(), l.asize, l.metaslab_shift, l.metaslab_array, l.top_zap, l.special), (STATE_EXPORTED, "pve", 1 << 40, 33, 256, 130, None));
+        // Editing: the state and the host change, a host id is added, the rest stays.
+        let region = &label("disk")[CONFIG_AT..CONFIG_AT + CONFIG_BYTES];
+        let edited = edit_config(region, &[("state", NewValue::Number(STATE_ACTIVE)), ("hostname", NewValue::Text("prismos")), ("hostid", NewValue::Number(77))]).unwrap();
+        let mut whole = label("disk");
+        whole[CONFIG_AT..CONFIG_AT + CONFIG_BYTES].copy_from_slice(&edited);
+        let l = Label::parse(&whole).unwrap();
+        assert_eq!((l.state, l.hostname.as_str(), l.hostid, l.pool.as_str(), l.txg, l.vdev_id, l.top_zap), (STATE_ACTIVE, "prismos", 77, "cloud-store", 4242, 1, 130));
+        assert_eq!(l.features_for_read, ["org.zfsonlinux:large_dnode"]);
         assert!(matches!(Label::parse(&label("mirror")), Err(Error::Unsupported(_))));
         assert!(Label::parse(&vec![0u8; LABEL_BYTES]).is_err());
     }

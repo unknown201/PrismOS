@@ -73,10 +73,27 @@ pub struct Fs {
 impl Pool {
     /// Open the pool whose vdev 0 `disks` serves: every disk's label must name the same
     /// pool, and the root is the newest uberblock whose block passes its checksum.
+    /// A vdev's label: the first of its two front labels whose configuration passes its
+    /// checksum (labels are rewritten one pair after the other, so a crash can tear one
+    /// of the two), with the label's bytes and where on the disk it lies.
+    fn front_label(disks: &mut dyn Disks, vdev: u64) -> Result<(Label, Vec<u8>, u64)> {
+        let mut last = Error::Corrupt("label: neither front label is whole");
+        for at in [0, LABEL_BYTES as u64] {
+            let mut raw = vec![0u8; LABEL_BYTES];
+            disks.read(vdev, at, &mut raw)?;
+            if !crate::label::tail_verifies(&raw[crate::label::CONFIG_AT..crate::label::CONFIG_AT + crate::label::CONFIG_BYTES], at + crate::label::CONFIG_AT as u64) {
+                continue;
+            }
+            match Label::parse(&raw) {
+                Ok(label) => return Ok((label, raw, at)),
+                Err(e) => last = e,
+            }
+        }
+        Err(last)
+    }
+
     pub fn open(disks: &mut dyn Disks) -> Result<Pool> {
-        let mut raw = vec![0u8; LABEL_BYTES];
-        disks.read(0, 0, &mut raw)?;
-        let label = Label::parse(&raw)?;
+        let (label, raw, at) = Pool::front_label(disks, 0)?;
         if label.vdev_id != 0 {
             return Err(Error::Corrupt("the first disk is not the pool's vdev 0"));
         }
@@ -85,16 +102,14 @@ impl Pool {
                 return Err(Error::Unsupported(format!("the pool needs {f} to be read")));
             }
         }
-        let mut uberblocks = label.uberblocks(&raw, 0);
+        let mut uberblocks = label.uberblocks(&raw, at);
         let mut labels = alloc::vec![label.clone()];
         for vdev in 1..label.vdev_children {
-            let mut other = vec![0u8; LABEL_BYTES];
-            disks.read(vdev, 0, &mut other)?;
-            let l = Label::parse(&other)?;
+            let (l, other, at) = Pool::front_label(disks, vdev)?;
             if l.pool_guid != label.pool_guid || l.vdev_id != vdev {
                 return Err(Error::Corrupt("a disk belongs to another pool, or is in the wrong place"));
             }
-            uberblocks.extend(l.uberblocks(&other, 0));
+            uberblocks.extend(l.uberblocks(&other, at));
             labels.push(l);
         }
         uberblocks.sort_by(|a, b| b.txg.cmp(&a.txg));
