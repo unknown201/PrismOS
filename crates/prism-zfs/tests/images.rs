@@ -403,6 +403,19 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
             if std::env::var("PRISM_ZFS_TRACE").is_ok() {
                 eprintln!("round {round}: commit of txg {}", writer.txg);
             }
+            // Before the commit the writer itself answers for what it holds: every file
+            // reads as the model has it (nothing of this is in the pool on disk yet).
+            for (path, data) in &model {
+                let object = writer.lookup(&mut disks, fs, path).unwrap();
+                let st = writer.stat(&mut disks, fs, object).unwrap();
+                assert_eq!((st.size, st.kind), (data.len() as u64, Kind::File), "round {round}: {path} before the commit");
+                assert!(writer.read_file(&mut disks, fs, object, 0, data.len() + 10).unwrap() == *data, "round {round}: {path} reads differently before the commit");
+            }
+            for folder in &folders {
+                let object = writer.lookup(&mut disks, fs, folder).unwrap();
+                let listed = writer.read_dir(&mut disks, fs, object).unwrap().iter().filter(|e| e.kind == Kind::File).count();
+                assert_eq!(listed, model.keys().filter(|k| k.rsplit_once('/').unwrap().0 == *folder).count(), "round {round}: {folder} before the commit");
+            }
             writer.commit(&mut disks, 1000 + round).unwrap();
             sound(&writer.pool, &mut disks, round + 1 == rounds);
             let on_disk = files(&writer.pool, &mut disks, "/soak");

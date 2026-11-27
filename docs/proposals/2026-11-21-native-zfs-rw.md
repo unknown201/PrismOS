@@ -412,7 +412,60 @@ Three judges, all runnable by one command each:
    metaslabs, 3 TB, millions of files).
 4. Josh's typed approval, for a named dataset and operation.
 
-## 11. What stays out
+## 11. The writer in the mount service (proposal; the service side is not built)
+
+The read-only mount exists on branch `zfs-mount-5` (`user/sharefsd/src/zfs.rs`): a
+declared share `zfs/<pool>:<dataset>` is read with `prism-zfs` through the block
+service's foreign-disk requests. It is read-only by construction: the block service has
+**no request that writes a foreign disk**. That is the rule of gate 2, in code.
+
+### What the crate offers a mount today
+
+Everything a writable mount needs from `prism-zfs` is there and tested on the build
+machine: `Writer::open` / `open_crashed` + `replay_logs` / `export`; the file and
+folder operations; and reads of the state *as changed so far* (`Writer::lookup`,
+`stat`, `read_dir`, `read_file`, `read_link`), since a mount must show its own
+uncommitted changes (the soak test compares them with its model before every commit).
+
+### How sharefsd would use it
+
+* One `Writer` per pool, owned by sharefsd, for as long as a writable share of the pool
+  is mounted; the read-only `Mount` stays what it is for shares declared read-only.
+* A share is writable only if declared so (`share define ... writable`) **and** the
+  pool's disks are on the block service's write list (below). Otherwise it mounts
+  read-only, saying why.
+* Requests map one to one: create, write, truncate, remove, rename, mkdir, rmdir,
+  symlink, link, setattr, xattr. What the writer refuses (Section 10's list) answers
+  ENOTSUP or EROFS with the reason in the log, never an approximation.
+* Commit: on fsync and close of a written file, every 5 seconds while anything is
+  open, and when 64 MiB of metadata changes are held. File contents go to disk as they
+  arrive (free space), so a commit is small.
+* sharefsd's folder and attribute caches are bypassed for a writable mount (the pool
+  changes under it); the writer's own block cache is the cache.
+* Unmount and shutdown call `export`. After a stop without it the labels say "in use
+  by prismos": our next open takes the pool back; Linux needs `zpool import -f`.
+* A pool that Linux left without exporting is opened with `open_crashed` only on an
+  explicit request of the machine's owner (it is his word that no other system has it).
+
+### What has to be decided before any of that is built: the block service's rule
+
+blkd serves a disk for writing only if it is PrismOS's own or blank. A ZFS pool's disks
+are neither. Proposal for lifting the rule, for Josh to accept, change or refuse:
+
+1. A new request, `blk::FOREIGN_WRITE_FRAME` (and a flush), handled only for a disk on
+   a **write list** kept in the machine's configuration: entries name a disk by its
+   serial number or partition GUID *and* the pool GUID its label must carry. Empty by
+   default; only the machine's owner adds to it (console or admin page, with the same
+   confirmation as destroying a disk).
+2. The capability to send it is granted to sharefsd alone, and only when the list is
+   not empty.
+3. First used in a VM against image files (a QEMU test like `test_zfs_mount.py`, with
+   OpenZFS in the other VM as the judge afterwards), then against a spare real disk,
+   and only then, with gate 3's conditions met, `cloud-store`.
+
+Until Josh decides, nothing in blkd changes and sharefsd gains no write path.
+
+## 12. What stays out
 
 Creating pools, datasets, snapshots or clones; send/receive; scrub and repair; mirror,
 raidz and dRAID; encryption; dedup; zvols (the `photos` volume is empty and is not

@@ -634,6 +634,76 @@ impl Writer {
         Ok(object)
     }
 
+    /// The attributes of `object` as changed so far (what a mount answers `stat` with
+    /// while a transaction group is open: a reader of the pool on disk would not see
+    /// what is not committed yet).
+    pub fn stat(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64) -> Result<crate::pool::Stat> {
+        use crate::pool::{Kind, Stat};
+        let fs = self.fs(fs)?;
+        let bonus = fs.set.object(&mut *disks, object)?.dnode.bonus.clone();
+        let mode = fs.get(&bonus, "ZPL_MODE")?;
+        let kind = match mode & 0o170000 {
+            S_IFREG => Kind::File,
+            S_IFDIR => Kind::Dir,
+            S_IFLNK => Kind::Symlink,
+            _ => Kind::Other,
+        };
+        let mtime = fs.range(&bonus, "ZPL_MTIME")?.map_or((0, 0), |r| (le64(&bonus[r.clone()], 0), le64(&bonus[r], 8)));
+        Ok(Stat { object, kind, size: fs.get(&bonus, "ZPL_SIZE")?, mode: (mode & 0o7777) as u32, mtime, links: fs.get(&bonus, "ZPL_LINKS")? })
+    }
+
+    /// The entries of folder `object` as changed so far.
+    pub fn read_dir(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64) -> Result<Vec<crate::pool::DirEntry>> {
+        use crate::pool::{DirEntry, Kind};
+        let fs = self.fs(fs)?;
+        let folder = fs.set.object(&mut *disks, object)?;
+        if folder.dnode.object_type != dmu::OT_DIRECTORY {
+            return Err(Error::Io("not a folder".into()));
+        }
+        let (size, max) = (folder.dnode.block_size, folder.dnode.max_block);
+        let entries = zap::entries_from(max, &mut |id| folder.read(&mut *disks, id * size as u64, size))?;
+        Ok(entries
+            .into_iter()
+            .map(|e| {
+                let kind = match e.number() >> 60 {
+                    8 => Kind::File,
+                    4 => Kind::Dir,
+                    10 => Kind::Symlink,
+                    _ => Kind::Other,
+                };
+                DirEntry { object: e.number() & 0xFFFF_FFFF_FFFF, name: e.name, kind }
+            })
+            .collect())
+    }
+
+    /// Up to `len` bytes of file `object` from `offset`, as changed so far (fewer at its
+    /// end).
+    pub fn read_file(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let fs = self.fs(fs)?;
+        let file = fs.set.object(&mut *disks, object)?;
+        if file.dnode.object_type != dmu::OT_PLAIN_FILE || file.dnode.bonus_type != dmu::OT_SA {
+            return Err(Error::Io("not a file".into()));
+        }
+        let bonus = file.dnode.bonus.clone();
+        let size = fs.get(&bonus, "ZPL_SIZE")?;
+        let len = (len as u64).min(size.saturating_sub(offset)) as usize;
+        if len == 0 {
+            return Ok(Vec::new());
+        }
+        let file = fs.set.object(&mut *disks, object)?;
+        let data = file.read(&mut *disks, offset, len)?;
+        file.forget_clean_data();
+        Ok(data)
+    }
+
+    /// Where symbolic link `object` points.
+    pub fn read_link(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64) -> Result<String> {
+        let fs = self.fs(fs)?;
+        let bonus = fs.set.object(&mut *disks, object)?.dnode.bonus.clone();
+        let target = fs.range(&bonus, "ZPL_SYMLINK")?.ok_or(Error::Io("not a symbolic link".into()))?;
+        Ok(String::from_utf8_lossy(&bonus[target]).into_owned())
+    }
+
     /// Create an empty file `name` in folder `parent`; returns its object number.
     pub fn create_file(&mut self, disks: &mut dyn DisksMut, fs: usize, parent: u64, name: &str, mode: u32, uid: u64, gid: u64, now: Time) -> Result<u64> {
         let txg = self.txg;

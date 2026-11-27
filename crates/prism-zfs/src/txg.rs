@@ -443,6 +443,11 @@ impl Object {
         Ok(())
     }
 
+    /// Forget the data blocks that are only a copy of what is on disk (after a read).
+    pub fn forget_clean_data(&mut self) {
+        self.blocks.retain(|key, block| key.0 > 0 || block.dirty);
+    }
+
     /// Bytes of the object's blocks held in memory.
     pub fn cached_bytes(&self) -> usize {
         self.blocks.values().map(|b| b.data.len()).sum()
