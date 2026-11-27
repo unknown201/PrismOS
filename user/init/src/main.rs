@@ -105,6 +105,60 @@ const LOCKED: u64 = 13;
 const BIT_EXIT: u64 = 1 << 0;
 const BIT_TIMER: u64 = 1 << 1;
 
+/// Turn the machine off (returns only where it cannot be), once the last lines said have
+/// had a moment to leave by the serial port.
+fn power_off() {
+    let until = prism_rt::sys::uptime_ms() + 300;
+    while prism_rt::sys::uptime_ms() < until {
+        prism_rt::sys::yield_now();
+    }
+    let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 1);
+}
+
+/// The power button: pressed, the node turns off (as `svc poweroff`). The button is ACPI's
+/// fixed one: an interrupt, a status bit to read and clear, an enable bit to set.
+extern "C" fn power_button_thread(_arg: u64) -> ! {
+    use prism_abi::Syscall;
+    use prism_rt::sys::{syscall2, syscall3, syscall4};
+    const BUTTON: u64 = 1 << 8;
+    let ntf = ipc::notification_create().expect("power button notification");
+    // Nothing to watch: asleep for good (nothing signals the notification).
+    let park = || -> ! {
+        loop {
+            let _ = ipc::wait(ntf);
+        }
+    };
+    let info = syscall2(Syscall::Reboot, slots::IRQ_CONTROL as u64, 2);
+    if info <= 0 {
+        park();
+    }
+    let (irq, port, half) = (info as u64 & 0xFFFF, info as u64 >> 16 & 0xFFFF, (info as u64 >> 32 & 0xFF) / 2);
+    let bound = syscall4(Syscall::IrqBind, slots::IRQ_CONTROL as u64, irq, ntf as u64, 1);
+    if bound < 0 {
+        dprintln!("init: the power button's interrupt ({irq}) could not be taken; the button does nothing");
+        park();
+    }
+    let read = |p: u64| syscall3(Syscall::IoPortIn, slots::IO_PORTS as u64, p, 2) as u64;
+    let write = |p: u64, v: u64| {
+        let _ = syscall4(Syscall::IoPortOut, slots::IO_PORTS as u64, p, 2, v);
+    };
+    // What is pending is forgotten (a press that turned the machine on), then only the
+    // button is asked for.
+    write(port, read(port));
+    write(port + half, BUTTON);
+    loop {
+        let _ = ipc::wait(ntf);
+        let status = read(port);
+        write(port, status);
+        let _ = prism_rt::sys::syscall1(Syscall::IrqAck, bound as u64);
+        if status & BUTTON != 0 {
+            dprintln!("init: the power button was pressed: turning this node off");
+            power_off();
+            dprintln!("init: this machine cannot be turned off from here (no ACPI S5)");
+        }
+    }
+}
+
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
     assert_eq!(info.magic, PROGRAM_INFO_MAGIC, "bad ProgramInfo page");
@@ -332,6 +386,7 @@ fn main(_arg: u64) {
     // seeded its store, and the boot goes on meanwhile.
     *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
     thread::spawn(host_install_thread, 0).expect("host install thread");
+    thread::spawn(power_button_thread, 0).expect("power button thread");
     start_optional(&archive, "gpud", "", &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -690,6 +745,7 @@ fn serve(ep: CapSlot) -> ! {
             let ok = match label {
                 // The console's, not an admin's (minimal-base proposal Section 4).
                 svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc reboot").is_ok(),
+                svc::POWEROFF => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc poweroff").is_ok(),
                 svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
                 _ => false,
             };
@@ -771,6 +827,11 @@ fn serve(ep: CapSlot) -> ! {
                 dprintln!("init: rebooting");
                 let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
                 ipc::Message::new(1).bytes(b"reboot failed")
+            }
+            svc::POWEROFF => {
+                dprintln!("init: turning this node off");
+                power_off();
+                ipc::Message::new(1).bytes(b"this machine cannot be turned off from here (no ACPI S5)")
             }
             other => {
                 dprintln!("init: unknown request {other}");

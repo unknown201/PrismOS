@@ -306,15 +306,20 @@ pub fn svc_cmd(con: &Console, rest: &str) {
     let label = match op {
         "list" | "" => prism_abi::svc::LIST,
         "reboot" => prism_abi::svc::REBOOT,
+        "poweroff" => prism_abi::svc::POWEROFF,
         // An optional service (linuxd, sharefsd, gpud, detectd) whose package is installed.
         "start" if !arg.is_empty() => prism_abi::svc::START,
         _ => {
-            cprint!(con, "usage: svc list | reboot | start <linuxd|sharefsd|gpud|detectd>\r\n");
+            cprint!(con, "usage: svc list | reboot | poweroff | start <linuxd|sharefsd|gpud|detectd>\r\n");
             return;
         }
     };
     if label == prism_abi::svc::REBOOT {
         con.write("rebooting this node...\r\n");
+    }
+    if label == prism_abi::svc::POWEROFF {
+        con.write("turning this node off...
+");
     }
     let mut m = ipc::Message::new(label);
     if label == prism_abi::svc::START {

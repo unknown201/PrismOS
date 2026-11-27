@@ -117,7 +117,10 @@ pub enum Syscall {
     ProcExport = 68,
     /// (process, buf, len, reserved_slot_mask) -> threads created (suspended)
     ProcImport = 69,
-    /// (irq_control): reset the machine. Never returns.
+    /// (irq_control, how): how = 0 resets the machine and 1 turns it off (ACPI S5); neither
+    /// returns, but 1 fails with Unsupported where the machine cannot. how = 2 does nothing
+    /// and returns where the power button is read: interrupt | event port << 16 | event
+    /// block length << 32, or 0 when the machine has no fixed power button.
     Reboot = 70,
     /// Finish a parked foreign syscall: a = thread cap; the caller's IPC buffer is the
     /// reply (same labels as a supervisor reply).
@@ -946,6 +949,8 @@ pub mod svc {
     pub const LIST: u64 = 2;
     /// Reboot this node (after a kernel update). No reply.
     pub const REBOOT: u64 = 3;
+    /// Turn this node off (ACPI S5). No reply; label 1 when the machine cannot be turned off.
+    pub const POWEROFF: u64 = 7;
     /// The node's setup (setup proposal S3, S6), from the webd init starts in setup mode
     /// while the node has no cluster secret: bytes = `state` (reply `blank`, `locked`,
     /// `nodisk <sectors>` or `ready`), `create <key>`, `join <key>` (a blank pool is
