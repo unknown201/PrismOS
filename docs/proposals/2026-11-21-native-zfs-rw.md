@@ -289,13 +289,19 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 
 Three judges, all runnable by one command each:
 
-* **OpenZFS itself** (`python tools/test_zfs_rw.py`; OpenZFS 2.4.4 in an Alpine VM made by
-  `tools/zfs_vm.py`; the pool is created with exactly `cloud-store`'s features): eleven
-  scenarios. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
+* **OpenZFS itself** (`python tools/test_zfs_rw.py`; an Alpine VM made by
+  `tools/zfs_vm.py`, with OpenZFS 2.4.4 or, `PRISM_ZFS_VM=2.3`, 2.3.9: the closest
+  packaged release to the host's 2.3.4). Two pools to start from, both created with
+  exactly `cloud-store`'s features: a small fresh one, and (`--base aged`) one that
+  OpenZFS 2.3 has used: forty rounds of files made, overwritten, cut and removed, and
+  667 blocks shared by reflink copies, some three ways. Eleven scenarios; the ten short
+  ones pass on both pools under both versions. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
   import, the expected files by SHA-256 and attributes, the untouched files' hashes,
   per-user object counts against the files that exist, scrub, then OpenZFS writes on top
   (new files, folders, removals), scrubs again, exports, and `zdb -bcc` once more. One
   scenario is the pool left by 3000 random operations, every file checked by hash.
+  (`zdb -bcc` itself crashes about one run in eight on a pool with shared blocks that
+  only OpenZFS ever wrote, in both versions; the harness repeats a run that dies.)
 * **Our checker** (`check`, also `pool ... check data`): every block reachable from the
   uberblock against the space maps and log space maps; every checksum; and the space
   each dnode, dataset record, dataset directory and accounting table claims, recomputed
@@ -307,7 +313,9 @@ Three judges, all runnable by one command each:
   leaves the old pool or the new one, sound, and writable again; 400 random operations
   (every kind built, extended attributes and changes of owner included) with the checker
   and a comparison of every file and its extended attributes after every commit; 150
-  commits keep the number of log space maps bounded.
+  commits keep the number of log space maps bounded; a 150 MiB file written in one
+  transaction group never holds more than 24 MiB in memory. `PRISM_ZFS_BASE=aged` runs
+  them all on the aged pool.
 
 ### What OpenZFS taught us (where the plan above was wrong or silent)
 
@@ -338,6 +346,12 @@ Three judges, all runnable by one command each:
 * New files made by OpenZFS get an ACL derived from the mode *before* the umask;
   ours get the one `chmod` to the final mode would give (also a state OpenZFS produces).
 * Fat ZAP blocks of folders are 16K; a micro ZAP grows by 512 bytes up to 128K first.
+* Blocks shared by reflink copies (`cp` makes them by default on OpenZFS 2.3): the
+  per-vdev table maps a block's offset to its references *beyond the first*; its totals
+  count shared blocks (not references), their bytes, and the bytes saved (a block's
+  bytes per extra reference). Letting go of a shared block takes one reference off;
+  only a block without an entry is freed. The entry's value is stored as eight single
+  bytes, in the writing machine's byte order.
 
 ### Not built yet (each is refused with its reason, not approximated)
 
@@ -345,8 +359,8 @@ Three judges, all runnable by one command each:
   Until then we open only pools whose labels say exported and leave the labels alone.
 * Intent log claim and replay: a pool with un-replayed log records (any dataset) is
   refused. `cloud-store` shows exactly this while Linux has it imported.
-* Freeing a block that a snapshot holds (deadlists), or one in a range with cloned
-  blocks (block reference table: read, not updated).
+* Freeing a block that a snapshot holds (deadlists). Letting go of the *last* shared
+  block of a vdev (OpenZFS then removes that vdev's table). Making reflink copies.
 * Modes that need deny ACL entries; access lists set by hand, and POSIX ACLs (they are
   extended attributes that must follow the mode, so changing the mode of a file that has
   extended attributes is refused); extended attributes kept as files in a hidden folder
@@ -356,9 +370,9 @@ Three judges, all runnable by one command each:
 * Growing a fat ZAP's pointer table (folders beyond roughly a hundred thousand entries),
   gang blocks, quotas and reservations (datasets with either are refused), zvols.
 * Pools without `log_spacemap` (the direct path exists in code, with no test pool yet).
-* Write-through of file data (today a transaction group's file blocks are written when
-  it commits, and its changed blocks stay in memory until then: callers must commit
-  often) and eviction of clean cached blocks.
+* Bounded memory for a transaction group of very many small changes (file contents are
+  written as they arrive; changed metadata blocks stay in memory until the commit, so
+  callers commit every so often).
 * The mount service for writing, and blkd writing to a foreign disk: neither is started,
   on purpose (gates 2 and 3).
 
@@ -368,9 +382,11 @@ Three judges, all runnable by one command each:
    exported (today the report says: not exported; `skydrive` has an intent log to
    replay; both are what a pool imported by Linux looks like).
 2. A current second copy of the data concerned (the copy to sdb).
-3. Scenario runs on a test pool made by OpenZFS **2.3.4** (the host's version; the VM
-   has 2.4.4) and at `cloud-store`'s metaslab size, on a pool aged by OpenZFS (many
-   metaslabs in use, outstanding logs, cloned blocks present).
+3. Done as far as a VM allows: every scenario on a pool aged by OpenZFS 2.3.9 (shared
+   blocks, fragmentation), judged by 2.3.9 and 2.4.4. Not done: OpenZFS 2.3.4 exactly
+   (no packaged build; the Proxmox host itself has it, and could judge a test image if
+   Josh allows a throwaway file-backed pool there), and `cloud-store`'s scale (16 GiB
+   metaslabs, 3 TB, millions of files).
 4. Josh's typed approval, for a named dataset and operation.
 
 ## 11. What stays out
