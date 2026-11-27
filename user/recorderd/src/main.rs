@@ -283,6 +283,17 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
     let spool = share_tree()?;
     let tree = spool.tree;
     let part = format!("{}/{name}.part", spool.dir);
+    // The frame first: when there is no memory for it nothing has been opened yet. (It was
+    // made after the open, and a failure there left the handle open and an empty `.part`
+    // behind: VM 136, 2026-11-22, with the workload's memory budget used up, 16,384 of
+    // them, until sharefsd had no handle left and Frigate choked on the folder.)
+    const CHUNK: usize = 1 << 20;
+    let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
+    let release = || {
+        let _ = mem::unmap_from(0, va, pages);
+        let _ = cap::delete(frame);
+    };
     let open = || share_call(ipc::Message::new(share::OPEN).word(tree as u64).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(part.as_bytes()));
     let r = match open() {
         Ok(r) => r,
@@ -290,14 +301,20 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
         // (VM 136, 2026-11-16: every segment failed with ENOENT until a restart). Made again.
         Err(e) if e.ends_with("errno 2") => {
             let _ = share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(spool.dir.as_bytes()));
-            open()?
+            match open() {
+                Ok(r) => r,
+                Err(e) => {
+                    release();
+                    return Err(e);
+                }
+            }
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            release();
+            return Err(e);
+        }
     };
     let handle = r.word(0);
-    const CHUNK: usize = 1 << 20;
-    let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
-    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
     let mut at = 0;
     let written = (|| {
         while at < bytes.len() {
@@ -312,14 +329,17 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
         }
         Ok(())
     })();
-    let _ = mem::unmap_from(0, va, pages);
-    let _ = cap::delete(frame);
+    release();
     let closed = share_call(ipc::Message::new(share::CLOSE).word(handle));
-    written?;
-    closed?;
-    let both = format!("{part}\0{}/{name}.mp4", spool.dir);
-    share_call(ipc::Message::new(share::RENAME).word(tree as u64).bytes(both.as_bytes()))?;
-    Ok(())
+    let done = written.and(closed.map(|_| ())).and_then(|()| {
+        let both = format!("{part}\0{}/{name}.mp4", spool.dir);
+        share_call(ipc::Message::new(share::RENAME).word(tree as u64).bytes(both.as_bytes())).map(|_| ())
+    });
+    if done.is_err() {
+        // Half a segment is nothing: not left in the folder Frigate lists.
+        let _ = share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(part.as_bytes()));
+    }
+    done
 }
 
 /// The share spool's segments over `keep` per camera, oldest first, deleted (nobody took
