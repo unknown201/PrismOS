@@ -542,7 +542,7 @@ STALLED_STATUS = 75
 
 
 def end_leftovers(keep):
-    """Ends (SIGKILL) every process of this workload that is not this launcher or one of
+    """Ends (SIGKILL) every process of this workload but this launcher and the processes
     `keep` (pids) with their descendants. Returns how many."""
     parents = {}
     for name in os.listdir('/proc'):
@@ -553,9 +553,13 @@ def end_leftovers(keep):
                 parents[int(name)] = int(stat.read().rsplit(')', 1)[1].split()[1])
         except (OSError, ValueError, IndexError):
             pass
-    kept = {os.getpid(), *keep}
+    kept = set(keep)
 
     def spared(pid):
+        # This launcher itself; not its other descendants: what an ended Frigate leaves
+        # may have become this process's children.
+        if pid == os.getpid():
+            return True
         seen = set()
         while pid in parents and pid not in seen:
             if pid in kept:
