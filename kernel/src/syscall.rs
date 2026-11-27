@@ -740,6 +740,17 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::Reboot => {
             proc_.caps.lock().irq_control(a as u32)?;
+            // b = 2: nothing happens; where the power button is read (acpi::power_events).
+            if b == 2 {
+                return ok(crate::arch::x86_64::acpi::power_events());
+            }
+            // b = 1: off (ACPI S5) instead of a reset; an error when the machine cannot.
+            if b == 1 {
+                crate::kprintln!("kernel: power off requested by {}", cur.name());
+                crate::arch::x86_64::acpi::power_off();
+                crate::kprintln!("kernel: this machine did not turn off (no ACPI S5 here)");
+                return Err(Error::Unsupported);
+            }
             crate::kprintln!("kernel: reboot requested by {}", cur.name());
             crate::arch::x86_64::reboot();
         }
