@@ -250,6 +250,11 @@ impl ObjSet {
         Dnode::parse(&raw)?.ok_or(Error::Io(format!("object {id} does not exist")))
     }
 
+    /// The dataset's intent log header as it is in the object set (`zil_header_t`).
+    pub fn intent_log_header(&self) -> &[u8] {
+        &self.phys[DNODE_BYTES..DNODE_BYTES + crate::zil::HEADER_BYTES]
+    }
+
     /// The first block of the dataset's intent log, from the header in the object set: a
     /// hole unless synchronous writes are waiting to be replayed (or were never claimed).
     pub fn intent_log(&self) -> Result<BlkPtr> {

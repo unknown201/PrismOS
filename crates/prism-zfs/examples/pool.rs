@@ -152,6 +152,27 @@ layouts: {:?}", fs.layouts);
                 std::process::exit(1);
             }
         }
+        // The intent log records waiting to be replayed, per dataset: `zil`.
+        "zil" => {
+            for (name, _, dataset) in pool.head_datasets(disks).expect("datasets") {
+                let os = pool.dataset_objset(disks, dataset).expect("the object set");
+                match prism_zfs::zil::read(disks, os.intent_log_header(), pool.txg) {
+                    Ok(log) if log.records.is_empty() && log.blocks.is_empty() => {}
+                    Ok(log) => {
+                        println!("dataset {name:?}: {} records to replay, {} blocks held by the log", log.records.len(), log.blocks.len());
+                        let mut kinds = std::collections::BTreeMap::new();
+                        for r in &log.records {
+                            *kinds.entry(r.name()).or_insert(0) += 1;
+                            if r.kind != prism_zfs::zil::TX_WRITE || arg(3) == "all" {
+                                println!("  {}", prism_zfs::zil::describe(r));
+                            }
+                        }
+                        println!("  {kinds:?}");
+                    }
+                    Err(e) => println!("dataset {name:?}: its log cannot be read: {e:?}"),
+                }
+            }
+        }
         // The blocks that files share (cloned): `clones`.
         "clones" => {
             for vdev in 0..pool.labels.len() as u64 {

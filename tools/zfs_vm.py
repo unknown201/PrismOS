@@ -150,6 +150,7 @@ def main():
     ap.add_argument('--install', action='store_true', help='build the system image (downloads packages)')
     ap.add_argument('--disk', action='append', default=[], help='a pool image file (raw); they become /dev/vdb, /dev/vdc, ...')
     ap.add_argument('--script', help='a file with one command per line')
+    ap.add_argument('--kill', action='store_true', help='end by stopping the VM dead, as a power cut would (pools stay imported, logs unreplayed)')
     ap.add_argument('--log', default=str(VM / 'console.log'))
     ap.add_argument('commands', nargs='*')
     options = ap.parse_args()
@@ -172,6 +173,8 @@ def main():
             status, out = guest.run(command.lstrip('-'))
             print(f'$ {command}\n{out}\n[{status}]', flush=True)
             failed |= status != 0 and not allowed
+        if options.kill:
+            guest.proc.kill()
     finally:
         guest.stop()
     sys.exit(1 if failed else 0)
