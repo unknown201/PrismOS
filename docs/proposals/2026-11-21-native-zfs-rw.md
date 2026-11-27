@@ -289,6 +289,7 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 | A pool whose machine stopped (`Writer::open_crashed`): the intent logs are read and replayed (create, mkdir, symlink, remove, rmdir, link, rename, write, truncate, setattr), then emptied | built |
 | Blocks shared by reflink copies: counted by the checker, let go of correctly | built |
 | File contents written as they arrive (bounded memory for large files) | built |
+| The labels say who has the pool: ours (host id 50726973, "prismos") from `Writer::open` on, exported by `Writer::export`; OpenZFS refuses a pool we hold unless forced | built |
 
 Three judges, all runnable by one command each:
 
@@ -297,8 +298,9 @@ Three judges, all runnable by one command each:
   packaged release to the host's 2.3.4). Two pools to start from, both created with
   exactly `cloud-store`'s features: a small fresh one, and (`--base aged`) one that
   OpenZFS 2.3 has used: forty rounds of files made, overwritten, cut and removed, and
-  667 blocks shared by reflink copies, some three ways. Twelve scenarios; the ten short
-  ones pass on both pools under both versions. The twelfth, `replay`, takes a pool
+  667 blocks shared by reflink copies, some three ways. Thirteen scenarios; the ten short
+  ones pass on both pools under both versions. `held` leaves a pool marked as ours and
+  requires `zpool import` to refuse it as in use by another system. `replay` takes a pool
   stopped dead with some 300 records only in its intent log (`zfs-crashed.sh`), has us
   replay it, has OpenZFS replay a copy, and requires the two results to be the same in
   every name, kind, size, mode, owner, link count, file content and link target. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
@@ -352,6 +354,11 @@ Three judges, all runnable by one command each:
 * New files made by OpenZFS get an ACL derived from the mode *before* the umask;
   ours get the one `chmod` to the final mode would give (also a state OpenZFS produces).
 * Fat ZAP blocks of folders are 16K; a micro ZAP grows by 512 bytes up to 128K first.
+* A label's configuration is the same XDR name/value list as everywhere, with a SHA-256
+  in the tail of its 112K, salted with its place on the disk. What `zpool import`
+  refuses on is the labels' state and host id; the host *name* it prints comes from the
+  pool's configuration object, which we do not rewrite (so it names the last OpenZFS
+  host next to our id: cosmetic).
 * The intent log holds what was fsync'ed, not what was done: a change to a file nobody
   synced is simply absent, and OpenZFS's own replay gives a new file the mode its
   record has (before the umask: 666), not the mode it had while the machine ran. We
@@ -369,8 +376,6 @@ Three judges, all runnable by one command each:
 
 ### Not built yet (each is refused with its reason, not approximated)
 
-* Label state (marking the pool active with our host id while open, exported on close).
-  Until then we open only pools whose labels say exported and leave the labels alone.
 * Intent log records of the rarer kinds (access lists, extended attributes, reflink
   copies, exchanges, case-insensitive names, freeing a range inside a file), logs of
   volumes, and a log that an interrupted OpenZFS import had begun to claim: any of

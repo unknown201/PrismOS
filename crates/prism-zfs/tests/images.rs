@@ -423,6 +423,8 @@ fn random_operations_keep_the_pool_sound_and_the_files_right() {
     // For OpenZFS's opinion of the result: PRISM_ZFS_SOAK_OUT=<folder> writes the images.
     if let Ok(dir) = std::env::var("PRISM_ZFS_SOAK_OUT") {
         let dir = PathBuf::from(dir);
+        // Handed back as a pool should be: exported.
+        writer.export(&mut disks, 1_000_000).unwrap();
         disks.save(&[dir.join("soak0.img"), dir.join("soak1.img")]);
         // What every file must hash to, in the form `sha256sum -c` reads.
         use sha2::Digest;
