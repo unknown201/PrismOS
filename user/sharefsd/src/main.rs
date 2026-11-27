@@ -1161,7 +1161,14 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
                 return zfs_by_path(svc, mount, msg, badge);
             }
         }
-        share::STATFS if w(1) == 0 && view_tree(w(0)).is_some() || w(1) & zfs::HANDLE != 0 => return Ok(ipc::Message::new(0).word(0).word(0).word(0)),
+        share::STATFS if w(1) == 0 && view_tree(w(0)).is_some() || w(1) & zfs::HANDLE != 0 => {
+            let mount = match view_tree(w(0)).filter(|_| w(1) == 0) {
+                Some(mount) => mount,
+                None => svc.zopens.get((w(1) & !zfs::HANDLE) as usize - 1).and_then(|o| o.as_ref()).map(|o| o.mount).ok_or(EBADF)?,
+            };
+            let v = svc.zfs.get(mount).ok_or(EBADF)?.space;
+            return Ok(ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]));
+        }
         share::CLOSE | share::READ | share::READ_FRAME | share::WRITE | share::WRITE_FRAME | share::TRUNCATE | share::FSTAT | share::FLUSH if w(0) & zfs::HANDLE != 0 => {
             return zfs_by_handle(svc, msg, caps);
         }

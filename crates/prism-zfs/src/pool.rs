@@ -213,6 +213,16 @@ impl Pool {
         Ok((chain, le64(&dir.bonus, 8)))
     }
 
+    /// The pool's size and what is used of it, in bytes: the allocatable space of its
+    /// top-level vdevs, and what the root dataset directory accounts for (every dataset,
+    /// snapshot and the pool's own metadata).
+    pub fn space(&self, disks: &mut dyn Disks) -> Result<(u64, u64)> {
+        let total = self.labels.iter().map(|l| l.asize).sum();
+        let (chain, _) = self.dsl_chain(disks, "")?;
+        let root = self.mos.object(disks, chain[0])?;
+        Ok((total, le64(&root.bonus, 40)))
+    }
+
     /// The value of numeric property `name` as it applies to the dataset whose directory
     /// chain (own first, root last) is `dirs`: the nearest one set, None if none is.
     pub fn property(&self, disks: &mut dyn Disks, dirs: &[u64], name: &str) -> Result<Option<u64>> {

@@ -90,6 +90,8 @@ pub struct Mount {
     pub target: String,
     disks: BlkDisks,
     fs: Fs,
+    /// STATFS's words (the pool does not change while it is mounted here).
+    pub space: [u64; 3],
     /// Folder object -> its entries; object -> STAT's words. Never stale (see above).
     folders: BTreeMap<u64, Vec<(String, u64)>>,
     stats: BTreeMap<u64, [u64; 4]>,
@@ -154,7 +156,12 @@ impl Mount {
         let pool = Pool::open(&mut disks).map_err(errno)?;
         let fs = pool.filesystem(&mut disks, &dataset).map_err(errno)?;
         dprintln!("sharefsd: zfs: pool {:?} ({} disk(s), txg {}), dataset {dataset:?} mounted read-only", pool.name, count, pool.txg);
-        Ok(Mount { target: String::from(target), disks, fs, folders: BTreeMap::new(), stats: BTreeMap::new() })
+        // Total, available and free bytes as OpenZFS's own statfs gives them: free less the
+        // slop it never hands out (a thirty-second of the pool, 128 MiB to 128 GiB).
+        let (total, used) = pool.space(&mut disks).map_err(errno)?;
+        let free = total.saturating_sub(used);
+        let space = [total, free.saturating_sub((total / 32).clamp(128 << 20, 128 << 30)), free];
+        Ok(Mount { target: String::from(target), disks, fs, space, folders: BTreeMap::new(), stats: BTreeMap::new() })
     }
 
     fn entries(&mut self, folder: u64) -> R<&Vec<(String, u64)>> {

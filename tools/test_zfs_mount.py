@@ -107,6 +107,13 @@ def main():
                 names = set(re.findall(r'file-with-a-long-enough-name-\d+\.txt', run('ls /pool/many', 300)))
                 assert len(names) == 3000, f'{len(names)} of 3000 entries listed'
                 print('zfs-mount: a folder of 3000 entries lists whole', flush=True)
+            # Free space is the pool's (not zero, which programs take for a full disk).
+            out = run(f"stat -f -c space,%S,%b,%f,%a /pool/{folders[0]}")
+            figures = re.search(r'space,(\d+),(\d+),(\d+),(\d+)', out)
+            assert figures, out
+            unit, total, free, available = (int(figures[i]) for i in range(1, 5))
+            assert 0 < available <= free < total, out
+            print(f'zfs-mount: statfs: {total * unit >> 20} MiB in the pool, {free * unit >> 20} free, {available * unit >> 20} available', flush=True)
             # Nothing there can be changed.
             out = run(f'touch /pool/{folders[0]}/prismos-was-here')
             assert 'Read-only' in out or 'denied' in out or 'rror' in out, out
