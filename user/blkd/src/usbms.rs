@@ -20,6 +20,9 @@ use crate::xhci::{Endpoint, UsbDevice, Xhci};
 /// The most one command transfers (a READ/WRITE(16) could ask for more; enclosure
 /// bridges are happier with modest transfers, and Linux's default is 120 KiB to 1 MiB).
 const MAX_COMMAND_BYTES: usize = 512 << 10;
+/// How long a disk that stopped answering is waited for (an enclosure that resets is back
+/// in a few seconds; a disk spinning up takes ten or more).
+const REVIVE_MS: u64 = 60_000;
 
 pub struct UsbDisk {
     dev: UsbDevice,
@@ -34,6 +37,8 @@ pub struct UsbDisk {
     pub model: String,
     /// Where it is: a root port, or `port.hub port` behind hubs.
     pub port: String,
+    /// Being brought back after it stopped answering (no second attempt inside the first).
+    reviving: bool,
 }
 
 /// The mass-storage interface of a configuration, bulk-only: (configuration value,
@@ -96,7 +101,7 @@ impl UsbDisk {
             };
             let (inp, out) = (eps.pop().unwrap(), eps.pop().unwrap());
             let Some(buf) = DmaBuf::new(1) else { continue };
-            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone() };
+            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone(), reviving: false };
             match disk.identify(x) {
                 Ok(()) => disks.push(disk),
                 Err(e) => dprintln!("usb: port {at}: a mass-storage device that is not a usable disk ({e})"),
@@ -169,16 +174,93 @@ impl UsbDisk {
         }
     }
 
-    /// A command whose failure is explained by the disk's sense data.
+    /// A command whose failure is explained by the disk's sense data. A disk that stops
+    /// answering (an enclosure that resets, a cable pulled and put back) is waited for and
+    /// the command given again: reads and writes name their sectors, so twice is once.
     fn scsi(&mut self, x: &mut Xhci, cdb: &[u8], pa: u64, bytes: usize, write: bool, ms: u64) -> Result<usize, String> {
-        match self.command(x, cdb, pa, bytes, write, ms) {
-            Err(e) if e == "check condition" => {
-                let sense = self.sense(x);
-                Err(alloc::format!("usb disk on port {}: command {:#04x} failed: {sense}", self.port, cdb[0]))
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            match self.command(x, cdb, pa, bytes, write, ms) {
+                Err(e) if e == "check condition" => {
+                    let sense = self.sense(x);
+                    // Unit attention (the disk was reset, by itself or its bridge): said
+                    // once, then the command is taken.
+                    if sense.starts_with("sense key 0x6") && tries < 3 {
+                        continue;
+                    }
+                    return Err(alloc::format!("usb disk on port {}: command {:#04x} failed: {sense}", self.port, cdb[0]));
+                }
+                Err(e) => {
+                    if self.reviving || tries >= 3 {
+                        return Err(alloc::format!("usb disk on port {}: command {:#04x}: {e}", self.port, cdb[0]));
+                    }
+                    dprintln!("usb: disk on port {} stopped answering (command {:#04x}: {e}); waiting {} s for it", self.port, cdb[0], REVIVE_MS / 1000);
+                    self.reviving = true;
+                    let back = self.revive(x);
+                    self.reviving = false;
+                    match back {
+                        Ok(()) => dprintln!("usb: disk on port {} is back; the command is given again", self.port),
+                        Err(why) => return Err(alloc::format!("usb disk on port {}: command {:#04x}: {e}; and the disk did not come back ({why})", self.port, cdb[0])),
+                    }
+                }
+                ok => return ok,
             }
-            Err(e) => Err(alloc::format!("usb disk on port {}: command {:#04x}: {e}", self.port, cdb[0])),
-            ok => ok,
         }
+    }
+
+    /// The disk again after it stopped answering: its slot is given up, and for `REVIVE_MS`
+    /// its port is looked at for a device, which is taken only when it is the same disk
+    /// (ids, model and size).
+    fn revive(&mut self, x: &mut Xhci) -> Result<(), String> {
+        x.release(&self.dev);
+        let (port, route) = (self.dev.port, self.dev.route);
+        let until = prism_rt::sys::uptime_ms() + REVIVE_MS;
+        let mut last = String::from("nothing connected there");
+        loop {
+            match crate::usbhub::again(x, port, route) {
+                Ok(Some(mut dev)) => match self.take(x, &mut dev) {
+                    Ok((out, inp, interface)) => {
+                        let (sectors, model) = (self.sectors, core::mem::take(&mut self.model));
+                        // The old device's memory is the controller's no longer (release).
+                        self.dev = dev;
+                        (self.out, self.inp, self.interface) = (out, inp, interface);
+                        match self.identify(x) {
+                            Ok(()) if self.sectors == sectors && self.model == model => return Ok(()),
+                            Ok(()) => return Err(alloc::format!("another disk is there now: {:?}, {} sectors", self.model, self.sectors)),
+                            Err(e) => last = e,
+                        }
+                        self.sectors = sectors;
+                        self.model = model;
+                        x.release(&self.dev);
+                    }
+                    Err(e) => {
+                        last = e;
+                        x.release(&dev);
+                    }
+                },
+                Ok(None) => {}
+                Err(e) => last = e,
+            }
+            if prism_rt::sys::uptime_ms() > until {
+                return Err(last);
+            }
+            let wait = prism_rt::sys::uptime_ms() + 500;
+            while prism_rt::sys::uptime_ms() < wait {
+                prism_rt::sys::yield_now();
+            }
+        }
+    }
+
+    /// The endpoints of `dev` when it is what this disk was: (out, in, interface).
+    fn take(&self, x: &mut Xhci, dev: &mut UsbDevice) -> Result<(Endpoint, Endpoint, u8), String> {
+        if (dev.vendor, dev.product) != (self.dev.vendor, self.dev.product) {
+            return Err(alloc::format!("another device is there now ({:04x}:{:04x})", dev.vendor, dev.product));
+        }
+        let (value, interface, inp, out) = find_interface(&dev.config).ok_or("no mass-storage interface")?;
+        let mut eps = x.configure(dev, value, &[out, inp])?;
+        let (inp, out) = (eps.pop().unwrap(), eps.pop().unwrap());
+        Ok((out, inp, interface))
     }
 
     fn identify(&mut self, x: &mut Xhci) -> Result<(), String> {

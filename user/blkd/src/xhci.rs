@@ -42,6 +42,7 @@ const TRB_DATA: u32 = 3;
 const TRB_STATUS: u32 = 4;
 const TRB_LINK: u32 = 6;
 const TRB_ENABLE_SLOT: u32 = 9;
+const TRB_DISABLE_SLOT: u32 = 10;
 const TRB_ADDRESS_DEVICE: u32 = 11;
 const TRB_CONFIGURE_ENDPOINT: u32 = 12;
 const TRB_EVALUATE_CONTEXT: u32 = 13;
@@ -49,6 +50,7 @@ const TRB_RESET_ENDPOINT: u32 = 14;
 const TRB_SET_DEQUEUE: u32 = 16;
 const EV_TRANSFER: u32 = 32;
 const EV_COMMAND: u32 = 33;
+const EV_PORT: u32 = 34;
 
 const CC_SUCCESS: u32 = 1;
 const CC_STALL: u32 = 6;
@@ -312,14 +314,20 @@ impl Xhci {
         Some((control >> 10 & 0x3F, status >> 24, param, status, control))
     }
 
-    /// The event that `wanted` accepts, within `ms`. Other events (port changes, a late
-    /// completion of something given up on) are dropped.
-    fn wait_event(&mut self, ms: u64, wanted: impl Fn(u32, u64, u32) -> bool) -> Result<(u32, u32), String> {
+    /// The event that `wanted` accepts, within `ms`, for a device under root port `port` (0:
+    /// none). Other events (port changes, a late completion of something given up on) are
+    /// dropped.
+    fn wait_event(&mut self, ms: u64, port: u8, wanted: impl Fn(u32, u64, u32) -> bool) -> Result<(u32, u32), String> {
         let until = sys::uptime_ms() + ms;
         loop {
             while let Some((kind, code, param, status, control)) = self.event() {
                 if wanted(kind, param, control) {
                     return Ok((code, status & 0xFF_FFFF));
+                }
+                // The root port of the device waited on changed and nothing is connected
+                // there any more: no answer will come.
+                if kind == EV_PORT && port != 0 && (param >> 24) as u8 == port && self.portsc(port) & PORT_CCS == 0 {
+                    return Err(String::from("the device is gone from its port"));
                 }
             }
             let now = sys::uptime_ms();
@@ -344,7 +352,7 @@ impl Xhci {
     fn command(&mut self, param: u64, control: u32) -> Result<u8, String> {
         let pa = self.cmd.push(param, 0, control);
         self.db.w32(0, 0);
-        let (code, _) = self.wait_event(5000, |kind, p, _| kind == EV_COMMAND && p == pa)?;
+        let (code, _) = self.wait_event(5000, 0, |kind, p, _| kind == EV_COMMAND && p == pa)?;
         // The slot id is in the event's control word; ask the ring's own event again is
         // not possible, so commands that need it read it from the last event seen.
         if code != CC_SUCCESS {
@@ -386,6 +394,31 @@ impl Xhci {
             found.push((port, (sc >> 10 & 0xF) as u8));
         }
         found
+    }
+
+    /// Root port `port` once more: its device's speed when one is connected and the port
+    /// enabled after a reset (a device that dropped out and came back starts over).
+    pub fn root_port_again(&mut self, port: u8) -> Option<u8> {
+        let at = PORTS + (port as usize - 1) * 0x10;
+        let sc = self.portsc(port);
+        if sc & PORT_CCS == 0 {
+            // Acknowledge the disconnection, so that the connection shows.
+            self.op.w32(at, sc & !PORT_PED | PORT_CHANGES & sc);
+            return None;
+        }
+        self.op.w32(at, sc & !(PORT_CHANGES | PORT_PED) | PORT_PP | PORT_PR);
+        if !spin_until(1000, || self.portsc(port) & PORT_PR == 0 && self.portsc(port) & PORT_PED != 0) {
+            return None;
+        }
+        let sc = self.portsc(port);
+        self.op.w32(at, sc & !PORT_PED | PORT_CHANGES & sc);
+        Some((sc >> 10 & 0xF) as u8)
+    }
+
+    /// Give up a device's slot: the controller forgets it and whatever was in flight to it.
+    pub fn release(&mut self, d: &UsbDevice) {
+        let _ = self.command(0, TRB_DISABLE_SLOT << 10 | (d.slot as u32) << 24);
+        self.dcbaa.as_slice()[d.slot as usize * 8..d.slot as usize * 8 + 8].fill(0);
     }
 
     fn ctx_slice<'a>(&self, mem: &'a DmaBuf, index: usize) -> &'a mut [u8] {
@@ -480,7 +513,7 @@ impl Xhci {
         let last = d.ep0.push(0, 0, TRB_STATUS << 10 | 1 << 5 | if len > 0 && !out { 0 } else { 1 << 16 });
         self.db.w32(d.slot as usize * 4, 1);
         let slot = d.slot;
-        let (code, _) = self.wait_event(5000, |kind, p, control| kind == EV_TRANSFER && (control >> 24) as u8 == slot && (p == last || control >> 16 & 0x1F == 1))?;
+        let (code, _) = self.wait_event(5000, d.port, |kind, p, control| kind == EV_TRANSFER && (control >> 24) as u8 == slot && (p == last || control >> 16 & 0x1F == 1))?;
         if code != CC_SUCCESS && code != CC_SHORT {
             return Err(alloc::format!("xhci: control request {request:#x} failed (completion code {code})"));
         }
@@ -530,7 +563,7 @@ impl Xhci {
         }
         self.db.w32(d.slot as usize * 4, ep.dci as u32);
         let (slot, dci) = (d.slot, ep.dci as u32);
-        let (code, residue) = self.wait_event(ms, |kind, _, control| kind == EV_TRANSFER && (control >> 24) as u8 == slot && control >> 16 & 0x1F == dci)?;
+        let (code, residue) = self.wait_event(ms, d.port, |kind, _, control| kind == EV_TRANSFER && (control >> 24) as u8 == slot && control >> 16 & 0x1F == dci)?;
         match code {
             CC_SUCCESS => Ok(0),
             // A short packet on an earlier piece ends the transfer: what is left is the
