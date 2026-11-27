@@ -19,6 +19,8 @@
 
 extern crate alloc;
 
+mod card;
+mod e1000;
 mod internal;
 mod loopback;
 mod virtio;
@@ -337,7 +339,7 @@ struct Net {
 }
 
 impl Net {
-    fn new(nic: &mut virtio::Nic, mac: [u8; 6], dhcp: bool) -> Net {
+    fn new(nic: &mut card::Nic, mac: [u8; 6], dhcp: bool) -> Net {
         let mut config = Config::new(HardwareAddress::Ethernet(EthernetAddress(mac)));
         config.random_seed = sys::uptime_ms() ^ u64::from_be_bytes([0, 0, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]]);
         let mut looped = Vec::new();
@@ -470,7 +472,7 @@ struct Vif {
 
 struct Stack {
     next_port: u16,
-    nic: Option<virtio::Nic>,
+    nic: Option<card::Nic>,
     node: Option<Net>,
     /// Frames for the node from this node's virtual interfaces.
     node_rx: VecDeque<Vec<u8>>,
@@ -533,7 +535,7 @@ fn caller_net(badge: u64) -> (u64, bool) {
 /// The node's interface: frames straight from the NIC (and those looped back to it); frames
 /// for a virtual interface are copied to its queue on the way.
 struct NicDevice<'a> {
-    nic: &'a mut virtio::Nic,
+    nic: &'a mut card::Nic,
     node_rx: &'a mut VecDeque<Vec<u8>>,
     vifs: &'a mut [Vif],
     looped: &'a mut Vec<Vec<u8>>,
@@ -543,19 +545,19 @@ struct NicDevice<'a> {
 /// A virtual interface: frames from its queue; it transmits on the NIC.
 struct QueueDevice<'a> {
     rx: &'a mut VecDeque<Vec<u8>>,
-    nic: &'a mut virtio::Nic,
+    nic: &'a mut card::Nic,
     looped: &'a mut Vec<Vec<u8>>,
     local: &'a [[u8; 6]],
     vlan: u16,
 }
 
 enum RxToken<'a> {
-    Nic(&'a mut virtio::Nic, u16, usize),
+    Nic(&'a mut card::Nic, u16, usize),
     Owned(Vec<u8>),
 }
 
 struct TxToken<'a> {
-    nic: &'a mut virtio::Nic,
+    nic: &'a mut card::Nic,
     looped: &'a mut Vec<Vec<u8>>,
     local: &'a [[u8; 6]],
     vlan: u16,
@@ -613,7 +615,7 @@ impl phy::Device for NicDevice<'_> {
             // RX token only touches its buffer and the TX token only the tx queue.
             // SAFETY: rx and tx state inside Nic are independent and both tokens are
             // consumed before `receive` can be called again.
-            let nic2: &mut virtio::Nic = unsafe { &mut *(self.nic as *mut virtio::Nic) };
+            let nic2: &mut card::Nic = unsafe { &mut *(self.nic as *mut card::Nic) };
             return Some((RxToken::Nic(self.nic, id, len), TxToken { nic: nic2, looped: self.looped, local: self.local, vlan: 0 }));
         }
     }
@@ -696,7 +698,7 @@ impl phy::TxToken for TxToken<'_> {
 
 /// A gratuitous ARP for `ip` from `mac`: the LAN (or the interface's VLAN) learns where
 /// the address is now.
-fn announce(nic: &mut virtio::Nic, mac: [u8; 6], ip: Ipv4Address, vid: u16) {
+fn announce(nic: &mut card::Nic, mac: [u8; 6], ip: Ipv4Address, vid: u16) {
     vlan::send(nic, &vlan::garp(mac, ip.octets()), vid);
 }
 
@@ -831,7 +833,7 @@ fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
 
 /// One workload interface's poll: a LAN one through the NIC, an internal one through its
 /// queues (internal.rs).
-fn poll_vif(v: &mut Vif, nic: &mut virtio::Nic, looped: &mut Vec<Vec<u8>>, local: &[[u8; 6]], ts: Instant) {
+fn poll_vif(v: &mut Vif, nic: &mut card::Nic, looped: &mut Vec<Vec<u8>>, local: &[[u8; 6]], ts: Instant) {
     let Vif { rx, net, internal, vlan, rx_scanned, .. } = v;
     admit_syns(rx, net, *rx_scanned);
     match internal {
@@ -1087,11 +1089,16 @@ extern "C" fn poll_thread(_arg: u64) -> ! {
         }
         let (delay, pending) = {
             let mut st = STACK.lock();
+            if bits & BIT_IRQ != 0
+                && let Some(nic) = st.nic.as_mut()
+            {
+                nic.irq_clear();
+            }
             let d = poll_once(&mut st);
             if bits & BIT_IRQ != 0
                 && let Some(nic) = st.nic.as_ref()
             {
-                let _ = sys::syscall1(prism_abi::Syscall::IrqAck, nic.irq_cap as u64);
+                let _ = sys::syscall1(prism_abi::Syscall::IrqAck, nic.irq_cap() as u64);
             }
             d
         };
@@ -1137,11 +1144,11 @@ fn main(_arg: u64) {
     let poll_ntf = ipc::notification_create().expect("poll notification");
     *POLL_NTF.lock() = poll_ntf;
 
-    let Some(nic) = virtio::Nic::init(poll_ntf, BIT_IRQ) else {
-        dprintln!("netd: no usable virtio-net device; serving without a link");
+    let Some(nic) = card::Nic::init(poll_ntf, BIT_IRQ) else {
+        dprintln!("netd: no network card a driver here takes; serving without a link");
         serve(slots::ARG0);
     };
-    let mac = nic.mac;
+    let mac = nic.mac();
     dprintln!(
         "netd: mac {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} status {:#x}",
         mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], nic.status()

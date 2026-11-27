@@ -16,7 +16,7 @@
 //! The tag is a property of the interface procd brought up; a workload never builds frames,
 //! so it can neither pick nor forge one.
 
-use crate::{VIF_RX_QUEUE, Vif, virtio};
+use crate::{VIF_RX_QUEUE, Vif, card};
 use alloc::collections::VecDeque;
 use alloc::vec::Vec;
 use prism_abi::net;
@@ -107,7 +107,7 @@ pub fn looped(frame: Vec<u8>, vlan: u16) -> Option<Vec<u8>> {
 }
 
 /// Transmit an untagged frame of an interface on `vlan` (tagged on the wire).
-pub fn send(nic: &mut virtio::Nic, frame: &[u8], vlan: u16) -> bool {
+pub fn send(nic: &mut card::Nic, frame: &[u8], vlan: u16) -> bool {
     if vlan == 0 {
         return nic.tx_send(frame.len(), |b| b.copy_from_slice(frame));
     }
