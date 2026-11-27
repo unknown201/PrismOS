@@ -519,6 +519,22 @@ impl Set {
         self.objects.values().map(|o| o.cached_bytes()).sum::<usize>() + self.meta.cached_bytes()
     }
 
+    /// Give `dnode` the object number `id`, which must be free (replaying a log, the
+    /// number is the one the log's later records use).
+    pub fn create_at(&mut self, disks: &mut dyn Disks, id: u64, dnode: Dnode) -> Result<()> {
+        if id == 0 || self.objects.contains_key(&id) || self.meta.read(disks, id * DNODE_BYTES as u64, 1)?[0] != 0 {
+            return Err(Error::Corrupt("an object number that is to be created is in use"));
+        }
+        self.objects.insert(id, Object::open(dnode));
+        Ok(())
+    }
+
+    /// Empty the dataset's intent log header: there is nothing to replay (any more).
+    pub fn clear_intent_log(&mut self) {
+        self.phys[DNODE_BYTES..DNODE_BYTES + crate::zil::HEADER_BYTES].fill(0);
+        self.phys_dirty = true;
+    }
+
     /// Free object `id`: its blocks and its number (at the next sync).
     pub fn delete(&mut self, disks: &mut dyn Disks, id: u64, txg: u64) -> Result<()> {
         let object = self.object(disks, id)?;
@@ -638,6 +654,9 @@ pub struct Writer {
     usage: Usage,
     pub(crate) lz4: bool,
     pub(crate) filesystems: Vec<crate::zpl::OpenFs>,
+    /// Intent logs still to replay: the dataset, its log, and the copies of the log's
+    /// blocks that the space maps have allocated (to free once it is replayed).
+    pub(crate) logs: Vec<(String, crate::zil::Log, Vec<blkptr::Dva>)>,
     pub(crate) clones: Vec<Option<crate::brt::Table>>,
     pub(crate) unshared: Vec<(u64, u64, u64, u64)>,
     two_word_entries: bool,
@@ -782,9 +801,15 @@ pub(crate) fn zap_change(object: &mut Object, disks: &mut dyn Disks, name: &str,
 /// Everything about the pool as a whole that keeps it from being opened for writing
 /// (empty: nothing does). Only reads.
 pub fn pool_obstacles(pool: &Pool, disks: &mut dyn Disks) -> Result<Vec<String>> {
+    obstacles(pool, disks, false)
+}
+
+/// As `pool_obstacles`; `crashed` leaves out what only says that the pool's machine
+/// stopped without exporting it (labels still in use, intent logs to replay).
+fn obstacles(pool: &Pool, disks: &mut dyn Disks, crashed: bool) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for l in &pool.labels {
-        if l.state != label::STATE_EXPORTED {
+        if l.state != label::STATE_EXPORTED && !(crashed && l.state == label::STATE_ACTIVE) {
             out.push(format!("vdev {}: the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.vdev_id, l.hostname));
         }
         if let Some(special) = l.special {
@@ -808,7 +833,7 @@ pub fn pool_obstacles(pool: &Pool, disks: &mut dyn Disks) -> Result<Vec<String>>
     }
     for (name, _, dataset) in pool.head_datasets(disks)? {
         let log = pool.dataset_objset(disks, dataset)?.intent_log()?;
-        if !crate::zil::is_empty(disks, &log)? {
+        if !crashed && !crate::zil::is_empty(disks, &log)? {
             out.push(format!("dataset {name:?} has an intent log to replay"));
         }
     }
@@ -822,8 +847,21 @@ fn why(what: &str) -> Error {
 impl Writer {
     /// Open the pool on `disks` for writing, or say why not. Nothing is written here.
     pub fn open(disks: &mut dyn DisksMut) -> Result<Writer> {
+        Writer::open_as(disks, false)
+    }
+
+    /// Open a pool that was not exported: one whose machine stopped, with (perhaps)
+    /// intent logs to replay. The caller vouches that no other system has the pool
+    /// imported now: nothing on disk can tell. Until `replay_logs` has run, no dataset
+    /// can be opened; the labels are left as they are (the pool still names the host
+    /// that had it).
+    pub fn open_crashed(disks: &mut dyn DisksMut) -> Result<Writer> {
+        Writer::open_as(disks, true)
+    }
+
+    fn open_as(disks: &mut dyn DisksMut, crashed: bool) -> Result<Writer> {
         let pool = Pool::open(&mut *disks)?;
-        if let Some(obstacle) = pool_obstacles(&pool, &mut *disks)?.first() {
+        if let Some(obstacle) = obstacles(&pool, &mut *disks, crashed)?.first() {
             return Err(why(obstacle));
         }
         let (read, write) = pool.active_features(&mut *disks)?;
@@ -846,7 +884,29 @@ impl Writer {
         for vdev in 0..pool.labels.len() {
             clones.push(crate::brt::Table::open(&pool, &mut *disks, vdev as u64)?);
         }
-        let alloc = Allocator::new(&pool, &mut *disks)?;
+        let mut alloc = Allocator::new(&pool, &mut *disks)?;
+        // The logs to replay, with their blocks held: the space maps may call them free.
+        let mut logs = Vec::new();
+        if crashed {
+            for (name, _, dataset) in pool.head_datasets(&mut *disks)? {
+                let os = pool.dataset_objset(&mut *disks, dataset)?;
+                let log = crate::zil::read(&mut *disks, os.intent_log_header(), pool.txg)?;
+                if log.blocks.is_empty() {
+                    continue;
+                }
+                let mut allocated = Vec::new();
+                for bp in &log.blocks {
+                    if let Kind::Stored(dvas) = &bp.kind {
+                        for dva in dvas {
+                            if alloc.reserve(&pool, &mut *disks, dva)? {
+                                allocated.push(*dva);
+                            }
+                        }
+                    }
+                }
+                logs.push((name, log, allocated));
+            }
+        }
         let mos = Set::open(&pool.mos);
         Ok(Writer {
             txg: pool.txg + 1,
@@ -861,6 +921,7 @@ impl Writer {
                 false => None,
             },
             filesystems: Vec::new(),
+            logs,
             clones,
             unshared: Vec::new(),
             mos_dir,

@@ -4,6 +4,7 @@
 //!   cargo run -p prism-zfs --example rw -- <vdev 0 image>,<vdev 1 image> <command>
 //!
 //! Commands, any number of them separated by the word `then`, with a commit at the end:
+//!   replay                                  (first) open a pool that was not exported and replay its intent logs
 //!   touch                                   rewrite the meta object set and nothing else
 //!   put <dataset> <folder> <name> <local>   a new file with a local file's contents
 //!   write <dataset> <path> <offset> <local> a local file's bytes into an existing file
@@ -65,7 +66,10 @@ fn main() {
         assert!(meta.is_file(), "{p} is not a regular file: this tool writes test images only");
         OpenOptions::new().read(true).write(true).open(p).expect("open the image")
     }).collect());
-    let mut writer = Writer::open(&mut disks).expect("open for writing");
+    // `replay` as the first command: the pool was not exported (its machine stopped);
+    // open it all the same and replay its intent logs.
+    let crashed = args.get(1).map(String::as_str) == Some("replay");
+    let mut writer = if crashed { Writer::open_crashed(&mut disks) } else { Writer::open(&mut disks) }.expect("open for writing");
     println!("pool {:?} open for writing at txg {}", writer.pool.name, writer.txg);
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
     let when = (now, 0);
@@ -73,6 +77,7 @@ fn main() {
         let arg = |i: usize| op.get(i).map(String::as_str).unwrap_or("");
         match arg(0) {
             "touch" => writer.touch(),
+            "replay" => println!("{} intent log records replayed", writer.replay_logs(&mut disks, when).expect("replay")),
             "commit" => {
                 writer.commit(&mut disks, now).expect("commit");
                 println!("committed; the pool is at txg {}", writer.pool.txg);

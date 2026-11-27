@@ -420,6 +420,12 @@ impl OpenFs {
 
     /// A new file or folder object with its attributes; returns its number.
     fn make(&mut self, disks: &mut dyn Disks, txg: u64, parent: u64, dir: bool, mode: u64, uid: u64, gid: u64, now: Time, symlink: Option<&[u8]>) -> Result<u64> {
+        self.make_as(disks, txg, parent, dir, mode, uid, gid, now, symlink, None)
+    }
+
+    /// As `make`; `as_logged` gives the object number, generation and creation time an
+    /// intent log record names for it.
+    fn make_as(&mut self, disks: &mut dyn Disks, txg: u64, parent: u64, dir: bool, mode: u64, uid: u64, gid: u64, now: Time, symlink: Option<&[u8]>, as_logged: Option<(u64, u64, Time)>) -> Result<u64> {
         let parent_bonus = self.object(disks, parent)?.dnode.bonus.clone();
         if self.ids(&parent_bonus)?[2] != 0 {
             return Err(refuse("the folder belongs to a project (project inheritance is not built)"));
@@ -444,7 +450,7 @@ impl OpenFs {
         let mut values = vec![
             ("ZPL_MODE", word(mode | if dir { S_IFDIR } else if symlink.is_some() { S_IFLNK } else { S_IFREG })),
             ("ZPL_SIZE", word(if dir { 2 } else { symlink.map_or(0, |t| t.len() as u64) })),
-            ("ZPL_GEN", word(txg)),
+            ("ZPL_GEN", word(as_logged.map_or(txg, |l| l.1))),
             ("ZPL_UID", word(uid)),
             ("ZPL_GID", word(gid)),
             ("ZPL_PARENT", word(parent)),
@@ -452,7 +458,7 @@ impl OpenFs {
             ("ZPL_ATIME", time.clone()),
             ("ZPL_MTIME", time.clone()),
             ("ZPL_CTIME", time.clone()),
-            ("ZPL_CRTIME", time),
+            ("ZPL_CRTIME", as_logged.map_or(time, |l| [l.2.0.to_le_bytes(), l.2.1.to_le_bytes()].concat())),
             ("ZPL_LINKS", word(if dir { 2 } else { 1 })),
         ];
         // (The order is OpenZFS's for a new file, which a new layout then records.)
@@ -471,8 +477,22 @@ impl OpenFs {
         }
         let mut dnode = Dnode::new(if dir { dmu::OT_DIRECTORY } else { dmu::OT_PLAIN_FILE }, 512, dmu::OT_SA, bonus, 1)?;
         dnode.set_flags(dnode.flags() | DNODE_ACCOUNTED);
-        let id = self.set.create(disks, dnode)?;
+        let id = match as_logged {
+            Some((id, _, _)) => {
+                self.set.create_at(disks, id, dnode)?;
+                id
+            }
+            None => self.set.create(disks, dnode)?,
+        };
         self.before.insert(id, None);
+        if dir {
+            // An empty folder is a micro ZAP of one 512-byte block: its kind, a salt for
+            // the name hash (any number; OpenZFS takes an odd one), no entries.
+            let mut block = vec![0u8; 512];
+            block[0..8].copy_from_slice(&(1u64 << 63 | 3).to_le_bytes());
+            block[8..16].copy_from_slice(&((txg.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ id << 1) | 1).to_le_bytes());
+            self.set.object(disks, id)?.write(disks, 0, &block)?;
+        }
         Ok(id)
     }
 
@@ -578,6 +598,9 @@ impl Writer {
     pub fn open_fs(&mut self, disks: &mut dyn DisksMut, path: &str) -> Result<usize> {
         if let Some(i) = self.filesystems.iter().position(|f| f.path == path) {
             return Ok(i);
+        }
+        if !self.logs.is_empty() {
+            return Err(refuse("the pool's intent logs are to be replayed first"));
         }
         let disks: &mut dyn Disks = &mut *disks;
         if let Some(obstacle) = dataset_obstacles(&self.pool, disks, path)?.first() {
@@ -761,12 +784,6 @@ impl Writer {
             return Err(Error::Io(format!("{name:?} exists already")));
         }
         let id = fs.make(&mut *disks, txg, parent, true, mode as u64, uid, gid, now, None)?;
-        // An empty folder is a micro ZAP of one 512-byte block: its kind, a salt for the
-        // name hash (any number; OpenZFS takes an odd one), no entries.
-        let mut block = vec![0u8; 512];
-        block[0..8].copy_from_slice(&(1u64 << 63 | 3).to_le_bytes());
-        block[8..16].copy_from_slice(&((txg.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ id << 1) | 1).to_le_bytes());
-        fs.set.object(&mut *disks, id)?.write(&mut *disks, 0, &block)?;
         fs.link(&mut *disks, parent, name, 4 << 60 | id, now)?;
         Ok(id)
     }
@@ -901,6 +918,111 @@ impl Writer {
         fs.set_words(&mut bonus, "ZPL_CTIME", &[now.0, now.1])?;
         fs.set.object(&mut *disks, object)?.dnode.bonus = bonus;
         Ok(())
+    }
+
+    /// Replay the intent logs of a pool opened with `open_crashed`: every change that
+    /// was promised durable (fsync, synchronous writes) before the machine stopped is
+    /// made, in order, as OpenZFS makes it at its next mount; the logs are then empty and
+    /// their blocks free. Nothing is on disk until the next `commit`. Returns the number
+    /// of records replayed. A record of a kind that is not handled fails the whole
+    /// replay: the pool is then left for OpenZFS.
+    pub fn replay_logs(&mut self, disks: &mut dyn DisksMut, now: Time) -> Result<usize> {
+        let mut done = 0;
+        for (name, log, allocated) in core::mem::take(&mut self.logs) {
+            let fs = self.open_fs(disks, &name)?;
+            for record in &log.records {
+                self.replay(disks, fs, record, now).map_err(|e| match e {
+                    Error::Unsupported(what) => Error::Unsupported(format!("replaying {name:?}'s intent log ({}): {what}", crate::zil::describe(record))),
+                    other => other,
+                })?;
+                done += 1;
+            }
+            // The log is spent: its header empties, and what the space maps held of its
+            // blocks is freed (the rest was only kept from being handed out meanwhile).
+            self.fs(fs)?.set.clear_intent_log();
+            for dva in &allocated {
+                self.alloc.free(&self.pool, &mut *disks, dva, false)?;
+            }
+        }
+        Ok(done)
+    }
+
+    fn replay(&mut self, disks: &mut dyn DisksMut, fs: usize, record: &crate::zil::Record, now: Time) -> Result<()> {
+        use crate::zil::*;
+        let w = |i: usize| record.word(i);
+        match record.kind {
+            TX_CREATE | TX_MKDIR | TX_SYMLINK => {
+                let (parent, object, mode) = (w(0)?, w(1)? & 0xFFFF_FFFF_FFFF, w(2)?);
+                if w(1)? >> 56 != 0 {
+                    return Err(Error::Unsupported("a large dnode".into()));
+                }
+                let kind = match (record.kind, mode & 0o170000) {
+                    (TX_CREATE, S_IFREG) => 8u64,
+                    (TX_MKDIR, S_IFDIR) => 4,
+                    (TX_SYMLINK, S_IFLNK) => 10,
+                    _ => return Err(Error::Unsupported(format!("creating a file of mode {mode:o}"))),
+                };
+                let names = record.names(9, if kind == 10 { 2 } else { 1 })?;
+                let txg = self.txg;
+                let fs = self.fs(fs)?;
+                if fs.entry(&mut *disks, parent, &names[0])?.is_some() {
+                    return Err(Error::Corrupt("intent log: a file to create exists already"));
+                }
+                let logged = Some((object, w(5)?, (w(6)?, w(7)?)));
+                let id = fs.make_as(&mut *disks, txg, parent, kind == 4, mode, w(3)?, w(4)?, now, names.get(1).map(|t| t.as_bytes()), logged)?;
+                fs.link(&mut *disks, parent, &names[0], kind << 60 | id, now)
+            }
+            TX_REMOVE => self.remove_file(disks, fs, w(0)?, &record.names(1, 1)?[0], now),
+            TX_RMDIR => self.rmdir(disks, fs, w(0)?, &record.names(1, 1)?[0], now),
+            TX_LINK => self.hard_link(disks, fs, w(1)?, w(0)?, &record.names(2, 1)?[0], now),
+            TX_RENAME => {
+                let names = record.names(2, 2)?;
+                // A rename replaces what has the new name.
+                if let Some(old) = self.fs(fs)?.entry(&mut *disks, w(1)?, &names[1])? {
+                    match old >> 60 {
+                        4 => self.rmdir(disks, fs, w(1)?, &names[1], now)?,
+                        _ => self.remove_file(disks, fs, w(1)?, &names[1], now)?,
+                    }
+                }
+                self.rename(disks, fs, w(0)?, &names[0], w(1)?, &names[1], now)
+            }
+            TX_WRITE => {
+                let (object, offset, length) = (w(0)?, w(1)?, w(2)? as usize);
+                let pointer = crate::blkptr::BlkPtr::parse(record.body.get(32..160).ok_or(Error::Corrupt("intent log: a write record cut short"))?)?;
+                // The data is in the record, or (a large write) in a block of its own.
+                let data = if pointer.is_hole() { record.body.get(160..160 + length).ok_or(Error::Corrupt("intent log: a write without its data"))?.to_vec() } else { pointer.read(&mut *disks)? };
+                if data.len() < length {
+                    return Err(Error::Corrupt("intent log: a write longer than its data"));
+                }
+                self.write_file(disks, fs, object, offset, &data[..length], now)
+            }
+            TX_TRUNCATE => {
+                if w(2)? != 0 {
+                    return Err(Error::Unsupported("freeing a range inside a file".into()));
+                }
+                self.truncate(disks, fs, w(0)?, w(1)?, now)
+            }
+            TX_SETATTR => {
+                // The mask's bits: mode 1, owner 2, group 4, size 8, access time 16,
+                // modification time 32 (and, ignored here, "the times were given").
+                let mask = w(1)?;
+                if mask >> 31 & 1 != 0 || mask & !0xFFFF != 0 {
+                    return Err(Error::Unsupported("setting optional attributes".into()));
+                }
+                if mask & 8 != 0 {
+                    self.truncate(disks, fs, w(0)?, w(5)?, now)?;
+                }
+                let change = Change {
+                    mode: (mask & 1 != 0).then_some(w(2)? as u32),
+                    uid: (mask & 2 != 0).then_some(w(3)?),
+                    gid: (mask & 4 != 0).then_some(w(4)?),
+                    atime: (mask & 16 != 0).then_some((w(6)?, w(7)?)),
+                    mtime: (mask & 32 != 0).then_some((w(8)?, w(9)?)),
+                };
+                self.set_attributes(disks, fs, w(0)?, change, now)
+            }
+            other => Err(Error::Unsupported(format!("record kind {other}"))),
+        }
     }
 
     /// Write every open file system's changes and hang the new object sets into the

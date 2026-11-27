@@ -498,3 +498,79 @@ fn a_large_file_is_written_as_it_arrives() {
         assert!(reader.read(&mut disks, file, i << 20, 1 << 20).unwrap() == expected, "megabyte {i} differs");
     }
 }
+
+/// The pool of tools/fixtures/zfs-crashed.sh: stopped dead with changes only in its
+/// intent log.
+fn crashed_images() -> Option<Vec<PathBuf>> {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/zfs-vm");
+    let paths = vec![dir.join("crashed0.img"), dir.join("crashed1.img")];
+    if paths.iter().all(|p| p.exists()) {
+        Some(paths)
+    } else {
+        eprintln!("skipped: no crashed pool images in {}", dir.display());
+        None
+    }
+}
+
+#[test]
+fn a_crashed_pool_is_replayed_or_left_exactly_as_it_was() {
+    let Some(paths) = crashed_images() else { return };
+    let mut disks = Overlay::new(&paths);
+    // It is not opened as if it had been exported; and opened as crashed, no dataset
+    // opens before the logs are replayed.
+    assert!(matches!(Writer::open(&mut disks), Err(Error::Unsupported(_))));
+    let mut writer = Writer::open_crashed(&mut disks).unwrap();
+    assert!(writer.open_fs(&mut disks, "skydrive").is_err());
+    let before = writer.pool.txg;
+    let records = writer.replay_logs(&mut disks, (7, 0)).unwrap();
+    assert!(records > 100, "{records} records");
+    writer.commit(&mut disks, 7).unwrap();
+    sound(&writer.pool, &mut disks, true);
+    // What was promised is there, the log is spent, and its blocks are nobody's.
+    let fs = writer.pool.filesystem(&mut disks, "skydrive").unwrap();
+    let hello = fs.lookup(&mut disks, "/hello.txt").unwrap();
+    assert_eq!(fs.read(&mut disks, hello, 0, 100).unwrap(), b"hello from openzfs\nappended\n");
+    assert!(fs.lookup(&mut disks, "/empty").is_err() && fs.lookup(&mut disks, "/log-dir/moved.bin").is_ok());
+    let pool = Pool::open(&mut disks).unwrap();
+    for (_, _, dataset) in pool.head_datasets(&mut disks).unwrap() {
+        let os = pool.dataset_objset(&mut disks, dataset).unwrap();
+        let log = prism_zfs::zil::read(&mut disks, os.intent_log_header(), pool.txg).unwrap();
+        assert!(log.blocks.is_empty() && log.records.is_empty());
+    }
+    // And the pool goes on being written.
+    let fs = writer.open_fs(&mut disks, "skydrive").unwrap();
+    let root = writer.lookup(&mut disks, fs, "/").unwrap();
+    let file = writer.create_file(&mut disks, fs, root, "after-replay", 0o644, 0, 0, (8, 0)).unwrap();
+    writer.write_file(&mut disks, fs, file, 0, &vec![5u8; 300_000], (8, 0)).unwrap();
+    writer.commit(&mut disks, 8).unwrap();
+    sound(&writer.pool, &mut disks, true);
+
+    // A machine that stops during the replay's commit leaves the pool as the crash left
+    // it (log and all) or replayed: never in between. Replaying again then works.
+    let mut clean = Overlay::new(&paths);
+    let mut w = Writer::open_crashed(&mut clean).unwrap();
+    w.replay_logs(&mut clean, (7, 0)).unwrap();
+    w.commit(&mut clean, 7).unwrap();
+    let writes = clean.writes;
+    for k in (0..writes).step_by(writes / 23 + 1).chain([writes - 1, writes - 2, writes - 5]) {
+        let mut disks = Overlay::new(&paths);
+        disks.fail_at = Some(k);
+        let attempt = (|| -> Result<()> {
+            let mut w = Writer::open_crashed(&mut disks)?;
+            w.replay_logs(&mut disks, (7, 0))?;
+            w.commit(&mut disks, 7)
+        })();
+        assert!(attempt.is_err(), "write {k} of {writes} was to fail");
+        disks.crash(&mut |i| i % 3 != 1);
+        let pool = Pool::open(&mut disks).unwrap();
+        if pool.txg == before {
+            let mut w = Writer::open_crashed(&mut disks).unwrap();
+            assert_eq!(w.replay_logs(&mut disks, (7, 0)).unwrap(), records, "after a stop at write {k}");
+            w.commit(&mut disks, 7).unwrap();
+            sound(&w.pool, &mut disks, false);
+        } else {
+            sound(&pool, &mut disks, false);
+            assert!(Writer::open_crashed(&mut disks).unwrap().replay_logs(&mut disks, (7, 0)).unwrap() == 0);
+        }
+    }
+}

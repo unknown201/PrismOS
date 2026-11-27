@@ -23,6 +23,9 @@ pub struct Loaded {
     pub freed: Ranges,
     /// Freed in the previous transaction group: free on disk, not yet handed out.
     pub held: Ranges,
+    /// Free on disk but in use until the commit (blocks of an intent log being
+    /// replayed): not handed out, not recorded.
+    pub reserved: Ranges,
 }
 
 impl Loaded {
@@ -70,7 +73,7 @@ impl Allocator {
         let v = self.vdevs.get_mut(vdev).ok_or(Error::Corrupt("a block on a vdev the pool does not have"))?;
         if !v.loaded.contains_key(&id) {
             let ms = pool.metaslab(disks, vdev as u64, id, &self.logs)?;
-            v.loaded.insert(id, Loaded { ms, allocated: Ranges::new(), freed: Ranges::new(), held: Ranges::new() });
+            v.loaded.insert(id, Loaded { ms, allocated: Ranges::new(), freed: Ranges::new(), held: Ranges::new(), reserved: Ranges::new() });
         }
         Ok(v.loaded.get_mut(&id).unwrap())
     }
@@ -147,6 +150,27 @@ impl Allocator {
         self.load(pool, disks, vdev as usize, id).map(|l| &*l)
     }
 
+    /// Keep a copy of a block from being handed out until the commit, if the space maps
+    /// call its space free (a log block written for a transaction group that never
+    /// reached the disk). Returns whether the space maps have it allocated instead.
+    pub fn reserve(&mut self, pool: &Pool, disks: &mut dyn Disks, dva: &Dva) -> Result<bool> {
+        let v = self.vdevs.get(dva.vdev as usize).ok_or(Error::Corrupt("a block on a vdev the pool does not have"))?;
+        let (id, at) = (dva.offset >> v.shift, dva.offset & ((1 << v.shift) - 1));
+        if dva.gang || id >= v.maps.len() as u64 || at + dva.asize > 1 << v.shift {
+            return Err(Error::Corrupt("a log block that is ganged, beyond its vdev, or across two metaslabs"));
+        }
+        let loaded = self.load(pool, disks, dva.vdev as usize, id)?;
+        if loaded.ms.free.contains(at, dva.asize) {
+            loaded.ms.free.remove(at, dva.asize)?;
+            loaded.reserved.add(at, dva.asize)?;
+            return Ok(false);
+        }
+        if loaded.ms.free.overlaps(at, dva.asize) || loaded.reserved.overlaps(at, dva.asize) {
+            return Err(Error::Corrupt("a log block that is half free, or held twice"));
+        }
+        Ok(true)
+    }
+
     /// Every loaded metaslab, by (vdev, metaslab).
     pub fn loaded(&self) -> impl Iterator<Item = (u64, u64, &Loaded)> {
         self.vdevs.iter().enumerate().flat_map(|(v, vdev)| vdev.loaded.iter().map(move |(id, l)| (v as u64, *id, l)))
@@ -185,6 +209,9 @@ impl Allocator {
                 }
                 l.held = core::mem::take(&mut l.freed);
                 l.allocated = Ranges::new();
+                for (start, len) in core::mem::take(&mut l.reserved).iter() {
+                    l.ms.free.add(start, len)?;
+                }
             }
         }
         Ok(())

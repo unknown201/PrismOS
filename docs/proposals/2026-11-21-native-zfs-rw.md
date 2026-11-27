@@ -286,6 +286,9 @@ written copy-on-write, object sets, the commit), `allocator`, `spacemap`/`space`
 | Folders: mkdir, rmdir, micro ZAP growth, conversion to a fat ZAP, fat insert/remove with leaf splits | built |
 | Accounting: per object, dataset, dataset directory (with parents), user, group, project | built, exact |
 | Readiness report (`pool ... ready`): every reason a pool or dataset would be refused | built |
+| A pool whose machine stopped (`Writer::open_crashed`): the intent logs are read and replayed (create, mkdir, symlink, remove, rmdir, link, rename, write, truncate, setattr), then emptied | built |
+| Blocks shared by reflink copies: counted by the checker, let go of correctly | built |
+| File contents written as they arrive (bounded memory for large files) | built |
 
 Three judges, all runnable by one command each:
 
@@ -294,8 +297,11 @@ Three judges, all runnable by one command each:
   packaged release to the host's 2.3.4). Two pools to start from, both created with
   exactly `cloud-store`'s features: a small fresh one, and (`--base aged`) one that
   OpenZFS 2.3 has used: forty rounds of files made, overwritten, cut and removed, and
-  667 blocks shared by reflink copies, some three ways. Eleven scenarios; the ten short
-  ones pass on both pools under both versions. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
+  667 blocks shared by reflink copies, some three ways. Twelve scenarios; the ten short
+  ones pass on both pools under both versions. The twelfth, `replay`, takes a pool
+  stopped dead with some 300 records only in its intent log (`zfs-crashed.sh`), has us
+  replay it, has OpenZFS replay a copy, and requires the two results to be the same in
+  every name, kind, size, mode, owner, link count, file content and link target. For each, `zdb -bcc` before import (no leaks, no reference-count mismatch),
   import, the expected files by SHA-256 and attributes, the untouched files' hashes,
   per-user object counts against the files that exist, scrub, then OpenZFS writes on top
   (new files, folders, removals), scrubs again, exports, and `zdb -bcc` once more. One
@@ -346,6 +352,14 @@ Three judges, all runnable by one command each:
 * New files made by OpenZFS get an ACL derived from the mode *before* the umask;
   ours get the one `chmod` to the final mode would give (also a state OpenZFS produces).
 * Fat ZAP blocks of folders are 16K; a micro ZAP grows by 512 bytes up to 128K first.
+* The intent log holds what was fsync'ed, not what was done: a change to a file nobody
+  synced is simply absent, and OpenZFS's own replay gives a new file the mode its
+  record has (before the umask: 666), not the mode it had while the machine ran. We
+  give what OpenZFS's replay gives. A log's blocks may or may not be allocated in the
+  space maps (they were allocated in transaction groups that may never have reached the
+  disk): replay keeps the free ones from being handed out and frees the others at the
+  end. A setattr record's mask uses Linux's attribute bits (zdb prints it with other
+  names).
 * Blocks shared by reflink copies (`cp` makes them by default on OpenZFS 2.3): the
   per-vdev table maps a block's offset to its references *beyond the first*; its totals
   count shared blocks (not references), their bytes, and the bytes saved (a block's
@@ -357,8 +371,12 @@ Three judges, all runnable by one command each:
 
 * Label state (marking the pool active with our host id while open, exported on close).
   Until then we open only pools whose labels say exported and leave the labels alone.
-* Intent log claim and replay: a pool with un-replayed log records (any dataset) is
-  refused. `cloud-store` shows exactly this while Linux has it imported.
+* Intent log records of the rarer kinds (access lists, extended attributes, reflink
+  copies, exchanges, case-insensitive names, freeing a range inside a file), logs of
+  volumes, and a log that an interrupted OpenZFS import had begun to claim: any of
+  these fails the whole replay and the pool is left as it is, for OpenZFS. A pool that
+  was not exported is opened only on the caller's word that no other system has it
+  (`open_crashed`); `open` still refuses it.
 * Freeing a block that a snapshot holds (deadlists). Letting go of the *last* shared
   block of a vdev (OpenZFS then removes that vdev's table). Making reflink copies.
 * Modes that need deny ACL entries; access lists set by hand, and POSIX ACLs (they are

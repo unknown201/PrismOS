@@ -45,6 +45,10 @@ RW = ROOT / 'target' / 'debug' / 'examples' / 'rw.exe'
 # is what counts.
 ZDB = ("t=0; while [ $t -lt 6 ]; do zdb -e -p /dev/loop0 -p /dev/loop1 -bcc tank > /tmp/zdb.txt 2>&1; [ $? -lt 128 ] && break; t=$((t+1)); done; grep -q 'No leaks' /tmp/zdb.txt && "
        "! grep -i 'mismatch\\|leaked space\\|assert\\|checksum error\\|unreachable' /tmp/zdb.txt || { tail -30 /tmp/zdb.txt; false; }")
+# Everything a user can see of tank/skydrive except times: each name with its kind, size,
+# mode, owner, group and link count, a file's contents (hashed), a link's target.
+LISTING = ("cd /tank/skydrive && find . | sort | while read f; do stat -c '%n %F %s %a %u %g %h' \"$f\"; "
+           "if [ -L \"$f\" ]; then readlink \"$f\"; elif [ -f \"$f\" ]; then sha256sum < \"$f\"; fi; done")
 # One hash over the files (made by zfs-base.sh) that a scenario leaves alone.
 UNTOUCHED = "cd /tank/skydrive && find {paths} -type f | grep -v '/ours-' | sort | xargs sha256sum | sha256sum | cut -d' ' -f1"
 EVERYTHING = 'code empty link many photos hello.txt'
@@ -203,6 +207,9 @@ def scenarios():
                     "cd /tank/skydrive && [ ! -e ours-x.bin ] && [ \"$(getfattr --only-values -n user.big ours-y.bin)\" = hello ] && [ -z \"$(getfattr -d -m - photos/small.bin code/text.log 2>/dev/null)\" ]",
                     # OpenZFS changes them in its turn: grows one of ours out of the dnode, shrinks one back, removes one.
                     "cd /tank/skydrive && setfattr -n user.theirs -v $(head -c 400 /dev/zero | tr '\\0' y) hello.txt && setfattr -x user.more empty && setfattr -n user.small -v s empty && setfattr -x user.dir code && sync && zpool sync tank && [ \"$(getfattr --only-values -n user.second hello.txt)\" = hello ] && [ $(getfattr --only-values -n user.theirs hello.txt | wc -c) -eq 400 ]"]),
+        'replay': dict(
+            what='a pool whose machine stopped dead: its intent log replayed by us gives what OpenZFS gives replaying the same pool',
+            source='crashed', untouched='', ops=['replay'], checks=[], **{'import': '-f'}),
         'groups': dict(
             what='sixty transaction groups in a row: logs of free space are folded into the maps and retired as OpenZFS does',
             ops=[' then commit then '.join(['touch'] * 30), f"put skydrive / ours-a {i('mid.bin')} then commit then " + ' then commit then '.join(['touch'] * 29)],
@@ -243,7 +250,22 @@ def run(name, scenario, keep):
                                           "[ $(find /tank/skydrive/soak -type f | wc -l) -eq %d ]" % files])
     else:
         for n, image in enumerate(work):
-            shutil.copyfile(VM / f'{BASE}{n}.img', image)
+            shutil.copyfile(VM / f'{scenario.get("source", BASE)}{n}.img', image)
+    if name == 'replay':
+        # What OpenZFS itself makes of the same crashed pool, replaying at its mount.
+        theirs = [VM / 'oracle0.img', VM / 'oracle1.img']
+        for n, image in enumerate(theirs):
+            shutil.copyfile(VM / f'crashed{n}.img', image)
+        done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--disk', str(theirs[0]), '--disk', str(theirs[1]), '--',
+                               'zpool import -f -d /dev/loop0 -d /dev/loop1 tank', LISTING, LISTING + " | sha256sum | cut -d' ' -f1", '-sleep 1; zpool export tank'], capture_output=True, text=True)
+        (VM / 'replay-oracle.log').write_text(done.stdout + done.stderr)
+        digests = [l for l in done.stdout.splitlines() if len(l) == 64 and all(c in '0123456789abcdef' for c in l)]
+        if done.returncode != 0 or len(digests) != 1:
+            print('OpenZFS did not replay the crashed pool:', done.stdout[-2000:])
+            return False
+        scenario = dict(scenario, checks=[LISTING + ' | grep -v /many/', f"[ $({LISTING} | sha256sum | cut -d' ' -f1) = {digests[0]} ]"])
+        for image in theirs:
+            image.unlink()
     images = ','.join(str(p) for p in work)
     for ops in scenario['ops']:
         done = subprocess.run([str(RW), images, *ops.split()], capture_output=True, text=True)
@@ -257,8 +279,8 @@ def run(name, scenario, keep):
         print(ours.stdout[-3000:], ours.stderr[-2000:])
         return False
     paths = scenario.get('untouched', EVERYTHING)
-    untouched = [f"[ $({UNTOUCHED.format(paths=paths)}) = {base_hash(paths)} ]"]
-    commands = [ZDB, 'zpool import -d /dev/loop0 -d /dev/loop1 tank', *scenario['checks'], *untouched, OBJECTS,
+    untouched = [f"[ $({UNTOUCHED.format(paths=paths)}) = {base_hash(paths)} ]"] if paths else []
+    commands = [ZDB, f'zpool import {scenario.get("import", "")} -d /dev/loop0 -d /dev/loop1 tank', *scenario['checks'], *untouched, OBJECTS,
                 "zpool scrub -w tank && zpool status tank | grep -q 'errors: No known data errors' && ! zpool status tank | grep -q 'repaired [1-9]'",
                 # OpenZFS's turn to write: new data, a folder tree, and a removal.
                 'cd /tank/skydrive && dd if=/dev/urandom of=by-openzfs.bin bs=1k count=900 status=none && mkdir -p x/y/z && cp code/text.log x/y/ && rm -r photos && sync && zpool sync tank',
