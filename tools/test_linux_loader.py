@@ -828,7 +828,16 @@ def main():
                                 time.sleep(0.3)
                     threading.Thread(target=drain, daemon=True).start()
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                # PRISM_SURVEY=1 (with PRISM_LINUX_DECLARED=1): a case that fails is noted
+                # and the next one runs (which programs need a line in their manifest, N12).
+                try:
+                    data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                except AssertionError as survey_failure:
+                    if os.environ.get('PRISM_SURVEY') != '1':
+                        raise
+                    print(f'SURVEY FAILED: {command}: {str(survey_failure)[-600:]!r}', flush=True)
+                    serial.sendall(b'\r'); time.sleep(5)
+                    continue
                 if options.declared and command.startswith('run declared-'):
                     # What its linuxd instance holds (it says so as it starts; the fallback's
                     # node-wide linuxd has none), and what reached the host.
