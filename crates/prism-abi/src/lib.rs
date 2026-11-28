@@ -993,8 +993,20 @@ pub mod blk {
     pub const FOREIGN_INFO: u64 = 11;
     /// Read such a disk: data[0] = index, data[1] = lba, data[2] = sectors (at most
     /// MAX_FRAME_SECTORS), data[3] = byte offset into the frame, cap[0] = a Frame to fill.
-    /// Reply 0 ok. There is no request that writes one. Needs `PART_FOREIGN`.
+    /// Reply 0 ok. Needs `PART_FOREIGN`.
     pub const FOREIGN_READ_FRAME: u64 = 12;
+    /// Write such a disk: words and frame as `FOREIGN_READ_FRAME`. Refused unless the
+    /// disk is on the machine's **write list** (`FOREIGN_ALLOW`), which is empty until the
+    /// machine's owner names a disk; and the caller needs `PART_FOREIGN_WRITE`. A disk
+    /// that is not PrismOS's is written by nothing else.
+    pub const FOREIGN_WRITE_FRAME: u64 = 13;
+    /// Make what was written to such a disk durable: data[0] = index. Same conditions.
+    pub const FOREIGN_FLUSH: u64 = 14;
+    /// Init only (an unbadged capability), on the owner's word: put a foreign disk on the
+    /// write list. data[0] = index, data[1] = the GUID of the ZFS pool the disk must
+    /// belong to (its label is read and checked: a disk is never listed by position
+    /// alone). Reply 0: listed; 1 + reason: not.
+    pub const FOREIGN_ALLOW: u64 = 15;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
     pub const SECTOR: usize = 512;
@@ -1008,6 +1020,8 @@ pub mod blk {
     pub const PART_DISK: u64 = 3;
     /// Not a partition: the right to read the machine's foreign disks (`FOREIGN_*`).
     pub const PART_FOREIGN: u64 = 7;
+    /// Not a partition: the right to write the foreign disks that are on the write list.
+    pub const PART_FOREIGN_WRITE: u64 = 6;
     /// Badge bit marking a partition-restricted capability; bit `p` allows partition `p`.
     pub const BADGE_PARTS: u64 = 1 << 63;
 

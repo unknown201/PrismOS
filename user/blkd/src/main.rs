@@ -119,13 +119,16 @@ struct Machine {
     xhci: Option<xhci::Xhci>,
     usb: alloc::vec::Vec<usbms::UsbDisk>,
     /// Disks that are not PrismOS's, in the order found: readable through
-    /// `blk::FOREIGN_READ_FRAME`, and through nothing that writes.
+    /// `blk::FOREIGN_READ_FRAME`; written only when on the write list below.
     foreign: alloc::vec::Vec<(At, u64, String)>,
+    /// The write list: per foreign disk, the GUID of the pool it was listed for (by
+    /// init, on the owner's word; `blk::FOREIGN_ALLOW`). Empty unless the owner said so.
+    writable: alloc::vec::Vec<Option<u64>>,
 }
 
 impl Machine {
     fn none() -> Machine {
-        Machine { nvme: None, ahci: None, xhci: None, usb: alloc::vec::Vec::new(), foreign: alloc::vec::Vec::new() }
+        Machine { nvme: None, ahci: None, xhci: None, usb: alloc::vec::Vec::new(), foreign: alloc::vec::Vec::new(), writable: alloc::vec::Vec::new() }
     }
     fn transfer(&mut self, at: At, ios: &[nvme::Io]) -> Result<(), String> {
         match at {
@@ -812,6 +815,95 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         Ok(()) => ipc::Message::new(0).bytes(&sector),
                         Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                     }
+                }
+            }
+            // The write list: init alone adds to it, and only a disk whose ZFS label
+            // (whole, by its checksum) names the pool it is listed for.
+            blk::FOREIGN_ALLOW => {
+                let (index, guid) = (msg.word(0) as usize, msg.word(1));
+                let r = (|| -> Result<(), String> {
+                    if msg.badge() != 0 {
+                        return Err(String::from("only init lists a disk for writing"));
+                    }
+                    let &(at, size, _) = disk.machine.foreign.get(index).ok_or("no such disk")?;
+                    let label_sectors = prism_zfs::label::LABEL_BYTES / SECTOR;
+                    if size < 4 * label_sectors as u64 {
+                        return Err(String::from("too small for a pool's disk"));
+                    }
+                    if disk.req.is_none() {
+                        disk.req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64);
+                    }
+                    let req_pa = disk.req.as_ref().ok_or("no memory")?.pa;
+                    disk.machine.transfer(at, &[Io { write: false, lba: 0, pa: req_pa + 512, bytes: prism_zfs::label::LABEL_BYTES }])?;
+                    let label = &disk.req.as_ref().unwrap().as_slice()[512..512 + prism_zfs::label::LABEL_BYTES];
+                    let config = &label[prism_zfs::label::CONFIG_AT..prism_zfs::label::CONFIG_AT + prism_zfs::label::CONFIG_BYTES];
+                    if !prism_zfs::label::tail_verifies(config, prism_zfs::label::CONFIG_AT as u64) {
+                        return Err(String::from("no whole ZFS label"));
+                    }
+                    let parsed = prism_zfs::label::Label::parse(label).map_err(|e| alloc::format!("its label: {e:?}"))?;
+                    if parsed.pool_guid != guid {
+                        return Err(alloc::format!("it belongs to pool {:?} ({:#x}), not the pool named", parsed.pool, parsed.pool_guid));
+                    }
+                    if disk.machine.writable.len() < disk.machine.foreign.len() {
+                        disk.machine.writable.resize(disk.machine.foreign.len(), None);
+                    }
+                    disk.machine.writable[index] = Some(guid);
+                    dprintln!("blkd: foreign disk {index} (pool {:?}, {guid:#x}) is on the write list, on the owner's word", parsed.pool);
+                    Ok(())
+                })();
+                match r {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            blk::FOREIGN_WRITE_FRAME | blk::FOREIGN_FLUSH => {
+                let index = msg.word(0) as usize;
+                let frame = msg.caps().first().copied();
+                let r = (|| -> Result<(), String> {
+                    // Both: the right to write foreign disks at all, and this disk listed.
+                    if msg.badge() & blk::BADGE_PARTS == 0 || !blk::allows(msg.badge(), blk::PART_FOREIGN_WRITE) {
+                        return Err(String::from("writing foreign disks not granted"));
+                    }
+                    let &(at, size, _) = disk.machine.foreign.get(index).ok_or("no such disk")?;
+                    if disk.machine.writable.get(index).copied().flatten().is_none() {
+                        return Err(String::from("not PrismOS's disk and not on the write list: never written"));
+                    }
+                    if msg.label() == blk::FOREIGN_FLUSH {
+                        return disk.machine.flush(at);
+                    }
+                    let (lba, sectors, off) = (msg.word(1), msg.word(2) as usize, if msg.len() > 3 { msg.word(3) as usize } else { 0 });
+                    let frame = frame.ok_or("no frame")?;
+                    if sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba.checked_add(sectors as u64).is_none_or(|end| end > size) {
+                        return Err(String::from("out of range"));
+                    }
+                    let (_, pages) = mem::frame_info(frame).map_err(|_| "not a frame")?;
+                    if ((pages * 4096) as usize) < off + sectors * SECTOR {
+                        return Err(String::from("frame too small"));
+                    }
+                    if disk.req.is_none() {
+                        disk.req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64);
+                    }
+                    let req_pa = disk.req.as_ref().ok_or("no memory")?.pa;
+                    let va = mem::map_frame(frame, pages, Rights::RW).map_err(|_| "map frame")?;
+                    // SAFETY: pages pages mapped at va until unmapped below; the range checked above.
+                    let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, sectors * SECTOR) };
+                    let mut r = Ok(());
+                    for (i, chunk) in data.chunks(MAX_SECTORS * SECTOR).enumerate() {
+                        disk.req.as_ref().unwrap().as_slice()[512..512 + chunk.len()].copy_from_slice(chunk);
+                        r = disk.machine.transfer(at, &[Io { write: true, lba: lba + (i * MAX_SECTORS) as u64, pa: req_pa + 512, bytes: chunk.len() }]);
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    let _ = mem::unmap_from(0, va, pages);
+                    r
+                })();
+                if let Some(frame) = frame {
+                    let _ = cap::delete(frame);
+                }
+                match r {
+                    Ok(()) => ipc::Message::new(0),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
             blk::FOREIGN_INFO | blk::FOREIGN_READ_FRAME if !blk::allows(msg.badge(), blk::PART_FOREIGN) => {

@@ -123,6 +123,7 @@ dependencies = [
  "prism-abi",
  "prism-rt",
  "prism-virtio",
+ "prism-zfs",
  "spin 0.10.1",
 ]
 

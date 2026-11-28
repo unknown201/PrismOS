@@ -349,9 +349,28 @@ fn main(_arg: u64) {
     };
     let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
     *SHARE.lock() = share_ep;
-    // The share service reads disks that are not PrismOS's (a ZFS pool's, mounted
-    // read-only as shares); the block service has no request that writes one.
-    let blk_foreign = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_FOREIGN])).expect("foreign blk cap");
+    // The share service reads disks that are not PrismOS's (a ZFS pool's, mounted as
+    // shares). It writes one only if the machine's owner put the pool on the write list:
+    // here, the pools the host names in `opt/prism/zfs-writable` (one pool GUID per line,
+    // decimal or 0x hex; a machine without that word has an empty list, and then the
+    // share service does not even hold the right to ask).
+    let mut listed = 0;
+    for guid in fw_cfg_file("opt/prism/zfs-writable").unwrap_or_default().split(|b| *b == b'\n').filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
+        let Some(guid) = guid.strip_prefix("0x").map_or_else(|| guid.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok()) else {
+            dprintln!("init: zfs-writable: {guid:?} is not a pool GUID");
+            continue;
+        };
+        for index in 0..64u64 {
+            if !matches!(ipc::Message::new(blk::FOREIGN_INFO).word(index).call(blk_ep), Ok(r) if r.label() == 0) {
+                break;
+            }
+            if matches!(ipc::Message::new(blk::FOREIGN_ALLOW).word(index).word(guid).call(blk_ep), Ok(r) if r.label() == 0) {
+                listed += 1;
+            }
+        }
+    }
+    let foreign_rights: &[u64] = if listed > 0 { &[blk::PART_FOREIGN, blk::PART_FOREIGN_WRITE] } else { &[blk::PART_FOREIGN] };
+    let blk_foreign = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(foreign_rights)).expect("foreign blk cap");
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
