@@ -399,6 +399,20 @@ Three judges, all runnable by one command each:
 * The mount service for writing, and blkd writing to a foreign disk: neither is started,
   on purpose (gates 2 and 3).
 
+### What `cloud-store`'s files are made of (read-only survey, 2026-11-28)
+
+`pool ... survey skydrive <first object> <count>` over five stretches of the dataset's
+2.98 million object numbers (about 4,700 live objects; reading only): every file and
+folder uses the one plain attribute layout (with a project id of 0); none has extended
+attributes of either form, a spill block, an access list other than the plain one, a
+mode that needs deny entries, several names, or blocks above 128K; no symbolic links, no
+gang blocks; checksums are fletcher4 and blocks are lz4 or stored as they are; the
+largest folder seen has 430 entries. A sample, not a census, but it says that what the
+writer still refuses is not what this pool is made of.
+
+On the build machine (release build, image files) the writer puts a 400 MiB file on the
+aged pool in 1.3 s and 20,000 small files in 0.4 s; both pools check sound afterwards.
+
 ### What a first real write would need, in order
 
 1. The record of Section 8's item 7: `pool ... ready` and `check` against `cloud-store`
