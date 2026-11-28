@@ -11,4 +11,6 @@ name = "rtsp-check"
 binary = "frigate-check"
 rootfs = "frigate-check-rootfs.tar"
 args = "-B /rtsp-check.py"
+# It connects out with no [[network]] of its own (RTSP to a camera): `net` says so (N12).
+services = ["net"]
 movable = false
