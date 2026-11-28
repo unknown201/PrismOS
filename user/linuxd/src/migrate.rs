@@ -584,7 +584,7 @@ pub fn export_end(st: &mut State, kpid: u64, commit: bool) -> bool {
 /// `owner`: the program's badge as procd gives it; every process in the blob must be that
 /// principal's (an exporting linuxd, an instance only as trusted as its program, could
 /// write the console's or the system's instead).
-pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, expected: u64) -> Result<(u32, CapSlot), String> {
+pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, expected: u64, no_network: bool) -> Result<(u32, CapSlot), String> {
     let mut r = R { b: blob, at: 0 };
     if r.u64()? != MAGIC {
         return Err(String::from("not a Linux program blob"));
@@ -792,6 +792,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, ex
                 process,
                 console,
                 net,
+                no_network,
                 // Several networks never move (procd restarts such a program instead).
                 nets: None,
                 route_hint: 0,

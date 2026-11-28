@@ -1,0 +1,16 @@
+# N12 test (tools/test_linux_loader.py --declared): a store mount declared: it reads and
+# writes there.
+[program]
+name = "declared-store"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /declared.py store /data"
+mounts = ["/data=/var/declared-store tags=declared-store"]
+movable = false

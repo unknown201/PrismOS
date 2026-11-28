@@ -258,6 +258,9 @@ pub struct Task {
     /// The program's network (`netd` endpoint): its workload's own interface, or 0 for the
     /// node's address, outbound only (`net::netd_of`). Children inherit it.
     pub net: CapSlot,
+    /// No network at all, not even the node's outbound address (`proto::EXEC_NO_NET`, N12).
+    /// Children inherit it.
+    pub no_network: bool,
     /// All its networks when it has more than one (VLAN proposal V4, netsel.rs): shared by
     /// the program's processes, children inherit it.
     pub nets: crate::netsel::Shared,

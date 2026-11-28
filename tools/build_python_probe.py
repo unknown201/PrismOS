@@ -193,6 +193,7 @@ os.execve('/usr/bin/python3.11', ['python3.11', '-S', '-B', '/child.py'], {})
     files['frigate-ipc.py'] = (ROOT / 'tools/fixtures/python-frigate-ipc.py').read_bytes()
     files['shm-isolation.py'] = (ROOT / 'tools/fixtures/python-shm-isolation.py').read_bytes()
     files['isolation.py'] = (ROOT / 'tools/fixtures/python-isolation.py').read_bytes()
+    files['declared.py'] = (ROOT / 'tools/fixtures/python-declared.py').read_bytes()
     files['cow-template'] = b'seed'
     files['bin/python-probe'] = files['usr/bin/python3.11']
     # Large development runtimes never enter the production initrd/installer slot.
