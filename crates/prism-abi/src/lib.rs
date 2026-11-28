@@ -899,6 +899,10 @@ pub mod linux {
     /// The root file system is an archive in the store: data[1] = its bytes, data[3]'s top
     /// 32 bits = its node; no frame is sent for it. linuxd reads each file when it is used.
     pub const EXEC_ROOTFS_STORE: u64 = 32;
+    /// The program has no network at all (N12, procd's `linux-declared=1`: no `net`, no
+    /// `[[network]]`): the node-wide linuxd does not give it the node's outbound address.
+    /// With EXEC (and IMPORT, for a program moving in).
+    pub const EXEC_NO_NET: u64 = 64;
     /// The argument a linuxd instance is started with (`ProgramInfo` args): it serves one
     /// program as one principal, with the store, fabric and share capabilities procd
     /// minted for it, and ends when that program has ended.
@@ -936,6 +940,12 @@ pub mod linux {
     /// capability it could mint another owner's from (design note
     /// 2026-11-21-linuxd-instances-default). Only procd's (badge 0). Reply label 0.
     pub const OWNER: u64 = 0x106;
+    /// `OWNER` data[1]: the owner's programs declare no store use (N12, procd's
+    /// `linux-declared=1`): no store or fabric capability comes, caps = [budget, sharefsd?].
+    pub const OWNER_NO_STORE: u64 = 1;
+    /// `OWNER` data[1]: only the root file system is read from the store (N12): caps =
+    /// [store badged `auth::P_READER`, budget, sharefsd?], no fabric.
+    pub const OWNER_ROOTFS_ONLY: u64 = 2;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).
@@ -1816,6 +1826,11 @@ pub mod auth {
     pub const P_SYSTEM: u32 = 0;
     pub const P_CONSOLE: u32 = 1;
     pub const P_NODE: u32 = 2;
+    /// A reader of root file systems (N12): no account, so casd's Guest (public and system
+    /// files only: a `rootfs:` archive, never anyone's data, no writes). procd badges with
+    /// it the store capability of a Linux program whose root file system is in the store
+    /// but whose manifest declares no store use.
+    pub const P_READER: u32 = 3;
     /// First id of a person or group.
     pub const P_FIRST: u32 = 16;
 

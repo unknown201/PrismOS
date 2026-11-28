@@ -77,6 +77,10 @@ fn netd_of(t: &Task) -> CapSlot {
     if t.net != 0 {
         return t.net;
     }
+    // Declared no network (N12): not the node's outbound address either.
+    if t.no_network {
+        return 0;
+    }
     let c = OUTBOUND.load(Ordering::Relaxed);
     if c != 0 {
         return c;
