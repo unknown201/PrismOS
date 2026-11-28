@@ -49,7 +49,6 @@ def main():
         shutil.copyfile(VM / f'base{n}.img', disk)
     subprocess.run(['cargo', 'build', '-q', '-p', 'prism-zfs', '--examples'], cwd=ROOT, check=True)
     guid = re.search(r'guid (\d+)', reader(disks, 'datasets').stdout)[1]
-    text_log = hashlib.sha256(b'a line of text that compresses very well indeed\n' * 200000).hexdigest()[:0] or None
     varsfile = OUT / 'ovmf-vars-zfsmountrw.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     args = [str(QEMU), '-machine', 'q35', '-m', '2048', '-smp', '2', *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),

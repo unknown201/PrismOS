@@ -429,7 +429,41 @@ aged pool in 1.3 s and 20,000 small files in 0.4 s; both pools check sound after
    `cloud-store`'s scale (16 GiB metaslabs, 3 TB, millions of files).
 4. Josh's typed approval, for a named dataset and operation.
 
-## 11. The writer in the mount service (proposal; the service side is not built)
+## 11. The writer in the mount service (built on branch `zfs-rw-mount`, test pools only)
+
+**State, 2026-11-28.** With Josh's yes of that day to the rule below, this section is
+built on branch `zfs-rw-mount` (`zfs-rw` joined with the mount service's `zfs-mount-5`;
+not merged to master, deployed nowhere, never run against a real disk):
+
+- The block service has a write list, empty by default. Init alone adds to it
+  (`blk::FOREIGN_ALLOW`), from the pool GUIDs the host names in fw_cfg
+  `opt/prism/zfs-writable`; the block service reads the disk's label itself and lists
+  the disk only if its checksum holds and it names that pool. `FOREIGN_WRITE_FRAME` and
+  `FOREIGN_FLUSH` are refused for any disk not listed and for any caller without
+  `PART_FOREIGN_WRITE`, which init gives the share service only when something was
+  listed. A real machine has no way to set the list yet (fw_cfg is a VM's word); that
+  is deliberate until a first real write is approved.
+- The share service opens a listed pool with `txg::Writer` when the share is declared
+  `rw`, and falls back to the read-only mount (saying why) when the writer refuses the
+  pool. Create, write, truncate, remove, mkdir, rmdir and rename are served; a commit
+  follows every namespace change, a flush, the close of a written handle, and every
+  64 MiB written. One writable mount per pool.
+- `tools/test_zfs_mount_rw.py`: a PrismOS VM with copies of the test pool as USB disks
+  copies, renames, cuts and removes files from a Linux program through the share, reads
+  them back, and is stopped dead. OpenZFS 2.4.4 then refuses the pool as in use by
+  another system, imports it when forced, finds every file with the right contents,
+  owner and mode, scrubs clean, writes on top, and `zdb -bcc` finds no leak.
+  `tools/test_zfs_mount.py` (no word from the host) still sees writes refused and the
+  disks byte-identical.
+- Found on the way: the share service read a request's words after asking the block
+  service for blocks, when the message buffer already held the block service's answer
+  (an open could fail as "not a directory", a listing could start at the wrong entry;
+  the read-only mount had the same fault on a cold lookup). Fixed here.
+- Not built: export when the share is released (the pool stays marked as PrismOS's, so
+  Linux needs `zpool import -f`), statfs figures that follow writes, more than one
+  writable dataset of a pool at once, an owner's write list on a real machine.
+
+The proposal as written before it was built:
 
 The read-only mount exists on branch `zfs-mount-5` (`user/sharefsd/src/zfs.rs`): a
 declared share `zfs/<pool>:<dataset>` is read with `prism-zfs` through the block
