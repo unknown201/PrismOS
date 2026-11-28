@@ -177,6 +177,14 @@ fn main(_arg: u64) {
     let ep = slots::ARG0;
     let con = Console { ep, input_ntf: Cell::new(0), instance: Cell::new(0) };
     con.subscribe();
+    // N14: no network, fabric or pkgd capability (init gives the shell its console, procd and
+    // authd only): said once, so the boot log shows it.
+    let held: alloc::vec::Vec<&str> = [(slots::ARG1, "network"), (slots::ARG2, "fabric"), (slots::ARG4, "pkgd")].into_iter().filter(|(s, _)| cap::identify(*s).is_ok()).map(|(_, n)| n).collect();
+    if held.is_empty() {
+        prism_rt::dprintln!("shell: holds no network, fabric or pkgd capability OK");
+    } else {
+        prism_rt::dprintln!("shell: holds {} (N14: it should not)", held.join(", "));
+    }
     let exit_ntf = ipc::notification_create().expect("exit notification");
 
     con.write("\r\nPrismOS 0.1.0 shell. Type `help`; `login <name>` to work as someone.\r\n");
