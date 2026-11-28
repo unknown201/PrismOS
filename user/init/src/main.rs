@@ -419,7 +419,9 @@ fn main(_arg: u64) {
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it connects to SMB servers and nothing else: the node's address for
+        // connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
     // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
     // otherwise every Linux program has a linuxd instance of its own, started by procd
