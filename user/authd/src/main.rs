@@ -755,11 +755,18 @@ fn access_text(st: &State) -> String {
         names.extend(tags.iter().filter_map(|t| t.strip_prefix("group:")).map(String::from));
         // read, read-deny, write, write-deny
         let mut lists: [Vec<String>; 4] = Default::default();
+        // A service whose writes are `-` reads only (`read_only`): no write rule, not even for
+        // its own name, and casd lets it make nothing (detectd, N14).
+        let read_only = service && p.writes.iter().any(|w| w == "-");
         if service {
             lists[0].push(p.name.clone());
-            lists[2].push(p.name.clone());
             lists[0].extend(p.reads.iter().filter(|t| **t != p.name).cloned());
-            lists[2].extend(p.writes.iter().filter(|t| **t != p.name).cloned());
+            if read_only {
+                lists[3].push(String::from("*"));
+            } else {
+                lists[2].push(p.name.clone());
+                lists[2].extend(p.writes.iter().filter(|t| **t != p.name).cloned());
+            }
         }
         for r in st.rules.iter().filter(|r| r.who.iter().any(|w| covers(w, &tags))) {
             let i = match (r.verb.as_str(), r.allow) {
@@ -793,7 +800,7 @@ fn access_text(st: &State) -> String {
             lists[3].join(","),
             quota(p.store),
             quota(p.nodes),
-            if service { "s" } else { "p" },
+            if read_only { "r" } else if service { "s" } else { "p" },
             p.folders.join(",")
         ));
     }

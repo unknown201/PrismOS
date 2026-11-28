@@ -16,3 +16,4 @@ prism-rt.workspace = true
 prism-abi.workspace = true
 prism-detect.workspace = true
 prism-commands = { path = "../commands" }
+prism-store.workspace = true

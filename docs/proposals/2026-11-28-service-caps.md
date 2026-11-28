@@ -27,7 +27,7 @@ in `user/init/src/main.rs` around 260-500 now).
 | sharefsd | net (substrate) | TCP connect, send, receive, close (SMB) | **net connects out only** (`BADGE_OUTBOUND`) |
 | pkgd | net (substrate), store (machine), fabric (registrant), auth, procd and auth as the console | net: HTTP to the repository; store: machine tags (`installed`, `package:`) | **net connects out only**; store stays the machine's (machine tags) |
 | gpud | store (machine), fabric `service(0)` | store: `firmware:` and `cuda:` system files; fabric: FEATURE_ADD `gpu` | **store as `auth::P_READER` (guest), behind `opt/prism/gpud-store-reader` = 1, off** |
-| detectd | store (machine) | reads the model tagged `model onnx detector` | not done (below) |
+| detectd | store (machine) | reads the model tagged `model onnx detector` | **store as the service principal `detectd` (reads `detector`, writes nothing), behind `opt/prism/detectd-store-scoped` = 1, off** |
 | casd | auth (bare, SEND only), fabric `service(0)` | NOTE (audit lines); backups to other nodes' stores | not done (below) |
 | authd | store (machine), fabric (registrant) | its records with machine tags, ACCESS | not done: needs the machine at casd |
 | procd | net, store, fabric, auth bare with DERIVE | VIF up/down, OUTBOUND_CAP, badging every program | not done: needs substrate and DERIVE |
@@ -41,10 +41,7 @@ in `user/init/src/main.rs` around 260-500 now).
 
 ## Not done, and why
 
-- **detectd's store**: the model is not a system file. A guest or service badge would see
-  it only if it were tagged `public` or a read rule covered detectd's principal; without
-  that, detection loses its model. It needs a decision on how the model is shared
-  (options in the report), and it is detection: not changed here.
+- **detectd by default**: detection on the GPU cannot be tried in QEMU (below).
 - **gpud by default**: QEMU has no GPU, so the firmware load as a guest cannot be tried
   here. casd's rule says it works (system files); the switch lets it be tried on the VM.
 - **casd's auth capability**: NOTE is recorded only from the machine's principals; there
@@ -55,9 +52,42 @@ in `user/init/src/main.rs` around 260-500 now).
   outbound endpoint with EXEC instead; a change of its own (with N12's EXEC_NO_NET it is
   already not used for programs that declare no network, with that switch on).
 
+## detectd's store (step 4, branch `sec2-detectd-store`)
+
+With the host's fw_cfg `opt/prism/detectd-store-scoped` = 1:
+
+- init asks authd for the service principal `detectd` with reads `detector` and writes
+  `-` (`auth::SERVICE`, as procd does for a workload) and badges detectd's store
+  capability with it. If authd refuses (a person or group already named `detectd`),
+  detectd keeps the machine's capability and init says so.
+- Writes `-` is new: a service that reads only. authd lists it in the access table with
+  no write rule (not even its own name), a write-deny of everything and the kind `r`;
+  casd's read-only principal may not write, create, tag or own a node. No existing
+  principal has writes `-`, so nothing else changes.
+- detectd then reads what its principal may: nodes tagged `detector` (its model is
+  found by `model onnx detector`, so it carries the tag), system files, `public`. It says
+  at start what casd answered to a create (refused).
+- The model must carry the `detector` tag (it does where `store tag <model> detector` set
+  it up, as the setup steps in prism-frigate.manifest.toml say); no workload manifest changes.
+
+What must be checked on the VM (136) with the switch on:
+
+1. The boot log: `detectd: store as its own principal (reads `detector`, writes nothing):
+   create refused OK`, and no `init: no service principal for detectd` line.
+2. `user list` (or the web interface's Users) shows a service `detectd`.
+3. The model loads at the first detection: `detectd: node #<id>: <summary>`, not
+   `no model in the store tagged ...` (if it says that, `store find model onnx detector`
+   at the console shows whether the model lacks the `detector` tag).
+4. Frigate's detection runs as before: detection fps per camera in Frigate's stats, and
+   detections appear; gpu-detect pictures (the recorder's decode path) still reach Frigate.
+5. `user audit` shows no store refusal for detectd.
+
 ## Tests
 
 - tools/test_service_caps.py: the shell holds no network, fabric or pkgd capability; pkgd
   and sharefsd each say netd refused them a listen; pkgd still fetches a repository index
-  from the PC; with gpud-store-reader, gpud reads a system file and is refused a create.
+  from the PC; with both switches off gpud and detectd say nothing of the kind; with
+  gpud-store-reader, gpud reads a system file and is refused a create; with
+  detectd-store-scoped, detectd is refused a create, reads a node tagged `detector` and
+  is refused an untagged node (the machine's, made at the console).
 - The regression set in both modes (sharefsd: --share-media; the shell: every console test).

@@ -7,6 +7,10 @@
    fetches the repository index from this PC (`pkg repo`, `pkg update`).
 2. A boot with the host's opt/prism/gpud-store-reader = 1: gpud's store capability reads
    system files and writes nothing (QEMU has no GPU: the firmware load itself is not tried).
+3. A boot with opt/prism/detectd-store-scoped = 1: detectd's store capability is its own
+   service principal's: it makes nothing, reads a node tagged `detector` and is refused an
+   untagged node (the machine's, made at the console).
+4. In boot 1 (both switches off) neither gpud nor detectd says anything of the kind.
 """
 import http.server
 import os
@@ -123,6 +127,8 @@ def main():
             sl.command('pkg update', rb'prism> ', 60)
             assert '/index.txt' in asked, (asked, sl.data.decode(errors='replace')[-2000:])
             print('service-caps: pkgd fetches the repository index through it OK', flush=True)
+            assert b'store as a reader' not in sl.data and b'store as its own principal' not in sl.data
+            print('service-caps: switches off: gpud and detectd as before OK', flush=True)
         finally:
             p.kill()
             s.close()
@@ -134,6 +140,26 @@ def main():
             m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
             assert m[0].endswith(b'system files read, writes refused OK'), m[0]
             print('service-caps: gpud (gpud-store-reader) reads system files, writes refused OK', flush=True)
+        finally:
+            p.kill()
+            s.close()
+        time.sleep(1)
+        p, s = boot('service-caps-detectd', ['-fw_cfg', 'name=opt/prism/detectd-store-scoped,string=1'])
+        try:
+            sl = Serial(s, log)
+            sl.until(rb'prism> ', 120)
+            made = rb'detectd: store as its own principal \(reads `detector`, writes nothing\): create [^\r\n]*'
+            sl.until(made, 60)
+            m = re.search(made, sl.data)
+            assert m[0].endswith(b'refused OK'), m[0]
+            print('service-caps: detectd (detectd-store-scoped) may make nothing OK', flush=True)
+            sl.command('store mkdir /n14', rb'prism> ')
+            sl.command('store put /n14/untagged.txt not the model', rb'prism> ')
+            sl.command('store put /n14/tagged.txt the model', rb'prism> ')
+            sl.command('store tag /n14/tagged.txt detector', rb'prism> ')
+            m = sl.until(rb'detectd: store as its own principal: [^\r\n]*', 200)
+            assert m[0].endswith(b'the `detector` node read, the untagged one refused OK'), m[0]
+            print('service-caps: detectd reads the `detector` node and is refused an untagged one OK', flush=True)
         finally:
             p.kill()
             s.close()

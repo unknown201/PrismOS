@@ -85,6 +85,9 @@ pub struct Person {
     pub nodes_quota: Limit,
     /// A workload's principal rather than a person's.
     pub service: bool,
+    /// A service that reads only (the access table's kind `r`: its writes are `-`): it
+    /// writes nothing and makes nothing, not even nodes of its own (detectd, N14).
+    pub read_only: bool,
     /// A service's mapped folders (its manifest's mounts): shown even when empty.
     pub folders: Vec<String>,
 }
@@ -235,6 +238,9 @@ impl Access {
             Class::Admin => !s::system_file(tags) && !tags.iter().any(|t| s::machine_tag(t)),
             Class::Guest => false,
             Class::Person => {
+                if self.people[c.idx].read_only {
+                    return false;
+                }
                 if owner == c.principal {
                     return true;
                 }
@@ -261,7 +267,7 @@ impl Access {
         if c.class == Class::Machine { return true; }
         // Machine tags mark the system's configuration: the console's, not an admin's.
         if c.class == Class::Admin { return !s::machine_tag(tag); }
-        if c.class != Class::Person { return false; }
+        if c.class != Class::Person || self.people[c.idx].read_only { return false; }
         if !s::machine_tag(tag) { return true; }
         self.people.iter().any(|p| {
             p.id == c.principal && p.service && (tag == "backup"
@@ -273,6 +279,7 @@ impl Access {
     pub fn owner_for(&self, c: Caller, machine: u32) -> Option<u32> {
         match c.class {
             Class::Machine => Some(machine),
+            Class::Person if self.people[c.idx].read_only => None,
             Class::Admin | Class::Person => Some(c.principal),
             Class::Guest => None,
         }
@@ -328,7 +335,8 @@ impl Access {
                 write_deny: list(f[7]),
                 store_quota: limit(f.get(8).copied(), 1 << 20),
                 nodes_quota: limit(f.get(9).copied(), 1),
-                service: f.get(10).is_some_and(|k| k.trim() == "s"),
+                service: f.get(10).is_some_and(|k| matches!(k.trim(), "s" | "r")),
+                read_only: f.get(10).is_some_and(|k| k.trim() == "r"),
                 folders: f.get(11).map(|v| list(v)).unwrap_or_default(),
             });
         }
