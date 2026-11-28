@@ -857,7 +857,10 @@ def main():
                     if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
                         assert re.search(rb'linuxd: instance holds [a-z ,]*' + re.escape(holds), data), data.decode(errors='replace')[-3000:]
                     time.sleep(1)
-                    assert (len(declared_hits) > 0) == (name == 'declared-net' or (declared_off and name == 'declared-none')), (name, declared_hits)
+                    # (QEMU's guestfwd carries one connection to this PC: with the fallback,
+                    # declared-none takes it and declared-net's "connect OK" is the proof.)
+                    if not (declared_off and name == 'declared-net'):
+                        assert (len(declared_hits) > 0) == (name == 'declared-net' or (declared_off and name == 'declared-none')), (name, declared_hits)
                     declared_hits.clear()
                     # A refusal names the program and the line its manifest lacks.
                     if name == 'declared-none' and not declared_off:
