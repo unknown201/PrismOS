@@ -44,14 +44,30 @@ stop working. So the enforcement is a host switch, **off by default**:
 
 ## Which manifests need which line (with the switch on)
 
-From the repository's Linux manifests (see the report for the measured list):
+Measured with the switch on (`PRISM_LINUX_DECLARED=1 PRISM_SURVEY=1`,
+test_linux_loader --python --sqlite and --share-media: every case run, failures noted):
+
+- `linux/python-probe/python-probe.manifest.toml`: `services = ["net"]` (the external TCP
+  stream case, `/stream.py`, connects to the host).
+- `linux/share-media-check`, `linux/share-media-declared`: `services = ["net"]` (they
+  fetch a clip from the host).
+- Everything else those modes run passed unchanged (isolation, loopback, Unix sockets,
+  shared memory, SQLite on store mounts, shares, memory mounts, GPU probes).
+
+Not run in QEMU, by reading their manifests (no `[[network]]`, and they connect out):
+`net-check`, `rtsp-check`, `ffmpeg-check`, `ffmpeg-trace`, `frigate-check`,
+`frigate-rec-check`, `frigate-rec-bench`, `frigate-ffrec-bench`, `frigate-serve-check`,
+`py-check`, `skycopy`, `redis-bench`, `site`: each would need `services = ["net"]`.
 
 - Production Frigate (`prism-frigate`): nothing. Its networks are declared
   (`[[network]]` lan and cameras) and its store mounts (`/config`, `/media/frigate`) are
-  store use.
-- Programs that connect out with no `[[network]]` need `services = [..., "net"]`.
-- Programs that read the store with no store mount need `services = [..., "store"]` (none
-  found).
+  store use. The production `frigate` and `frigate-gpu-check`/`frigate-live-check` manifests
+  likewise.
+- No program read the store without a store mount (`store` would be its line).
+- A root file system in the store with nothing else declared: read through a store
+  capability badged `auth::P_READER` (casd's guest: system files and `public`), no
+  fabric. Narrower than the program's principal: it cannot read or write its principal's
+  own data or create anything.
 
 ## Tests
 
