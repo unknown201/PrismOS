@@ -1090,7 +1090,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         // What it gets, said once per start (N12): a refusal later is then explained here.
         let what = match store { StoreAccess::Full => "the store", StoreAccess::RootfsOnly => "its root file system only", StoreAccess::None => "no store" };
         if net == 0 {
-            dprintln!("procd: {binary}: no network declared (no `net`, no [[network]]): outbound refused; {what}");
+            dprintln!("procd: {binary}: no network declared (no `net`, no [[network]]): it gets no outbound network; {what}");
         } else {
             dprintln!("procd: {binary}: network declared; {what}");
         }

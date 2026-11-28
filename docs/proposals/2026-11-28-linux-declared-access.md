@@ -46,7 +46,8 @@ add the lines (step 7a, below) and then turn it on.
   outbound network and its principal's store, as before (init says so at boot).
 - Anything else (unset, `1`): enforced. init passes `linux-declared=1` to procd.
 - A program refused is easy to find: procd says at its start
-  `procd: <binary>: no network declared (no `net`, no [[network]]): outbound refused; <store>`,
+  `procd: <binary>: no network declared (no `net`, no [[network]]): it gets no outbound network; <store>`
+  (what it is given, not a refusal: a program that never connects out, like skycopy, says only this),
   and linuxd says the first time it tries to connect out
   `linuxd: <program>: outbound refused: its manifest declares no network (add "net" to its services)`.
   Store use that is not declared has no path to fail on (a program sees only the mounts it

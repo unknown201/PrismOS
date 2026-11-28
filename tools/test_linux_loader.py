@@ -352,7 +352,7 @@ def main():
                 # The volume boots; its test programs are not there; prism-frigate's manifest
                 # is valid (procd places it, and refuses: no node here has the GPU it needs).
                 cases_production = [
-                    ('run gpu-buffer-probe', b'not installed and not in the ramdisk'),
+                    ('run gpu-buffer-probe', b'is in the dev-probes package, not installed on this node'),
                     ('run prism-frigate', b'procd: workload prism-frigate: '),
                     ('ps', b'prism> '),
                 ]
@@ -865,7 +865,7 @@ def main():
                     # A refusal names the program and the line its manifest lacks.
                     if name == 'declared-none' and not declared_off:
                         assert b'outbound refused: its manifest declares no network (add "net" to its services)' in data, data.decode(errors='replace')[-3000:]
-                        assert b'no network declared (no `net`, no [[network]]): outbound refused' in data, data.decode(errors='replace')[-3000:]
+                        assert b'no network declared (no `net`, no [[network]]): it gets no outbound network' in data, data.decode(errors='replace')[-3000:]
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:

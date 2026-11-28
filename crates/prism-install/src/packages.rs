@@ -62,7 +62,9 @@ pub const PACKAGES: &[Package] = &[
     Package { programs: &["sharefsd", "share"], ..pkg("shares", &[]) },
     Package { programs: &["gpud", "gpu"], dirs: &["fw/", "cuda/"], ..pkg("gpu", &[]) },
     Package { programs: &["detectd", "detect"], ..pkg("detect", &["gpu"]) },
-    Package { programs: &["recorderd"], manifests: &["recorder-check"], ..pkg("recorder", &["shares"]) },
+    // (recorder-check is a check workload, in dev-probes: a production volume, which ships
+    // none, would otherwise fail to install the recorder.)
+    Package { programs: &["recorderd"], ..pkg("recorder", &["shares"]) },
     Package { programs: &["llm"], ..pkg("llm", &["gpu"]) },
     Package { linux: &["nginx"], ..pkg("nginx", &["linux"]) },
     Package { linux: &["busybox"], ..pkg("busybox", &["linux"]) },
@@ -87,7 +89,7 @@ pub const PACKAGES: &[Package] = &[
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
         programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"],
-        manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief"],
+        manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "recorder-check", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief"],
         linux: &[
             "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
             "futex-fault", "gpu-linux-denied", "gpu-linux-probe", "isolation-beat", "isolation-hog", "isolation-hold", "declared-none", "declared-net", "declared-store",

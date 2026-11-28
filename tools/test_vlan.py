@@ -178,11 +178,24 @@ def main():
             print('>', cmd, '\n', data[-1200:], flush=True)
             return data
 
+        def command_whole(cmd, seconds=30):
+            # Its whole answer: up to the next prompt (a fixed few seconds lost the answer
+            # when the boot's install manifest was still being applied: the 27/29 flake).
+            mark = len(seen)
+            serial.sendall(cmd.encode() + b'\r')
+            end = time.monotonic() + seconds
+            while time.monotonic() < end and 'prism> ' not in seen[mark:]:
+                pump(.5)
+            pump(.5)
+            data = seen[mark:]
+            print('>', cmd, '\n', data[-1200:], flush=True)
+            return data
+
         if not wait_for('prism>', 60):
             raise RuntimeError('no shell prompt:\n' + seen[-3000:])
         # The leader acts 15 s after boot.
         pump(12)
-        check('net define cameras vlan 125', 'VLAN 125 defined' in command('net define cameras vlan 125'))
+        check('net define cameras vlan 125', 'VLAN 125 defined' in command_whole('net define cameras vlan 125'))
         check('net networks lists it', 'cameras' in command('net networks'))
         check('net define refuses a reserved name', 'built in' in command('net define lan vlan 7'))
 
@@ -226,14 +239,14 @@ def main():
             command('run vlan-mix')
             check('vlan-mix: its native component reaches vlan-d on the VLAN', wait_for('vlan-probe mix-vlan: 10.9.125.10 answered', 90), seen)
             check('vlan-mix: and vlan-c on the LAN', wait_for('vlan-probe mix-lan: 10.0.2.51 answered', 60), seen)
-            listing = command('net', 4)
+            listing = command_whole('net')
             check('vlan-mix: one interface per network for all its components', listing.count('10.9.125.21') == 1 and listing.count('10.0.2.61') == 1, listing)
             # Stopped, the interfaces go when the last component does; started again, they
             # come back for all of them.
             mark = len(seen)
             command('stop vlan-mix', 8)
             check('vlan-mix stopped: every component ended', seen[mark:].count('ended with its workload') == 2 and 'vlan-mix/linux killed' in seen[mark:], seen[mark:])
-            listing = command('net', 4)
+            listing = command_whole('net')
             check('vlan-mix stopped: its interfaces are gone', '10.9.125.21' not in listing and '10.0.2.61' not in listing, listing)
             mark = len(seen)
             command('run vlan-mix')
