@@ -367,7 +367,8 @@ impl OpenFs {
     /// The object number `name` has in folder `dir` (None: no such entry), with the
     /// entry's kind bits.
     fn entry(&mut self, disks: &mut dyn Disks, dir: u64, name: &str) -> Result<Option<u64>> {
-        let folder = self.object(disks, dir)?;
+        // (Looking is not changing: the folder is not noted as touched.)
+        let folder = self.set.object(disks, dir)?;
         if folder.dnode.object_type != dmu::OT_DIRECTORY {
             return Err(Error::Io("not a folder".into()));
         }
@@ -650,6 +651,29 @@ impl Writer {
         };
         let mtime = fs.range(&bonus, "ZPL_MTIME")?.map_or((0, 0), |r| (le64(&bonus[r.clone()], 0), le64(&bonus[r], 8)));
         Ok(Stat { object, kind, size: fs.get(&bonus, "ZPL_SIZE")?, mode: (mode & 0o7777) as u32, mtime, links: fs.get(&bonus, "ZPL_LINKS")? })
+    }
+
+    /// Who owns `object`: user and group id.
+    pub fn owner(&mut self, disks: &mut dyn DisksMut, fs: usize, object: u64) -> Result<(u64, u64)> {
+        let fs = self.fs(fs)?;
+        let bonus = fs.set.object(&mut *disks, object)?.dnode.bonus.clone();
+        Ok((fs.get(&bonus, "ZPL_UID")?, fs.get(&bonus, "ZPL_GID")?))
+    }
+
+    /// Whether anything was changed since the last commit.
+    pub fn changed(&self) -> bool {
+        self.filesystems.iter().any(|f| !f.before.is_empty() || !f.gone.is_empty() || f.unflushed != 0)
+    }
+
+    /// Let go of what reads have brought into memory, when nothing was changed since the
+    /// last commit (a mount that is only read for a long time would otherwise keep every
+    /// object it ever looked at). Returns whether it did.
+    pub fn forget_reads(&mut self, disks: &mut dyn DisksMut) -> Result<bool> {
+        if self.changed() {
+            return Ok(false);
+        }
+        self.reopen_filesystems(disks)?;
+        Ok(true)
     }
 
     /// The entries of folder `object` as changed so far.

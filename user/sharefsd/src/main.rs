@@ -622,15 +622,23 @@ impl Service {
                 let g = self.grants.iter().find(|g| g.badge == badge && g.name == name).ok_or(EACCES)?;
                 let (target, credential, scope) = (g.target.clone(), if g.credential.is_empty() { g.name.clone() } else { g.credential.clone() }, (g.folders.clone(), g.rw));
                 if target.starts_with("zfs/") {
-                    // A dataset of a pool on this machine's disks: never writable.
+                    // A dataset of a pool on this machine's disks: writable when the share
+                    // is declared so and the mount came out writable (zfs.rs says when).
                     let at = match self.zfs.iter().position(|m| m.target == target) {
                         Some(at) => at,
                         None => {
-                            self.zfs.push(zfs::Mount::open(&target)?);
+                            // One pool is held open by one mount: a second dataset of a
+                            // pool that is mounted writable waits for that to be built.
+                            let pool = target.split(':').next().unwrap_or("");
+                            if scope.1 && self.zfs.iter().any(|m| m.target.split(':').next() == Some(pool)) || self.zfs.iter().any(|m| m.writable() && m.target.split(':').next() == Some(pool)) {
+                                dprintln!("sharefsd: zfs: {target}: another dataset of its pool is mounted; one writable mount per pool for now");
+                                return Err(EBUSY);
+                            }
+                            self.zfs.push(zfs::Mount::open(&target, scope.1)?);
                             self.zfs.len() - 1
                         }
                     };
-                    (zfs::TREE | at, Some((scope.0, false)))
+                    (zfs::TREE | at, Some((scope.0, scope.1 && self.zfs[at].writable())))
                 } else {
                     (self.connect_tree_as(&target, Some(&credential))?, Some(scope))
                 }
@@ -1283,11 +1291,19 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
             m.stat(object).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
         }
         share::OPEN => {
-            if w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0 {
+            let writing = w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
+            if writing && !m.writable() {
                 return Err(EROFS);
             }
-            let object = m.lookup(&clean(&text(msg, 2)?)?)?;
+            let path = clean(&text(msg, 2)?)?;
+            let object = match writing {
+                true => m.open_write(&path, w(1) & share::OPEN_CREATE != 0, w(1) & share::OPEN_EXCL != 0, w(1) & share::OPEN_TRUNC != 0)?,
+                false => m.lookup(&path)?,
+            };
             let attrs = m.stat(object)?;
+            if writing && attrs[0] != 0 {
+                return Err(EISDIR);
+            }
             if w(1) & share::OPEN_DIRECTORY != 0 && attrs[0] == 0 {
                 return Err(ENOTDIR);
             }
@@ -1295,7 +1311,7 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
                 svc.zopens.push(None);
                 svc.zopens.len() - 1
             });
-            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs });
+            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs, wrote: w(1) & share::OPEN_TRUNC != 0 });
             Ok(ipc::Message::new(0).word(zfs::HANDLE | (slot as u64 + 1)).word(attrs[1]).word(attrs[0]))
         }
         share::READDIR => {
@@ -1312,6 +1328,14 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
             }
             Ok(ipc::Message::new(0).word(if i < entries.len() { i as u64 } else { 0 }).bytes(out.as_bytes()))
         }
+        _ if !m.writable() => Err(EROFS),
+        share::UNLINK => m.unlink(&clean(&text(msg, 2)?)?, w(1) != 0).map(|_| ipc::Message::new(0)),
+        share::MKDIR => m.mkdir(&clean(&text(msg, 1)?)?).map(|_| ipc::Message::new(0)),
+        share::RENAME => {
+            let both = text(msg, 1)?;
+            let (from, to) = both.split_once('\0').ok_or(EINVAL)?;
+            m.rename(&clean(from)?, &clean(to)?).map(|_| ipc::Message::new(0))
+        }
         _ => Err(EROFS),
     }
 }
@@ -1323,11 +1347,44 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
     let (mount, object, attrs) = svc.zopens[slot].as_ref().map(|o| (o.mount, o.object, o.attrs)).ok_or(EBADF)?;
     match msg.label() {
         share::CLOSE => {
-            svc.zopens[slot] = None;
+            // What was written through this handle is committed when it closes.
+            let wrote = svc.zopens[slot].take().is_some_and(|o| o.wrote);
+            if wrote {
+                svc.zfs[mount].commit()?;
+            }
             Ok(ipc::Message::new(0))
         }
+        share::FSTAT if svc.zfs[mount].writable() => svc.zfs[mount].stat(object).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
         share::FSTAT => Ok(ipc::Message::new(0).word(attrs[0]).word(attrs[1]).word(attrs[2]).word(attrs[3])),
-        share::FLUSH => Ok(ipc::Message::new(0)),
+        share::FLUSH => svc.zfs[mount].commit().map(|_| ipc::Message::new(0)),
+        share::WRITE | share::WRITE_FRAME | share::TRUNCATE if !svc.zfs[mount].writable() => Err(EROFS),
+        share::WRITE => {
+            let mut buf = [0u8; prism_abi::IPC_DATA_BYTES];
+            let n = msg.bytes_at(2, &mut buf);
+            let r = svc.zfs[mount].write(object, w(1), &buf[..n]);
+            if let Some(o) = svc.zopens[slot].as_mut() {
+                o.wrote = true;
+            }
+            r.map(|n| ipc::Message::new(0).word(n as u64))
+        }
+        share::WRITE_FRAME => {
+            let frame = caps.first().copied().ok_or(EINVAL)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            // SAFETY: the range was checked against the frame and is mapped at va.
+            let data = unsafe { core::slice::from_raw_parts((va as usize + w(3) as usize) as *const u8, w(2) as usize) };
+            let r = svc.zfs[mount].write(object, w(1), data);
+            let _ = mem::unmap_from(0, va, pages);
+            if let Some(o) = svc.zopens[slot].as_mut() {
+                o.wrote = true;
+            }
+            r.map(|n| ipc::Message::new(0).word(n as u64))
+        }
+        share::TRUNCATE => {
+            if let Some(o) = svc.zopens[slot].as_mut() {
+                o.wrote = true;
+            }
+            svc.zfs[mount].truncate(object, w(1)).map(|_| ipc::Message::new(0))
+        }
         share::READ => {
             let mut buf = alloc::vec![0u8; (w(2) as usize).min(share::MAX_BYTES)];
             svc.zfs[mount].read(object, w(1), &mut buf).map(|n| ipc::Message::new(0).bytes(&buf[..n]))
