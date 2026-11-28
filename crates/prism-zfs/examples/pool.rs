@@ -66,7 +66,7 @@ fn main() {
     };
     let disks = disks.as_mut();
     let pool = Pool::open(disks).expect("open the pool");
-    println!("pool {:?} at txg {}", pool.name, pool.txg);
+    println!("pool {:?} (guid {}) at txg {}", pool.name, pool.guid, pool.txg);
     let arg = |i: usize| args.get(i).map(String::as_str).unwrap_or("");
     match arg(2) {
         "datasets" => println!("{:?}", pool.datasets(disks, arg(3)).expect("datasets")),

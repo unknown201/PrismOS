@@ -1,0 +1,20 @@
+# Test: a ZFS dataset mounted writable as a declared share (`share define zpool
+# //zfs/<pool>:<dataset> folder code folder many folder photos`, the base test pool's folders): busybox lists and checksums files that
+# the share service reads in place from the pool's disks (tools/test_zfs_mount_rw.py).
+[program]
+name = "zfs-write"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "zfs-write"
+binary = "busybox"
+rootfs = "busybox-rootfs.tar"
+args = "ls -la /pool/code"
+mounts = ["/pool/code=share:zpool/code", "/pool/many=share:zpool/many", "/pool/photos=share:zpool/photos"]
+movable = false
+
+[[component.share]]
+name = "zpool"
+mode = "rw"

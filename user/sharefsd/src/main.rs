@@ -1291,32 +1291,36 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
             m.stat(object).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
         }
         share::OPEN => {
-            let writing = w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
+            // (The request's words are read before anything asks the block service: its
+            // answers arrive in the same message buffer, and the words are gone after.)
+            let flags = w(1);
+            let writing = flags & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0;
             if writing && !m.writable() {
                 return Err(EROFS);
             }
             let path = clean(&text(msg, 2)?)?;
             let object = match writing {
-                true => m.open_write(&path, w(1) & share::OPEN_CREATE != 0, w(1) & share::OPEN_EXCL != 0, w(1) & share::OPEN_TRUNC != 0)?,
+                true => m.open_write(&path, flags & share::OPEN_CREATE != 0, flags & share::OPEN_EXCL != 0, flags & share::OPEN_TRUNC != 0)?,
                 false => m.lookup(&path)?,
             };
             let attrs = m.stat(object)?;
             if writing && attrs[0] != 0 {
                 return Err(EISDIR);
             }
-            if w(1) & share::OPEN_DIRECTORY != 0 && attrs[0] == 0 {
+            if flags & share::OPEN_DIRECTORY != 0 && attrs[0] == 0 {
                 return Err(ENOTDIR);
             }
             let slot = svc.zopens.iter().position(|o| o.is_none()).unwrap_or_else(|| {
                 svc.zopens.push(None);
                 svc.zopens.len() - 1
             });
-            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs, wrote: w(1) & share::OPEN_TRUNC != 0 });
+            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs, wrote: flags & share::OPEN_TRUNC != 0 });
             Ok(ipc::Message::new(0).word(zfs::HANDLE | (slot as u64 + 1)).word(attrs[1]).word(attrs[0]))
         }
         share::READDIR => {
+            let start = w(1) as usize;
             let entries = m.list(&clean(&text(msg, 2)?)?)?;
-            let (mut out, mut i) = (String::new(), w(1) as usize);
+            let (mut out, mut i) = (String::new(), start);
             while i < entries.len() {
                 let (name, d) = &entries[i];
                 let line = alloc::format!("{} {} {} {}\n", if d[0] != 0 { 'd' } else { 'f' }, d[1], d[2], name);
