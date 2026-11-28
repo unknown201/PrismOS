@@ -419,11 +419,14 @@ aged pool in 1.3 s and 20,000 small files in 0.4 s; both pools check sound after
    exported (today the report says: not exported; `skydrive` has an intent log to
    replay; both are what a pool imported by Linux looks like).
 2. A current second copy of the data concerned (the copy to sdb).
-3. Done as far as a VM allows: every scenario on a pool aged by OpenZFS 2.3.9 (shared
-   blocks, fragmentation), judged by 2.3.9 and 2.4.4. Not done: OpenZFS 2.3.4 exactly
-   (no packaged build; the Proxmox host itself has it, and could judge a test image if
-   Josh allows a throwaway file-backed pool there), and `cloud-store`'s scale (16 GiB
-   metaslabs, 3 TB, millions of files).
+3. Done: every scenario on a pool aged by OpenZFS 2.3.9 (shared blocks,
+   fragmentation), judged by 2.3.9 and 2.4.4 in the VM; and, with Josh's yes of
+   2026-11-28, by the Proxmox host's own OpenZFS **2.3.4-pve1**
+   (`PRISM_ZFS_HOST="ssh ..." python tools/test_zfs_rw.py`: the images are copied to
+   `/root/prism-zfs-test`, attached as loop devices, imported from them alone under an
+   alternate root in that folder, judged, exported, and everything is removed): the
+   twelve short scenarios on the fresh pool and four on the aged one pass. Not done:
+   `cloud-store`'s scale (16 GiB metaslabs, 3 TB, millions of files).
 4. Josh's typed approval, for a named dataset and operation.
 
 ## 11. The writer in the mount service (proposal; the service side is not built)

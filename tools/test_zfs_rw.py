@@ -23,6 +23,7 @@ seconds. Nothing here can reach a real disk: the writer opens regular files only
 """
 import argparse
 import hashlib
+import shlex
 import os
 import json
 import random
@@ -35,6 +36,9 @@ from pathlib import Path
 # or 'aged' (tools/fixtures/zfs-aged.sh: the same files in a pool that has been used:
 # fragmented, many metaslabs, blocks shared by reflink copies). PRISM_ZFS_BASE or --base.
 BASE = os.environ.get('PRISM_ZFS_BASE', 'base')
+# PRISM_ZFS_HOST="ssh -i <key> -o BatchMode=yes root@<machine>": judge with that machine's
+# OpenZFS instead of the VM's (see on_host). For the Proxmox host's 2.3.4.
+HOST = os.environ.get('PRISM_ZFS_HOST', '')
 ROOT = Path(__file__).resolve().parent.parent
 VM = ROOT / 'out' / 'zfs-vm'
 INPUTS = VM / 'in'
@@ -47,12 +51,12 @@ ZDB = ("t=0; while [ $t -lt 6 ]; do zdb -e -p /dev/loop0 -p /dev/loop1 -bcc tank
        "! grep -i 'mismatch\\|leaked space\\|assert\\|checksum error\\|unreachable' /tmp/zdb.txt || { tail -30 /tmp/zdb.txt; false; }")
 # Everything a user can see of tank/skydrive except times: each name with its kind, size,
 # mode, owner, group and link count, a file's contents (hashed), a link's target.
-LISTING = ("cd /tank/skydrive && find . | sort | while read f; do stat -c '%n %F %s %a %u %g %h' \"$f\"; "
+LISTING = ("cd /tank/skydrive && find . | LC_ALL=C sort | while read f; do stat -c '%n %F %s %a %u %g %h' \"$f\"; "
            "if [ -L \"$f\" ]; then readlink \"$f\"; elif [ -f \"$f\" ]; then sha256sum < \"$f\"; fi; done")
 # One hash over the files (made by zfs-base.sh) that a scenario leaves alone.
-UNTOUCHED = "cd /tank/skydrive && find {paths} -type f | grep -v '/ours-' | sort | xargs sha256sum | sha256sum | cut -d' ' -f1"
+UNTOUCHED = "cd /tank/skydrive && find {paths} -type f | grep -v '/ours-' | LC_ALL=C sort | xargs sha256sum | sha256sum | cut -d' ' -f1"
 EVERYTHING = 'code empty link many photos hello.txt'
-OBJECTS = "[ $(zfs userspace -H -p -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive -exec stat -c %i {} + | sort -u | wc -l) ]"
+OBJECTS = "[ $(zfs userspace -H -p -n -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive -exec stat -c %i {} + | sort -u | wc -l) ]"
 
 
 def inputs():
@@ -104,7 +108,7 @@ def sha(data):
 
 def expect(path, data):
     """A check that file `path` of tank/skydrive has exactly `data`."""
-    return f"echo '{sha(data)}  /tank/skydrive/{path}' | sha256sum -c -s && [ $(stat -c %s '/tank/skydrive/{path}') -eq {len(data)} ]"
+    return f"echo '{sha(data)}  /tank/skydrive/{path}' | sha256sum -c >/dev/null && [ $(stat -c %s '/tank/skydrive/{path}') -eq {len(data)} ]"
 
 
 def scenarios():
@@ -181,8 +185,8 @@ def scenarios():
                     # Access as OpenZFS enforces it from what we wrote (mode and access list): another user may read 444, not 600.
                     "cd /tank/skydrive && su -s /bin/sh nobody -c 'cat ours-owned.bin > /dev/null' && ! su -s /bin/sh nobody -c 'cat many/ours-hello-third' 2>/dev/null && ! su -s /bin/sh nobody -c 'ls code' 2>/dev/null",
                     # The space of what changed hands is charged to the new owners, to the byte.
-                    "[ \"$(zfs userspace -H -p -o name,objused tank/skydrive | grep -v root | sort | tr '\\n\\t' '  ')\" = '1000 1 1234 1 4321 1 ' ]",
-                    "zfs groupspace -H -p -o name,used,objused tank/skydrive | grep -q '^5678' && zfs userspace -H -p -o name,used tank/skydrive | grep -q '^4321'"]),
+                    "[ \"$(zfs userspace -H -p -n -o name,objused tank/skydrive | awk '$1 != 0 && $1 != \"root\"' | LC_ALL=C sort | tr '\\n\\t' '  ')\" = '1000 1 1234 1 4321 1 ' ]",
+                    "zfs groupspace -H -p -n -o name,used,objused tank/skydrive | grep -q '^5678' && zfs userspace -H -p -n -o name,used tank/skydrive | grep -q '^4321'"]),
         'layouts': dict(
             what='the first file, folder and symbolic link of a dataset that had none (new attribute layouts)',
             ops=[f"put backup / ours-first.bin {i('mid.bin')} then mkdir backup / ours-dir then symlink backup /ours-dir ours-link ../ours-first.bin then commit "
@@ -191,7 +195,7 @@ def scenarios():
                     "cd /tank/backup && [ \"$(readlink ours-dir/ours-link)\" = ../ours-first.bin ] && cmp ours-dir/ours-link ours-first.bin && [ \"$(stat -c '%a %u %g' ours-dir/ours-second.txt)\" = '644 77 88' ]",
                     # OpenZFS then makes its own files there, with and beside our layouts.
                     "cd /tank/backup && echo by openzfs > theirs.txt && mkdir theirs && ln -s theirs.txt theirs-link && chmod 600 ours-first.bin && setfattr -n user.note -v hello ours-first.bin 2>/dev/null; sync; zpool sync tank; cat theirs-link | grep -q openzfs",
-                    "[ $(zfs userspace -H -p -o objused tank/backup | awk '{s+=$1} END {print s}') -eq $(find /tank/backup -exec stat -c %i {} + | sort -u | wc -l) ]"]),
+                    "[ $(zfs userspace -H -p -n -o objused tank/backup | awk '{s+=$1} END {print s}') -eq $(find /tank/backup -exec stat -c %i {} + | sort -u | wc -l) ]"]),
         'xattrs': dict(
             what='extended attributes: in the dnode, in a spill block, changed, removed, and the file removed',
             untouched='link many photos/2024',
@@ -229,6 +233,42 @@ def scenarios():
     }
 
 
+def on_host(name, images, commands):
+    """Judge on a real machine's OpenZFS instead of the VM's: the images are copied to a
+    folder of their own there (PRISM_ZFS_HOST_DIR), the pool is imported from that folder
+    only, under an alternate root inside it, and everything is removed afterwards. The
+    commands are the VM's, pointed at that folder. Nothing outside the folder is named."""
+    ssh = HOST.split()
+    folder = os.environ.get('PRISM_ZFS_HOST_DIR', '/root/prism-zfs-test')
+    def remote(script):
+        return subprocess.run(ssh + ['bash -s'], input=script, capture_output=True, text=True)
+    # Never beside a pool of the same name, never in a folder that holds anything else.
+    ready = remote(f"if zpool list -H -o name | grep -qx tank; then echo 'a pool named tank is imported here'; exit 9; fi; mkdir -p {folder}/mnt && [ -z \"$(ls {folder} | grep -v '^mnt$')\" ] && [ -z \"$(find {folder}/mnt -mindepth 1 ! -type d)\" ] && ! grep -q \" {folder}/\" /proc/mounts")
+    if ready.returncode != 0:
+        return subprocess.CompletedProcess([], 1, f'$ prepare {folder}\n{ready.stdout}{ready.stderr}\n[1]\n', '')
+    target = ssh[-1]
+    copy = subprocess.run(['scp', '-q', *[a for a in ssh[1:-1]], *[str(i) for i in images], f'{target}:{folder}/'], capture_output=True, text=True)
+    if copy.returncode != 0:
+        return subprocess.CompletedProcess([], 1, f'$ copy the images\n{copy.stderr}\n[1]\n', '')
+    # The pools were made on block devices, and OpenZFS wants block devices back: a
+    # loop device over each image, detached again at the end.
+    names = [i.name for i in images]
+    loops = remote(f"losetup -f --show {folder}/{names[0]} > {folder}/l0 && losetup -f --show {folder}/{names[1]} > {folder}/l1 && cat {folder}/l0 {folder}/l1")
+    devices = f'-d $(cat {folder}/l0) -d $(cat {folder}/l1)'
+    lines = [] if loops.returncode == 0 else ["echo '$ loop devices'; echo \"[1]\""]
+    for command in commands:
+        if command.startswith('zgenhostid') or 'apk add' in command:
+            continue  # the VM's own preparations
+        command = command.replace('-d /dev/loop0 -d /dev/loop1', f'-R {folder}/mnt -o cachefile=none {devices}').replace('-p /dev/loop0 -p /dev/loop1', devices.replace('-d', '-p')).replace('/tank/', f'{folder}/mnt/tank/').replace('/tmp/', f'{folder}/')
+        lines.append(f"echo '$ '{shlex.quote(command)}; ( {command} ) </dev/null; echo \"[$?]\"")
+    done = remote('\n'.join(lines) + '\n')
+    # Whatever happened: the pool is let go of and the folder emptied.
+    remote(f"zpool list -H -o name | grep -qx tank && zpool export tank; for l in {folder}/l0 {folder}/l1; do [ -s $l ] && losetup -d $(cat $l); done; "
+           f"rm -f {folder}/*.img {folder}/*.txt {folder}/refused {folder}/list {folder}/l0 {folder}/l1; find {folder}/mnt -xdev -depth -type d -empty -delete 2>/dev/null; rmdir {folder} 2>/dev/null; true")
+    failed = any(l.startswith('[') and l.endswith(']') and l != '[0]' for l in done.stdout.splitlines())
+    return subprocess.CompletedProcess([], 1 if failed or done.returncode != 0 else 0, done.stdout, done.stderr)
+
+
 def soak(rounds):
     """The host soak test's final pool (thousands of random operations, each commit
     checked by our own checker) written out as soak0.img and soak1.img, with the hashes
@@ -251,7 +291,7 @@ def run(name, scenario, keep):
         if files is None:
             return False
         extra = [VM / 'soak-list.img']
-        scenario = dict(scenario, checks=["tr -d '\\0' < /dev/loop2 > /tmp/list && [ $(wc -l < /tmp/list) -eq %d ] && sha256sum -c -s /tmp/list" % files,
+        scenario = dict(scenario, checks=["tr -d '\\0' < /dev/loop2 > /tmp/list && [ $(wc -l < /tmp/list) -eq %d ] && sha256sum -c /tmp/list >/dev/null" % files,
                                           "[ $(find /tank/skydrive/soak -type f | wc -l) -eq %d ]" % files])
     else:
         for n, image in enumerate(work):
@@ -295,10 +335,13 @@ def run(name, scenario, keep):
                 OBJECTS,
                 "zpool scrub -w tank && zpool status tank | grep -q 'errors: No known data errors'",
                 'zpool export tank', ZDB]
-    args = [sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--log', str(VM / f'{name}-console.log')]
-    for image in work + extra:
-        args += ['--disk', str(image)]
-    done = subprocess.run(args + ['--'] + commands, capture_output=True, text=True)
+    if HOST:
+        done = on_host(name, work, commands)
+    else:
+        args = [sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--log', str(VM / f'{name}-console.log')]
+        for image in work + extra:
+            args += ['--disk', str(image)]
+        done = subprocess.run(args + ['--'] + commands, capture_output=True, text=True)
     (VM / f'{name}-judge.log').write_text(done.stdout + done.stderr)
     if done.returncode != 0:
         # Show the commands that failed.
