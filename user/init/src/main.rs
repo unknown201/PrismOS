@@ -444,6 +444,13 @@ fn main(_arg: u64) {
     // to the node-wide linuxd, ADR-018 step 3).
     let mut procd_args = String::from(if linux_fallback { "linux-instance=0" } else { "linux-instance" });
     procd_args.push_str(shares_legacy);
+    // N12: a Linux program gets the outbound network and the store only when its manifest
+    // declares them (`net`; a store mount, a root file system in the store, `store`). The
+    // host's fw_cfg `opt/prism/linux-declared` = 1; off by default (programs that connect
+    // out without `net` would stop: docs/proposals/2026-11-28-linux-declared-access.md).
+    if fw_cfg_file("opt/prism/linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+        procd_args.push_str(" linux-declared=1");
+    }
     start_service(&archive, "procd", &procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),

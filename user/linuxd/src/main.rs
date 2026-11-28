@@ -91,6 +91,14 @@ fn main(_arg: u64) {
     // What init gave it in the store, fabric and sharefsd slots, before anything of its own
     // can land there (reported once it is up).
     let held_at_start: Vec<CapSlot> = [slots::ARG2, slots::ARG3, slots::ARG4].into_iter().filter(|&s| cap::identify(s).is_ok()).collect();
+    if state::instance() {
+        // What procd gave this program (N12: the store and the network only as its manifest
+        // declares them, with the host's linux-declared).
+        // (A store without the fabric: its root file system only, read as `auth::P_READER`.)
+        let no = |held: bool| if held { "" } else { "no " };
+        let (store, fabric, net) = (cap::identify(slots::ARG2).is_ok(), cap::identify(slots::ARG3).is_ok(), cap::identify(slots::ARG1).is_ok());
+        dprintln!("linuxd: instance holds {}store, {}fabric, {}network", no(store), no(fabric), no(net));
+    }
     remote::act_as(0);
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
@@ -423,6 +431,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
+        no_network: flags & proto::EXEC_NO_NET != 0,
         nets: netsel::take_pending(kpid).or_else(|| if state::instance() { netsel::take_pending(0) } else { None }),
         route_hint: 0,
         gpu,
@@ -1342,7 +1351,7 @@ fn serve(ep: CapSlot) -> ! {
                 let net = if flags & proto::EXEC_NET != 0 { caps.get(2).copied().unwrap_or(0) } else { 0 };
                 let r = match (caps.first(), caps.get(1)) {
                     (Some(&frame), Some(&console)) => match take_frame(frame, len) {
-                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net, owner),
+                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net, owner, flags & proto::EXEC_NO_NET != 0),
                         None => Err(String::from("cannot map the blob")),
                     },
                     _ => Err(String::from("IMPORT needs the blob and a console")),
@@ -1374,8 +1383,15 @@ fn serve(ep: CapSlot) -> ! {
             // procd's capabilities for an owner's programs (the node-wide linuxd only).
             proto::OWNER if msg.badge() == 0 && !state::instance() => {
                 let caps = msg.caps().to_vec();
-                match caps.as_slice() {
-                    [store, fabric, pool, rest @ ..] if rest.len() <= 1 => {
+                // N12: an owner whose programs declare no store use comes without store and
+                // fabric capabilities (linuxd then reaches the store for it not at all).
+                let (no_store, rootfs_only) = (msg.word(1) & proto::OWNER_NO_STORE != 0, msg.word(1) & proto::OWNER_ROOTFS_ONLY != 0);
+                // (Root file system only: the store capability alone, badged as a reader.)
+                let given = if no_store { 0 } else if rootfs_only { 1 } else { 2 };
+                let services = caps.get(..given);
+                let budget_and_share = caps.get(given..).unwrap_or(&[]);
+                match (services.is_some(), budget_and_share) {
+                    (true, [pool, rest @ ..]) if rest.len() <= 1 => {
                         // (The budget may be split (RLIMIT_DATA): DERIVE on it hands out
                         // part of the owner's own memory, nothing else.)
                         let refused = caps.iter().filter(|&c| c != pool).any(|&c| cap::identify(c).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)));
@@ -1385,7 +1401,11 @@ fn serve(ep: CapSlot) -> ! {
                             }
                             ipc::Message::new(1).bytes(b"an owner's capability carries DERIVE: refused")
                         } else {
-                            remote::adopt_owner(msg.word(0), *store, *fabric);
+                            match services {
+                                Some(&[store, fabric]) => remote::adopt_owner(msg.word(0), store, fabric),
+                                Some(&[store]) => remote::adopt_owner(msg.word(0), store, CapSlot::MAX),
+                                _ => {}
+                            }
                             remote::adopt_pool(msg.word(0), *pool);
                             if let Some(&share) = rest.first() {
                                 share::adopt_owner(msg.word(0), share);

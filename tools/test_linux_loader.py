@@ -189,9 +189,10 @@ def main():
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
+    parser.add_argument('--declared', action='store_true', help="only N12's cases: with the host's opt/prism/linux-declared = 1 a Linux program reaches the network and the store only as its manifest declares")
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
-    options.python |= options.stress or options.isolation
+    options.python |= options.stress or options.isolation or options.declared
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
     options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.shares_strict or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
@@ -241,7 +242,7 @@ def main():
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
-            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + (f',guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:{17790 + PORTS}' if options.declared else '') + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
             '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     # PRISM_TEST_QEMU_ARGS: extra QEMU arguments (diagnostics: `-d cpu_reset,guest_errors -D
@@ -255,6 +256,21 @@ def main():
     # linuxd (fw_cfg opt/prism/linux-instance=0).
     if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: Linux programs get the network and the store only as declared (--declared, or
+    # PRISM_LINUX_DECLARED=1 for any mode: what the other cases need declared).
+    if options.declared or os.environ.get('PRISM_LINUX_DECLARED') == '1':
+        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=1']
+    # What a declared program connects to (10.0.2.100:80 in the guest): connections counted.
+    declared_hits = []
+    if options.declared:
+        import threading as _threading
+        listener = socket.create_server(('127.0.0.1', 17790 + PORTS))
+        def accept_declared():
+            while True:
+                c, _ = listener.accept()
+                declared_hits.append(c.recv(64))
+                c.close()
+        _threading.Thread(target=accept_declared, daemon=True).start()
     # Legacy share:// mounts are off unless the host turns them on: the modes that test
     # them (their manifests mount share://server/share) do; --shares-strict says 0.
     if options.shares_strict:
@@ -488,6 +504,17 @@ def main():
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} exclusive', b'sqlite-bench: done'),
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
                          (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
+            elif options.declared:
+                # N12 (docs/proposals/2026-11-28-linux-declared-access.md), the host's
+                # linux-declared = 1: no `net`, no connecting out; `net`, it connects; a store
+                # mount, it reads and writes there. An instance without store use holds no
+                # store capability (linuxd says so as it starts; the fallback has no instance).
+                cases = [('run declared-none', b'declared: connect refused'),
+                         ('stop declared-none', b'declared-none: stopping'),
+                         ('run declared-net', b'declared: connect OK'),
+                         ('stop declared-net', b'declared-net: stopping'),
+                         ('run declared-store', b'declared: store OK'),
+                         ('stop declared-store', b'declared-store: stopping')]
             elif options.isolation:
                 # Roadmap 4g (ADR-018): programs of different principals, one instance each.
                 # The beat program must not notice the others: the outsider's kill(-1), a
@@ -802,6 +829,17 @@ def main():
                     threading.Thread(target=drain, daemon=True).start()
                 # The external stream takes about 3 s per MiB under QEMU.
                 data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                if options.declared and command.startswith('run declared-'):
+                    # What its linuxd instance holds (it says so as it starts; the fallback's
+                    # node-wide linuxd has none), and what reached the host.
+                    name = command.split()[1]
+                    # (A store without the fabric: the root file system only, read as a guest.)
+                    holds = {'declared-none': b'no fabric, no network', 'declared-net': b'no fabric, network', 'declared-store': b'store, fabric, no network'}[name]
+                    if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
+                        assert re.search(rb'linuxd: instance holds [a-z ,]*' + re.escape(holds), data), data.decode(errors='replace')[-3000:]
+                    time.sleep(1)
+                    assert (len(declared_hits) > 0) == (name == 'declared-net'), (name, declared_hits)
+                    declared_hits.clear()
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:

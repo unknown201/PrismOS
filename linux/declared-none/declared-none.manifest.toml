@@ -1,0 +1,16 @@
+# N12 test (tools/test_linux_loader.py --declared): no network and no store declared. With
+# the host's opt/prism/linux-declared = 1 it cannot connect out and its linuxd holds no
+# store capability.
+[program]
+name = "declared-none"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /declared.py connect 10.0.2.100 80"
+movable = false
