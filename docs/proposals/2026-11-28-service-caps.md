@@ -68,7 +68,7 @@ With the host's fw_cfg `opt/prism/detectd-store-scoped` = 1:
   found by `model onnx detector`, so it carries the tag), system files, `public`. It says
   at start what casd answered to a create (refused).
 - The model must carry the `detector` tag (it does where `store tag <model> detector` set
-  it up, as docs/frigate-gpu.md says); no workload manifest changes.
+  it up, as the setup steps in prism-frigate.manifest.toml say); no workload manifest changes.
 
 What must be checked on the VM (136) with the switch on:
 
