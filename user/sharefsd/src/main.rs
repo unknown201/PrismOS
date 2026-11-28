@@ -35,6 +35,8 @@ use prism_abi::{CapSlot, Rights, net, share, slots};
 use prism_rt::{cap, dprintln, ipc, mem, sys};
 use prism_smb::{Credentials, DirEntry, Error as Smb, FileId, Session, access, status};
 
+mod zfs;
+
 prism_rt::entry!(main);
 
 const SHARE_EP: CapSlot = slots::ARG0;
@@ -484,6 +486,9 @@ struct Service {
     /// The host's share credentials (server, share, login), from init once.
     credentials: Vec<(String, String, Credentials)>,
     credentials_set: bool,
+    /// ZFS datasets mounted from this machine's own disks (zfs.rs), and what is open on them.
+    zfs: Vec<zfs::Mount>,
+    zopens: Vec<Option<zfs::ZOpen>>,
 }
 
 /// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
@@ -616,7 +621,19 @@ impl Service {
             Some(name) => {
                 let g = self.grants.iter().find(|g| g.badge == badge && g.name == name).ok_or(EACCES)?;
                 let (target, credential, scope) = (g.target.clone(), if g.credential.is_empty() { g.name.clone() } else { g.credential.clone() }, (g.folders.clone(), g.rw));
-                (self.connect_tree_as(&target, Some(&credential))?, Some(scope))
+                if target.starts_with("zfs/") {
+                    // A dataset of a pool on this machine's disks: never writable.
+                    let at = match self.zfs.iter().position(|m| m.target == target) {
+                        Some(at) => at,
+                        None => {
+                            self.zfs.push(zfs::Mount::open(&target)?);
+                            self.zfs.len() - 1
+                        }
+                    };
+                    (zfs::TREE | at, Some((scope.0, false)))
+                } else {
+                    (self.connect_tree_as(&target, Some(&credential))?, Some(scope))
+                }
             }
             None if !self.legacy => {
                 dprintln!("sharefsd: legacy share {spec} refused (shares-legacy is off: declare the share, `share define`)");
@@ -703,6 +720,12 @@ impl Service {
 
     /// An open handle, when it is `badge`'s.
     fn owns(&self, handle: u64, badge: u64) -> R<()> {
+        if handle & zfs::HANDLE != 0 {
+            return match self.zopens.get((handle & !zfs::HANDLE).wrapping_sub(1) as usize).and_then(|o| o.as_ref()) {
+                Some(o) if o.badge == badge => Ok(()),
+                _ => Err(EBADF),
+            };
+        }
         match handle.checked_sub(1).and_then(|i| self.opens.get(i as usize)).and_then(|o| o.as_ref()) {
             Some(o) if o.badge == badge => Ok(()),
             _ => Err(EBADF),
@@ -1130,6 +1153,27 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         share::STATFS if w(1) == 0 => svc.allowed(w(0), &clean(&text(msg, 2)?)?, false)?,
         _ => {}
     }
+    // A ZFS dataset's view or handle: read-only, answered by zfs.rs.
+    let view_tree = |id: u64| svc.views.get(id as usize).map(|v| v.tree).filter(|t| t & zfs::TREE != 0).map(|t| t & !zfs::TREE);
+    match msg.label() {
+        share::STAT | share::OPEN | share::READDIR | share::UNLINK | share::MKDIR | share::RENAME => {
+            if let Some(mount) = view_tree(w(0)) {
+                return zfs_by_path(svc, mount, msg, badge);
+            }
+        }
+        share::STATFS if w(1) == 0 && view_tree(w(0)).is_some() || w(1) & zfs::HANDLE != 0 => {
+            let mount = match view_tree(w(0)).filter(|_| w(1) == 0) {
+                Some(mount) => mount,
+                None => svc.zopens.get((w(1) & !zfs::HANDLE) as usize - 1).and_then(|o| o.as_ref()).map(|o| o.mount).ok_or(EBADF)?,
+            };
+            let v = svc.zfs.get(mount).ok_or(EBADF)?.space;
+            return Ok(ipc::Message::new(0).word(v[0]).word(v[1]).word(v[2]));
+        }
+        share::CLOSE | share::READ | share::READ_FRAME | share::WRITE | share::WRITE_FRAME | share::TRUNCATE | share::FSTAT | share::FLUSH if w(0) & zfs::HANDLE != 0 => {
+            return zfs_by_handle(svc, msg, caps);
+        }
+        _ => {}
+    }
     let r = match msg.label() {
         share::CONNECT => {
             let spec = text(msg, 0)?;
@@ -1229,9 +1273,81 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
     r
 }
 
+/// A path request on a ZFS mount (the caller's view and its folders were checked).
+fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) -> R<ipc::Message<'static>> {
+    let w = |i: usize| msg.word(i);
+    let m = &mut svc.zfs[mount];
+    match msg.label() {
+        share::STAT => {
+            let object = m.lookup(&clean(&text(msg, 1)?)?)?;
+            m.stat(object).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3]))
+        }
+        share::OPEN => {
+            if w(1) & (share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC) != 0 {
+                return Err(EROFS);
+            }
+            let object = m.lookup(&clean(&text(msg, 2)?)?)?;
+            let attrs = m.stat(object)?;
+            if w(1) & share::OPEN_DIRECTORY != 0 && attrs[0] == 0 {
+                return Err(ENOTDIR);
+            }
+            let slot = svc.zopens.iter().position(|o| o.is_none()).unwrap_or_else(|| {
+                svc.zopens.push(None);
+                svc.zopens.len() - 1
+            });
+            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs });
+            Ok(ipc::Message::new(0).word(zfs::HANDLE | (slot as u64 + 1)).word(attrs[1]).word(attrs[0]))
+        }
+        share::READDIR => {
+            let entries = m.list(&clean(&text(msg, 2)?)?)?;
+            let (mut out, mut i) = (String::new(), w(1) as usize);
+            while i < entries.len() {
+                let (name, d) = &entries[i];
+                let line = alloc::format!("{} {} {} {}\n", if d[0] != 0 { 'd' } else { 'f' }, d[1], d[2], name);
+                if out.len() + line.len() > share::MAX_BYTES {
+                    break;
+                }
+                out.push_str(&line);
+                i += 1;
+            }
+            Ok(ipc::Message::new(0).word(if i < entries.len() { i as u64 } else { 0 }).bytes(out.as_bytes()))
+        }
+        _ => Err(EROFS),
+    }
+}
+
+/// A handle request on a ZFS mount (the handle was checked to be the caller's).
+fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
+    let w = |i: usize| msg.word(i);
+    let slot = (w(0) & !zfs::HANDLE) as usize - 1;
+    let (mount, object, attrs) = svc.zopens[slot].as_ref().map(|o| (o.mount, o.object, o.attrs)).ok_or(EBADF)?;
+    match msg.label() {
+        share::CLOSE => {
+            svc.zopens[slot] = None;
+            Ok(ipc::Message::new(0))
+        }
+        share::FSTAT => Ok(ipc::Message::new(0).word(attrs[0]).word(attrs[1]).word(attrs[2]).word(attrs[3])),
+        share::FLUSH => Ok(ipc::Message::new(0)),
+        share::READ => {
+            let mut buf = alloc::vec![0u8; (w(2) as usize).min(share::MAX_BYTES)];
+            svc.zfs[mount].read(object, w(1), &mut buf).map(|n| ipc::Message::new(0).bytes(&buf[..n]))
+        }
+        share::READ_FRAME => {
+            let frame = caps.first().copied().ok_or(EINVAL)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            // SAFETY: the range was checked against the frame and is mapped read-write at va.
+            let out = unsafe { core::slice::from_raw_parts_mut((va as usize + w(3) as usize) as *mut u8, w(2) as usize) };
+            let r = svc.zfs[mount].read(object, w(1), out);
+            let _ = mem::unmap_from(0, va, pages);
+            r.map(|n| ipc::Message::new(0).word(n as u64))
+        }
+        _ => Err(EROFS),
+    }
+}
+
 fn main(_arg: u64) {
     let legacy = !prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=0");
-    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
+    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new() };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
     let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");

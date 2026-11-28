@@ -58,6 +58,10 @@ pub struct BlkPtr {
     pub dedup: bool,
 }
 
+/// A gang header: three block pointers, padding, and a checksum tail.
+const GANG_HEADER: usize = 512;
+const GANG_MAGIC: u64 = 0x0210_DA7A_B10C_7A11;
+
 impl BlkPtr {
     pub fn parse(b: &[u8]) -> Result<BlkPtr> {
         if b.len() < SIZE {
@@ -203,6 +207,43 @@ impl BlkPtr {
         }
     }
 
+    /// The stored bytes of a copy that is a gang block: where no run of free space was long
+    /// enough for the block, it was stored as up to three pieces (each possibly a gang
+    /// block again), and the copy's address is that of a 512-byte header holding the
+    /// pieces' pointers. The header carries its own checksum (SHA-256, as labels do); the
+    /// pieces theirs.
+    fn gang(&self, disks: &mut dyn Disks, dva: &Dva) -> Result<Vec<u8>> {
+        let mut header = vec![0u8; GANG_HEADER];
+        disks.read(dva.vdev, DATA_START + dva.offset, &mut header)?;
+        // The last 40 bytes: a magic number and the checksum, which was computed with the
+        // place of the block's first copy and its birth standing where it is stored (every
+        // copy of the header is the same bytes).
+        let tail = GANG_HEADER - 40;
+        if le64(&header, tail) != GANG_MAGIC {
+            return Err(Error::Corrupt("a gang header without its mark"));
+        }
+        let stored = [le64(&header, tail + 8), le64(&header, tail + 16), le64(&header, tail + 24), le64(&header, tail + 32)];
+        let mut verified = header.clone();
+        let Kind::Stored(copies) = &self.kind else { return Err(Error::Corrupt("a gang block without an address")) };
+        for (i, word) in [copies[0].vdev, copies[0].offset, self.birth, 0].into_iter().enumerate() {
+            verified[tail + 8 + i * 8..tail + 16 + i * 8].copy_from_slice(&word.to_le_bytes());
+        }
+        if crate::sha256_words(&verified) != stored {
+            return Err(Error::Corrupt("a gang header fails its checksum"));
+        }
+        let mut physical = Vec::with_capacity(self.psize);
+        for i in 0..3 {
+            let piece = BlkPtr::parse(&header[i * SIZE..(i + 1) * SIZE])?;
+            if !piece.is_hole() {
+                physical.extend_from_slice(&piece.read(disks)?);
+            }
+        }
+        if physical.len() != self.psize {
+            return Err(Error::Corrupt("a gang block's pieces do not add up to the block"));
+        }
+        Ok(physical)
+    }
+
     /// The block's logical bytes (`lsize` of them): read from the first copy that passes
     /// its checksum, decompressed. A hole is zeros.
     pub fn read(&self, disks: &mut dyn Disks) -> Result<Vec<u8>> {
@@ -212,12 +253,9 @@ impl BlkPtr {
             Kind::Stored(dvas) => {
                 let mut last = Error::Corrupt("block pointer: no copies");
                 for dva in dvas {
-                    if dva.gang {
-                        last = Error::Unsupported("a gang block".into());
-                        continue;
-                    }
                     let mut physical = vec![0u8; self.psize];
-                    if let Err(e) = disks.read(dva.vdev, DATA_START + dva.offset, &mut physical) {
+                    let got = if dva.gang { self.gang(disks, dva).map(|pieces| physical = pieces) } else { disks.read(dva.vdev, DATA_START + dva.offset, &mut physical) };
+                    if let Err(e) = got {
                         last = e;
                         continue;
                     }

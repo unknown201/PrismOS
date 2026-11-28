@@ -58,9 +58,9 @@ pub struct Stat {
 pub struct Fs {
     pub(crate) os: ObjSet,
     pub root: u64,
-    /// System-attribute numbers of the ones read here: mode, size, mtime, links
-    /// (None for a file system older than system attributes).
-    pub(crate) attrs: [Option<u16>; 4],
+    /// System-attribute numbers of the ones read here: mode, size, mtime, links, symlink
+    /// target (None for a file system older than system attributes).
+    pub(crate) attrs: [Option<u16>; 5],
     /// Every registered attribute: name, number, length (0: variable).
     pub registry: Vec<(String, u16, u16)>,
     /// Layout number -> the attributes of the layout, in order, with their lengths
@@ -228,6 +228,16 @@ impl Pool {
         Ok((chain, le64(&dir.bonus, 8)))
     }
 
+    /// The pool's size and what is used of it, in bytes: the allocatable space of its
+    /// top-level vdevs, and what the root dataset directory accounts for (every dataset,
+    /// snapshot and the pool's own metadata).
+    pub fn space(&self, disks: &mut dyn Disks) -> Result<(u64, u64)> {
+        let total = self.labels.iter().map(|l| l.asize).sum();
+        let (chain, _) = self.dsl_chain(disks, "")?;
+        let root = self.mos.object(disks, chain[0])?;
+        Ok((total, le64(&root.bonus, 40)))
+    }
+
     /// The value of numeric property `name` as it applies to the dataset whose directory
     /// chain (own first, root last) is `dirs`: the nearest one set, None if none is.
     pub fn property(&self, disks: &mut dyn Disks, dirs: &[u64], name: &str) -> Result<Option<u64>> {
@@ -307,7 +317,7 @@ impl Fs {
         let entries = zap::entries(disks, &master)?;
         let find = |name: &str| entries.iter().find(|e| e.name == name).map(|e| e.number());
         let root = find("ROOT").ok_or(Error::Corrupt("file system: no root folder"))?;
-        let mut fs = Fs { os, root, attrs: [None; 4], registry: Vec::new(), layouts: Vec::new(), layouts_object: 0 };
+        let mut fs = Fs { os, root, attrs: [None; 5], registry: Vec::new(), layouts: Vec::new(), layouts_object: 0 };
         if let Some(sa) = find("SA_ATTRS") {
             let sa = fs.os.object(disks, sa)?;
             let sa_entries = zap::entries(disks, &sa)?;
@@ -316,7 +326,7 @@ impl Fs {
             let registry_dnode = fs.os.object(disks, object("REGISTRY")?)?;
             let registry = zap::entries(disks, &registry_dnode)?;
             let lengths: Vec<(u16, u16)> = registry.iter().map(|e| (e.number() as u16, (e.number() >> 24) as u16)).collect();
-            for (slot, name) in ["ZPL_MODE", "ZPL_SIZE", "ZPL_MTIME", "ZPL_LINKS"].iter().enumerate() {
+            for (slot, name) in ["ZPL_MODE", "ZPL_SIZE", "ZPL_MTIME", "ZPL_LINKS", "ZPL_SYMLINK"].iter().enumerate() {
                 fs.attrs[slot] = registry.iter().find(|e| e.name == *name).map(|e| e.number() as u16);
             }
             fs.registry = registry.iter().map(|e| (e.name.clone(), e.number() as u16, (e.number() >> 24) as u16)).collect();
@@ -390,6 +400,35 @@ impl Fs {
             _ => Kind::Other,
         };
         Ok(Stat { object, kind, size, mode: (mode & 0o7777) as u32, mtime, links })
+    }
+
+    /// Where symbolic link `object` points.
+    pub fn readlink(&self, disks: &mut dyn Disks, object: u64) -> Result<String> {
+        let dnode = self.os.object(disks, object)?;
+        let st = self.stat_of(object, &dnode)?;
+        if st.kind != Kind::Symlink {
+            return Err(Error::Io("not a symbolic link".into()));
+        }
+        let len = st.size as usize;
+        let target = if dnode.bonus_type == dmu::OT_SA {
+            // The target is a variable-length attribute beside the others; one too long
+            // for the dnode lives in a spill block, which is not read.
+            let attr = self.attrs[4].ok_or(Error::Corrupt("file system: no symlink attribute"))?;
+            // By its start and the link's length: the attribute's padding to 8 bytes may
+            // lie past the bonus area's recorded length.
+            match self.attribute_range(&dnode.bonus, attr)?.and_then(|r| dnode.bonus.get(r.start..r.start + len)) {
+                Some(b) => b.to_vec(),
+                None => return Err(Error::Unsupported("a symbolic link whose target is in a spill block".into())),
+            }
+        } else {
+            // Before system attributes: after the fixed attributes when it fits, else the
+            // link's first data block.
+            match dnode.bonus.get(264..264 + len) {
+                Some(b) => b.to_vec(),
+                None => dnode.read(disks, 0, len)?,
+            }
+        };
+        Ok(String::from_utf8_lossy(&target).into_owned())
     }
 
     /// The entries of folder `object`.
