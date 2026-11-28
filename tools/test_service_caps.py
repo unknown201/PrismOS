@@ -1,0 +1,145 @@
+"""N14: services hold only the store, network and fabric capabilities they use
+(docs/proposals/2026-11-28-service-caps.md). Isolated QEMU snapshots; run after
+`cargo xtask build`.
+
+1. A default boot: the shell holds no network, fabric or pkgd capability; sharefsd's and
+   pkgd's networks connect out only (each says what netd answered to a listen); pkgd still
+   fetches the repository index from this PC (`pkg repo`, `pkg update`).
+2. A boot with the host's opt/prism/gpud-store-reader = 1: gpud's store capability reads
+   system files and writes nothing (QEMU has no GPU: the firmware load itself is not tried).
+"""
+import http.server
+import os
+from pathlib import Path
+import re
+import shutil
+import socket
+import subprocess
+import threading
+import time
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
+PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
+SERIAL, REPO = 14940 + PORTS, 14941 + PORTS
+ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'whpx')
+
+
+def boot(name, extra):
+    varsfile = OUT / f'ovmf-vars-{name}.fd'
+    shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
+    args = [str(QEMU), *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']), '-machine', 'q35', '-m', '2048', '-smp', '2',
+            '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
+            '-drive', f'if=pflash,format=raw,file={varsfile}',
+            '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
+            '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
+            '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}', *extra,
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+    p = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+    end = time.monotonic() + 30
+    while True:
+        try:
+            s = socket.create_connection(('127.0.0.1', SERIAL), 1)
+            s.settimeout(.2)
+            return p, s
+        except OSError:
+            if time.monotonic() > end or p.poll() is not None:
+                raise
+            time.sleep(.1)
+
+
+class Serial:
+    def __init__(self, sock, log):
+        self.s, self.log, self.data = sock, log, b''
+
+    def read_for(self, seconds):
+        end = time.monotonic() + seconds
+        while time.monotonic() < end:
+            try:
+                c = self.s.recv(65536)
+            except socket.timeout:
+                continue
+            if not c:
+                raise RuntimeError('serial closed')
+            self.data += c
+            self.log.write(c)
+            self.log.flush()
+
+    def until(self, pattern, timeout):
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            m = re.search(pattern, self.data)
+            if m:
+                return m
+            self.read_for(0.3)
+        raise AssertionError(f'no {pattern!r} in {timeout} s:\n' + self.data.decode(errors='replace')[-3000:])
+
+    def command(self, line, pattern, timeout=30):
+        start = len(self.data)
+        self.s.sendall(line.encode() + b'\r')
+        end = time.monotonic() + timeout
+        while time.monotonic() < end:
+            m = re.search(pattern, self.data[start:])
+            if m:
+                return m
+            self.read_for(0.3)
+        raise AssertionError(f'{line}: no {pattern!r}:\n' + self.data[start:].decode(errors='replace')[-3000:])
+
+
+def main():
+    # The package repository: an empty index, and what was asked of it.
+    asked = []
+
+    class Repo(http.server.BaseHTTPRequestHandler):
+        def do_GET(self):
+            asked.append(self.path)
+            body = b'# no packages\n'
+            self.send_response(200)
+            self.send_header('Content-Length', str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *a):
+            pass
+
+    repo = http.server.ThreadingHTTPServer(('127.0.0.1', REPO), Repo)
+    threading.Thread(target=repo.serve_forever, daemon=True).start()
+
+    with open(OUT / 'service-caps-serial.log', 'wb') as log:
+        p, s = boot('service-caps', [])
+        try:
+            sl = Serial(s, log)
+            sl.until(rb'prism> ', 120)
+            sl.read_for(3)
+            sl.until(rb'shell: holds no network, fabric or pkgd capability OK', 5)
+            print('service-caps: the shell holds no network, fabric or pkgd capability OK', flush=True)
+            sl.until(rb'pkgd: its network connects out only \(listen refused, label \d+\) OK', 5)
+            print('service-caps: pkgd\'s network connects out only OK', flush=True)
+            sl.until(rb'sharefsd: its network connects out only \(listen refused, label \d+\) OK', 30)
+            print('service-caps: sharefsd\'s network connects out only OK', flush=True)
+            sl.command(f'pkg repo 10.0.2.2:{REPO}', rb'prism> ')
+            sl.command('pkg update', rb'prism> ', 60)
+            assert '/index.txt' in asked, (asked, sl.data.decode(errors='replace')[-2000:])
+            print('service-caps: pkgd fetches the repository index through it OK', flush=True)
+        finally:
+            p.kill()
+            s.close()
+        time.sleep(1)
+        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=1'])
+        try:
+            sl = Serial(s, log)
+            sl.until(rb'gpud: store as a reader: [^\r\n]*', 120)
+            m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
+            assert m[0].endswith(b'system files read, writes refused OK'), m[0]
+            print('service-caps: gpud (gpud-store-reader) reads system files, writes refused OK', flush=True)
+        finally:
+            p.kill()
+            s.close()
+    repo.shutdown()
+    print('service-caps: PASSED', flush=True)
+
+
+if __name__ == '__main__':
+    main()

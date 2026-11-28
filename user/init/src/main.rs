@@ -367,7 +367,9 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it fetches from the package repository and nothing else: the node's address
+        // for connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("pkgd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         // Badged as the registrant of `pkgd` (fabric N8).
@@ -387,13 +389,20 @@ fn main(_arg: u64) {
     *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
     thread::spawn(host_install_thread, 0).expect("host install thread");
     thread::spawn(power_button_thread, 0).expect("power button thread");
-    start_optional(&archive, "gpud", "", &[
+    // N14: gpud reads only system files from the store (its firmware and CUDA kernels,
+    // `firmware:` and `cuda:`). With the host's opt/prism/gpud-store-reader = 1 its store
+    // capability is badged `auth::P_READER`, casd's guest (system files and `public`, no
+    // writes), instead of the machine's. Off by default: the GPU's start cannot be tried
+    // without the GPU (docs/proposals/2026-11-28-service-caps.md).
+    let gpud_reader = fw_cfg_file("opt/prism/gpud-store-reader").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
+    let gpud_store = if gpud_reader { cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_READER, 0)).expect("gpud store cap") } else { fs_ep };
+    start_optional(&archive, "gpud", if gpud_reader { "store-reader" } else { "" }, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("gpud fabric cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         // Firmware and CUDA kernels come from the store (a package may replace them).
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(gpud_store, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).
@@ -419,7 +428,9 @@ fn main(_arg: u64) {
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it connects to SMB servers and nothing else: the node's address for
+        // connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
     ]);
     // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
     // otherwise every Linux program has a linuxd instance of its own, started by procd
@@ -481,16 +492,15 @@ fn main(_arg: u64) {
     // The shell is the console: whatever it asks for (and every program typed there) is
     // asked as `console`, until someone logs in with `login`.
     let as_console = |ep: CapSlot| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("console cap");
-    let (sh_fabric, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(pkgd_ep), as_console(auth_ep));
+    // (N14: the shell sends nothing to the network, the fabric or pkgd itself: the programs
+    // typed there get theirs from procd. It holds only its console, procd and authd.)
+    let sh_auth = as_console(auth_ep);
     // procd knows the shell by its own badge: it may run programs as whoever logs in there.
     let sh_procd = cap::mint(0, procd_ep, 0, Rights::SEND | Rights::GRANT, auth::SHELL).expect("shell procd cap");
     start_service(&archive, "shell", "", &[
         pool.clone(),
         Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(sh_fabric, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(sh_procd, slots::ARG3, Rights::SEND | Rights::GRANT),
-        Grant(sh_pkgd, slots::ARG4, Rights::SEND | Rights::GRANT),
         Grant(sh_auth, slots::ARG5, Rights::SEND | Rights::GRANT),
     ]);
 

@@ -1259,6 +1259,16 @@ fn main(_arg: u64) {
     let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
     let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
+    // N14: the network init gives sharefsd connects out only (the node's address, no listening):
+    // said once at start, from what netd answers.
+    match ipc::Message::new(net::TCP_LISTEN).word(0).word(1).call(NET) {
+        Ok(r) if r.label() == 0 => {
+            let _ = ipc::Message::new(net::TCP_CLOSE).word(r.word(0)).call(NET);
+            dprintln!("sharefsd: its network can listen (N14: it should connect out only)");
+        }
+        Ok(r) => dprintln!("sharefsd: its network connects out only (listen refused, label {}) OK", r.label()),
+        Err(e) => dprintln!("sharefsd: its network: {e:?}"),
+    }
     let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {
