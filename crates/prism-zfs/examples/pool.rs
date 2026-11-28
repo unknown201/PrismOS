@@ -152,6 +152,98 @@ layouts: {:?}", fs.layouts);
                 std::process::exit(1);
             }
         }
+        // What a dataset's objects are made of, counted over a sample: `survey <dataset>
+        // <first object> <how many>` (reads only; a writer's unsupported cases show here).
+        "survey" => {
+            let fs = pool.filesystem(disks, arg(3)).expect("the dataset");
+            let first: u64 = arg(4).parse().unwrap_or(1);
+            let count: u64 = arg(5).parse().unwrap_or(3200);
+            let mut tally: std::collections::BTreeMap<String, u64> = std::collections::BTreeMap::new();
+            let mut note = |what: String| *tally.entry(what).or_insert(0) += 1;
+            let mut largest_folder = (0u64, 0u64);
+            println!("{} object numbers in all; looking at {first} to {}", fs.object_count(), first + count - 1);
+            for object in first..(first + count).min(fs.object_count()) {
+                let Ok(d) = fs.dnode(disks, object) else {
+                    note("free object numbers".into());
+                    continue;
+                };
+                note(format!("object type {} (bonus type {})", d.object_type, d.bonus_type));
+                if d.has_spill() {
+                    note("with a spill block".into());
+                }
+                if d.block_size > 1 << 17 {
+                    note("with blocks above 128K".into());
+                }
+                if let Ok(p) = d.pointer(disks, 0, 0) {
+                    match &p.kind {
+                        prism_zfs::blkptr::Kind::Embedded(_) => note("first block embedded in its pointer".into()),
+                        prism_zfs::blkptr::Kind::Hole => {}
+                        prism_zfs::blkptr::Kind::Stored(dvas) => {
+                            note(format!("first block: compression {} checksum {} copies {}", p.compression, p.checksum_kind, dvas.len()));
+                            if dvas.iter().any(|v| v.gang) {
+                                note("first block is a gang block".into());
+                            }
+                        }
+                    }
+                }
+                if d.bonus_type != 44 {
+                    continue;
+                }
+                let Ok(attrs) = fs.attributes(&d.bonus) else {
+                    note("attributes that do not parse".into());
+                    continue;
+                };
+                let number = |name: &str| attrs.iter().find(|a| a.0 == name).map(|a| u64::from_le_bytes(a.1[..8].try_into().unwrap()));
+                let mode = number("ZPL_MODE").unwrap_or(0);
+                note(format!("layout {}", u16::from_le_bytes([d.bonus[4], d.bonus[5]]) & 0x3FF));
+                if number("ZPL_XATTR").unwrap_or(0) != 0 {
+                    note("extended attributes in a hidden folder (old form)".into());
+                }
+                if attrs.iter().any(|a| a.0 == "ZPL_DXATTR") {
+                    note("extended attributes with the system attributes".into());
+                }
+                if number("ZPL_FLAGS").unwrap_or(0) & 4 == 0 {
+                    note("an access list that is not the plain one".into());
+                }
+                if number("ZPL_DACL_COUNT").unwrap_or(3) != 3 {
+                    note(format!("an access list of {} entries", number("ZPL_DACL_COUNT").unwrap_or(0)));
+                }
+                if prism_zfs::zpl::trivial_acl(mode & 0o7777, mode & 0o170000 == 0o040000).is_err() {
+                    note(format!("mode {:o} (needs deny entries)", mode & 0o7777));
+                }
+                if mode & 0o7000 != 0 {
+                    note(format!("special mode bits {:o}", mode & 0o7000));
+                }
+                if number("ZPL_PROJID").unwrap_or(0) != 0 {
+                    note("a project id".into());
+                }
+                if number("ZPL_UID").unwrap_or(0) > u32::MAX as u64 || number("ZPL_GID").unwrap_or(0) > u32::MAX as u64 {
+                    note("an owner from another identity domain".into());
+                }
+                match mode & 0o170000 {
+                    0o040000 => {
+                        let entries = number("ZPL_SIZE").unwrap_or(2) - 2;
+                        if entries > largest_folder.0 {
+                            largest_folder = (entries, object);
+                        }
+                        if entries > 100_000 {
+                            note("folders with more than 100000 entries".into());
+                        }
+                    }
+                    0o100000 => {
+                        if number("ZPL_LINKS").unwrap_or(1) > 1 {
+                            note("files with several names (hard links)".into());
+                        }
+                    }
+                    0o120000 => note("symbolic links".into()),
+                    other => note(format!("file kind {other:o} (device, fifo or socket)")),
+                }
+            }
+            for (what, n) in &tally {
+                println!("{n:>8}  {what}");
+            }
+            println!("largest folder seen: {} entries (object {})", largest_folder.0, largest_folder.1);
+        }
         // The intent log records waiting to be replayed, per dataset: `zil`.
         "zil" => {
             for (name, _, dataset) in pool.head_datasets(disks).expect("datasets") {

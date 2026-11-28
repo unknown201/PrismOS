@@ -468,6 +468,12 @@ impl Fs {
         Ok(out)
     }
 
+    /// Every system attribute in an object's bonus area, by its registered name, with
+    /// its bytes (for inspection and surveys).
+    pub fn attributes(&self, bonus: &[u8]) -> Result<Vec<(String, Vec<u8>)>> {
+        Ok(self.attribute_lengths(bonus)?.into_iter().map(|(number, range)| (self.registry.iter().find(|r| r.1 == number).map_or(format!("#{number}"), |r| r.0.clone()), bonus[range].to_vec())).collect())
+    }
+
     /// One more than the highest object number the dataset can have.
     pub fn object_count(&self) -> u64 {
         (self.os.meta.max_block + 1) * (self.os.meta.block_size / dmu::DNODE_BYTES) as u64
