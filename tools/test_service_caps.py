@@ -5,8 +5,10 @@
 1. A default boot: the shell holds no network, fabric or pkgd capability; sharefsd's and
    pkgd's networks connect out only (each says what netd answered to a listen); pkgd still
    fetches the repository index from this PC (`pkg repo`, `pkg update`).
-2. A boot with the host's opt/prism/gpud-store-reader = 1: gpud's store capability reads
-   system files and writes nothing (QEMU has no GPU: the firmware load itself is not tried).
+   gpud's store capability reads system files and writes nothing (the default since it
+   was tried on the GPU; QEMU has no GPU: the firmware load itself is not tried here).
+2. A boot with the host's opt/prism/gpud-store-reader = 0 (the fallback): gpud has the
+   machine's store, as before, and says so.
 """
 import http.server
 import os
@@ -123,17 +125,20 @@ def main():
             sl.command('pkg update', rb'prism> ', 60)
             assert '/index.txt' in asked, (asked, sl.data.decode(errors='replace')[-2000:])
             print('service-caps: pkgd fetches the repository index through it OK', flush=True)
+            sl.until(rb'gpud: store as a reader: [^\r\n]*', 120)
+            m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
+            assert m[0].endswith(b'system files read, writes refused OK'), m[0]
+            print('service-caps: gpud (by default) reads system files, writes refused OK', flush=True)
         finally:
             p.kill()
             s.close()
         time.sleep(1)
-        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=1'])
+        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=0'])
         try:
             sl = Serial(s, log)
-            sl.until(rb'gpud: store as a reader: [^\r\n]*', 120)
-            m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
-            assert m[0].endswith(b'system files read, writes refused OK'), m[0]
-            print('service-caps: gpud (gpud-store-reader) reads system files, writes refused OK', flush=True)
+            sl.until(rb"gpud: store as the machine's \(gpud-store-reader=0\)", 120)
+            assert b'gpud: store as a reader' not in sl.data
+            print("service-caps: gpud (gpud-store-reader=0) has the machine's store, as before OK", flush=True)
         finally:
             p.kill()
             s.close()
