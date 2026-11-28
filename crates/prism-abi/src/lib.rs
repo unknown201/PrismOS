@@ -1816,6 +1816,11 @@ pub mod auth {
     pub const P_SYSTEM: u32 = 0;
     pub const P_CONSOLE: u32 = 1;
     pub const P_NODE: u32 = 2;
+    /// A reader of root file systems (N12): no account, so casd's Guest (public and system
+    /// files only: a `rootfs:` archive, never anyone's data, no writes). procd badges with
+    /// it the store capability of a Linux program whose root file system is in the store
+    /// but whose manifest declares no store use.
+    pub const P_READER: u32 = 3;
     /// First id of a person or group.
     pub const P_FIRST: u32 = 16;
 

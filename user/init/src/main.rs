@@ -389,13 +389,20 @@ fn main(_arg: u64) {
     *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
     thread::spawn(host_install_thread, 0).expect("host install thread");
     thread::spawn(power_button_thread, 0).expect("power button thread");
-    start_optional(&archive, "gpud", "", &[
+    // N14: gpud reads only system files from the store (its firmware and CUDA kernels,
+    // `firmware:` and `cuda:`). With the host's opt/prism/gpud-store-reader = 1 its store
+    // capability is badged `auth::P_READER`, casd's guest (system files and `public`, no
+    // writes), instead of the machine's. Off by default: the GPU's start cannot be tried
+    // without the GPU (docs/proposals/2026-11-28-service-caps.md).
+    let gpud_reader = fw_cfg_file("opt/prism/gpud-store-reader").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
+    let gpud_store = if gpud_reader { cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_READER, 0)).expect("gpud store cap") } else { fs_ep };
+    start_optional(&archive, "gpud", if gpud_reader { "store-reader" } else { "" }, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("gpud fabric cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         // Firmware and CUDA kernels come from the store (a package may replace them).
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(gpud_store, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).

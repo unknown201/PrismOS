@@ -213,6 +213,18 @@ fn probe() -> Result<Gpu, String> {
 }
 
 fn main(_arg: u64) {
+    if prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "store-reader") {
+        // N14 (the host's gpud-store-reader): its store capability reads system files and
+        // writes nothing. Said at start, from what casd answers (its own program, then a
+        // node it may not make).
+        let store = prism_store::Store(slots::ARG2);
+        let read = store.installed_bytes("program:gpud").map(|b| b.is_some());
+        let wrote = store.create(&["n14-gpud-probe"], None, false);
+        match (read, wrote) {
+            (Ok(true), Err(_)) => dprintln!("gpud: store as a reader: system files read, writes refused OK"),
+            (r, w) => dprintln!("gpud: store as a reader: read {:?}, write {:?} (N14: expected a read and a refusal)", r.map_err(|e| e.msg), w.map_err(|e| e.msg)),
+        }
+    }
     match probe() {
         Ok(g) => {
             dprintln!(
