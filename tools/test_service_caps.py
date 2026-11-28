@@ -4,13 +4,15 @@
 
 1. A default boot: the shell holds no network, fabric or pkgd capability; sharefsd's and
    pkgd's networks connect out only (each says what netd answered to a listen); pkgd still
-   fetches the repository index from this PC (`pkg repo`, `pkg update`).
-2. A boot with the host's opt/prism/gpud-store-reader = 1: gpud's store capability reads
-   system files and writes nothing (QEMU has no GPU: the firmware load itself is not tried).
+   fetches the repository index from this PC (`pkg repo`, `pkg update`); gpud's store
+   capability reads system files and writes nothing (the default since it was tried on the
+   GPU; QEMU has no GPU: the firmware load itself is not tried here); detectd's store is
+   as before (detectd-store-scoped is off by default).
+2. A boot with the host's opt/prism/gpud-store-reader = 0 (the fallback): gpud has the
+   machine's store, as before, and says so.
 3. A boot with opt/prism/detectd-store-scoped = 1: detectd's store capability is its own
    service principal's: it makes nothing, reads a node tagged `detector` and is refused an
    untagged node (the machine's, made at the console).
-4. In boot 1 (both switches off) neither gpud nor detectd says anything of the kind.
 """
 import http.server
 import os
@@ -127,19 +129,22 @@ def main():
             sl.command('pkg update', rb'prism> ', 60)
             assert '/index.txt' in asked, (asked, sl.data.decode(errors='replace')[-2000:])
             print('service-caps: pkgd fetches the repository index through it OK', flush=True)
-            assert b'store as a reader' not in sl.data and b'store as its own principal' not in sl.data
-            print('service-caps: switches off: gpud and detectd as before OK', flush=True)
+            sl.until(rb'gpud: store as a reader: [^\r\n]*', 120)
+            m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
+            assert m[0].endswith(b'system files read, writes refused OK'), m[0]
+            print('service-caps: gpud (by default) reads system files, writes refused OK', flush=True)
+            assert b'store as its own principal' not in sl.data
+            print('service-caps: detectd-store-scoped off: detectd as before OK', flush=True)
         finally:
             p.kill()
             s.close()
         time.sleep(1)
-        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=1'])
+        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=0'])
         try:
             sl = Serial(s, log)
-            sl.until(rb'gpud: store as a reader: [^\r\n]*', 120)
-            m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
-            assert m[0].endswith(b'system files read, writes refused OK'), m[0]
-            print('service-caps: gpud (gpud-store-reader) reads system files, writes refused OK', flush=True)
+            sl.until(rb"gpud: store as the machine's \(gpud-store-reader=0\)", 120)
+            assert b'gpud: store as a reader' not in sl.data
+            print("service-caps: gpud (gpud-store-reader=0) has the machine's store, as before OK", flush=True)
         finally:
             p.kill()
             s.close()

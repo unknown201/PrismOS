@@ -213,8 +213,11 @@ fn probe() -> Result<Gpu, String> {
 }
 
 fn main(_arg: u64) {
+    if prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "store-machine") {
+        dprintln!("gpud: store as the machine's (gpud-store-reader=0)");
+    }
     if prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "store-reader") {
-        // N14 (the host's gpud-store-reader): its store capability reads system files and
+        // N14 (the default; the host's gpud-store-reader = 0 is the fallback): its store capability reads system files and
         // writes nothing. Said at start, from what casd answers (its own program, then a
         // node it may not make).
         // (From a thread: the store is seeded with the programs after gpud starts.)
