@@ -14,6 +14,8 @@ abi = "linux"
 binary = "frigate-check"
 rootfs = "frigate-check-rootfs.tar"
 args = "-B /app-probe.py recorder"
+# It connects out with no [[network]] of its own (Frigate reads the cameras (RTSP)): `net` says so (N12).
+services = ["net"]
 mounts = ["/config=/var/frigate-rec-check/config tags=frigate-rec-check", "/media/frigate=/var/frigate-rec-check/media tags=frigate-rec-check", "/tmp/cache=memory:cache size=1G"]
 movable = false
 

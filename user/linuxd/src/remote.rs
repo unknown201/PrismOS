@@ -51,10 +51,17 @@ pub(crate) fn owner() -> u64 {
 static CAPS: Mutex<Vec<(u64, CapSlot, CapSlot)>> = Mutex::new(Vec::new());
 
 /// procd's capabilities for `badge`'s programs. Those it already has are kept (its tasks
-/// may be using them): the new ones are dropped.
+/// may be using them): the new ones are dropped. Except (N12, linux-declared): an owner
+/// whose first program read only its root file system (a reader's store, no fabric) and
+/// whose next one declares store use gets the full ones; the reader's capability is left
+/// where it is (a task may be using it), not deleted.
 pub fn adopt_owner(badge: u64, store: CapSlot, fabric: CapSlot) {
     let mut caps = CAPS.lock();
-    if caps.iter().any(|c| c.0 == badge) {
+    if let Some(c) = caps.iter_mut().find(|c| c.0 == badge) {
+        if c.2 == CapSlot::MAX && fabric != CapSlot::MAX {
+            (c.1, c.2) = (store, fabric);
+            return;
+        }
         let _ = cap::delete(store);
         let _ = cap::delete(fabric);
         return;

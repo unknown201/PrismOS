@@ -11,6 +11,8 @@ name = "share-media-declared"
 binary = "python-probe"
 rootfs = "python-probe-rootfs.tar"
 args = "-S -B /share-media.py check /media/frigate"
+# It connects out with no [[network]] of its own (it fetches its clip from the host): `net` says so (N12).
+services = ["net"]
 mounts = ["/media/frigate=/var/share-media/media", "/media/frigate/recordings=share:bench-frigate/prismos-frigate/recordings", "/media/frigate/clips=share:bench-frigate/prismos-frigate/clips", "/media/frigate/exports=share:bench-frigate/prismos-frigate/exports"]
 movable = false
 

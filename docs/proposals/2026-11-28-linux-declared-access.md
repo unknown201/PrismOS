@@ -44,30 +44,35 @@ stop working. So the enforcement is a host switch, **off by default**:
 
 ## Which manifests need which line (with the switch on)
 
-Measured with the switch on (`PRISM_LINUX_DECLARED=1 PRISM_SURVEY=1`,
-test_linux_loader --python --sqlite and --share-media: every case run, failures noted):
+Re-surveyed 2026-11-28 (step 7a, branch `sec2-declared-manifests`): every Linux component
+in the tree without a `[[network]]`, its program read for what it connects to. These say
+`services = ["net"]` now (the existing field):
 
-- `linux/python-probe/python-probe.manifest.toml`: `services = ["net"]` (the external TCP
-  stream case, `/stream.py`, connects to the host).
-- `linux/share-media-check`, `linux/share-media-declared`: `services = ["net"]` (they
-  fetch a clip from the host).
-- Everything else those modes run passed unchanged (isolation, loopback, Unix sockets,
-  shared memory, SQLite on store mounts, shares, memory mounts, GPU probes).
+| Manifest | Why | Run with the switch on in QEMU |
+|---|---|---|
+| python-probe | the external TCP stream case connects to the host | yes (--python, --share-media, both modes) |
+| share-media-check, share-media-declared | fetch a clip from the host | yes (--share-media, both modes) |
+| net-check | DNS and HTTPS to the internet | read only (bench_cameras) |
+| rtsp-check | RTSP to a camera | read only (no test mode) |
+| frigate-rec-check, frigate-rec-bench, frigate-ffrec-bench | Frigate reads the cameras (RTSP) | read only (needs the Frigate check volume) |
+| share-bench, share-bench-lan | connect to the benchmark server | read only (benchmarks) |
 
-Not run in QEMU, by reading their manifests (no `[[network]]`, and they connect out):
-`net-check`, `rtsp-check`, `ffmpeg-check`, `ffmpeg-trace`, `frigate-check`,
-`frigate-rec-check`, `frigate-rec-bench`, `frigate-ffrec-bench`, `frigate-serve-check`,
-`py-check`, `skycopy`, `redis-bench`, `site`: each would need `services = ["net"]`.
+Read and left alone, because they do not connect out: ffmpeg-check and ffmpeg-trace
+(`ffmpeg -version`), frigate-check (config validation), frigate-serve-check (no cameras,
+its API on loopback), redis-bench (redis on loopback), site (SQLite, loopback), skycopy
+(copies between its share and store mounts), busybox, nginx and ws-proxy-check (loopback),
+the isolation, loopback, shared-memory, signal, GPU and decode probes. Unknown: py-check
+runs a script from the store (`/var/py-check/run.py`); no line added. No program needed
+`store` without a store mount. Production manifests (prism-frigate and the rest) are not
+touched: their networks and store mounts are declared.
 
-- Production Frigate (`prism-frigate`): nothing. Its networks are declared
-  (`[[network]]` lan and cameras) and its store mounts (`/config`, `/media/frigate`) are
-  store use. The production `frigate` and `frigate-gpu-check`/`frigate-live-check` manifests
-  likewise.
-- No program read the store without a store mount (`store` would be its line).
-- A root file system in the store with nothing else declared: read through a store
-  capability badged `auth::P_READER` (casd's guest: system files and `public`), no
-  fabric. Narrower than the program's principal: it cannot read or write its principal's
-  own data or create anything.
+With the switch on, in both linuxd modes and with every failure noted (`PRISM_SURVEY=1`):
+test_linux_loader --python --sqlite, --share-media, --isolation, --declared;
+test_recorder --share and --decode; test_vlan; test_net_start on and off: all pass.
+The survey found one fault of the fallback, fixed on this branch: the node-wide linuxd keeps
+store capabilities per owner, so a console program that read only its root file system
+left the console with a reader's store and the next one with a store mount could not reach
+it; a later program that declares store use now replaces it.
 
 ## Tests
 

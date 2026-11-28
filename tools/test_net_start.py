@@ -47,6 +47,10 @@ def main():
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     if options.instance == 'off':
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: PRISM_LINUX_DECLARED=1 or 0 sets the host's opt/prism/linux-declared (unset: the
+    # build's default): Linux programs reach the network and the store only as declared.
+    if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
+        args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     log_path = OUT / f'net-start-{options.instance}-serial.log'
     with open(log_path, 'wb') as log:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

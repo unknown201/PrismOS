@@ -251,6 +251,10 @@ def main():
     # linuxd (fw_cfg opt/prism/linux-instance=0).
     if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: PRISM_LINUX_DECLARED=1 or 0 sets the host's opt/prism/linux-declared (unset: the
+    # build's default): Linux programs reach the network and the store only as declared.
+    if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
+        args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     if 'xhci.0' in DISK:
         # The controller the USB disk is on (before the disk's own -device).
         args[args.index(DISK) - 1:args.index(DISK) - 1] = ['-device', 'qemu-xhci,id=xhci'] + (['-device', 'usb-hub,bus=xhci.0,port=2'] if 'port=2.3' in DISK else []) + (['-device', 'usb-hub,bus=xhci.0,port=2.3'] if 'port=2.3.5' in DISK else [])

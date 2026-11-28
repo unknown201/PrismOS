@@ -11,4 +11,6 @@ name = "net-check"
 binary = "frigate-check"
 rootfs = "frigate-check-rootfs.tar"
 args = "-B /net-check.py"
+# It connects out with no [[network]] of its own (DNS and HTTPS to the internet): `net` says so (N12).
+services = ["net"]
 movable = false
