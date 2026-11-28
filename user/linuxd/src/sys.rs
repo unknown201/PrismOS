@@ -1505,11 +1505,22 @@ fn openat_in(t: &mut Task, dirfd: u64, path: u64, flags: u32, mode: u32) -> R {
             Err(e) => {
                 // A /dev/shm name that is not there (VM 136, 2026-11-17: one of Frigate's
                 // frames was gone after 34 hours, and Frigate kept no recording for days).
-                // Said the 1st, 2nd, 4th, ... time, with who took the name away if known.
+                // A name that was made here before and is gone now is said the first three
+                // times it is missed, with who took it away if that is known. (Counting all
+                // misses and saying the 1st, 2nd, 4th, ... lost it among the names programs
+                // merely probe for: nothing was said when it happened again, 2026-11-22 and
+                // 2026-11-28.) Other misses: the 1st, 2nd, 4th, ... time.
                 if e == ENOENT && crate::shm::is_dev_shm(&name) {
+                    let owner = prism_abi::auth::principal_of(t.owner);
                     let n = SHM_MISSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed) + 1;
-                    if n.is_power_of_two() {
-                        prism_rt::dprintln!("linuxd: {} pid {}: /dev/shm/{name} is not there (miss {n}); {}", t.name, t.pid, crate::shm::removal_of(prism_abi::auth::principal_of(t.owner), &name));
+                    match crate::shm::missed(owner, &name) {
+                        Some(times) if times <= 3 => prism_rt::dprintln!(
+                            "linuxd: {} pid {}: /dev/shm/{name}, which was made here {} s ago, is not there (miss {times} of it); {}",
+                            t.name, t.pid, crate::shm::made_ago(owner, &name), crate::shm::removal_of(owner, &name)
+                        ),
+                        Some(_) => {}
+                        None if n.is_power_of_two() => prism_rt::dprintln!("linuxd: {} pid {}: /dev/shm/{name} is not there (miss {n}); {}", t.name, t.pid, crate::shm::removal_of(owner, &name)),
+                        None => {}
                     }
                 }
                 return Err(e);

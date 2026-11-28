@@ -126,6 +126,43 @@ fn new_object(owner: u32, name: &str, mode: u32, dir: bool) -> Arc<Object> {
 static REMOVED: Mutex<alloc::collections::VecDeque<(u32, String, &'static str, String, u64, u64)>> = Mutex::new(alloc::collections::VecDeque::new());
 const REMOVED_KEPT: usize = 256;
 
+/// Every /dev/shm name made so far (not semaphore files), newest last, at most MADE_KEPT:
+/// (owner, name, uptime in seconds when made, opens that missed it since). An open that
+/// finds no such name can then tell a name that was there from one never made.
+static MADE: Mutex<Vec<(u32, String, u64, u32)>> = Mutex::new(Vec::new());
+const MADE_KEPT: usize = 4096;
+
+fn note_made(owner: u32, name: &str) {
+    if !is_dev_shm(name) || name.starts_with("sem.") {
+        return;
+    }
+    let mut made = MADE.lock();
+    let now = prism_rt::sys::uptime_us() / 1_000_000;
+    if let Some(e) = made.iter_mut().find(|(o, n, ..)| *o == owner && n == name) {
+        (e.2, e.3) = (now, 0);
+        return;
+    }
+    if made.len() == MADE_KEPT {
+        made.remove(0);
+    }
+    made.push((owner, String::from(name), now, 0));
+}
+
+/// An open missed `name`: how often that has happened since it was made, None if it was
+/// never made here.
+pub fn missed(owner: u32, name: &str) -> Option<u32> {
+    let mut made = MADE.lock();
+    let e = made.iter_mut().find(|(o, n, ..)| *o == owner && n == name)?;
+    e.3 = e.3.saturating_add(1);
+    Some(e.3)
+}
+
+/// Seconds since `name` was made (0 if unknown).
+pub fn made_ago(owner: u32, name: &str) -> u64 {
+    let now = prism_rt::sys::uptime_us() / 1_000_000;
+    MADE.lock().iter().find(|(o, n, ..)| *o == owner && n == name).map_or(0, |e| now.saturating_sub(e.2))
+}
+
 /// A name of /dev/shm itself (not a memory mount's file).
 pub fn is_dev_shm(name: &str) -> bool {
     !name.starts_with('\u{1}')
@@ -185,6 +222,8 @@ pub fn open(owner: u32, name: &str, flags: u32, mode: u32) -> Result<Arc<Object>
     check_parent(&names, owner, name)?;
     let object = new_object(owner, name, mode, false);
     names.push((owner, String::from(name), object.clone()));
+    drop(names);
+    note_made(owner, name);
     Ok(object)
 }
 
@@ -308,6 +347,9 @@ pub fn drop_owner(owner: u32) -> usize {
         *names = keep;
         gone
     };
+    for (_, name, _) in &gone {
+        note_removal(owner, name, "dropped (its owner's last process ended)", "linuxd", 0);
+    }
     // The objects are dropped here, outside the names' lock (their frames are freed).
     gone.len()
 }

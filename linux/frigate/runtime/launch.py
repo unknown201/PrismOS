@@ -229,6 +229,10 @@ NOISE = re.compile(
     r'|non monotonically increasing dts')
 
 
+# Lines echoed after an echoed "Traceback" line.
+TRACEBACK_LINES = 30
+
+
 def signature(line):
     return re.sub(r'0x[0-9a-f]+|\d+', 'N', line)[:120]
 
@@ -297,6 +301,7 @@ class Pump(threading.Thread):
         super().__init__(name=f'pump:{name}', daemon=True)
         self.child_name, self.pipe = name, pipe
         self.suppressed, self.summary_at = 0, time.monotonic()
+        self.traceback_lines = 0
 
     def run(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -310,7 +315,15 @@ class Pump(threading.Thread):
                 target.write(raw)
             # ffmpeg's progress uses carriage returns: the last segment is the message.
             line = raw.decode(errors='replace').rstrip().rsplit('\r', 1)[-1].strip()
-            if not (IMPORTANT.search(line) and not NOISE.search(line) and self.echo(line)):
+            if self.traceback_lines > 0 and line:
+                # The lines of a traceback that was echoed: the console is kept on the
+                # host, the log file is rotated away by whatever follows the failure.
+                self.traceback_lines -= 1
+                log(f'{self.child_name}: | {line[:300]}')
+            elif IMPORTANT.search(line) and not NOISE.search(line) and self.echo(line):
+                if line.startswith('Traceback (most recent call last)'):
+                    self.traceback_lines = TRACEBACK_LINES
+            else:
                 self.suppressed += 1
             now = time.monotonic()
             if now - self.summary_at >= SUMMARY_EVERY:
