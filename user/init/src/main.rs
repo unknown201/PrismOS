@@ -367,7 +367,9 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it fetches from the package repository and nothing else: the node's address
+        // for connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("pkgd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
         // Badged as the registrant of `pkgd` (fabric N8).

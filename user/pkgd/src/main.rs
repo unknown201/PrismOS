@@ -588,6 +588,16 @@ extern "C" fn apply_thread(_: u64) -> ! {
 fn main(_arg: u64) {
     let ntf = ipc::notification_create().expect("pkgd notification");
     STATE.lock().ntf = ntf;
+    // N14: the network init gives pkgd connects out only (the node's address, no listening):
+    // said once at start, from what netd answers.
+    match ipc::Message::new(net::TCP_LISTEN).word(0).word(1).call(NET) {
+        Ok(r) if r.label() == 0 => {
+            let _ = ipc::Message::new(net::TCP_CLOSE).word(r.word(0)).call(NET);
+            dprintln!("pkgd: its network can listen (N14: it should connect out only)");
+        }
+        Ok(r) => dprintln!("pkgd: its network connects out only (listen refused, label {}) OK", r.label()),
+        Err(e) => dprintln!("pkgd: its network: {e:?}"),
+    }
 
     // Repository address from pkg.conf in the ramdisk, if xtask put one there.
     if let Ok((_, frames)) = mem::frame_info(slots::RAMDISK)
