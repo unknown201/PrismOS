@@ -405,6 +405,7 @@ dependencies = [
  "prism-commands",
  "prism-detect",
  "prism-rt",
+ "prism-store",
 ]
 
 [[package]]

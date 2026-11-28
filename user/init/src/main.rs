@@ -406,10 +406,29 @@ fn main(_arg: u64) {
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).
-    start_optional(&archive, "detectd", "", &[
+    // N14: detectd reads one thing from the store, its model (tagged `detector`). With the
+    // host's opt/prism/detectd-store-scoped = 1 its store capability is badged with a
+    // service principal of its own, `detectd`, that reads nodes tagged `detector` (and
+    // system files and `public`) and writes and makes nothing (authd: writes `-`). Off by
+    // default: detection with the GPU cannot be tried here (docs/proposals/2026-11-28-service-caps.md).
+    let detectd_scoped = fw_cfg_file("opt/prism/detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
+    let detectd_store = if detectd_scoped {
+        match ipc::Message::new(auth::SERVICE).bytes(b"detectd\0detector\0-\0").call(auth_ep) {
+            Ok(r) if r.label() == 0 && auth::principal_of(r.word(0)) >= auth::P_FIRST => {
+                cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, r.word(0)).ok()
+            }
+            r => {
+                dprintln!("init: no service principal for detectd ({}): it reads the store as the machine", match r { Ok(r) => alloc::format!("label {}", r.label()), Err(e) => alloc::format!("{e:?}") });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    start_optional(&archive, "detectd", if detectd_store.is_some() { "store-scoped" } else { "" }, &[
         pool.clone(),
         Grant(detect_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+        Grant(detectd_store.unwrap_or(fs_ep), slots::ARG6, Rights::SEND | Rights::GRANT),
         Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
     ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
