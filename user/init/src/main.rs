@@ -488,10 +488,13 @@ fn main(_arg: u64) {
     let mut procd_args = String::from(if linux_fallback { "linux-instance=0" } else { "linux-instance" });
     procd_args.push_str(shares_legacy);
     // N12: a Linux program gets the outbound network and the store only when its manifest
-    // declares them (`net`; a store mount, a root file system in the store, `store`). The
-    // host's fw_cfg `opt/prism/linux-declared` = 1; off by default (programs that connect
-    // out without `net` would stop: docs/proposals/2026-11-28-linux-declared-access.md).
-    if fw_cfg_file("opt/prism/linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+    // declares them (`net`; a store mount, a root file system in the store, `store`): the
+    // default since the repository's manifests say what they use. The host's fw_cfg
+    // `opt/prism/linux-declared` = 0 is the fallback: every Linux program has both, as
+    // before (docs/proposals/2026-11-28-linux-declared-access.md).
+    if fw_cfg_file("opt/prism/linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"0") {
+        dprintln!("init: Linux programs get the network and the store whether declared or not (linux-declared=0)");
+    } else {
         procd_args.push_str(" linux-declared=1");
     }
     start_service(&archive, "procd", &procd_args, &[

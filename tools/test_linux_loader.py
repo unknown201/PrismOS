@@ -259,10 +259,13 @@ def main():
     # N12: Linux programs get the network and the store only as declared (--declared, or
     # PRISM_LINUX_DECLARED=1 for any mode: what the other cases need declared).
     # (PRISM_LINUX_DECLARED=0 or 1 sets it either way; unset, the build's default.)
-    if options.declared or os.environ.get('PRISM_LINUX_DECLARED') == '1':
-        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=1']
-    elif os.environ.get('PRISM_LINUX_DECLARED') == '0':
+    # (Declared-only is the default; PRISM_LINUX_DECLARED=0 is the host's fallback, =1 says
+    # the default explicitly.)
+    declared_off = os.environ.get('PRISM_LINUX_DECLARED') == '0'
+    if declared_off:
         args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=0']
+    elif os.environ.get('PRISM_LINUX_DECLARED') == '1':
+        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=1']
     # What a declared program connects to (10.0.2.100:80 in the guest): connections counted.
     declared_hits = []
     if options.declared:
@@ -512,7 +515,9 @@ def main():
                 # linux-declared = 1: no `net`, no connecting out; `net`, it connects; a store
                 # mount, it reads and writes there. An instance without store use holds no
                 # store capability (linuxd says so as it starts; the fallback has no instance).
-                cases = [('run declared-none', b'declared: connect refused'),
+                # With PRISM_LINUX_DECLARED=0 (the fallback) every program connects out and
+                # holds the store, as before.
+                cases = [('run declared-none', b'declared: connect OK' if declared_off else b'declared: connect refused'),
                          ('stop declared-none', b'declared-none: stopping'),
                          ('run declared-net', b'declared: connect OK'),
                          ('stop declared-net', b'declared-net: stopping'),
@@ -847,11 +852,20 @@ def main():
                     name = command.split()[1]
                     # (A store without the fabric: the root file system only, read as a guest.)
                     holds = {'declared-none': b'no fabric, no network', 'declared-net': b'no fabric, network', 'declared-store': b'store, fabric, no network'}[name]
+                    if declared_off:
+                        holds = b'store, fabric, network'
                     if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
                         assert re.search(rb'linuxd: instance holds [a-z ,]*' + re.escape(holds), data), data.decode(errors='replace')[-3000:]
                     time.sleep(1)
-                    assert (len(declared_hits) > 0) == (name == 'declared-net'), (name, declared_hits)
+                    # (QEMU's guestfwd carries one connection to this PC: with the fallback,
+                    # declared-none takes it and declared-net's "connect OK" is the proof.)
+                    if not (declared_off and name == 'declared-net'):
+                        assert (len(declared_hits) > 0) == (name == 'declared-net' or (declared_off and name == 'declared-none')), (name, declared_hits)
                     declared_hits.clear()
+                    # A refusal names the program and the line its manifest lacks.
+                    if name == 'declared-none' and not declared_off:
+                        assert b'outbound refused: its manifest declares no network (add "net" to its services)' in data, data.decode(errors='replace')[-3000:]
+                        assert b'no network declared (no `net`, no [[network]]): outbound refused' in data, data.decode(errors='replace')[-3000:]
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:

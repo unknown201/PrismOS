@@ -36,11 +36,22 @@ other nodes' stores, with the store.
 
 No new manifest field, and no field changes meaning for a manifest that already declares
 what it uses. But today every Linux manifest without `[[network]]` gets outbound
-implicitly, and none lists `net`: programs that connect out without declaring it would
-stop working. So the enforcement is a host switch, **off by default**:
+implicitly, and none listed `net`: programs that connect out without declaring it would
+stop working. So the enforcement came as a host switch, off at first; the owner chose to
+add the lines (step 7a, below) and then turn it on.
 
-- fw_cfg `opt/prism/linux-declared` = `1` (init passes `linux-declared=1` to procd).
-- Off: as today. On: as above.
+**Since step 7b (branch `sec2-declared-default`) declared-only is the default.**
+
+- fw_cfg `opt/prism/linux-declared` = `0` is the fallback: every Linux program has the
+  outbound network and its principal's store, as before (init says so at boot).
+- Anything else (unset, `1`): enforced. init passes `linux-declared=1` to procd.
+- A program refused is easy to find: procd says at its start
+  `procd: <binary>: no network declared (no `net`, no [[network]]): outbound refused; <store>`,
+  and linuxd says the first time it tries to connect out
+  `linuxd: <program>: outbound refused: its manifest declares no network (add "net" to its services)`.
+  Store use that is not declared has no path to fail on (a program sees only the mounts it
+  declares), so there is no runtime store refusal to name; procd's line says what of the
+  store it got.
 
 ## Which manifests need which line (with the switch on)
 
@@ -80,4 +91,7 @@ it; a later program that declares store use now replaces it.
   connect out (EACCES/ENETUNREACH from `connect`); the same program with `net` can. A
   program without store use cannot reach the store (its instance has no store
   capability); one with a store mount reads it.
-- With the switch off (the default): the regression set unchanged, in both modes.
+- test_linux_loader --declared: enforced by default (declared-none refused, with both
+  log lines; declared-net connects; declared-store reads and writes its mount); with
+  PRISM_LINUX_DECLARED=0 every one connects out and holds the store, as before.
+- The regression set in both linuxd modes with the new default.

@@ -1086,6 +1086,15 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(|name| file_frame(name, pin, badge)).transpose()?;
     let shared = linux_shared(services);
     let store = linux_store_access(services, rootfs.as_ref().is_some_and(|d| d.node.is_some()));
+    if linux_declared() {
+        // What it gets, said once per start (N12): a refusal later is then explained here.
+        let what = match store { StoreAccess::Full => "the store", StoreAccess::RootfsOnly => "its root file system only", StoreAccess::None => "no store" };
+        if net == 0 {
+            dprintln!("procd: {binary}: no network declared (no `net`, no [[network]]): outbound refused; {what}");
+        } else {
+            dprintln!("procd: {binary}: network declared; {what}");
+        }
+    }
     let (process, linuxd) = if shared {
         let process = thread::process_create_charged(prism_abi::ProcFlags::FOREIGN_ABI, 0, pool).map_err(|e| alloc::format!("process: {e:?}"))?;
         let _ = thread::process_set_name(process, binary);
