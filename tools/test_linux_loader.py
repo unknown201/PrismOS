@@ -258,8 +258,11 @@ def main():
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
     # N12: Linux programs get the network and the store only as declared (--declared, or
     # PRISM_LINUX_DECLARED=1 for any mode: what the other cases need declared).
+    # (PRISM_LINUX_DECLARED=0 or 1 sets it either way; unset, the build's default.)
     if options.declared or os.environ.get('PRISM_LINUX_DECLARED') == '1':
         args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=1']
+    elif os.environ.get('PRISM_LINUX_DECLARED') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=0']
     # What a declared program connects to (10.0.2.100:80 in the guest): connections counted.
     declared_hits = []
     if options.declared:

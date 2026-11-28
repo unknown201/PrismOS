@@ -94,6 +94,10 @@ def main():
     # linuxd (fw_cfg opt/prism/linux-instance=0).
     if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
         args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: PRISM_LINUX_DECLARED=1 or 0 sets the host's opt/prism/linux-declared (unset: the
+    # build's default): Linux programs reach the network and the store only as declared.
+    if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
+        args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     with open(OUT / 'skycopy-serial.log', 'wb') as log, open(OUT / 'skycopy-qemu.log', 'wb') as errors:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         try:
