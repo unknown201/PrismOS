@@ -407,12 +407,19 @@ fn main(_arg: u64) {
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).
-    // N14: detectd reads one thing from the store, its model (tagged `detector`). With the
-    // host's opt/prism/detectd-store-scoped = 1 its store capability is badged with a
-    // service principal of its own, `detectd`, that reads nodes tagged `detector` (and
-    // system files and `public`) and writes and makes nothing (authd: writes `-`). Off by
-    // default: detection with the GPU cannot be tried here (docs/proposals/2026-11-28-service-caps.md).
-    let detectd_scoped = fw_cfg_file("opt/prism/detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
+    // N14: detectd reads one thing from the store, its model (tagged `detector`): its store
+    // capability is badged with a service principal of its own, `detectd`, that reads nodes
+    // tagged `detector` (and system files and `public`) and writes and makes nothing
+    // (authd: writes `-`). The default since it was tried on the GPU VM (the model loads,
+    // detection runs, 2026-11-28); the host's opt/prism/detectd-store-scoped = 0 gives it
+    // the machine's store as before (docs/proposals/2026-11-28-service-caps.md).
+    let detectd_scoped = fw_cfg_file("opt/prism/detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
+    if !detectd_scoped {
+        dprintln!("init: detectd reads the store as the machine (detectd-store-scoped=0)");
+    }
+    // The read check against /n14/tagged.txt and /n14/untagged.txt is the test's only
+    // (tools/test_service_caps.py: opt/prism/detectd-store-check = 1): never on a machine.
+    let detectd_check = fw_cfg_file("opt/prism/detectd-store-check").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
     let detectd_store = if detectd_scoped {
         match ipc::Message::new(auth::SERVICE).bytes(b"detectd\0detector\0-\0").call(auth_ep) {
             Ok(r) if r.label() == 0 && auth::principal_of(r.word(0)) >= auth::P_FIRST => {
@@ -426,7 +433,12 @@ fn main(_arg: u64) {
     } else {
         None
     };
-    start_optional(&archive, "detectd", if detectd_store.is_some() { "store-scoped" } else { "" }, &[
+    let detectd_args = match (detectd_store.is_some(), detectd_check) {
+        (true, true) => "store-scoped store-check",
+        (true, false) => "store-scoped",
+        (false, _) => "store-machine",
+    };
+    start_optional(&archive, "detectd", detectd_args, &[
         pool.clone(),
         Grant(detect_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
         Grant(detectd_store.unwrap_or(fs_ep), slots::ARG6, Rights::SEND | Rights::GRANT),

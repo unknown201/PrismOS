@@ -7,12 +7,12 @@
    fetches the repository index from this PC (`pkg repo`, `pkg update`); gpud's store
    capability reads system files and writes nothing (the default since it was tried on the
    GPU; QEMU has no GPU: the firmware load itself is not tried here); detectd's store is
-   as before (detectd-store-scoped is off by default).
-2. A boot with the host's opt/prism/gpud-store-reader = 0 (the fallback): gpud has the
-   machine's store, as before, and says so.
-3. A boot with opt/prism/detectd-store-scoped = 1: detectd's store capability is its own
-   service principal's: it makes nothing, reads a node tagged `detector` and is refused an
-   untagged node (the machine's, made at the console).
+   its own service principal's (the default since it was tried on the GPU VM): it makes
+   nothing, and its read check (the test's knob only) does not run.
+2. A boot with the host's opt/prism/gpud-store-reader = 0 and detectd-store-scoped = 0
+   (the fallbacks): gpud and detectd have the machine's store, as before, and say so.
+3. A boot with opt/prism/detectd-store-check = 1 (the test's knob): detectd reads a node
+   tagged `detector` and is refused an untagged node (the machine's, made at the console).
 """
 import http.server
 import os
@@ -133,31 +133,34 @@ def main():
             m = re.search(rb'gpud: store as a reader: [^\r\n]*', sl.data)
             assert m[0].endswith(b'system files read, writes refused OK'), m[0]
             print('service-caps: gpud (by default) reads system files, writes refused OK', flush=True)
-            assert b'store as its own principal' not in sl.data
-            print('service-caps: detectd-store-scoped off: detectd as before OK', flush=True)
+            made = rb'detectd: store as its own principal \(reads `detector`, writes nothing\): create [^\r\n]*'
+            m = sl.until(made, 30)
+            assert m[0].endswith(b'refused OK'), m[0]
+            print('service-caps: detectd (by default) has its own principal and may make nothing OK', flush=True)
+            sl.read_for(5)
+            assert b'detectd: store as its own principal: ' not in sl.data, 'the read check ran without the test knob'
+            print('service-caps: detectd\'s read check does not run on a machine OK', flush=True)
         finally:
             p.kill()
             s.close()
         time.sleep(1)
-        p, s = boot('service-caps-gpud', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=0'])
+        p, s = boot('service-caps-fallbacks', ['-fw_cfg', 'name=opt/prism/gpud-store-reader,string=0', '-fw_cfg', 'name=opt/prism/detectd-store-scoped,string=0'])
         try:
             sl = Serial(s, log)
             sl.until(rb"gpud: store as the machine's \(gpud-store-reader=0\)", 120)
             assert b'gpud: store as a reader' not in sl.data
             print("service-caps: gpud (gpud-store-reader=0) has the machine's store, as before OK", flush=True)
+            sl.until(rb"detectd: store as the machine's", 60)
+            assert b'detectd: store as its own principal' not in sl.data
+            print("service-caps: detectd (detectd-store-scoped=0) has the machine's store, as before OK", flush=True)
         finally:
             p.kill()
             s.close()
         time.sleep(1)
-        p, s = boot('service-caps-detectd', ['-fw_cfg', 'name=opt/prism/detectd-store-scoped,string=1'])
+        p, s = boot('service-caps-detectd', ['-fw_cfg', 'name=opt/prism/detectd-store-check,string=1'])
         try:
             sl = Serial(s, log)
             sl.until(rb'prism> ', 120)
-            made = rb'detectd: store as its own principal \(reads `detector`, writes nothing\): create [^\r\n]*'
-            sl.until(made, 60)
-            m = re.search(made, sl.data)
-            assert m[0].endswith(b'refused OK'), m[0]
-            print('service-caps: detectd (detectd-store-scoped) may make nothing OK', flush=True)
             sl.command('store mkdir /n14', rb'prism> ')
             sl.command('store put /n14/untagged.txt not the model', rb'prism> ')
             sl.command('store put /n14/tagged.txt the model', rb'prism> ')

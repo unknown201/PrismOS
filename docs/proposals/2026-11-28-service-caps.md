@@ -27,7 +27,7 @@ in `user/init/src/main.rs` around 260-500 now).
 | sharefsd | net (substrate) | TCP connect, send, receive, close (SMB) | **net connects out only** (`BADGE_OUTBOUND`) |
 | pkgd | net (substrate), store (machine), fabric (registrant), auth, procd and auth as the console | net: HTTP to the repository; store: machine tags (`installed`, `package:`) | **net connects out only**; store stays the machine's (machine tags) |
 | gpud | store (machine), fabric `service(0)` | store: `firmware:` and `cuda:` system files; fabric: FEATURE_ADD `gpu` | **store as `auth::P_READER` (guest), the default** since it was tried on the GPU VM (2026-11-28: reader store, firmware load, decoder and detector); `opt/prism/gpud-store-reader` = 0 gives the machine's as before |
-| detectd | store (machine) | reads the model tagged `model onnx detector` | **store as the service principal `detectd` (reads `detector`, writes nothing), behind `opt/prism/detectd-store-scoped` = 1, off** |
+| detectd | store (machine) | reads the model tagged `model onnx detector` | **store as the service principal `detectd` (reads `detector`, writes nothing), the default** since it was tried on the GPU VM (2026-11-28: the model loads, detection normal on all cameras); `opt/prism/detectd-store-scoped` = 0 gives the machine's as before |
 | casd | auth (bare, SEND only), fabric `service(0)` | NOTE (audit lines); backups to other nodes' stores | not done (below) |
 | authd | store (machine), fabric (registrant) | its records with machine tags, ACCESS | not done: needs the machine at casd |
 | procd | net, store, fabric, auth bare with DERIVE | VIF up/down, OUTBOUND_CAP, badging every program | not done: needs substrate and DERIVE |
@@ -41,7 +41,8 @@ in `user/init/src/main.rs` around 260-500 now).
 
 ## Not done, and why
 
-- **detectd by default**: detection on the GPU cannot be tried in QEMU (below).
+- **detectd**: done, and the default since it was verified on VM 136. The host's
+  `opt/prism/detectd-store-scoped` = 0 is the fallback (init and detectd say so).
 - **gpud**: done, and the default since it was verified on the GPU VM (the reader store,
   the firmware load, the decoder and the detector with gpud-store-reader = 1). The host's
   `opt/prism/gpud-store-reader` = 0 is the fallback to the machine's store; gpud then
@@ -56,7 +57,9 @@ in `user/init/src/main.rs` around 260-500 now).
 
 ## detectd's store (step 4, branch `sec2-detectd-store`)
 
-With the host's fw_cfg `opt/prism/detectd-store-scoped` = 1:
+Since 2026-11-28 the default (verified on VM 136: "detectd: node #191: ...", detection
+normal); the host's fw_cfg `opt/prism/detectd-store-scoped` = 0 gives the machine's store
+as before. Scoped:
 
 - init asks authd for the service principal `detectd` with reads `detector` and writes
   `-` (`auth::SERVICE`, as procd does for a workload) and badges detectd's store
@@ -69,6 +72,12 @@ With the host's fw_cfg `opt/prism/detectd-store-scoped` = 1:
 - detectd then reads what its principal may: nodes tagged `detector` (its model is
   found by `model onnx detector`, so it carries the tag), system files, `public`. It says
   at start what casd answered to a create (refused).
+- The read check against /n14/tagged.txt and /n14/untagged.txt runs only with the test's
+  knob `opt/prism/detectd-store-check` = 1 (tools/test_service_caps.py). Before, it ran
+  whenever the store was scoped, waited up to 3 minutes for nodes only the test makes and
+  then printed `tagged Err("not found"), untagged Err("not found")` on a real machine
+  (casd answers "not found" for a node that does not exist and for one the caller may not
+  read alike, so that line said nothing about the model).
 - The model must carry the `detector` tag (it does where `store tag <model> detector` set
   it up, as the setup steps in prism-frigate.manifest.toml say); no workload manifest changes.
 
@@ -88,8 +97,9 @@ What must be checked on the VM (136) with the switch on:
 
 - tools/test_service_caps.py: the shell holds no network, fabric or pkgd capability; pkgd
   and sharefsd each say netd refused them a listen; pkgd still fetches a repository index
-  from the PC; by default gpud reads a system file and is refused a create, and detectd
-  says nothing of a scoped store; with gpud-store-reader = 0 gpud has the machine's store
-  and says so; with detectd-store-scoped = 1 detectd is refused a create, reads a node
-  tagged `detector` and is refused an untagged node (the machine's, made at the console).
+  from the PC; by default gpud reads a system file and is refused a create, detectd has
+  its own principal and is refused a create, and its read check does not run; with
+  gpud-store-reader = 0 and detectd-store-scoped = 0 both have the machine's store and say
+  so; with the test's detectd-store-check = 1 detectd reads a node tagged `detector` and
+  is refused an untagged node (the machine's, made at the console).
 - The regression set in both modes (sharefsd: --share-media; the shell: every console test).
