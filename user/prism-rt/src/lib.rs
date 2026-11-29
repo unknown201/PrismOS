@@ -70,9 +70,13 @@ pub fn __rt_start(arg: u64, main: fn(u64)) -> ! {
 /// set for this thread.
 pub fn thread_block() -> &'static mut abi::ThreadBlock {
     let addr: u64;
-    // SAFETY: FS base points at this thread's block; its first word is its own address.
+    // SAFETY: FS base (GS base with the feature `tls`: FS is the C library's then) points
+    // at this thread's block; its first word is its own address.
     unsafe {
+        #[cfg(not(feature = "tls"))]
         core::arch::asm!("mov {}, fs:[0]", out(reg) addr, options(nostack, readonly, preserves_flags));
+        #[cfg(feature = "tls")]
+        core::arch::asm!("mov {}, gs:[0]", out(reg) addr, options(nostack, readonly, preserves_flags));
         &mut *(addr as *mut abi::ThreadBlock)
     }
 }
