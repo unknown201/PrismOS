@@ -342,6 +342,8 @@ def main():
                         at = len(t.all)
                         t.shell(f'run {name}', timeout=30, need=False)
                         said = CHECKS[name](find_port(name, index, options.wait, t), t)
+                        # What it logged meanwhile (the serial port is read only while waiting).
+                        t.until(b'no such marker', 2, need=False)
                         assert b'Listening to' in t.all[at:] and b'creating a new one' not in t.all[at:] and b'Insert default settings' not in t.all[at:], 'the second start did not find the first one\'s data'
                         return said + '; settings and database found, not made again'
                     case(name, 'restart on its data in the store', again)
