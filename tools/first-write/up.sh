@@ -16,4 +16,5 @@ fi
 pvesm set skydrive --disable 0 && log "storage skydrive enabled"
 systemctl start nfs-server smbd nmbd && exportfs -ra && log "nfs-server smbd nmbd started"
 for ct in $(cat stopped.ct); do pct start $ct && log "container $ct started" || log "container $ct did NOT start"; done
+for vm in $(cat stopped.vm 2>/dev/null); do qm start $vm && log "VM $vm started" || log "VM $vm did NOT start"; done
 log "up: done"

@@ -13,6 +13,9 @@ systemctl is-active smbd nmbd nfs-server | tr '\n' ' ' > services.before
 pvesm set skydrive --disable 1 && log "storage skydrive disabled"
 for ct in $(cat stopped.ct); do pct shutdown $ct --timeout 120 && log "container $ct stopped" || log "container $ct did NOT stop"; done
 systemctl stop smbd nmbd nfs-server && log "smbd nmbd nfs-server stopped"
+# VM 150 (docker) shares skydrive/nvr and skydrive/config by virtiofs (Josh's yes, 2026-11-29 17:45 UTC).
+: > stopped.vm
+if qm status 150 | grep -q running; then qm shutdown 150 --timeout 300 && { echo 150 > stopped.vm; log "VM 150 shut down"; } || log "VM 150 did NOT shut down"; fi
 exportfs -ua 2>/dev/null
 sync
 if zpool export cloud-store 2>export.err; then
