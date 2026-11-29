@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use prism_posix::{__prism_call, nr};
 
 mod faults;
+mod serve;
 mod threads;
 
 prism_rt::entry!(main);
@@ -23,7 +24,7 @@ pub(crate) fn call(n: i64, a: [i64; 6]) -> i64 {
     unsafe { __prism_call(n, a[0], a[1], a[2], a[3], a[4], a[5]) }
 }
 
-fn say(text: &str) {
+pub(crate) fn say(text: &str) {
     call(nr::WRITE, [1, text.as_ptr() as i64, text.len() as i64, 0, 0, 0]);
 }
 
@@ -34,7 +35,7 @@ fn c(s: &str) -> Vec<u8> {
 }
 
 pub(crate) struct Check {
-    failed: u32,
+    pub(crate) failed: u32,
 }
 
 impl Check {
@@ -268,6 +269,9 @@ fn main(_arg: u64) {
         }
         say(&if k.failed == 0 { format!("posix-check: {what} OK\n") } else { format!("posix-check: {what} FAILED ({} steps)\n", k.failed) });
         prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
+    if first == Some("serve") {
+        serve::run(&mut k);
     }
     if first == Some("threads") {
         let threads = words.next().and_then(|w| w.parse().ok()).unwrap_or(4);
