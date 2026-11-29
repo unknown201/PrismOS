@@ -475,11 +475,13 @@ fn main(_arg: u64) {
     *SHARE.lock() = share_ep;
     // The share service reads disks that are not PrismOS's (a ZFS pool's, mounted as
     // shares). It writes one only if the machine's owner put the pool on the write list:
-    // here, the pools the host names in `opt/prism/zfs-writable` (one pool GUID per line,
+    // here, the pools named in the machine's setting `zfs-writable` (the hypervisor's
+    // `opt/prism/zfs-writable`, or on the metal the host record: pool GUIDs, one per line or
+    // comma separated,
     // decimal or 0x hex; a machine without that word has an empty list, and then the
     // share service does not even hold the right to ask).
     let mut listed = 0;
-    for guid in fw_cfg_file("opt/prism/zfs-writable").unwrap_or_default().split(|b| *b == b'\n').filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
+    for guid in host::setting("zfs-writable").unwrap_or_default().split(|b| matches!(*b, b'\n' | b',' | b' ')).filter_map(|l| core::str::from_utf8(l).ok()).map(str::trim).filter(|l| !l.is_empty()) {
         let Some(guid) = guid.strip_prefix("0x").map_or_else(|| guid.parse::<u64>().ok(), |h| u64::from_str_radix(h, 16).ok()) else {
             dprintln!("init: zfs-writable: {guid:?} is not a pool GUID");
             continue;
