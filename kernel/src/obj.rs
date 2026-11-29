@@ -426,6 +426,9 @@ pub struct Process {
     /// life, and Frigate's long-lived processes, starting short-lived threads all along,
     /// ran out ("can't start new thread" from its recording maintainer).
     pub free_thread_indices: Mutex<Vec<u32>>,
+    /// Where a native thread of this process goes when it faults (`FaultHandler`); 0: it
+    /// is killed.
+    pub fault_entry: AtomicU64,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
     /// The supervisor used instead while a thread runs on each CPU (index = CPU), so a
     /// syscall can be served on the CPU it was made on. `supervisor` covers the rest.
@@ -492,6 +495,7 @@ impl Process {
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),
+            fault_entry: AtomicU64::new(0),
             supervisor: Mutex::new(None),
             supervisors: Mutex::new(Vec::new()),
             live_threads: AtomicU32::new(0),
@@ -681,6 +685,10 @@ pub struct Thread {
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
+    /// A native thread's fault stack (`FaultStack`; 0: its own stack), and whether it is
+    /// in its program's fault handler now (a fault there kills it).
+    pub fault_stack: AtomicU64,
+    pub in_fault: core::sync::atomic::AtomicBool,
     /// `CpuPin`: stays on its home CPU (never stolen or rehomed).
     pub pinned: core::sync::atomic::AtomicBool,
     /// Uptime (us) when an idle CPU last took this thread (`give_work`): a thread is

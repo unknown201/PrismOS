@@ -186,6 +186,8 @@ fn make_idle() {
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fault_stack: core::sync::atomic::AtomicU64::new(0),
+        in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],

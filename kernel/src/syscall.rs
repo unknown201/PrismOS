@@ -184,6 +184,26 @@ fn prepare_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
     crate::mm::addrspace::touch(&p, ptr, len, write)
 }
 
+/// The W^X rule for native programs (docs/proposals/2026-11-29-native-node.md, K4), where
+/// mappings are made. A native process's memory is never writable and executable at once,
+/// whoever maps it. And a native process that maps into itself (code it made while
+/// running) gets no executable mapping unless it has `ProcFlags::JIT`, which procd gives
+/// from `jit = true` in its manifest; a creator mapping a new program's image (procd's
+/// loader) is not that. Linux processes are their supervisor's business and not judged here.
+fn exec_allowed(cur: &Arc<Thread>, target: &Arc<Process>, rights: Rights) -> Result<(), Error> {
+    if !rights.contains(Rights::EXEC) || target.flags.contains(ProcFlags::FOREIGN_ABI) {
+        return Ok(());
+    }
+    if rights.contains(Rights::WRITE) {
+        return Err(Error::NoRights);
+    }
+    let itself = cur.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, target));
+    if itself && !target.flags.contains(ProcFlags::JIT) {
+        return Err(Error::NoRights);
+    }
+    Ok(())
+}
+
 /// Resolve a process argument: 0 means the caller's own process.
 fn target_process(cur: &Arc<Thread>, slot: u64) -> Result<Arc<Process>, Error> {
     let me = cur.process.clone().ok_or(Error::InvalidCap)?;
@@ -244,6 +264,21 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(if a != 0 { a } else { cur.ipc_vaddr }));
             ok(0)
         }
+        Syscall::FaultHandler => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            proc_.fault_entry.store(a, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
+        Syscall::FaultStack => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            cur.fault_stack.store(a, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
+        Syscall::FaultReturn => ok(crate::fault::resume(cur, f, a)?),
         Syscall::FutexWait => {
             if cur.is_foreign() {
                 return Err(Error::InvalidArgument);
@@ -439,6 +474,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             };
             if let Some((obj, cap_rights)) = anon {
                 let rights = Rights::from_bits_truncate(d as u32) & cap_rights & Rights::RWX;
+                exec_allowed(cur, &target, rights)?;
                 let stale = {
                     let mut space = target.space.lock();
                     if space.deferred_overlaps(c, g) {
@@ -463,6 +499,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 (fr, cap.clone())
             };
             let rights = Rights::from_bits_truncate(d as u32) & cap.rights & Rights::RWX;
+            exec_allowed(cur, &target, rights)?;
             // Addresses unmapped lazily are flushed everywhere before they mean something
             // new.
             let stale = {
@@ -1147,6 +1184,8 @@ pub fn create_thread(
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fault_stack: core::sync::atomic::AtomicU64::new(0),
+        in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],

@@ -225,6 +225,14 @@ fn handle_exception(frame: &mut TrapFrame) {
     {
         return;
     }
+    // A native program with a fault handler takes its own fault (`crate::fault`).
+    if frame.from_user()
+        && let Some(cur) = crate::sched::current()
+        && !cur.is_foreign()
+        && crate::fault::deliver(&cur, frame, cr2.unwrap_or(0))
+    {
+        return;
+    }
     if frame.from_user() {
         let who = crate::sched::current_name();
         crate::kprintln!(

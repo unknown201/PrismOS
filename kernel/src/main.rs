@@ -11,6 +11,7 @@ extern crate alloc;
 mod arch;
 mod boot;
 mod cap;
+mod fault;
 mod foreign;
 mod futex;
 mod vclock;

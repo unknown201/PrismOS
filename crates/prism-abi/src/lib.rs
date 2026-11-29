@@ -175,6 +175,18 @@ pub enum Syscall {
     /// `TimedOut` after the timeout, `Fault` for a word not mapped or misaligned. The key
     /// is (process, address): one process cannot wait on or wake another's words.
     FutexWait = 96,
+    /// (entry | 0): the calling process's fault handler. A native thread of it that
+    /// faults (a page fault the kernel does not serve, a general protection fault, an
+    /// invalid opcode, a divide error...) enters `entry(frame: *mut FaultFrame)` on its
+    /// fault stack instead of being killed; see `fault`. 0 takes the handler away.
+    FaultHandler = 97,
+    /// (stack top | 0): the stack the calling thread's fault handler runs on (a stack
+    /// overflow cannot be handled on the stack that overflowed). 0: its current stack,
+    /// below the red zone.
+    FaultStack = 98,
+    /// (frame): end a fault handler: the registers, rip, rsp and status flags of the
+    /// `FaultFrame` at `frame` are loaded and the thread continues there.
+    FaultReturn = 99,
     /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
@@ -333,6 +345,9 @@ impl Syscall {
             94 => FrameSub,
             95 => ThreadSetFsBase,
             96 => FutexWait,
+            97 => FaultHandler,
+            98 => FaultStack,
+            99 => FaultReturn,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -457,6 +472,12 @@ bitflags! {
         /// the node-wide linuxd, procd to linuxd instances (a Linux program's fork is a
         /// process its instance makes) and to the console's and the system's programs.
         const SPAWN = 1 << 2;
+        /// May make memory executable in itself (a program whose manifest says `jit =
+        /// true`: a language runtime that compiles code as it runs). Without it a native
+        /// process's own `MemMap` with EXEC is refused. No process, with or without it,
+        /// gets a mapping that is writable and executable at once. Given by a creator
+        /// with SPAWN (procd, from the manifest).
+        const JIT = 1 << 3;
     }
 }
 
@@ -565,6 +586,44 @@ pub struct ThreadBlock {
     pub local: u64,
     pub _reserved: [u64; 5],
     pub ipc: IpcBuffer,
+}
+
+/// The frame a native thread's fault handler gets (`Syscall::FaultHandler`): 64-bit words
+/// in this order. The handler may change the registers, `RIP`, `RSP` and the status flags
+/// before `FaultReturn`; `VECTOR`, `ERROR` and `ADDRESS` are for it to read.
+pub mod fault {
+    pub const RAX: usize = 0;
+    pub const RBX: usize = 1;
+    pub const RCX: usize = 2;
+    pub const RDX: usize = 3;
+    pub const RSI: usize = 4;
+    pub const RDI: usize = 5;
+    pub const RBP: usize = 6;
+    pub const RSP: usize = 7;
+    pub const R8: usize = 8;
+    pub const R9: usize = 9;
+    pub const R10: usize = 10;
+    pub const R11: usize = 11;
+    pub const R12: usize = 12;
+    pub const R13: usize = 13;
+    pub const R14: usize = 14;
+    pub const R15: usize = 15;
+    pub const RIP: usize = 16;
+    pub const RFLAGS: usize = 17;
+    /// The CPU exception: 14 a page fault, 13 general protection, 6 invalid opcode, 0 divide.
+    pub const VECTOR: usize = 18;
+    /// The exception's error code. For a page fault: bit 1 a write, bit 4 an instruction
+    /// fetch, bit 0 the page was present. Bit 0 is the CPU's word and no more: a page whose
+    /// protection forbids the access but that has not been touched since it was mapped
+    /// faults as not present.
+    pub const ERROR: usize = 19;
+    /// The address a page fault was for (0 for other exceptions).
+    pub const ADDRESS: usize = 20;
+    pub const WORDS: usize = 21;
+    pub const BYTES: usize = WORDS * 8;
+    pub const ERROR_PRESENT: u64 = 1;
+    pub const ERROR_WRITE: u64 = 2;
+    pub const ERROR_EXEC: u64 = 16;
 }
 
 /// Well-known capability slots. The kernel fills the root process's table with these;
