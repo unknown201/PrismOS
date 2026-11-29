@@ -84,7 +84,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K1 | M2 | `ThreadSetFsBase(base)`: a native thread's FS base, kept with the thread across switches and CPUs. A native thread's GS base is now always its IPC page; `prism-rt` built with the feature `tls` finds its `ThreadBlock` there, so FS is free. Programs without the feature are unchanged | compiled C and C++ address thread-local storage through FS; only the kernel can load it per thread |
 | K2 | M2 | `FutexWait(addr, expected, timeout us)` for native threads on the existing `kernel/src/futex.rs`, keyed by (process, address); `FutexWake` with process 0 wakes the caller's own; error `TimedOut`. `ThreadExit(addr)` clears a word and wakes its waiters once the thread runs no more user code (a join may then free its stack) | a thread must sleep and be woken on a memory word without a lost wake-up |
 | K3 | M3 | `FaultHandler(entry)` per process, `FaultStack(top)` per thread, `FaultReturn(frame)`: a native thread's fault enters the handler with registers, rip, rsp, flags, vector, error code and address in a frame (`prism_abi::fault`); the handler returns through the frame, changed or not. A fault inside the handler kills the thread | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
-| K4 | M3 | W^X, checked in `MemMap`: a native process's memory is never mapped writable and executable at once; a native process maps executable memory into itself only with `ProcFlags::JIT`, which procd gives from `jit = true` in the manifest | policy must be enforced where mappings are made |
+| K4 | M3 | W^X, checked in `MemMap`: a native process's memory is never mapped writable and executable at once; a native process maps executable memory into itself only with `ProcFlags::JIT`, which procd gives from `jit = true` in the manifest. Across mappings too: the same pages are never writable through one mapping and executable through another in one native process. Each mapping record carries its rights (`Mapping::rights`, an anonymous record's registration `Reg::rights`); `MemMap` refuses (NoRights) a mapping that would pair with another record of the same frames (compared by physical pages, so through a `FrameSub` view as well) or of the same pages of the same anonymous object. An anonymous object that holds frames' pages (`AnonAttach`) is never executable in a native process, and nothing is attached to one a native process maps executable | policy must be enforced where mappings are made |
 | K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
@@ -146,11 +146,11 @@ Risks worth naming now:
 |---|---|
 | Proposal | this document |
 | M0 | done and tested (the owner allowed the compiler on 2026-11-29): `tools/xtask/src/native_c.rs` compiles `user/<name>/*.c` with clang 23.1.6 from `out/llvm` (`--target=x86_64-unknown-none-elf -ffreestanding -fPIE`, SSE2, red zone on) and links with `ld.lld -pie --no-dynamic-linker` against `out/sysroot/lib/libprism_crt.a` (`user/prism-crt`: entry point, runtime, `prism-posix`) into a static PIE with relative relocations only. `run c-hello`: 12 steps (arguments, relocated data, bss, compiler-emitted memcpy, SSE doubles, red zone, calls into the Rust half). A build PC without clang leaves C programs out with a note |
-| M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console, `/dev/null`, `/dev/urandom`, anonymous memory, clocks, sleep, random bytes). `run posix-check`: 42 steps |
+| M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console output and input with `termios`, `/dev/null`, `/dev/urandom`, anonymous memory, private file mappings, clocks, sleep, random bytes). `run posix-check`: 50 steps; `posix-check tty` (typed as a command, the test types at it): 7 steps |
 | M1, top half | waits for M0: musl compiled against it, C start-up, `c-libc-check` |
 | M2, kernel and bottom half | done and tested: K1, K2; `__prism_clone`, thread exit, `gettid`, `set_tid_address`, `futex`. `run posix-check threads [n [rounds]]`: 13 steps, passed on 1, 2 and 4 CPUs with 8 threads and 40,000 rounds |
 | M2, top half | waits for M0: musl's pthreads on it |
-| M3, kernel and bottom half | done and tested: K3, K4, K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (8 steps), `linux/signal-async`'s AVX case |
+| M3, kernel and bottom half | done and tested: K3, K4 (also across two mappings), K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (14 steps), `linux/signal-async`'s AVX case |
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
@@ -163,7 +163,15 @@ volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app
 
 Known limits so far:
 
-- No console input, no file-backed `mmap`, addresses only inside the libc's own 1 TiB arena.
+- Addresses only inside the libc's own 1 TiB arena.
+- A private file mapping is the file read into anonymous memory when it is made: right
+  for what the call promises, but it costs the mapping's size at once (not page by page),
+  and pages past the file's end read zero where Linux faults. Shared file mappings
+  (`MAP_SHARED` with a descriptor) are refused (ENODEV).
+- Console input reaches only a program started at the console and waited for by the shell
+  (typed as a command; `run <name>` starts it beside the shell, which then reads the keys
+  too). No signals: Ctrl-C ends the program, as an unhandled SIGINT does. One thread of
+  the libc per program that reads the console.
 - An edge-triggered item is reported when netd's view of it changes; more data arriving on
   a socket that was readable already is no new edge (a program that reads until EAGAIN
   after each report is not affected).
@@ -267,14 +275,40 @@ sockets that have something to do (a list of dirty connections for `continue_tcp
 in the vendored smoltcp a lookup by address and port for ingress and a list of sockets
 with something to send for egress).
 
+## W^X across two mappings (closed)
+
+The kernel refused one mapping that is writable and executable, but not the same frame or
+anonymous-object pages mapped twice in one process, once writable and once executable. Now
+(K4 in the table): every mapping record carries its rights, and `MemMap` into a native
+process refuses a mapping that would pair writable with executable over pages another of
+the process's records already maps the other way. What is compared:
+
+- frames by the physical pages they cover (`AddressSpace::frame_alias`), so a view of a
+  frame is the frame;
+- anonymous memory by object and page range, among the registrations of the same process
+  (`AnonMem::alias`). A copy-on-write clone is another object: a write on either side
+  gets its own copy, so the two never show the same changing page;
+- an object holding frames' pages (`AnonAttach`, used by linuxd for program images) is
+  never executable in a native process, and an object a native process maps executable
+  takes no attachment: the frame's own mapping could otherwise change what runs.
+
+`MemProtect` only takes rights away; taken from a whole record, the record forgets them
+too, so a runtime may map code writable, make that mapping read-only and then map it
+executable elsewhere. Taken from part of a record, the record keeps what the rest has:
+the check then refuses more than it must, never less. The check is made under the same
+lock as the map. It walks the process's records (frames) or the object's registrations
+(anonymous memory): a cost per map that grows with them, as an unmap's already does.
+
+Not covered, by the rule's own terms: two different processes (a creator that keeps a
+writable mapping of what it mapped executable into the process it made: procd's loader
+unmaps its own), and Linux processes, which are linuxd's business.
+
+Tests: `run posix-jit`, six steps asked of the kernel directly (refused whichever mapping
+comes first, through a frame view, for an attached object; allowed for other pages, for
+read-only beside executable, after the unmap, after write access is taken away).
+
 ## Open limits (asked to close; not closed)
 
-- **W^X across two mappings of the same pages.** The kernel refuses one mapping that is
-  writable and executable; it does not notice the same frame or anonymous-object pages
-  mapped twice in one process, once writable and once executable. Closing it needs each
-  mapping record to carry its rights (frame mappings keep them only in the page tables)
-  and a check in `MemMap` of the caller's other records of the same object. Not done: it
-  touches every map and unmap path, and deserved more care than was left in this session.
 - **SSE and AVX registers in a fault.** The fault frame holds the general registers and
   flags. The kernel does not touch the thread's SSE or AVX registers on the way into a
   handler, so they are still the interrupted code's when the handler starts; a handler
@@ -288,3 +322,35 @@ with something to send for egress).
 
 QEMU only, branch `native-node`, port offset 5500. Kernel changes are the table above and
 nothing else without amending this document. Unimplemented calls return an error.
+
+## Where the work stands (end of the session of 2026-11-29, written when it was cut short)
+
+Committed after this section was written; tested as said, but the full quick regression
+set for these four commits was still running when the session ended (results, when it
+finishes, are in `out/regress/summary.txt`; the measurements after the netd change in
+`out/regress/native-load.txt`, `node-bun.txt`, `redis.txt`, `site.txt`, `prof-symbols.txt`).
+They are not yet written into this document.
+
+- **netd's poll follows the sockets with work** (`third_party/smoltcp/PRISMOS.md`, change 2;
+  `user/netd/src/main.rs`: `tcp_insert` tags, `Net::dirty`, `check_tcp`). A build with
+  `PRISM_NETD_CHECK=1` ran the network stress cases (netready, sockpipe, epollchurn,
+  loopsend, notify, relay, sendrate), `--share-media`, redis, site, nginx/ose/bricktag/
+  cloudreve and posix-serve beside 500 idle connections with no `CHECK FAILED` line.
+  `loader --python` on that build failed one case once (`targeted wake-ups`, a pipe
+  reader's timing, no check line); it passed in the share-media run of the same build.
+- **Step 3**: private file `mmap` and console input (`user/prism-posix/src/mm.rs`,
+  `tty.rs`); `run posix-check` and `posix-check tty` pass.
+- **Step 4**: W^X across two mappings (kernel; section above); `run posix-jit` passes.
+- **M1**: musl 1.2.5 (https://musl.libc.org/releases/musl-1.2.5.tar.gz, SHA-256
+  a9a118bbe84d8764da0ea0d28b3ab3fae8477fc7e4085d90102b8596fc7c75e4, signature good with
+  musl.pub, unpacked in `out/musl`, not in the repository) builds with
+  `python tools/build_musl.py` and the overlay in `libc/musl`. `run c-libc-check` (41
+  steps: stdio, numbers, malloc, files, time, pthreads, TLS) and `run c-libc-check threads
+  16 20000` pass on 2 and 4 CPUs. C programs are no longer in the ramdisk (its 112 MiB
+  slot was within 0.5 MiB of full): `cargo xtask probe-boot` puts them on test volumes.
+- Not started: the libc-test subset (cloned in `out/libc-test`, commit 63e36e9; plan: one
+  runner program, each test's `main` renamed, tests needing fork, exec, signals, dlopen
+  or cancellation left out), libc++/libc++abi/libunwind (the LLVM 23.1.6 source download
+  into `out/llvm-src-download` was started and not verified), compiler-rt builtins (musl's
+  complex multiply needs `__muldc3` and friends; Rust's soft-float builtins must not serve
+  C's floating-point helpers).

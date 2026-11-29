@@ -11,7 +11,7 @@
 //! pool. A call this half does not implement returns `-ENOSYS` and is logged once; nothing
 //! pretends to have worked.
 //!
-//! Not here yet: file-backed `mmap`, console input.
+//! Not here yet: shared file mappings.
 #![no_std]
 
 extern crate alloc;
@@ -22,6 +22,7 @@ mod mm;
 mod net;
 mod random;
 pub mod thread;
+mod tty;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -83,6 +84,7 @@ pub mod nr {
     pub const MADVISE: i64 = 28;
     pub const NANOSLEEP: i64 = 35;
     pub const GETPID: i64 = 39;
+    pub const ARCH_PRCTL: i64 = 158;
     pub const SOCKET: i64 = 41;
     pub const CONNECT: i64 = 42;
     pub const ACCEPT: i64 = 43;
@@ -181,6 +183,10 @@ pub(crate) unsafe fn bytes<'a>(p: i64, len: i64) -> Result<&'a [u8], i64> {
     if len < 0 || (p == 0 && len != 0) {
         return Err(EFAULT);
     }
+    // (Nothing, at whatever address: a C program may pass NULL with a length of 0.)
+    if len == 0 {
+        return Ok(Default::default());
+    }
     // SAFETY: the caller's contract; same address space, so a bad pointer is the program's
     // own fault (it faults, as it would in the C library itself).
     Ok(unsafe { core::slice::from_raw_parts(p as *const u8, len as usize) })
@@ -191,6 +197,10 @@ pub(crate) unsafe fn bytes<'a>(p: i64, len: i64) -> Result<&'a [u8], i64> {
 pub(crate) unsafe fn bytes_mut<'a>(p: i64, len: i64) -> Result<&'a mut [u8], i64> {
     if len < 0 || (p == 0 && len != 0) {
         return Err(EFAULT);
+    }
+    // (Nothing, at whatever address: a C program may pass NULL with a length of 0.)
+    if len == 0 {
+        return Ok(Default::default());
     }
     // SAFETY: as `bytes`.
     Ok(unsafe { core::slice::from_raw_parts_mut(p as *mut u8, len as usize) })
@@ -262,6 +272,11 @@ fn getrandom(at: i64, len: i64) -> R {
     __random(unsafe { bytes_mut(at, len)? })
 }
 
+/// Random bytes for the start-up code (the auxiliary vector's AT_RANDOM).
+pub fn random(out: &mut [u8]) {
+    random::fill(out);
+}
+
 pub(crate) fn __random(out: &mut [u8]) -> R {
     random::fill(out);
     Ok(out.len() as i64)
@@ -289,7 +304,9 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 => with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f])),
-        nr::MMAP => with(|st| st.mm.map(a as u64, b as u64, c as u32, d as u32, e)),
+        // MAP_ANONYMOUS (0x20), or a file's contents.
+        nr::MMAP if d & 0x20 != 0 => with(|st| st.mm.map(a as u64, b as u64, c as u32, d as u32, e)),
+        nr::MMAP => with(|st| st.mm.map_file(&st.files, a as u64, b as u64, c as u32, d as u32, e, f)),
         nr::MUNMAP => with(|st| st.mm.unmap(a as u64, b as u64)),
         nr::MPROTECT => with(|st| st.mm.protect(a as u64, b as u64, c as u32)),
         nr::MADVISE => with(|st| st.mm.advise(a as u64, b as u64, c as u32)),
@@ -332,6 +349,9 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             Ok(s)
         }),
         nr::GETPID => Ok(1),
+        // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
+        nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
+        nr::ARCH_PRCTL => Err(EINVAL),
         nr::GETTID => Ok(thread::tid()),
         nr::SET_TID_ADDRESS => thread::set_clear_address(a),
         nr::FUTEX => thread::futex(a, b, c, d, e, f),

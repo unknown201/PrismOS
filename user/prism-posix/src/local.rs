@@ -38,7 +38,7 @@ pub struct Wake {
 }
 
 impl Wake {
-    fn new() -> Wake {
+    pub(crate) fn new() -> Wake {
         Wake { version: AtomicU32::new(0), watchers: Mutex::new(Vec::new()) }
     }
 
@@ -56,7 +56,7 @@ impl Wake {
     }
 
     /// Sleep until the next change after `seen` was read (`timeout_us` 0: no limit).
-    fn sleep(&self, seen: u32, timeout_us: u64) {
+    pub(crate) fn sleep(&self, seen: u32, timeout_us: u64) {
         let _ = thread::futex_wait(&self.version, seen, timeout_us);
     }
 
@@ -102,6 +102,9 @@ pub enum Obj {
     PipeWrite(Arc<Pipe>),
     /// One end of a socket pair: what it reads from and what it writes to.
     Pair { rx: Arc<Pipe>, tx: Arc<Pipe> },
+    /// What was typed at the program's console (`tty.rs`); never a descriptor's own kind,
+    /// only how a wait sees descriptors of the console.
+    Console(Arc<crate::tty::Tty>),
 }
 
 impl Pipe {
@@ -273,6 +276,7 @@ impl Obj {
             Obj::Timer(t) => [Some(&t.wake), None],
             Obj::PipeRead(p) | Obj::PipeWrite(p) => [Some(&p.wake), None],
             Obj::Pair { rx, tx } => [Some(&rx.wake), Some(&tx.wake)],
+            Obj::Console(t) => [Some(&t.wake), None],
         }
     }
 
@@ -309,6 +313,7 @@ impl Obj {
                     | (if peer_writes { 0 } else { EPOLLRDHUP })
                     | (if !peer_writes && !peer_reads { EPOLLHUP } else { 0 })
             }
+            Obj::Console(t) => EPOLLOUT | (if t.readable() { EPOLLIN } else { 0 }) | (if t.closed() { EPOLLHUP } else { 0 }),
         }
     }
 
@@ -360,6 +365,7 @@ impl Obj {
                 }
             }
             Obj::PipeRead(p) | Obj::Pair { rx: p, .. } => p.read(nonblock, out),
+            Obj::Console(t) => t.read(nonblock, out),
             Obj::PipeWrite(_) => Err(crate::EBADF),
         }
     }
@@ -391,7 +397,7 @@ impl Obj {
                     e.wake.sleep(seen, 0);
                 }
             }
-            Obj::Timer(_) | Obj::PipeRead(_) => Err(crate::EBADF),
+            Obj::Timer(_) | Obj::PipeRead(_) | Obj::Console(_) => Err(crate::EBADF),
             Obj::PipeWrite(p) | Obj::Pair { tx: p, .. } => p.write(nonblock, data),
         }
     }
@@ -416,7 +422,7 @@ impl Obj {
     /// Its last descriptor was closed.
     pub fn close(&self) {
         match self {
-            Obj::Event(_) | Obj::Timer(_) => {}
+            Obj::Event(_) | Obj::Timer(_) | Obj::Console(_) => {}
             Obj::PipeRead(p) => {
                 p.reader.store(false, Ordering::Release);
                 p.wake.notify();

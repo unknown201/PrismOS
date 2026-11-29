@@ -1,7 +1,15 @@
 //! `mmap`, `munmap`, `mprotect` and `madvise` for a native program: private anonymous
 //! memory out of one kernel anonymous-memory object, mapped lazily (a page costs memory
 //! when it is first touched and is zero then), in an arena of the program's own address
-//! space. File-backed mappings are not here yet.
+//! space.
+//!
+//! A private mapping of a file (`MAP_PRIVATE` with a descriptor) is anonymous memory
+//! with the file's bytes read into it when it is made: the program's own copy, so writes
+//! to it never reach the file, which is what the call promises. It costs the mapping's
+//! size in memory and reading time at once, not page by page as it is touched; pages past
+//! the end of the file read zero (Linux would fault there). A shared mapping of a file
+//! (`MAP_SHARED`), whose writes must reach the file and other programs, is not done
+//! (ENODEV).
 //!
 //! Executable memory follows the kernel's rule: never writable and executable at once
 //! (EACCES here before the kernel is asked), and executable at all only for a program
@@ -158,14 +166,19 @@ impl Map {
             return Err(EINVAL);
         }
         if flags & MAP_ANONYMOUS == 0 {
-            // A file's contents as memory: not yet.
+            // A file's contents as memory: `map_file`.
             let _ = fd;
             return Err(ENODEV);
         }
         if wx(prot) {
             return Err(EACCES);
         }
-        let len = page_up(len).filter(|&l| l != 0 && l <= PAGES * PAGE).ok_or(EINVAL)?;
+        // Nothing is EINVAL; more than there are addresses is ENOMEM, as for any size
+        // that cannot be had.
+        let len = page_up(len).filter(|&l| l != 0).ok_or(EINVAL)?;
+        if len > PAGES * PAGE {
+            return Err(ENOMEM);
+        }
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let start = if fixed {
             if addr % PAGE != 0 || addr < BASE || addr.checked_add(len).is_none_or(|end| end > END) {
@@ -193,6 +206,33 @@ impl Map {
         }
         self.regions.insert(start, (start + len, prot));
         Ok(start as i64)
+    }
+
+    /// A private mapping of the file open on `fd`, from `offset`: see the top of the file.
+    #[allow(clippy::too_many_arguments)]
+    pub fn map_file(&mut self, files: &crate::Files, addr: u64, len: u64, prot: u32, flags: u32, fd: i64, offset: i64) -> R {
+        if flags & (MAP_SHARED | MAP_PRIVATE) == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || offset < 0 || offset as u64 % PAGE != 0 || len == 0 {
+            return Err(EINVAL);
+        }
+        let handle = files.mappable(fd)?;
+        if flags & MAP_SHARED != 0 {
+            return Err(ENODEV);
+        }
+        if wx(prot) {
+            return Err(EACCES);
+        }
+        // Writable while the file is read into it, then as asked.
+        let at = self.map(addr, len, PROT_READ | PROT_WRITE, (flags & !MAP_POPULATE) | MAP_ANONYMOUS, -1)? as u64;
+        // SAFETY: the mapping just made: `len` bytes, readable and writable, nobody else's yet.
+        let memory = unsafe { core::slice::from_raw_parts_mut(at as *mut u8, len as usize) };
+        let done = crate::fs::read_at(handle, offset as u64, memory).and_then(|_| if prot == PROT_READ | PROT_WRITE { Ok(0) } else { self.protect(at, len, prot) });
+        match done {
+            Ok(_) => Ok(at as i64),
+            Err(e) => {
+                let _ = self.unmap(at, len);
+                Err(e)
+            }
+        }
     }
 
     pub fn unmap(&mut self, addr: u64, len: u64) -> R {

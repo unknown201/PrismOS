@@ -358,6 +358,14 @@ fn main() {
                 }
                 tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
             }
+            // The native C programs the last build made (test programs: never production).
+            if !production {
+                for &prog in native_c::C_PROGRAMS {
+                    if let Ok(binary) = fs::read(out.join("native").join(format!("{prog}.packed"))) {
+                        tar.add_file(prog, &binary);
+                    }
+                }
+            }
             let ramdisk = dir.join("initrd.tar");
             fs::write(&ramdisk, tar.finish()).unwrap();
             let efi = image::ensure_uefi_bootloader(&out);
@@ -624,10 +632,6 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             continue;
         }
         let data = match src {
-            ramdisk::Src::Program(prog) if native_c::C_PROGRAMS.contains(&prog) => match native_c::build(root, out, prog, opts) {
-                Some(bin) => publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program")),
-                None => continue,
-            },
             ramdisk::Src::Program(prog) => {
                 let bin = build_target_pkg(root, prog, opts);
                 publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"))
@@ -636,6 +640,18 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             ramdisk::Src::Bytes(b) => b,
         };
         tar.add_file(&name, &data);
+    }
+    // C programs (native_c): built beside the ramdisk, into out/native/<name>.packed, for
+    // `probe-boot` to put on a test volume. One that cannot be built (no clang, no libc)
+    // leaves no stale file behind.
+    for &prog in native_c::C_PROGRAMS {
+        let packed = out.join("native").join(format!("{prog}.packed"));
+        let _ = fs::remove_file(&packed);
+        if sel.has(prism_install::packages::of_program(prog).expect("a C program's package"))
+            && let Some(bin) = native_c::build(root, out, prog, opts)
+        {
+            fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program"))).expect("write C program");
+        }
     }
     // The installer (setup proposal S6): the ESP template a live boot writes to a disk.
     let efi = image::ensure_uefi_bootloader(out);

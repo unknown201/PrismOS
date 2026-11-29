@@ -35,6 +35,21 @@ fn store() -> Store {
     Store(slots::ARG6)
 }
 
+/// Bytes of an open file from `offset`, as many as there are up to `out.len()`.
+pub(crate) fn read_at(handle: u64, offset: u64, out: &mut [u8]) -> Result<usize, i64> {
+    let st = store();
+    let mut done = 0;
+    while done < out.len() {
+        let piece = &mut out[done..];
+        let n = if piece.len() <= s::MAX_BYTES { st.read(handle, offset + done as u64, piece) } else { st.read_bulk(handle, offset + done as u64, piece) }.map_err(errno)?;
+        if n == 0 {
+            break;
+        }
+        done += n;
+    }
+    Ok(done)
+}
+
 fn errno(e: prism_store::Error) -> i64 {
     if e.errno == 0 { EIO } else { e.errno as i64 }
 }
@@ -219,6 +234,18 @@ impl Files {
         Ok(0)
     }
 
+    /// The store handle of a regular file open for reading, for `mmap`.
+    pub(crate) fn mappable(&self, fd: i64) -> Result<u64, i64> {
+        let desc = self.get(fd)?;
+        let d = desc.lock();
+        match &d.kind {
+            Kind::File { .. } if d.flags & O_ACCMODE == O_WRONLY => Err(crate::EACCES),
+            Kind::File { handle, .. } => Ok(*handle),
+            // Not something whose contents can be memory (ENODEV, as Linux says).
+            _ => Err(crate::ENODEV),
+        }
+    }
+
     /// Every file closed (at exit: what was written reaches the store).
     pub fn close_all(&mut self) {
         for fd in 0..self.fds.len() {
@@ -236,8 +263,9 @@ impl Files {
             Kind::Null => Ok(0),
             Kind::Net(_) => Err(EINVAL),
             Kind::Random => crate::__random(out),
-            // Lines typed at the console are not wired up yet.
-            Kind::Console => Err(ENOSYS),
+            // `read` of the console is taken before this layer (net.rs: it may sleep);
+            // what gets here is a read at a position.
+            Kind::Console => Err(ESPIPE),
             Kind::Dir { .. } => Err(EISDIR),
             Kind::Text { data, pos } => {
                 let off = at.map_or(*pos, |a| a as usize).min(data.len());
@@ -515,6 +543,10 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 let d = desc.lock();
                 match (&d.kind, a[1]) {
                     // The console's text grid; it does not report another size.
+                    // The terminal settings (`tcgetattr`, `tcsetattr`): TCGETS, TCSETS,
+                    // TCSETSW, TCSETSF.
+                    (Kind::Console, 0x5401) => crate::tty::get(a[2]),
+                    (Kind::Console, 0x5402..=0x5404) => crate::tty::set(a[2], a[1] == 0x5404),
                     (Kind::Console, TIOCGWINSZ) => {
                         if a[2] == 0 {
                             return Err(EFAULT);
