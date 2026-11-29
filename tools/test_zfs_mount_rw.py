@@ -43,7 +43,8 @@ def reader(disks, *command):
     return subprocess.run([POOL, 'file', ','.join(str(d) for d in disks), *command], capture_output=True, text=True)
 
 
-def main():
+def main(clean):
+    how = 'turned off' if clean else 'power cut'
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
         shutil.copyfile(VM / f'base{n}.img', disk)
@@ -115,7 +116,17 @@ def main():
             # Copies (a read and a write of the same pool), a folder, a rename, a cut, removals.
             run('cp /pool/code/text.log /pool/code/ours-copy.log')
             run('mkdir /pool/photos/ours-dir')
+            def available():
+                # statfs: blocks available to the caller, and the block size.
+                got = re.search('([0-9]+)_([0-9]+)', run('stat -f -c %a_%S /pool/photos'))
+                assert got, 'statfs says nothing of the mount'
+                return int(got[1]) * int(got[2]) // 1024
+            before = available()
             run('cp /pool/photos/2024/random.bin /pool/photos/ours-dir/copy.bin')
+            size = int(run('stat -c %s /pool/photos/2024/random.bin').split('prism> ')[-1].split()[0])
+            used = before - available()
+            # What cannot be compressed takes its size from what is free (and a little more).
+            assert size // 1024 <= used <= size // 1024 * 5 // 4 + 256, f'a {size} byte file took {used} KiB of the free space'
             run('mv /pool/photos/ours-dir/copy.bin /pool/photos/ours-dir/renamed.bin')
             run('cp /pool/code/text.log /pool/code/ours-cut.log')
             run('truncate -s 300000 /pool/code/ours-cut.log')
@@ -136,26 +147,34 @@ def main():
             assert 'renamed.bin' in listing and 'small.bin' not in listing and 'ours-gone' not in listing and 'copy.bin' not in listing, listing
             gone = run('ls /pool/many/file-with-a-long-enough-name-7.txt', ok=False)
             assert 'No such file' in gone, gone
-            print('zfs-mount-rw: PrismOS copied, renamed, cut and removed files on the pool and reads them back right', flush=True)
+            print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right and says what is free', flush=True)
+            if clean:
+                # Turned off as its owner would: the pool is committed and handed back first.
+                text = shell('svc poweroff', rb'ZFS pool\(s\) handed back', 60)
+                assert 'committed and handed back' in text, text[-800:]
+                process.wait(60)
         except BaseException:
             try: until(rb'no such marker', 4, need=False)
             except Exception: pass
             raise
         finally:
-            # Stopped dead: the pool is left as a power cut would leave it.
+            # (Else) stopped dead: the pool is left as a power cut would leave it.
             process.kill()
             process.wait()
     # Our own checker (read-only) on what is on the disks now.
     ours = reader(disks, 'check', 'data')
     assert ours.returncode == 0 and 'accounting:' not in ours.stdout and 'sound' in ours.stdout, ours.stdout[-3000:]
-    print('zfs-mount-rw: our checker finds the pool sound', flush=True)
+    print('zfs-mount-rw: our checker finds the pool sound' + (' and exported' if clean else ''), flush=True)
     # OpenZFS's opinion.
     expect = ' && '.join(f"echo '{digest}  /tank/skydrive/{path}' | sha256sum -c >/dev/null" for path, digest in sums.items())
     zdb = ("t=0; while [ $t -lt 6 ]; do zdb -e -p /dev/loop0 -p /dev/loop1 -bcc tank > /tmp/zdb.txt 2>&1; [ $? -lt 128 ] && break; t=$((t+1)); done; grep -q 'No leaks' /tmp/zdb.txt && "
            "! grep -i 'mismatch\\|leaked space\\|assert\\|checksum error\\|unreachable' /tmp/zdb.txt || { tail -30 /tmp/zdb.txt; false; }")
-    commands = ['zgenhostid -f 0a0b0c0d', zdb,
-                "! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid=50726973 /tmp/refused",
-                'zpool import -f -d /dev/loop0 -d /dev/loop1 tank', expect,
+    # After a power cut the pool is still marked as PrismOS's: refused, then forced. Turned
+    # off, it was handed back: OpenZFS imports it as any exported pool.
+    importing = ['zpool import -d /dev/loop0 -d /dev/loop1 tank'] if clean else [
+        "! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid=50726973 /tmp/refused",
+        'zpool import -f -d /dev/loop0 -d /dev/loop1 tank']
+    commands = ['zgenhostid -f 0a0b0c0d', zdb, *importing, expect,
                 'cd /tank/skydrive && [ ! -e photos/small.bin ] && [ ! -e photos/ours-gone ] && [ ! -e many/file-with-a-long-enough-name-7.txt ] && [ $(ls many | wc -l) -eq 3000 ] && [ $(stat -c %s code/ours-cut.log) -eq 300000 ]',
                 "cd /tank/skydrive && [ \"$(stat -c '%a %u %g' code/ours-copy.log)\" = '644 1000 1000' ] && [ \"$(stat -c '%a %u %g %h' photos/ours-dir)\" = '755 0 0 2' ]",
                 "[ $(zfs userspace -H -p -n -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive -exec stat -c %i {} + | sort -u | wc -l) ]",
@@ -172,9 +191,10 @@ def main():
                 start = max(k for k in range(at) if lines[k].startswith('$ '))
                 print('\n'.join(lines[start:at + 1])[-3000:])
         raise SystemExit('zfs-mount-rw: OpenZFS does not accept what PrismOS wrote')
-    print('zfs-mount-rw: OpenZFS refuses the pool as in use by another system, imports it when forced, finds every file as PrismOS left it, scrubs clean and writes on top')
-    print('zfs-mount-rw: OK')
+    print(f'zfs-mount-rw ({how}): OpenZFS ' + ('imports the pool unforced' if clean else 'refuses the pool as in use by another system, imports it when forced') + ', finds every file as PrismOS left it, scrubs clean and writes on top', flush=True)
 
 
 if __name__ == '__main__':
-    main()
+    for clean in ([False, True] if len(sys.argv) < 2 else [sys.argv[1] == 'off']):
+        main(clean)
+    print('zfs-mount-rw: OK')

@@ -1806,6 +1806,11 @@ pub mod share {
     /// <record>/<path>"]`, checked by procd): bytes = label. Reply: data[0] = tree (the
     /// record's view, as CONNECT `@record` gives), bytes from data[1] = the path inside it.
     pub const MOUNT: u64 = 19;
+    /// From init (badge 0), before the machine restarts or turns off: what is written to
+    /// ZFS pools is committed and the pools are handed back (exported), so that another
+    /// system imports them without being forced. Their mounts answer nothing after it.
+    /// Reply 0, data[0] = pools handed back.
+    pub const QUIESCE: u64 = 20;
     /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
     pub const DECLARED: char = '@';
 

@@ -157,11 +157,22 @@ pub struct Mount {
     rw: Option<(Writer, usize)>,
     written: u64,
     answered: u64,
-    /// STATFS's words (the pool does not change while it is mounted here).
+    /// STATFS's words (a read-only mount's pool does not change while it is mounted
+    /// here; a writable one's are taken again after every commit).
     pub space: [u64; 3],
+    /// Handed back (`release`): the machine is going down, nothing is answered any more.
+    pub released: bool,
     /// Folder object -> its entries; object -> STAT's words. Never stale (see above).
     folders: BTreeMap<u64, Vec<(String, u64)>>,
     stats: BTreeMap<u64, [u64; 4]>,
+}
+
+/// STATFS's words from a pool's size and used bytes: total, available and free as
+/// OpenZFS's own statfs gives them: free less the slop it never hands out (a
+/// thirty-second of the pool, 128 MiB to 128 GiB).
+fn space_words((total, used): (u64, u64)) -> [u64; 3] {
+    let free = total.saturating_sub(used);
+    [total, free.saturating_sub((total / 32).clamp(128 << 20, 128 << 30)), free]
 }
 
 /// An open file or folder of a mount.
@@ -275,10 +286,21 @@ impl Mount {
         dprintln!("sharefsd: zfs: pool {:?} ({} disk(s), txg {}), dataset {dataset:?} mounted {}", pool.name, count, pool.txg, if rw.is_some() { "for reading and writing" } else { "read-only" });
         // Total, available and free bytes as OpenZFS's own statfs gives them: free less the
         // slop it never hands out (a thirty-second of the pool, 128 MiB to 128 GiB).
-        let (total, used) = pool.space(&mut disks).map_err(errno)?;
-        let free = total.saturating_sub(used);
-        let space = [total, free.saturating_sub((total / 32).clamp(128 << 20, 128 << 30)), free];
-        Ok(Mount { target: String::from(target), disks, fs, rw, written: 0, answered: 0, space, folders: BTreeMap::new(), stats: BTreeMap::new() })
+        let space = space_words(pool.space(&mut disks).map_err(errno)?);
+        Ok(Mount { target: String::from(target), disks, fs, rw, written: 0, answered: 0, space, released: false, folders: BTreeMap::new(), stats: BTreeMap::new() })
+    }
+
+    /// Commit and hand the pool back (its labels say "exported"): before the machine
+    /// restarts or turns off. Whether there was a pool to hand back.
+    pub fn release(&mut self) -> R<bool> {
+        self.released = true;
+        let Some((writer, _)) = self.rw.take() else { return Ok(false) };
+        writer.export(&mut self.disks, now().0).map_err(|e| {
+            dprintln!("sharefsd: zfs: {}: the pool could not be handed back: {e:?}", self.target);
+            errno(e)
+        })?;
+        dprintln!("sharefsd: zfs: {}: committed and handed back (exported)", self.target);
+        Ok(true)
     }
 
     pub fn writable(&self) -> bool {
@@ -292,7 +314,13 @@ impl Mount {
         writer.commit(&mut self.disks, now().0).map_err(|e| {
             dprintln!("sharefsd: zfs: {}: a commit failed: {e:?}", self.target);
             errno(e)
-        })
+        })?;
+        // What is free now (a file removed gives its space back two commits later, as
+        // in OpenZFS: the figure follows the pool's own).
+        if let Ok(space) = writer.pool.space(&mut self.disks) {
+            self.space = space_words(space);
+        }
+        Ok(())
     }
 
     /// The object a path names, with the writer's eyes.

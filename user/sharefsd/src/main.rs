@@ -1294,6 +1294,13 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
             let label = text(msg, 0)?;
             svc.mount(&label, badge).map(|(t, path)| ipc::Message::new(0).word(t).bytes(path.as_bytes()))
         }
+        share::QUIESCE if badge == 0 => {
+            let mut handed = 0;
+            for m in svc.zfs.iter_mut() {
+                handed += m.release().unwrap_or(false) as u64;
+            }
+            Ok(ipc::Message::new(0).word(handed))
+        }
         share::GRANT if badge == 0 => svc.grant(w(0), w(1) != 0, &text(msg, 2)?).map(|_| ipc::Message::new(0)),
         share::CREDENTIALS if !svc.credentials_set && badge == 0 => {
             svc.credentials = parse_credentials(&text(msg, 0)?);
@@ -1310,6 +1317,9 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
 fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) -> R<ipc::Message<'static>> {
     let w = |i: usize| msg.word(i);
     let m = &mut svc.zfs[mount];
+    if m.released {
+        return Err(EIO);
+    }
     match msg.label() {
         share::STAT => {
             let object = m.lookup(&clean(&text(msg, 1)?)?)?;
@@ -1374,6 +1384,10 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
     let w = |i: usize| msg.word(i);
     let slot = (w(0) & !zfs::HANDLE) as usize - 1;
     let (mount, object, attrs) = svc.zopens[slot].as_ref().map(|o| (o.mount, o.object, o.attrs)).ok_or(EBADF)?;
+    if svc.zfs[mount].released {
+        svc.zopens[slot] = None;
+        return Err(EIO);
+    }
     match msg.label() {
         share::CLOSE => {
             // What was written through this handle is committed when it closes.

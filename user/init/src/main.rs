@@ -105,9 +105,24 @@ const LOCKED: u64 = 13;
 const BIT_EXIT: u64 = 1 << 0;
 const BIT_TIMER: u64 = 1 << 1;
 
+/// Before the machine restarts or turns off: the share service commits what was written
+/// to ZFS pools and hands them back (`share::QUIESCE`), so that the next system to see
+/// the disks, this one or another, finds them exported.
+fn quiesce_shares() {
+    let share_ep = *SHARE.lock();
+    if share_ep != 0
+        && let Ok(r) = ipc::Message::new(prism_abi::share::QUIESCE).call(share_ep)
+        && r.label() == 0
+        && r.word(0) != 0
+    {
+        dprintln!("init: {} ZFS pool(s) handed back", r.word(0));
+    }
+}
+
 /// Turn the machine off (returns only where it cannot be), once the last lines said have
 /// had a moment to leave by the serial port.
 fn power_off() {
+    quiesce_shares();
     let until = prism_rt::sys::uptime_ms() + 300;
     while prism_rt::sys::uptime_ms() < until {
         prism_rt::sys::yield_now();
@@ -900,6 +915,7 @@ fn serve(ep: CapSlot) -> ! {
             }
             svc::REBOOT => {
                 dprintln!("init: rebooting");
+                quiesce_shares();
                 let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
                 ipc::Message::new(1).bytes(b"reboot failed")
             }
