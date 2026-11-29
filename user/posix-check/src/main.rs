@@ -13,9 +13,11 @@ use alloc::vec::Vec;
 
 use prism_posix::{__prism_call, nr};
 
+mod threads;
+
 prism_rt::entry!(main);
 
-fn call(n: i64, a: [i64; 6]) -> i64 {
+pub(crate) fn call(n: i64, a: [i64; 6]) -> i64 {
     // SAFETY: every pointer passed below is to memory of this program, sized as the call wants.
     unsafe { __prism_call(n, a[0], a[1], a[2], a[3], a[4], a[5]) }
 }
@@ -30,12 +32,12 @@ fn c(s: &str) -> Vec<u8> {
     v
 }
 
-struct Check {
+pub(crate) struct Check {
     failed: u32,
 }
 
 impl Check {
-    fn step(&mut self, what: &str, ok: bool, detail: String) {
+    pub(crate) fn step(&mut self, what: &str, ok: bool, detail: String) {
         if !ok {
             self.failed += 1;
         }
@@ -252,6 +254,15 @@ fn devices(k: &mut Check) {
 
 fn main(_arg: u64) {
     let mut k = Check { failed: 0 };
+    // `run posix-check threads [threads [rounds]]`: the thread and futex cases only.
+    let mut words = prism_abi::ProgramInfo::current().args().split_whitespace();
+    if words.next() == Some("threads") {
+        let threads = words.next().and_then(|w| w.parse().ok()).unwrap_or(4);
+        let rounds = words.next().and_then(|w| w.parse().ok()).unwrap_or(20_000);
+        threads::run(&mut k, threads, rounds);
+        say(&if k.failed == 0 { String::from("posix-check: threads OK\n") } else { format!("posix-check: threads FAILED ({} steps)\n", k.failed) });
+        prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
     say("posix-check: the console, written through the call layer\n");
     memory(&mut k);
     time(&mut k);

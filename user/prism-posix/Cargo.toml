@@ -12,7 +12,8 @@ bench = false
 
 [dependencies]
 prism-abi.workspace = true
-prism-rt.workspace = true
+# `tls`: FS is the C library's thread pointer; the runtime reads its thread block through GS.
+prism-rt = { workspace = true, features = ["tls"] }
 prism-store.workspace = true
 spin.workspace = true
 blake3 = { version = "1", default-features = false }

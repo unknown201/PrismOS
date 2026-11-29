@@ -12,6 +12,6 @@ test = false
 bench = false
 
 [dependencies]
-prism-rt.workspace = true
+prism-rt = { workspace = true, features = ["tls"] }
 prism-abi.workspace = true
 prism-posix.workspace = true
