@@ -1,17 +1,27 @@
 //! `run posix-serve`: sockets, eventfd and epoll through the native libc's bottom half (M4),
 //! then a tiny HTTP server on port 8080 in one epoll loop: the native twin of the Node and
 //! bun servers measured under linuxd (tools/test_app_compat.py posix-serve --load).
+//!
+//! `GET /idle/<n>` makes the server open `n` connections to itself and keep them, quiet:
+//! `n` more sockets registered in its epoll instance, for measuring what a wait costs
+//! beside many idle connections (QEMU's user network on Windows carries no more than 64
+//! connections from the host, so they cannot come from there).
 
 use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 
+use core::ffi::c_void;
+use core::sync::atomic::{AtomicI32, AtomicU32, AtomicU64, Ordering};
+
 use prism_posix::nr;
+use prism_posix::thread::__prism_clone;
 
 use crate::{Check, call, say};
 
 const EPOLLIN: u32 = 1;
+const EPOLLONESHOT: u32 = 1 << 30;
 const EPOLLET: u32 = 1 << 31;
 const NONBLOCK: i64 = 0x800;
 const RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 18\r\nConnection: keep-alive\r\n\r\nhello from native\n";
@@ -72,8 +82,85 @@ fn waiting(k: &mut Check) -> i64 {
     ep
 }
 
+/// What one waiting thread of `waiters` saw: events (or the error), and the data word.
+struct Waiter {
+    ep: i64,
+    got: AtomicI32,
+    data: AtomicU64,
+    done: AtomicI32,
+}
+
+unsafe extern "C" fn waiter(arg: *mut c_void) -> i32 {
+    // SAFETY: the `Waiter` leaked for this thread.
+    let w = unsafe { &*(arg as *const Waiter) };
+    let mut out = [0u8; 12];
+    let n = wait(w.ep, &mut out, 3000);
+    w.data.store(u64::from_le_bytes(out[4..12].try_into().unwrap()), Ordering::Release);
+    w.got.store(n as i32, Ordering::Release);
+    0
+}
+
+/// Three threads wait on one epoll instance, each for one event; three eventfds are then
+/// written at once. Each thread must get one event and each eventfd be reported once: the
+/// thread that polls takes one, and hands the turn to the next, which finds the rest.
+fn waiters(k: &mut Check) {
+    const THREAD: u64 = 0x100 | 0x200 | 0x400 | 0x800 | 0x1_0000 | 0x8_0000 | 0x10_0000 | 0x20_0000;
+    const STACK: i64 = 256 << 10;
+    let ep = call(nr::EPOLL_CREATE1, [0; 6]);
+    let fds: Vec<i64> = (0..3).map(|_| call(nr::EVENTFD2, [0, NONBLOCK, 0, 0, 0, 0])).collect();
+    for &fd in &fds {
+        let add = event(EPOLLIN | EPOLLONESHOT, 1000 + fd as u64);
+        call(nr::EPOLL_CTL, [ep, 1, fd, add.as_ptr() as i64, 0, 0]);
+    }
+    let threads: Vec<&'static Waiter> = (0..3)
+        .map(|_| {
+            let w: &'static Waiter = alloc::boxed::Box::leak(alloc::boxed::Box::new(Waiter { ep, got: AtomicI32::new(-1000), data: AtomicU64::new(0), done: AtomicI32::new(-1) }));
+            let stack = call(nr::MMAP, [0, STACK, 3, 0x22, -1, 0]);
+            // A thread pointer of its own (its first word its own address), as a C thread has.
+            let tcb = alloc::boxed::Box::leak(alloc::boxed::Box::new([0u64; 8]));
+            tcb[0] = tcb.as_ptr() as u64;
+            let mut ptid = 0i32;
+            // SAFETY: a fresh stack, leaked records, words of our own.
+            unsafe { __prism_clone(waiter, (stack + STACK) as *mut c_void, THREAD, w as *const Waiter as *mut c_void, &mut ptid, tcb.as_ptr() as u64, w.done.as_ptr()) };
+            w
+        })
+        .collect();
+    // All three are waiting (one polls, two wait for their turn) before anything is ready.
+    let nap = [0i64, 50_000_000];
+    call(nr::NANOSLEEP, [nap.as_ptr() as i64, 0, 0, 0, 0, 0]);
+    let early = threads.iter().filter(|w| w.got.load(Ordering::Acquire) != -1000).count();
+    let one = 1u64.to_le_bytes();
+    for &fd in &fds {
+        call(nr::WRITE, [fd, one.as_ptr() as i64, 8, 0, 0, 0]);
+    }
+    for w in &threads {
+        loop {
+            let v = w.done.load(Ordering::Acquire);
+            if v == 0 {
+                break;
+            }
+            call(nr::FUTEX, [w.done.as_ptr() as i64, 128, v as i64, 0, 0, 0]);
+        }
+    }
+    let got: Vec<i32> = threads.iter().map(|w| w.got.load(Ordering::Acquire)).collect();
+    let mut data: Vec<u64> = threads.iter().map(|w| w.data.load(Ordering::Acquire)).collect();
+    data.sort();
+    let mut want: Vec<u64> = fds.iter().map(|&fd| 1000 + fd as u64).collect();
+    want.sort();
+    k.step("three threads wait on one epoll instance: one event each, each eventfd once", early == 0 && got == [1, 1, 1] && data == want, format!("{got:?} {data:?}, {early} returned early"));
+    let mut out = [0u8; 12];
+    let left = wait(ep, &mut out, 0);
+    k.step("one-shot items are not reported again", left == 0, format!("{left}"));
+    for &fd in &fds {
+        call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    }
+    call(nr::CLOSE, [ep, 0, 0, 0, 0, 0]);
+    let _ = AtomicU32::new(0);
+}
+
 pub fn run(k: &mut Check) -> ! {
     let ep = waiting(k);
+    waiters(k);
     let listener = call(nr::SOCKET, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
     // sockaddr_in: AF_INET, port 8080, any address.
     let mut sa = [0u8; 16];
@@ -100,8 +187,32 @@ pub fn run(k: &mut Check) -> ! {
     let mut events = [0u8; 12 * 64];
     let mut buf = [0u8; 2048];
     let (mut requests, mut reported) = (0u64, 0u64);
+    // `GET /idle/<n>`: connections to ourselves still to open, and the ones open (our end
+    // of each; the server's end is accepted and registered like any other).
+    let (mut to_open, mut idle): (usize, Vec<i64>) = (0, Vec::new());
+    let mut home = [0u8; 16];
+    home[0] = 2;
+    home[2..4].copy_from_slice(&8080u16.to_be_bytes());
+    home[4..8].copy_from_slice(&[127, 0, 0, 1]);
     loop {
-        let n = wait(ep, &mut events, -1);
+        // A few at a time, so the listener's backlog always has room.
+        let mut opened = 0;
+        while to_open > 0 && opened < 16 {
+            let c = call(nr::SOCKET, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
+            let r = call(nr::CONNECT, [c, home.as_ptr() as i64, 16, 0, 0, 0]);
+            if c < 0 || (r != 0 && r != -115) {
+                say(&format!("posix-check: idle connection {} failed: socket {c}, connect {r}\n", idle.len() + 1));
+                to_open = 0;
+                break;
+            }
+            idle.push(c);
+            to_open -= 1;
+            opened += 1;
+            if to_open == 0 {
+                say(&format!("posix-check: {} idle connections open\n", idle.len()));
+            }
+        }
+        let n = wait(ep, &mut events, if to_open > 0 { 20 } else { -1 });
         for i in 0..n.max(0) as usize {
             let fd = u64::from_le_bytes(events[i * 12 + 4..i * 12 + 12].try_into().unwrap()) as i64;
             if fd == listener {
@@ -129,6 +240,9 @@ pub fn run(k: &mut Check) -> ! {
             have.extend_from_slice(&buf[..got as usize]);
             // One response for each complete request head (the tests send no bodies).
             while let Some(end) = have.windows(4).position(|w| w == b"\r\n\r\n") {
+                if let Some(count) = have.strip_prefix(b"GET /idle/") {
+                    to_open += core::str::from_utf8(&count[..count.iter().position(|b| !b.is_ascii_digit()).unwrap_or(0)]).ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+                }
                 have.drain(..end + 4);
                 call(nr::WRITE, [fd, RESPONSE.as_ptr() as i64, RESPONSE.len() as i64, 0, 0, 0]);
                 requests += 1;

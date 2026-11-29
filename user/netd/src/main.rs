@@ -72,6 +72,10 @@ struct Datagram {
 struct TcpConn {
     handle: SocketHandle,
     subscriber: Option<(CapSlot, u64)>,
+    /// The watch set it is in (`net::TCP_WATCH`), and whether that set's list of changed
+    /// handles holds it already.
+    set: Option<u16>,
+    listed: bool,
     /// Last state reported, to signal only on change.
     last: (bool, bool, bool), // (can_recv, can_send, open)
     /// Listener this socket was created for (one of its backlog), until accepted.
@@ -123,9 +127,31 @@ struct Watch {
 /// RTSP connections stalled longer than this are reported as it happens.
 const WATCH_REPORT_MS: u64 = 3_000;
 
+/// A watch set (`net::TCP_WATCH`): the handles of one network whose readiness changed
+/// since their owner last took them. Each handle is listed once (`TcpConn::listed`), so
+/// the list is never longer than the network's table.
+struct WatchSet {
+    ntf: CapSlot,
+    bits: u64,
+    changed: VecDeque<u32>,
+}
+
+/// Connection `idx`'s readiness changed: its watch set lists it, and with `signal` wakes
+/// its owner.
+fn mark(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], signal: bool) {
+    let Some(set) = c.set.and_then(|s| sets.get_mut(s as usize)).and_then(|s| s.as_mut()) else { return };
+    if !c.listed {
+        c.listed = true;
+        set.changed.push_back(idx as u32);
+    }
+    if signal {
+        let _ = ipc::signal(set.ntf, set.bits);
+    }
+}
+
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
+        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
     }
 }
 
@@ -329,6 +355,8 @@ struct Net {
     tcp: Vec<Option<TcpConn>>,
     /// Its UDP sockets; a handle is an index here (a space apart from `tcp`).
     udp: Vec<Option<UdpConn>>,
+    /// Its watch sets (`net::TCP_WATCH`); a set's id is an index here.
+    sets: Vec<Option<WatchSet>>,
     /// The DNS servers its DHCP lease named (the first is told to callers of INFO).
     dns_servers: Vec<Ipv4Address>,
     /// Name lookups (ACME, the CA's and the DNS provider's APIs): a DNS socket once DHCP
@@ -347,7 +375,7 @@ impl Net {
         iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8))); });
         let mut sockets = SocketSet::new(Vec::new());
         let dhcp = dhcp.then(|| sockets.add(dhcpv4::Socket::new()));
-        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), udp: Vec::new(), dns_servers: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
+        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), udp: Vec::new(), sets: Vec::new(), dns_servers: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
     }
 
     /// The DNS servers of this network (from its DHCP lease).
@@ -810,7 +838,7 @@ fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
     // TCP connections: notify owners on readiness changes, free fully closed sockets.
     for net in core::iter::once(&mut *node).chain(vifs.iter_mut().map(|v| &mut v.net)) {
         for i in 0..net.tcp.len() {
-            continue_tcp(i, &mut net.tcp, &mut net.sockets);
+            continue_tcp(i, &mut net.tcp, &mut net.sockets, &mut net.sets);
         }
         continue_udp(&mut net.udp, &mut net.sockets);
     }
@@ -915,7 +943,7 @@ fn route_internal(vifs: &mut [Vif], node: &mut Net, tunnel: Option<SocketHandle>
 const TRACE_PORTS: [u16; 2] = [5000, 5001];
 
 /// Readiness notifications and cleanup for one TCP entry.
-fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>) {
+fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'static>, sets: &mut [Option<WatchSet>]) {
     let Some(c) = &tcp[i] else { return };
     // A backlog socket whose connection was reset before the program accepted it is
     // Closed (one the peer finished is CloseWait and still accepted): it listens again.
@@ -974,6 +1002,7 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         if let Some((ntf, bits)) = c.subscriber {
             let _ = ipc::signal(ntf, bits);
         }
+        mark(c, i, sets, true);
     }
     // A traced listener's backlog socket: remember when it became acceptable.
     if let Some(l) = c.listener_of
@@ -997,6 +1026,7 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
         if let Some((ntf, bits)) = lc.subscriber {
             let _ = ipc::signal(ntf, bits);
         }
+        mark(lc, l, sets, true);
     }
     let c = tcp[i].as_ref().unwrap();
     if c.closing && !sockets.get::<tcp::Socket>(c.handle).is_open() {
@@ -1235,12 +1265,17 @@ fn with_conn<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) ->
 fn with_conn_mut<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) -> R) -> Option<R> {
     let mut st = STACK.lock();
     let Stack { node, vifs, .. } = &mut *st;
-    let Net { tcp, sockets, .. } = net_of(node, vifs, net)?;
+    let Net { tcp, sockets, sets, .. } = net_of(node, vifs, net)?;
     let c = tcp.get_mut(h)?.as_mut()?;
     let s = sockets.get_mut::<tcp::Socket>(c.handle);
     let r = f(s);
     if c.listening_port.is_none() {
-        c.last = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+        let now = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+        if now != c.last {
+            c.last = now;
+            // Its own doing: its watch set learns it with the next take, nobody is woken.
+            mark(c, h, sets, false);
+        }
     }
     Some(r)
 }
@@ -1249,12 +1284,16 @@ fn with_conn_mut<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>
 fn with_conn_recv<R>(net: u64, h: usize, f: impl FnOnce(&mut tcp::Socket<'static>) -> (R, usize)) -> Option<R> {
     let mut st = STACK.lock();
     let Stack { node, vifs, .. } = &mut *st;
-    let Net { tcp, sockets, .. } = net_of(node, vifs, net)?;
+    let Net { tcp, sockets, sets, .. } = net_of(node, vifs, net)?;
     let c = tcp.get_mut(h)?.as_mut()?;
     let s = sockets.get_mut::<tcp::Socket>(c.handle);
     let (r, n) = f(s);
     if c.listening_port.is_none() {
-        c.last = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+        let now = (s.can_recv() || peer_finished(s), s.can_send(), s.is_open());
+        if now != c.last {
+            c.last = now;
+            mark(c, h, sets, false);
+        }
     }
     if n > 0 {
         watch_read(c, n);
@@ -1572,6 +1611,9 @@ fn vif_down(st: &mut Stack, id: u64) {
         return;
     }
     let v = st.vifs.remove(i);
+    for s in v.net.sets.iter().flatten() {
+        let _ = cap::delete(s.ntf);
+    }
     for c in v.net.tcp.iter().flatten() {
         if let Some((ntf, _)) = c.subscriber {
             let _ = cap::delete(ntf);
@@ -2061,6 +2103,7 @@ fn serve(ep: CapSlot) -> ! {
                             c.closing = true;
                             c.closed_ms = sys::uptime_ms().max(1);
                             c.subscriber = None;
+                            (c.set, c.listed) = (None, false);
                             tcp[h] = Some(c);
                         } else {
                             // The reset goes out with the next poll: removed now, it never
@@ -2070,6 +2113,7 @@ fn serve(ep: CapSlot) -> ! {
                             let mut c = c;
                             c.closing = true;
                             c.subscriber = None;
+                            (c.set, c.listed) = (None, false);
                             tcp[h] = Some(c);
                         }
                     }
@@ -2148,7 +2192,7 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, .. } = &mut *st;
-                    let Net { tcp, sockets, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
+                    let Net { tcp, sockets, sets, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
                     let port = tcp.get(lidx).and_then(|c| c.as_ref()).and_then(|l| l.listening_port).ok_or(1u64)?;
                     let ready = tcp
                         .iter()
@@ -2182,6 +2226,8 @@ fn serve(ep: CapSlot) -> ! {
                     }
                     if let Some(Some(l)) = tcp.get_mut(lidx) {
                         l.last.0 = false;
+                        // What its watch set remembers of the listener is asked again.
+                        mark(l, lidx, sets, false);
                     }
                     Ok((ready as u64, rip as u64, rport as u64))
                 })();
@@ -2303,6 +2349,7 @@ fn serve(ep: CapSlot) -> ! {
                                 if let Some((old, _)) = c.subscriber.replace((cap, bits)) {
                                     let _ = cap::delete(old);
                                 }
+                                (c.set, c.listed) = (None, false);
                                 ipc::Message::new(0)
                             }
                             None => {
@@ -2310,6 +2357,92 @@ fn serve(ep: CapSlot) -> ! {
                                 ipc::Message::new(1)
                             }
                         }
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
+            net::TCP_WATCH => match msg.caps().first() {
+                Some(&cap) => {
+                    let bits = msg.word(0);
+                    let mut st = STACK.lock();
+                    let Stack { node, vifs, .. } = &mut *st;
+                    let slot = net_of(node, vifs, my_net).and_then(|n| {
+                        let free = n.sets.iter().position(|s| s.is_none()).or_else(|| {
+                            (n.sets.len() < net::WATCH_SETS).then(|| {
+                                n.sets.push(None);
+                                n.sets.len() - 1
+                            })
+                        })?;
+                        n.sets[free] = Some(WatchSet { ntf: cap, bits, changed: VecDeque::new() });
+                        Some(free)
+                    });
+                    match slot {
+                        Some(id) => ipc::Message::new(0).word(id as u64),
+                        None => {
+                            let _ = cap::delete(cap);
+                            ipc::Message::new(net::E_LIMIT)
+                        }
+                    }
+                }
+                None => ipc::Message::new(1),
+            },
+            net::TCP_WATCH_ADD | net::TCP_WATCH_REMOVE => {
+                let (id, h) = (msg.word(0) as usize, msg.word(1) as usize);
+                let add = msg.label() == net::TCP_WATCH_ADD;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                let done = net_of(node, vifs, my_net).and_then(|Net { tcp, sets, .. }| {
+                    sets.get(id)?.as_ref()?;
+                    let c = tcp.get_mut(h)?.as_mut().filter(|c| !c.closing)?;
+                    if add {
+                        if let Some((old, _)) = c.subscriber.take() {
+                            let _ = cap::delete(old);
+                        }
+                        (c.set, c.listed) = (Some(id as u16), false);
+                        // Listed at once: its owner learns what it is now, asleep or not.
+                        mark(c, h, sets, true);
+                    } else if c.set == Some(id as u16) {
+                        (c.set, c.listed) = (None, false);
+                    }
+                    Some(())
+                });
+                ipc::Message::new(if done.is_some() { 0 } else { 1 })
+            }
+            net::TCP_WATCH_TAKE => {
+                let id = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net) {
+                    Some(Net { tcp, sockets, sets, .. }) if sets.get(id).is_some_and(|s| s.is_some()) => {
+                        let set = sets[id].as_mut().unwrap();
+                        let mut pairs = [(0u64, 0u64); net::WATCH_PAIRS];
+                        let mut n = 0;
+                        while n < net::WATCH_PAIRS
+                            && let Some(h) = set.changed.pop_front()
+                        {
+                            let h = h as usize;
+                            // One that left the set or was closed since is not told.
+                            let Some(c) = tcp.get_mut(h).and_then(|c| c.as_mut()).filter(|c| c.set == Some(id as u16)) else { continue };
+                            c.listed = false;
+                            pairs[n] = (h as u64, readiness(sockets, tcp, h));
+                            n += 1;
+                        }
+                        pairs[..n].iter().fold(ipc::Message::new(0).word(set.changed.len() as u64), |m, (h, bits)| m.word(*h).word(*bits))
+                    }
+                    _ => ipc::Message::new(1),
+                }
+            }
+            net::TCP_WATCH_CLOSE => {
+                let id = msg.word(0) as usize;
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, my_net).and_then(|n| n.sets.get_mut(id).and_then(|s| s.take()).map(|s| (s, &mut n.tcp))) {
+                    Some((set, tcp)) => {
+                        let _ = cap::delete(set.ntf);
+                        for c in tcp.iter_mut().flatten().filter(|c| c.set == Some(id as u16)) {
+                            (c.set, c.listed) = (None, false);
+                        }
+                        ipc::Message::new(0)
                     }
                     None => ipc::Message::new(1),
                 }
