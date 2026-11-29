@@ -46,11 +46,10 @@ pub struct Prepared<'a> {
 impl<'a> Prepared<'a> {
     pub fn new(bytes: &'a [u8], interpreter: Option<&'a [u8]>) -> Result<Self, String> {
         let image = Image::parse(bytes).map_err(|e| alloc::format!("not a loadable ELF: {e:?}"))?;
-        if image.pie && image.interpreter.is_none() {
-            return Err(String::from(
-                "static-pie binaries are not supported yet; link with -static -no-pie",
-            ));
-        }
+        // A static-pie image (ET_DYN with no interpreter: Rust's and Go's static musl
+        // builds, `-static-pie`) is placed at the PIE base like any other and entered at
+        // its own entry with AT_BASE 0: its start code finds where it was loaded from
+        // _DYNAMIC and applies its own relocations, as the ELF interpreter does for itself.
         let bias = if image.pie { PIE_BIAS } else { 0 };
         image
             .end
