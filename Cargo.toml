@@ -13,6 +13,7 @@ members = [
     "crates/prism-esp",
     "crates/prism-lockfree",
     "crates/prism-smb",
+    "crates/prism-zfs",
     "crates/prism-rec",
     "crates/prism-netcfg",
     "crates/prism-install",
@@ -57,6 +58,7 @@ prism-web = { path = "crates/prism-web" }
 prism-abi = { path = "crates/prism-abi" }
 prism-tar = { path = "crates/prism-tar" }
 prism-smb = { path = "crates/prism-smb" }
+prism-zfs = { path = "crates/prism-zfs" }
 prism-rec = { path = "crates/prism-rec" }
 prism-netcfg = { path = "crates/prism-netcfg" }
 prism-install = { path = "crates/prism-install" }

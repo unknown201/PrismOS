@@ -458,12 +458,16 @@ fn main(_arg: u64) {
     };
     let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
     *SHARE.lock() = share_ep;
+    // The share service reads disks that are not PrismOS's (a ZFS pool's, mounted
+    // read-only as shares); the block service has no request that writes one.
+    let blk_foreign = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(&[blk::PART_FOREIGN])).expect("foreign blk cap");
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         // N14: it connects to SMB servers and nothing else: the node's address for
         // connecting out (netd's BADGE_OUTBOUND), not the substrate network.
         Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(blk_foreign, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
     // otherwise every Linux program has a linuxd instance of its own, started by procd
