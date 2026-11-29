@@ -19,10 +19,11 @@ extern crate alloc;
 mod fs;
 mod mm;
 mod random;
+pub mod thread;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use prism_rt::{dprintln, ipc, sys};
+use prism_rt::{dprintln, sys};
 use spin::Mutex;
 
 pub use fs::Files;
@@ -33,6 +34,7 @@ pub const EPERM: i64 = 1;
 pub const ENOENT: i64 = 2;
 pub const EIO: i64 = 5;
 pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
 pub const ENOMEM: i64 = 12;
 pub const EACCES: i64 = 13;
 pub const EFAULT: i64 = 14;
@@ -47,6 +49,7 @@ pub const ESPIPE: i64 = 29;
 pub const ERANGE: i64 = 34;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
+pub const ETIMEDOUT: i64 = 110;
 
 pub type R = Result<i64, i64>;
 
@@ -93,6 +96,7 @@ pub mod nr {
     pub const GETEUID: i64 = 107;
     pub const GETEGID: i64 = 108;
     pub const GETTID: i64 = 186;
+    pub const FUTEX: i64 = 202;
     pub const TIME: i64 = 201;
     pub const GETDENTS64: i64 = 217;
     pub const SET_TID_ADDRESS: i64 = 218;
@@ -116,10 +120,9 @@ pub mod nr {
 pub(crate) struct State {
     pub files: fs::Files,
     pub mm: mm::Map,
-    /// A notification of the program's own, to sleep on (made at the first sleep).
-    sleep: Option<prism_abi::CapSlot>,
-    /// The signal mask musl keeps for the thread: stored and given back. No signal is ever
-    /// delivered to a native program, so the mask has nothing else to do.
+    /// The signal mask musl keeps: stored and given back. No signal is ever delivered to a
+    /// native program, so the mask has nothing else to do (one for the process until
+    /// something reads it per thread).
     sigmask: u64,
 }
 
@@ -127,7 +130,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock();
-    let st = guard.get_or_insert_with(|| State { files: fs::Files::new(), mm: mm::Map::new(), sleep: None, sigmask: 0 });
+    let st = guard.get_or_insert_with(|| State { files: fs::Files::new(), mm: mm::Map::new(), sigmask: 0 });
     f(st)
 }
 
@@ -212,7 +215,7 @@ fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
     Ok(0)
 }
 
-/// Sleep for a `struct timespec`'s time: a kernel timer on a notification of our own.
+/// Sleep for a `struct timespec`'s time.
 fn sleep(ts: i64) -> R {
     // SAFETY: the C library's `struct timespec`.
     let t = unsafe { bytes(ts, 16)? };
@@ -220,29 +223,8 @@ fn sleep(ts: i64) -> R {
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(EINVAL);
     }
-    let until = sys::uptime_us() + sec as u64 * 1_000_000 + (nsec as u64).div_ceil(1000);
-    let ntf = with(|st| match st.sleep {
-        Some(n) => Ok::<_, i64>(n),
-        None => {
-            let n = ipc::notification_create().map_err(|_| ENOMEM)?;
-            st.sleep = Some(n);
-            Ok(n)
-        }
-    })?;
-    // The kernel's timers count milliseconds; the last part of one is yielded away.
-    loop {
-        let now = sys::uptime_us();
-        if now >= until {
-            return Ok(0);
-        }
-        let ms = (until - now) / 1000;
-        if ms == 0 {
-            sys::yield_now();
-            continue;
-        }
-        ipc::timer_set(ntf, ms, 1).map_err(|_| EINVAL)?;
-        let _ = ipc::wait(ntf);
-    }
+    thread::sleep_us(sec as u64 * 1_000_000 + (nsec as u64).div_ceil(1000));
+    Ok(0)
 }
 
 // --- random bytes ---------------------------------------------------------------------------------
@@ -313,12 +295,17 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             }
             Ok(s)
         }),
-        // One process, one thread until M2: the ids a C program sees of itself.
-        nr::GETPID | nr::GETTID | nr::SET_TID_ADDRESS => Ok(1),
+        nr::GETPID => Ok(1),
+        nr::GETTID => Ok(thread::tid()),
+        nr::SET_TID_ADDRESS => thread::set_clear_address(a),
+        nr::FUTEX => thread::futex(a, b, c, d, e, f),
         // The program is its principal; a C program asking for a user id gets the one
         // unprivileged answer there is. (Who it is to the system is its badge, not this.)
         nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(1000),
         nr::GETRANDOM => getrandom(a, b),
+        // `exit` ends the calling thread (the first thread's is the program's end too:
+        // the C library calls `exit_group` for that); `exit_group` ends the program.
+        nr::EXIT if thread::tid() != 1 => thread::exit_thread(),
         nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
         _ => unknown(n),
     };
@@ -338,6 +325,8 @@ pub fn exit(status: i32) -> ! {
     if status != 0 {
         dprintln!("prism-posix: exit status {status}");
     }
+    // With other threads still alive the process must be ended as a whole.
+    let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
     sys::thread_exit()
 }
 
