@@ -33,6 +33,19 @@ static HANDLED: AtomicU64 = AtomicU64::new(0);
 static STOP: AtomicBool = AtomicBool::new(false);
 static PID: AtomicU64 = AtomicU64::new(0);
 static VICTIM: AtomicU64 = AtomicU64::new(0);
+/// The CPU has AVX and the system saves its state (CPUID: AVX and OSXSAVE; XCR0: SSE and AVX).
+static AVX: AtomicBool = AtomicBool::new(false);
+
+fn avx_enabled() -> bool {
+    let c = core::arch::x86_64::__cpuid(1).ecx;
+    if c & (1 << 27) == 0 || c & (1 << 28) == 0 {
+        return false;
+    }
+    let lo: u32;
+    // SAFETY: OSXSAVE is set, so XGETBV is defined.
+    unsafe { asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") _, options(nomem, nostack)) };
+    lo & 6 == 6
+}
 
 unsafe fn sys6(n: u64, a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> i64 {
     let r: i64;
@@ -95,6 +108,10 @@ fn exit(code: u64) -> ! {
 /// register different from anything the spinning code holds.
 extern "C" fn handler(_sig: u64, _info: u64, _context: u64) {
     HANDLED.fetch_add(1, Ordering::Relaxed);
+    if AVX.load(Ordering::Relaxed) {
+        // SAFETY: AVX is there and enabled (checked in `main`); every YMM register is zeroed.
+        unsafe { asm!("vzeroall", options(nostack, nomem)) };
+    }
     // SAFETY: registers only; all of them declared.
     unsafe {
         asm!(
@@ -139,6 +156,12 @@ extern "C" fn sender() {
     let (pid, victim) = (PID.load(Ordering::Relaxed), VICTIM.load(Ordering::Relaxed));
     let pause: [u64; 2] = [0, 200_000];
     while !STOP.load(Ordering::Relaxed) {
+        if AVX.load(Ordering::Relaxed) {
+            // This thread's own YMM values, different from the spinning thread's: a
+            // context switch on one CPU must keep each thread's.
+            // SAFETY: AVX is there and enabled.
+            unsafe { asm!("vpcmpeqd ymm0, ymm0, ymm0", "vmovdqa ymm1, ymm0", "vmovdqa ymm9, ymm0", "vmovdqa ymm15, ymm0", out("ymm0") _, out("ymm1") _, out("ymm9") _, out("ymm15") _, options(nostack, nomem)) };
+        }
         call(SYS_TGKILL, pid, victim, SIGURG);
         call(SYS_NANOSLEEP, pause.as_ptr() as u64, 0, 0);
     }
@@ -236,6 +259,59 @@ fn spin_sse() -> u64 {
     bad
 }
 
+/// One spin of the AVX case: a different value in the upper half of each of ymm0..ymm15
+/// (the half that fxsave does not keep), a loop, then how many no longer hold theirs.
+fn spin_avx() -> u64 {
+    let bad: u64;
+    // SAFETY: registers only; only called when AVX is there and enabled.
+    unsafe {
+        asm!(
+            "mov rax, 0x0707070707070707",
+            "add rax, 3", "vmovq xmm0, rax", "vinsertf128 ymm0, ymm0, xmm0, 1",
+            "add rax, 5", "vmovq xmm1, rax", "vinsertf128 ymm1, ymm1, xmm1, 1",
+            "add rax, 7", "vmovq xmm2, rax", "vinsertf128 ymm2, ymm2, xmm2, 1",
+            "add rax, 9", "vmovq xmm3, rax", "vinsertf128 ymm3, ymm3, xmm3, 1",
+            "add rax, 11", "vmovq xmm4, rax", "vinsertf128 ymm4, ymm4, xmm4, 1",
+            "add rax, 13", "vmovq xmm5, rax", "vinsertf128 ymm5, ymm5, xmm5, 1",
+            "add rax, 15", "vmovq xmm6, rax", "vinsertf128 ymm6, ymm6, xmm6, 1",
+            "add rax, 17", "vmovq xmm7, rax", "vinsertf128 ymm7, ymm7, xmm7, 1",
+            "add rax, 19", "vmovq xmm8, rax", "vinsertf128 ymm8, ymm8, xmm8, 1",
+            "add rax, 21", "vmovq xmm9, rax", "vinsertf128 ymm9, ymm9, xmm9, 1",
+            "add rax, 23", "vmovq xmm10, rax", "vinsertf128 ymm10, ymm10, xmm10, 1",
+            "add rax, 25", "vmovq xmm11, rax", "vinsertf128 ymm11, ymm11, xmm11, 1",
+            "add rax, 27", "vmovq xmm12, rax", "vinsertf128 ymm12, ymm12, xmm12, 1",
+            "add rax, 29", "vmovq xmm13, rax", "vinsertf128 ymm13, ymm13, xmm13, 1",
+            "add rax, 31", "vmovq xmm14, rax", "vinsertf128 ymm14, ymm14, xmm14, 1",
+            "add rax, 33", "vmovq xmm15, rax", "vinsertf128 ymm15, ymm15, xmm15, 1",
+            "mov rcx, 700000",
+            "2:", "sub rcx, 1", "jnz 2b",
+            "xor edx, edx",
+            "mov rax, 0x0707070707070707",
+            "add rax, 3", "vextractf128 xmm0, ymm0, 1", "vmovq rcx, xmm0", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 5", "vextractf128 xmm1, ymm1, 1", "vmovq rcx, xmm1", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 7", "vextractf128 xmm2, ymm2, 1", "vmovq rcx, xmm2", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 9", "vextractf128 xmm3, ymm3, 1", "vmovq rcx, xmm3", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 11", "vextractf128 xmm4, ymm4, 1", "vmovq rcx, xmm4", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 13", "vextractf128 xmm5, ymm5, 1", "vmovq rcx, xmm5", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 15", "vextractf128 xmm6, ymm6, 1", "vmovq rcx, xmm6", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 17", "vextractf128 xmm7, ymm7, 1", "vmovq rcx, xmm7", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 19", "vextractf128 xmm8, ymm8, 1", "vmovq rcx, xmm8", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 21", "vextractf128 xmm9, ymm9, 1", "vmovq rcx, xmm9", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 23", "vextractf128 xmm10, ymm10, 1", "vmovq rcx, xmm10", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 25", "vextractf128 xmm11, ymm11, 1", "vmovq rcx, xmm11", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 27", "vextractf128 xmm12, ymm12, 1", "vmovq rcx, xmm12", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 29", "vextractf128 xmm13, ymm13, 1", "vmovq rcx, xmm13", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 31", "vextractf128 xmm14, ymm14, 1", "vmovq rcx, xmm14", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "add rax, 33", "vextractf128 xmm15, ymm15, 1", "vmovq rcx, xmm15", "cmp rcx, rax", "setne cl", "movzx ecx, cl", "add rdx, rcx",
+            "vzeroupper",
+            out("rax") _, out("rcx") _, out("rdx") bad,
+            out("ymm0") _, out("ymm1") _, out("ymm2") _, out("ymm3") _, out("ymm4") _, out("ymm5") _, out("ymm6") _, out("ymm7") _, out("ymm8") _, out("ymm9") _, out("ymm10") _, out("ymm11") _, out("ymm12") _, out("ymm13") _, out("ymm14") _, out("ymm15") _,
+            options(nostack, nomem),
+        );
+    }
+    bad
+}
+
 /// The entry: the kernel starts us with rsp 16-byte aligned, a call expects it 8 off.
 #[unsafe(naked)]
 #[unsafe(no_mangle)]
@@ -247,12 +323,16 @@ pub extern "C" fn _start() -> ! {
 /// signals handled meanwhile).
 fn case(name: &[u8], spins: u64, mut one: impl FnMut() -> bool) -> bool {
     let before = HANDLED.load(Ordering::Relaxed);
-    let mut wrong = 0;
-    for _ in 0..spins {
+    let (mut wrong, mut rounds) = (0, 0);
+    // At least `spins` rounds, and on until 30 signals have landed in them (on a busy
+    // machine the sender runs seldom), within reason.
+    while rounds < spins || (HANDLED.load(Ordering::Relaxed) - before < 30 && rounds < spins * 20) {
         if !one() {
             wrong += 1;
         }
+        rounds += 1;
     }
+    let spins = rounds;
     let handled = HANDLED.load(Ordering::Relaxed) - before;
     // Too few signals landed for the rounds to mean anything: not a pass.
     let ok = wrong == 0 && handled >= 20;
@@ -262,6 +342,7 @@ fn case(name: &[u8], spins: u64, mut one: impl FnMut() -> bool) -> bool {
 }
 
 extern "C" fn main() -> ! {
+    AVX.store(avx_enabled(), Ordering::Relaxed);
     PID.store(call(SYS_GETPID, 0, 0, 0) as u64, Ordering::Relaxed);
     VICTIM.store(call(SYS_GETTID, 0, 0, 0) as u64, Ordering::Relaxed);
     // struct sigaction: handler, flags, restorer, mask.
@@ -290,6 +371,11 @@ extern "C" fn main() -> ! {
     ok &= case(b"status flags across a handler", 3000, || spin_flags() == 0x881);
     ok &= case(b"general registers across a handler", 3000, || spin_registers() == 0);
     ok &= case(b"SSE registers across a handler", 3000, || spin_sse() == 0);
+    if AVX.load(Ordering::Relaxed) {
+        ok &= case(b"AVX registers (upper halves) across a handler and another thread", 3000, || spin_avx() == 0);
+    } else {
+        print(b"signal-async: no AVX state on this machine: the AVX case is skipped\n");
+    }
     STOP.store(true, Ordering::Relaxed);
     print(if ok { b"signal-async: OK\n" } else { b"signal-async: FAILED\n" });
     exit(if ok { 0 } else { 1 })
