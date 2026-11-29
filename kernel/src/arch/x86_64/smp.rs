@@ -161,25 +161,51 @@ pub fn init_bsp() {
     crate::kprintln!("cpu: SMEP {}, UMIP {}", if smep { "on" } else { "not offered" }, if umip { "on" } else { "not offered" });
     BSP_CR4.store(Cr4::read_raw(), Ordering::Relaxed);
     let (cr4, before) = limit_xsave();
-    crate::kprintln!("cpu: CR4 {cr4:#x} (OSXSAVE {}), XCR0 {before:#x} -> {:#x}", cr4 >> 18 & 1, if cr4 & 1 << 18 != 0 { 3 } else { 0 });
+    crate::kprintln!("cpu: CR4 {cr4:#x} (OSXSAVE {}), XCR0 {before:#x} -> {:#x}", cr4 >> 18 & 1, xsave_mask());
 }
 
-/// Threads' FPU state is saved with fxsave (x87 and SSE): the firmware may leave XSAVE on
-/// with AVX state enabled (OVMF under KVM with the host's CPU model does), and Linux
-/// programs then use AVX (glibc's memcpy and strlen, numpy, ffmpeg) whose upper halves
-/// another thread overwrites on any switch. With XCR0 at x87+SSE they see no AVX.
-/// Returns (CR4, XCR0 as found).
+/// The state components threads' FPU state is saved with (`xsave64`): x87 and SSE, and
+/// AVX where the CPU has it. 0: no XSAVE on this CPU, `fxsave64` is used.
+static XSAVE_MASK: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+pub fn xsave_mask() -> u64 {
+    XSAVE_MASK.load(Ordering::Relaxed)
+}
+
+/// What the CPUs save of a thread's FPU state, set on every CPU alike. With XSAVE: x87, SSE
+/// and AVX (the YMM upper halves), whatever the firmware left enabled; wider state
+/// (AVX-512, AMX) stays off, so programs do not see it and nothing of it needs saving.
+/// Linux programs use AVX wherever CPUID offers it (glibc's memcpy, numpy, ffmpeg, bun);
+/// it was hidden while threads were saved with fxsave, which keeps only x87 and SSE.
+/// Without XSAVE on the CPU: fxsave, as before. Returns (CR4, XCR0 as found).
 pub fn limit_xsave() -> (u64, u64) {
-    let cr4 = Cr4::read_raw();
-    if cr4 & 1 << 18 == 0 {
+    let mut cr4 = Cr4::read_raw();
+    if core::arch::x86_64::__cpuid(1).ecx & 1 << 26 == 0 {
         return (cr4, 0);
     }
-    let (lo, hi): (u32, u32);
-    // SAFETY: CR4.OSXSAVE is set, so XGETBV/XSETBV are defined; x87|SSE is always valid.
-    unsafe {
-        core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nomem, nostack));
-        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") 3u32, in("edx") 0u32, options(nomem, nostack));
+    let had = cr4 & 1 << 18 != 0;
+    if !had {
+        cr4 |= 1 << 18;
+        // SAFETY: the CPU has XSAVE (CPUID above): OSXSAVE may be set.
+        unsafe { Cr4::write_raw(cr4) };
     }
+    let (mut lo, mut hi) = (0u32, 0u32);
+    let offered = core::arch::x86_64::__cpuid_count(0xD, 0).eax as u64;
+    let mut want = 3 | (offered & 4);
+    // SAFETY: CR4.OSXSAVE is set, so XGETBV/XSETBV are defined; x87|SSE is always valid
+    // and AVX is set only when CPUID leaf 0xD offers it.
+    unsafe {
+        if had {
+            core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") hi, options(nomem, nostack));
+        }
+        core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") want as u32, in("edx") 0u32, options(nomem, nostack));
+        // The image must fit a thread's area (832 bytes with AVX).
+        if core::arch::x86_64::__cpuid_count(0xD, 0).ebx as usize > crate::obj::FPU_AREA {
+            want = 3;
+            core::arch::asm!("xsetbv", in("ecx") 0u32, in("eax") 3u32, in("edx") 0u32, options(nomem, nostack));
+        }
+    }
+    XSAVE_MASK.store(want, Ordering::Relaxed);
     (cr4, (hi as u64) << 32 | lo as u64)
 }
 

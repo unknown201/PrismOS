@@ -692,9 +692,15 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
     if let Some(c) = &cur
         && c.process.is_some()
     {
-        // SAFETY: the area is this thread's own, 16-byte aligned, and nothing else touches
-        // it while we run with interrupts disabled.
-        unsafe { core::arch::asm!("fxsave64 [{0}]", in(reg) c.fpu.as_ptr(), options(nostack, preserves_flags)) };
+        // SAFETY: the area is this thread's own, 64-byte aligned and large enough for the
+        // enabled state (`limit_xsave`), and nothing else touches it while we run with
+        // interrupts disabled.
+        unsafe {
+            match crate::arch::x86_64::smp::xsave_mask() {
+                0 => core::arch::asm!("fxsave64 [{0}]", in(reg) c.fpu.as_ptr(), options(nostack, preserves_flags)),
+                mask => core::arch::asm!("xsave64 [{0}]", in(reg) c.fpu.as_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32, options(nostack, preserves_flags)),
+            }
+        }
     }
     switch_to(&mut sched, next)
 }
@@ -725,8 +731,13 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
         FsBase::write(VirtAddr::try_new(fs).unwrap_or(VirtAddr::zero()));
         // In the kernel the user's GS base waits in this register for the `swapgs` back.
         x86_64::registers::model_specific::KernelGsBase::write(VirtAddr::new(if next.is_foreign() { 0 } else { next.ipc_vaddr }));
-        // SAFETY: a valid fxsave64 image (initial or saved by `finish`), 16-byte aligned.
-        unsafe { core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)) };
+        // SAFETY: a valid image (initial or saved by `finish` with the same mask), 64-byte aligned.
+        unsafe {
+            match crate::arch::x86_64::smp::xsave_mask() {
+                0 => core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)),
+                mask => core::arch::asm!("xrstor64 [{0}]", in(reg) next.fpu.as_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32, options(nostack, preserves_flags)),
+            }
+        }
     } else {
         // A kernel thread (idle) runs on the kernel's own table, so that no CPU keeps a
         // dead process's table loaded.
