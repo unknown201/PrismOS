@@ -237,6 +237,25 @@ impl Queue {
         unsafe { write_volatile(self.notify_addr, queue_index) };
     }
 
+    /// Does the device want a notification for what was just made available? It sets
+    /// VIRTQ_USED_F_NO_NOTIFY in the used ring's flags while it is working through the
+    /// ring anyway (virtio 1.0, 2.4.7.2). Read after the available index is written and
+    /// fenced: the device clears the flag and looks at the ring once more before it
+    /// rests, so either it sees the new entries or we see the flag clear.
+    fn wants_notify(&self) -> bool {
+        fence(Ordering::SeqCst);
+        // SAFETY: the used ring's flags are its first 16 bits.
+        unsafe { read_volatile(self.used as *const u16) & 1 == 0 }
+    }
+
+    /// VIRTQ_AVAIL_F_NO_INTERRUPT: the device need not interrupt when it has used a buffer
+    /// of this queue (a hint; it may still).
+    fn set_no_interrupt(&mut self, quiet: bool) {
+        // SAFETY: the available ring's flags are its first 16 bits.
+        unsafe { write_volatile(self.avail, quiet as u16) };
+        fence(Ordering::SeqCst);
+    }
+
     #[allow(clippy::mut_from_ref)] // the buffer area is owned by this queue; callers hold &mut Nic
     pub fn buffer(&self, i: u16) -> &mut [u8] {
         // SAFETY: buffer i is inside the mapped buffer area owned by this queue.
@@ -250,6 +269,12 @@ pub struct Nic {
     tx: Queue,
     pub mac: [u8; 6],
     pub irq_cap: CapSlot,
+    /// Frames queued for sending, and receive buffers given back, that the device has not
+    /// been told of yet (`flush`).
+    tx_pending: bool,
+    rx_pending: bool,
+    /// The transmit queue's interrupts are off (it has descriptors to spare).
+    tx_quiet: bool,
 }
 
 // SAFETY: see Queue.
@@ -377,6 +402,9 @@ impl Nic {
             tx,
             mac,
             irq_cap,
+            tx_pending: false,
+            rx_pending: false,
+            tx_quiet: false,
         })
     }
 
@@ -398,11 +426,26 @@ impl Nic {
         &self.rx.buffer(id)[NET_HDR_LEN..NET_HDR_LEN + len]
     }
 
+    /// Give a receive buffer back. The device hears of it at the next `flush`.
     pub fn rx_done(&mut self, id: u16) {
         self.rx.push_avail(id);
-        self.rx.notify(0);
+        self.rx_pending = true;
         RX_RETURNED.fetch_add(1, Ordering::Relaxed);
-        RX_KICKS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Tell the device of what was queued since the last flush: one notification a queue
+    /// for a whole poll's frames, and none while the device says it is looking at the ring
+    /// already. A notification is a trap to the hypervisor: it was most of a send's cost
+    /// in a VM (one for every frame sent and one for every receive buffer given back).
+    pub fn flush(&mut self) {
+        if core::mem::take(&mut self.tx_pending) && self.tx.wants_notify() {
+            self.tx.notify(1);
+            TX_KICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        if core::mem::take(&mut self.rx_pending) && self.rx.wants_notify() {
+            self.rx.notify(0);
+            RX_KICKS.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// Reclaim completed transmit descriptors.
@@ -420,6 +463,24 @@ impl Nic {
     /// Transmit one frame of `len` bytes filled in by `f`.
     pub fn tx_send(&mut self, len: usize, f: impl FnOnce(&mut [u8])) -> bool {
         self.tx_reclaim();
+        if self.tx.free.is_empty() {
+            // Full: the device hears of what is queued now, and what it has sent by now
+            // comes back.
+            self.flush();
+            self.tx_reclaim();
+        }
+        // No interrupt for a frame sent while there are descriptors to spare (they are
+        // taken back at the next send): one came for every frame, and each woke the poll
+        // thread for nothing. With few left the interrupts are on again, so a full queue
+        // is polled as soon as the device has room.
+        let quiet = self.tx.free.len() > self.tx.size as usize / 4;
+        if quiet != self.tx_quiet {
+            self.tx_quiet = quiet;
+            self.tx.set_no_interrupt(quiet);
+            if !quiet {
+                self.tx_reclaim();
+            }
+        }
         let Some(id) = self.tx.free.pop() else { return false };
         let total = NET_HDR_LEN + len.min(WIRE_MAX);
         {
@@ -430,9 +491,8 @@ impl Nic {
         let pa = self.tx.buffers_pa + id as u64 * BUF_LEN as u64;
         self.tx.set_desc(id, pa, total as u32, 0);
         self.tx.push_avail(id);
-        self.tx.notify(1);
+        self.tx_pending = true;
         TX_FRAMES.fetch_add(1, Ordering::Relaxed);
-        TX_KICKS.fetch_add(1, Ordering::Relaxed);
         true
     }
 

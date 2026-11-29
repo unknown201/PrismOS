@@ -705,7 +705,17 @@ fn announce(nic: &mut card::Nic, mac: [u8; 6], ip: Ipv4Address, vid: u16) {
 // --- poll thread -------------------------------------------------------------------------------
 
 /// Returns when to poll again (ms), and whether frames are already waiting in a queue.
+/// One poll of the stack, then the card is told of what that queued (`card::Nic::flush`):
+/// every send and every receive buffer goes through here.
 fn poll_once(st: &mut Stack) -> (Option<u64>, bool) {
+    let result = poll_stack(st);
+    if let Some(nic) = st.nic.as_mut() {
+        nic.flush();
+    }
+    result
+}
+
+fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
     let Stack { nic, node, node_rx, vifs, udp, inbound, subscribers, tunnel, int, .. } = st;
     let (Some(nic), Some(node)) = (nic.as_mut(), node.as_mut()) else { return (None, false) };
     let fab = int.get_or_insert_with(internal::Fabric::default);
