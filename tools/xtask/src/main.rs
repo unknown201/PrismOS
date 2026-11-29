@@ -343,7 +343,14 @@ fn main() {
                 }
             }
             for name in &services {
-                tar.add_file(name, &fs::read(out.join("linux").join(name)).unwrap_or_else(|e| panic!("out/linux/{name}: {e} (run the service's build tool first)")));
+                // Its own binary, unless its manifest runs another program's (bricktag: busybox).
+                let manifest = fs::read_to_string(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap_or_default();
+                let own_binary = manifest.lines().filter_map(|l| l.split_once('=')).filter(|(k, _)| k.trim() == "binary").all(|(_, v)| v.split('#').next().unwrap_or("").trim().trim_matches('"') == name.as_str());
+                match fs::read(out.join("linux").join(name)) {
+                    Ok(binary) => tar.add_file(name, &binary),
+                    Err(_) if !own_binary => {}
+                    Err(e) => panic!("out/linux/{name}: {e} (run the service's build tool first)"),
+                }
                 // Its own root file system, unless its manifest names another service's.
                 if let Ok(rootfs) = fs::read(out.join("linux").join(format!("{name}-rootfs.tar"))) {
                     tar.add_file(&format!("{name}-rootfs.tar"), &rootfs);
