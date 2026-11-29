@@ -425,15 +425,21 @@ aged pool in 1.3 s and 20,000 small files in 0.4 s; both pools check sound after
    (`PRISM_ZFS_HOST="ssh ..." python tools/test_zfs_rw.py`: the images are copied to
    `/root/prism-zfs-test`, attached as loop devices, imported from them alone under an
    alternate root in that folder, judged, exported, and everything is removed): the
-   twelve short scenarios on the fresh pool and four on the aged one pass. Not done:
-   `cloud-store`'s scale (16 GiB metaslabs, 3 TB, millions of files).
+   twelve short scenarios on the fresh pool and four on the aged one pass. The real
+   pool's geometry, 2026-11-29: `PRISM_ZFS_BASE=big` is the base fixture on two sparse
+   1.8 TiB images (`tools/sparse_image.py`; 116 metaslabs of 16 GiB a disk, as
+   `cloud-store`), and the eleven short scenarios that start from a clean pool pass on
+   it under OpenZFS 2.4.4 (the host soak test does not run there: it holds the images
+   in memory). Not done: the real pool's fill (3 TB in millions of files, allocations
+   far into the disks), which no test image here has.
 4. Josh's typed approval, for a named dataset and operation.
 
 ## 11. The writer in the mount service (built on branch `zfs-rw-mount`, test pools only)
 
-**State, 2026-11-28.** With Josh's yes of that day to the rule below, this section is
-built on branch `zfs-rw-mount` (`zfs-rw` joined with the mount service's `zfs-mount-5`;
-not merged to master, deployed nowhere, never run against a real disk):
+**State, 2026-11-29.** With Josh's yes of 2026-11-28 to the rule below, this section is
+built on branch `zfs-rw-mount` (`zfs-rw` joined with the mount service's `zfs-mount-5`
+and with master as of 2026-11-28; not merged to master, deployed nowhere, never run
+against a real disk):
 
 - The block service has a write list, empty by default. Init alone adds to it
   (`blk::FOREIGN_ALLOW`), from the pool GUIDs the host names in fw_cfg
@@ -445,23 +451,44 @@ not merged to master, deployed nowhere, never run against a real disk):
   is deliberate until a first real write is approved.
 - The share service opens a listed pool with `txg::Writer` when the share is declared
   `rw`, and falls back to the read-only mount (saying why) when the writer refuses the
-  pool. Create, write, truncate, remove, mkdir, rmdir and rename are served; a commit
-  follows every namespace change, a flush, the close of a written handle, and every
-  64 MiB written. One writable mount per pool.
-- `tools/test_zfs_mount_rw.py`: a PrismOS VM with copies of the test pool as USB disks
-  copies, renames, cuts and removes files from a Linux program through the share, reads
-  them back, and is stopped dead. OpenZFS 2.4.4 then refuses the pool as in use by
-  another system, imports it when forced, finds every file with the right contents,
-  owner and mode, scrubs clean, writes on top, and `zdb -bcc` finds no leak.
+  pool. Create, write, truncate, remove, mkdir, rmdir and rename are served. Changes
+  are committed as OpenZFS commits its transaction groups: within five seconds (a timer
+  thread's `share::TICK`), at once on a FLUSH (fsync), and every 64 MiB written. (A
+  commit per file made and closed was 140 ms a file: 3000 small files took 7 minutes,
+  now 22 s.) What is younger than five seconds and was not flushed can be lost to a
+  power cut, never the pool's consistency. STATFS's figures are taken again at each
+  commit.
+- One dataset of a pool is written at a time; its other datasets can be mounted beside
+  it for reading (nothing a writer does to one dataset frees a block of another).
+- Before the machine restarts or turns off (console or power button), init sends
+  `share::QUIESCE`: the share service commits and exports every pool it writes, and
+  OpenZFS then imports it without being forced.
+- `tools/test_zfs_mount_rw.py [cut] [off] [load]`: a PrismOS VM with copies of the test
+  pool as USB disks copies, renames, cuts and removes files from a Linux program
+  through the share, reads them back, sees the free space follow, and reads (and is
+  refused a write to) the pool's second dataset. `cut`: the VM is stopped dead; OpenZFS
+  2.4.4 refuses the pool as in use by another system, imports it when forced, finds
+  every file with the right contents, owner and mode, scrubs clean, writes on top, and
+  `zdb -bcc` finds no leak. `off`: `svc poweroff`; OpenZFS imports the pool unforced,
+  and the same. `load`: a folder of 3000 files copied, 120 MiB that cannot be
+  compressed, and the VM stopped dead in the middle of another such write; the same
+  judgement, with the copied folder identical to its source.
   `tools/test_zfs_mount.py` (no word from the host) still sees writes refused and the
   disks byte-identical.
 - Found on the way: the share service read a request's words after asking the block
   service for blocks, when the message buffer already held the block service's answer
   (an open could fail as "not a directory", a listing could start at the wrong entry;
   the read-only mount had the same fault on a cold lookup). Fixed here.
-- Not built: export when the share is released (the pool stays marked as PrismOS's, so
-  Linux needs `zpool import -f`), statfs figures that follow writes, more than one
-  writable dataset of a pool at once, an owner's write list on a real machine.
+- The write list on a real machine. As a guest (today's VMs, and the single-guest
+  setup while Proxmox is under it) the owner's word is the VM's own configuration:
+  `args: -fw_cfg name=opt/prism/zfs-writable,string=<pool GUID>`, the way the pool key
+  and the share credentials arrive. On bare metal init has no host to ask (`fw_cfg_file`
+  answers nothing there), for this setting as for those two: where a machine's own
+  settings live on the metal is the roadmap's to decide, and the write list follows it
+  (it is one name read through the same function).
+- Not built: more than one writable dataset of a pool at once (the writer can hold
+  several; the mount service gives each mount its own); a commit that is still running
+  when the power button is pressed is waited for, with no time limit.
 
 The proposal as written before it was built:
 
