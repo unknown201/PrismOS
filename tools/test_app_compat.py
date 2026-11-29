@@ -294,17 +294,35 @@ def main():
 
             for index, name in enumerate(services):
                 def serve(name=name, index=index):
+                    at = len(t.all)
                     t.shell(f'run {name}', timeout=30, need=False)
                     port = find_port(name, index, options.wait, t)
-                    return CHECKS[name](port, t)
+                    said = CHECKS[name](port, t)
+                    # A program that died on the way and was started again by procd answers
+                    # too: that is a failure of the first start, not a pass.
+                    t.until(b'no such marker', 1, need=False)
+                    died = [m.decode() for m in (b'SIGSEGV', b'fatal error:', b'delivered as signal 11', b'(its instance ended)') if m in t.all[at:]]
+                    assert not died, f'it answered, but only after dying and being started again ({", ".join(died)}); {said}'
+                    return said
                 case(name, 'start and answer', serve)
                 if results[-1][2] and options.load and CHECKS[name] is check_hello:
                     def loaded(name=name, index=index):
                         port, said = find_port(name, index, options.wait, t), []
-                        for connections in (1, 16):
+                        # PRISM_TEST_PROF=1 (a kernel built with PRISM_KERNEL_PROF=1): where the
+                        # CPUs were and how long each Linux call took, over the 16-connection run.
+                        prof = bool(os.environ.get('PRISM_TEST_PROF'))
+                        for connections in (16,) if prof else (1, 16):
+                            if prof: t.shell('top prof start', timeout=10, need=False)
                             n, errors, times = load(port, options.seconds, connections)
+                            if prof:
+                                t.shell('top prof stop', timeout=10, need=False)
+                                t.until(b'no such marker', 8, need=False)
                             assert n and not errors, errors[:3]
                             said.append(f'{connections} connection(s): {n / options.seconds:.0f} requests/s, median {times[len(times) // 2]:.2f} ms, p99 {times[int(len(times) * .99)]:.2f} ms')
+                        # linuxd's own count of the program's calls (its 30 s summary), if one comes.
+                        busiest = t.until(b'busiest calls', 35, need=False) + t.until(b'no such marker', 1, need=False)
+                        for line in busiest.decode(errors='replace').replace(chr(13), '').splitlines():
+                            if 'busiest calls' in line or ' syscalls and ' in line: said.append(line.strip()[:700])
                         return '; '.join(said)
                     case(name, f'load from this PC, {options.seconds} s a run', loaded)
                 if results[-1][2] and name == 'cloudreve':
@@ -313,6 +331,7 @@ def main():
                         time.sleep(2)
                         # The first start made its settings and database; the second finds them.
                         assert b'conf.ini" not found, creating a new one' in t.all, 'the first start did not say it made conf.ini'
+                        t.until(b'no such marker', 2, need=False)
                         at = len(t.all)
                         t.shell(f'run {name}', timeout=30, need=False)
                         said = CHECKS[name](find_port(name, index, options.wait, t), t)
