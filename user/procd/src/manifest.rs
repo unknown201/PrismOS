@@ -196,6 +196,13 @@ impl Manifest {
                     "autostart" => m.autostart = value == "true",
                     "network" => m.network = parse_string(value).unwrap_or_default(),
                     "machine" => m.machine = value == "true",
+                    // It may make memory executable in itself (a language runtime that
+                    // compiles as it runs): ProcFlags::JIT for its native components.
+                    "jit" => {
+                        if value == "true" && !program_services.iter().any(|s| s == "jit") {
+                            program_services.push(String::from("jit"));
+                        }
+                    }
                     "reads" => m.reads = parse_array(value),
                     "writes" => m.writes = parse_array(value),
                     "accept" => m.accept = parse_array(value),

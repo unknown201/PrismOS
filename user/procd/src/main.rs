@@ -732,6 +732,7 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             // The system's and the console's own programs (`top`, `gpu`, commands).
             diagnostics: auth::is_machine(badge),
             spawn: auth::is_machine(badge),
+            jit: services.iter().any(|s| s == "jit"),
         },
     ).map(LinuxSpawn::Native)
     };
@@ -1007,6 +1008,8 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         diagnostics: auth::is_machine(badge),
         // It makes its program's process and their forks.
         spawn: true,
+        // linuxd maps its programs' code into them, never executable code into itself.
+        jit: false,
     });
     for c in made {
         let _ = cap::delete(c);

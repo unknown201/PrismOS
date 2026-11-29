@@ -96,6 +96,24 @@ pub fn futex_wait(addr: *const core::sync::atomic::AtomicU32, expected: u32, tim
     check(syscall3(Syscall::FutexWait, addr as u64, expected as u64, timeout_us)).map(|_| ())
 }
 
+/// This process's fault handler (`Syscall::FaultHandler`): a native thread that faults
+/// enters `entry(frame)` with a `prism_abi::fault` frame instead of being killed.
+pub fn set_fault_handler(entry: Option<extern "C" fn(*mut u64) -> !>) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::FaultHandler, entry.map_or(0, |f| f as *const () as usize as u64))).map(|_| ())
+}
+
+/// The stack this thread's fault handler runs on (0: its current stack).
+pub fn set_fault_stack(top: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::FaultStack, top)).map(|_| ())
+}
+
+/// End a fault handler: the thread continues with the frame's registers and flags.
+pub fn fault_return(frame: *mut u64) -> ! {
+    crate::sys::syscall1(Syscall::FaultReturn, frame as u64);
+    // Only reached if the frame was refused (a kernel address in it): nothing to go back to.
+    crate::sys::thread_exit()
+}
+
 /// This thread's FS base from now on (a C library's thread pointer). Only in a program
 /// built with the feature `tls`: without it the runtime itself reads FS.
 #[cfg(feature = "tls")]
