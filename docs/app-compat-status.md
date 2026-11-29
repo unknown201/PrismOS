@@ -45,13 +45,16 @@ copied; each workload gets a fresh test configuration.
 | nginx static from the store | CT 127 shape | ran | `test_app_compat.py nginx` (new) | folder listing, a file put in the store and tagged `www` served whole and by range, 404 |
 | ose-server | CT 120 | ran, after fix 1 | `test_app_compat.py ose` (new) | `index.html` and the 5.3 MB client wasm byte for byte, client route fallback, 404 for a missing asset, WebSocket upgrade on `/ws` answers 101. No game session was played; the 5.5 GB asset folder was not copied |
 | bricktag | CT 131 | ran, after fix 1 | `test_app_compat.py bricktag` (new) | server on 127.0.0.1:9090 behind PrismOS's nginx: client files, 10 MB wasm byte for byte, `/healthz`, `/api/status`, WebSocket upgrade on `/ws` through nginx answers 101. No game was played |
-| cloudreve 4.10.1 (static Go) | CT 130 | partly | `test_app_compat.py cloudreve` (new) | Unchanged binary starts, makes its SQLite database in the store, answers `/` and `/api/v4/site/ping`, and a restart finds its settings and database. **4 of 11 first starts on 2 CPUs died** with corrupt memory (below). No login, upload or download was tried |
+| cloudreve 4.10.1 (static Go) | CT 130 | ran, after fix 5 | `test_app_compat.py cloudreve` (new) | Unchanged binary starts, makes its SQLite database in the store, answers `/` and `/api/v4/site/ping`, and a restart finds its settings and database. Before fix 5, about one first start in five died (below); after it 96 of 96 were clean. No login, upload or download was tried |
 | Node.js 26.13.1 | probe | partly, after fixes 2 and 3 | `test_app_compat.py node node-serve` (new) | runs scripts; HTTP server answers from the build PC; 9 of 12 feature steps pass (list below) |
 | bun 1.4.5 (baseline build) | probe | partly, after fix 3 | `test_app_compat.py bun bun-serve` (new) | runs scripts; `Bun.serve` answers from the build PC; one-connection stalls (below) |
 
-Regression: `python tools/test_linux_loader.py --python` passed on the final linuxd (exit 0,
-89 cases OK). redis and site passed again on the final build. Nothing that passed before
-fails now. Not rerun: the stress, isolation, declared, share and Frigate cases.
+Regression on the final build (after fixes 5 and 6): `python tools/test_linux_loader.py
+--python` passed (exit 0, 92 cases, `signal-async` among them); the network stress cases
+passed (`PRISM_TEST_STRESS=netready,sockpipe,loopsend,relay,sendrate ... --stress`); redis and
+site passed; the four server cases and the Node and bun cases gave the same results as
+before. The Node HTTP load also ran on an emulated e1000e. Nothing that passed before fails
+now. Not rerun: the other stress cases, isolation, declared, share, VLAN and Frigate cases.
 
 ## Fixes made
 
@@ -61,6 +64,8 @@ fails now. Not rerun: the stress, isolation, declared, share and Frigate cases.
 | 2 | `9e5713e` | `user/linuxd/src/main.rs` | A program's three console descriptors answered `O_RDONLY` to `F_GETFL`. libuv then treats stdout as not writable: every `console.log` in Node failed with EPIPE and no write was attempted. Now `O_RDWR`, as a terminal's are on Linux |
 | 3 | `9e5713e` | `user/linuxd/src/mm.rs`, `procfs.rs` | `/proc/self/maps` (own process only; address ranges and protection, `[heap]`, `[stack]`, no file names). glibc's `pthread_getattr_np` reads it for the main thread's stack; bun aborted at start without it |
 | 4 | `0d78484` | `tools/xtask/src/main.rs` | `probe-boot --service` accepts a service whose manifest runs another program's binary (bricktag's launcher is busybox; node-serve runs node-probe's binary) |
+| 5 | `042788f` | kernel `foreign.rs`, `prism-abi`, linuxd `signal.rs`, `task.rs` | A thread's status flags survive a signal taken between two instructions (the Go corruption, below) |
+| 6 | `0d87bc3` | `user/netd/src/virtio.rs`, `card.rs`, `main.rs` | virtio-net is notified once a poll and only when it asks, and sends no interrupt for a frame sent (the send path, below) |
 
 Also on the branch: manifests `linux/{ose,bricktag,cloudreve,node-probe,bun-probe,node-serve,bun-serve}`,
 the package entry `app-compat` in `crates/prism-install/src/packages.rs`,
@@ -69,29 +74,53 @@ the package entry `app-compat` in `crates/prism-install/src/packages.rs`,
 No unimplemented call was made to return success. No node-wide table and no new use of
 DERIVE or act_as was added.
 
-## Open problem: Go programs die with corrupt memory on 2 CPUs
+## Solved: Go programs died with corrupt memory (lost CPU flags)
 
-Cloudreve's first start (it creates its SQLite database with the pure-Go `modernc.org/sqlite`,
-which allocates with its own mmap-based allocator) died in 4 of 11 runs on 2 CPUs, always
-within about 3 s of start, in three forms:
+Cloudreve's first start died in 4 of 11 separate boots on 2 CPUs, and in 4 of 40 starts
+repeated inside one boot (`cloudreve-loop`), with a bad pointer in the Go heap, a nil
+dereference in its SQLite, `growslice: len out of range`, or a regular expression that
+"would not parse". All of these are a branch taken the wrong way.
 
-- `fatal error: found bad pointer in Go heap` during a garbage collection (twice).
-- A general protection fault in the collector (`runtime.typePointersOfUnchecked`) with
-  `rsi = 0x247c8b4d10246c8b`. That value is x86 machine code bytes where a heap object's
-  type pointer should be (`out/cloudreve-crash-1.log`).
-- A nil pointer dereference inside SQLite's cursor close (`_sqlite3BtreeCloseCursor`), i.e.
-  a pointer in mmap-allocated memory read back as zero.
+**Cause.** The register message between the kernel and a Linux thread's supervisor carried
+no rflags. linuxd wrote a constant (0x202) into a signal frame and `rt_sigreturn` restored
+nothing. Code interrupted by an asynchronous signal therefore resumed with the flags the
+handler left behind: a compare and its branch, or an add and its carry, came apart. Go
+preempts goroutines with exactly such a signal (SIGURG to a running thread, about every
+10 ms). Signals taken at a system call were harmless, which is why Python, nginx and redis
+never showed it.
 
-procd restarts the workload and the second start usually works, so a casual look says
-"running". The test now fails a first start that died on the way.
+**Evidence.**
 
-What is known: it is memory content going wrong under linuxd, not a missing call (no
-unsupported call is logged). 2 of 2 runs on one CPU passed, which is too few to say it needs
-two. redis, nginx, Python, ose and bricktag showed nothing like it. go2rtc (Go) runs inside
-Frigate. Not investigated further in this session: it is in linuxd's or the kernel's memory
-code (lazy population, `madvise(DONTNEED)`, private file mappings, concurrent faults), which
-is more than a modest fix. Size unknown. It blocks calling any Go service proven: cloudreve,
-Grafana, oauth2_proxy, tailscaled.
+| Runs (24 first starts each unless noted) | Died |
+|---|---|
+| 2 CPUs, before the fix | 2 of 16, 2 of 24 |
+| 4 CPUs, before | 1 of 24 |
+| 1 CPU, before | 0 of 24 |
+| 2 CPUs, `GODEBUG=asyncpreemptoff=1` (no preemption signals), before | 0 of 24 |
+| 2 CPUs, `GOMAXPROCS=1`, before | 1 of 24 |
+| 2 CPUs, `GOGC=off` (no collector), before | 1 of 24 (the regexp) |
+| 2 CPUs, after the fix | 0 of 72 |
+| 4 CPUs, after | 0 of 24 |
+
+`linux/signal-async` (new, no libc, in `test_linux_loader.py`) sends SIGURG to a thread
+spinning in code that makes no system call, and checks the status flags, the general
+registers and the SSE registers after each handler. Before the fix: 34 rounds wrong for 35
+signals, flags only. After: 0 wrong. General and SSE registers were always intact.
+
+**Fix** (`042788f`; kernel `foreign.rs`, `prism-abi`, linuxd `task.rs`, `signal.rs`, `main.rs`,
+`process.rs`). rflags travels as word 21 of every register message. A register reply that
+carries it sets the status flags and DF only (mask 0xCD5), never IF, IOPL, TF, NT or AC; a
+shorter reply leaves the flags alone, so an older linuxd and an older kernel still work
+with each other. linuxd saves the flags in the signal frame, enters the handler with them
+clear and gives them back on `rt_sigreturn`. This is the one kernel change: 9 lines.
+
+Ruled out along the way: SSE and general register save and restore across signals (tested,
+intact), the collector itself (dies with it off), needing two Go threads (dies with one).
+Not tested separately because the cause was found: madvise, mmap reuse, TLB shootdown.
+
+A Go toolchain could not be installed on this PC (the download was refused), so there is no
+Go-source stress program; the reproducers are `signal-async` and `cloudreve-loop` (the
+guest's own binary, not in the repository).
 
 ## Node.js under linuxd
 
@@ -139,9 +168,10 @@ What works: start-up, running a script, `Bun.serve` answering clients.
 Not tried: `bun install`, `bun:sqlite`, `fetch` to the outside, TLS, spawning, file watching,
 and the real services (cardorama, jchat, alias-web).
 
-## Measurements
+## Measurements (before the send-path change)
 
-One session, WHPX, 2 CPUs, QEMU user networking, load from Python on the same PC. Compare
+These are the first session's figures, taken before fix 6; the section "The TCP send path"
+has the figures after it. One session, WHPX, 2 CPUs, QEMU user networking, load from Python on the same PC. Compare
 only within this table. No Linux reference: this PC has no WSL, and running a benchmark
 inside a piper container was not done (it is a production guest).
 
@@ -182,6 +212,62 @@ What this says: for a small HTTP server the cost is the network path. A send tak
 five times as long as a receive and netd uses about 60 % of the CPU. linuxd uses about 10 %.
 The JavaScript itself runs at full speed already: under linuxd a program's own code runs
 directly on the CPU, and only its system calls take the detour.
+
+## The TCP send path
+
+Measured with counters added to netd (`netd: card in 30 s: ...`) and the kernel profiler.
+WHPX, 2 CPUs, load from the build PC.
+
+**Before.** For each HTTP request netd wrote the card's notify register twice (once for the
+frame sent, once for each receive buffer given back) and took 1.7 interrupts (one of them
+only to say a frame had been sent), each waking the poll thread, which then contended for
+the stack's spin lock with the thread serving the send.
+
+| Per request, Node HTTP at 16 connections | Before | After |
+|---|---|---|
+| Notifications for frames sent | 1.00 | 0.87 |
+| Notifications for receive buffers | 1.11 | 0 |
+| Interrupts | 1.69 | 0.95 |
+| Polls by the poll thread | 1.77 | 1.01 |
+| A send call, trap to reply | 132 us | 73 us |
+| A receive call | 25 us | 15 us |
+
+**WHPX and the card versus PrismOS.** An emulated e1000e gave the same throughput as
+virtio-net before the change (Node 3,917 against 4,588 requests/s; bun 4,021 against 3,356),
+so the cost was not virtio's alone: any register write the hypervisor must act on costs
+about 20 us here, and an interrupt about 23 us of kernel time. What PrismOS controlled was
+how many of them it asked for. The comparison of a path with no card at all (two workloads
+on one node) was not obtained: the in-guest redis-benchmark figure did not print in these runs.
+
+**Change** (`0d87bc3`). The driver now notifies once at the end of a poll, and not at all
+while the device says it is already reading the ring (VIRTQ_USED_F_NO_NOTIFY); the transmit
+queue's interrupts are off while more than a quarter of its descriptors are free
+(VIRTQ_AVAIL_F_NO_INTERRUPT). Both are the virtio 1.0 mechanisms; nothing about who may send
+what changed.
+
+| | Before | After |
+|---|---|---|
+| Node HTTP, 16 connections | 4,588 requests/s | 7,387 |
+| Node HTTP, 1 connection | 1,888 | 1,996 |
+| bun HTTP, 16 connections | 3,356 | 6,293 |
+| bun HTTP, 1 connection (still stalls) | 122 | 152 |
+| redis, 50 connections | 5,704 commands/s | 23,418 |
+| redis, one pipelined connection | 147,158 SET/s | 209,399 |
+| nginx static, 48 connections | 1,079 requests/s | 2,210 |
+| nginx to Python, proxied reads | 533 | 886 |
+| nginx to Python to SQLite, proxied writes | 587 | 596 |
+| 32 MiB download | 13.2 MiB/s | 67.5 |
+
+**After**, the profile of the Node run: netd 42.8 % (was 57.8), idle 27.6 %, Node 17.7 %,
+linuxd 11.7 %. Of netd's share, 15 % of all CPU is the one notification a send still needs
+and about 8 % is interrupt handling: hypervisor cost that KVM or real hardware would price
+differently. The rest is the stack's poll and the poll thread waiting for the lock.
+
+Not done: batching several sends into one notification (each HTTP response is one frame and
+one poll, so there is nothing to batch without delaying it); replacing the stack's spin lock;
+the Intel driver (it still writes its tail register per frame, which is cheap on hardware);
+bun's one-connection stall (unchanged, a separate problem in how its edge-triggered wait is
+woken).
 
 ## Native Node and bun
 
@@ -247,12 +333,14 @@ emulated virtio card. File-heavy work would show more linuxd cost (`docs/sqlite-
 measured 12 µs native against 196 µs under linuxd for a cached 4 KiB read). Before deciding
 finally, repeat the profile on VM 136's hardware class under KVM and with a file-heavy script.
 
-Milestones for (b):
+Decision (Josh, 2026-11-29): build native Node and bun anyway. That work is on branch
+`native-node`; its design is `docs/proposals/2026-11-29-native-node.md` there.
 
-1. Find the memory corruption that kills Go programs on 2 CPUs. It is a correctness bug
-   and may affect any runtime with a moving collector.
-2. Profile the TCP send path with the kernel profiler on KVM: where the 130 to 160 µs of a
-   send go between linuxd, netd and the card. Target: a send no dearer than a receive.
+Milestones for (b), kept because native Node uses netd too:
+
+1. Done: the corruption that killed Go programs (lost flags across a signal).
+2. Done in part: the send path under WHPX (a send 132 to 73 us). Still to do: the same
+   profile on KVM, and the stack's lock.
 3. Find bun's one-connection stall (trace its `epoll_pwait` and `recvfrom`).
 4. Small linuxd gaps: the program's own binary at `/proc/self/exe`'s path, `/proc/self/cgroup`,
    `epoll_pwait2`, `capget`.
@@ -270,7 +358,6 @@ for a workload that matters.
 - No Linux reference numbers for Node and bun (no WSL here; no benchmark in a production
   container).
 - No syscall-by-syscall time for start-up, only counts.
-- The Go memory bug is described, not located.
 - Real applications on Node and bun were not tried, only the runtimes and tiny servers.
 - While locating the binaries, `ose-server --help` and `cloudreve --version` were run inside
   CT 120 and CT 130. Both only print usage and exit. That was outside the read-only rule;
