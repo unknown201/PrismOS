@@ -201,6 +201,13 @@ def cloudreve():
     write('cloudreve', source('cloudreve/cloudreve').read_bytes(), files)
 
 
+def cloudreve_loop():
+    """Cloudreve started again and again by a busybox script (the Go heap corruption's reproducer)."""
+    files = {'etc/hosts': b'127.0.0.1 localhost\n', 'app/cloudreve': source('cloudreve/cloudreve').read_bytes(),
+             'bin/busybox': (OUT / 'linux/busybox').read_bytes(), 'loop.sh': (FIXTURES / 'cloudreve-loop.sh').read_bytes()}
+    write('cloudreve-loop', None, files)
+
+
 def node_probe():
     files = {}
     glibc(files)
@@ -226,7 +233,7 @@ def bun_probe():
     write('bun-probe', files.pop('usr/bin/bun'), files)
 
 
-PROFILES = {'ose': ose, 'bricktag': bricktag, 'cloudreve': cloudreve, 'node-probe': node_probe, 'bun-probe': bun_probe}
+PROFILES = {'ose': ose, 'bricktag': bricktag, 'cloudreve': cloudreve, 'cloudreve-loop': cloudreve_loop, 'node-probe': node_probe, 'bun-probe': bun_probe}
 
 
 def main():

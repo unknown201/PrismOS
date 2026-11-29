@@ -235,7 +235,10 @@ def find_port(name, index, wait, t):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('names', nargs='+', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
+    parser.add_argument('names', nargs='*', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
+    parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect')
+    parser.add_argument('--expect', default='done', help='the text a --run command prints when it has finished')
+    parser.add_argument('--timeout', type=int, default=300, help='seconds a --run command may take')
     parser.add_argument('--load', action='store_true', help='node-serve, bun-serve: also requests a second from this PC, 1 and 16 keep-alive connections')
     parser.add_argument('--seconds', type=int, default=10, help='length of a load run')
     parser.add_argument('--smp', default='2')
@@ -243,6 +246,9 @@ def main():
     parser.add_argument('--wait', type=int, default=90, help='seconds a server has to answer on its port')
     parser.add_argument('--only', help='of the runtime probes, only commands containing this text')
     options = parser.parse_args()
+    if options.run:
+        PROBES['run'] = [(command, options.expect.encode(), options.timeout) for command in options.run]
+        options.names.append('run')
     varsfile = OUT / 'ovmf-vars-appcompat.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     services = [n for n in options.names if n in CHECKS]
@@ -358,15 +364,16 @@ def main():
             for name in options.names:
                 for command, marker, timeout in PROBES.get(name, ()):
                     if options.only and options.only not in command: continue
-                    def probe(command=command, marker=marker, timeout=timeout):
+                    def probe(command=command, marker=marker, timeout=timeout, name=name):
                         program = command.split()[1]
                         # The program's end (procd's line), a fault or the marker, whichever is first.
-                        ends = (f'{program}: exited'.encode(), f'{program}: killed'.encode(), b'fault', b'terminated')
+                        ends = (f'{program} exited'.encode(), f'{program} killed'.encode()) + (() if name == 'run' else (b'fault', b'terminated'))
                         data = t.shell(command, marker, timeout, need=False, also=ends)
                         data += t.until(b'no such marker', 2, need=False)
                         text = data.decode(errors='replace').replace(chr(13), '')
                         lines = [l for l in text.splitlines() if l.strip() and 'unsupported syscall' not in l]
                         assert marker in data, 'no `' + marker.decode() + '`; last lines:\n' + '\n'.join(lines[-25:])
+                        if name == 'run': print(chr(10).join(l for l in lines if command.split()[1] + ':' in l and 'linuxd' not in l), flush=True)
                         return next(l for l in lines if marker.decode() in l).strip()
                     case(name, command, probe)
                     t.shell(f'stop {command.split()[1]}', timeout=15, need=False)
