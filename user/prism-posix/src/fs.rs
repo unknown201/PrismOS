@@ -39,7 +39,9 @@ fn errno(e: prism_store::Error) -> i64 {
     if e.errno == 0 { EIO } else { e.errno as i64 }
 }
 
-enum Kind {
+pub(crate) enum Kind {
+    /// A socket, an eventfd or an epoll instance (`net.rs`).
+    Net(crate::net::Sock),
     Console,
     Null,
     Random,
@@ -50,10 +52,12 @@ enum Kind {
 }
 
 /// An open file description: what `dup` shares.
-struct Desc {
-    kind: Kind,
-    /// The O_ flags it was opened with (access mode, O_APPEND).
-    flags: i64,
+pub(crate) struct Desc {
+    pub kind: Kind,
+    /// The O_ flags it was opened with (access mode, O_APPEND, O_NONBLOCK).
+    pub flags: i64,
+    /// The epoll instance a socket is registered in (its notification).
+    pub epoll: Option<prism_abi::CapSlot>,
 }
 
 pub struct Files {
@@ -118,15 +122,15 @@ fn console_write(data: &[u8]) -> R {
 impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
-        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR })), false));
+        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None })), false));
         Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/") }
     }
 
-    fn get(&self, fd: i64) -> Result<Arc<Mutex<Desc>>, i64> {
+    pub(crate) fn get(&self, fd: i64) -> Result<Arc<Mutex<Desc>>, i64> {
         self.fds.get(usize::try_from(fd).map_err(|_| EBADF)?).and_then(|f| f.as_ref()).map(|f| f.0.clone()).ok_or(EBADF)
     }
 
-    fn install(&mut self, desc: Arc<Mutex<Desc>>, cloexec: bool, min: usize) -> R {
+    pub(crate) fn install(&mut self, desc: Arc<Mutex<Desc>>, cloexec: bool, min: usize) -> R {
         let slot = (min..MAX_FDS).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none())).ok_or(EMFILE)?;
         if slot >= self.fds.len() {
             self.fds.resize_with(slot + 1, || None);
@@ -159,7 +163,7 @@ impl Files {
                     Ok(r) => match r.entry {
                         Entry::Folder(_) if writing || flags & O_CREAT != 0 => return Err(EISDIR),
                         Entry::Folder(_) => {
-                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags };
+                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None };
                             return self.install(Arc::new(Mutex::new(desc)), flags & O_CLOEXEC != 0, 0);
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
@@ -174,17 +178,29 @@ impl Files {
                 Kind::File { handle, id, pos: 0 }
             }
         };
-        self.install(Arc::new(Mutex::new(Desc { kind, flags })), flags & O_CLOEXEC != 0, 0)
+        self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None })), flags & O_CLOEXEC != 0, 0)
     }
 
     fn close(&mut self, fd: i64) -> R {
         let slot = self.fds.get_mut(usize::try_from(fd).map_err(|_| EBADF)?).ok_or(EBADF)?;
         let (desc, _) = slot.take().ok_or(EBADF)?;
-        // The last descriptor of an open file closes it in the store.
-        if let Ok(desc) = Arc::try_unwrap(desc)
-            && let Kind::File { handle, .. } = desc.into_inner().kind
-        {
-            store().close(handle).map_err(errno)?;
+        // It leaves the epoll instances it is in.
+        for other in self.fds.iter().flatten() {
+            if let Some(d) = other.0.try_lock()
+                && let Kind::Net(crate::net::Sock::Epoll(ep)) = &d.kind
+            {
+                ep.remove(fd, &desc);
+            }
+        }
+        // The last descriptor of an open file closes it in the store (a socket: at netd).
+        if let Ok(desc) = Arc::try_unwrap(desc) {
+            match desc.into_inner().kind {
+                Kind::File { handle, .. } => {
+                    store().close(handle).map_err(errno)?;
+                }
+                Kind::Net(sock) => crate::net::close(sock),
+                _ => {}
+            }
         }
         Ok(0)
     }
@@ -204,6 +220,7 @@ impl Files {
         }
         match &mut d.kind {
             Kind::Null => Ok(0),
+            Kind::Net(_) => Err(EINVAL),
             Kind::Random => crate::__random(out),
             // Lines typed at the console are not wired up yet.
             Kind::Console => Err(ENOSYS),
@@ -229,6 +246,7 @@ impl Files {
         let append = d.flags & O_APPEND != 0;
         match &mut d.kind {
             Kind::Null => Ok(data.len() as i64),
+            Kind::Net(_) => Err(EINVAL),
             Kind::Console => console_write(data),
             Kind::Random => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
@@ -276,6 +294,7 @@ impl Files {
         let d = desc.lock();
         match &d.kind {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
+            Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
             Kind::File { id, .. } => {
                 let st = store().stat(*id).map_err(errno)?;
                 put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
@@ -491,10 +510,11 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                         }
                         Ok(0)
                     }
-                    F_GETFL => Ok(desc.lock().flags & (O_ACCMODE | O_APPEND)),
+                    F_GETFL => Ok(desc.lock().flags & (O_ACCMODE | O_APPEND | 0x800)),
                     F_SETFL => {
+                        // O_APPEND and O_NONBLOCK (0x800) are what may change.
                         let mut d = desc.lock();
-                        d.flags = (d.flags & !O_APPEND) | (a[2] & O_APPEND);
+                        d.flags = (d.flags & !(O_APPEND | 0x800)) | (a[2] & (O_APPEND | 0x800));
                         Ok(0)
                     }
                     other => {

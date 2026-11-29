@@ -18,6 +18,7 @@ extern crate alloc;
 
 mod fs;
 mod mm;
+mod net;
 mod random;
 pub mod thread;
 
@@ -79,6 +80,24 @@ pub mod nr {
     pub const MADVISE: i64 = 28;
     pub const NANOSLEEP: i64 = 35;
     pub const GETPID: i64 = 39;
+    pub const SOCKET: i64 = 41;
+    pub const CONNECT: i64 = 42;
+    pub const ACCEPT: i64 = 43;
+    pub const SENDTO: i64 = 44;
+    pub const RECVFROM: i64 = 45;
+    pub const SHUTDOWN: i64 = 48;
+    pub const BIND: i64 = 49;
+    pub const LISTEN: i64 = 50;
+    pub const GETSOCKNAME: i64 = 51;
+    pub const GETPEERNAME: i64 = 52;
+    pub const SETSOCKOPT: i64 = 54;
+    pub const GETSOCKOPT: i64 = 55;
+    pub const EPOLL_WAIT: i64 = 232;
+    pub const EPOLL_CTL: i64 = 233;
+    pub const EPOLL_PWAIT: i64 = 281;
+    pub const ACCEPT4: i64 = 288;
+    pub const EVENTFD2: i64 = 290;
+    pub const EPOLL_CREATE1: i64 = 291;
     pub const EXIT: i64 = 60;
     pub const FCNTL: i64 = 72;
     pub const FSYNC: i64 = 74;
@@ -128,7 +147,7 @@ pub(crate) struct State {
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
-fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock();
     let st = guard.get_or_insert_with(|| State { files: fs::Files::new(), mm: mm::Map::new(), sigmask: 0 });
     f(st)
@@ -248,6 +267,14 @@ pub(crate) fn __random(out: &mut [u8]) -> R {
 /// valid memory, as the C library guarantees for its own calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
+    // under the lock the file layer takes.
+    if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
+        return match r {
+            Ok(v) => v,
+            Err(e) => -e,
+        };
+    }
     let r: R = match n {
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD

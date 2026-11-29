@@ -1,0 +1,14 @@
+# The native libc's sockets and epoll (user/prism-posix; docs/proposals/2026-11-29-native-node.md,
+# M4): posix-check as a tiny HTTP server on port 8080 of an address of its own, the native
+# twin of node-serve and bun-serve (tools/test_app_compat.py posix-serve --load).
+[program]
+name = "posix-serve"
+kind = "service"
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "posix-serve"
+binary = "posix-check"
+args = "serve"
+services = ["net"]

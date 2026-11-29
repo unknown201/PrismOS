@@ -43,7 +43,7 @@ BASE = 17000 + PORTS
 # Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward; the
 # first is gate's (it answers on port 80 too), so a trial's is one of the next.
 GUESTS = ['10.0.2.17', '10.0.2.18', '10.0.2.19', '10.0.2.20', '10.0.2.21']
-SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212, 'node-serve': 8080, 'bun-serve': 8080}
+SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212, 'node-serve': 8080, 'bun-serve': 8080, 'posix-serve': 8080}
 
 
 def request(port, method, path, body=None, headers=None, timeout=60):
@@ -154,7 +154,7 @@ def check_hello(port, t):
     return f'GET /probe 200 {data!r}'
 
 
-CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello}
+CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello, 'posix-serve': check_hello}
 # Runtime probes: (console command, the line that says it worked, seconds to wait).
 PROBES = {
     'node': [('run node-probe /probe/hello.js', b'node-probe: 1+1 = 2', 120),
