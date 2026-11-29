@@ -207,5 +207,78 @@ pub fn jit(k: &mut Check) {
     k.step("even with jit, writable and executable at once is refused (EACCES)", both == -13 && both_flip == -13, format!("{both} {both_flip}"));
     let kernel = kernel_wx();
     k.step("and by the kernel itself (NoRights)", kernel == Err(Error::NoRights), format!("{kernel:?}"));
+    two_mappings(k);
     let _ = String::new();
+}
+
+/// W^X across two mappings of the same pages, asked of the kernel directly (the libc maps
+/// each page once, so it cannot ask): refused whichever comes first, allowed for different
+/// pages, for read-only beside executable, and once the other mapping is gone.
+fn two_mappings(k: &mut Check) {
+    let (rw, rx, ro) = (Rights::READ | Rights::WRITE, Rights::READ | Rights::EXEC, Rights::READ);
+    let va = |pages| mem::reserve_va(pages);
+    // An anonymous memory object of four pages.
+    let Ok(obj) = mem::anon_create(prism_abi::slots::MEMORY_POOL, 4) else {
+        k.step("an anonymous memory object for the two-mapping cases", false, String::new());
+        return;
+    };
+    let (a, b, c, d) = (va(2), va(2), va(2), va(2));
+    let first = mem::map_into(0, obj, a, rw, 0, 2);
+    let second = mem::map_into(0, obj, b, rx, 0, 2);
+    let overlap = mem::map_into(0, obj, b, rx, 1, 2);
+    k.step("anonymous pages mapped writable: a second, executable mapping of them is refused (NoRights)", first.is_ok() && second == Err(Error::NoRights) && overlap == Err(Error::NoRights), format!("{first:?} {second:?} {overlap:?}"));
+    let other = mem::map_into(0, obj, b, rx, 2, 2);
+    let back = mem::map_into(0, obj, c, rw, 2, 2);
+    let reader = mem::map_into(0, obj, c, ro, 2, 2);
+    k.step("other pages of the object may be executable; those then not writable elsewhere, but readable", other.is_ok() && back == Err(Error::NoRights) && reader.is_ok(), format!("{other:?} {back:?} {reader:?}"));
+    // The writable mapping goes: now its pages may be executable (how a runtime flips).
+    let gone = mem::unmap_from(0, a, 2);
+    let flipped = mem::map_into(0, obj, d, rx, 0, 2);
+    k.step("after the writable mapping is unmapped its pages may be mapped executable", gone.is_ok() && flipped.is_ok(), format!("{gone:?} {flipped:?}"));
+    for (at, pages) in [(b, 2), (c, 2), (d, 2)] {
+        let _ = mem::unmap_from(0, at, pages);
+    }
+    let _ = prism_rt::cap::delete(obj);
+
+    // Frames: the same, also through a view of the frame.
+    let Ok(frame) = mem::alloc_frames(2) else {
+        k.step("frames for the two-mapping cases", false, String::new());
+        return;
+    };
+    let (a, b, c) = (va(2), va(1), va(1));
+    let first = mem::map_into(0, frame, a, rw, 0, 2);
+    let second = mem::map_into(0, frame, b, rx, 1, 1);
+    let view = mem::frame_sub(frame, 1, 1, rx);
+    let through_view = view.and_then(|v| mem::map_into(0, v, b, rx, 0, 1));
+    k.step("frames mapped writable: an executable mapping of one of their pages is refused, also through a view", first.is_ok() && second == Err(Error::NoRights) && through_view == Err(Error::NoRights), format!("{first:?} {second:?} {through_view:?}"));
+    // Write access taken away from the whole first mapping: then it is allowed.
+    let lowered = mem::protect(0, a, 2, ro, false);
+    let now = mem::map_into(0, frame, b, rx, 1, 1);
+    let again = mem::map_into(0, frame, c, rw, 1, 1);
+    k.step("once the first mapping is read-only the executable one is allowed, and a new writable one is not", lowered.is_ok() && now.is_ok() && again == Err(Error::NoRights), format!("{lowered:?} {now:?} {again:?}"));
+    let _ = mem::unmap_from(0, a, 2);
+    let _ = mem::unmap_from(0, b, 1);
+    if let Ok(v) = view {
+        let _ = prism_rt::cap::delete(v);
+    }
+
+    // An object that holds a frame's pages (attach) is never executable in a native
+    // program: the frame's own mapping could change what it runs.
+    if let Ok(obj) = mem::anon_create(prism_abi::slots::MEMORY_POOL, 2) {
+        let attached = mem::anon_attach(obj, 0, frame, 0, 1);
+        let run = mem::map_into(0, obj, b, rx, 0, 1);
+        let read = mem::map_into(0, obj, b, ro, 0, 1);
+        k.step("an object holding a frame's pages cannot be mapped executable (readable it can)", attached.is_ok() && run == Err(Error::NoRights) && read.is_ok(), format!("{attached:?} {run:?} {read:?}"));
+        let _ = mem::unmap_from(0, b, 1);
+        let _ = prism_rt::cap::delete(obj);
+    }
+    // And the other way round: nothing is attached to an object a native program runs.
+    if let Ok(obj) = mem::anon_create(prism_abi::slots::MEMORY_POOL, 2) {
+        let run = mem::map_into(0, obj, b, rx, 0, 1);
+        let attached = mem::anon_attach(obj, 1, frame, 0, 1);
+        k.step("an object mapped executable takes no frame's pages", run.is_ok() && attached == Err(Error::NoRights), format!("{run:?} {attached:?}"));
+        let _ = mem::unmap_from(0, b, 1);
+        let _ = prism_rt::cap::delete(obj);
+    }
+    let _ = prism_rt::cap::delete(frame);
 }

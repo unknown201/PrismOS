@@ -81,6 +81,11 @@ pub struct Mapping {
     pub count: u64,
     /// First page of the backing object that this mapping uses.
     pub offset: u64,
+    /// The rights it was mapped with, less what `protect` took away from all of it since
+    /// (taken from a part of it only, the record keeps what the rest still has). What the
+    /// W^X rule across mappings reads (`frame_alias`); the page tables hold the truth
+    /// page by page.
+    pub rights: Rights,
     pub backing: Backing,
 }
 
@@ -444,9 +449,31 @@ impl AddressSpace {
             vaddr,
             count,
             offset,
+            rights,
             backing: Backing::Frame(frame.clone()),
         });
         Ok(())
+    }
+
+    /// W^X across mappings (docs/proposals/2026-11-29-native-node.md): would mapping
+    /// `count` pages of `frame` from page `offset` with `rights` give this space the same
+    /// physical pages writable through one mapping and executable through another? Frames
+    /// are compared by the physical pages they cover, so a view of a frame (`FrameSub`)
+    /// is the frame. Walks every record: a map is rare beside what it maps.
+    pub fn frame_alias(&self, frame: &FrameObj, offset: u64, count: u64, rights: Rights) -> bool {
+        let (write, exec) = (rights.contains(Rights::WRITE), rights.contains(Rights::EXEC));
+        if !write && !exec {
+            return false;
+        }
+        let start = frame.phys.as_u64() + offset * 4096;
+        let end = start + count * 4096;
+        self.mappings.values().any(|m| match &m.backing {
+            Backing::Frame(f) => {
+                let s = f.phys.as_u64() + m.offset * 4096;
+                s < end && start < s + m.count * 4096 && ((exec && m.rights.contains(Rights::WRITE)) || (write && m.rights.contains(Rights::EXEC)))
+            }
+            Backing::Anon(..) => false,
+        })
     }
 
     /// The records reaching into [vaddr, end), highest first.
@@ -477,7 +504,7 @@ impl AddressSpace {
             crate::kprintln!("map_anon: {va:#x} has a page-table entry but no record");
             return Err(MapError::AlreadyMapped);
         }
-        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, backing: Backing::Anon(AnonRef::new(obj, &self.owner, vaddr, offset, count, rights)) });
+        self.mappings.insert(vaddr, Mapping { vaddr, count, offset, rights, backing: Backing::Anon(AnonRef::new(obj, &self.owner, vaddr, offset, count, rights)) });
         Ok(())
     }
 
@@ -575,7 +602,7 @@ impl AddressSpace {
             let m = self.mappings.remove(&k).expect("a record just seen");
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
-                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, backing: m.backing.piece(&self.owner, span.start, span.offset, span.pages) });
+                self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, rights: m.rights, backing: m.backing.piece(&self.owner, span.start, span.offset, span.pages) });
             }
             gone.push(m);
         }
@@ -852,6 +879,13 @@ impl AddressSpace {
                     Ok(flush) => flush.flush(),
                     Err(_) => return Err(MapError::NotMapped),
                 }
+            }
+        }
+        // The records that lie wholly in the range have lost the rights too.
+        let end = vaddr + count * 4096;
+        for (_, m) in self.mappings.range_mut(vaddr..end) {
+            if m.end() <= end {
+                m.rights &= rights | Rights::READ;
             }
         }
         Ok(())

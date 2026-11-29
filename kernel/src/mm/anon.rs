@@ -72,6 +72,8 @@ struct Reg {
     count: u64,
     vaddr: u64,
     owner: Weak<Process>,
+    /// The rights the record maps the pages with (the W^X rule across mappings, `alias`).
+    rights: Rights,
 }
 
 struct Inner {
@@ -111,7 +113,7 @@ impl AnonRef {
         let mut inner = obj.inner.lock();
         let id = inner.next_reg;
         inner.next_reg += 1;
-        inner.regs.push(Reg { id, first, count, vaddr, owner: owner.clone() });
+        inner.regs.push(Reg { id, first, count, vaddr, owner: owner.clone(), rights });
         drop(inner);
         AnonRef { obj: obj.clone(), rights, reg: id }
     }
@@ -137,6 +139,33 @@ pub enum Cow {
 }
 
 impl AnonMem {
+    /// W^X across mappings (docs/proposals/2026-11-29-native-node.md): would mapping
+    /// `count` pages from `first` with `rights` into `owner`'s space give that process the
+    /// same pages writable through one mapping and executable through another? Also true
+    /// for an executable mapping of an object that holds pages of frame objects (`attach`):
+    /// those pages are the frames' own until written here, so a writable mapping of the
+    /// frame would change what this one runs. (A clone is not the same pages in this
+    /// sense: either side's write gets its own copy.)
+    pub fn alias(&self, owner: &Weak<Process>, first: u64, count: u64, rights: Rights) -> bool {
+        let (write, exec) = (rights.contains(Rights::WRITE), rights.contains(Rights::EXEC));
+        if !write && !exec {
+            return false;
+        }
+        let inner = self.inner.lock();
+        if exec && !inner.images.is_empty() {
+            return true;
+        }
+        inner.regs.iter().any(|r| {
+            r.first < first + count && first < r.first + r.count && Weak::ptr_eq(&r.owner, owner) && ((exec && r.rights.contains(Rights::WRITE)) || (write && r.rights.contains(Rights::EXEC)))
+        })
+    }
+
+    /// Does a native process (one the W^X rule is for) map pages of this object
+    /// executable? Such an object takes no frames' pages (`attach`).
+    fn runs_native(inner: &Inner) -> bool {
+        inner.regs.iter().any(|r| r.rights.contains(Rights::EXEC) && r.owner.upgrade().is_some_and(|p| !p.flags.contains(prism_abi::ProcFlags::FOREIGN_ABI)))
+    }
+
     /// Charge the table frames a set of `index` would add (false: the pool is spent).
     fn charge_tables(&self, inner: &mut Inner, index: u64) -> bool {
         let n = inner.tree.frames_to_set(index);
@@ -227,6 +256,10 @@ impl AnonMem {
         inner.tree.for_each_in(first, end, |_, _| busy = true);
         if busy {
             return Err(Error::AlreadyMapped);
+        }
+        // The other half of `alias`: no frames' pages into what a native process runs.
+        if Self::runs_native(&inner) {
+            return Err(Error::NoRights);
         }
         for i in 0..count {
             let pfn = base + fpage + i;
