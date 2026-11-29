@@ -5,6 +5,7 @@
 //!   kernel-x86_64          PrismCore ELF
 //!   ramdisk                ustar archive of user programs
 //!   unlock                 64 KiB of zeros: the unlock record authd keeps (setup proposal S4)
+//!   host                   16 KiB of zeros: the machine's own settings (roadmap Section 6.2)
 //! then `prism-meta` (META_MIB) and `prism-data` (the rest of a DISK_GIB disk): the CasFS
 //! pool's metadata and chunk partitions, which `casd` formats on first use. The ESP has a fixed size, so the
 //! two later partitions start at fixed sectors: the image file is DISK_GIB (sparse), and a
@@ -40,6 +41,17 @@ pub const UNLOCK_BYTES: u64 = 64 * 1024;
 pub fn unlock_file(near: &Path) -> PathBuf {
     let p = near.with_file_name("unlock.bin");
     fs::write(&p, vec![0u8; UNLOCK_BYTES as usize]).expect("write unlock.bin");
+    p
+}
+
+/// The host record's file on the ESP (`host`, prism_abi::host): a machine's own settings,
+/// empty in every image and written in place by init for the console.
+pub const HOST_BYTES: u64 = 16 * 1024;
+
+/// A zero file of the host record's size, next to `near`.
+pub fn host_file(near: &Path) -> PathBuf {
+    let p = near.with_file_name("host.bin");
+    fs::write(&p, vec![0u8; HOST_BYTES as usize]).expect("write host.bin");
     p
 }
 
@@ -116,6 +128,7 @@ pub fn create_uefi_image(kernel: &Path, ramdisk: &Path, efi_loader: &Path, out_i
             ("efi/boot/bootx64.efi", efi_loader),
             ("kernel-x86_64", &padded),
             ("unlock", &unlock),
+            ("host", &host_file(out_img)),
             ("ramdisk", ramdisk),
         ],
         &fat_path,

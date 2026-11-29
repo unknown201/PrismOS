@@ -38,7 +38,7 @@ pub fn installer_template(kernel: &Path, efi: &Path, out: &Path) -> (Vec<u8>, St
     drop(f);
     let fat = dir.join("esp.fat");
     let unlock = image::unlock_file(&padded);
-    image::create_fat(&[("efi/boot/bootx64.efi", efi), ("kernel-x86_64", &padded), ("unlock", &unlock), ("ramdisk", &slot)], &fat, ESP_MIB * 1024 * 1024);
+    image::create_fat(&[("efi/boot/bootx64.efi", efi), ("kernel-x86_64", &padded), ("unlock", &unlock), ("host", &image::host_file(&padded)), ("ramdisk", &slot)], &fat, ESP_MIB * 1024 * 1024);
     let img = fs::read(&fat).unwrap();
     let _ = fs::remove_file(&slot);
     let _ = fs::remove_file(&fat);

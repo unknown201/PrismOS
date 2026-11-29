@@ -1,0 +1,122 @@
+//! The machine's own settings (single-guest roadmap, Section 6.2): what belongs to one
+//! machine and not to the cluster, and is read before its store opens. Under a hypervisor
+//! the host passes them (QEMU `-fw_cfg name=opt/prism/<name>`); a machine on the metal has
+//! no such host, and reads them from the host record, a small fixed file on its ESP that
+//! only the console changes (`svc host set`). Nothing secret is kept there, and a setting
+//! that is nowhere has its safe value.
+
+use alloc::string::String;
+use alloc::vec::Vec;
+
+use prism_abi::{blk, host};
+use prism_rt::ipc;
+use spin::Mutex;
+
+/// The record's lines as last read or written (None: not read yet).
+static RECORD: Mutex<Option<Vec<(String, String)>>> = Mutex::new(None);
+
+struct Esp;
+
+impl prism_esp::Sectors for Esp {
+    fn read(&mut self, lba: u64) -> Result<[u8; 512], String> {
+        let r = ipc::Message::new(blk::READ).word(lba).word(blk::PART_ESP).call(*crate::BLOCK.lock()).map_err(|e| alloc::format!("blkd: {e:?}"))?;
+        let mut s = [0u8; 512];
+        if r.label() != 0 || r.bytes_at(0, &mut s) != 512 {
+            return Err(alloc::format!("ESP read at {lba} failed"));
+        }
+        Ok(s)
+    }
+
+    fn write(&mut self, lba: u64, data: &[u8; 512]) -> Result<(), String> {
+        match ipc::Message::new(blk::WRITE).word(lba).word(blk::PART_ESP).bytes(data).call(*crate::BLOCK.lock()) {
+            Ok(r) if r.label() == 0 => Ok(()),
+            _ => Err(alloc::format!("ESP write at {lba} failed")),
+        }
+    }
+}
+
+/// The lines of a record's bytes; nothing when it was never written (zeros) or is not one.
+fn parse(raw: &[u8]) -> Vec<(String, String)> {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let Ok(text) = core::str::from_utf8(&raw[..end]) else { return Vec::new() };
+    let mut lines = text.lines();
+    if lines.next() != Some(host::MAGIC) {
+        return Vec::new();
+    }
+    lines
+        .filter_map(|l| l.split_once('='))
+        .map(|(k, v)| (String::from(k.trim()), String::from(v.trim())))
+        .filter(|(k, v)| !v.is_empty() && host::NAMES.iter().any(|n| n.0 == k))
+        .collect()
+}
+
+/// The record, read from the ESP once (the block service must be up). A machine with no
+/// disk, no ESP or an ESP made before the record existed has an empty one.
+fn record() -> Vec<(String, String)> {
+    let mut r = RECORD.lock();
+    if r.is_none() {
+        let read = prism_esp::Fat::open(&mut Esp).and_then(|fat| fat.read(&mut Esp, host::FILE));
+        *r = Some(read.map(|raw| parse(&raw)).unwrap_or_default());
+    }
+    r.clone().unwrap()
+}
+
+/// Setting `name`: the hypervisor's, else the host record's, else None.
+pub fn setting(name: &str) -> Option<Vec<u8>> {
+    crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")).or_else(|| record().into_iter().find(|l| l.0 == name).map(|l| l.1.into_bytes()))
+}
+
+/// The console's request: `show`, or `set <name> <value>` (no value: the line is removed).
+pub fn request(text: &str) -> Result<String, String> {
+    let mut words = text.split_whitespace();
+    match words.next() {
+        Some("show") | None => {
+            let lines = record();
+            let mut out = String::new();
+            for (name, what) in host::NAMES {
+                let from_host = crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")).map(|v| String::from_utf8_lossy(v.trim_ascii()).into_owned());
+                let recorded = lines.iter().find(|l| l.0 == name).map(|l| l.1.clone());
+                let (value, source) = match (from_host, recorded) {
+                    (Some(v), Some(r)) => (v, alloc::format!("the hypervisor; the host record's {r:?} is not used")),
+                    (Some(v), None) => (v, String::from("the hypervisor")),
+                    (None, Some(r)) => (r, String::from("the host record")),
+                    (None, None) => (String::from("-"), String::from("not set")),
+                };
+                out.push_str(&alloc::format!("{name} = {value}   [{source}]   {what}\n"));
+            }
+            Ok(out)
+        }
+        Some("set") => {
+            let name = words.next().ok_or("usage: svc host set <name> [<value>]")?;
+            if !host::NAMES.iter().any(|n| n.0 == name) {
+                return Err(alloc::format!("{name} is not a host setting (svc host show lists them)"));
+            }
+            let value = words.collect::<Vec<_>>().join(" ");
+            if !value.bytes().all(|b| (0x20..0x7F).contains(&b)) {
+                return Err(String::from("a value is printable ASCII on one line"));
+            }
+            let mut lines = record();
+            lines.retain(|l| l.0 != name);
+            if !value.is_empty() {
+                lines.push((String::from(name), value.clone()));
+            }
+            let mut text = alloc::format!("{}\n", host::MAGIC);
+            for (k, v) in &lines {
+                text.push_str(&alloc::format!("{k} = {v}\n"));
+            }
+            if text.len() > host::BYTES {
+                return Err(String::from("the host record is full"));
+            }
+            let fat = prism_esp::Fat::open(&mut Esp).map_err(|e| alloc::format!("this machine has no boot partition to keep it on ({e})"))?;
+            fat.write(&mut Esp, host::FILE, text.as_bytes(), true)
+                .map_err(|e| alloc::format!("the boot partition has no host record (it was made before there was one): {e}"))?;
+            *RECORD.lock() = Some(lines);
+            Ok(if value.is_empty() {
+                alloc::format!("{name}: removed from the host record; in effect at the next start")
+            } else {
+                alloc::format!("{name} = {value}: in the host record; in effect at the next start")
+            })
+        }
+        Some(other) => Err(alloc::format!("svc host {other}: show, or set <name> [<value>]")),
+    }
+}
