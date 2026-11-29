@@ -73,6 +73,12 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
             v.push((prog.to_string(), Src::Program(prog)));
         }
     }
+    // C programs: built by clang when the build PC has it (native_c), left out otherwise.
+    for &prog in crate::native_c::C_PROGRAMS {
+        if sel.has(owner(&format!("C program {prog}"), packages::of_program(prog))) {
+            v.push((prog.to_string(), Src::Program(prog)));
+        }
+    }
     v.push(("build.txt".into(), Src::Bytes(build.as_bytes().to_vec())));
     if let Ok(repo) = fs::read_to_string(root.join("vm").join("pkg-repo.txt")) {
         let repo = repo.trim();

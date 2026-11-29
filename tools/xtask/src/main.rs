@@ -28,6 +28,7 @@
 
 mod image;
 mod media;
+mod native_c;
 mod optional;
 mod pin;
 use pin::pin_rootfs;
@@ -95,7 +96,7 @@ const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder",
 /// prism-frigate, is added by the volume itself).
 fn test_only(root: &Path, out: &Path) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for p in TEST_PROGRAMS {
+    for p in TEST_PROGRAMS.iter().chain(native_c::C_PROGRAMS) {
         names.push(p.to_string());
         names.push(format!("{p}.manifest.toml"));
     }
@@ -623,6 +624,10 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             continue;
         }
         let data = match src {
+            ramdisk::Src::Program(prog) if native_c::C_PROGRAMS.contains(&prog) => match native_c::build(root, out, prog, opts) {
+                Some(bin) => publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program")),
+                None => continue,
+            },
             ramdisk::Src::Program(prog) => {
                 let bin = build_target_pkg(root, prog, opts);
                 publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read user binary"))
@@ -1015,6 +1020,8 @@ fn clippy(root: &Path) {
         "prism-tar",
         "--package",
         "prism-rt",
+        "--package",
+        "prism-crt",
         "--package",
         "prism-web",
     ]);
