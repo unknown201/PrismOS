@@ -86,7 +86,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K3 | M3 | Fault delivery: a process registers one handler entry and an alternate stack; a user fault that would kill the thread instead enters the handler with the registers and flags saved, and `FaultReturn` restores them | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
 | K4 | M3 | W^X as policy (below) | policy must be enforced where mappings are made |
 | K5 | later | AVX state saved on switch (XSAVE) | only if a build needs AVX; V8 runs on SSE |
-| K6 | M1 | A source of random bytes a program can ask (a kernel call seeded as casd and authd seed theirs, or a service) | `getrandom` today is the CPU's RDRAND or ENOSYS; a libc needs it on every CPU (stack protector, hash seeds, OpenSSL) |
+| K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails. On a CPU with neither instruction the seed is jitter alone | a kernel pool shared by all programs would be better on such CPUs and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
 netd signals a bit when any subscribed socket changes, a kernel timer signals another, a
@@ -155,7 +155,7 @@ volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app
 
 Known limits of the bottom half so far: no console input, no file-backed `mmap`, no
 executable memory (refused until K4), addresses only inside its own 1 TiB arena, one
-thread, `getrandom` only where the CPU has RDRAND (K6).
+thread, random bytes on a CPU without RDRAND or RDSEED are seeded from timing jitter alone (K6).
 
 ## Tests and rules
 

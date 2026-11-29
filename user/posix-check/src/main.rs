@@ -228,8 +228,19 @@ fn devices(k: &mut Check) {
     k.step("standard output is a terminal (TIOCGWINSZ)", tty == 0 && winsize[1] == 80, format!("{} x {}", winsize[1], winsize[0]));
     let mut seed = [0u8; 32];
     let n = call(nr::GETRANDOM, [seed.as_mut_ptr() as i64, 32, 0, 0, 0, 0]);
-    // -ENOSYS on a CPU without RDRAND is the honest answer, not a failure of this test.
-    k.step("getrandom (the CPU's generator, or ENOSYS without one)", (n == 32 && seed.iter().any(|&x| x != 0)) || n == -38, format!("{n}"));
+    let mut other = [0u8; 32];
+    call(nr::GETRANDOM, [other.as_mut_ptr() as i64, 32, 0, 0, 0, 0]);
+    // 100 KiB more: past the point where the generator is keyed again.
+    let mut big = alloc::vec![0u8; 100 << 10];
+    let m = call(nr::GETRANDOM, [big.as_mut_ptr() as i64, big.len() as i64, 0, 0, 0, 0]);
+    let ones: u32 = big.iter().map(|b| b.count_ones()).sum();
+    let balanced = (ones as i64 - (big.len() as i64 * 4)).abs() < big.len() as i64 / 50;
+    k.step("getrandom: 32 bytes twice differ, 100 KiB has half its bits set", n == 32 && seed != other && seed.iter().any(|&x| x != 0) && m == big.len() as i64 && balanced, format!("{n} {m}, {ones} of {} bits", big.len() * 8));
+    let fd = call(nr::OPEN, [c("/dev/urandom").as_ptr() as i64, O_RDONLY, 0, 0, 0, 0]);
+    let mut dev = [0u8; 16];
+    let n = call(nr::READ, [fd, dev.as_mut_ptr() as i64, 16, 0, 0, 0]);
+    call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    k.step("/dev/urandom reads random bytes", n == 16 && dev.iter().any(|&x| x != 0) && dev[..] != seed[..16], format!("{n}"));
     let unknown = call(999, [0; 6]);
     k.step("a call nobody implements is ENOSYS", unknown == -38, format!("{unknown}"));
     // What C `main` will get.

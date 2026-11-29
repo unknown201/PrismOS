@@ -11,14 +11,14 @@
 //! pool. A call this half does not implement returns `-ENOSYS` and is logged once; nothing
 //! pretends to have worked.
 //!
-//! Not here yet: threads and futexes (M2), fault handlers (M3), sockets and waiting (M4),
-//! file-backed `mmap`, console input.
+//! Not here yet: sockets and waiting (M4), file-backed `mmap`, console input.
 #![no_std]
 
 extern crate alloc;
 
 mod fs;
 mod mm;
+mod random;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -247,34 +247,13 @@ fn sleep(ts: i64) -> R {
 
 // --- random bytes ---------------------------------------------------------------------------------
 
-/// The CPU's generator (RDRAND). There is no kernel source of random bytes for a program;
-/// on a CPU without the instruction the call fails rather than hand out something weaker.
 fn getrandom(at: i64, len: i64) -> R {
     // SAFETY: the C library's buffer.
     __random(unsafe { bytes_mut(at, len)? })
 }
 
 pub(crate) fn __random(out: &mut [u8]) -> R {
-    if core::arch::x86_64::__cpuid(1).ecx & (1 << 30) == 0 {
-        return Err(ENOSYS);
-    }
-    for chunk in out.chunks_mut(8) {
-        let mut word = 0u64;
-        let mut ok = false;
-        for _ in 0..32 {
-            let carry: u8;
-            // SAFETY: RDRAND is present (checked above).
-            unsafe { core::arch::asm!("rdrand {w}", "setc {c}", w = out(reg) word, c = out(reg_byte) carry, options(nomem, nostack)) };
-            if carry != 0 {
-                ok = true;
-                break;
-            }
-        }
-        if !ok {
-            return Err(EIO);
-        }
-        chunk.copy_from_slice(&word.to_le_bytes()[..chunk.len()]);
-    }
+    random::fill(out);
     Ok(out.len() as i64)
 }
 
