@@ -45,6 +45,8 @@ pub(crate) enum Kind {
     Console,
     Null,
     Random,
+    /// A read-only file made up here (`/etc/resolv.conf` from the network's DNS server).
+    Text { data: Vec<u8>, pos: usize },
     /// A store node open through `handle`.
     File { handle: u64, id: u64, pos: u64 },
     /// A folder; its listing is taken when it is first read.
@@ -56,8 +58,9 @@ pub(crate) struct Desc {
     pub kind: Kind,
     /// The O_ flags it was opened with (access mode, O_APPEND, O_NONBLOCK).
     pub flags: i64,
-    /// The epoll instance a socket is registered in (its watch set at netd).
-    pub epoll: Option<u64>,
+    /// The epoll instance it is registered in (one: the instance a wait outside it gives
+    /// it back to).
+    pub epoll: Option<alloc::sync::Weak<crate::net::Epoll>>,
 }
 
 pub struct Files {
@@ -171,6 +174,17 @@ impl Files {
                         Entry::Node(id) => id,
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => st.create(&[], Some(path), false).map_err(errno)?,
+                    // What a C library's resolver reads, when the store holds (or shows) no such
+                    // files: the DNS server the program's network was told, and localhost.
+                    Err(_) if !writing && matches!(path, "/etc/resolv.conf" | "/etc/hosts") => {
+                        let data = if path == "/etc/hosts" {
+                            Vec::from(&b"127.0.0.1 localhost\n"[..])
+                        } else {
+                            let server = crate::net::dns_server().ok_or(ENOENT)?.to_be_bytes();
+                            alloc::format!("nameserver {}.{}.{}.{}\n", server[0], server[1], server[2], server[3]).into_bytes()
+                        };
+                        return self.install(Arc::new(Mutex::new(Desc { kind: Kind::Text { data, pos: 0 }, flags, epoll: None })), flags & O_CLOEXEC != 0, 0);
+                    }
                     Err(e) => return Err(errno(e)),
                 };
                 let how = (if writing { s::OPEN_WRITE } else { 0 }) | (if writing && flags & O_TRUNC != 0 { s::OPEN_TRUNC } else { 0 });
@@ -225,6 +239,15 @@ impl Files {
             // Lines typed at the console are not wired up yet.
             Kind::Console => Err(ENOSYS),
             Kind::Dir { .. } => Err(EISDIR),
+            Kind::Text { data, pos } => {
+                let off = at.map_or(*pos, |a| a as usize).min(data.len());
+                let n = (data.len() - off).min(out.len());
+                out[..n].copy_from_slice(&data[off..off + n]);
+                if at.is_none() {
+                    *pos = off + n;
+                }
+                Ok(n as i64)
+            }
             Kind::File { handle, pos, .. } => {
                 let off = at.unwrap_or(*pos);
                 let st = store();
@@ -248,7 +271,7 @@ impl Files {
             Kind::Null => Ok(data.len() as i64),
             Kind::Net(_) => Err(EINVAL),
             Kind::Console => console_write(data),
-            Kind::Random => Err(EBADF),
+            Kind::Random | Kind::Text { .. } => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
             Kind::File { handle, id, pos } => {
                 let st = store();
@@ -281,6 +304,17 @@ impl Files {
                 *pos = to as u64;
                 Ok(to)
             }
+            Kind::Text { data, pos } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => *pos as i64,
+                    2 => data.len() as i64,
+                    _ => return Err(EINVAL),
+                };
+                let to = base.checked_add(offset).filter(|&v| v >= 0).ok_or(EINVAL)?;
+                *pos = to as usize;
+                Ok(to)
+            }
             Kind::Dir { next, .. } if offset == 0 && whence == 0 => {
                 *next = 0;
                 Ok(0)
@@ -295,6 +329,7 @@ impl Files {
         match &d.kind {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
             Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
+            Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
             Kind::File { id, .. } => {
                 let st = store().stat(*id).map_err(errno)?;
                 put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)

@@ -158,9 +158,108 @@ fn waiters(k: &mut Check) {
     let _ = AtomicU32::new(0);
 }
 
+fn sockaddr(ip: [u8; 4], port: u16) -> [u8; 16] {
+    let mut sa = [0u8; 16];
+    sa[0] = 2;
+    sa[2..4].copy_from_slice(&port.to_be_bytes());
+    sa[4..8].copy_from_slice(&ip);
+    sa
+}
+
+/// Datagram sockets on the program's own network: two of them talk over the loopback
+/// address, by `sendto`/`recvfrom`, connected, through `poll` and in an epoll instance.
+fn datagrams(k: &mut Check) {
+    const DGRAM: i64 = 2;
+    let a = call(nr::SOCKET, [2, DGRAM | NONBLOCK, 0, 0, 0, 0]);
+    let b = call(nr::SOCKET, [2, DGRAM | NONBLOCK, 0, 0, 0, 0]);
+    let at = sockaddr([0, 0, 0, 0], 9000);
+    let bound = call(nr::BIND, [a, at.as_ptr() as i64, 16, 0, 0, 0]);
+    let again = call(nr::BIND, [b, at.as_ptr() as i64, 16, 0, 0, 0]);
+    let mut buf = [0u8; 2048];
+    let empty = call(nr::RECVFROM, [a, buf.as_mut_ptr() as i64, 2048, 0, 0, 0]);
+    k.step("UDP sockets: bind to port 9000, a second bind of it is EADDRINUSE, nothing waiting is EAGAIN", a >= 3 && b >= 3 && bound == 0 && again == -98 && empty == -11, format!("{a} {b} {bound} {again} {empty}"));
+
+    let home = sockaddr([127, 0, 0, 1], 9000);
+    let sent = call(nr::SENDTO, [b, b"ping".as_ptr() as i64, 4, 0, home.as_ptr() as i64, 16]);
+    let (ready, answers) = crate::io::poll(&[(a, 1)], 1000);
+    let (mut from, mut from_len) = ([0u8; 16], 16u32);
+    let got = call(nr::RECVFROM, [a, buf.as_mut_ptr() as i64, 2048, 0, from.as_mut_ptr() as i64, &mut from_len as *mut u32 as i64]);
+    let (mut own, mut own_len) = ([0u8; 16], 16u32);
+    let named = call(nr::GETSOCKNAME, [b, own.as_mut_ptr() as i64, &mut own_len as *mut u32 as i64, 0, 0, 0]);
+    k.step(
+        "sendto, poll, recvfrom: the datagram and its source port",
+        sent == 4 && ready == 1 && answers == [1] && got == 4 && &buf[..4] == b"ping" && named == 0 && from[2..4] == own[2..4] && from[2..4] != [0, 0],
+        format!("{sent} {ready} {got} from port {} (its socket says {})", u16::from_be_bytes([from[2], from[3]]), u16::from_be_bytes([own[2], own[3]])),
+    );
+
+    // The answer goes to the source; the asker is connected and reads with plain `read`.
+    let connected = call(nr::CONNECT, [b, home.as_ptr() as i64, 16, 0, 0, 0]);
+    let answered = call(nr::SENDTO, [a, b"pong!".as_ptr() as i64, 5, 0, from.as_ptr() as i64, 16]);
+    let (ready, _) = crate::io::poll(&[(b, 1)], 1000);
+    let got = call(nr::READ, [b, buf.as_mut_ptr() as i64, 2048, 0, 0, 0]);
+    let big = [0u8; 2000];
+    let too_big = call(nr::WRITE, [b, big.as_ptr() as i64, 2000, 0, 0, 0]);
+    k.step("a connected UDP socket: write and read; a datagram over 1472 bytes is EMSGSIZE", connected == 0 && answered == 5 && ready == 1 && got == 5 && &buf[..5] == b"pong!" && too_big == -90, format!("{connected} {answered} {ready} {got} {too_big}"));
+
+    // In an epoll instance, level-triggered.
+    let ep = call(nr::EPOLL_CREATE1, [0; 6]);
+    let add = event(EPOLLIN, 55);
+    let r = call(nr::EPOLL_CTL, [ep, 1, a, add.as_ptr() as i64, 0, 0]);
+    let mut out = [0u8; 12];
+    let quiet = wait(ep, &mut out, 0);
+    call(nr::WRITE, [b, b"one".as_ptr() as i64, 3, 0, 0, 0]);
+    let (first, second) = (wait(ep, &mut out, 1000), wait(ep, &mut out, 0));
+    let got = call(nr::READ, [a, buf.as_mut_ptr() as i64, 2048, 0, 0, 0]);
+    let after = wait(ep, &mut out, 0);
+    k.step("a UDP socket in an epoll instance: readable while a datagram waits, not after", r == 0 && quiet == 0 && first == 1 && second == 1 && got == 3 && after == 0, format!("{r} {quiet} {first} {second} {got} {after}"));
+    for fd in [a, b, ep] {
+        call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    }
+}
+
+/// A name looked up the way a C library's resolver does it: the server from
+/// `/etc/resolv.conf`, a query in a datagram, `poll` for the answer. The answer depends on
+/// a resolver being reachable from the test machine: without one the step says so and
+/// does not fail.
+fn lookup(k: &mut Check) {
+    let path = b"/etc/resolv.conf\0";
+    let fd = call(nr::OPEN, [path.as_ptr() as i64, 0, 0, 0, 0, 0]);
+    let mut text = [0u8; 128];
+    let n = call(nr::READ, [fd, text.as_mut_ptr() as i64, 128, 0, 0, 0]);
+    call(nr::CLOSE, [fd, 0, 0, 0, 0, 0]);
+    let line = core::str::from_utf8(&text[..n.max(0) as usize]).unwrap_or("");
+    let server: Vec<u8> = line.trim().strip_prefix("nameserver ").map(|a| a.split('.').filter_map(|p| p.parse().ok()).collect()).unwrap_or_default();
+    k.step("/etc/resolv.conf names the network's DNS server", fd >= 3 && server.len() == 4, format!("{:?}", line.trim()));
+    if server.len() != 4 {
+        return;
+    }
+    // An A query for example.com, id 0x5157, recursion desired.
+    let mut q: Vec<u8> = Vec::from(&[0x51, 0x57, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0][..]);
+    for label in ["example", "com"] {
+        q.push(label.len() as u8);
+        q.extend_from_slice(label.as_bytes());
+    }
+    q.extend_from_slice(&[0, 0, 1, 0, 1]);
+    let s = call(nr::SOCKET, [2, 2, 0, 0, 0, 0]);
+    let to = sockaddr([server[0], server[1], server[2], server[3]], 53);
+    let sent = call(nr::SENDTO, [s, q.as_ptr() as i64, q.len() as i64, 0, to.as_ptr() as i64, 16]);
+    let (ready, _) = crate::io::poll(&[(s, 1)], 3000);
+    if ready == 1 {
+        let mut answer = [0u8; 512];
+        let n = call(nr::RECVFROM, [s, answer.as_mut_ptr() as i64, 512, 0, 0, 0]);
+        let ok = n >= 12 && answer[..2] == [0x51, 0x57] && answer[2] & 0x80 != 0;
+        k.step("a DNS query in a datagram is answered", sent == q.len() as i64 && ok, format!("{n} bytes, rcode {}, {} answers", answer[3] & 15, u16::from_be_bytes([answer[6], answer[7]])));
+    } else {
+        say(&format!("posix-check: skip a DNS query in a datagram: sent {sent}, no answer in 3 s (no resolver reachable from here)\n"));
+    }
+    call(nr::CLOSE, [s, 0, 0, 0, 0, 0]);
+}
+
 pub fn run(k: &mut Check) -> ! {
     let ep = waiting(k);
     waiters(k);
+    datagrams(k);
+    lookup(k);
     let listener = call(nr::SOCKET, [2, 1 | NONBLOCK, 0, 0, 0, 0]);
     // sockaddr_in: AF_INET, port 8080, any address.
     let mut sa = [0u8; 16];
