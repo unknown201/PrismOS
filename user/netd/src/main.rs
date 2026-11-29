@@ -210,8 +210,11 @@ fn new_tcp_socket(rx_kib: usize, tx_kib: usize) -> tcp::Socket<'static> {
     tcp::Socket::new(rx, tx)
 }
 
-fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, conn: TcpConn) -> usize {
-    match tcp.iter().position(|c| c.is_none()) {
+/// A new entry of a network's TCP table. Its socket is tagged with its place in the table:
+/// the stack tells the sockets it worked on by that (`poll_once`).
+fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, sockets: &mut SocketSet<'static>, conn: TcpConn) -> usize {
+    let handle = conn.handle;
+    let i = match tcp.iter().position(|c| c.is_none()) {
         Some(i) => {
             tcp[i] = Some(conn);
             i
@@ -220,7 +223,32 @@ fn tcp_insert(tcp: &mut Vec<Option<TcpConn>>, conn: TcpConn) -> usize {
             tcp.push(Some(conn));
             tcp.len() - 1
         }
+    };
+    sockets.set_tag(handle, i as u32);
+    i
+}
+
+/// `PRISM_NETD_CHECK=1` at build time: every poll also walks every socket and every TCP
+/// entry, and reports what the work lists missed (the stack's: a socket with something to
+/// send that was not dispatched; netd's: an entry whose readiness changed, or that should
+/// have been freed, and was not looked at). For the network stress tests; it costs the
+/// walks the lists save.
+const CHECK: bool = matches!(option_env!("PRISM_NETD_CHECK"), Some(v) if v.as_bytes()[0] == b'1');
+
+/// The check of netd's own list: what `continue_tcp` would do for entry `i` that has not
+/// been done.
+fn check_tcp(i: usize, tcp: &[Option<TcpConn>], sockets: &SocketSet<'static>) -> Option<&'static str> {
+    let c = tcp[i].as_ref()?;
+    let s = sockets.get::<tcp::Socket>(c.handle);
+    if c.closing && !s.is_open() {
+        return Some("closed and not freed");
     }
+    let now = if c.listening_port.is_some() {
+        (tcp.iter().flatten().any(|k| k.listener_of == Some(i) && acceptable(sockets.get::<tcp::Socket>(k.handle))), false, true)
+    } else {
+        (s.can_recv() || peer_finished(s), s.can_send(), s.is_open())
+    };
+    (now != c.last).then_some("readiness changed and nobody told")
 }
 
 /// The send buffer of a connection a server accepts. What is in flight is what this holds:
@@ -242,7 +270,7 @@ fn add_backlog_socket(sockets: &mut SocketSet<'static>, tcp: &mut Vec<Option<Tcp
     let handle = sockets.add(sock);
     let mut c = TcpConn::new(handle);
     c.listener_of = Some(lidx);
-    tcp_insert(tcp, c);
+    tcp_insert(tcp, sockets, c);
     true
 }
 
@@ -357,6 +385,12 @@ struct Net {
     udp: Vec<Option<UdpConn>>,
     /// Its watch sets (`net::TCP_WATCH`); a set's id is an index here.
     sets: Vec<Option<WatchSet>>,
+    /// TCP entries the next poll looks at besides the ones the stack worked on (an accept
+    /// leaves its listener to be asked again; a close its entry to be freed), and when
+    /// every entry was last looked at (uptime ms; once a second, for what only time
+    /// changes: a close the peer never finishes, a camera stream gone quiet).
+    dirty: Vec<u32>,
+    walked_ms: u64,
     /// The DNS servers its DHCP lease named (the first is told to callers of INFO).
     dns_servers: Vec<Ipv4Address>,
     /// Name lookups (ACME, the CA's and the DNS provider's APIs): a DNS socket once DHCP
@@ -374,8 +408,12 @@ impl Net {
         let mut iface = Interface::new(config, &mut QueueDevice { rx: &mut VecDeque::new(), nic, looped: &mut looped, local: &[], vlan: 0 }, now());
         iface.update_ip_addrs(|a| { let _ = a.push(IpCidr::Ipv4(Ipv4Cidr::new(Ipv4Address::LOCALHOST, 8))); });
         let mut sockets = SocketSet::new(Vec::new());
+        // The stack keeps lists of the TCP sockets with work instead of walking them all
+        // (third_party/smoltcp/PRISMOS.md).
+        sockets.set_lazy(true);
+        sockets.set_check(CHECK);
         let dhcp = dhcp.then(|| sockets.add(dhcpv4::Socket::new()));
-        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), udp: Vec::new(), sets: Vec::new(), dns_servers: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
+        Net { mac, iface, sockets, dhcp, ip: None, gateway: None, configured: false, started_ms: sys::uptime_ms(), announce: 0, tcp: Vec::new(), udp: Vec::new(), sets: Vec::new(), dirty: Vec::new(), walked_ms: 0, dns_servers: Vec::new(), dns: None, dns_queries: Vec::new(), next_query: 0 }
     }
 
     /// The DNS servers of this network (from its DHCP lease).
@@ -438,6 +476,8 @@ impl Net {
         if let Some(r) = gateway {
             let _ = self.iface.routes_mut().add_default_ipv4_route(r);
         }
+        // What a socket can send may have changed with the address and the route.
+        self.sockets.mark_all();
         self.ip = Some(addr);
         self.gateway = gateway;
         self.configured = true;
@@ -836,11 +876,41 @@ fn poll_stack(st: &mut Stack) -> (Option<u64>, bool) {
         }
     }
     // TCP connections: notify owners on readiness changes, free fully closed sockets.
+    // Only the entries something happened to: the ones the stack processed a segment for
+    // or dispatched (it tells them by their tag, their place in the table), and the ones
+    // a call left to be looked at. Once a second every entry, for what only time changes.
+    let now_ms = sys::uptime_ms();
     for net in core::iter::once(&mut *node).chain(vifs.iter_mut().map(|v| &mut v.net)) {
-        for i in 0..net.tcp.len() {
-            continue_tcp(i, &mut net.tcp, &mut net.sockets, &mut net.sets);
+        let Net { tcp, sockets, sets, dirty, walked_ms, udp, .. } = net;
+        sockets.take_touched(|tag| dirty.push(tag));
+        if now_ms.saturating_sub(*walked_ms) >= 1000 {
+            *walked_ms = now_ms;
+            dirty.clear();
+            for i in 0..tcp.len() {
+                continue_tcp(i, tcp, sockets, sets);
+            }
+        } else {
+            for i in dirty.drain(..) {
+                if (i as usize) < tcp.len() {
+                    continue_tcp(i as usize, tcp, sockets, sets);
+                }
+            }
         }
-        continue_udp(&mut net.udp, &mut net.sockets);
+        if CHECK {
+            static STACK_MISSED: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+            for i in 0..tcp.len() {
+                if let Some(what) = check_tcp(i, tcp, sockets) {
+                    dprintln!("netd: CHECK FAILED: TCP entry {i}: {what}");
+                    continue_tcp(i, tcp, sockets, sets);
+                }
+            }
+            // (One counter for all networks: said when any of them counted more.)
+            let missed = sockets.missed();
+            if missed != 0 && STACK_MISSED.fetch_max(missed, core::sync::atomic::Ordering::Relaxed) < missed {
+                dprintln!("netd: CHECK FAILED: the stack's work lists missed a socket ({missed} so far on this network)");
+            }
+        }
+        continue_udp(udp, sockets);
     }
     // A second poll flushes anything the handlers queued (PONGs, DHCP replies).
     let mut delay: Option<u64> = None;
@@ -1534,6 +1604,13 @@ fn import_tcp(net: &mut Net, blob: &[u8]) -> Result<usize, &'static str> {
         }
     }
     net.tcp = table;
+    for (i, c) in net.tcp.iter().enumerate() {
+        if let Some(c) = c {
+            net.sockets.set_tag(c.handle, i as u32);
+        }
+    }
+    // Every entry is looked at by the next poll.
+    net.walked_ms = 0;
     Ok(restored)
 }
 
@@ -1921,7 +1998,7 @@ fn serve(ep: CapSlot) -> ! {
                     let handle = net.sockets.add(sock);
                     let mut conn = TcpConn::new(handle);
                     conn.owner = person;
-                    Ok(tcp_insert(&mut net.tcp, conn) as u64)
+                    Ok(tcp_insert(&mut net.tcp, &mut net.sockets, conn) as u64)
                 })();
                 drop(st);
                 kick();
@@ -2067,9 +2144,11 @@ fn serve(ep: CapSlot) -> ! {
                 let unread = msg.len() >= 2 && msg.word(1) != 0;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
-                if let Some(Net { tcp, sockets, .. }) = net_of(node, vifs, my_net)
+                if let Some(Net { tcp, sockets, dirty, .. }) = net_of(node, vifs, my_net)
                     && let Some(c) = tcp.get_mut(h).and_then(|c| c.take())
                 {
+                    // The next poll looks at it: it is freed once it is closed.
+                    dirty.push(h as u32);
                     if let Some((ntf, _)) = c.subscriber {
                         let _ = cap::delete(ntf);
                     }
@@ -2172,7 +2251,7 @@ fn serve(ep: CapSlot) -> ! {
                     l.backlog_base = backlog as u8;
                     l.backlog_limit = limit as u16;
                     l.last = (false, false, true);
-                    let lidx = tcp_insert(tcp, l);
+                    let lidx = tcp_insert(tcp, sockets, l);
                     for _ in 0..backlog {
                         if !add_backlog_socket(sockets, tcp, lidx, port) {
                             return Err(1);
@@ -2192,7 +2271,7 @@ fn serve(ep: CapSlot) -> ! {
                 let mut st = STACK.lock();
                 let result = (|| {
                     let Stack { node, vifs, .. } = &mut *st;
-                    let Net { tcp, sockets, sets, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
+                    let Net { tcp, sockets, sets, dirty, .. } = net_of(node, vifs, my_net).ok_or(1u64)?;
                     let port = tcp.get(lidx).and_then(|c| c.as_ref()).and_then(|l| l.listening_port).ok_or(1u64)?;
                     let ready = tcp
                         .iter()
@@ -2229,6 +2308,10 @@ fn serve(ep: CapSlot) -> ! {
                         // What its watch set remembers of the listener is asked again.
                         mark(l, lidx, sets, false);
                     }
+                    // And the next poll looks at it: more may be waiting. At the accepted
+                    // connection too: what it is now is not what was just written down.
+                    dirty.push(lidx as u32);
+                    dirty.push(ready as u32);
                     Ok((ready as u64, rip as u64, rport as u64))
                 })();
                 drop(st);

@@ -36,6 +36,16 @@ pub(crate) struct Meta {
     pub(crate) handle: SocketHandle,
     /// See [NeighborState](struct.NeighborState.html).
     neighbor_state: NeighborState,
+    /// PrismOS (work lists, see `SocketSet::set_lazy`): the socket is on the list of
+    /// sockets to dispatch at the next egress; the time its own timers want it dispatched
+    /// (its entry in the set's timer list); it is on the list of sockets worked on since
+    /// the owner last asked; the owner's tag for it; the connection it is filed under for
+    /// incoming segments.
+    pub(crate) lazy_dirty: bool,
+    pub(crate) lazy_timer: Option<Instant>,
+    pub(crate) lazy_touched: bool,
+    pub(crate) lazy_tag: u32,
+    pub(crate) lazy_key: Option<(IpAddress, u16, IpAddress, u16)>,
 }
 
 impl Meta {
@@ -122,6 +132,11 @@ mod tests {
     fn meta() -> Meta {
         Meta {
             handle: SocketHandle::default(),
+            lazy_dirty: false,
+            lazy_timer: None,
+            lazy_touched: false,
+            lazy_tag: 0,
+            lazy_key: None,
             neighbor_state: NeighborState::Active,
         }
     }
