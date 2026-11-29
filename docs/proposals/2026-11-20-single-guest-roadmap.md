@@ -520,19 +520,37 @@ what it no longer gets.
 
 Order of work: `host_setting` with the ESP record and the console command (it unblocks
 the ZFS write list on the metal, and is small: the unlock record's reading and writing
-are the model); then share credentials in the store; the unattended unlock only after
-the decision.
+are the model); then share credentials in the store; then the unattended unlock
+(below).
 
-**For Josh to decide: does the machine unlock itself after a power cut?** Three ways.
-(a) No: after any restart someone opens the unlock page and touches a passkey, from any
-device on the LAN. Nothing to build, and a stolen machine stays locked. (b) The key
-sealed by the board's TPM (the firmware TPM this board has), released only to the same
-firmware and boot chain: unattended restarts, a stolen machine unlocks itself where it
-is plugged in unless a PIN is added, and it is a new driver and a new key slot. (c) The
-key in a file on a USB stick left in the machine: what the VM effectively has now, the
-least work after (a), and no protection if the stick is taken with it. I recommend (a)
-to start with, since the store on this host holds the only copy of the photos once
-Proxmox is gone, and (b) when the restarts become a nuisance.
+**Decided (Josh, 2026-11-29): the machine unlocks itself, by the TPM by default, and the
+way is a setting the user can change.** So:
+
+- `unlock = tpm` is the default on a machine that has a TPM: when the store is first
+  unlocked on the machine (setup, or a join), the cluster secret is sealed by the TPM
+  into a new slot of the unlock record, released only to the same firmware and boot
+  chain. At every later start init asks the TPM for it before anything else and the
+  node comes up with nobody present. A firmware or boot change the TPM does not accept
+  (and a PrismOS update that changes the measured boot chain, until the slot is sealed
+  again while unlocked) leaves the node locked and at its unlock page, which is the
+  failure wanted.
+- `unlock = person`: no TPM slot; the unlock page with a passkey or the join key at
+  every start. Choosing it removes the TPM slot.
+- `unlock = file`: the key from a file on a removable disk, for a machine with no TPM.
+- With no TPM and no file the node behaves as `person` and says so.
+
+The setting is a line of the host record (`host set unlock tpm|person|file`), changed at
+the console like the others; the unlock page and `store unlock` always work, whichever
+is set, so a machine whose TPM refuses is never stranded. What a self-unlocking machine
+gives up is stated where the setting is shown: someone who takes the whole machine can
+start it and reach its services (not read its disks elsewhere). A TPM PIN would close
+that and bring the person back; it is not planned.
+
+To build: a TPM 2.0 driver (the board's firmware TPM answers through the CRB interface
+in memory; QEMU with `swtpm` is the stand-in, and `swtpm` has to be found for this PC or
+the work tested in the Alpine VM first), the seal and unseal commands with a policy over
+the boot measurements, the slot in the unlock record, and the setting. This comes after
+`host_setting` itself, which it needs.
 
 ## 7. Memory
 
@@ -671,7 +689,8 @@ check connects its clients one after the other.
 Answered on 2026-11-20: the end state is bare metal (Section 1); `sdb` may be used if it
 is empty, which it is (Stage 6 step 4); nothing is to be bought, and the pool's drives
 stay on USB (Sections 6 and 6.1); the GPU is to be shared between processes and a console
-is not assumed (Section 5.1, Stage 6 step 5).
+is not assumed (Section 5.1, Stage 6 step 5). Answered on 2026-11-29: the machine unlocks
+itself after a restart, by the TPM by default, the way being a setting (Section 6.2).
 
 Open, in the order they block work:
 
@@ -705,5 +724,3 @@ Open, in the order they block work:
     at the missing `frigate` storage, VM 150's retirement, container 127's disk at 99%.
 11. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
     the guest off), or get a name through the gateway and clients are repointed?
-8. **Unlocking after a power cut** (Section 6.2): a person with a passkey each time, the
-   board's TPM, or a key on a USB stick. The first needs nothing built.
