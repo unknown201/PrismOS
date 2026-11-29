@@ -224,8 +224,31 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(0)
         }
         Syscall::ThreadExit => {
+            // The word a joiner waits on (rdi, 0 for none): cleared and its waiters woken
+            // here, where the thread has run its last user instruction. A bad address is
+            // the program's loss, not a reason to keep the thread.
+            if a != 0 && a.is_multiple_of(4) && !cur.is_foreign() && crate::mm::addrspace::touch(&proc_, a, 4, true).is_ok() {
+                if crate::futex::write_user_u32(&proc_.space, a, 0) {
+                    crate::futex::wake_in(&proc_, a, u32::MAX);
+                }
+            }
             sched::exit_current();
             Ok(Outcome::Blocked)
+        }
+        Syscall::ThreadSetFsBase => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            cur.fs_base.store(a, core::sync::atomic::Ordering::Relaxed);
+            // In force now, and at every switch back to this thread (`sched::switch_to`).
+            x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(if a != 0 { a } else { cur.ipc_vaddr }));
+            ok(0)
+        }
+        Syscall::FutexWait => {
+            if cur.is_foreign() {
+                return Err(Error::InvalidArgument);
+            }
+            crate::futex::wait_native(cur, a, b as u32, c)
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
         Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),

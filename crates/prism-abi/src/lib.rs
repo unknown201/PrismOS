@@ -47,6 +47,10 @@ pub enum Syscall {
     /// (ptr, len): write bytes to the kernel debug log.
     DebugLog = 0,
     Yield = 1,
+    /// (clear address | 0): the calling thread ends. With an address (a 4-byte aligned
+    /// word of the process), the kernel writes 0 there and wakes the word's futex waiters
+    /// once the thread can run no more user code: what a `pthread_join` waits for before
+    /// it frees the thread's stack.
     ThreadExit = 2,
     /// -> uptime in milliseconds
     Uptime = 3,
@@ -157,6 +161,20 @@ pub enum Syscall {
     /// Wake futex waiters of a word in a process: (process, address, max). For the
     /// supervisor of foreign threads, whose futex waits the kernel holds.
     FutexWake = 81,
+    /// (base): the calling native thread's FS base from now on (its thread-local storage;
+    /// a user-half address). Saved with the thread: it follows it across context switches
+    /// and CPUs. Until a thread calls this its FS base is its IPC page, as before; its GS
+    /// base is always its IPC page, which is how a runtime that gave FS to a C library
+    /// finds its `ThreadBlock` (`prism-rt`'s feature `tls`). InvalidArgument for a foreign
+    /// thread (its supervisor sets FS through the register reply) or a kernel address.
+    ThreadSetFsBase = 95,
+    /// (address, expected, timeout in microseconds | 0 for none): sleep while the 32-bit
+    /// word at `address` in the caller's process holds `expected`, until `FutexWake` on
+    /// that address (returns 0). `WouldBlock` if the word holds something else (checked
+    /// under the lock a waker takes, so a change followed by a wake is never missed),
+    /// `TimedOut` after the timeout, `Fault` for a word not mapped or misaligned. The key
+    /// is (process, address): one process cannot wait on or wake another's words.
+    FutexWait = 96,
     /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
@@ -313,6 +331,8 @@ impl Syscall {
             92 => AnonAttach,
             93 => MemTouch,
             94 => FrameSub,
+            95 => ThreadSetFsBase,
+            96 => FutexWait,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -355,6 +375,8 @@ pub enum Error {
     Unsupported = -15,
     /// The process holds device or foreign capabilities and cannot be migrated.
     NotMovable = -16,
+    /// A wait's timeout passed (`FutexWait`).
+    TimedOut = -17,
 }
 
 impl Error {
@@ -377,6 +399,7 @@ impl Error {
             -14 => Fault,
             -15 => Unsupported,
             -16 => NotMovable,
+            -17 => TimedOut,
             _ => return None,
         })
     }

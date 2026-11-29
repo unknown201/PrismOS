@@ -142,9 +142,15 @@ pub fn yield_now() {
 }
 
 pub fn thread_exit() -> ! {
+    thread_exit_clearing(0)
+}
+
+/// End this thread; the kernel then writes 0 to the word at `clear` (0: none) and wakes
+/// its futex waiters (`thread::futex_wait`): what a join waits for.
+pub fn thread_exit_clearing(clear: u64) -> ! {
     // The blocks this thread kept for itself are the other threads' again.
     crate::mem::heap::thread_done();
-    syscall0(Syscall::ThreadExit);
+    syscall1(Syscall::ThreadExit, clear);
     loop {
         core::hint::spin_loop();
     }

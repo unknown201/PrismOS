@@ -89,6 +89,20 @@ pub fn futex_wake(process: CapSlot, addr: u64, max: u32) -> Result<u64> {
     check(syscall3(Syscall::FutexWake, process as u64, addr, max as u64))
 }
 
+/// Sleep while the word at `addr` holds `expected`, until `futex_wake(0, addr, ..)` or
+/// for at most `timeout_us` microseconds (0: no limit). `WouldBlock`: the word holds
+/// something else; `TimedOut`.
+pub fn futex_wait(addr: *const core::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) -> Result<()> {
+    check(syscall3(Syscall::FutexWait, addr as u64, expected as u64, timeout_us)).map(|_| ())
+}
+
+/// This thread's FS base from now on (a C library's thread pointer). Only in a program
+/// built with the feature `tls`: without it the runtime itself reads FS.
+#[cfg(feature = "tls")]
+pub fn set_fs_base(base: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::ThreadSetFsBase, base)).map(|_| ())
+}
+
 pub fn process_freeze(process: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::ProcFreeze, process as u64))
 }
