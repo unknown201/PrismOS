@@ -15,3 +15,5 @@ prism-abi.workspace = true
 prism-rt.workspace = true
 prism-store.workspace = true
 spin.workspace = true
+blake3 = { version = "1", default-features = false }
+rand_chacha = { version = "0.3", default-features = false }
