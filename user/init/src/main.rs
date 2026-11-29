@@ -20,6 +20,7 @@
 
 extern crate alloc;
 
+mod host;
 mod install;
 
 use alloc::string::String;
@@ -410,7 +411,7 @@ fn main(_arg: u64) {
     // was tried on the GPU (firmware, decoder and detector, 2026-11-28); the host's
     // opt/prism/gpud-store-reader = 0 gives it the machine's store as before
     // (docs/proposals/2026-11-28-service-caps.md).
-    let gpud_reader = fw_cfg_file("opt/prism/gpud-store-reader").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
+    let gpud_reader = host::setting("gpud-store-reader").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
     let gpud_store = if gpud_reader { cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_READER, 0)).expect("gpud store cap") } else { fs_ep };
     start_optional(&archive, "gpud", if gpud_reader { "store-reader" } else { "store-machine" }, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
@@ -428,7 +429,7 @@ fn main(_arg: u64) {
     // (authd: writes `-`). The default since it was tried on the GPU VM (the model loads,
     // detection runs, 2026-11-28); the host's opt/prism/detectd-store-scoped = 0 gives it
     // the machine's store as before (docs/proposals/2026-11-28-service-caps.md).
-    let detectd_scoped = fw_cfg_file("opt/prism/detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
+    let detectd_scoped = host::setting("detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
     if !detectd_scoped {
         dprintln!("init: detectd reads the store as the machine (detectd-store-scoped=0)");
     }
@@ -465,7 +466,7 @@ fn main(_arg: u64) {
     // PRISM_SHARES_LEGACY=1. They name no share record and need no grant or policy, and
     // use the host's credentials for whatever server and share a manifest names. Off:
     // procd refuses them and sharefsd too.
-    let legacy = match fw_cfg_file("opt/prism/shares-legacy").as_deref().map(|t| t.trim_ascii()) {
+    let legacy = match host::setting("shares-legacy").as_deref().map(|t| t.trim_ascii()) {
         Some(b"0") => false,
         Some(b"1") => true,
         _ => option_env!("PRISM_SHARES_LEGACY") == Some("1"),
@@ -505,7 +506,7 @@ fn main(_arg: u64) {
     // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
     // otherwise every Linux program has a linuxd instance of its own, started by procd
     // (ADR-018; design note 2026-11-21-linuxd-instances-default).
-    let linux_fallback = fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
+    let linux_fallback = host::setting("linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
     LINUX_FALLBACK.store(linux_fallback, core::sync::atomic::Ordering::Relaxed);
     if linux_fallback {
     start_optional(&archive, "linuxd", "", &[
@@ -530,7 +531,7 @@ fn main(_arg: u64) {
     // default since the repository's manifests say what they use. The host's fw_cfg
     // `opt/prism/linux-declared` = 0 is the fallback: every Linux program has both, as
     // before (docs/proposals/2026-11-28-linux-declared-access.md).
-    if fw_cfg_file("opt/prism/linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"0") {
+    if host::setting("linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"0") {
         dprintln!("init: Linux programs get the network and the store whether declared or not (linux-declared=0)");
     } else {
         procd_args.push_str(" linux-declared=1");
@@ -818,10 +819,10 @@ fn serve(ep: CapSlot) -> ! {
     let mut msg = ipc::recv(ep).expect("recv");
     loop {
         let caller = msg.badge();
-        // The request's label and START's name are read before anything else: asking authd
+        // The request's label and START's name (HOST's text) are read before anything else: asking authd
         // below reuses this thread's IPC buffer, which holds the request.
         let label = msg.label();
-        let start_name = if label == svc::START {
+        let start_name = if label == svc::START || label == svc::HOST {
             let n = msg.bytes_at(0, &mut scratch);
             String::from(core::str::from_utf8(&scratch[..n]).unwrap_or("").trim())
         } else {
@@ -836,6 +837,7 @@ fn serve(ep: CapSlot) -> ! {
                 // The console's, not an admin's (minimal-base proposal Section 4).
                 svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc reboot").is_ok(),
                 svc::POWEROFF => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc poweroff").is_ok(),
+                svc::HOST => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc host").is_ok(),
                 svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
                 _ => false,
             };
@@ -918,6 +920,12 @@ fn serve(ep: CapSlot) -> ! {
                 quiesce_shares();
                 let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
                 ipc::Message::new(1).bytes(b"reboot failed")
+            }
+            svc::HOST => {
+                match host::request(&start_name) {
+                    Ok(t) => ipc::Message::new(0).bytes(t.as_bytes()),
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
             }
             svc::POWEROFF => {
                 dprintln!("init: turning this node off");

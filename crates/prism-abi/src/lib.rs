@@ -961,6 +961,10 @@ pub mod svc {
     pub const REBOOT: u64 = 3;
     /// Turn this node off (ACPI S5). No reply; label 1 when the machine cannot be turned off.
     pub const POWEROFF: u64 = 7;
+    /// The machine's own settings ([`crate::host`]): bytes = `show`, or `set <name> <value>`
+    /// (an empty value removes the line). Only the console's. Reply label 0 bytes = text;
+    /// label 1 bytes = why not.
+    pub const HOST: u64 = 8;
     /// The node's setup (setup proposal S3, S6), from the webd init starts in setup mode
     /// while the node has no cluster secret: bytes = `state` (reply `blank`, `locked`,
     /// `nodisk <sectors>` or `ready`), `create <key>`, `join <key>` (a blank pool is
@@ -1981,6 +1985,27 @@ pub mod auth {
     pub const GRANT: u64 = 19;
     /// Client: NUL-separated code, verifier, client, exact redirect. Returns badge + secret.
     pub const REDEEM: u64 = 20;
+}
+
+/// The host record (single-guest roadmap, Section 6.2): the settings that belong to one
+/// machine and are read before its store opens, in the ESP file [`FILE`] ([`BYTES`],
+/// plaintext, zero padded, written by init for the console). Text lines: [`MAGIC`], then
+/// `<name> = <value>` for names in [`NAMES`]. Under a hypervisor the host's fw_cfg file
+/// `opt/prism/<name>` comes first. Nothing secret belongs here, and every setting's absence
+/// is its safe value.
+pub mod host {
+    pub const FILE: &str = "host";
+    pub const MAGIC: &str = "PrismOS host 1";
+    pub const BYTES: usize = 16 * 1024;
+    /// The settings and what each is.
+    pub const NAMES: [(&str, &str); 6] = [
+        ("zfs-writable", "the ZFS pools and datasets this machine may write (none: all read-only)"),
+        ("linux-instance", "0: one node-wide linuxd (the fallback)"),
+        ("linux-declared", "0: every Linux program gets both store and shares (the fallback)"),
+        ("shares-legacy", "1: share:// mounts without a declared share (the fallback)"),
+        ("gpud-store-reader", "0: gpud reads the machine's store directly (the fallback)"),
+        ("detectd-store-scoped", "0: detectd gets the machine's store (the fallback)"),
+    ];
 }
 
 /// The unlock record (setup proposal S4): what a node reads before it has the cluster

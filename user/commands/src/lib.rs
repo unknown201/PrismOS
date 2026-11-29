@@ -307,10 +307,12 @@ pub fn svc_cmd(con: &Console, rest: &str) {
         "list" | "" => prism_abi::svc::LIST,
         "reboot" => prism_abi::svc::REBOOT,
         "poweroff" => prism_abi::svc::POWEROFF,
+        // The machine's own settings (the host record on its boot partition).
+        "host" => prism_abi::svc::HOST,
         // An optional service (linuxd, sharefsd, gpud, detectd) whose package is installed.
         "start" if !arg.is_empty() => prism_abi::svc::START,
         _ => {
-            cprint!(con, "usage: svc list | reboot | poweroff | start <linuxd|sharefsd|gpud|detectd>\r\n");
+            cprint!(con, "usage: svc list | reboot | poweroff | host show | host set <name> [<value>] | start <linuxd|sharefsd|gpud|detectd>\r\n");
             return;
         }
     };
@@ -318,11 +320,10 @@ pub fn svc_cmd(con: &Console, rest: &str) {
         con.write("rebooting this node...\r\n");
     }
     if label == prism_abi::svc::POWEROFF {
-        con.write("turning this node off...
-");
+        con.write("turning this node off...\r\n");
     }
     let mut m = ipc::Message::new(label);
-    if label == prism_abi::svc::START {
+    if label == prism_abi::svc::START || label == prism_abi::svc::HOST {
         m = m.bytes(arg.as_bytes());
     }
     match m.call(slots::ARG5) {
@@ -340,7 +341,7 @@ pub fn svc_cmd(con: &Console, rest: &str) {
                     }
                 }
             } else {
-                let _ = write!(o, "{text}\r\n");
+                let _ = write!(o, "{}\r\n", text.trim_end().replace('\n', "\r\n"));
             }
         }
         Err(e) => cprint!(con, "init: {e:?}\r\n"),

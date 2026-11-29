@@ -733,6 +733,7 @@ dependencies = [
  "chacha20poly1305",
  "prism-abi",
  "prism-elf",
+ "prism-esp",
  "prism-rt",
  "prism-store",
  "prism-tar",
