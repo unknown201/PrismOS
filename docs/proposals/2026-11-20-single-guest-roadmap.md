@@ -504,8 +504,8 @@ They are three kinds of thing and want three homes, two of which exist already.
      pool until someone at its console says which.
 2. **The pool key**: no file at all. A node on the metal starts locked and is unlocked
    as the setup proposal built it: the unlock page (an admin's passkey slot, or the join
-   key), or `store unlock` at the console. That works today with no hypervisor
-   (`tools/test_keyless.py`, `tools/test_cluster_setup.py`). What it does not give is a
+   key), or `store unlock` at the console. That works today when the host passes
+   no key (`tools/test_keyless.py`, `tools/test_cluster_setup.py`, both in QEMU). What it does not give is a
    machine that comes back by itself after a power cut, which the VM has today because
    Proxmox hands it the key. See the decision below.
 3. **Share credentials**: **in the store**, as system configuration (nodes with a machine
