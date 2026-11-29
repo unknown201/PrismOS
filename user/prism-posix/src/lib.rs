@@ -11,12 +11,13 @@
 //! pool. A call this half does not implement returns `-ENOSYS` and is logged once; nothing
 //! pretends to have worked.
 //!
-//! Not here yet: sockets and waiting (M4), file-backed `mmap`, console input.
+//! Not here yet: file-backed `mmap`, console input.
 #![no_std]
 
 extern crate alloc;
 
 mod fs;
+mod local;
 mod mm;
 mod net;
 mod random;
@@ -64,6 +65,7 @@ pub mod nr {
     pub const STAT: i64 = 4;
     pub const FSTAT: i64 = 5;
     pub const LSTAT: i64 = 6;
+    pub const POLL: i64 = 7;
     pub const LSEEK: i64 = 8;
     pub const MMAP: i64 = 9;
     pub const MPROTECT: i64 = 10;
@@ -76,6 +78,7 @@ pub mod nr {
     pub const READV: i64 = 19;
     pub const WRITEV: i64 = 20;
     pub const ACCESS: i64 = 21;
+    pub const PIPE: i64 = 22;
     pub const SCHED_YIELD: i64 = 24;
     pub const MADVISE: i64 = 28;
     pub const NANOSLEEP: i64 = 35;
@@ -90,14 +93,20 @@ pub mod nr {
     pub const LISTEN: i64 = 50;
     pub const GETSOCKNAME: i64 = 51;
     pub const GETPEERNAME: i64 = 52;
+    pub const SOCKETPAIR: i64 = 53;
     pub const SETSOCKOPT: i64 = 54;
     pub const GETSOCKOPT: i64 = 55;
     pub const EPOLL_WAIT: i64 = 232;
     pub const EPOLL_CTL: i64 = 233;
+    pub const PPOLL: i64 = 271;
     pub const EPOLL_PWAIT: i64 = 281;
+    pub const TIMERFD_CREATE: i64 = 283;
+    pub const TIMERFD_SETTIME: i64 = 286;
+    pub const TIMERFD_GETTIME: i64 = 287;
     pub const ACCEPT4: i64 = 288;
     pub const EVENTFD2: i64 = 290;
     pub const EPOLL_CREATE1: i64 = 291;
+    pub const PIPE2: i64 = 293;
     pub const EXIT: i64 = 60;
     pub const FCNTL: i64 = 72;
     pub const FSYNC: i64 = 74;

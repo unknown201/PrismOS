@@ -14,6 +14,7 @@ use alloc::vec::Vec;
 use prism_posix::{__prism_call, nr};
 
 mod faults;
+mod io;
 mod serve;
 mod threads;
 
@@ -272,6 +273,12 @@ fn main(_arg: u64) {
     }
     if first == Some("serve") {
         serve::run(&mut k);
+    }
+    // `run posix-check io`: timerfd, pipes, socket pairs and poll.
+    if first == Some("io") {
+        io::run(&mut k);
+        say(&if k.failed == 0 { String::from("posix-check: io OK\n") } else { format!("posix-check: io FAILED ({} steps)\n", k.failed) });
+        prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
     }
     if first == Some("threads") {
         let threads = words.next().and_then(|w| w.parse().ok()).unwrap_or(4);

@@ -152,13 +152,13 @@ Risks worth naming now:
 | M2, top half | waits for M0: musl's pthreads on it |
 | M3, kernel and bottom half | done and tested: K3, K4, K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (8 steps), `linux/signal-async`'s AVX case |
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
-| M4, sockets and waiting | partly done and tested: TCP on netd, `eventfd2`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) in `user/prism-posix/src/net.rs`, on netd's watch sets (a wait costs what changed, not what is registered), several threads waiting on one instance. `run posix-serve`: 12 steps, then an HTTP server in one epoll loop |
-| M4, rest | not built: UDP, name lookup, AF_UNIX, timerfd, pipes, `poll`/`select`, frame-based sends for large buffers; the libuv backend waits for M0 |
+| M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 27 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
+| M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
 --run "run posix-check" --run "run posix-check threads" --run "run posix-check faults"
---run "run posix-jit" --expect " OK"`. The AVX paths need a CPU model that has AVX:
+--run "run posix-jit" --run "run posix-check io" --run "run c-hello" --expect " OK"` (add `posix-serve` before `--run` for the socket steps). The AVX paths need a CPU model that has AVX:
 `PRISM_TEST_QEMU_ARGS="-cpu max"`.
 
 Known limits so far:
