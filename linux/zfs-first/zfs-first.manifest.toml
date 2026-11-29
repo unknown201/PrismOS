@@ -1,0 +1,21 @@
+# The first write to a real pool (docs/proposals/2026-11-21-native-zfs-rw.md, Section 13):
+# one new folder of a dataset, declared as the share's only folder, mounted at /w. The
+# folder is made when the program starts (the mount's own mkdir); busybox then writes one
+# file into it (tools/zfs_first_write.py drives the console).
+[program]
+name = "zfs-first"
+abi = "linux"
+singleton = false
+machine = false
+
+[[component]]
+name = "zfs-first"
+binary = "busybox"
+rootfs = "busybox-rootfs.tar"
+args = "ls -la /w"
+mounts = ["/w=share:firstwrite/prismos-write-test"]
+movable = false
+
+[[component.share]]
+name = "firstwrite"
+mode = "rw"
