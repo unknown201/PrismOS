@@ -47,6 +47,8 @@ static SHARE: Mutex<CapSlot> = Mutex::new(0);
 /// The host's fallback (`opt/prism/linux-instance` = 0): one node-wide linuxd. Otherwise
 /// every Linux program has a linuxd instance of its own and there is none to start.
 static LINUX_FALLBACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// A ZFS pool is on the block service's write list (the owner's `zfs-writable`).
+static ZFS_WRITTEN: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The services init wires but starts only when their package is installed (minimal-base
 /// proposal 2.1): in the store (`program:<name>`) or bundled in the ramdisk. Their endpoints
@@ -110,6 +112,12 @@ const BIT_TIMER: u64 = 1 << 1;
 /// to ZFS pools and hands them back (`share::QUIESCE`), so that the next system to see
 /// the disks, this one or another, finds them exported.
 fn quiesce_shares() {
+    // Only a machine that writes a pool asks: one that does not has nothing to hand back,
+    // and its restart does not wait for the share service (which may be waiting itself,
+    // for a file server that does not answer).
+    if !ZFS_WRITTEN.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let share_ep = *SHARE.lock();
     if share_ep != 0
         && let Ok(r) = ipc::Message::new(prism_abi::share::QUIESCE).call(share_ep)
@@ -495,6 +503,7 @@ fn main(_arg: u64) {
             }
         }
     }
+    ZFS_WRITTEN.store(listed > 0, core::sync::atomic::Ordering::Relaxed);
     let foreign_rights: &[u64] = if listed > 0 { &[blk::PART_FOREIGN, blk::PART_FOREIGN_WRITE] } else { &[blk::PART_FOREIGN] };
     let blk_foreign = cap::mint(0, blk_ep, 0, Rights::SEND | Rights::GRANT, blk::badge(foreign_rights)).expect("foreign blk cap");
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
