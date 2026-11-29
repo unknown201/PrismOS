@@ -152,6 +152,8 @@ Risks worth naming now:
 | M2, top half | waits for M0: musl's pthreads on it |
 | M3, kernel and bottom half | done and tested: K3, K4, K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (8 steps), `linux/signal-async`'s AVX case |
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
+| M4, sockets and waiting | partly done and tested: TCP on netd, `eventfd2`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) in `user/prism-posix/src/net.rs`. `run posix-serve`: 10 steps, then an HTTP server in one epoll loop |
+| M4, rest | not built: UDP, name lookup, AF_UNIX, timerfd, pipes, `poll`/`select`, frame-based sends for large buffers; the libuv backend waits for M0 |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
@@ -162,13 +164,64 @@ volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app
 Known limits so far:
 
 - No console input, no file-backed `mmap`, addresses only inside the libc's own 1 TiB arena.
-- W^X is per mapping: the kernel does not yet notice the same pages mapped twice, once
-  writable and once executable.
-- A fault frame holds the general registers and flags; a handler that uses SSE or AVX
-  registers must save them itself, as linuxd's signal trampoline does for Linux programs.
+- One thread waits on an epoll instance at a time; a wait's cost grows with the sockets
+  registered (see "The network path").
+- The two limits under "Open limits" below.
 - Random bytes on a CPU without RDRAND or RDSEED are seeded from timing jitter alone.
 - The libc's one lock is a spin lock; with many threads it wants to become a futex lock.
 - The normal (AVX2) bun build was not tried under linuxd; only the baseline build was.
+
+## The network path, native against linuxd
+
+The first number for the path alone: `posix-serve` is a Rust HTTP responder on the libc's
+bottom half (no JavaScript, no HTTP parser to speak of), so it is the ceiling for what
+going native can give a server, not what Node will reach.
+
+WHPX, 2 CPUs, load from the build PC, one boot (`python tools/test_app_compat.py posix-serve
+node-serve bun-serve posix-serve --load` with `PRISM_TEST_QEMU_ARGS="-cpu Nehalem"`):
+
+| | 1 connection | 16 connections |
+|---|---|---|
+| native (`posix-serve`), first run | 2,694 requests/s, median 0.34 ms | 9,475 requests/s, median 1.52 ms |
+| native, second run | 2,625 | 9,074 |
+| Node.js under linuxd | 2,013, median 0.48 ms | 7,397, median 1.91 ms |
+| bun under linuxd | 171 (its one-connection stall) | 4,306 (8,083 in an earlier boot) |
+
+So about 25 % more requests than Node under linuxd at 16 connections, and 30 % at one. A
+request costs the native server three IPC calls to netd (readiness, receive, send) and one
+sleep; under linuxd each of those is a trap to linuxd first.
+
+What netd could change to make the native path cheaper, in order of worth:
+
+1. **A list of changed handles per subscriber.** Today a wait asks for the readiness of
+   every registered socket (`TCP_READY`, 120 handles a call): its cost grows with the
+   sockets registered, not with the ones that are ready. netd already knows which
+   connection it signalled for; a call that returns those (handle, readiness) pairs and
+   clears the list would make a wait cost what is ready. This is the one thing between the
+   present wait and one that scales, and it is why "cost does not grow with idle handles"
+   is not met yet.
+2. **Receive with the readiness answer.** Returning the first bytes of a ready connection
+   with its readiness would save the separate `TCP_RECV` for small requests (three calls a
+   request become two).
+3. **A shared ring per connection** (memory both sides map) would remove the IPC from sends
+   and receives altogether; that is a larger design and belongs with the send-path work.
+
+## Open limits (asked to close; not closed)
+
+- **W^X across two mappings of the same pages.** The kernel refuses one mapping that is
+  writable and executable; it does not notice the same frame or anonymous-object pages
+  mapped twice in one process, once writable and once executable. Closing it needs each
+  mapping record to carry its rights (frame mappings keep them only in the page tables)
+  and a check in `MemMap` of the caller's other records of the same object. Not done: it
+  touches every map and unmap path, and deserved more care than was left in this session.
+- **SSE and AVX registers in a fault.** The fault frame holds the general registers and
+  flags. The kernel does not touch the thread's SSE or AVX registers on the way into a
+  handler, so they are still the interrupted code's when the handler starts; a handler
+  that may use them (any compiled C or Rust may) must save and restore them around its
+  body, as linuxd's signal trampoline does with xsave. Putting the image in the frame
+  would add up to 1 KiB of copying to every fault for every program; the C library's
+  signal layer is the place that knows whether it is needed, and will do it there (M3's
+  top half).
 
 ## Tests and rules
 
