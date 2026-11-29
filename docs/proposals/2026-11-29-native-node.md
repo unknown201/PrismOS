@@ -79,14 +79,14 @@ procd), `ptrace`, users and groups beyond the one principal, `/proc` and `/dev` 
 
 Each is small, explained here, and keeps capabilities and principals as they are.
 
-| # | For | Addition | Why it cannot be done in user space |
+| # | For | Addition (as built) | Why it cannot be done in user space |
 |---|---|---|---|
-| K1 | M2 | `ThreadSetFsBase`: a native thread sets its own FS base; the scheduler saves and restores it as it already does for Linux threads. `prism-rt` finds its `ThreadBlock` through a word in the thread control block instead of `fs:[0]` when a program has taken FS | compiled C and C++ address thread-local storage through FS; only the kernel can load it per thread |
-| K2 | M2 | `FutexWait(addr, expected, timeout)` and `FutexWake(addr, n)` for native threads, on the existing `kernel/src/futex.rs` | a thread must sleep and be woken on a memory word without a lost wake-up |
-| K3 | M3 | Fault delivery: a process registers one handler entry and an alternate stack; a user fault that would kill the thread instead enters the handler with the registers and flags saved, and `FaultReturn` restores them | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
-| K4 | M3 | W^X as policy (below) | policy must be enforced where mappings are made |
-| K5 | later | AVX state saved on switch (XSAVE) | only if a build needs AVX; V8 runs on SSE |
-| K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails. On a CPU with neither instruction the seed is jitter alone | a kernel pool shared by all programs would be better on such CPUs and is left as a later item |
+| K1 | M2 | `ThreadSetFsBase(base)`: a native thread's FS base, kept with the thread across switches and CPUs. A native thread's GS base is now always its IPC page; `prism-rt` built with the feature `tls` finds its `ThreadBlock` there, so FS is free. Programs without the feature are unchanged | compiled C and C++ address thread-local storage through FS; only the kernel can load it per thread |
+| K2 | M2 | `FutexWait(addr, expected, timeout us)` for native threads on the existing `kernel/src/futex.rs`, keyed by (process, address); `FutexWake` with process 0 wakes the caller's own; error `TimedOut`. `ThreadExit(addr)` clears a word and wakes its waiters once the thread runs no more user code (a join may then free its stack) | a thread must sleep and be woken on a memory word without a lost wake-up |
+| K3 | M3 | `FaultHandler(entry)` per process, `FaultStack(top)` per thread, `FaultReturn(frame)`: a native thread's fault enters the handler with registers, rip, rsp, flags, vector, error code and address in a frame (`prism_abi::fault`); the handler returns through the frame, changed or not. A fault inside the handler kills the thread | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
+| K4 | M3 | W^X, checked in `MemMap`: a native process's memory is never mapped writable and executable at once; a native process maps executable memory into itself only with `ProcFlags::JIT`, which procd gives from `jit = true` in the manifest | policy must be enforced where mappings are made |
+| K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
+| K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
 netd signals a bit when any subscribed socket changes, a kernel timer signals another, a
@@ -146,16 +146,29 @@ Risks worth naming now:
 |---|---|
 | Proposal | this document |
 | M0 | blocked: the build PC has no C compiler for ELF. LLVM 23.1.6 is downloaded and verified in `out/llvm`, but running it needs the owner's permission (asked 2026-11-29) |
-| M1, bottom half | done and tested: `user/prism-posix` (about 60 calls: descriptors, files and folders in the store, console, `/dev/null`, anonymous memory, clocks, sleep). `run posix-check` passes 40 steps natively in QEMU, calling it the way musl will |
+| M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console, `/dev/null`, `/dev/urandom`, anonymous memory, clocks, sleep, random bytes). `run posix-check`: 42 steps |
 | M1, top half | waits for M0: musl compiled against it, C start-up, `c-libc-check` |
+| M2, kernel and bottom half | done and tested: K1, K2; `__prism_clone`, thread exit, `gettid`, `set_tid_address`, `futex`. `run posix-check threads [n [rounds]]`: 13 steps, passed on 1, 2 and 4 CPUs with 8 threads and 40,000 rounds |
+| M2, top half | waits for M0: musl's pthreads on it |
+| M3, kernel and bottom half | done and tested: K3, K4, K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (8 steps), `linux/signal-async`'s AVX case |
+| M3, rest | waits for M0: libc++, libc++abi, libunwind |
 
-Run the test: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
+Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
---run "run posix-check" --expect "posix-check: OK"`.
+--run "run posix-check" --run "run posix-check threads" --run "run posix-check faults"
+--run "run posix-jit" --expect " OK"`. The AVX paths need a CPU model that has AVX:
+`PRISM_TEST_QEMU_ARGS="-cpu max"`.
 
-Known limits of the bottom half so far: no console input, no file-backed `mmap`, no
-executable memory (refused until K4), addresses only inside its own 1 TiB arena, one
-thread, random bytes on a CPU without RDRAND or RDSEED are seeded from timing jitter alone (K6).
+Known limits so far:
+
+- No console input, no file-backed `mmap`, addresses only inside the libc's own 1 TiB arena.
+- W^X is per mapping: the kernel does not yet notice the same pages mapped twice, once
+  writable and once executable.
+- A fault frame holds the general registers and flags; a handler that uses SSE or AVX
+  registers must save them itself, as linuxd's signal trampoline does for Linux programs.
+- Random bytes on a CPU without RDRAND or RDSEED are seeded from timing jitter alone.
+- The libc's one lock is a spin lock; with many threads it wants to become a futex lock.
+- The normal (AVX2) bun build was not tried under linuxd; only the baseline build was.
 
 ## Tests and rules
 
