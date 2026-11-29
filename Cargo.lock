@@ -1193,6 +1193,10 @@ name = "prism-tar"
 version = "0.1.0"
 
 [[package]]
+name = "prism-tpm"
+version = "0.1.0"
+
+[[package]]
 name = "prism-virtio"
 version = "0.1.0"
 dependencies = [

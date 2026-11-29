@@ -1,0 +1,9 @@
+[package]
+name = "prism-tpm"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "TPM 2.0 commands to seal a secret to the machine's boot measurements and get it back"
+
+[lib]
+test = true
