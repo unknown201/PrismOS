@@ -4,7 +4,7 @@
 
 use alloc::vec::Vec;
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{Ordering, fence};
+use core::sync::atomic::{AtomicU64, Ordering, fence};
 
 use prism_abi::{CapSlot, Rights, Syscall, slots};
 use prism_rt::sys::{check, syscall3_2};
@@ -13,6 +13,14 @@ use prism_rt::{dprintln, mem};
 use crate::pci;
 #[allow(unused_imports)]
 use prism_virtio as _;
+
+/// What the card was asked to do (diagnostics, printed and reset in netd's 30 s summary):
+/// frames sent, notifications ("kicks") for them, receive buffers given back, kicks for
+/// those. A kick is a write the hypervisor has to act on: the dear part of a send in a VM.
+pub static TX_FRAMES: AtomicU64 = AtomicU64::new(0);
+pub static TX_KICKS: AtomicU64 = AtomicU64::new(0);
+pub static RX_RETURNED: AtomicU64 = AtomicU64::new(0);
+pub static RX_KICKS: AtomicU64 = AtomicU64::new(0);
 
 const VIRTIO_VENDOR: u16 = 0x1AF4;
 /// Transitional (0x1000) and modern (0x1041) virtio-net ids.
@@ -393,6 +401,8 @@ impl Nic {
     pub fn rx_done(&mut self, id: u16) {
         self.rx.push_avail(id);
         self.rx.notify(0);
+        RX_RETURNED.fetch_add(1, Ordering::Relaxed);
+        RX_KICKS.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Reclaim completed transmit descriptors.
@@ -421,6 +431,8 @@ impl Nic {
         self.tx.set_desc(id, pa, total as u32, 0);
         self.tx.push_avail(id);
         self.tx.notify(1);
+        TX_FRAMES.fetch_add(1, Ordering::Relaxed);
+        TX_KICKS.fetch_add(1, Ordering::Relaxed);
         true
     }
 

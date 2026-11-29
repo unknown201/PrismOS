@@ -1077,12 +1077,41 @@ fn continue_udp(udp: &mut [Option<UdpConn>], sockets: &mut SocketSet<'static>) {
     }
 }
 
+/// Polls of the stack by the poll thread and by serve threads (`poll_here`), and the
+/// card's interrupts, since the last summary.
+static POLLS_THREAD: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static POLLS_HERE: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static INTERRUPTS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The card's work in the last 30 s, when it had any to speak of: what a send costs in
+/// kicks and interrupts (docs/app-compat-status.md, the send path).
+fn card_summary(last: &mut u64) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let now = sys::uptime_ms();
+    if now.saturating_sub(*last) < 30_000 {
+        return;
+    }
+    *last = now;
+    let take = |c: &core::sync::atomic::AtomicU64| c.swap(0, Relaxed);
+    let (sent, tx_kicks, returned, rx_kicks) = (take(&virtio::TX_FRAMES), take(&virtio::TX_KICKS), take(&virtio::RX_RETURNED), take(&virtio::RX_KICKS));
+    let (by_thread, here, interrupts) = (take(&POLLS_THREAD), take(&POLLS_HERE), take(&INTERRUPTS));
+    if sent + returned >= 1000 {
+        dprintln!("netd: card in 30 s: {sent} frames sent with {tx_kicks} kicks, {returned} receive buffers given back with {rx_kicks} kicks, {interrupts} interrupts; polls: {by_thread} by the poll thread, {here} in serve threads");
+    }
+}
+
 extern "C" fn poll_thread(_arg: u64) -> ! {
     let ntf = *POLL_NTF.lock();
     // When the armed timer fires (uptime ms), if one is armed.
     let mut armed: Option<u64> = None;
+    let mut reported = sys::uptime_ms();
     loop {
         let bits = ipc::wait(ntf).unwrap_or(0);
+        POLLS_THREAD.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        if bits & BIT_IRQ != 0 {
+            INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        }
+        card_summary(&mut reported);
         if bits & BIT_TIMER != 0 && armed.is_some_and(|at| sys::uptime_ms() >= at) {
             armed = None;
             ARMED_AT.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
@@ -1131,6 +1160,7 @@ static ARMED_AT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::
 /// 6.5 signals a request). The poll thread is woken only when this poll wants a timer
 /// sooner than the one it has armed.
 fn poll_here() {
+    POLLS_HERE.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     let (delay, pending) = poll_once(&mut STACK.lock());
     let due = sys::uptime_ms() + if pending { 1 } else { delay.unwrap_or(1000).min(1000) };
     if due < ARMED_AT.load(core::sync::atomic::Ordering::Relaxed) {

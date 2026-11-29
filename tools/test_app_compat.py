@@ -15,7 +15,8 @@ port; a runtime probe runs its scripts and must print their last line. Never dep
 uploads; the disk image is opened with snapshot=on. Seconds per case, no load and no soak.
 A failing case does not stop the others: every case's outcome is listed at the end, with
 the Linux system calls linuxd refused meanwhile (`unsupported syscall`), in first-seen
-order. PRISM_TEST_PORTS moves the host ports; PRISM_TEST_ACCEL=whpx runs at the host's speed.
+order. PRISM_TEST_PORTS moves the host ports; PRISM_TEST_ACCEL=whpx runs at the host's speed;
+PRISM_TEST_NIC=e1000e gives the guest an Intel 82574L instead of virtio-net.
 """
 import argparse
 import base64
@@ -258,7 +259,7 @@ def main():
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
             '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + forwards,
-            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     args += os.environ.get('PRISM_TEST_QEMU_ARGS', '').split()
     args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
