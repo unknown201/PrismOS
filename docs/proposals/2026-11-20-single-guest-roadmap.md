@@ -8,7 +8,8 @@ the Proxmox inventory of 2026-11-20 (35 guests on `host` 10.20.25.5 and `piper`
 10.20.25.4, read only) and the proposals it builds on: container workloads (11-05), cloud
 store shares (11-05), linuxd per program (11-14), forked memory (11-16), minimal base
 (11-16), cluster join (11-03), VLAN networks (11-13) and `docs/frigate-gpu.md`.
-Section 1.1 orders the work by what blocks wiping Proxmox. Section 9 lists what only Josh
+Section 6.2 (2026-11-28) says where a machine's own settings live when no hypervisor
+hands them over. Section 1.1 orders the work by what blocks wiping Proxmox. Section 9 lists what only Josh
 can decide. Section 8 is what the trials found and fixed.
 
 ## 1. The goal and what it means
@@ -459,6 +460,80 @@ built in QEMU first on small disks: a mirrored store over two USB disks, one pul
 mid-write (`device_del`), the store checked and resynchronised, the share served to a
 Windows client.
 
+### 6.2 Machine-local settings when there is no host (asked by the native ZFS thread, 2026-11-28)
+
+As a guest, PrismOS gets everything that belongs to one machine and not to the cluster
+from the hypervisor: init's `fw_cfg_file` reads names under `opt/prism/` that Proxmox or
+a test passes with `-fw_cfg`. On the metal that function answers nothing (it returns
+early when the CPU does not report a hypervisor, and the ports are not fw_cfg's there).
+What is read through it today, and so has no source on the metal:
+
+| Name | What it is | Secret | Needed before the store opens |
+| --- | --- | --- | --- |
+| `pool-key` | the cluster secret that unlocks the store | yes | yes: it is what opens it |
+| `share-credentials` | user and password per SMB share | yes | no: shares are mounted for workloads, which start after the store |
+| `zfs-writable` | the pools and datasets PrismOS may write (the native ZFS thread; nothing listed means everything is read-only) | no | yes: init decides what `sharefsd` is granted when it starts it |
+| `install` | the machine's install manifest | no | no: pkgd applies it once its store is open, and the boot media's `etc/install.toml` is already the fallback |
+| `linux-instance`, `linux-declared`, `shares-legacy`, `gpud-store-reader`, `detectd-store-scoped` | fallback switches, each off by default | no | yes: they decide how init starts services |
+| `detectd-store-check` | a test hook | no | never on a machine |
+
+They are three kinds of thing and want three homes, two of which exist already.
+
+1. **Settings that are not secret and are read before the store opens** (`zfs-writable`,
+   the switches, optionally `install`): a **host record on the ESP**, beside the unlock
+   record. The unlock record (setup proposal S4) is the precedent: a fixed 64 KiB
+   plaintext file on each node's ESP holding what the node must know before it has the
+   cluster secret. The host record is a second fixed file of the same kind, lines of
+   `name = value` with the names used under `opt/prism/` today. `fw_cfg_file` becomes
+   `host_setting(name)`: fw_cfg under a hypervisor (unchanged for guests and for every
+   test), the host record otherwise. A new name such as `zfs-writable` is one more line
+   and no new code.
+   - *Who may change it.* Only the console (`host set <name> <value>`, `host show`), as
+     with the rest of the system's configuration (minimal base, Section 4): init writes
+     the file through blkd; no workload and no admin over the network can. It takes
+     effect at the next start, which is right for settings that decide what services
+     are granted.
+   - *What trusting the ESP means.* The ESP is not encrypted and not authenticated.
+     Whoever can write it can also replace the kernel that sits on it, so the record
+     adds nothing to what such a person already has; and nothing inside PrismOS but
+     init and the installer writes it. Every setting kept there fails safe when the
+     record is missing or unreadable: the write list is empty (every foreign pool
+     read-only), the switches are off.
+   - *A reinstall keeps it or not, deliberately.* The installer writes the ESP from its
+     template, which has no host record: a freshly installed machine writes no foreign
+     pool until someone at its console says which.
+2. **The pool key**: no file at all. A node on the metal starts locked and is unlocked
+   as the setup proposal built it: the unlock page (an admin's passkey slot, or the join
+   key), or `store unlock` at the console. That works today with no hypervisor
+   (`tools/test_keyless.py`, `tools/test_cluster_setup.py`). What it does not give is a
+   machine that comes back by itself after a power cut, which the VM has today because
+   Proxmox hands it the key. See the decision below.
+3. **Share credentials**: **in the store**, as system configuration (nodes with a machine
+   tag, which only the console may change and which the store encrypts with everything
+   else). procd reads them once the store is open, which is before any workload could
+   mount a share. fw_cfg stays as the source for a guest. They must not go in the host
+   record: it is plaintext.
+
+`host show` lists every setting with where its value came from (the hypervisor, the host
+record, the default), so that a machine moved from a VM to the metal shows at a glance
+what it no longer gets.
+
+Order of work: `host_setting` with the ESP record and the console command (it unblocks
+the ZFS write list on the metal, and is small: the unlock record's reading and writing
+are the model); then share credentials in the store; the unattended unlock only after
+the decision.
+
+**For Josh to decide: does the machine unlock itself after a power cut?** Three ways.
+(a) No: after any restart someone opens the unlock page and touches a passkey, from any
+device on the LAN. Nothing to build, and a stolen machine stays locked. (b) The key
+sealed by the board's TPM (the firmware TPM this board has), released only to the same
+firmware and boot chain: unattended restarts, a stolen machine unlocks itself where it
+is plugged in unless a PIN is added, and it is a new driver and a new key slot. (c) The
+key in a file on a USB stick left in the machine: what the VM effectively has now, the
+least work after (a), and no protection if the stick is taken with it. I recommend (a)
+to start with, since the store on this host holds the only copy of the photos once
+Proxmox is gone, and (b) when the restarts become a nuisance.
+
 ## 7. Memory
 
 The host has 32 GiB; 27 were in use and it was swapping while VM 150 ran. VM 136 pins
@@ -630,3 +705,5 @@ Open, in the order they block work:
     at the missing `frigate` storage, VM 150's retirement, container 127's disk at 99%.
 11. **Addresses**: does a replaced service keep its guest's IP (clients unchanged, needs
     the guest off), or get a name through the gateway and clients are repointed?
+8. **Unlocking after a power cut** (Section 6.2): a person with a passkey each time, the
+   board's TPM, or a key on a USB stick. The first needs nothing built.
