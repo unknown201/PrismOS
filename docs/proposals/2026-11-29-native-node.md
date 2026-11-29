@@ -323,13 +323,55 @@ read-only beside executable, after the unmap, after write access is taken away).
 QEMU only, branch `native-node`, port offset 5500. Kernel changes are the table above and
 nothing else without amending this document. Unimplemented calls return an error.
 
+## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
+
+Every step ended with return code 0 except the Node feature script, which fails the same
+three of twelve steps as the linuxd baseline (`docs/app-compat-status.md`, items 7 to 9:
+`getifaddrs`, `child_process.spawn` of itself, `fs.watch`); nothing new failed.
+
+| Step | Result |
+|---|---|
+| `cargo xtask build` (normal, profiler, normal again) | built |
+| native checks on 2 and on 4 CPUs: `c-hello`, `c-libc-check`, `c-libc-check threads 16 20000`, `posix-check`, `posix-check io`, `posix-check threads`, `posix-check faults`, `posix-jit` | all 8 pass on both |
+| `posix-check tty` | pass |
+| `test_linux_loader.py --python` | pass |
+| stress: netready, sockpipe, epollchurn, loopsend, notify, relay, sendrate | all OK |
+| `test_linux_loader.py --share-media` | pass |
+| redis, site (32 MiB download at 65.1 MiB/s), nginx, ose, bricktag, cloudreve | OK |
+| node, bun, node-serve, bun-serve, posix-serve with load | pass, but for the three known Node feature steps |
+
+Load after netd's poll follows the sockets with work (WHPX, 2 CPUs, 8 s a run, load from
+the build PC; compare the tables under "The network path"):
+
+| requests/s (median latency) | 1 connection | 16 connections | 16 beside 500 idle |
+|---|---|---|---|
+| native `posix-serve`, its own boot | 2,965 (0.33 ms) | 8,901 (1.62 ms) | 3,158 (4.77 ms) |
+| native, in the boot with Node and bun | 2,596 (0.35 ms) | 8,752 (1.59 ms) | |
+| Node.js under linuxd | 1,966 (0.49 ms) | 7,322 (1.95 ms) | |
+| bun under linuxd | 162 (its one-connection stall) | 4,844 (3.42 ms) | |
+
+So the dirty list moved the run beside 500 idle connections from 2,920 to 3,158 requests
+a second (8 %), and nothing else beyond what runs differ by. The profile of the same build
+(`out/regress/prof-symbols.txt`):
+
+| CPU samples | 16 connections (8,679 requests/s) | 16 beside 500 idle (3,185) |
+|---|---|---|
+| netd | 80.8 % | 92.2 % |
+| the server (`posix-check`) | 8.6 % | 1.1 % |
+| idle | 10.4 % | 6.3 % |
+
+Within netd beside the idle connections the named addresses are `trace_stage` 22.9 %,
+`poll_thread` 11.5 %, `ipc::recv` 6.7 %, `poll_here` 5.1 %, `Nic::flush` 5.1 %, smoltcp's
+`seq_to_transmit` 4.6 % and `flush_neighbor_cache` 3.5 %. (The profiler names the nearest
+symbol below an address, so `trace_stage` and `poll_thread` stand for whatever is inlined
+after them.) netd still takes nine tenths of the CPU with 1,000 sockets: the per-socket
+walk is not gone, and finding what is left of it is step 7 of the list below.
+
 ## Where the work stands (end of the session of 2026-11-29, written when it was cut short)
 
-Committed after this section was written; tested as said, but the full quick regression
-set for these four commits was still running when the session ended (results, when it
-finishes, are in `out/regress/summary.txt`; the measurements after the netd change in
-`out/regress/native-load.txt`, `node-bun.txt`, `redis.txt`, `site.txt`, `prof-symbols.txt`).
-They are not yet written into this document.
+The quick regression set for the four commits up to f02d094 finished after that session
+ended; it is written up in the next section. The work list that follows it is the current
+one.
 
 - **netd's poll follows the sockets with work** (`third_party/smoltcp/PRISMOS.md`, change 2;
   `user/netd/src/main.rs`: `tcp_insert` tags, `Net::dirty`, `check_tcp`). A build with
@@ -350,7 +392,10 @@ They are not yet written into this document.
   slot was within 0.5 MiB of full): `cargo xtask probe-boot` puts them on test volumes.
 - Not started: the libc-test subset (cloned in `out/libc-test`, commit 63e36e9; plan: one
   runner program, each test's `main` renamed, tests needing fork, exec, signals, dlopen
-  or cancellation left out), libc++/libc++abi/libunwind (the LLVM 23.1.6 source download
-  into `out/llvm-src-download` was started and not verified), compiler-rt builtins (musl's
+  or cancellation left out), libc++/libc++abi/libunwind (the LLVM 23.1.6 source is in
+  `out/llvm-src-download`, verified on 2026-11-29: SHA-256
+  d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da as the release
+  llvmorg-23.1.6 publishes, and `gh attestation verify --repo llvm/llvm-project` names the
+  release workflow at that tag), compiler-rt builtins (musl's
   complex multiply needs `__muldc3` and friends; Rust's soft-float builtins must not serve
   C's floating-point helpers).
