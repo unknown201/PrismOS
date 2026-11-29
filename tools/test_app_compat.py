@@ -248,6 +248,7 @@ def main():
     parser.add_argument('names', nargs='*', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
     parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect')
     parser.add_argument('--expect', default='done', help='the text a --run command prints when it has finished')
+    parser.add_argument('--type', default='', help="keys for a --run command that reads the console: pieces separated by |, each typed when the command prints 'type ' (Python escapes: \r, \x7f, \x04)")
     parser.add_argument('--timeout', type=int, default=300, help='seconds a --run command may take')
     parser.add_argument('--load', action='store_true', help='node-serve, bun-serve: also requests a second from this PC, 1 and 16 keep-alive connections')
     parser.add_argument('--seconds', type=int, default=10, help='length of a load run')
@@ -329,7 +330,7 @@ def main():
                         # CPUs were and how long each Linux call took, over the 16-connection run.
                         prof = bool(os.environ.get('PRISM_TEST_PROF'))
                         runs = [(16, 0)] if prof else [(1, 0), (16, 0)]
-                        if options.idle: runs.append((16, options.idle))
+                        if options.idle and name == 'posix-serve': runs.append((16, options.idle))
                         for connections, idle in runs:
                             idle_connections(port, idle, t)
                             if prof: t.shell('top prof start', timeout=10, need=False)
@@ -384,7 +385,21 @@ def main():
                         program = command.split()[1]
                         # The program's end (procd's line), a fault or the marker, whichever is first.
                         ends = (f'{program} exited'.encode(), f'{program} killed'.encode()) + (() if name == 'run' else (b'fault', b'terminated'))
-                        data = t.shell(command, marker, timeout, need=False, also=ends)
+                        if options.type and not command.startswith('run '):
+                            # A command that reads the console: each piece is typed when the
+                            # command has asked for it (`... type ...`).
+                            t.serial.sendall(command.encode() + bytes([13]))
+                            data = b''
+                            for i, piece in enumerate(options.type.split('|')):
+                                while data.count(b': type ') <= i and not any(e in data for e in ends):
+                                    more = t.until(b': type ', 30, need=False, also=ends)
+                                    if not more: break
+                                    data += more
+                                time.sleep(.2)
+                                t.serial.sendall(piece.encode().decode('unicode_escape').encode('latin1'))
+                            if marker not in data: data += t.until(marker, timeout, need=False, also=ends)
+                        else:
+                            data = t.shell(command, marker, timeout, need=False, also=ends)
                         data += t.until(b'no such marker', 2, need=False)
                         text = data.decode(errors='replace').replace(chr(13), '')
                         lines = [l for l in text.splitlines() if l.strip() and 'unsupported syscall' not in l]

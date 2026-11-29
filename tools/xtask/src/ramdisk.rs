@@ -73,11 +73,10 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
             v.push((prog.to_string(), Src::Program(prog)));
         }
     }
-    // C programs: built by clang when the build PC has it (native_c), left out otherwise.
+    // (C programs, `native_c`, are not in the ramdisk: its slot on the boot partition has
+    // no room to spare. `probe-boot` puts them on the test volumes.)
     for &prog in crate::native_c::C_PROGRAMS {
-        if sel.has(owner(&format!("C program {prog}"), packages::of_program(prog))) {
-            v.push((prog.to_string(), Src::Program(prog)));
-        }
+        owner(&format!("C program {prog}"), packages::of_program(prog));
     }
     v.push(("build.txt".into(), Src::Bytes(build.as_bytes().to_vec())));
     if let Ok(repo) = fs::read_to_string(root.join("vm").join("pkg-repo.txt")) {

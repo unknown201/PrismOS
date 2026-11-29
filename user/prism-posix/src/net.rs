@@ -29,6 +29,8 @@
 //! their own: each socket is subscribed to it for the call and given back to its epoll
 //! instance afterwards, if it is in one.
 //!
+//! The console is waited on like the program's own things (`tty.rs`).
+//!
 //! Not here yet: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, sends
 //! from a frame for large buffers. A blocking UDP send into a full buffer retries every
 //! millisecond (netd has no signal for room in a UDP socket).
@@ -216,6 +218,8 @@ fn source_of(desc: &Arc<Mutex<Desc>>) -> Result<Source, i64> {
         Kind::Net(Sock::Local(o)) => Source::Local(o.clone()),
         // A socket that is neither connected nor listening, an epoll instance in another.
         Kind::Net(_) => return Err(EINVAL),
+        // The console: readable when something was typed (a line, in canonical mode).
+        Kind::Console => Source::Local(Obj::Console(crate::tty::tty())),
         _ => Source::Always,
     })
 }
@@ -997,6 +1001,12 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
                 Ok(d) => d,
                 Err(_) => return if matches!(num, nr::READ | nr::WRITE) { None } else { Some(Err(EBADF)) },
             };
+            // A read of the console sleeps until something is typed: not under the file
+            // layer's lock.
+            if num == nr::READ && matches!(desc.lock().kind, Kind::Console) {
+                // SAFETY: the C library's buffer for the call.
+                return Some(unsafe { bytes_mut(a[1], a[2]) }.and_then(|out| crate::tty::tty().read(nonblocking(&desc), out)));
+            }
             if !matches!(desc.lock().kind, Kind::Net(_)) {
                 return match num {
                     nr::READ | nr::WRITE => None,

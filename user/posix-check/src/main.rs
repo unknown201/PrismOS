@@ -15,6 +15,7 @@ use prism_posix::{__prism_call, nr};
 
 mod faults;
 mod io;
+mod maps;
 mod serve;
 mod threads;
 
@@ -274,6 +275,14 @@ fn main(_arg: u64) {
     if first == Some("serve") {
         serve::run(&mut k);
     }
+    // `posix-check tty` (typed as a command: the shell waits): console input.
+    if first == Some("tty") {
+        maps::tty(&mut k);
+        say(&if k.failed == 0 { String::from("posix-check: tty OK
+") } else { format!("posix-check: tty FAILED ({} steps)
+", k.failed) });
+        prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
     // `run posix-check io`: timerfd, pipes, socket pairs and poll.
     if first == Some("io") {
         io::run(&mut k);
@@ -291,6 +300,7 @@ fn main(_arg: u64) {
     memory(&mut k);
     time(&mut k);
     files(&mut k);
+    maps::maps(&mut k);
     devices(&mut k);
     say(&if k.failed == 0 { String::from("posix-check: OK\n") } else { format!("posix-check: FAILED ({} steps)\n", k.failed) });
     prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
