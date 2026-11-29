@@ -76,6 +76,9 @@ struct Reg {
 
 struct Inner {
     tree: PageTree,
+    /// Table frames of `tree` charged to the object's pool (D4): charged before a set
+    /// adds tables, given back when they go.
+    tables_charged: u64,
     regs: Vec<Reg>,
     next_reg: u64,
     /// Frame objects whose pages were attached (`attach`): held as long as this object,
@@ -134,6 +137,28 @@ pub enum Cow {
 }
 
 impl AnonMem {
+    /// Charge the table frames a set of `index` would add (false: the pool is spent).
+    fn charge_tables(&self, inner: &mut Inner, index: u64) -> bool {
+        let n = inner.tree.frames_to_set(index);
+        if n == 0 {
+            return true;
+        }
+        if !self.pool.charge(n as usize) {
+            return false;
+        }
+        inner.tables_charged += n;
+        true
+    }
+
+    /// Give back the table frames the tree no longer has.
+    fn settle_tables(&self, inner: &mut Inner) {
+        let now = inner.tree.table_frames();
+        if now < inner.tables_charged {
+            self.pool.refund((inner.tables_charged - now) as usize);
+            inner.tables_charged = now;
+        }
+    }
+
     pub fn new(pool: Arc<MemoryPool>, pages: u64) -> Option<Arc<Self>> {
         if pages == 0 || pages > MAX_PAGES {
             return None;
@@ -142,7 +167,7 @@ impl AnonMem {
             id: crate::obj::peek_next_id(),
             pages,
             pool,
-            inner: crate::cpu::Lock::new(Inner { tree: PageTree::new(), regs: Vec::new(), next_reg: 1, images: Vec::new() }),
+            inner: crate::cpu::Lock::new(Inner { tree: PageTree::new(), tables_charged: 0, regs: Vec::new(), next_reg: 1, images: Vec::new() }),
             cloning: AtomicU32::new(0),
         }))
     }
@@ -205,6 +230,9 @@ impl AnonMem {
         }
         for i in 0..count {
             let pfn = base + fpage + i;
+            if !self.charge_tables(&mut inner, first + i) {
+                return Err(Error::OutOfMemory);
+            }
             match counts().inc(pfn as usize) {
                 Ok(_) => {
                     inner.tree.set(first + i, pfn as u32 | PRESENT | IMAGE);
@@ -290,6 +318,9 @@ impl AnonMem {
             let phys = entry_phys(e);
             return Some((phys, count_of(phys) == 1));
         }
+        if !self.charge_tables(&mut inner, index) {
+            return None;
+        }
         let (phys, e) = self.new_frame(None)?;
         inner.tree.set(index, e);
         FILLS.fetch_add(1, Ordering::Relaxed);
@@ -348,6 +379,7 @@ impl AnonMem {
                 crate::cpu::flush_check();
             }
         });
+        self.settle_tables(&mut inner);
         Ok(gone)
     }
 
@@ -373,6 +405,9 @@ impl AnonMem {
         });
         let mut copied = 0u64;
         for (index, e) in todo {
+            if !self.charge_tables(to, index) {
+                return Err(Error::OutOfMemory);
+            }
             let Some((_, ne)) = self.new_frame(Some(entry_phys(e))) else { return Err(Error::OutOfMemory) };
             to.tree.set(index, ne);
             copied += 1;
@@ -386,6 +421,11 @@ impl Drop for AnonMem {
         // No mapping record holds the object any more, and every record that did was
         // dropped after its unmap's shootdown: no CPU reaches these pages through it.
         let mut freed = 0usize;
+        {
+            let mut inner = self.inner.lock();
+            freed += inner.tables_charged as usize;
+            inner.tables_charged = 0;
+        }
         self.inner.lock().tree.drain(|_, e| {
             let phys = entry_phys(e);
             if Self::drop_count(phys) {
@@ -447,6 +487,11 @@ pub fn clone_object(src: &Arc<AnonMem>) -> Result<(Arc<AnonMem>, u64), Error> {
             di.images = inner.images.clone();
             let mut n = 0u64;
             inner.tree.for_each(|index, e| {
+                // The copy's tables are the copy's budget's (D4).
+                if failed || !dst.charge_tables(&mut di, index) {
+                    failed = true;
+                    return;
+                }
                 let phys = entry_phys(e);
                 match counts().inc((phys.as_u64() >> 12) as usize) {
                     Ok(_) => {
@@ -513,6 +558,14 @@ pub fn decommit_mapped(obj: &Arc<AnonMem>, first: u64, count: u64) -> Result<u64
         }
         let mut gone = Vec::new();
         inner.tree.take_in(first, end, |_, e| gone.push(entry_phys(e)));
+        {
+            let inner: &mut Inner = &mut inner;
+            let now = inner.tree.table_frames();
+            if now < inner.tables_charged {
+                obj.pool.refund((inner.tables_charged - now) as usize);
+                inner.tables_charged = now;
+            }
+        }
         let l4s: Vec<u64> = spaces.iter().map(|s| s.l4().as_u64()).collect();
         drop(inner);
         drop(spaces);

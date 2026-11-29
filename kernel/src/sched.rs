@@ -154,7 +154,7 @@ pub fn init_ap() {
 }
 
 fn make_idle() {
-    let kstack = KernelStack::new().expect("idle stack");
+    let kstack = KernelStack::new(None).expect("idle stack");
     let frame_ptr = kstack.frame_slot();
     let rsp = (kstack.top() - 64u64).as_u64() & !0xF;
     // SAFETY: writing the initial frame into the idle thread's own stack.
@@ -715,7 +715,8 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
         p.space.lock().activate();
         percpu::set_kernel_stack(next.kstack.top());
         let fs = if next.is_foreign() { next.fs_base.load(Ordering::Relaxed) } else { next.ipc_vaddr };
-        FsBase::write(VirtAddr::new(fs));
+        // Never a panic on a bad value (the supervisor's are checked in `foreign`).
+        FsBase::write(VirtAddr::try_new(fs).unwrap_or(VirtAddr::zero()));
         // SAFETY: a valid fxsave64 image (initial or saved by `finish`), 16-byte aligned.
         unsafe { core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)) };
     } else {

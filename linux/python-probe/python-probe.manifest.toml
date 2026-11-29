@@ -7,6 +7,8 @@ abi = "linux"
 name = "python-probe"
 binary = "python-probe"
 args = "-S -B /probe.py"
+# It connects out with no [[network]] of its own (the external TCP stream case connects to the host): `net` says so (N12).
+services = ["net"]
 rootfs = "python-probe-rootfs.tar"
 movable = false
 trace = false

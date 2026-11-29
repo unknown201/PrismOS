@@ -187,7 +187,53 @@ fn pictures(msg: &ipc::Reply, frame: Option<CapSlot>, kept: &mut pictures::Pictu
     ipc::Message::new(0).word(got.sequence).word(written).word(got.width as u64).word(got.height as u64).word(got.age_ms)
 }
 
+/// N14 (detectd-store-check, the test's knob only): once a node at /n14/tagged.txt (tagged
+/// `detector`) and one at /n14/untagged.txt are there (tools/test_service_caps.py makes
+/// them at the console), it reads the first and is refused the second. Never on a machine.
+extern "C" fn scoped_check(_: u64) -> ! {
+    let s = store();
+    let ntf = ipc::notification_create().unwrap_or(0);
+    let pause = |ms: u64| {
+        if ntf == 0 || ipc::timer_set(ntf, ms, 1).is_err() || ipc::wait(ntf).is_err() {
+            sys::yield_now();
+        }
+    };
+    let read = |path: &str| -> Result<usize, String> {
+        match s.resolve(path).map_err(|e| e.msg)?.entry {
+            prism_store::Entry::Node(id) => s.read_all(id).map(|b| b.len()).map_err(|e| e.msg),
+            prism_store::Entry::Folder(_) => Err(String::from("a folder")),
+        }
+    };
+    for _ in 0..90 {
+        if read("/n14/tagged.txt").is_ok() {
+            break;
+        }
+        pause(2000);
+    }
+    let (tagged, untagged) = (read("/n14/tagged.txt"), read("/n14/untagged.txt"));
+    match (&tagged, &untagged) {
+        (Ok(_), Err(_)) => dprintln!("detectd: store as its own principal: the `detector` node read, the untagged one refused OK"),
+        _ => dprintln!("detectd: store as its own principal: tagged {tagged:?}, untagged {untagged:?} (N14: expected a read and a refusal)"),
+    }
+    loop {
+        pause(1 << 30);
+    }
+}
+
 fn main(_arg: u64) {
+    let args = prism_abi::ProgramInfo::current().args();
+    if args.split_whitespace().any(|a| a == "store-scoped") {
+        // What its store capability is, said once from casd's answer (one create, refused):
+        // N14's scoped store, the default.
+        let made = store().create(&["n14-detectd-probe"], None, false);
+        dprintln!("detectd: store as its own principal (reads `detector`, writes nothing): create {}", if made.is_err() { "refused OK" } else { "ALLOWED (N14: it should be refused)" });
+        if args.split_whitespace().any(|a| a == "store-check") {
+            let _ = prism_rt::thread::spawn(scoped_check, 0);
+        }
+    }
+    if args.split_whitespace().any(|a| a == "store-machine") {
+        dprintln!("detectd: store as the machine's (detectd-store-scoped=0, or no principal for it)");
+    }
     let ep = slots::ARG0;
     let mut state = State::Unloaded;
     let mut kept = pictures::Pictures::default();

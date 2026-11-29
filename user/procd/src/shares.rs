@@ -44,8 +44,9 @@ const DIR: &str = "/etc/shares";
 /// The tag a record carries (with `RECORD:<name>`).
 const RECORD: &str = "share-record";
 
-/// Legacy `share://` mounts allowed (procd's `shares-legacy=1` argument from init).
-pub static LEGACY: AtomicBool = AtomicBool::new(true);
+/// Legacy `share://` mounts allowed (procd's `shares-legacy=1` argument from init; off
+/// unless the host or the build turns them on).
+pub static LEGACY: AtomicBool = AtomicBool::new(false);
 
 fn store() -> Cluster {
     Cluster::new(crate::STORE, crate::FABRIC)

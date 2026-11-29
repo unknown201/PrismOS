@@ -1,0 +1,15 @@
+# N12 test (tools/test_linux_loader.py --declared): `net` declared: it connects out.
+[program]
+name = "declared-net"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "probe"
+binary = "python-probe"
+rootfs = "python-probe-rootfs.tar"
+args = "-S -B /declared.py connect 10.0.2.100 80"
+services = ["net"]
+movable = false

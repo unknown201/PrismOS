@@ -46,8 +46,10 @@ fn bind(endpoint: CapSlot) -> Result<Client, String> {
 fn bind_process(endpoint: CapSlot, process: CapSlot) -> Result<Client, String> {
     let r = call(
         endpoint,
+        // Names another principal: gpud takes the owner from the capability's badge only
+        // (the INFO check below wants the console's, who runs this).
         ipc::Message::new(p::BIND)
-            .word(auth::P_CONSOLE as u64)
+            .word(auth::P_NODE as u64)
             .cap(process),
     )?;
     r.caps()

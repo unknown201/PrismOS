@@ -203,7 +203,7 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
             if deadline.is_some_and(|d| d <= now) {
                 return done(ETIMEDOUT);
             }
-            if !addr.is_multiple_of(4) || addr + 4 > USER_END {
+            if !addr.is_multiple_of(4) || addr.checked_add(4).is_none_or(|end| end > USER_END) {
                 return done(EINVAL);
             }
             let Some(key) = key_for(t, addr, private) else { return done(EFAULT) };
@@ -254,7 +254,7 @@ pub fn on_syscall(t: &Arc<Thread>, frame: &mut TrapFrame) -> Option<Outcome> {
             if bitset == 0 {
                 return done(EINVAL);
             }
-            if !addr.is_multiple_of(4) || addr + 4 > USER_END {
+            if !addr.is_multiple_of(4) || addr.checked_add(4).is_none_or(|end| end > USER_END) {
                 return done(EINVAL);
             }
             let Some(key) = key_for(t, addr, private) else { return done(EFAULT) };

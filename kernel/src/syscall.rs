@@ -132,39 +132,47 @@ fn prune_after(target: &Arc<Process>, gone: &[crate::mm::addrspace::Mapping]) {
     if x86_64::registers::control::Cr3::read().0.start_address().as_u64() == l4 {
         x86_64::instructions::tlb::flush_all();
     }
+    let freed = detached.len();
     for table in detached {
         crate::mm::frame::free_frames(table, 1);
         crate::mm::frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
     }
+    target.space.lock().tables_freed(freed);
 }
 
-/// Validate a user pointer range inside the current address space.
-fn user_slice<'a>(ptr: u64, len: u64) -> Result<&'a [u8], Error> {
+/// Run `f` on the caller's buffer `[ptr, ptr + len)` in its own (active) address space.
+///
+/// The pages are filled first (`prepare_user`), then the caller's space lock is taken and
+/// every page is looked up again under it (present, and writable for `write`): the lock
+/// is held while `f` runs, so another thread of the caller cannot unmap or decommit the
+/// buffer in between. (A plain slice handed back after the check let a sibling's unmap
+/// fault the kernel on a user address, which halts the node: there are no fault fixups.)
+/// `f` must not take the caller's space lock itself.
+fn with_user<R>(ptr: u64, len: u64, write: bool, f: impl FnOnce(&mut [u8]) -> R) -> Result<R, Error> {
     if len == 0 {
-        return Ok(&[]);
+        return Ok(f(&mut []));
     }
     let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
     if end > USER_END || len > 64 << 20 {
         return Err(Error::InvalidArgument);
     }
-    prepare_user(ptr, len, false)?;
-    // SAFETY: range checked to be in user space of the current (active) address space,
-    // and every page of it present (`prepare_user`).
-    Ok(unsafe { core::slice::from_raw_parts(ptr as *const u8, len as usize) })
+    prepare_user(ptr, len, write)?;
+    let p = sched::current().and_then(|t| t.process.clone()).ok_or(Error::Fault)?;
+    let mut space = p.space.lock();
+    if !space.range_present(ptr, end, write) {
+        return Err(Error::Fault);
+    }
+    // SAFETY: every page of the range is mapped (writable for a write) in the active
+    // address space, and stays so while `space` is held.
+    let buf = unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) };
+    let r = f(buf);
+    drop(space);
+    Ok(r)
 }
 
-fn user_slice_mut<'a>(ptr: u64, len: u64) -> Result<&'a mut [u8], Error> {
-    if len == 0 {
-        return Ok(&mut []);
-    }
-    let end = ptr.checked_add(len).ok_or(Error::InvalidArgument)?;
-    if end > USER_END || len > 64 << 20 {
-        return Err(Error::InvalidArgument);
-    }
-    prepare_user(ptr, len, true)?;
-    // SAFETY: range checked to lie in the current address space's user half, every page
-    // present and writable (`prepare_user`).
-    Ok(unsafe { core::slice::from_raw_parts_mut(ptr as *mut u8, len as usize) })
+/// A copy of the caller's buffer (small ones: names, log lines).
+fn copy_from_user(ptr: u64, len: u64) -> Result<alloc::vec::Vec<u8>, Error> {
+    with_user(ptr, len, false, |b| b.to_vec())
 }
 
 /// Before the kernel reads (or writes) a syscall's buffer in the caller's own space:
@@ -193,16 +201,23 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
     match n {
         // ------------------------------------------------------------------ misc
         Syscall::DebugLog => {
-            let bytes = user_slice(a, b)?;
-            let s = core::str::from_utf8(bytes).unwrap_or("<invalid utf8>");
-            crate::kprint!("{s}");
+            // At most 4 KiB a call: the console prints with interrupts off.
+            let bytes = copy_from_user(a, b.min(4096))?;
+            let s = core::str::from_utf8(&bytes).unwrap_or("<invalid utf8>");
+            if proc_.flags.contains(ProcFlags::DIAGNOSTICS) {
+                crate::kprint!("{s}");
+            } else {
+                // Its name first: a program's line never reads as the kernel's or a service's.
+                crate::kprint!("[{}] {s}", proc_.name.lock());
+            }
             ok(0)
         }
         Syscall::SerialWrite => {
             // Queued for the UART (serial.rs); a program's bytes stop at the ring's
             // high-water mark. Returns how many were taken.
-            let bytes = user_slice(a, b)?;
-            ok(crate::arch::x86_64::serial::write(bytes, true) as u64)
+            // The ring takes what fits; the caller writes the rest again.
+            let bytes = copy_from_user(a, b.min(64 << 10))?;
+            ok(crate::arch::x86_64::serial::write(&bytes, true) as u64)
         }
         Syscall::Yield => {
             sched::yield_current();
@@ -228,6 +243,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             f.rsi = busy;
             ok(idle)
         }
+        // Diagnostics: other processes' names and addresses, the kernel's counters, the
+        // profiler. A process holding DIAGNOSTICS only (see ProcFlags).
+        Syscall::LockStats | Syscall::FutexReport | Syscall::KernelStats | Syscall::Prof if !proc_.flags.contains(ProcFlags::DIAGNOSTICS) => Err(Error::NoRights),
         Syscall::LockStats => {
             let (waited, taken) = crate::cpu::lock_stats();
             f.rdx = taken;
@@ -274,7 +292,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if b > 1 << 32 {
                 return Err(Error::InvalidArgument);
             }
-            crate::timer::set(ntf, b, c);
+            if !crate::timer::set(ntf, b, c) {
+                return Err(Error::OutOfMemory);
+            }
             ok(0)
         }
 
@@ -552,6 +572,16 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         // ------------------------------------------------------------------ processes
         Syscall::ProcCreate => {
             let flags = ProcFlags::from_bits_truncate(a);
+            // Creating a process needs SPAWN (audit 2026-11-21, K6/D4): each costs kernel
+            // tables and threads.
+            if !proc_.flags.contains(ProcFlags::SPAWN) {
+                return Err(Error::NoRights);
+            }
+            // DIAGNOSTICS and SPAWN are passed on, never made: only a creator that has one
+            // gives it.
+            if flags.contains(ProcFlags::DIAGNOSTICS) && !proc_.flags.contains(ProcFlags::DIAGNOSTICS) {
+                return Err(Error::NoRights);
+            }
             // Its capability slots: the default, or as many as its creator asks for, never
             // more than the creator may have itself (init has the most, `MAX_SLOTS`, and
             // gives them to procd and linuxd; procd to linuxd instances).
@@ -562,7 +592,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 _ => return Err(Error::InvalidArgument),
             };
             let name = alloc::format!("proc{}", crate::obj::peek_next_id());
-            let p = Process::with_cap_slots(&name, flags, cap_slots).ok_or(Error::OutOfMemory)?;
+            // Its kernel memory is paid by the pool the creator names (procd: the program's
+            // budget), else the creator's own (its MEMORY_POOL).
+            let pool = match c {
+                0 => proc_.caps.lock().pool(prism_abi::slots::MEMORY_POOL, Rights::empty()).ok().map(|(p, _)| p),
+                slot => Some(proc_.caps.lock().pool(slot as u32, Rights::empty())?.0),
+            };
+            let p = Process::with_cap_slots(&name, flags, cap_slots, pool).ok_or(Error::OutOfMemory)?;
             if flags.contains(ProcFlags::FOREIGN_ABI) {
                 let mut created = proc_.created.lock();
                 created.retain(|w| w.strong_count() > 0);
@@ -630,7 +666,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 p.parked.lock().clear();
                 p.created.lock().clear();
                 let mut caps = p.caps.lock();
-                *caps = crate::cap::CapTable::with_limit(caps.limit());
+                *caps = crate::cap::CapTable::charged_to(caps.limit(), caps.pool_charged());
                 drop(caps);
                 p.space.lock().release_tables();
             }
@@ -687,8 +723,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let needed = if c == 0 {
                 crate::migrate::export(&target, None)?
             } else {
-                let buf = user_slice_mut(b, c)?;
-                let n = crate::migrate::export(&target, Some(buf))?;
+                let n = with_user(b, c, true, |buf| crate::migrate::export(&target, Some(buf)))??;
                 if n > c as usize {
                     return Err(Error::OutOfMemory);
                 }
@@ -701,11 +736,21 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if Arc::ptr_eq(&target, &proc_) {
                 return Err(Error::InvalidArgument);
             }
-            let blob = user_slice(b, c)?;
-            ok(crate::migrate::import(&target, &proc_, blob, d)?)
+            ok(with_user(b, c, false, |blob| crate::migrate::import(&target, &proc_, blob, d))??)
         }
         Syscall::Reboot => {
             proc_.caps.lock().irq_control(a as u32)?;
+            // b = 2: nothing happens; where the power button is read (acpi::power_events).
+            if b == 2 {
+                return ok(crate::arch::x86_64::acpi::power_events());
+            }
+            // b = 1: off (ACPI S5) instead of a reset; an error when the machine cannot.
+            if b == 1 {
+                crate::kprintln!("kernel: power off requested by {}", cur.name());
+                crate::arch::x86_64::acpi::power_off();
+                crate::kprintln!("kernel: this machine did not turn off (no ACPI S5 here)");
+                return Err(Error::Unsupported);
+            }
             crate::kprintln!("kernel: reboot requested by {}", cur.name());
             crate::arch::x86_64::reboot();
         }
@@ -720,14 +765,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if b == 0 || b > 1 << 32 {
                 return Err(Error::InvalidArgument);
             }
-            let sub = pool.split(b as usize);
+            let sub = pool.split(b as usize).ok_or(Error::InvalidArgument)?;
             let slot = proc_.caps.lock().insert(0, Capability::new(Object::MemoryPool(sub), Rights::ALL))?;
             ok(slot as u64)
         }
         Syscall::ProcSetName => {
             let target = target_process(cur, a)?;
-            let bytes = user_slice(b, c.min(32))?;
-            let name = core::str::from_utf8(bytes).map_err(|_| Error::InvalidArgument)?;
+            let bytes = copy_from_user(b, c.min(32))?;
+            let name = core::str::from_utf8(&bytes).map_err(|_| Error::InvalidArgument)?;
             *target.name.lock() = alloc::string::String::from(name);
             ok(0)
         }
@@ -824,7 +869,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
 
         // ------------------------------------------------------------------ IPC
         Syscall::EpCreate => {
-            let ep = Endpoint::new();
+            // Charged to the caller's kernel budget (D4): a program cannot make the kernel
+            // keep more of them than its budget pays for.
+            let ep = match &proc_.kernel_pool {
+                Some(pool) => Endpoint::charged(pool).ok_or(Error::OutOfMemory)?,
+                None => Endpoint::new(),
+            };
             let slot = proc_
                 .caps
                 .lock()
@@ -863,7 +913,10 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             Ok(ipc::recv(cur, &ep))
         }
         Syscall::NtfCreate => {
-            let ntf = Notification::new();
+            let ntf = match &proc_.kernel_pool {
+                Some(pool) => Notification::charged(pool).ok_or(Error::OutOfMemory)?,
+                None => Notification::new(),
+            };
             let slot = proc_
                 .caps
                 .lock()
@@ -1041,7 +1094,8 @@ pub fn create_thread(
             (*block).thread_index = index;
         }
     }
-    let kstack = KernelStack::new().ok_or(Error::OutOfMemory)?;
+    // Its kernel stack is its process's budget's (D4).
+    let kstack = KernelStack::new(process.kernel_pool.as_ref()).ok_or(Error::OutOfMemory)?;
     let frame_ptr = kstack.frame_slot();
     // SAFETY: writing the initial frame into the new thread's own kernel stack.
     unsafe { frame_ptr.write(TrapFrame::new_user(entry, stack_top, arg, ipc_vaddr)) };

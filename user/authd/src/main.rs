@@ -68,7 +68,20 @@ const FABRIC: CapSlot = slots::ARG2;
 /// The token file of the web interface before accounts existed (`web token`); its hash
 /// becomes the `admin` account's token and the file goes.
 /// Services a person's program gets only through a rule an admin wrote.
-const CLOSED: [&str; 7] = ["service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login"];
+const CLOSED: [&str; 12] = [
+    "service:gpu", "service:gpu-buffer", "service:gpu-detect", "service:svc", "service:ramdisk", "service:endpoint", "service:login",
+    // The machine's own interfaces: running and stopping programs, installing packages,
+    // reaching every node's services, asking about people and sessions, a second (internal)
+    // address. A program that needs one says so and an admin allows it (audit 2026-11-21,
+    // N13); the base package's gate has them built in (BUILT_IN).
+    "service:procd", "service:pkgd", "service:fabric", "service:auth", "service:net-internal",
+];
+
+/// What the base package's own services may use without a rule: the gate fronts every
+/// application (it starts nothing, but asks procd where workloads are, authd about
+/// sessions, the fabric for other nodes' gates, and holds the internal network). Bound to
+/// the service's name, as casd's `web-key` exception is (review N6, deferred by Josh).
+const BUILT_IN: [(&str, &str); 4] = [("gate", "service:procd"), ("gate", "service:auth"), ("gate", "service:fabric"), ("gate", "service:net-internal")];
 
 /// Whether `what` needs a rule: the CLOSED services, and every network an admin defined (a
 /// VLAN is a security boundary); the LAN and the internal network are open like today.
@@ -703,6 +716,9 @@ fn decide(badge: u64, verb: &str, what: &str) -> Result<String, String> {
     if admin {
         return Ok(name);
     }
+    if verb == "use" && BUILT_IN.contains(&(name.as_str(), what)) && auth::session_of(badge) == 0 {
+        return Ok(name);
+    }
     let mut st = lock_state();
     refresh(&mut st);
     let about: Vec<&Rule> = st.rules.iter().filter(|r| r.verb == verb && (r.what == what || r.what == "*")).collect();
@@ -739,11 +755,18 @@ fn access_text(st: &State) -> String {
         names.extend(tags.iter().filter_map(|t| t.strip_prefix("group:")).map(String::from));
         // read, read-deny, write, write-deny
         let mut lists: [Vec<String>; 4] = Default::default();
+        // A service whose writes are `-` reads only (`read_only`): no write rule, not even for
+        // its own name, and casd lets it make nothing (detectd, N14).
+        let read_only = service && p.writes.iter().any(|w| w == "-");
         if service {
             lists[0].push(p.name.clone());
-            lists[2].push(p.name.clone());
             lists[0].extend(p.reads.iter().filter(|t| **t != p.name).cloned());
-            lists[2].extend(p.writes.iter().filter(|t| **t != p.name).cloned());
+            if read_only {
+                lists[3].push(String::from("*"));
+            } else {
+                lists[2].push(p.name.clone());
+                lists[2].extend(p.writes.iter().filter(|t| **t != p.name).cloned());
+            }
         }
         for r in st.rules.iter().filter(|r| r.who.iter().any(|w| covers(w, &tags))) {
             let i = match (r.verb.as_str(), r.allow) {
@@ -777,7 +800,7 @@ fn access_text(st: &State) -> String {
             lists[3].join(","),
             quota(p.store),
             quota(p.nodes),
-            if service { "s" } else { "p" },
+            if read_only { "r" } else if service { "s" } else { "p" },
             p.folders.join(",")
         ));
     }

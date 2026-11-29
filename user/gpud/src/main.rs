@@ -213,6 +213,41 @@ fn probe() -> Result<Gpu, String> {
 }
 
 fn main(_arg: u64) {
+    if prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "store-machine") {
+        dprintln!("gpud: store as the machine's (gpud-store-reader=0)");
+    }
+    if prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "store-reader") {
+        // N14 (the default; the host's gpud-store-reader = 0 is the fallback): its store capability reads system files and
+        // writes nothing. Said at start, from what casd answers (its own program, then a
+        // node it may not make).
+        // (From a thread: the store is seeded with the programs after gpud starts.)
+        extern "C" fn store_check(_: u64) -> ! {
+            let store = prism_store::Store(slots::ARG2);
+            let ntf = prism_rt::ipc::notification_create().unwrap_or(0);
+            let pause = |ms: u64| {
+                if ntf == 0 || prism_rt::ipc::timer_set(ntf, ms, 1).is_err() || prism_rt::ipc::wait(ntf).is_err() {
+                    prism_rt::sys::yield_now();
+                }
+            };
+            let mut read = Ok(false);
+            for _ in 0..60 {
+                read = store.installed_bytes("program:gpud").map(|b| b.is_some());
+                if matches!(read, Ok(true)) {
+                    break;
+                }
+                pause(2000);
+            }
+            let wrote = store.create(&["n14-gpud-probe"], None, false);
+            match (read, wrote) {
+                (Ok(true), Err(_)) => dprintln!("gpud: store as a reader: system files read, writes refused OK"),
+                (r, w) => dprintln!("gpud: store as a reader: read {:?}, write {:?} (N14: expected a read and a refusal)", r.map_err(|e| e.msg), w.map(|_| ()).map_err(|e| e.msg)),
+            }
+            loop {
+                pause(1 << 30);
+            }
+        }
+        let _ = prism_rt::thread::spawn(store_check, 0);
+    }
     match probe() {
         Ok(g) => {
             dprintln!(

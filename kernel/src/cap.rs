@@ -75,6 +75,18 @@ pub const DEFAULT_SLOTS: usize = prism_abi::CAP_SLOTS_DEFAULT as usize;
 
 pub struct CapTable {
     slots: slots::Slots<Capability>,
+    /// The budget its storage is charged to (its process's; D4), and how many frames of
+    /// it the storage has cost so far.
+    pool: Option<Arc<MemoryPool>>,
+    charged: usize,
+}
+
+impl Drop for CapTable {
+    fn drop(&mut self) {
+        if let Some(p) = &self.pool {
+            p.refund(self.charged);
+        }
+    }
 }
 
 impl Default for CapTable {
@@ -90,7 +102,31 @@ impl CapTable {
 
     /// A table of at most `limit` slots (at most `MAX_SLOTS`).
     pub fn with_limit(limit: usize) -> Self {
-        CapTable { slots: slots::Slots::new(limit.min(MAX_SLOTS), prism_abi::CAP_SLOT_REACH as usize) }
+        Self::charged_to(limit, None)
+    }
+
+    /// A table whose storage, as it grows, is charged to `pool` (4 KiB at a time).
+    pub fn charged_to(limit: usize, pool: Option<Arc<MemoryPool>>) -> Self {
+        CapTable { slots: slots::Slots::new(limit.min(MAX_SLOTS), prism_abi::CAP_SLOT_REACH as usize), pool, charged: 0 }
+    }
+
+    /// The budget this table's storage is charged to.
+    pub fn pool_charged(&self) -> Option<Arc<MemoryPool>> {
+        self.pool.clone()
+    }
+
+    /// Charge the storage the table has grown to (false: the budget is spent).
+    fn settle(&mut self) -> bool {
+        let Some(pool) = &self.pool else { return true };
+        let need = (self.slots.extent() * core::mem::size_of::<Option<Capability>>()).div_ceil(4096);
+        if need <= self.charged {
+            return true;
+        }
+        if !pool.charge(need - self.charged) {
+            return false;
+        }
+        self.charged = need;
+        true
     }
 
     /// The most slots this table may have.
@@ -106,7 +142,11 @@ impl CapTable {
     /// Room for every slot below `extent` (at most the limit), whatever the slots in use:
     /// a migrated table's slots are placed where they were.
     pub fn reserve(&mut self, extent: usize) -> Result<(), Error> {
-        self.slots.reserve(extent).map_err(|_| Error::OutOfSlots)
+        self.slots.reserve(extent).map_err(|_| Error::OutOfSlots)?;
+        if !self.settle() {
+            return Err(Error::OutOfMemory);
+        }
+        Ok(())
     }
 
     pub fn get(&self, slot: CapSlot) -> Result<&Capability, Error> {
@@ -115,12 +155,19 @@ impl CapTable {
 
     /// Insert at a specific slot (must be empty) or, with `slot == 0`, at any free slot.
     pub fn insert(&mut self, slot: CapSlot, cap: Capability) -> Result<CapSlot, Error> {
-        self.slots.insert(slot as usize, cap).map(|slot| slot as CapSlot).map_err(|error| match error {
+        let slot = self.slots.insert(slot as usize, cap).map(|slot| slot as CapSlot).map_err(|error| match error {
             slots::Error::Full => Error::OutOfSlots,
             slots::Error::Busy => Error::Busy,
             slots::Error::Invalid => Error::InvalidCap,
             slots::Error::TooFar => Error::InvalidArgument,
-        })
+        })?;
+        // A table that grew past what its budget has paid for: the budget pays, or the
+        // capability does not stay (D4).
+        if !self.settle() {
+            let _ = self.slots.remove(slot as usize);
+            return Err(Error::OutOfMemory);
+        }
+        Ok(slot)
     }
 
     pub fn remove(&mut self, slot: CapSlot) -> Result<Capability, Error> {

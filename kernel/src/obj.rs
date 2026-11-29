@@ -99,18 +99,22 @@ impl FrameObj {
     }
 
     /// Pages `first..first + count` of `parent` as a frame of their own (`FrameSub`): what
-    /// maps through it reaches those pages and no others. None outside the parent.
+    /// maps through it reaches those pages and no others. None outside the parent. A view
+    /// of a view keeps the frame that owns the pages, not the view it was cut from: views
+    /// never chain (a chain of them, its links dropped one inside another, would overflow
+    /// the kernel stack), and the pages live as long as any view of them.
     pub fn view(parent: &Arc<FrameObj>, first: usize, count: usize) -> Option<Arc<Self>> {
         if count == 0 || first.checked_add(count)? > parent.count {
             return None;
         }
+        let owner = parent.parent.clone().unwrap_or_else(|| parent.clone());
         Some(Arc::new(FrameObj {
             phys: PhysAddr::new(parent.phys.as_u64() + first as u64 * 4096),
             count,
             device: parent.device,
             pool: None,
             counted: Mutex::new(false),
-            parent: Some(parent.clone()),
+            parent: Some(owner),
         }))
     }
 
@@ -187,25 +191,43 @@ impl Drop for FrameObj {
 pub struct MemoryPool {
     pub remaining: AtomicUsize,
     pub limit: usize,
+    /// Bytes of small kernel objects charged to this budget (endpoints, notifications):
+    /// a frame is taken each time they cross a page, given back as they go below it.
+    small_bytes: AtomicUsize,
     parent: Option<Arc<MemoryPool>>,
+    /// Budgets above this one (0 for the root's): charging and refunding walk them, so it
+    /// is bounded (`MAX_POOL_DEPTH`).
+    depth: u32,
 }
+
+/// The deepest a budget may sit below the root's: init's, procd's, a principal's, a
+/// program's, a linuxd instance's and a few more fit; a chain made by splitting a split
+/// again and again (each charge walks it, its drop recurses) does not.
+pub const MAX_POOL_DEPTH: u32 = 16;
 
 impl MemoryPool {
     pub fn new(frames: usize) -> Arc<Self> {
         Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
             limit: frames,
+            small_bytes: AtomicUsize::new(0),
             parent: None,
+            depth: 0,
         })
     }
 
-    /// A budget of `frames` inside this one.
-    pub fn split(self: &Arc<Self>, frames: usize) -> Arc<Self> {
-        Arc::new(MemoryPool {
+    /// A budget of `frames` inside this one; None at `MAX_POOL_DEPTH`.
+    pub fn split(self: &Arc<Self>, frames: usize) -> Option<Arc<Self>> {
+        if self.depth >= MAX_POOL_DEPTH {
+            return None;
+        }
+        Some(Arc::new(MemoryPool {
             remaining: AtomicUsize::new(frames),
             limit: frames,
+            small_bytes: AtomicUsize::new(0),
             parent: Some(self.clone()),
-        })
+            depth: self.depth + 1,
+        }))
     }
 
     /// Take `count` frames from this budget and every one above it, or from none.
@@ -224,6 +246,25 @@ impl MemoryPool {
             return false;
         }
         true
+    }
+
+    /// Charge `bytes` of a small kernel object: a frame each time the total crosses a page.
+    pub(crate) fn charge_small(&self, bytes: usize) -> bool {
+        let before = self.small_bytes.fetch_add(bytes, Ordering::Relaxed);
+        let frames = (before + bytes).div_ceil(4096) - before.div_ceil(4096);
+        if frames > 0 && !self.charge(frames) {
+            self.small_bytes.fetch_sub(bytes, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
+    pub(crate) fn refund_small(&self, bytes: usize) {
+        let before = self.small_bytes.fetch_sub(bytes, Ordering::Relaxed);
+        let frames = before.div_ceil(4096) - (before - bytes).div_ceil(4096);
+        if frames > 0 {
+            self.refund(frames);
+        }
     }
 
     pub(crate) fn refund(&self, count: usize) {
@@ -274,7 +315,12 @@ pub struct Endpoint {
     pub senders: CpuCell<VecDeque<Arc<Thread>>>,
     /// Threads blocked in recv, oldest first.
     pub receivers: CpuCell<VecDeque<Arc<Thread>>>,
+    /// The budget a program's `EpCreate` charged (refunded when it goes).
+    charged: Option<Arc<MemoryPool>>,
 }
+
+/// What a small kernel object a program creates costs its budget (bytes).
+pub const SMALL_OBJECT_BYTES: usize = 256;
 
 impl Endpoint {
     pub fn new() -> Arc<Self> {
@@ -282,7 +328,29 @@ impl Endpoint {
             id: next_id(),
             senders: CpuCell::new(VecDeque::new()),
             receivers: CpuCell::new(VecDeque::new()),
+            charged: None,
         })
+    }
+
+    /// An endpoint a program creates, charged to `pool`; None when it is spent.
+    pub fn charged(pool: &Arc<MemoryPool>) -> Option<Arc<Self>> {
+        if !pool.charge_small(SMALL_OBJECT_BYTES) {
+            return None;
+        }
+        Some(Arc::new(Endpoint {
+            id: next_id(),
+            senders: CpuCell::new(VecDeque::new()),
+            receivers: CpuCell::new(VecDeque::new()),
+            charged: Some(pool.clone()),
+        }))
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        if let Some(p) = &self.charged {
+            p.refund_small(SMALL_OBJECT_BYTES);
+        }
     }
 }
 
@@ -291,6 +359,8 @@ pub struct Notification {
     pub id: u64,
     pub word: AtomicU64,
     pub waiters: CpuCell<VecDeque<Arc<Thread>>>,
+    /// The budget a program's `NtfCreate` charged (refunded when it goes).
+    charged: Option<Arc<MemoryPool>>,
 }
 
 impl Notification {
@@ -299,7 +369,29 @@ impl Notification {
             id: next_id(),
             word: AtomicU64::new(0),
             waiters: CpuCell::new(VecDeque::new()),
+            charged: None,
         })
+    }
+
+    /// A notification a program creates, charged to `pool`; None when it is spent.
+    pub fn charged(pool: &Arc<MemoryPool>) -> Option<Arc<Self>> {
+        if !pool.charge_small(SMALL_OBJECT_BYTES) {
+            return None;
+        }
+        Some(Arc::new(Notification {
+            id: next_id(),
+            word: AtomicU64::new(0),
+            waiters: CpuCell::new(VecDeque::new()),
+            charged: Some(pool.clone()),
+        }))
+    }
+}
+
+impl Drop for Notification {
+    fn drop(&mut self) {
+        if let Some(p) = &self.charged {
+            p.refund_small(SMALL_OBJECT_BYTES);
+        }
     }
 }
 
@@ -355,16 +447,39 @@ pub struct Process {
     /// with its supervisor instead of leaving threads blocked on an endpoint nobody
     /// receives on (ADR-018).
     pub created: Mutex<Vec<Weak<Process>>>,
+    /// The budget its kernel memory is charged to (the creator's `MEMORY_POOL`; none for
+    /// init): this record, its page tables, its threads' kernel stacks (audit 2026-11-21,
+    /// D4). Refunded as each goes.
+    pub kernel_pool: Option<Arc<MemoryPool>>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        if let Some(p) = &self.kernel_pool {
+            p.refund(1);
+        }
+    }
 }
 
 impl Process {
     pub fn new(name: &str, flags: ProcFlags) -> Option<Arc<Self>> {
-        Self::with_cap_slots(name, flags, crate::cap::DEFAULT_SLOTS)
+        Self::with_cap_slots(name, flags, crate::cap::DEFAULT_SLOTS, None)
     }
 
-    /// A process whose capability table holds at most `cap_slots` slots.
-    pub fn with_cap_slots(name: &str, flags: ProcFlags, cap_slots: usize) -> Option<Arc<Self>> {
-        let mut space = AddressSpace::new()?;
+    /// A process whose capability table holds at most `cap_slots` slots. `pool`: the budget its kernel memory is charged to (None: nobody's, init alone).
+    pub fn with_cap_slots(name: &str, flags: ProcFlags, cap_slots: usize, pool: Option<Arc<MemoryPool>>) -> Option<Arc<Self>> {
+        // This record: a frame of the budget (refunded in Drop).
+        if let Some(p) = &pool
+            && !p.charge(1)
+        {
+            return None;
+        }
+        let Some(mut space) = AddressSpace::new(pool.clone()) else {
+            if let Some(p) = &pool {
+                p.refund(1);
+            }
+            return None;
+        };
         Some(Arc::new_cyclic(|me| {
             // Anonymous memory mappings note whose tables they are in (anon.rs).
             space.owner = me.clone();
@@ -373,7 +488,7 @@ impl Process {
             name: Mutex::new(String::from(name)),
             flags,
             space: crate::cpu::Lock::new(space),
-            caps: crate::cpu::Lock::new(CapTable::with_limit(cap_slots)),
+            caps: crate::cpu::Lock::new(CapTable::charged_to(cap_slots, pool.clone())),
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),
@@ -386,6 +501,7 @@ impl Process {
             destroyed: core::sync::atomic::AtomicBool::new(false),
             parked: Mutex::new(Vec::new()),
             created: Mutex::new(Vec::new()),
+            kernel_pool: pool,
             }
         }))
     }
@@ -446,9 +562,13 @@ pub struct KernelStack {
 }
 
 impl KernelStack {
-    pub fn new() -> Option<Self> {
+    /// From `pool` when the thread's process has a budget (refunded when the stack goes).
+    pub fn new(pool: Option<&Arc<MemoryPool>>) -> Option<Self> {
         Some(KernelStack {
-            frames: FrameObj::alloc(KERNEL_STACK_FRAMES, 1)?,
+            frames: match pool {
+                Some(p) => p.alloc(KERNEL_STACK_FRAMES, 1)?,
+                None => FrameObj::alloc(KERNEL_STACK_FRAMES, 1)?,
+            },
         })
     }
 

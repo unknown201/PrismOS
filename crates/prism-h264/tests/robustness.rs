@@ -27,6 +27,17 @@ impl Rng {
 
 /// Every entry point on one stream (Annex B) and on its units; returns nothing, may fail.
 fn exercise(stream: &[u8]) {
+    // The client's parser (it runs in the program that owns the stream, gpud parses
+    // nothing): the stream as one unit, then each access unit after the reference
+    // stream's parameter sets; every record it makes must pass gpud's check.
+    let mut client = prism_h264::client::Stream::new();
+    for unit in [stream.to_vec(), annex_b(&[SPS, PPS])].iter().chain(access_units(stream).into_iter().map(|r| stream[r].to_vec()).collect::<Vec<_>>().iter()) {
+        if let Ok(Some(rec)) = client.unit(unit) {
+            let mut buf = vec![0u8; rec.len()];
+            assert_eq!(rec.write(&mut buf), Some(rec.len()));
+            assert!(prism_h264::wire::check(&buf).is_ok(), "the client made a record gpud refuses: {:?}", prism_h264::wire::check(&buf).err());
+        }
+    }
     let _ = access_units(stream);
     let units = nal_units(stream);
     let mut sps: Option<Sps> = None;

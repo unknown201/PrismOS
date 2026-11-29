@@ -12,5 +12,7 @@ name = "share-bench-lan"
 binary = "python-probe"
 rootfs = "python-probe-rootfs.tar"
 args = "-S -B /share-bench.py /mnt/share 32"
+# It connects out with no [[network]] of its own (it connects to the benchmark server on the LAN): `net` says so (N12).
+services = ["net"]
 mounts = ["/mnt/share=share://10.20.25.5/skydrive"]
 movable = false

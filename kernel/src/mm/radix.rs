@@ -26,6 +26,9 @@ pub struct PageTree {
     /// Empty until the first page is set.
     top: Vec<Option<Box<Mid>>>,
     present: u64,
+    /// Tables below the top (what they cost: `table_frames`).
+    mids: u64,
+    leaves: u64,
 }
 
 impl Default for PageTree {
@@ -52,7 +55,29 @@ fn new_mid() -> Box<Mid> {
 #[allow(dead_code)] // take: decommit (step 3) and the tests
 impl PageTree {
     pub const fn new() -> Self {
-        PageTree { top: Vec::new(), present: 0 }
+        PageTree { top: Vec::new(), present: 0, mids: 0, leaves: 0 }
+    }
+
+    /// Frames its tables take, rounded up per table: the top and each middle table (1024
+    /// entries of 8 bytes) 2, each leaf (1024 of 4) 1. What a budget pays for the tree.
+    pub fn table_frames(&self) -> u64 {
+        (if self.top.is_empty() { 0 } else { 2 }) + 2 * self.mids + self.leaves
+    }
+
+    /// The table frames `set(index, _)` would add (0 when the leaf is there).
+    pub fn frames_to_set(&self, index: u64) -> u64 {
+        if index >= MAX_PAGES {
+            return 0;
+        }
+        let (a, b, _) = split(index);
+        if self.top.is_empty() {
+            return 2 + 2 + 1;
+        }
+        match self.top[a].as_ref() {
+            None => 2 + 1,
+            Some(m) if m.leaves[b].is_none() => 1,
+            Some(_) => 0,
+        }
     }
 
     /// Entries that are not 0.
@@ -81,7 +106,13 @@ impl PageTree {
         if self.top.is_empty() {
             self.top.resize_with(FAN, || None);
         }
+        if self.top[a].is_none() {
+            self.mids += 1;
+        }
         let mid = self.top[a].get_or_insert_with(new_mid);
+        if mid.leaves[b].is_none() {
+            self.leaves += 1;
+        }
         let leaf = mid.leaves[b].get_or_insert_with(new_leaf);
         let old = leaf[c];
         leaf[c] = value;
@@ -109,9 +140,15 @@ impl PageTree {
         mid.used -= 1;
         if leaf.iter().all(|&e| e == 0) {
             mid.leaves[b] = None;
+            self.leaves -= 1;
         }
         if mid.used == 0 {
             self.top[a] = None;
+            self.mids -= 1;
+            // An empty tree keeps no top table either: what it cost goes back.
+            if self.mids == 0 {
+                self.top = Vec::new();
+            }
         }
         old
     }
@@ -171,5 +208,7 @@ impl PageTree {
         self.for_each(&mut f);
         self.top = Vec::new();
         self.present = 0;
+        self.mids = 0;
+        self.leaves = 0;
     }
 }

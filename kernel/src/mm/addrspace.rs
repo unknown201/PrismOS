@@ -16,16 +16,38 @@ use x86_64::{PhysAddr, VirtAddr};
 use super::anon::{AnonMem, AnonRef, Cow};
 use super::frame;
 use super::paging::{phys_offset, phys_to_virt};
-use crate::obj::{FrameObj, Process};
+use crate::obj::{FrameObj, MemoryPool, Process};
 
 /// Highest user address + 1.
 pub const USER_END: u64 = 0x0000_8000_0000_0000;
 
-struct KernelFrameAlloc;
+/// Page-table frames for an address space: charged to its budget (when it has one) and
+/// counted in `tables`, so they are refunded when freed.
+struct KernelFrameAlloc {
+    pool: Option<Arc<MemoryPool>>,
+    tables: Arc<core::sync::atomic::AtomicUsize>,
+}
+
+impl KernelFrameAlloc {
+    fn of(space: &AddressSpace) -> Self {
+        KernelFrameAlloc { pool: space.pool.clone(), tables: space.tables.clone() }
+    }
+}
 
 unsafe impl FrameAllocator<Size4KiB> for KernelFrameAlloc {
     fn allocate_frame(&mut self) -> Option<PhysFrame> {
-        let p = frame::alloc_frame()?;
+        if let Some(pool) = &self.pool
+            && !pool.charge(1)
+        {
+            return None;
+        }
+        let Some(p) = frame::alloc_frame() else {
+            if let Some(pool) = &self.pool {
+                pool.refund(1);
+            }
+            return None;
+        };
+        self.tables.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         frame::TABLE_FRAMES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         // Page-table frames must start zeroed.
         // SAFETY: freshly allocated frame, mapped through the physical window.
@@ -136,6 +158,9 @@ pub struct AddressSpace {
     /// has yet. One shootdown frees a batch of them, and any map over their addresses
     /// flushes first, so a stale entry never shadows a new mapping.
     pub deferred: Vec<Mapping>,
+    /// The budget its page tables are charged to (its process's), and how many it holds.
+    pub pool: Option<Arc<MemoryPool>>,
+    pub tables: Arc<core::sync::atomic::AtomicUsize>,
     /// Pages in `deferred` (their frames are held until the next shootdown).
     pub deferred_pages: u64,
     /// Unmaps whose entries are cleared but whose shootdown has not finished yet: until
@@ -165,8 +190,19 @@ pub enum MapError {
 
 impl AddressSpace {
     /// New address space with the kernel half copied from the currently active tables.
-    pub fn new() -> Option<Self> {
-        let l4_phys = frame::alloc_frame()?;
+    /// `pool`: the budget its tables are charged to (its L4 now, the rest as they come).
+    pub fn new(pool: Option<Arc<MemoryPool>>) -> Option<Self> {
+        if let Some(p) = &pool
+            && !p.charge(1)
+        {
+            return None;
+        }
+        let Some(l4_phys) = frame::alloc_frame() else {
+            if let Some(p) = &pool {
+                p.refund(1);
+            }
+            return None;
+        };
         let l4 = phys_to_virt(l4_phys).as_mut_ptr::<PageTable>();
         let (cur, _) = Cr3::read();
         let cur_l4 = phys_to_virt(cur.start_address()).as_ptr::<PageTable>();
@@ -187,7 +223,17 @@ impl AddressSpace {
             inflight: 0,
             prune_later: Vec::new(),
             owner: Weak::new(),
+            pool,
+            tables: Arc::new(core::sync::atomic::AtomicUsize::new(0)),
         })
+    }
+
+    /// `n` table frames of this space were freed: its budget gets them back.
+    pub fn tables_freed(&self, n: usize) {
+        self.tables.fetch_sub(n, core::sync::atomic::Ordering::Relaxed);
+        if let Some(p) = &self.pool {
+            p.refund(n);
+        }
     }
 
     #[allow(dead_code)]
@@ -229,14 +275,17 @@ impl AddressSpace {
                     }
                     frame::free_frames(e2.addr(), 1);
                     frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                    self.tables_freed(1);
                     e2.set_unused();
                 }
                 frame::free_frames(l2p, 1);
                 frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                self.tables_freed(1);
                 e3.set_unused();
             }
             frame::free_frames(l3p, 1);
             frame::TABLE_FRAMES.fetch_sub(1, core::sync::atomic::Ordering::Relaxed);
+                self.tables_freed(1);
             e4.set_unused();
         }
     }
@@ -296,6 +345,23 @@ impl AddressSpace {
         self.deferred.iter().any(|m| m.vaddr < end && vaddr < m.vaddr + m.count * 4096)
     }
 
+    /// Whether every page of `[start, end)` has a page-table entry now (writable ones for
+    /// `write`): checked under the space lock before the kernel reads or writes a
+    /// syscall's buffer, so nothing unmaps it meanwhile.
+    pub fn range_present(&mut self, start: u64, end: u64, write: bool) -> bool {
+        use x86_64::structures::paging::mapper::TranslateResult;
+        let mut table = self.table();
+        let mut va = start & !0xFFF;
+        while va < end {
+            match table.translate(VirtAddr::new(va)) {
+                TranslateResult::Mapped { flags, .. } if !write || flags.contains(PageTableFlags::WRITABLE) => {}
+                _ => return false,
+            }
+            va += 4096;
+        }
+        true
+    }
+
     fn table(&mut self) -> OffsetPageTable<'static> {
         // SAFETY: l4 is a valid level-4 table; `&mut self` serialises access.
         unsafe { OffsetPageTable::new(&mut *phys_to_virt(self.l4).as_mut_ptr::<PageTable>(), phys_offset()) }
@@ -324,7 +390,7 @@ impl AddressSpace {
         count: u64,
         rights: Rights,
     ) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         // `offset` comes straight from a syscall register: checked, or a wrapped sum would
@@ -343,7 +409,7 @@ impl AddressSpace {
         }
         let flags = Self::flags_for(rights, frame.device);
         let mut table = self.table();
-        let mut alloc = KernelFrameAlloc;
+        let mut alloc = KernelFrameAlloc::of(self);
         for i in 0..count {
             let page = Page::<Size4KiB>::containing_address(VirtAddr::new(vaddr + i * 4096));
             let pf = PhysFrame::containing_address(PhysAddr::new(phys_base + i * 4096));
@@ -391,7 +457,7 @@ impl AddressSpace {
     /// Map `count` pages of `obj` from page `offset` at `vaddr`, lazily: a record only,
     /// no page-table entries (`fill` adds them on first touch). The range must be free.
     pub fn map_anon(&mut self, vaddr: u64, obj: &Arc<AnonMem>, offset: u64, count: u64, rights: Rights) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         if offset.checked_add(count).is_none_or(|end| end > obj.pages) {
@@ -442,7 +508,7 @@ impl AddressSpace {
         // A page another object holds too (since a fork) is mapped read-only: a write
         // copies it (`write_fault`).
         let rights = if alone { rights } else { rights - Rights::WRITE };
-        let mut alloc = KernelFrameAlloc;
+        let mut alloc = KernelFrameAlloc::of(self);
         // SAFETY: a user page of a table we own (the caller holds this space's lock),
         // mapping a frame the object holds for as long as this record (or a removed one
         // awaiting its shootdown) exists.
@@ -753,7 +819,7 @@ impl AddressSpace {
     /// the rights in `rights` that they had. (Giving access is a map with the frame's
     /// capability, which is what checks it.) The caller shoots down other CPUs.
     pub fn protect(&mut self, vaddr: u64, count: u64, rights: Rights) -> Result<(), MapError> {
-        if !vaddr.is_multiple_of(4096) || count == 0 || vaddr.checked_add(count * 4096).is_none_or(|e| e > USER_END) {
+        if !vaddr.is_multiple_of(4096) || count == 0 || count.checked_mul(4096).and_then(|bytes| vaddr.checked_add(bytes)).is_none_or(|e| e > USER_END) {
             return Err(MapError::InvalidAddress);
         }
         use x86_64::structures::paging::mapper::TranslateResult;
@@ -869,6 +935,9 @@ impl Drop for AddressSpace {
     fn drop(&mut self) {
         self.release_tables();
         frame::free_frames(self.l4, 1);
+        if let Some(p) = &self.pool {
+            p.refund(1);
+        }
     }
 }
 

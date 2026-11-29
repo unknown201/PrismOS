@@ -189,9 +189,10 @@ def main():
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
+    parser.add_argument('--declared', action='store_true', help="only N12's cases: with the host's opt/prism/linux-declared = 1 a Linux program reaches the network and the store only as its manifest declares")
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
-    options.python |= options.stress or options.isolation
+    options.python |= options.stress or options.isolation or options.declared
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
     options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.shares_strict or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
@@ -241,8 +242,8 @@ def main():
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
-            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
-            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0' + (f',guestfwd=tcp:10.0.2.100:80-tcp:127.0.0.1:{17790 + PORTS}' if options.declared else '') + ''.join(f',hostfwd=tcp:127.0.0.1:{host}-{guest}:{port}' for guest, base in (('10.0.2.16', 15000 + PORTS), ('10.0.2.17', 16000 + PORTS)) for host, port in ((base, 5000), (base + 3971, 8971), (base + 1984, 1984))),
+            '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     # PRISM_TEST_QEMU_ARGS: extra QEMU arguments (diagnostics: `-d cpu_reset,guest_errors -D
     # out/qemu-debug.log -no-shutdown` records the CPU state when the guest resets).
@@ -250,12 +251,38 @@ def main():
     # PRISM_SHARE_CREDENTIALS: a file of `server/share user password` lines handed to
     # sharefsd through fw_cfg (kept outside the repository, e.g. for --share against the
     # cloud store).
-    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018);
-    # without it, the node-wide linuxd (the default until S4.4).
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: Linux programs get the network and the store only as declared (--declared, or
+    # PRISM_LINUX_DECLARED=1 for any mode: what the other cases need declared).
+    # (PRISM_LINUX_DECLARED=0 or 1 sets it either way; unset, the build's default.)
+    # (Declared-only is the default; PRISM_LINUX_DECLARED=0 is the host's fallback, =1 says
+    # the default explicitly.)
+    declared_off = os.environ.get('PRISM_LINUX_DECLARED') == '0'
+    if declared_off:
+        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=0']
+    elif os.environ.get('PRISM_LINUX_DECLARED') == '1':
+        args += ['-fw_cfg', 'name=opt/prism/linux-declared,string=1']
+    # What a declared program connects to (10.0.2.100:80 in the guest): connections counted.
+    declared_hits = []
+    if options.declared:
+        import threading as _threading
+        listener = socket.create_server(('127.0.0.1', 17790 + PORTS))
+        def accept_declared():
+            while True:
+                c, _ = listener.accept()
+                declared_hits.append(c.recv(64))
+                c.close()
+        _threading.Thread(target=accept_declared, daemon=True).start()
+    # Legacy share:// mounts are off unless the host turns them on: the modes that test
+    # them (their manifests mount share://server/share) do; --shares-strict says 0.
     if options.shares_strict:
         args += ['-fw_cfg', 'name=opt/prism/shares-legacy,string=0']
+    elif options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials:
+        args += ['-fw_cfg', 'name=opt/prism/shares-legacy,string=1']
     if os.environ.get('PRISM_SHARE_CREDENTIALS'):
         args += ['-fw_cfg', f'name=opt/prism/share-credentials,file={os.environ["PRISM_SHARE_CREDENTIALS"]}']
     if options.native:
@@ -312,12 +339,20 @@ def main():
                 assert marker in data, data.decode(errors='replace')[-5000:]
                 return data
 
-            until(b'prism> ', 300 if options.frigate else 60)
+            boot = until(b'prism> ', 300 if options.frigate else 60)
+            if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+                # The fallback's node-wide linuxd holds no capability it could act as
+                # another owner with (design note 2026-11-21-linuxd-instances-default).
+                said = boot if b'linuxd: node-wide, ' in boot else until(b'linuxd: node-wide, ', 60)
+                if not re.search(rb'linuxd: node-wide, [^\n]*\n', said):
+                    said += until(b'\n', 5)
+                assert b'linuxd: node-wide, with no store, fabric or sharefsd capability of its own' in said, said.decode(errors='replace')[-1000:]
+                print('linuxd: the node-wide linuxd holds no store, fabric or sharefsd capability OK', flush=True)
             if options.production:
                 # The volume boots; its test programs are not there; prism-frigate's manifest
                 # is valid (procd places it, and refuses: no node here has the GPU it needs).
                 cases_production = [
-                    ('run gpu-buffer-probe', b'not installed and not in the ramdisk'),
+                    ('run gpu-buffer-probe', b'is in the dev-probes package, not installed on this node'),
                     ('run prism-frigate', b'procd: workload prism-frigate: '),
                     ('ps', b'prism> '),
                 ]
@@ -328,9 +363,30 @@ def main():
                 # Capability slots: an ordinary process's far destination slot is refused,
                 # its table ends at the default (CAP_SLOTS_DEFAULT).
                 ('run hello --capslots', b'capslots: OK'),
+                # A supervisor's registers: non-canonical or kernel-half rip, rsp and FS base
+                # end the thread (the kernel used to panic); good ones resume it.
+                ('run hello --foreign-regs', b'foreign-regs: OK'),
+                # One pending kernel timer per notification (earliest deadline, bits merged).
+                ('run hello --timers', b'timers: OK'),
+                # Kernel memory a process causes is its budget's (D4): each class charged and
+                # given back; a workload creates no process (no SPAWN); a workload at its
+                # budget fails alone and the node carries on.
+                ('run hello --kernel-budget', b'kernel-budget: OK'),
+                ('run spawn-thief', b'spawn: refused (NoRights)'),
+                ('stop spawn-thief', b'prism> '),
+                ('run exhaust-thief', b'then OutOfMemory'),
+                ('stop exhaust-thief', b'prism> '),
+                ('run hello after-exhaust', b'hello v2'),
+                # Syscall buffers read while another thread unmaps them, and page counts
+                # whose byte size wraps: errors, never a kernel fault (K2, K4).
+                ('run hello --usercopy-race', b'usercopy-race: OK'),
+                # ProcExport into and ProcImport from a program's buffer (a move's path).
+                ('run hello --export-import', b'export-import: OK'),
                 # Part of a frame as a capability of its own (procd hands linuxd a rootfs's
                 # pages of the ramdisk this way, not the whole ramdisk): nothing outside maps.
                 ('run hello --frame-sub', b'frame-sub: OK'),
+                # Views of views and budgets of budgets do not chain without bound (K5).
+                ('run hello --chains', b'chains: OK'),
                 # Only the boot image's ui/ entries (`ramdisk = ["ui/"]`, as webd has them).
                 ('run ramdisk-view', b'ramdisk-view: OK'),
                 ('run gpu-buffer-probe', b'gpu: broker isolation OK (no GPU; hardware transfers untested)'),
@@ -339,9 +395,28 @@ def main():
                 ('policy allow use service:gpu-buffer to svc:gpu-thief', b'rule added'),
                 ('run gpu-thief', b'gpu-steal: OK'),
                 ('stop gpu-thief', b'prism> '),
+                # The console's input is its own: a program reaching it through the fabric
+                # may write, not read what is typed.
+                ('run console-thief', b'console-steal: OK'),
+                # Only a login service runs a program as someone it names: a program
+                # started at the console asking for the system gets the console.
+                ('run run-as-thief', b'run-as: OK'),
+                # The kernel's diagnostics: the console's programs have them, a workload not.
+                ('run hello --diag', b'diag: OK diagnostics allowed'),
+                ('run diag-thief', b'diag: OK diagnostics refused'),
+                ('stop diag-thief', b'prism> '),
+                # Two services given in one slot (pkgd and share at ARG4): refused.
+                ('run slot-clash', b'in the same slot'),
                 ('run hello-linux', b'hello from a static musl binary'),
+                # `trace = true` from a workload's manifest: not traced (the console's).
+                ('run trace-thief', b'not traced'),
+                ('stop trace-thief', b'prism> '),
                 ('run loader-linux', b'loader-linux: execve OK'),
             ]
+            if not (options.share or options.share_media or options.share_bench or options.share_bench_lan or options.share_media_lan or options.share_no_credentials or options.shares_strict):
+                # Legacy share:// mounts are off unless the host turns them on: a manifest
+                # mounting share://server/share does not start.
+                cases.append(('run share-check', b'legacy mount '))
             # Futex waits on unmapped memory (tools/build_linux_rust.py; the kernel must
             # answer EFAULT, never fault itself).
             if 'futex-fault' in names:
@@ -435,6 +510,19 @@ def main():
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} exclusive', b'sqlite-bench: done'),
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
                          (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
+            elif options.declared:
+                # N12 (docs/proposals/2026-11-28-linux-declared-access.md), the host's
+                # linux-declared = 1: no `net`, no connecting out; `net`, it connects; a store
+                # mount, it reads and writes there. An instance without store use holds no
+                # store capability (linuxd says so as it starts; the fallback has no instance).
+                # With PRISM_LINUX_DECLARED=0 (the fallback) every program connects out and
+                # holds the store, as before.
+                cases = [('run declared-none', b'declared: connect OK' if declared_off else b'declared: connect refused'),
+                         ('stop declared-none', b'declared-none: stopping'),
+                         ('run declared-net', b'declared: connect OK'),
+                         ('stop declared-net', b'declared-net: stopping'),
+                         ('run declared-store', b'declared: store OK'),
+                         ('stop declared-store', b'declared-store: stopping')]
             elif options.isolation:
                 # Roadmap 4g (ADR-018): programs of different principals, one instance each.
                 # The beat program must not notice the others: the outsider's kill(-1), a
@@ -446,6 +534,10 @@ def main():
                          # (linuxd then faults the program, as Linux's OOM killer would end it).
                          ('run isolation-hog', b'linuxd: out of memory populating'),
                          ('stop isolation-hog', b'isolation-hog: stopping'),
+                         # A program holding its budget full: the console's `stop` loads from
+                         # the node's memory, not that budget, in both modes.
+                         ('run isolation-hold', b'python-probe: isolation hold full'),
+                         ('stop isolation-hold', b'isolation-hold: stopping'),
                          # ADR-018 step 3: a budget the manifest declares (`memory = "192M"`)
                          # is the instance's: it runs out there alone. One no node can cover
                          # is refused at start, in the audit trail.
@@ -665,7 +757,7 @@ def main():
                 assert done == 8, f'forkstorm: {done} of 8 shells finished within {deadline - started:.0f} s'
                 print(f'forkstorm OK: 8 shells x {options.forkstorm} fork+exec in {time.monotonic() - started:.0f} s, the console answered all {probes} probes', flush=True)
                 cases = []
-            if os.environ.get('PRISM_LINUX_INSTANCE'):
+            if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
                 # Every Linux program in an instance of its own: the attacker's and the target's
                 # pids are different spaces (ESRCH is as good as EPERM there), and `gone` (which
                 # tells a live process by EPERM) has nothing to see across instances.
@@ -744,7 +836,36 @@ def main():
                                 time.sleep(0.3)
                     threading.Thread(target=drain, daemon=True).start()
                 # The external stream takes about 3 s per MiB under QEMU.
-                data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                # PRISM_SURVEY=1 (with PRISM_LINUX_DECLARED=1): a case that fails is noted
+                # and the next one runs (which programs need a line in their manifest, N12).
+                try:
+                    data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
+                except AssertionError as survey_failure:
+                    if os.environ.get('PRISM_SURVEY') != '1':
+                        raise
+                    print(f'SURVEY FAILED: {command}: {str(survey_failure)[-600:]!r}', flush=True)
+                    serial.sendall(b'\r'); time.sleep(5)
+                    continue
+                if options.declared and command.startswith('run declared-'):
+                    # What its linuxd instance holds (it says so as it starts; the fallback's
+                    # node-wide linuxd has none), and what reached the host.
+                    name = command.split()[1]
+                    # (A store without the fabric: the root file system only, read as a guest.)
+                    holds = {'declared-none': b'no fabric, no network', 'declared-net': b'no fabric, network', 'declared-store': b'store, fabric, no network'}[name]
+                    if declared_off:
+                        holds = b'store, fabric, network'
+                    if os.environ.get('PRISM_LINUX_INSTANCE') != '0':
+                        assert re.search(rb'linuxd: instance holds [a-z ,]*' + re.escape(holds), data), data.decode(errors='replace')[-3000:]
+                    time.sleep(1)
+                    # (QEMU's guestfwd carries one connection to this PC: with the fallback,
+                    # declared-none takes it and declared-net's "connect OK" is the proof.)
+                    if not (declared_off and name == 'declared-net'):
+                        assert (len(declared_hits) > 0) == (name == 'declared-net' or (declared_off and name == 'declared-none')), (name, declared_hits)
+                    declared_hits.clear()
+                    # A refusal names the program and the line its manifest lacks.
+                    if name == 'declared-none' and not declared_off:
+                        assert b'outbound refused: its manifest declares no network (add "net" to its services)' in data, data.decode(errors='replace')[-3000:]
+                        assert b'no network declared (no `net`, no [[network]]): it gets no outbound network' in data, data.decode(errors='replace')[-3000:]
                 if '/stress.py' in command:
                     case = command.split()[-2]
                     try:
@@ -782,7 +903,9 @@ def main():
                     if expect.startswith(b'share-probe: '):
                         assert re.search(rb'share-probe: r[ow] OK', data), data.decode(errors='replace')[-2000:]
                 if command == 'store find rootfs:pin-check-rootfs.tar':
-                    assert b'\n0 node(s)' in data or data.lstrip().startswith(b'0 node(s)') or b'> 0 node(s)' in data or b' 0 node(s)' in data, data.decode(errors='replace')[-1500:]
+                    # Another program's output may run into the line (`...word in the hole0
+                    # node(s)`): a 0 not after a digit.
+                    assert re.search(rb'(?<![0-9])0 node\(s\)', data), data.decode(errors='replace')[-1500:]
                 if command.startswith('run signal-target'):
                     # The rest of its line (one write, so it comes whole or nearly).
                     if not re.search(rb'sleeper \d+ waiting', data):

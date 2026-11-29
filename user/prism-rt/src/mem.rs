@@ -206,7 +206,12 @@ pub fn pool_remaining() -> Result<u64> {
 /// (remaining pages, original budget pages). Older callers still use PoolInfo's
 /// first return word; the second word lets personalities report a real budget.
 pub fn pool_info() -> Result<(u64, u64)> {
-    let (remaining, limit) = syscall1_2(Syscall::PoolInfo, slots::MEMORY_POOL as u64);
+    pool_info_in(slots::MEMORY_POOL)
+}
+
+/// `pool_info` of a budget the caller holds.
+pub fn pool_info_in(pool: CapSlot) -> Result<(u64, u64)> {
+    let (remaining, limit) = syscall1_2(Syscall::PoolInfo, pool as u64);
     check(remaining).map(|remaining| (remaining, limit))
 }
 

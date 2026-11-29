@@ -88,6 +88,17 @@ fn main(_arg: u64) {
     if args.split_whitespace().next() == Some(proto::INSTANCE_ARG) {
         state::INSTANCE.store(true, Ordering::Relaxed);
     }
+    // What init gave it in the store, fabric and sharefsd slots, before anything of its own
+    // can land there (reported once it is up).
+    let held_at_start: Vec<CapSlot> = [slots::ARG2, slots::ARG3, slots::ARG4].into_iter().filter(|&s| cap::identify(s).is_ok()).collect();
+    if state::instance() {
+        // What procd gave this program (N12: the store and the network only as its manifest
+        // declares them, with the host's linux-declared).
+        // (A store without the fabric: its root file system only, read as `auth::P_READER`.)
+        let no = |held: bool| if held { "" } else { "no " };
+        let (store, fabric, net) = (cap::identify(slots::ARG2).is_ok(), cap::identify(slots::ARG3).is_ok(), cap::identify(slots::ARG1).is_ok());
+        dprintln!("linuxd: instance holds {}store, {}fabric, {}network", no(store), no(fabric), no(net));
+    }
     remote::act_as(0);
     write_state().tasks.resize_with(mm::MAX_TASKS, || None);
     let ntf = ipc::notification_create().expect("event notification");
@@ -131,6 +142,16 @@ fn main(_arg: u64) {
         }
     }
     dprintln!("linuxd: up (Linux x86_64 personality, build {}, {cpus} CPUs)", option_env!("PRISM_BUILD").unwrap_or("dev"));
+    if !state::instance() {
+        // The node-wide linuxd acts as each owner only through capabilities procd gives it
+        // (`linux::OWNER`): it holds no store, fabric or sharefsd capability of its own.
+        let own = &held_at_start;
+        if own.is_empty() {
+            dprintln!("linuxd: node-wide, with no store, fabric or sharefsd capability of its own");
+        } else {
+            dprintln!("linuxd: node-wide, and it holds capabilities in slots {own:?} it should not");
+        }
+    }
     // The fallback endpoint (EXEC, LIST, migration, a process's calls before its CPU
     // endpoints are attached) is served at the same priority as every other linuxd thread:
     // served by this first thread at the default priority, it could hold one of linuxd's
@@ -387,6 +408,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let slot = st.free_slot_now().ok_or("too many Linux processes")?;
     let pid = state::next_pid();
     let mut m = mm::Mm::new(slot, process);
+    m.pool = remote::pool_of(owner);
     let loaded = loader::load(&mut m, &prepared, None, &argv, &envp, &random)?;
     let priority = priority.clamp(1, 11);
     attach_supervisors(process);
@@ -409,6 +431,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         process,
         console,
         net: net_cap.unwrap_or(0),
+        no_network: flags & proto::EXEC_NO_NET != 0,
         nets: netsel::take_pending(kpid).or_else(|| if state::instance() { netsel::take_pending(0) } else { None }),
         route_hint: 0,
         gpu,
@@ -1323,12 +1346,12 @@ fn serve(ep: CapSlot) -> ! {
                 ipc::Message::new(if found { 0 } else { 1 })
             }
             proto::IMPORT => {
-                let (len, flags) = (msg.word(0) as usize, msg.word(1));
+                let (len, flags, owner) = (msg.word(0) as usize, msg.word(1), msg.word(2));
                 let caps = msg.caps().to_vec();
                 let net = if flags & proto::EXEC_NET != 0 { caps.get(2).copied().unwrap_or(0) } else { 0 };
                 let r = match (caps.first(), caps.get(1)) {
                     (Some(&frame), Some(&console)) => match take_frame(frame, len) {
-                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net),
+                        Some(blob) => migrate::import(&mut write_state(), &blob, console, net, owner, flags & proto::EXEC_NO_NET != 0),
                         None => Err(String::from("cannot map the blob")),
                     },
                     _ => Err(String::from("IMPORT needs the blob and a console")),
@@ -1357,6 +1380,47 @@ fn serve(ep: CapSlot) -> ! {
             }
             INTERRUPT => handle_interrupt(&msg),
             FAULT => handle_fault(&msg),
+            // procd's capabilities for an owner's programs (the node-wide linuxd only).
+            proto::OWNER if msg.badge() == 0 && !state::instance() => {
+                let caps = msg.caps().to_vec();
+                // N12: an owner whose programs declare no store use comes without store and
+                // fabric capabilities (linuxd then reaches the store for it not at all).
+                let (no_store, rootfs_only) = (msg.word(1) & proto::OWNER_NO_STORE != 0, msg.word(1) & proto::OWNER_ROOTFS_ONLY != 0);
+                // (Root file system only: the store capability alone, badged as a reader.)
+                let given = if no_store { 0 } else if rootfs_only { 1 } else { 2 };
+                let services = caps.get(..given);
+                let budget_and_share = caps.get(given..).unwrap_or(&[]);
+                match (services.is_some(), budget_and_share) {
+                    (true, [pool, rest @ ..]) if rest.len() <= 1 => {
+                        // (The budget may be split (RLIMIT_DATA): DERIVE on it hands out
+                        // part of the owner's own memory, nothing else.)
+                        let refused = caps.iter().filter(|&c| c != pool).any(|&c| cap::identify(c).is_ok_and(|(_, r)| r.contains(Rights::DERIVE)));
+                        if refused {
+                            for c in caps {
+                                let _ = cap::delete(c);
+                            }
+                            ipc::Message::new(1).bytes(b"an owner's capability carries DERIVE: refused")
+                        } else {
+                            match services {
+                                Some(&[store, fabric]) => remote::adopt_owner(msg.word(0), store, fabric),
+                                Some(&[store]) => remote::adopt_owner(msg.word(0), store, CapSlot::MAX),
+                                _ => {}
+                            }
+                            remote::adopt_pool(msg.word(0), *pool);
+                            if let Some(&share) = rest.first() {
+                                share::adopt_owner(msg.word(0), share);
+                            }
+                            ipc::Message::new(0)
+                        }
+                    }
+                    _ => {
+                        for c in caps {
+                            let _ = cap::delete(c);
+                        }
+                        ipc::Message::new(1).bytes(b"OWNER needs the store, fabric and memory budget capabilities")
+                    }
+                }
+            }
             proto::NETWORKS if msg.badge() == 0 => match netsel::add_pending(&msg) {
                 Ok(()) => ipc::Message::new(0),
                 Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),

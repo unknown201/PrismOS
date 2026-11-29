@@ -78,6 +78,13 @@ const EBADF: u64 = 9;
 const ETIMEDOUT: u64 = 110;
 const ECONNRESET: u64 = 104;
 const EHOSTUNREACH: u64 = 113;
+const ENXIO: u64 = 6;
+const EREMOTEIO: u64 = 121;
+/// The server will not open this name as a file: a socket, a device or a symbolic link it
+/// presents as a reparse point (Samba answers IO_REPARSE_TAG_NOT_HANDLED, or
+/// STOPPED_ON_SYMLINK).
+const STATUS_IO_REPARSE_TAG_NOT_HANDLED: u32 = 0xC000_0279;
+const STATUS_STOPPED_ON_SYMLINK: u32 = 0x8000_002D;
 
 type R<T> = core::result::Result<T, u64>;
 
@@ -332,7 +339,12 @@ impl Conn {
     /// One SMB2 exchange: `request` as the session built it, `on` decoding the reply
     /// (called again for the reply that follows an interim STATUS_PENDING).
     fn smb<T>(&mut self, request: Result<Vec<u8>, Smb>, mut on: impl FnMut(&mut Session, &[u8]) -> Result<T, Smb>) -> R<T> {
-        let request = request.map_err(errno_of)?;
+        let request = request.map_err(|e| {
+            // A request that could not be made (too large for the credits held, say) is
+            // said: it used to come back as a bare EINVAL nobody could place.
+            dprintln!("sharefsd: request not made: {e:?} ({} credit(s) held)", self.session.credits());
+            errno_of(e)
+        })?;
         let mut reply = self.exchange(&request)?;
         loop {
             match on(&mut self.session, &reply) {
@@ -384,7 +396,12 @@ fn errno_of(e: Smb) -> u64 {
             status::SHARING_VIOLATION => EBUSY,
             status::INVALID_PARAMETER => EINVAL,
             status::USER_SESSION_DELETED | status::NETWORK_NAME_DELETED => ECONNRESET,
-            _ => EIO,
+            STATUS_IO_REPARSE_TAG_NOT_HANDLED | STATUS_STOPPED_ON_SYMLINK => ENXIO,
+            // The server answered: the connection is fine, this request was refused. Not
+            // EIO, which `fatal` takes for a broken transport (a socket file in a folder
+            // being copied ended the connection, and every file after it failed: VM 137's
+            // copy of the skydrive share, 2026-11-21).
+            _ => EREMOTEIO,
         },
         Smb::TooLarge => EINVAL,
         _ => EIO,
@@ -892,10 +909,17 @@ impl Service {
     }
 
     /// One SMB READ of up to `want` bytes at `offset`.
-    fn read_once(&mut self, tree: usize, id: FileId, offset: u64, want: usize) -> R<Vec<u8>> {
+    /// One READ of up to `want` bytes: the bytes, and how many were asked for. A read is
+    /// charged a credit per 64 KiB, so with few credits held less is asked for than
+    /// wanted (the server grants more with each reply); asking for more than the credits
+    /// cover is refused before it is sent (VM 137's copy of the skydrive share,
+    /// 2026-11-21: large files failed with EINVAL part way). The caller compares what
+    /// came with what was asked: only fewer bytes than asked is the end of the file.
+    fn read_once(&mut self, tree: usize, id: FileId, offset: u64, want: usize) -> R<(Vec<u8>, usize)> {
         self.with(tree, |c| {
-            let req = c.session.read_request(id, offset, want as u32);
-            c.smb(req, |s, r| s.on_read(r))
+            let asked = want.min((c.session.credits().max(1) as usize).saturating_mul(65536));
+            let req = c.session.read_request(id, offset, asked as u32);
+            c.smb(req, |s, r| s.on_read(r)).map(|data| (data, asked))
         })
     }
 
@@ -925,10 +949,10 @@ impl Service {
             }
             let want = len - done;
             if want >= READ_CHUNK {
-                let data = self.read_once(tree, id, pos, READ_CHUNK)?;
+                let (data, asked) = self.read_once(tree, id, pos, READ_CHUNK)?;
                 out[done..done + data.len()].copy_from_slice(&data);
                 done += data.len();
-                if data.len() < READ_CHUNK {
+                if data.len() < asked {
                     self.open_mut(handle).eof = Some(pos + data.len() as u64);
                     break;
                 }
@@ -936,9 +960,9 @@ impl Service {
             }
             let window = if pos == o.last_end { (o.window * 2).clamp(AHEAD_MIN, READ_CHUNK).max(want) } else { want };
             o.window = window;
-            let data = self.read_once(tree, id, pos, window)?;
+            let (data, asked) = self.read_once(tree, id, pos, window)?;
             let o = self.open_mut(handle);
-            if data.len() < window {
+            if data.len() < asked {
                 o.eof = Some(pos + data.len() as u64);
             }
             if data.is_empty() {
@@ -958,7 +982,8 @@ impl Service {
         }
         let mut done = 0;
         while done < data.len() {
-            let max = self.trees[tree].conn.as_ref().map(|c| c.session.negotiated.max_write as usize).unwrap_or(65536).clamp(65536, READ_CHUNK);
+            // As large as the server takes and the credits held cover (a credit per 64 KiB).
+            let max = self.trees[tree].conn.as_ref().map(|c| (c.session.negotiated.max_write as usize).min((c.session.credits().max(1) as usize).saturating_mul(65536))).unwrap_or(65536).clamp(65536, READ_CHUNK);
             let chunk = &data[done..(done + max).min(data.len())];
             let n = self.with(tree, |c| {
                 let req = c.session.write_request(id, offset + done as u64, chunk);
@@ -1407,9 +1432,20 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
 }
 
 fn main(_arg: u64) {
-    let legacy = !prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=0");
+    // Off unless init says the host turned them on.
+    let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
     let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new() };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
+    // N14: the network init gives sharefsd connects out only (the node's address, no listening):
+    // said once at start, from what netd answers.
+    match ipc::Message::new(net::TCP_LISTEN).word(0).word(1).call(NET) {
+        Ok(r) if r.label() == 0 => {
+            let _ = ipc::Message::new(net::TCP_CLOSE).word(r.word(0)).call(NET);
+            dprintln!("sharefsd: its network can listen (N14: it should connect out only)");
+        }
+        Ok(r) => dprintln!("sharefsd: its network connects out only (listen refused, label {}) OK", r.label()),
+        Err(e) => dprintln!("sharefsd: its network: {e:?}"),
+    }
     let mut stats = Stats::new();
     let mut msg = ipc::recv(SHARE_EP).expect("recv");
     loop {

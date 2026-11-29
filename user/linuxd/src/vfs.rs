@@ -60,7 +60,8 @@ static STORED_ROOTFS: spin::Mutex<Vec<((u64, u64), Vec<RootfsFile>)>> = spin::Mu
 /// where its data starts, its size). Only the headers are read, a window at a time.
 fn stored_tar_index(node: u64, len: u64) -> Result<Vec<(String, u32, u64, usize)>, String> {
     const WINDOW: usize = 1 << 20;
-    let store = prism_store::Store(crate::remote::STORE);
+    // Read as the program's owner (the node-wide linuxd holds no store capability of its own).
+    let store = prism_store::Store(crate::remote::store_cap());
     let (frame, va) = prism_rt::mem::alloc_mapped((WINDOW / 4096) as u64).map_err(|e| alloc::format!("window: {e:?}"))?;
     // SAFETY: WINDOW bytes are mapped read-write at va until the unmap below.
     let window = unsafe { core::slice::from_raw_parts(va as *const u8, WINDOW) };
@@ -400,7 +401,10 @@ impl Vfs {
         v.put_file("/etc/group", b"root:x:0:\nnobody:x:65534:\nnogroup:x:65534:\nnginx:x:101:\nwww-data:x:33:\n");
         v.put_file("/etc/hostname", b"prism\n");
         v.put_file("/etc/hosts", b"127.0.0.1 localhost\n");
-        v.put_file("/etc/resolv.conf", b"nameserver 10.20.25.1\n");
+        // Filled from the task's network's DHCP lease when a program opens it
+        // (`net::refresh_resolv`); until a lease names a DNS server, none (never a server
+        // of one site's LAN).
+        v.put_file("/etc/resolv.conf", b"# no DNS server known yet (the network's DHCP lease names them)\n");
         // Wall time is UTC unless the rootfs or the launcher points this elsewhere (a
         // malformed placeholder here crashed tzlocal in every Frigate camera process).
         v.put_file("/etc/localtime", b"");

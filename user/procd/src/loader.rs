@@ -23,6 +23,12 @@ pub struct SpawnSpec<'a> {
     /// The most capability slots it may hold (0: the kernel's default; a linuxd instance
     /// gets `prism_abi::CAP_SLOTS_MAX`).
     pub cap_slots: u64,
+    /// May read the kernel's diagnostics and log raw lines (ProcFlags::DIAGNOSTICS): the
+    /// system's and the console's programs.
+    pub diagnostics: bool,
+    /// May create processes (ProcFlags::SPAWN): linuxd instances, and the system's and the
+    /// console's programs.
+    pub spawn: bool,
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -57,6 +63,14 @@ pub fn write_program_info(process: CapSlot, framebuffer: FramebufferInfo, args: 
 
 /// Returns our capability to the new process, or an error message.
 pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
+    // One capability per slot: two services that share a slot (pkgd and share at ARG4; gpu,
+    // gpu-buffer, gpu-detect and the internal network at ARG7) cannot both be given, and
+    // which one a program got must never depend on the order.
+    for (i, Grant(_, dst, _)) in spec.grants.iter().enumerate() {
+        if spec.grants[..i].iter().any(|Grant(_, d, _)| d == dst) {
+            return Err(alloc::format!("two of its services are given in the same slot ({dst}): it may list one of them"));
+        }
+    }
     let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{}: {e:?}", spec.binary))?;
     let pages = elf.page_count();
 
@@ -66,7 +80,12 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
     let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
-    let process = thread::process_create_with_slots(ProcFlags::empty(), spec.cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let mut flags = if spec.diagnostics { ProcFlags::DIAGNOSTICS } else { ProcFlags::empty() };
+    if spec.spawn {
+        flags |= ProcFlags::SPAWN;
+    }
+    // Its kernel memory is its own budget's (D4), not procd's.
+    let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, spec.binary);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

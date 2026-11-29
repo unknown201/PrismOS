@@ -2571,6 +2571,14 @@ impl Pool {
         n.changed = self.now;
         self.put_node(id, &n)?;
         self.changed(Op::SetAttr { node: id, key: key.to_string(), value: value.to_vec() });
+        // What a Linux program sets with utimensat or chmod (`posix.mtime`, `posix.mode`)
+        // is no more durable than those calls are on Linux: it is in the next commit or
+        // the next explicit point. Made durable at once, each cost a flush of the disk,
+        // and a copy of many small files spent most of its time in them (rsync sets both
+        // on every file: VM 137's copy of the skydrive share ran at 19 files a second).
+        if key.starts_with("posix.") {
+            return Ok(());
+        }
         self.durable(Trigger::Explicit)
     }
 

@@ -244,6 +244,13 @@ pub fn on_supervisor_reply(t: &Arc<Thread>) {
     }
 }
 
+/// An address a user thread may run from or point its FS base at: below the end of the
+/// user half (`USER_END` itself is not canonical). 0 is allowed: a thread with no TLS yet,
+/// or a fault the thread takes itself.
+fn user_address(a: u64) -> bool {
+    a < crate::mm::addrspace::USER_END
+}
+
 /// The supervisor replied to `t`'s message: load the result and let it run. `spread`: the
 /// one that finished it runs on, so the thread may go to an idle CPU.
 pub fn on_reply(t: &Arc<Thread>, spread: bool) {
@@ -259,6 +266,13 @@ pub fn on_reply(t: &Arc<Thread>, spread: bool) {
             // Stays BlockedReply with no one to reply; `ForeignResume` finishes it.
         }
         REPLY_KILL => {
+            sched::kill_thread(t);
+        }
+        // Addresses the thread will run from must be user-half addresses: a supervisor
+        // (any process may create and supervise a FOREIGN_ABI child) must not make the
+        // kernel load a non-canonical or kernel `rip` (iretq faults in ring 0), `rsp` or
+        // FS base (a panic at the next switch). A reply that names one ends the thread.
+        REPLY_REGISTERS if !user_address(buf.data[R_RIP]) || !user_address(buf.data[R_RSP]) || !user_address(buf.data[R_FS_BASE]) => {
             sched::kill_thread(t);
         }
         REPLY_REGISTERS => {

@@ -21,7 +21,7 @@ use alloc::vec::Vec;
 
 
 
-use prism_abi::{CapSlot, Rights, slots, store as abi};
+use prism_abi::{CapSlot, slots, store as abi};
 use prism_rt::{cap, dprintln};
 use prism_store::{Cluster, Entry, NODE};
 use spin::Mutex;
@@ -45,39 +45,80 @@ pub(crate) fn owner() -> u64 {
     prism_rt::thread_block().local
 }
 
-/// Store and fabric capabilities badged as each owner, minted on first use.
+/// Store and fabric capabilities badged as each owner, from procd (`linux::OWNER`, before
+/// it starts or moves in a program of that owner): the node-wide linuxd holds no
+/// capability to mint them from (design note 2026-11-21-linuxd-instances-default).
 static CAPS: Mutex<Vec<(u64, CapSlot, CapSlot)>> = Mutex::new(Vec::new());
+
+/// procd's capabilities for `badge`'s programs. Those it already has are kept (its tasks
+/// may be using them): the new ones are dropped. Except (N12, linux-declared): an owner
+/// whose first program read only its root file system (a reader's store, no fabric) and
+/// whose next one declares store use gets the full ones; the reader's capability is left
+/// where it is (a task may be using it), not deleted.
+pub fn adopt_owner(badge: u64, store: CapSlot, fabric: CapSlot) {
+    let mut caps = CAPS.lock();
+    if let Some(c) = caps.iter_mut().find(|c| c.0 == badge) {
+        if c.2 == CapSlot::MAX && fabric != CapSlot::MAX {
+            (c.1, c.2) = (store, fabric);
+            return;
+        }
+        let _ = cap::delete(store);
+        let _ = cap::delete(fabric);
+        return;
+    }
+    caps.push((badge, store, fabric));
+}
+
+/// Each owner's memory budget, from procd with its capabilities (`linux::OWNER`): the
+/// node-wide linuxd charges an owner's programs' memory (their processes and anonymous
+/// memory) to it, as an instance is charged to the one it is given, never to linuxd's own
+/// (the node's: what the console's and the system's programs load from).
+static POOLS: Mutex<Vec<(u64, CapSlot)>> = Mutex::new(Vec::new());
+
+/// procd's budget for `badge`'s programs. One already held is kept (its programs' memory is
+/// charged to it): the new one is dropped.
+pub fn adopt_pool(badge: u64, pool: CapSlot) {
+    let mut pools = POOLS.lock();
+    if pools.iter().any(|p| p.0 == badge) {
+        let _ = cap::delete(pool);
+        return;
+    }
+    pools.push((badge, pool));
+}
+
+/// The budget a program of `badge` is charged to: an instance's own (its MEMORY_POOL, the
+/// program's), or under the node-wide linuxd the one procd gave for that owner.
+pub fn pool_of(badge: u64) -> CapSlot {
+    if crate::state::instance() {
+        return prism_abi::slots::MEMORY_POOL;
+    }
+    match POOLS.lock().iter().find(|p| p.0 == badge) {
+        Some(&(_, p)) => p,
+        None => {
+            dprintln!("linuxd: no memory budget for owner {badge:#x} (procd gave none): linuxd's own");
+            prism_abi::slots::MEMORY_POOL
+        }
+    }
+}
 
 fn caps_for(badge: u64) -> (CapSlot, CapSlot) {
     // An instance holds capabilities procd minted for its one principal (no DERIVE): every
     // call goes through them, whoever the task says it is.
-    if badge == 0 || crate::state::instance() {
+    if crate::state::instance() {
         return (STORE, FABRIC);
     }
-    let mut caps = CAPS.lock();
-    if let Some(&(_, st, fb)) = caps.iter().find(|c| c.0 == badge) {
-        return (st, fb);
-    }
-    let st = cap::mint(0, STORE, 0, Rights::SEND | Rights::GRANT, badge);
-    let fb = cap::mint(0, FABRIC, 0, Rights::SEND | Rights::GRANT, badge);
-    match (st, fb) {
-        (Ok(st), Ok(fb)) => {
-            if caps.len() >= 64 {
-                let (_, a, b) = caps.remove(0);
-                let _ = cap::delete(a);
-                let _ = cap::delete(b);
-            }
-            caps.push((badge, st, fb));
-            (st, fb)
-        }
-        (st, fb) => {
-            dprintln!("linuxd: no store capability for owner {badge:#x}");
-            for c in [st, fb].into_iter().flatten() {
-                let _ = cap::delete(c);
-            }
+    match CAPS.lock().iter().find(|c| c.0 == badge) {
+        Some(&(_, st, fb)) => (st, fb),
+        None => {
+            dprintln!("linuxd: no store capability for owner {badge:#x} (procd gave none)");
             (REFUSED, REFUSED)
         }
     }
+}
+
+/// The store as the task being served sees it (its owner's capability).
+pub fn store_cap() -> CapSlot {
+    caps_for(owner()).0
 }
 
 fn store_of(badge: u64) -> Cluster {

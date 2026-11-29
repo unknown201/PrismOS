@@ -26,7 +26,7 @@ pub fn create(info: &BootInfo) -> Arc<Process> {
 
     // The root of every process tree: the most capability slots, which it may pass on
     // (a child never gets more than its creator).
-    let process = Process::with_cap_slots("init", ProcFlags::empty(), crate::cap::MAX_SLOTS).expect("root process");
+    let process = Process::with_cap_slots("init", ProcFlags::DIAGNOSTICS | ProcFlags::SPAWN, crate::cap::MAX_SLOTS, None).expect("root process");
 
     // --- Program image -------------------------------------------------------------
     let elf = prism_elf::Elf::parse(init_elf.data).expect("init is not a loadable ELF");

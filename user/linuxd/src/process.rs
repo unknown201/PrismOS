@@ -253,7 +253,9 @@ pub fn fork(reserved: Option<usize>, cell: &Arc<TaskCell>, parent: &mut Task, ti
     };
     let pid = crate::state::next_pid();
     crate::wake::phase("fork: creating the process");
-    let process = match thread::process_create(ProcFlags::FOREIGN_ABI) {
+    // The child is charged where its parent is: the owner's budget (an instance's own, or
+    // the one procd gave the node-wide linuxd), never linuxd's.
+    let process = match thread::process_create_charged(ProcFlags::FOREIGN_ABI, 0, parent.mm.pool) {
         Ok(p) => p,
         Err(e) => {
             refused(&alloc::format!("{} pid {}: fork refused (EAGAIN): process_create {:?}", parent.name, parent.pid, e));
@@ -344,6 +346,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
     let a = regs.args();
     let (flags, stack, ptid, ctid, tls) = if regs.nr() == SYS_CLONE { (a[0], a[1], a[2], a[3], a[4]) } else { (0, 0, 0, 0, 0) };
     let mut mm = mm;
+    mm.pool = parent.mm.pool;
     let shared = vfork.is_some();
     let child_memory = if shared { &mut parent.mm } else { &mut mm };
     if flags & CLONE_CHILD_SETTID != 0 && child_memory.write_u32(ctid, pid).is_err() {
@@ -383,6 +386,7 @@ fn make_child(parent: &mut Task, slot: usize, pid: u32, ti: usize, process: CapS
         process,
         console,
         net,
+        no_network: parent.no_network,
         nets: parent.nets.clone(),
         route_hint: 0,
         gpu: parent.gpu.as_ref().map(crate::gpu::Access::fork),

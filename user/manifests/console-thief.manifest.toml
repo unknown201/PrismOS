@@ -1,0 +1,11 @@
+# Test (tools/test_linux_loader.py --python): `hello --console-steal` looks the console up
+# through the fabric and asks for what is typed there: refused; writing works.
+[program]
+name = "console-thief"
+
+[[component]]
+name = "console-thief"
+binary = "hello"
+args = "--console-steal"
+services = ["fabric"]
+movable = false

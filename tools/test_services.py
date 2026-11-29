@@ -24,12 +24,15 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
 ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'tcg')
 SERIAL = 14755 + PORTS
+# PRISM_TEST_NIC=e1000e: the network card an Intel 82574L instead of virtio-net (netd's
+# e1000.rs, the driver for the bare-metal host's I219-V).
 # PRISM_TEST_DISK=nvme: the system disk on an NVMe controller instead of virtio-blk (the
 # bare-metal profile of the roadmap's Stage 6, one device at a time); nvme-small: one that
 # takes 16 KiB a command, so every larger transfer is split; ahci: a SATA disk on q35's AHCI
-# controller; usb: a USB disk (bulk-only) on an xHCI controller. Any other value is the QEMU
+# controller; usb: a USB disk (bulk-only) on an xHCI controller; usb-hub: that disk behind
+# a hub; usb-hub2: behind a hub on a hub. Any other value is the QEMU
 # device itself.
-DISK = {'usb': 'usb-storage,drive=disk0,bus=xhci.0', 'ahci': 'ide-hd,drive=disk0,bus=ide.2', 'nvme': 'nvme,drive=disk0,serial=prism0', 'nvme-small': 'nvme,drive=disk0,serial=prism0,mdts=2'}.get(os.environ.get('PRISM_TEST_DISK', ''), os.environ.get('PRISM_TEST_DISK') or 'virtio-blk-pci,drive=disk0')
+DISK = {'usb': 'usb-storage,drive=disk0,bus=xhci.0', 'usb-hub': 'usb-storage,drive=disk0,bus=xhci.0,port=2.3', 'usb-hub2': 'usb-storage,drive=disk0,bus=xhci.0,port=2.3.5', 'ahci': 'ide-hd,drive=disk0,bus=ide.2', 'nvme': 'nvme,drive=disk0,serial=prism0', 'nvme-small': 'nvme,drive=disk0,serial=prism0,mdts=2'}.get(os.environ.get('PRISM_TEST_DISK', ''), os.environ.get('PRISM_TEST_DISK') or 'virtio-blk-pci,drive=disk0')
 # Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward.
 GUESTS = ['10.0.2.16', '10.0.2.17', '10.0.2.18']
 
@@ -241,13 +244,20 @@ def main():
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
             '-device', DISK, '-netdev', 'user,id=net0' + forwards,
-            '-device', 'virtio-net-pci,netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
+            '-device', os.environ.get('PRISM_TEST_NIC', 'virtio-net-pci') + ',netdev=net0', '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: PRISM_LINUX_DECLARED=1 or 0 sets the host's opt/prism/linux-declared (unset: the
+    # build's default): Linux programs reach the network and the store only as declared.
+    if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
+        args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     if 'xhci.0' in DISK:
         # The controller the USB disk is on (before the disk's own -device).
-        args[args.index(DISK) - 1:args.index(DISK) - 1] = ['-device', 'qemu-xhci,id=xhci']
+        args[args.index(DISK) - 1:args.index(DISK) - 1] = ['-device', 'qemu-xhci,id=xhci'] + (['-device', 'usb-hub,bus=xhci.0,port=2'] if 'port=2.3' in DISK else []) + (['-device', 'usb-hub,bus=xhci.0,port=2.3'] if 'port=2.3.5' in DISK else [])
     args += os.environ.get('PRISM_TEST_QEMU_ARGS', '').split()
     args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / "service-probe/boot.fat"}',
              '-device', 'ide-hd,drive=probe-boot,bootindex=0']

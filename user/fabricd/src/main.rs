@@ -117,6 +117,9 @@ struct State {
     peers: Vec<Peer>,
     /// Local services: name -> SEND cap to the real endpoint.
     registry: Vec<(String, CapSlot)>,
+    /// Who registered each name (the badge of its REGISTER): only that badge, or init's
+    /// (0), registers it again.
+    registrants: Vec<(String, u64)>,
     proxies: Vec<Arc<Proxy>>,
     next_req: u64,
     work: VecDeque<InboundRequest>,
@@ -142,6 +145,7 @@ static STATE: Mutex<State> = Mutex::new(State {
     ip: 0,
     peers: Vec::new(),
     registry: Vec::new(),
+    registrants: Vec::new(),
     proxies: Vec::new(),
     next_req: 1,
     work: VecDeque::new(),
@@ -154,9 +158,15 @@ static STATE: Mutex<State> = Mutex::new(State {
     runq: 0,
 });
 static WORK_NTF: Mutex<CapSlot> = Mutex::new(0);
-/// None until decided; Some(None) = in the clear; Some(Some) = sealed with the cluster key.
-/// Its own lock: senders often hold STATE.
+/// None until decided; Some(None) = no cluster key: this node is not set up and takes part
+/// in no cluster (nothing sent, everything received dropped; Josh, 2026-11-21: "a node
+/// without a key can only join the network in setup mode"); Some(Some) = sealed with the
+/// cluster key. Its own lock: senders often hold STATE.
 static CRYPTO: Mutex<Option<Option<seal::Sealer>>> = Mutex::new(None);
+/// Datagrams a node without a cluster key dropped: (count, count last reported).
+static KEYLESS_DROPPED: Mutex<(u64, u64)> = Mutex::new((0, 0));
+/// What a program asking for another node is told on a node without a cluster key.
+const NOT_SET_UP: &[u8] = b"this node is not set up (no cluster key): it reaches no other node until it has one";
 /// (uptime at start, dropped count last reported, when).
 static CRYPTO_INFO: Mutex<(u64, u64, u64)> = Mutex::new((0, 0, 0));
 
@@ -194,7 +204,8 @@ fn set_key(secret: &[u8]) -> bool {
     }
     if secret.is_empty() {
         if c.is_none() {
-            dprintln!("fabric: no cluster key; traffic in the clear");
+            // Never in the clear: a datagram's badge would be whatever its sender wrote.
+            dprintln!("fabric: no cluster key: this node is not set up; it sends nothing and accepts nothing from other nodes until it has one");
             *c = Some(None);
         }
         return true;
@@ -210,8 +221,10 @@ fn unseal(data: &[u8]) -> Option<Vec<u8>> {
     let mut c = CRYPTO.lock();
     match c.as_mut()? {
         Some(s) => s.open(data),
-        None if data.starts_with(seal::MAGIC) => None,
-        None => Some(data.to_vec()),
+        None => {
+            KEYLESS_DROPPED.lock().0 += 1;
+            None
+        }
     }
 }
 
@@ -286,14 +299,14 @@ impl Reader<'_> {
 
 fn udp_send(ip: u32, payload: &[u8]) {
     let sealed = match CRYPTO.lock().as_mut() {
-        None => return, // not decided yet: say nothing in the clear
-        Some(None) => None,
-        Some(Some(s)) => Some(s.seal(payload)),
+        // Not decided yet, or no cluster key: nothing goes on the wire.
+        None | Some(None) => return,
+        Some(Some(s)) => s.seal(payload),
     };
     let _ = ipc::Message::new(net::UDP_SEND)
         .word(ip as u64)
         .word(FABRIC_PORT as u64)
-        .bytes(sealed.as_deref().unwrap_or(payload))
+        .bytes(&sealed)
         .call(NET);
 }
 
@@ -479,6 +492,14 @@ fn on_tick(st: &mut State) {
             Some(Some(s)) if s.dropped > info.1 && now >= info.2 + DROP_REPORT_MS => {
                 dprintln!("fabric: {} datagram(s) dropped so far (not sealed with this cluster's key, or replays)", s.dropped);
                 *info = (info.0, s.dropped, now);
+            }
+            Some(None) => {
+                let mut k = KEYLESS_DROPPED.lock();
+                if k.0 > k.1 && now >= info.2 + DROP_REPORT_MS {
+                    dprintln!("fabric: {} datagram(s) from other nodes ignored so far: this node is not set up (no cluster key)", k.0);
+                    k.1 = k.0;
+                    info.2 = now;
+                }
             }
             _ => {}
         }
@@ -780,7 +801,7 @@ fn serve(ep: CapSlot) -> ! {
         // (system, or someone at the console). fabricd never asks authd: authd calls the
         // fabric itself, so waiting on it here could deadlock.
         if matches!(msg.label(), fabric::SET_NAME | fabric::REGISTER | fabric::SET_KEY | fabric::FEATURE_ADD | fabric::FEATURE_DEL)
-            && !(auth::is_machine(caller) && (caller == 0 || !matches!(msg.label(), fabric::REGISTER | fabric::SET_KEY)))
+            && !(auth::is_machine(caller) && (caller == 0 || (msg.label() == fabric::REGISTER && fabric::may_register(caller)) || !matches!(msg.label(), fabric::REGISTER | fabric::SET_KEY)))
         {
             for &c in msg.caps() {
                 let _ = cap::delete(c);
@@ -857,11 +878,23 @@ fn serve(ep: CapSlot) -> ! {
                 match msg.caps().first() {
                     Some(&c) if !name.is_empty() => {
                         let mut st = STATE.lock();
-                        if st.registry.len() >= fabric::MAX_SERVICES_PER_NODE {
+                        let taken = st.registrants.iter().find(|(n, _)| n == name).is_some_and(|&(_, b)| b != caller && caller != 0);
+                        if taken {
+                            // Another service's name: its requests (and their callers' badges)
+                            // stay with it.
+                            let _ = cap::delete(c);
+                            dprintln!("fabric: service {name}: refused, registered by another service");
+                            ipc::Message::new(1).bytes(b"the name is registered by another service")
+                        } else if st.registry.len() >= fabric::MAX_SERVICES_PER_NODE {
                             ipc::Message::new(1)
                         } else {
-                            st.registry.retain(|(n, _)| n != name);
+                            if let Some(i) = st.registry.iter().position(|(n, _)| n == name) {
+                                let (_, old) = st.registry.remove(i);
+                                let _ = cap::delete(old);
+                            }
                             st.registry.push((String::from(name), c));
+                            st.registrants.retain(|(n, _)| n != name);
+                            st.registrants.push((String::from(name), caller));
                             dprintln!("fabric: service {name} registered");
                             ipc::Message::new(0)
                         }
@@ -896,8 +929,11 @@ fn serve(ep: CapSlot) -> ! {
                         owner.and_then(|id| proxy_cap(id, name, caller))
                     }
                 };
+                let keyless = matches!(*CRYPTO.lock(), Some(None));
                 match result {
                     Some(c) => ipc::Message::new(0).cap(c),
+                    // Not here, and no other node to ask: say why.
+                    None if keyless => ipc::Message::new(1).bytes(NOT_SET_UP),
                     None => ipc::Message::new(1),
                 }
             }

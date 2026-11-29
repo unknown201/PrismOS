@@ -6,6 +6,7 @@
     /isolation.py outsider       another program: sees no foreign process in /proc, and
                                  kill(-1) reaches nothing outside itself
     /isolation.py hog            allocates until its budget says no (MemoryError), alone
+    /isolation.py hold           fills its budget (what sysinfo says is free) and holds it
 """
 import os
 import signal
@@ -68,5 +69,15 @@ elif mode == 'hog':
     mib = len(held) * 16
     held.clear()
     print(f'python-probe: isolation hog stopped at {mib} MiB', flush=True)
+elif mode == 'hold':
+    # Its budget full, and kept so: what else runs on the node (the console's `stop`)
+    # must still start.
+    held = []
+    page = os.sysconf('SC_PAGE_SIZE')
+    while os.sysconf('SC_AVPHYS_PAGES') * page > 8 << 20:
+        held.append(bytearray(4 << 20))
+    print(f'python-probe: isolation hold full at {len(held) * 4} MiB, {os.sysconf("SC_AVPHYS_PAGES") * page >> 20} MiB left', flush=True)
+    while True:
+        time.sleep(1)
 else:
     raise SystemExit(f'unknown mode {mode}')

@@ -15,18 +15,18 @@ use crate::{Pps, Result, SliceHeader, Sps};
 pub const PIC_SETUP_BYTES: usize = 0x2FC;
 
 // Offsets of nvdec_h264_pic_s.
-const STREAM_LEN: usize = 0x48;
-const SLICE_COUNT: usize = 0x4C;
-const MBHIST_BUFFER_SIZE: usize = 0x50;
+pub const STREAM_LEN: usize = 0x48;
+pub const SLICE_COUNT: usize = 0x4C;
+pub const MBHIST_BUFFER_SIZE: usize = 0x50;
 const LOG2_MAX_POC_LSB_MINUS4: usize = 0x58;
 const DELTA_PIC_ORDER_ALWAYS_ZERO: usize = 0x5C;
-const FRAME_MBS_ONLY: usize = 0x60;
-const PIC_WIDTH_IN_MBS: usize = 0x64;
-const FRAME_HEIGHT_IN_MBS: usize = 0x68;
-const SURFACE_FORMAT: usize = 0x6C;
+pub const FRAME_MBS_ONLY: usize = 0x60;
+pub const PIC_WIDTH_IN_MBS: usize = 0x64;
+pub const FRAME_HEIGHT_IN_MBS: usize = 0x68;
+pub const SURFACE_FORMAT: usize = 0x6C;
 /// tileFormat 1, gob_height 0: the surface in blocks (see `Plane`). With tileFormat 0 this
 /// card's decoder lost a quarter of the picture (rows 2 and 3 of every four, 2026-11-15).
-const SURFACE_BLOCKS: u32 = 1;
+pub const SURFACE_BLOCKS: u32 = 1;
 const ENTROPY_CODING_MODE: usize = 0x70;
 const PIC_ORDER_PRESENT: usize = 0x74;
 const NUM_REF_IDX_L0: usize = 0x78;
@@ -34,11 +34,11 @@ const NUM_REF_IDX_L1: usize = 0x7C;
 const DEBLOCKING_CONTROL_PRESENT: usize = 0x80;
 const REDUNDANT_PIC_CNT_PRESENT: usize = 0x84;
 const TRANSFORM_8X8_MODE: usize = 0x88;
-const PITCH_LUMA: usize = 0x8C;
-const PITCH_CHROMA: usize = 0x90;
-const HIST_BUFFER_SIZE: usize = 0xAC;
-const FLAGS_A: usize = 0xB0;
-const FLAGS_B: usize = 0xB4;
+pub const PITCH_LUMA: usize = 0x8C;
+pub const PITCH_CHROMA: usize = 0x90;
+pub const HIST_BUFFER_SIZE: usize = 0xAC;
+pub const FLAGS_A: usize = 0xB0;
+pub const FLAGS_B: usize = 0xB4;
 const CURR_FIELD_ORDER_CNT: usize = 0xB8;
 pub const DPB: usize = 0xC0;
 const WEIGHT_SCALE: usize = 0x1C0;
@@ -56,7 +56,13 @@ pub struct Sizes {
 }
 
 pub fn sizes(sps: &Sps) -> Sizes {
-    let (w, h) = (sps.width_in_mbs as u64, sps.frame_height_in_mbs() as u64);
+    sizes_in_mbs(sps.width_in_mbs as u32, sps.frame_height_in_mbs() as u32)
+}
+
+/// `sizes` for a picture of `w` by `h` macroblocks (gpud sizes a session from the size it
+/// checked, not from a stream's parameter sets).
+pub fn sizes_in_mbs(w: u32, h: u32) -> Sizes {
+    let (w, h) = (w as u64, h as u64);
     let align = |v: u64, a: u64| v.div_ceil(a) * a;
     Sizes { coloc_per_picture: align(align(h, 2) * (w * 64) - 63, 0x100), mbhist: align(w * 104, 0x100), history: align(w * 0x200 + 0x1100, 0x200) }
 }

@@ -44,8 +44,10 @@ fn present(file: &str) -> Option<&'static str> {
 pub fn state(p: &Package) -> &'static str {
     let mut any_store = false;
     let all = packages::resolve(&[p.name]).unwrap_or_default();
-    for (file, _) in all.iter().flat_map(|q| packages::required(q)) {
+    for (q, (file, repo)) in all.iter().flat_map(|q| packages::required(q).into_iter().map(move |r| (q, r))) {
         match present(&file) {
+            // (A check workload's manifest may be absent: see install_one.)
+            None if q.manifests.contains(&repo) => {}
             None => return "missing",
             Some("installed") => any_store = true,
             Some(_) => {}
@@ -85,8 +87,14 @@ fn install_one(p: &Package) -> Result<String, String> {
         if present(&file).is_some() || fetched.contains(&repo) {
             continue;
         }
-        crate::install(repo).map_err(|e| alloc::format!("{}: {file} is not on this node and the repository could not supply it ({e})", p.name))?;
-        fetched.push(repo);
+        match crate::install(repo) {
+            Ok(_) => fetched.push(repo),
+            // A package's extra manifests are its check workloads: a production volume
+            // carries none and its repository need not offer them. The package works
+            // without them, so that is said and not a failure of the install.
+            Err(e) if p.manifests.contains(&repo) => dprintln!("pkgd: {}: check workload {repo} is not on this node ({e}); left out", p.name),
+            Err(e) => return Err(alloc::format!("{}: {file} is not on this node and the repository could not supply it ({e})", p.name)),
+        }
     }
     // Repository-only programs (Frigate's optional application): when offered.
     for x in p.repo {
@@ -99,8 +107,10 @@ fn install_one(p: &Package) -> Result<String, String> {
     }
     let mut started = Vec::new();
     for svc in p.programs.iter().filter(|x| packages::SERVICES.contains(x)) {
+        // (init says "<name> started from the ..." when it started one; linuxd with
+        // instances as the default starts nothing.)
         let text = start_service(svc)?;
-        if !text.contains("already running") {
+        if text.contains(" started from the ") {
             started.push(*svc);
         }
     }

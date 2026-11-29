@@ -190,9 +190,15 @@ def main():
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
-    # PRISM_LINUX_INSTANCE=1: every Linux program in a linuxd instance of its own (ADR-018).
-    if os.environ.get('PRISM_LINUX_INSTANCE'):
-        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=1']
+    # Every Linux program runs in a linuxd instance of its own (the default since the
+    # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
+    # linuxd (fw_cfg opt/prism/linux-instance=0).
+    if os.environ.get('PRISM_LINUX_INSTANCE') == '0':
+        args += ['-fw_cfg', 'name=opt/prism/linux-instance,string=0']
+    # N12: PRISM_LINUX_DECLARED=1 or 0 sets the host's opt/prism/linux-declared (unset: the
+    # build's default): Linux programs reach the network and the store only as declared.
+    if os.environ.get('PRISM_LINUX_DECLARED') in ('0', '1'):
+        args += ['-fw_cfg', f"name=opt/prism/linux-declared,string={os.environ['PRISM_LINUX_DECLARED']}"]
     with open(OUT / 'recorder-serial.log', 'wb') as log, open(OUT / 'recorder-qemu.log', 'wb') as errors:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
         serial = None

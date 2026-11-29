@@ -1,0 +1,13 @@
+# Test (tools/test_linux_loader.py --python): `hello --spawn` as a workload (its own
+# principal, no SPAWN): creating a process is refused.
+[program]
+name = "spawn-thief"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "spawn-thief"
+binary = "hello"
+args = "--spawn"
+movable = false

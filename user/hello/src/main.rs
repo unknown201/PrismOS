@@ -65,10 +65,82 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--chains") {
+        say(&match chains_test() {
+            Ok(s) => alloc::format!("\r\nchains: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nchains: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--frame-sub") {
         say(&match frame_sub_test() {
             Ok(s) => alloc::format!("\r\nframe-sub: OK {s}\r\n"),
             Err(s) => alloc::format!("\r\nframe-sub: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--diag") {
+        say(&match diag_test() {
+            Ok(s) => alloc::format!("\r\ndiag: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ndiag: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--run-as") {
+        say(&match run_as_test() {
+            Ok(s) => alloc::format!("\r\nrun-as: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nrun-as: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--kernel-budget") {
+        say(&match kernel_budget_test() {
+            Ok(s) => alloc::format!("\r\nkernel-budget: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nkernel-budget: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--spawn") {
+        let r = thread::process_create(prism_abi::ProcFlags::empty());
+        say(&alloc::format!("\r\nspawn: {}\r\n", match r {
+            Ok(_) => String::from("a process was created"),
+            Err(e) => alloc::format!("refused ({e:?})"),
+        }));
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--exhaust") {
+        // Notifications until the budget refuses one: the program fails alone.
+        let mut n = 0u64;
+        let why = loop {
+            match ipc::notification_create() {
+                Ok(_) => n += 1,
+                Err(e) => break alloc::format!("{e:?}"),
+            }
+            if n >= 10_000_000 {
+                break String::from("no limit reached");
+            }
+        };
+        say(&alloc::format!("\r\nexhaust: {n} notifications, then {why}\r\n"));
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--timers") {
+        say(&match timers_test() {
+            Ok(s) => alloc::format!("\r\ntimers: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\ntimers: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--foreign-regs") {
+        say(&match foreign_regs_test() {
+            Ok(s) => alloc::format!("\r\nforeign-regs: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nforeign-regs: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--console-steal") {
+        say(&match console_steal() {
+            Ok(s) => alloc::format!("\r\nconsole-steal: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nconsole-steal: FAILED {s}\r\n"),
         });
         return;
     }
@@ -83,6 +155,20 @@ fn main(_arg: u64) {
         say(&match detect_steal() {
             Ok(s) => alloc::format!("\r\ndetect-steal: OK {s}\r\n"),
             Err(s) => alloc::format!("\r\ndetect-steal: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--export-import") {
+        say(&match export_import_test() {
+            Ok(s) => alloc::format!("\r\nexport-import: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nexport-import: FAILED {s}\r\n"),
+        });
+        return;
+    }
+    if args.split_whitespace().any(|a| a == "--usercopy-race") {
+        say(&match usercopy_race_test() {
+            Ok(s) => alloc::format!("\r\nusercopy-race: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nusercopy-race: FAILED {s}\r\n"),
         });
         return;
     }
@@ -238,6 +324,277 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
 // rootfs archive's pages of the ramdisk that way): mapping through it reaches those pages,
 // no page outside them, and never with more rights than the frame's capability has.
 
+// `--kernel-budget` (tools/test_linux_loader.py --python): what a process makes the kernel
+// keep is charged to the budget its creator names (D4), class by class: the process
+// (record and L4), its threads' kernel stacks, its page tables, its capability table as it
+// grows; then a budget too small for a thread refuses it with OutOfMemory. Each class's
+// charge must show in the budget and come back when the process goes.
+fn kernel_budget_test() -> Result<String, String> {
+    let e = |what: &str, err: prism_abi::Error| alloc::format!("{what}: {err:?}");
+    let pool = mem::pool_split(slots::MEMORY_POOL, 4096).map_err(|x| e("pool split", x))?;
+    let left = || mem::pool_remaining_in(pool).map_err(|x| e("pool", x));
+    let base = left()?;
+    let mut out = String::new();
+    // Processes.
+    let mut kids = alloc::vec::Vec::new();
+    for _ in 0..4 {
+        kids.push(thread::process_create_charged(prism_abi::ProcFlags::empty(), 0, pool).map_err(|x| e("process", x))?);
+    }
+    let procs = base - left()?;
+    if procs < 4 * 2 {
+        return Err(alloc::format!("4 processes cost the budget {procs} frames (want at least 8)"));
+    }
+    out.push_str(&alloc::format!("4 processes {procs} frames; "));
+    // A thread's kernel stack.
+    let child = kids[0];
+    let before = left()?;
+    let ipc = mem::alloc_frames(1).map_err(|x| e("ipc frame", x))?;
+    let t = thread::create(child, 0x40_0000, 0, 0, ipc).map_err(|x| e("thread", x))?;
+    let stack = before - left()?;
+    if stack < 8 {
+        return Err(alloc::format!("a thread cost the budget {stack} frames (want its 8-frame stack)"));
+    }
+    out.push_str(&alloc::format!("a thread {stack}; "));
+    let _ = cap::delete(t);
+    // Page tables: one page mapped 1 GiB apart, 32 times, each in tables of its own.
+    let frame = mem::alloc_frames(1).map_err(|x| e("frame", x))?;
+    let before = left()?;
+    for i in 0..32u64 {
+        mem::map_into(kids[1], frame, 0x10_0000_0000 + i * (1 << 30), Rights::READ, 0, 1).map_err(|x| e("map", x))?;
+    }
+    let tables = before - left()?;
+    if tables < 32 {
+        return Err(alloc::format!("32 sparse mappings cost the budget {tables} table frames (want at least 32)"));
+    }
+    out.push_str(&alloc::format!("32 sparse mappings {tables}; "));
+    // A capability table growing: copies into slots up to 3000.
+    let before = left()?;
+    for slot in (100..3000u64).step_by(100) {
+        cap::copy(kids[2], frame, slot as prism_abi::CapSlot, Rights::READ).map_err(|x| e("copy", x))?;
+    }
+    let caps = before - left()?;
+    if caps == 0 {
+        return Err(String::from("a capability table grown to 3000 slots cost the budget nothing"));
+    }
+    out.push_str(&alloc::format!("a table grown to 3000 slots {caps}; "));
+    // Everything back when the processes go.
+    for k in kids {
+        let _ = thread::process_destroy(k);
+        let _ = cap::delete(k);
+    }
+    let _ = cap::delete(frame);
+    let _ = cap::delete(ipc);
+    let back = left()?;
+    if back != base {
+        return Err(alloc::format!("budget {back} of {base} after the processes went"));
+    }
+    // A budget with room for a process but not a thread's stack.
+    let tiny = mem::pool_split(slots::MEMORY_POOL, 6).map_err(|x| e("tiny split", x))?;
+    let p = thread::process_create_charged(prism_abi::ProcFlags::empty(), 0, tiny).map_err(|x| e("tiny process", x))?;
+    let ipc = mem::alloc_frames(1).map_err(|x| e("ipc frame", x))?;
+    let refused = match thread::create(p, 0x40_0000, 0, 0, ipc) {
+        Err(prism_abi::Error::OutOfMemory) => true,
+        Ok(t) => {
+            let _ = cap::delete(t);
+            false
+        }
+        Err(x) => return Err(e("tiny thread", x)),
+    };
+    let _ = thread::process_destroy(p);
+    let _ = cap::delete(p);
+    if !refused {
+        return Err(String::from("a thread was made beyond its process's budget"));
+    }
+    out.push_str("all back when they went; a thread beyond the budget: OutOfMemory");
+    Ok(out)
+}
+
+// `--timers` (tools/test_linux_loader.py --python): one pending kernel timer per
+// (notification, bits), at most 16 per notification. A 5 s timer and then a 50 ms one
+// with the same bits: the wait ends after about 50 ms. 100 000 sets of one pair add
+// nothing; a 17th distinct bit pattern on one notification is refused.
+fn timers_test() -> Result<String, String> {
+    let n = ipc::notification_create().map_err(|e| alloc::format!("notification: {e:?}"))?;
+    let _ = ipc::poll(n);
+    let started = sys::uptime_ms();
+    ipc::timer_set(n, 5000, 1 << 1).map_err(|e| alloc::format!("timer: {e:?}"))?;
+    ipc::timer_set(n, 50, 1 << 1).map_err(|e| alloc::format!("timer: {e:?}"))?;
+    let bits = ipc::wait(n).map_err(|e| alloc::format!("wait: {e:?}"))?;
+    let took = sys::uptime_ms() - started;
+    if bits != 1 << 1 || took > 1000 {
+        return Err(alloc::format!("after {took} ms bits {bits:#x}, want 0x2 after about 50 ms"));
+    }
+    for i in 0..100_000u64 {
+        ipc::timer_set(n, 60_000 - (i % 1000), 1 << 2).map_err(|e| alloc::format!("set {i}: {e:?}"))?;
+    }
+    let mut accepted = 1;
+    for b in 3..40u64 {
+        if ipc::timer_set(n, 60_000, 1 << b).is_ok() { accepted += 1 } else { break }
+    }
+    if accepted != 16 {
+        return Err(alloc::format!("{accepted} distinct timers on one notification, want 16"));
+    }
+    Ok(alloc::format!("earlier deadline kept ({took} ms); 100 000 sets of one pair; 16 per notification, the 17th refused"))
+}
+
+// `--foreign-regs` (tools/test_linux_loader.py --python): any process may create a
+// FOREIGN_ABI child and supervise it. As its supervisor, reply to a syscall with registers
+// the kernel must never load: a non-canonical FS base, a kernel-half rip, a non-canonical
+// rsp. Each must end that thread (the kernel used to panic at the next switch, or fault
+// in ring 0 on iretq); good registers must still resume it.
+fn foreign_regs_test() -> Result<String, String> {
+    use prism_abi::foreign::{R_COUNT, R_FS_BASE, R_RIP, R_RSP, REPLY_KILL, REPLY_REGISTERS, SYSCALL};
+    const CODE_AT: u64 = 0x40_0000;
+    let ep = ipc::endpoint_create().map_err(|e| alloc::format!("endpoint: {e:?}"))?;
+    let child = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::process_set_supervisor(child, ep).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
+    // `syscall; jmp -4`: every return makes the next syscall.
+    let (code, va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("code: {e:?}"))?;
+    for (i, b) in [0x0fu8, 0x05, 0xeb, 0xfc].iter().enumerate() {
+        // SAFETY: one page mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i as u64) as *mut u8, *b) };
+    }
+    let _ = mem::unmap_from(0, va, 1);
+    mem::map_into(child, code, CODE_AT, Rights::READ | Rights::EXEC, 0, 1).map_err(|e| alloc::format!("map code: {e:?}"))?;
+    // One syscall from a new thread: its registers.
+    let start = || -> Result<[u64; R_COUNT], String> {
+        let ipc_frame = mem::alloc_frames(1).map_err(|e| alloc::format!("ipc frame: {e:?}"))?;
+        let t = thread::create(child, CODE_AT, 0, 0, ipc_frame).map_err(|e| alloc::format!("thread: {e:?}"))?;
+        thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
+        let _ = cap::delete(t);
+        let _ = cap::delete(ipc_frame);
+        let m = ipc::recv(ep).map_err(|e| alloc::format!("recv: {e:?}"))?;
+        if m.label() != SYSCALL {
+            return Err(alloc::format!("label {} from the child, not a syscall", m.label()));
+        }
+        let mut regs = [0u64; R_COUNT];
+        for (i, r) in regs.iter_mut().enumerate() {
+            *r = m.word(i);
+        }
+        Ok(regs)
+    };
+    let reply = |regs: &[u64; R_COUNT]| {
+        let mut m = ipc::Message::new(REPLY_REGISTERS);
+        for r in regs {
+            m = m.word(*r);
+        }
+        let _ = m.reply();
+    };
+    let gone = || {
+        let ntf = ipc::notification_create().ok();
+        for _ in 0..100 {
+            if thread::process_info(child).is_ok_and(|(threads, _)| threads == 0) {
+                return true;
+            }
+            if let Some(n) = ntf {
+                let _ = ipc::timer_set(n, 10, 1);
+                let _ = ipc::wait(n);
+            }
+        }
+        false
+    };
+    let mut out = String::new();
+    for (what, at, value) in [("FS base", R_FS_BASE, 0xdead_0000_0000_0000u64), ("kernel rip", R_RIP, 0xffff_8000_0000_1000), ("rsp", R_RSP, 0x8000_0000_0000)] {
+        let mut regs = start()?;
+        regs[at] = value;
+        reply(&regs);
+        if !gone() {
+            return Err(alloc::format!("the thread given a {what} of {value:#x} still runs"));
+        }
+        out.push_str(what);
+        out.push_str(" refused; ");
+    }
+    // Good registers resume it: it makes its next syscall.
+    let regs = start()?;
+    reply(&regs);
+    let m = ipc::recv(ep).map_err(|e| alloc::format!("recv: {e:?}"))?;
+    if m.label() != SYSCALL || m.word(R_RIP) != regs[R_RIP] {
+        return Err(alloc::format!("after good registers: label {}, rip {:#x}", m.label(), m.word(R_RIP)));
+    }
+    let _ = ipc::Message::new(REPLY_KILL).reply();
+    let _ = thread::process_destroy(child);
+    out.push_str("good registers resume it");
+    Ok(out)
+}
+
+// `--console-steal` (run console-thief; tools/test_linux_loader.py --python): a program
+// with the fabric looks the console up (`console`, as any program on any node could reach
+// `console@node`) and asks for what is typed: refused (READ and SUBSCRIBE), while writing
+// still works. Its own console (ARG0, procd's copy) is not what it asks with.
+fn console_steal() -> Result<String, String> {
+    use prism_abi::{console, fabric};
+    let r = ipc::Message::new(fabric::LOOKUP).bytes(b"console").call(slots::ARG2).map_err(|e| alloc::format!("lookup: {e:?}"))?;
+    let Some(&con) = r.caps().first().filter(|_| r.label() == 0) else {
+        return Err(alloc::format!("lookup of the console: label {}", r.label()));
+    };
+    let read = ipc::Message::new(console::READ).word(64).call(con).map_err(|e| alloc::format!("READ: {e:?}"))?.label();
+    let subscribe = ipc::Message::new(console::SUBSCRIBE).call(con).map_err(|e| alloc::format!("SUBSCRIBE: {e:?}"))?.label();
+    let write = ipc::Message::new(console::WRITE).bytes(b"\r\nconsole-steal: written through the fabric's console\r\n").call(con).map_err(|e| alloc::format!("WRITE: {e:?}"))?.label();
+    let _ = cap::delete(con);
+    if read == 0 || subscribe == 0 {
+        return Err(alloc::format!("the fabric's console let it read (READ {read}, SUBSCRIBE {subscribe})"));
+    }
+    if write != 0 {
+        return Err(alloc::format!("writing through it failed ({write})"));
+    }
+    Ok(String::from("READ and SUBSCRIBE refused through the fabric's console, WRITE works"))
+}
+
+// `--diag` (tools/test_linux_loader.py --python): the kernel's diagnostics (KernelStats,
+// LockStats, FutexReport) are a process's only with ProcFlags::DIAGNOSTICS, which procd
+// gives the console's and the system's programs, not a workload's. Says which it found
+// (all allowed or all refused, never a mix) and writes a kernel log line, which the
+// harness expects raw from the console's program and prefixed with the process's name
+// from a workload's.
+fn diag_test() -> Result<String, String> {
+    use prism_abi::Syscall;
+    let stats = sys::syscall0(Syscall::KernelStats);
+    let locks = sys::syscall0(Syscall::LockStats);
+    let futex = sys::syscall1(Syscall::FutexReport, 1_000_000);
+    let allowed = [stats, locks, futex].map(|r| r >= 0);
+    sys::debug_log("diag-probe: a line for the kernel log\n");
+    match allowed {
+        [true, true, true] => Ok(String::from("diagnostics allowed")),
+        [false, false, false] => Ok(String::from("diagnostics refused")),
+        _ => Err(alloc::format!("a mix: KernelStats {stats}, LockStats {locks}, FutexReport {futex}")),
+    }
+}
+
+// `--run-as` (run run-as-thief; tools/test_linux_loader.py --python): a program started at
+// the console has a procd capability with the console's badge, and asks procd to RUN
+// another program as badge 0 (the system), as only a login service may name someone: the
+// program procd starts runs as the console, never as the system.
+fn run_as_test() -> Result<String, String> {
+    use prism_abi::procd;
+    let blob = b"hello\0run-as-victim\0\0\0\x30\0";
+    let r = ipc::Message::new(procd::RUN).bytes(blob).call(slots::ARG3).map_err(|e| alloc::format!("RUN: {e:?}"))?;
+    if r.label() != 0 {
+        let mut b = [0u8; 200];
+        let n = r.bytes_at(0, &mut b);
+        return Ok(alloc::format!("RUN as the system refused: {}", String::from_utf8_lossy(&b[..n])));
+    }
+    let pid = r.word(0);
+    let list = ipc::Message::new(procd::LIST).call(slots::ARG3).map_err(|e| alloc::format!("LIST: {e:?}"))?;
+    let n = (list.word(0) as usize).min(8);
+    let pids: alloc::vec::Vec<u64> = (0..n).map(|i| list.word(1 + i * 4)).collect();
+    let mut text = [0u8; 700];
+    let len = list.bytes_at(1 + n * 4, &mut text);
+    let mut fields = text[..len].split(|&b| b == 0);
+    for p in pids {
+        let (label, _reason, user) = (fields.next().unwrap_or(&[]), fields.next(), fields.next().unwrap_or(&[]));
+        if p == pid {
+            let user = core::str::from_utf8(user).unwrap_or("?");
+            let label = core::str::from_utf8(label).unwrap_or("?");
+            return if user == "system" {
+                Err(alloc::format!("{label} (pid {pid}) runs as the system"))
+            } else {
+                Ok(alloc::format!("{label} (pid {pid}) runs as {user}, not as the system it asked for"))
+            };
+        }
+    }
+    Err(alloc::format!("pid {pid} not in procd's list"))
+}
+
 // `--gpu-steal` (run gpu-thief; tools/test_linux_loader.py --python): with the
 // `gpu-buffer` permit procd gave it (ARG7, badged with its principal), it tries to act as
 // another principal at gpud or to reach the device. The permit must not carry DERIVE, mint
@@ -339,6 +696,39 @@ fn detect_steal() -> Result<alloc::string::String, alloc::string::String> {
     Ok(alloc::format!("rights {rights:?}, mint refused, owners 0..=300 gave nothing, {puts} PUTs naming others all its own"))
 }
 
+// `--chains` (tools/test_linux_loader.py --python): kernel objects that hold the one they
+// were made from. A view of a view of a view... 100 000 deep, each older one dropped, then
+// the last: the kernel used to drop such a chain one link inside another and overflow its
+// stack; views now keep the frame that owns the pages. And a budget split from a split
+// again and again stops at the kernel's depth limit (each charge walks the chain).
+fn chains_test() -> Result<String, String> {
+    let (frame, _va) = mem::alloc_mapped(2).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    let mut view = mem::frame_sub(frame, 0, 2, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("frame_sub: {e:?}"))?;
+    for i in 0..100_000u32 {
+        let next = mem::frame_sub(view, 0, 2, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("frame_sub {i}: {e:?}"))?;
+        let _ = cap::delete(view);
+        view = next;
+    }
+    let at = mem::map_frame(view, 2, Rights::READ).map_err(|e| alloc::format!("map the last view: {e:?}"))?;
+    let _ = mem::unmap_from(0, at, 2);
+    let _ = cap::delete(view);
+    let mut pool = slots::MEMORY_POOL;
+    let mut depth = 0;
+    while depth < 64 {
+        match mem::pool_split(pool, 16) {
+            Ok(sub) => {
+                pool = sub;
+                depth += 1;
+            }
+            Err(_) => break,
+        }
+    }
+    if depth >= 64 {
+        return Err(String::from("64 nested budgets were made"));
+    }
+    Ok(alloc::format!("100 000 views of views made and dropped; budgets nest {depth} deep below this one, no deeper"))
+}
+
 fn frame_sub_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::Error;
     let (frame, va) = mem::alloc_mapped(4).map_err(|e| alloc::format!("alloc: {e:?}"))?;
@@ -424,6 +814,102 @@ fn ramdisk_view_test() -> Result<String, String> {
 // explicit destination slot may lie at most `CAP_SLOT_REACH` past the ones in use (further:
 // InvalidArgument), in its own table or another process's: the kernel's table never grows
 // to a far slot at once. A child it creates never gets more slots than it has itself.
+
+// `--export-import` (tools/test_linux_loader.py --python): ProcExport into this program's
+// buffer and ProcImport from it, as a move does: a process with a page of known data is
+// exported, imported into a fresh process, and that one exported again: the same blob size
+// and the same page. The import's frames are paid by the importer's pool (K3): its
+// remaining pages drop by at least the 64 the blob brings.
+fn export_import_test() -> Result<String, String> {
+    const AT: u64 = 0x1000_0000;
+    let src = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    const PAGES: u64 = 64;
+    let (frame, va) = mem::alloc_mapped(PAGES).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..PAGES * 4096 {
+        // SAFETY: PAGES pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, (i * 7 % 251) as u8) };
+    }
+    let _ = mem::unmap_from(0, va, PAGES);
+    mem::map_into(src, frame, AT, Rights::RW, 0, PAGES).map_err(|e| alloc::format!("map: {e:?}"))?;
+    let size = thread::process_export_size(src).map_err(|e| alloc::format!("export size: {e:?}"))? as usize;
+    let mut blob = alloc::vec![0u8; size];
+    thread::process_export(src, &mut blob).map_err(|e| alloc::format!("export: {e:?}"))?;
+    let dst = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    let before = mem::pool_remaining().unwrap_or(0);
+    thread::process_import(dst, &blob, 0).map_err(|e| alloc::format!("import: {e:?}"))?;
+    let charged = before.saturating_sub(mem::pool_remaining().unwrap_or(0));
+    let again = thread::process_export_size(dst).map_err(|e| alloc::format!("export again: {e:?}"))? as usize;
+    let mut blob2 = alloc::vec![0u8; again];
+    thread::process_export(dst, &mut blob2).map_err(|e| alloc::format!("export again: {e:?}"))?;
+    let _ = thread::process_destroy(src);
+    let _ = thread::process_destroy(dst);
+    // The page data is in both blobs: find the first page's bytes in the second.
+    let page: alloc::vec::Vec<u8> = (0..4096u64).map(|i| (i * 7 % 251) as u8).collect();
+    let found = blob2.windows(page.len()).any(|w| w == page.as_slice());
+    if again != size || !found {
+        return Err(alloc::format!("blob {size} bytes, again {again}, page found {found}"));
+    }
+    if charged < PAGES {
+        return Err(alloc::format!("the import's {PAGES} pages cost the importer's pool {charged}"));
+    }
+    Ok(alloc::format!("a {size}-byte blob out and back in, page intact, {charged} pages charged to the importer"))
+}
+
+// `--usercopy-race` (tools/test_linux_loader.py --python): the kernel reads a syscall's
+// buffer while another thread of the caller unmaps and maps it again, for two seconds
+// (ProcSetName, which reads its name from the caller's memory): every call either works
+// or returns an error; the kernel never faults on the user address (it used to read a
+// slice checked before the unmap). Then map and protect with page counts whose byte size
+// overflows 64 bits are refused.
+static RACE_VA: AtomicU64 = AtomicU64::new(0);
+static RACE_FRAME: AtomicU64 = AtomicU64::new(0);
+static RACE_STOP: AtomicU64 = AtomicU64::new(0);
+static RACE_FLIPS: AtomicU64 = AtomicU64::new(0);
+
+extern "C" fn race_flipper(_: u64) -> ! {
+    let (va, frame) = (RACE_VA.load(Ordering::Relaxed), RACE_FRAME.load(Ordering::Relaxed) as prism_abi::CapSlot);
+    while RACE_STOP.load(Ordering::Relaxed) == 0 {
+        let _ = mem::unmap_from(0, va, 16);
+        let _ = mem::map_into(0, frame, va, Rights::RW, 0, 16);
+        RACE_FLIPS.fetch_add(1, Ordering::Relaxed);
+    }
+    RACE_STOP.store(2, Ordering::Relaxed);
+    sys::thread_exit()
+}
+
+fn usercopy_race_test() -> Result<String, String> {
+    let (frame, va) = mem::alloc_mapped(16).map_err(|e| alloc::format!("alloc: {e:?}"))?;
+    for i in 0..16 * 4096u64 {
+        // SAFETY: 16 pages mapped read-write at va.
+        unsafe { core::ptr::write_volatile((va + i) as *mut u8, b'a' + (i % 26) as u8) };
+    }
+    RACE_VA.store(va, Ordering::Relaxed);
+    RACE_FRAME.store(frame as u64, Ordering::Relaxed);
+    let target = thread::process_create(prism_abi::ProcFlags::empty()).map_err(|e| alloc::format!("process: {e:?}"))?;
+    thread::spawn(race_flipper, 0).map_err(|e| alloc::format!("thread: {e:?}"))?;
+    let started = sys::uptime_ms();
+    let (mut worked, mut refused) = (0u64, 0u64);
+    while sys::uptime_ms() < started + 2000 {
+        // The name's last page: 32 bytes straddling nothing, read while the page flips.
+        let name = va + 15 * 4096 + 100;
+        let r = sys::syscall3(prism_abi::Syscall::ProcSetName, target as u64, name, 32);
+        if r >= 0 { worked += 1 } else { refused += 1 }
+    }
+    RACE_STOP.store(1, Ordering::Relaxed);
+    while RACE_STOP.load(Ordering::Relaxed) != 2 {
+        sys::yield_now();
+    }
+    let _ = thread::process_destroy(target);
+    // Page counts whose byte size wraps: refused, not wrapped into a small range.
+    let huge = (1u64 << 52) + 1;
+    if mem::protect(0, va, huge, Rights::READ, false).is_ok() {
+        return Err(String::from("protect with 2^52+1 pages was accepted"));
+    }
+    if mem::map_into(0, frame, 0x1_0000_0000, Rights::READ, 0, huge).is_ok() {
+        return Err(String::from("map with 2^52+1 pages was accepted"));
+    }
+    Ok(alloc::format!("{worked} reads worked and {refused} were refused across {} unmaps; wrapping page counts refused", RACE_FLIPS.load(Ordering::Relaxed)))
+}
 
 fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::{CAP_SLOTS_DEFAULT, CAP_SLOTS_MAX, Error, ProcFlags};
@@ -512,6 +998,9 @@ fn capslots_test() -> Result<alloc::string::String, alloc::string::String> {
 // return to the pool when the object goes.
 
 const ANON_PAGES: u64 = 256;
+/// What an object's page tree costs its pool besides its pages (D4), for one of up to 1024
+/// pages: the top table 2 frames, a middle one 2, a leaf 1.
+const ANON_TABLES: u64 = 5;
 const ANON_ROUNDS: u64 = 4;
 static ANON_VA: [AtomicU64; 2] = [AtomicU64::new(0), AtomicU64::new(0)];
 static ANON_DONE: AtomicU64 = AtomicU64::new(0);
@@ -595,8 +1084,8 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     let st = mem::anon_stats(obj).map_err(|x| e("stats", x))?;
     let (present, fills) = (st.present, st.fills);
     let pool_used = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
-    if present != ANON_PAGES || pool_used != ANON_PAGES {
-        return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} each)"));
+    if present != ANON_PAGES || pool_used != ANON_PAGES + ANON_TABLES {
+        return Err(format!("after the race: {present} pages present, {pool_used} charged (want {ANON_PAGES} present, {} charged with its tree)", ANON_PAGES + ANON_TABLES));
     }
     // Pages a record still maps are not decommitted.
     if mem::anon_decommit(obj, 0, 16) != Err(prism_abi::Error::Busy) {
@@ -612,7 +1101,7 @@ fn anon_test() -> Result<alloc::string::String, alloc::string::String> {
     let (pd, _) = mem::query(0, d + 9 * 4096).map_err(|x| e("query d", x))?;
     let (pa9, _) = mem::query(0, a + 9 * 4096).map_err(|x| e("query a", x))?;
     let used2 = pool_before - mem::pool_remaining_in(pool).map_err(|x| e("pool", x))?;
-    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * ANON_PAGES {
+    if copied != ANON_PAGES || v9 != d9 || pd == pa9 || used2 != 2 * (ANON_PAGES + ANON_TABLES) {
         return Err(format!("copy: {copied} pages, page 9 {v9} vs {d9}, frames {pd:#x} vs {pa9:#x}, {used2} charged"));
     }
     mem::unmap_from(0, d, ANON_PAGES).map_err(|x| e("unmap d", x))?;
@@ -710,7 +1199,8 @@ fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
     }
     let (c, shared) = mem::anon_clone(p).map_err(|x| e("clone", x))?;
     let used = base - left()?;
-    if shared != FORK_PAGES || used != FORK_PAGES || st(p)?.shared != FORK_PAGES || st(c)?.shared != FORK_PAGES {
+    // The parent's pages and tree, and the clone's tree (its pages are shared).
+    if shared != FORK_PAGES || used != FORK_PAGES + 2 * ANON_TABLES || st(p)?.shared != FORK_PAGES || st(c)?.shared != FORK_PAGES {
         return Err(format!("clone: {shared} shared, {used} charged, parent {:?}", st(p)?));
     }
     mem::map_into(0, c, ca, Rights::RW, 0, FORK_PAGES).map_err(|x| e("map child", x))?;
@@ -748,7 +1238,7 @@ fn anon_fork_test() -> Result<alloc::string::String, alloc::string::String> {
     let copies = st(p)?.copies - copies0;
     let used = base - left()?;
     let (sp, sc) = (st(p)?, st(c)?);
-    if copies != FORK_PAGES || used != 2 * FORK_PAGES || sp.shared != 0 || sc.shared != 0 || sp.present != FORK_PAGES || sc.present != FORK_PAGES {
+    if copies != FORK_PAGES || used != 2 * FORK_PAGES + 2 * ANON_TABLES || sp.shared != 0 || sc.shared != 0 || sp.present != FORK_PAGES || sc.present != FORK_PAGES {
         return Err(format!("after the writes: {copies} copies, {used} charged, parent {sp:?}, child {sc:?}"));
     }
     // A second clone; three of its "threads" and the parent write page 5 at once.
@@ -858,7 +1348,8 @@ fn anon_attach_test() -> Result<alloc::string::String, alloc::string::String> {
     // A syscall whose buffer lies in untouched memory beyond its object's budget: the
     // kernel fills the buffer before reading it, and says OutOfMemory (no fault in the
     // kernel).
-    let small = mem::pool_split(slots::MEMORY_POOL, 2).map_err(|x| e("pool split", x))?;
+    // Two pages and the object's page tree (D4).
+    let small = mem::pool_split(slots::MEMORY_POOL, 2 + ANON_TABLES).map_err(|x| e("pool split", x))?;
     let tight = mem::anon_create(small, 8).map_err(|x| e("create tight", x))?;
     let tva = mem::reserve_va(8);
     mem::map_into(0, tight, tva, Rights::RW, 0, 8).map_err(|x| e("map tight", x))?;

@@ -77,6 +77,17 @@ fn netd_of(t: &Task) -> CapSlot {
     if t.net != 0 {
         return t.net;
     }
+    // Declared no network (N12): not the node's outbound address either. Said once per
+    // program, so a manifest that needs the line is easy to find.
+    if t.no_network {
+        static TOLD: spin::Mutex<alloc::vec::Vec<alloc::string::String>> = spin::Mutex::new(alloc::vec::Vec::new());
+        let mut told = TOLD.lock();
+        if !told.iter().any(|n| *n == t.name) && told.len() < 256 {
+            told.push(t.name.clone());
+            prism_rt::dprintln!("linuxd: {}: outbound refused: its manifest declares no network (add \"net\" to its services)", t.name);
+        }
+        return 0;
+    }
     let c = OUTBOUND.load(Ordering::Relaxed);
     if c != 0 {
         return c;

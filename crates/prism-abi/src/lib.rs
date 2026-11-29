@@ -88,7 +88,9 @@ pub enum Syscall {
     PoolInfo = 24,
 
     // Processes and threads
-    /// (flags, cap slot limit; 0 = CAP_SLOTS_DEFAULT, at most CAP_SLOTS_MAX) -> Process cap
+    /// (flags, cap slot limit; 0 = CAP_SLOTS_DEFAULT, at most CAP_SLOTS_MAX, the memory pool
+    /// its kernel memory is charged to; 0 = the caller's MEMORY_POOL) -> Process cap.
+    /// Needs ProcFlags::SPAWN.
     ProcCreate = 30,
     ProcDestroy = 31,
     /// (process | 0 = self, entry, stack_top, arg, ipc_frame) -> Thread cap
@@ -115,7 +117,10 @@ pub enum Syscall {
     ProcExport = 68,
     /// (process, buf, len, reserved_slot_mask) -> threads created (suspended)
     ProcImport = 69,
-    /// (irq_control): reset the machine. Never returns.
+    /// (irq_control, how): how = 0 resets the machine and 1 turns it off (ACPI S5); neither
+    /// returns, but 1 fails with Unsupported where the machine cannot. how = 2 does nothing
+    /// and returns where the power button is read: interrupt | event port << 16 | event
+    /// block length << 32, or 0 when the machine has no fixed power button.
     Reboot = 70,
     /// Finish a parked foreign syscall: a = thread cap; the caller's IPC buffer is the
     /// reply (same labels as a supervisor reply).
@@ -417,6 +422,18 @@ bitflags! {
         /// Syscalls from this process are delivered to its supervisor endpoint instead of
         /// being interpreted (spec Section 4.2).
         const FOREIGN_ABI = 1 << 0;
+        /// May read the kernel's diagnostics (FutexReport: other processes' names and
+        /// futex addresses; KernelStats, LockStats; Prof) and write raw kernel log lines
+        /// (DebugLog; without it each line is prefixed with the process's name, so a
+        /// program cannot pass its words off as the kernel's or a service's). Given by
+        /// a creator that has it: the kernel gives it to init, init to its services,
+        /// procd to the programs of the system and the console.
+        const DIAGNOSTICS = 1 << 1;
+        /// May create processes (`ProcCreate`): each has kernel tables and threads of its
+        /// own. Passed on like DIAGNOSTICS: the kernel gives it to init, init to procd and
+        /// the node-wide linuxd, procd to linuxd instances (a Linux program's fork is a
+        /// process its instance makes) and to the console's and the system's programs.
+        const SPAWN = 1 << 2;
     }
 }
 
@@ -882,6 +899,10 @@ pub mod linux {
     /// The root file system is an archive in the store: data[1] = its bytes, data[3]'s top
     /// 32 bits = its node; no frame is sent for it. linuxd reads each file when it is used.
     pub const EXEC_ROOTFS_STORE: u64 = 32;
+    /// The program has no network at all (N12, procd's `linux-declared=1`: no `net`, no
+    /// `[[network]]`): the node-wide linuxd does not give it the node's outbound address.
+    /// With EXEC (and IMPORT, for a program moving in).
+    pub const EXEC_NO_NET: u64 = 64;
     /// The argument a linuxd instance is started with (`ProgramInfo` args): it serves one
     /// program as one principal, with the store, fabric and share capabilities procd
     /// minted for it, and ends when that program has ended.
@@ -898,9 +919,11 @@ pub mod linux {
     /// Request: data[0] = the kernel pid given to EXPORT, data[1] = 1 commit (end the held
     /// originals: they live on elsewhere) or 0 abort (they run on here).
     pub const EXPORT_END: u64 = 0x103;
-    /// Request: data[0] = blob bytes, data[1] = flags (EXEC_NET); caps = [blob Frame,
-    /// console, network endpoint (with EXEC_NET)]. Reply label 0: data[0] = the root's Linux
-    /// pid, cap = its process; label 1 bytes = error.
+    /// Request: data[0] = blob bytes, data[1] = flags (EXEC_NET), data[2] = the program's
+    /// badge (procd's, from the services it was started with); caps = [blob Frame,
+    /// console, network endpoint (with EXEC_NET)]. A blob whose processes belong to another
+    /// principal is refused (the blob comes from the linuxd that exported it). Reply label
+    /// 0: data[0] = the root's Linux pid, cap = its process; label 1 bytes = error.
     pub const IMPORT: u64 = 0x104;
     /// A program's networks when it has several (VLAN proposal V4), sent by procd before
     /// its EXEC: data[0] = the process's kernel pid, data[1] = n (1..=6), then per network
@@ -909,6 +932,20 @@ pub mod linux {
     /// names, NUL separated; caps = the n endpoints, in manifest order. Repeated for more
     /// than six. The first network is also EXEC's network endpoint. Reply label 0.
     pub const NETWORKS: u64 = 0x105;
+    /// To the node-wide linuxd (the host's fallback), before EXEC or IMPORT of a program:
+    /// data[0] = the owner's badge (as EXEC's data[4]); caps = [store, fabric, the
+    /// program's memory budget, sharefsd (when the program mounts a share)], the services'
+    /// badged as that owner by procd, SEND|GRANT only. linuxd charges the owner's
+    /// processes and anonymous memory to the budget, not to its own (the node's). linuxd acts as the owner through these and nothing else: it holds no
+    /// capability it could mint another owner's from (design note
+    /// 2026-11-21-linuxd-instances-default). Only procd's (badge 0). Reply label 0.
+    pub const OWNER: u64 = 0x106;
+    /// `OWNER` data[1]: the owner's programs declare no store use (N12, procd's
+    /// `linux-declared=1`): no store or fabric capability comes, caps = [budget, sharefsd?].
+    pub const OWNER_NO_STORE: u64 = 1;
+    /// `OWNER` data[1]: only the root file system is read from the store (N12): caps =
+    /// [store badged `auth::P_READER`, budget, sharefsd?], no fabric.
+    pub const OWNER_ROOTFS_ONLY: u64 = 2;
 }
 
 /// Supervisor protocol (`init`): restart core services in place (spec Section 5.6).
@@ -922,6 +959,8 @@ pub mod svc {
     pub const LIST: u64 = 2;
     /// Reboot this node (after a kernel update). No reply.
     pub const REBOOT: u64 = 3;
+    /// Turn this node off (ACPI S5). No reply; label 1 when the machine cannot be turned off.
+    pub const POWEROFF: u64 = 7;
     /// The node's setup (setup proposal S3, S6), from the webd init starts in setup mode
     /// while the node has no cluster secret: bytes = `state` (reply `blank`, `locked`,
     /// `nodisk <sectors>` or `ready`), `create <key>`, `join <key>` (a blank pool is
@@ -1411,19 +1450,20 @@ pub mod gpu {
     /// A channel on the video decoder engine with its decoder object (the first step of GPU
     /// video decode; nothing is decoded). Same paging as BIOS: the text is the report.
     pub const NVDEC: u64 = 16;
-    /// A video decode session: an H.264 stream's parameter sets and reference frames, kept
-    /// from one access unit to the next. Reply label 0: data[0] = the session. Label 1:
+    /// A video decode session: the buffers an H.264 stream's pictures are decoded into, kept
+    /// from one picture to the next. Reply label 0: data[0] = the session. Label 1:
     /// bytes = error.
     pub const NVDEC_OPEN: u64 = 18;
-    /// Decode one access unit (Annex B: a picture's NAL units with any parameter sets
-    /// before them). Request: data[0] = session, [1] = the unit's bytes, [2] = byte offset
-    /// of the picture in the frame, [3] and [4] = the width and height to scale it to (even;
-    /// 0 and 0: as displayed), [5] = 1 if the picture is wanted; cap[0] = a Frame with the
-    /// unit at byte 0. Reply label 0: data[0] = 1 if a picture was decoded (0: the unit had
-    /// none, or the stream has not reached an IDR picture), [1] and [2] = the displayed
-    /// size, [3] = microseconds the card took, [4] and [5] = the size written at the offset
-    /// as planar 4:2:0 (Y, U, V; 0: nothing), [6] = macroblocks in error. Label 1: bytes =
-    /// error; the session then waits for the stream's next IDR picture.
+    /// Decode one picture from the record its client made of it (`prism_h264::wire`: the
+    /// client parses the stream with `prism_h264::client`; gpud checks the record and parses
+    /// nothing, audit F8). Request: data[0] = session, [1] = the record's bytes, [2] = byte
+    /// offset of the picture in the frame, [3] and [4] = the width and height to scale it to
+    /// (even; 0 and 0: as displayed), [5] = 1 if the picture is wanted; cap[0] = a Frame with
+    /// the record at byte 0. Reply label 0: data[0] = 1 (a picture was decoded), [1] and [2]
+    /// = the displayed size, [3] = microseconds the card took, [4] and [5] = the size written
+    /// at the offset as planar 4:2:0 (Y, U, V; 0: nothing), [6] = macroblocks in error.
+    /// Label 1: bytes = error (a record refused, or the decode failed); the client then
+    /// waits for the stream's next IDR picture (`client::Stream::failed`).
     pub const NVDEC_PICTURE: u64 = 19;
     /// Request: data[0] = session. Its buffers serve the next stream of that size.
     pub const NVDEC_CLOSE: u64 = 20;
@@ -1452,6 +1492,15 @@ pub mod gpu {
         pub const PERMIT: u64 = 1 << 63;
         pub const fn permit(program_badge: u64) -> u64 {
             PERMIT | program_badge
+        }
+        /// The badge bit of a `gpu` program's capability (raw device access, granted by
+        /// `use service:gpu`); the rest is its program badge. gpud serves the device's
+        /// requests on it, and BIND for that principal only (data[0] is not used). The
+        /// unbadged endpoint (detectd) serves the device's requests and never BIND: gpud
+        /// takes no owner from a request.
+        pub const RAW: u64 = 1 << 62;
+        pub const fn raw(program_badge: u64) -> u64 {
+            RAW | program_badge
         }
         /// Reply data: version, device count, owner principal, owner bytes in use,
         /// owner limit, retained pool limit, broker healthy, context generation.
@@ -1566,6 +1615,21 @@ pub mod pkg {
 
 /// Fabric service protocol (`fabricd`, spec Section 3.5).
 pub mod fabric {
+    /// The services' own fabric capabilities (init's grants): the system's principal with a
+    /// session of this range, so a service that registers a name is known by its badge and
+    /// no other holder can take the name over (audit 2026-11-21, N8). Their other calls are
+    /// the machine's as before (principal 0).
+    pub const SERVICE_SESSION: u32 = 0x8000_0000;
+    pub const fn service(id: u32) -> u64 {
+        crate::auth::badge(crate::auth::P_SYSTEM, SERVICE_SESSION | id)
+    }
+    /// Services that register a name of their own (`REGISTER`): id 0 registers none.
+    pub const REGISTRANT_AUTH: u32 = 1;
+    pub const REGISTRANT_PKGD: u32 = 2;
+    /// A badge that may register a name: init's (0, and procd's) or a registrant's.
+    pub const fn may_register(badge: u64) -> bool {
+        badge == 0 || (crate::auth::principal_of(badge) == crate::auth::P_SYSTEM && badge as u32 & SERVICE_SESSION != 0 && badge as u32 & !SERVICE_SESSION != 0)
+    }
     /// Reply: data[0] = node count n; then per node 5 words: id (u64, MAC), ipv4 (u32),
     /// rtt_us (u64, u64::MAX = unknown), uptime_ms, last_seen_ms_ago; then names as a
     /// byte payload: each name NUL-terminated, in order.
@@ -1787,6 +1851,11 @@ pub mod auth {
     pub const P_SYSTEM: u32 = 0;
     pub const P_CONSOLE: u32 = 1;
     pub const P_NODE: u32 = 2;
+    /// A reader of root file systems (N12): no account, so casd's Guest (public and system
+    /// files only: a `rootfs:` archive, never anyone's data, no writes). procd badges with
+    /// it the store capability of a Linux program whose root file system is in the store
+    /// but whose manifest declares no store use.
+    pub const P_READER: u32 = 3;
     /// First id of a person or group.
     pub const P_FIRST: u32 = 16;
 
@@ -1809,6 +1878,11 @@ pub mod auth {
     /// only the bare capability carries (init, procd and linuxd hold those) and which those
     /// services reserve for their trusted callers.
     pub const SYSTEM_PROGRAM: u64 = badge(P_SYSTEM, 1);
+    /// The badge of the shell's procd capability (init): the console, as the one login
+    /// service at the console. procd runs a program as someone else (RUN's `as_badge`) only
+    /// for this badge and for webd (the machine's own, badge 0); the programs typed there
+    /// get the console's ordinary badge, so they cannot do the same.
+    pub const SHELL: u64 = badge(P_CONSOLE, u32::MAX);
     /// The badge a program's capability for such a service carries: its own, or
     /// SYSTEM_PROGRAM for the system principal's (never 0).
     pub const fn program_badge(badge: u64) -> u64 {

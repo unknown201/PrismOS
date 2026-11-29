@@ -43,6 +43,9 @@ static LIVE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::ne
 static HOST_INSTALL: Mutex<Option<(CapSlot, Vec<u8>)>> = Mutex::new(None);
 /// sharefsd's endpoint: the host's share credentials go to it whenever it starts.
 static SHARE: Mutex<CapSlot> = Mutex::new(0);
+/// The host's fallback (`opt/prism/linux-instance` = 0): one node-wide linuxd. Otherwise
+/// every Linux program has a linuxd instance of its own and there is none to start.
+static LINUX_FALLBACK: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// The services init wires but starts only when their package is installed (minimal-base
 /// proposal 2.1): in the store (`program:<name>`) or bundled in the ramdisk. Their endpoints
@@ -101,6 +104,60 @@ static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
 const LOCKED: u64 = 13;
 const BIT_EXIT: u64 = 1 << 0;
 const BIT_TIMER: u64 = 1 << 1;
+
+/// Turn the machine off (returns only where it cannot be), once the last lines said have
+/// had a moment to leave by the serial port.
+fn power_off() {
+    let until = prism_rt::sys::uptime_ms() + 300;
+    while prism_rt::sys::uptime_ms() < until {
+        prism_rt::sys::yield_now();
+    }
+    let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 1);
+}
+
+/// The power button: pressed, the node turns off (as `svc poweroff`). The button is ACPI's
+/// fixed one: an interrupt, a status bit to read and clear, an enable bit to set.
+extern "C" fn power_button_thread(_arg: u64) -> ! {
+    use prism_abi::Syscall;
+    use prism_rt::sys::{syscall2, syscall3, syscall4};
+    const BUTTON: u64 = 1 << 8;
+    let ntf = ipc::notification_create().expect("power button notification");
+    // Nothing to watch: asleep for good (nothing signals the notification).
+    let park = || -> ! {
+        loop {
+            let _ = ipc::wait(ntf);
+        }
+    };
+    let info = syscall2(Syscall::Reboot, slots::IRQ_CONTROL as u64, 2);
+    if info <= 0 {
+        park();
+    }
+    let (irq, port, half) = (info as u64 & 0xFFFF, info as u64 >> 16 & 0xFFFF, (info as u64 >> 32 & 0xFF) / 2);
+    let bound = syscall4(Syscall::IrqBind, slots::IRQ_CONTROL as u64, irq, ntf as u64, 1);
+    if bound < 0 {
+        dprintln!("init: the power button's interrupt ({irq}) could not be taken; the button does nothing");
+        park();
+    }
+    let read = |p: u64| syscall3(Syscall::IoPortIn, slots::IO_PORTS as u64, p, 2) as u64;
+    let write = |p: u64, v: u64| {
+        let _ = syscall4(Syscall::IoPortOut, slots::IO_PORTS as u64, p, 2, v);
+    };
+    // What is pending is forgotten (a press that turned the machine on), then only the
+    // button is asked for.
+    write(port, read(port));
+    write(port + half, BUTTON);
+    loop {
+        let _ = ipc::wait(ntf);
+        let status = read(port);
+        write(port, status);
+        let _ = prism_rt::sys::syscall1(Syscall::IrqAck, bound as u64);
+        if status & BUTTON != 0 {
+            dprintln!("init: the power button was pressed: turning this node off");
+            power_off();
+            dprintln!("init: this machine cannot be turned off from here (no ACPI S5)");
+        }
+    }
+}
 
 fn main(_arg: u64) {
     let info = ProgramInfo::current();
@@ -202,8 +259,9 @@ fn main(_arg: u64) {
         // casd's timer thread calls its own endpoint, so it needs SEND too.
         Grant(fs_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(blk_store, slots::ARG1, Rights::SEND | Rights::GRANT),
-        // Backups go to other nodes' stores through the fabric.
-        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // Backups go to other nodes' stores through the fabric (a service's badge: it
+        // registers no name, so it cannot take one over).
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("casd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
         // What the store refuses people goes to the audit trail.
         Grant(auth_ep, slots::ARG3, Rights::SEND),
     ]);
@@ -227,6 +285,10 @@ fn main(_arg: u64) {
                 dprintln!("init: live setup in RAM; target disk is untouched until Finish and install");
             }
             dprintln!("init: setup mode ({}): open the setup page (the console shows its address and code)", state.text(blk_ep));
+            // No cluster key yet: fabricd takes part in no cluster (sends nothing, drops what
+            // other nodes send) until setup gives one (Josh: "a node without a key can only
+            // join the network in setup mode").
+            send_fabric_key(fabric_ep, &[]);
             let own = ipc::endpoint_create().expect("setup webd endpoint");
             let svc_cap = cap::mint(0, svc_ep, 0, Rights::SEND | Rights::GRANT, svc::SETUP_BADGE).expect("setup svc cap");
             let auth_cap = cap::mint(0, auth_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("setup auth cap");
@@ -235,7 +297,7 @@ fn main(_arg: u64) {
                 Grant(own, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
                 // The node's own address (unbadged): the setup page is there, not on a workload's.
                 Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-                Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+                Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("setup webd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
                 // Where the interface (the workload) ends up, for the page's last step.
                 Grant(procd_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
                 Grant(svc_cap, slots::ARG5, Rights::SEND | Rights::GRANT),
@@ -296,7 +358,8 @@ fn main(_arg: u64) {
         // authd registers a copy with the fabric for other nodes' authd (DERIVE: see above).
         Grant(auth_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
         Grant(fs_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        // Badged as the registrant of `auth` (fabric N8): no other holder takes the name.
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(fabric::REGISTRANT_AUTH)).expect("authd fabric cap"), slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(authd_svc, slots::ARG3, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG4, Rights::SEND | Rights::GRANT),
     ]);
@@ -304,10 +367,13 @@ fn main(_arg: u64) {
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(pkgd_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it fetches from the package repository and nothing else: the node's address
+        // for connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("pkgd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_esp, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(svc_ep, slots::ARG3, Rights::SEND | Rights::GRANT),
-        Grant(fabric_ep, slots::ARG4, Rights::SEND | Rights::GRANT),
+        // Badged as the registrant of `pkgd` (fabric N8).
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(fabric::REGISTRANT_PKGD)).expect("pkgd fabric cap"), slots::ARG4, Rights::SEND | Rights::GRANT),
         // The object store lives on the shared file system.
         Grant(fs_ep, slots::ARG5, Rights::SEND | Rights::GRANT),
         // Installs, updates and removals are for admins.
@@ -322,30 +388,72 @@ fn main(_arg: u64) {
     // seeded its store, and the boot goes on meanwhile.
     *HOST_INSTALL.lock() = Some((pkgd_ep, fw_cfg_file("opt/prism/install").unwrap_or_default()));
     thread::spawn(host_install_thread, 0).expect("host install thread");
-    start_optional(&archive, "gpud", "", &[
+    thread::spawn(power_button_thread, 0).expect("power button thread");
+    // N14: gpud reads only system files from the store (its firmware and CUDA kernels,
+    // `firmware:` and `cuda:`): its store capability is badged `auth::P_READER`, casd's guest
+    // (system files and `public`, no writes), instead of the machine's. The default since it
+    // was tried on the GPU (firmware, decoder and detector, 2026-11-28); the host's
+    // opt/prism/gpud-store-reader = 0 gives it the machine's store as before
+    // (docs/proposals/2026-11-28-service-caps.md).
+    let gpud_reader = fw_cfg_file("opt/prism/gpud-store-reader").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
+    let gpud_store = if gpud_reader { cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_READER, 0)).expect("gpud store cap") } else { fs_ep };
+    start_optional(&archive, "gpud", if gpud_reader { "store-reader" } else { "store-machine" }, &[
         pool.clone(), hw[0].clone(), hw[1].clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
         Grant(gpu_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(fabric_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        Grant(cap::mint(0, fabric_ep, 0, Rights::SEND | Rights::GRANT, fabric::service(0)).expect("gpud fabric cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         // Firmware and CUDA kernels come from the store (a package may replace them).
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT),
+        Grant(gpud_store, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
     // Object detection on the GPU for workloads granted `gpu-detect`: the one holder of the
     // GPU among them (its model comes from the store).
-    start_optional(&archive, "detectd", "", &[
+    // N14: detectd reads one thing from the store, its model (tagged `detector`): its store
+    // capability is badged with a service principal of its own, `detectd`, that reads nodes
+    // tagged `detector` (and system files and `public`) and writes and makes nothing
+    // (authd: writes `-`). The default since it was tried on the GPU VM (the model loads,
+    // detection runs, 2026-11-28); the host's opt/prism/detectd-store-scoped = 0 gives it
+    // the machine's store as before (docs/proposals/2026-11-28-service-caps.md).
+    let detectd_scoped = fw_cfg_file("opt/prism/detectd-store-scoped").as_deref().map(|t| t.trim_ascii()) != Some(b"0");
+    if !detectd_scoped {
+        dprintln!("init: detectd reads the store as the machine (detectd-store-scoped=0)");
+    }
+    // The read check against /n14/tagged.txt and /n14/untagged.txt is the test's only
+    // (tools/test_service_caps.py: opt/prism/detectd-store-check = 1): never on a machine.
+    let detectd_check = fw_cfg_file("opt/prism/detectd-store-check").as_deref().map(|t| t.trim_ascii()) == Some(b"1");
+    let detectd_store = if detectd_scoped {
+        match ipc::Message::new(auth::SERVICE).bytes(b"detectd\0detector\0-\0").call(auth_ep) {
+            Ok(r) if r.label() == 0 && auth::principal_of(r.word(0)) >= auth::P_FIRST => {
+                cap::mint(0, fs_ep, 0, Rights::SEND | Rights::GRANT, r.word(0)).ok()
+            }
+            r => {
+                dprintln!("init: no service principal for detectd ({}): it reads the store as the machine", match r { Ok(r) => alloc::format!("label {}", r.label()), Err(e) => alloc::format!("{e:?}") });
+                None
+            }
+        }
+    } else {
+        None
+    };
+    let detectd_args = match (detectd_store.is_some(), detectd_check) {
+        (true, true) => "store-scoped store-check",
+        (true, false) => "store-scoped",
+        (false, _) => "store-machine",
+    };
+    start_optional(&archive, "detectd", detectd_args, &[
         pool.clone(),
         Grant(detect_ep, slots::ARG0, Rights::RECV | Rights::GRANT),
-        Grant(fs_ep, slots::ARG6, Rights::SEND | Rights::GRANT),
+        Grant(detectd_store.unwrap_or(fs_ep), slots::ARG6, Rights::SEND | Rights::GRANT),
         Grant(gpu_ep, slots::ARG7, Rights::SEND | Rights::GRANT),
     ]);
     // Remote shares (SMB2/3) for Linux programs whose manifests mount `share://...`.
-    // Legacy `share://server/share` mounts (before declared shares, `share define`): allowed
-    // unless the build says PRISM_SHARES_LEGACY=0, or the host `opt/prism/shares-legacy`
-    // (0 or 1) says otherwise. Off: procd refuses them and sharefsd too.
+    // Legacy `share://server/share` mounts (before declared shares, `share define`): off
+    // unless the host's `opt/prism/shares-legacy` is 1 or the build says
+    // PRISM_SHARES_LEGACY=1. They name no share record and need no grant or policy, and
+    // use the host's credentials for whatever server and share a manifest names. Off:
+    // procd refuses them and sharefsd too.
     let legacy = match fw_cfg_file("opt/prism/shares-legacy").as_deref().map(|t| t.trim_ascii()) {
         Some(b"0") => false,
         Some(b"1") => true,
-        _ => option_env!("PRISM_SHARES_LEGACY") != Some("0"),
+        _ => option_env!("PRISM_SHARES_LEGACY") == Some("1"),
     };
     let shares_legacy = if legacy { " shares-legacy=1" } else { " shares-legacy=0" };
     *SHARE.lock() = share_ep;
@@ -374,30 +482,44 @@ fn main(_arg: u64) {
     start_optional(&archive, "sharefsd", shares_legacy.trim(), &[
         pool.clone(),
         Grant(share_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
+        // N14: it connects to SMB servers and nothing else: the node's address for
+        // connecting out (netd's BADGE_OUTBOUND), not the substrate network.
+        Grant(cap::mint(0, net_ep, 0, Rights::SEND | Rights::GRANT, prism_abi::net::BADGE_OUTBOUND).expect("sharefsd net cap"), slots::ARG1, Rights::SEND | Rights::GRANT),
         Grant(blk_foreign, slots::ARG2, Rights::SEND | Rights::GRANT),
     ]);
+    // The node-wide linuxd only for the host's fallback (`opt/prism/linux-instance` = 0):
+    // otherwise every Linux program has a linuxd instance of its own, started by procd
+    // (ADR-018; design note 2026-11-21-linuxd-instances-default).
+    let linux_fallback = fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) == Some(b"0");
+    LINUX_FALLBACK.store(linux_fallback, core::sync::atomic::Ordering::Relaxed);
+    if linux_fallback {
     start_optional(&archive, "linuxd", "", &[
         pool.clone(),
         Grant(linux_ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
         Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        // Linux programs see the whole machine's store (other nodes through the fabric), as
-        // their owner: linuxd mints capabilities badged as each program's owner.
-        Grant(fs_ep, slots::ARG2, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        Grant(fabric_ep, slots::ARG3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
-        // Badged as each program's owner by linuxd (sharefsd keys trees and handles by it).
-        Grant(share_ep, slots::ARG4, Rights::SEND | Rights::GRANT | Rights::DERIVE),
+        // No store, fabric or sharefsd capability: procd gives it each owner's, badged and
+        // without DERIVE, before it starts that owner's program (`linux::OWNER`). It cannot
+        // act as anyone procd did not name.
     ]);
+    } else {
+        dprintln!("init: no node-wide linuxd: every Linux program runs in a linuxd instance of its own");
+    }
     // The per-program linuxd (ADR-018) for every Linux program: the host's
     // `opt/prism/linux-instance`. Until S4.4 they run under the node-wide linuxd by default.
     // `0` there: never an instance, not even for a manifest that asks for one (the fallback
     // to the node-wide linuxd, ADR-018 step 3).
-    let mut procd_args = String::from(match fw_cfg_file("opt/prism/linux-instance").as_deref().map(|t| t.trim_ascii()) {
-        Some(b"0") => "linux-instance=0",
-        Some(_) => "linux-instance",
-        None => "",
-    });
+    let mut procd_args = String::from(if linux_fallback { "linux-instance=0" } else { "linux-instance" });
     procd_args.push_str(shares_legacy);
+    // N12: a Linux program gets the outbound network and the store only when its manifest
+    // declares them (`net`; a store mount, a root file system in the store, `store`): the
+    // default since the repository's manifests say what they use. The host's fw_cfg
+    // `opt/prism/linux-declared` = 0 is the fallback: every Linux program has both, as
+    // before (docs/proposals/2026-11-28-linux-declared-access.md).
+    if fw_cfg_file("opt/prism/linux-declared").as_deref().map(|t| t.trim_ascii()) == Some(b"0") {
+        dprintln!("init: Linux programs get the network and the store whether declared or not (linux-declared=0)");
+    } else {
+        procd_args.push_str(" linux-declared=1");
+    }
     start_service(&archive, "procd", &procd_args, &[
         pool.clone(),
         Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
@@ -428,14 +550,15 @@ fn main(_arg: u64) {
     // The shell is the console: whatever it asks for (and every program typed there) is
     // asked as `console`, until someone logs in with `login`.
     let as_console = |ep: CapSlot| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, auth::badge(auth::P_CONSOLE, 0)).expect("console cap");
-    let (sh_fabric, sh_procd, sh_pkgd, sh_auth) = (as_console(fabric_ep), as_console(procd_ep), as_console(pkgd_ep), as_console(auth_ep));
+    // (N14: the shell sends nothing to the network, the fabric or pkgd itself: the programs
+    // typed there get theirs from procd. It holds only its console, procd and authd.)
+    let sh_auth = as_console(auth_ep);
+    // procd knows the shell by its own badge: it may run programs as whoever logs in there.
+    let sh_procd = cap::mint(0, procd_ep, 0, Rights::SEND | Rights::GRANT, auth::SHELL).expect("shell procd cap");
     start_service(&archive, "shell", "", &[
         pool.clone(),
         Grant(console_ep, slots::ARG0, Rights::SEND | Rights::GRANT),
-        Grant(net_ep, slots::ARG1, Rights::SEND | Rights::GRANT),
-        Grant(sh_fabric, slots::ARG2, Rights::SEND | Rights::GRANT),
         Grant(sh_procd, slots::ARG3, Rights::SEND | Rights::GRANT),
-        Grant(sh_pkgd, slots::ARG4, Rights::SEND | Rights::GRANT),
         Grant(sh_auth, slots::ARG5, Rights::SEND | Rights::GRANT),
     ]);
 
@@ -478,6 +601,16 @@ fn start_optional(archive: &prism_tar::Archive, name: &str, args: &str, grants: 
 fn start_pending(name: &str) -> Result<String, String> {
     if !OPTIONAL.contains(&name) {
         return Err(alloc::format!("{name}: not an optional service (those are {})", OPTIONAL.join(", ")));
+    }
+    if name == "linuxd" && !LINUX_FALLBACK.load(core::sync::atomic::Ordering::Relaxed) {
+        // Nothing node-wide runs Linux programs: procd starts a linuxd instance for each
+        // from the installed binary (ADR-018). Installed is all it takes.
+        let ramdisk = SUP.lock().as_ref().unwrap().ramdisk;
+        return if service_bytes(&prism_tar::Archive::new(ramdisk), name).is_some() {
+            Ok(String::from("linuxd: every Linux program starts in a linuxd instance of its own; nothing node-wide to start"))
+        } else {
+            Err(String::from("linuxd: not installed (pkg install it first)"))
+        };
     }
     let (args, grants, ramdisk) = {
         let g = SUP.lock();
@@ -687,6 +820,7 @@ fn serve(ep: CapSlot) -> ! {
             let ok = match label {
                 // The console's, not an admin's (minimal-base proposal Section 4).
                 svc::REBOOT => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc reboot").is_ok(),
+                svc::POWEROFF => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc poweroff").is_ok(),
                 svc::START => prism_rt::auth::require(*AUTHD.lock(), caller, "configure", "svc start").is_ok(),
                 _ => false,
             };
@@ -768,6 +902,11 @@ fn serve(ep: CapSlot) -> ! {
                 dprintln!("init: rebooting");
                 let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
                 ipc::Message::new(1).bytes(b"reboot failed")
+            }
+            svc::POWEROFF => {
+                dprintln!("init: turning this node off");
+                power_off();
+                ipc::Message::new(1).bytes(b"this machine cannot be turned off from here (no ACPI S5)")
             }
             other => {
                 dprintln!("init: unknown request {other}");
@@ -941,7 +1080,10 @@ fn spawn(elf_bytes: &[u8], name: &str, args: &str, fb: &FramebufferInfo, grants:
     // most slots a process may have. procd gets as many to pass on to linuxd instances (a
     // child never gets more than its creator). Every other service: the default.
     let cap_slots = if name == "linuxd" || name == "procd" { prism_abi::CAP_SLOTS_MAX } else { 0 };
-    let process = thread::process_create_with_slots(ProcFlags::empty(), cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
+    // init's services are the system's: they may read the kernel's diagnostics and log.
+    // procd and the node-wide linuxd create processes (programs; Linux programs' forks).
+    let flags = if name == "linuxd" || name == "procd" { ProcFlags::DIAGNOSTICS | ProcFlags::SPAWN } else { ProcFlags::DIAGNOSTICS };
+    let process = thread::process_create_with_slots(flags, cap_slots).map_err(|e| alloc::format!("process: {e:?}"))?;
     let _ = thread::process_set_name(process, name);
     for page in 0..pages {
         let (r, w, x) = elf.page_perms(page);

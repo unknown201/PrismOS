@@ -140,6 +140,25 @@ pub fn kernel_cr3() -> PhysAddr {
 pub fn init_bsp() {
     KERNEL_CR3.store(Cr3::read().0.start_address().as_u64(), Ordering::Relaxed);
     BSP_CR0.store(Cr0::read_raw(), Ordering::Relaxed);
+    // SMEP (the kernel never runs user pages) and UMIP (user mode cannot read the GDT,
+    // IDT, LDT or task register: kernel addresses) where the CPU has them; every AP loads
+    // the same CR4. SMAP waits for every kernel access to user memory to go through the
+    // physical window (syscall buffers are still read in place under the space lock).
+    // SAFETY: CPUID leaf 7 exists on every x86-64 CPU this kernel boots on (it is 0s
+    // where unsupported).
+    let leaf7 = unsafe { core::arch::x86_64::__cpuid_count(7, 0) };
+    let mut cr4 = Cr4::read_raw();
+    let (smep, umip) = (leaf7.ebx & 1 << 7 != 0, leaf7.ecx & 1 << 2 != 0);
+    if smep {
+        cr4 |= 1 << 20;
+    }
+    if umip {
+        cr4 |= 1 << 11;
+    }
+    // SAFETY: only adds protections the CPU reports; the kernel neither executes user pages
+    // nor runs SGDT/SIDT/SLDT/SMSW/STR in user mode.
+    unsafe { Cr4::write_raw(cr4) };
+    crate::kprintln!("cpu: SMEP {}, UMIP {}", if smep { "on" } else { "not offered" }, if umip { "on" } else { "not offered" });
     BSP_CR4.store(Cr4::read_raw(), Ordering::Relaxed);
     let (cr4, before) = limit_xsave();
     crate::kprintln!("cpu: CR4 {cr4:#x} (OSXSAVE {}), XCR0 {before:#x} -> {:#x}", cr4 >> 18 & 1, if cr4 & 1 << 18 != 0 { 3 } else { 0 });
@@ -220,7 +239,7 @@ pub fn start_aps(rsdp: Option<PhysAddr>) -> u32 {
     let mut online = 1;
     for (i, &apic_id) in others.iter().enumerate() {
         let cpu = i + 1;
-        let stack = crate::obj::KernelStack::new().expect("AP boot stack");
+        let stack = crate::obj::KernelStack::new(None).expect("AP boot stack");
         let top = stack.top().as_u64() & !0xF;
         core::mem::forget(stack); // the AP's boot stack, for good
         put64(&raw const ap_tramp_stack, top - 8);

@@ -229,6 +229,10 @@ NOISE = re.compile(
     r'|non monotonically increasing dts')
 
 
+# Lines echoed after an echoed "Traceback" line.
+TRACEBACK_LINES = 30
+
+
 def signature(line):
     return re.sub(r'0x[0-9a-f]+|\d+', 'N', line)[:120]
 
@@ -297,6 +301,7 @@ class Pump(threading.Thread):
         super().__init__(name=f'pump:{name}', daemon=True)
         self.child_name, self.pipe = name, pipe
         self.suppressed, self.summary_at = 0, time.monotonic()
+        self.traceback_lines = 0
 
     def run(self):
         os.makedirs(LOG_DIR, exist_ok=True)
@@ -310,7 +315,15 @@ class Pump(threading.Thread):
                 target.write(raw)
             # ffmpeg's progress uses carriage returns: the last segment is the message.
             line = raw.decode(errors='replace').rstrip().rsplit('\r', 1)[-1].strip()
-            if not (IMPORTANT.search(line) and not NOISE.search(line) and self.echo(line)):
+            if self.traceback_lines > 0 and line:
+                # The lines of a traceback that was echoed: the console is kept on the
+                # host, the log file is rotated away by whatever follows the failure.
+                self.traceback_lines -= 1
+                log(f'{self.child_name}: | {line[:300]}')
+            elif IMPORTANT.search(line) and not NOISE.search(line) and self.echo(line):
+                if line.startswith('Traceback (most recent call last)'):
+                    self.traceback_lines = TRACEBACK_LINES
+            else:
                 self.suppressed += 1
             now = time.monotonic()
             if now - self.summary_at >= SUMMARY_EVERY:
@@ -536,6 +549,49 @@ def prepare_gpu_decode():
     log("detect streams are decoded on the node's GPU")
 
 
+# The launcher's exit status when it ends the workload because Frigate keeps no recording
+# (EX_TEMPFAIL): procd starts the workload again.
+STALLED_STATUS = 75
+
+
+def end_leftovers(keep):
+    """Ends (SIGKILL) every process of this workload but this launcher and the processes
+    `keep` (pids) with their descendants. Returns how many."""
+    parents = {}
+    for name in os.listdir('/proc'):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f'/proc/{name}/stat', encoding='utf-8', errors='replace') as stat:
+                parents[int(name)] = int(stat.read().rsplit(')', 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            pass
+    kept = set(keep)
+
+    def spared(pid):
+        # This launcher itself; not its other descendants: what an ended Frigate leaves
+        # may have become this process's children.
+        if pid == os.getpid():
+            return True
+        seen = set()
+        while pid in parents and pid not in seen:
+            if pid in kept:
+                return True
+            seen.add(pid)
+            pid = parents[pid]
+        return pid in kept
+
+    ended = 0
+    for pid in parents:
+        if not spared(pid):
+            try:
+                os.kill(pid, signal.SIGKILL)
+                ended += 1
+            except OSError:
+                pass
+    return ended
+
+
 class SpoolWatch:
     """Notices that Frigate has stopped keeping the native recorder's segments. Frigate
     takes each segment out of the spool within seconds; when it does not, the recorder
@@ -575,7 +631,7 @@ class SpoolWatch:
         if now - self.behind_since < self.STALL_SECONDS:
             return False
         log(f'recorder: Frigate has kept no segment of {len(waiting)} camera(s) for {now - self.behind_since:.0f}s '
-            f'({sum(waiting.values())} waiting in {self.spool}); restarting Frigate')
+            f'({sum(waiting.values())} waiting in {self.spool})')
         return True
 
 
@@ -628,18 +684,33 @@ def main():
 
     status = 0
     watch = SpoolWatch()
+    restarts = []
     while True:
         time.sleep(1)
         frigate = children[2]
         code = frigate.poll()
         if code is None and not stopping['flag'] and watch.stalled():
-            # Frigate runs but keeps no recording. Started again in place: the recorder
-            # goes on writing meanwhile, so at most the spool's minute or so is lost.
+            # Frigate runs but keeps no recording: started again, with everything it left.
+            # Its children outlive it (they held its sockets and frame memory, and a new
+            # Frigate beside them kept nothing either: VM 136, 2026-11-22, sixteen restarts,
+            # each leaving some 35 processes, until the workload's memory budget was used
+            # up), so every process that is not this launcher, go2rtc or nginx is ended
+            # first. If that does not help either, the workload ends and the machine starts
+            # it afresh (it keeps one instance running).
+            restarts.append(time.monotonic())
+            restarts[:] = [t for t in restarts if time.monotonic() - t < 3600]
+            if len(restarts) > 3:
+                log('recorder: three restarts of Frigate in an hour did not help; ending the workload for the machine to start it afresh')
+                status = STALLED_STATUS
+                frigate.stop(signal.SIGKILL)
+                break
             frigate.stop(signal.SIGTERM)
             deadline = time.monotonic() + 30
             while frigate.poll() is None and time.monotonic() < deadline:
                 time.sleep(0.5)
             frigate.stop(signal.SIGKILL)
+            ended = end_leftovers([child.process.pid for child in children[:2] if child.process is not None])
+            log(f'recorder: restarting Frigate ({ended} process(es) it left were ended)')
             time.sleep(2)
             frigate.start()
             watch = SpoolWatch()

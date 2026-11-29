@@ -78,6 +78,9 @@ static DECODED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 struct Decoder {
     /// 0: made up (FAKE_PICTURES).
     session: u64,
+    /// The stream's parser: the camera's bytes are parsed here, and gpud gets the records
+    /// it makes (audit F8; gpud parses nothing).
+    stream: prism_h264::client::Stream,
     frame: CapSlot,
     va: u64,
     pages: u64,
@@ -108,7 +111,7 @@ impl Decoder {
             Err(_) if FAKE_PICTURES.load(Ordering::Relaxed) => 0,
             Err(e) => return Err(e),
         };
-        Ok(Decoder { session, frame: 0, va: 0, pages: 0, picture_at: 0, spec, due: 0, count: 0, refused: 0, left: 0 })
+        Ok(Decoder { session, stream: prism_h264::client::Stream::new(), frame: 0, va: 0, pages: 0, picture_at: 0, spec, due: 0, count: 0, refused: 0, left: 0 })
     }
 
     fn picture_len(&self) -> usize {
@@ -122,9 +125,25 @@ impl Decoder {
             return Err(format!("a picture of {} bytes", unit.len()));
         }
         let picture_len = self.picture_len();
-        if self.pages == 0 || unit.len() > self.picture_at {
-            // Room for units twice this one's size (key pictures are the large ones).
-            let picture_at = (unit.len() * 2).clamp(512 << 10, prism_abi::linux::gpu_detect::DECODE_MAX_UNIT).div_ceil(4096) * 4096;
+        // The unit made the record gpud decodes. None: no picture in it, or before the
+        // stream's first key picture; nothing is sent.
+        let record = if self.session == 0 {
+            None
+        } else {
+            match self.stream.unit(unit) {
+                Ok(Some(record)) => Some(record),
+                Ok(None) => return Ok(()),
+                Err(e) => {
+                    self.stream.failed();
+                    self.refused += 1;
+                    return Err(e);
+                }
+            }
+        };
+        let len = record.as_ref().map_or(unit.len(), |r| r.len());
+        if self.pages == 0 || len > self.picture_at {
+            // Room for records twice this one's size (key pictures are the large ones).
+            let picture_at = (len * 2).clamp(512 << 10, prism_abi::linux::gpu_detect::DECODE_MAX_UNIT * 2).div_ceil(4096) * 4096;
             let pages = ((picture_at + picture_len) as u64).div_ceil(4096);
             let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
             self.release();
@@ -135,24 +154,28 @@ impl Decoder {
         // SAFETY: `pages` pages are mapped read-write at `va` until `release`; the unit and
         // the picture after it fit (sized just above).
         let bytes = unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, self.pages as usize * 4096) };
-        bytes[..unit.len()].copy_from_slice(unit);
         self.count += 1;
-        let written = if self.session == 0 {
-            bytes[self.picture_at..self.picture_at + picture_len].fill(self.count as u8);
-            wanted
-        } else {
+        let written = if let Some(record) = record {
+            record.write(&mut bytes[..self.picture_at]).ok_or("a record larger than its frame")?;
             let r = detect_call(
                 ipc::Message::new(prism_abi::detect::DECODE)
                     .word(self.session)
-                    .word(unit.len() as u64)
+                    .word(len as u64)
                     .word(self.picture_at as u64)
                     .word(self.spec.width as u64)
                     .word(self.spec.height as u64)
                     .word(wanted as u64)
                     .cap(self.frame),
             )
-            .inspect_err(|_| self.refused += 1)?;
+            .inspect_err(|_| {
+                // What follows cannot refer to this picture: wait for the next key picture.
+                self.stream.failed();
+                self.refused += 1;
+            })?;
             r.word(0) != 0 && wanted && (r.word(4), r.word(5)) == (self.spec.width as u64, self.spec.height as u64)
+        } else {
+            bytes[self.picture_at..self.picture_at + picture_len].fill(self.count as u8);
+            wanted
         };
         if written {
             detect_call(
@@ -260,6 +283,17 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
     let spool = share_tree()?;
     let tree = spool.tree;
     let part = format!("{}/{name}.part", spool.dir);
+    // The frame first: when there is no memory for it nothing has been opened yet. (It was
+    // made after the open, and a failure there left the handle open and an empty `.part`
+    // behind: VM 136, 2026-11-22, with the workload's memory budget used up, 16,384 of
+    // them, until sharefsd had no handle left and Frigate choked on the folder.)
+    const CHUNK: usize = 1 << 20;
+    let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
+    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
+    let release = || {
+        let _ = mem::unmap_from(0, va, pages);
+        let _ = cap::delete(frame);
+    };
     let open = || share_call(ipc::Message::new(share::OPEN).word(tree as u64).word(share::OPEN_WRITE | share::OPEN_CREATE | share::OPEN_TRUNC).bytes(part.as_bytes()));
     let r = match open() {
         Ok(r) => r,
@@ -267,14 +301,20 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
         // (VM 136, 2026-11-16: every segment failed with ENOENT until a restart). Made again.
         Err(e) if e.ends_with("errno 2") => {
             let _ = share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(spool.dir.as_bytes()));
-            open()?
+            match open() {
+                Ok(r) => r,
+                Err(e) => {
+                    release();
+                    return Err(e);
+                }
+            }
         }
-        Err(e) => return Err(e),
+        Err(e) => {
+            release();
+            return Err(e);
+        }
     };
     let handle = r.word(0);
-    const CHUNK: usize = 1 << 20;
-    let pages = (bytes.len().min(CHUNK) as u64).div_ceil(4096).max(1);
-    let (frame, va) = mem::alloc_mapped(pages).map_err(|e| format!("frame: {e:?}"))?;
     let mut at = 0;
     let written = (|| {
         while at < bytes.len() {
@@ -289,14 +329,17 @@ fn share_put(name: &str, bytes: &[u8]) -> Result<(), String> {
         }
         Ok(())
     })();
-    let _ = mem::unmap_from(0, va, pages);
-    let _ = cap::delete(frame);
+    release();
     let closed = share_call(ipc::Message::new(share::CLOSE).word(handle));
-    written?;
-    closed?;
-    let both = format!("{part}\0{}/{name}.mp4", spool.dir);
-    share_call(ipc::Message::new(share::RENAME).word(tree as u64).bytes(both.as_bytes()))?;
-    Ok(())
+    let done = written.and(closed.map(|_| ())).and_then(|()| {
+        let both = format!("{part}\0{}/{name}.mp4", spool.dir);
+        share_call(ipc::Message::new(share::RENAME).word(tree as u64).bytes(both.as_bytes())).map(|_| ())
+    });
+    if done.is_err() {
+        // Half a segment is nothing: not left in the folder Frigate lists.
+        let _ = share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(part.as_bytes()));
+    }
+    done
 }
 
 /// The share spool's segments over `keep` per camera, oldest first, deleted (nobody took

@@ -131,7 +131,9 @@ fn service_grants(services: &[String], console: CapSlot, net: CapSlot, pool: Cap
         let (src, dst) = match s.as_str() {
             // netd's badge says which network; gpud does not ask who.
             "net" if net != 0 => (net, slots::ARG1),
-            "gpu" => (GPUD, slots::ARG7),
+            // The device itself (machine service, `use service:gpu`), badged with the
+            // program's principal, without DERIVE: the buffers it binds are its own.
+            "gpu" => (badged(GPUD, prism_abi::gpu::buffer::raw(auth::program_badge(badge)), false, made), slots::ARG7),
             // GPU buffers only, for the program's principal: a permit gpud serves BIND on
             // alone, with the owner from its badge (never procd's raw GPUD).
             "gpu-buffer" if !services.iter().any(|s| s == "linux") => (badged(GPUD, prism_abi::gpu::buffer::permit(auth::program_badge(badge)), false, made), slots::ARG7),
@@ -586,9 +588,14 @@ fn missing_layer(binary: &str, services: &[String]) -> Option<String> {
         return None;
     }
     let running = running_services()?;
+    // The Linux layer in instances is the linuxd program, not a running service: each
+    // program gets its own; only the fallback needs the node-wide one running.
+    let present = |l: &&(&str, &str, &str, &str)| {
+        running.iter().any(|r| r == l.1) || (l.1 == "linuxd" && !LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) && file_bytes("linuxd").is_some())
+    };
     wanted
         .into_iter()
-        .find(|l| !running.iter().any(|r| r == l.1))
+        .find(|l| !present(l))
         .map(|l| alloc::format!("{binary} needs {}, which is not installed on this node: pkg install {}", l.2, l.3))
 }
 
@@ -640,7 +647,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
     };
     let net = match vif {
         Some((_, c)) => c,
-        None if is_linux || services.iter().any(|s| s == "net") => outbound_cap(badge),
+        // (A Linux program without `net` had it implied; with linux-declared, only `net`.)
+        None if (is_linux && !linux_declared()) || services.iter().any(|s| s == "net") => outbound_cap(badge),
         None => 0,
     };
     // A dual-homed workload receives a separate, principal-bound internal endpoint.
@@ -721,6 +729,9 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             priority,
             pool,
             cap_slots: 0,
+            // The system's and the console's own programs (`top`, `gpu`, commands).
+            diagnostics: auth::is_machine(badge),
+            spawn: auth::is_machine(badge),
         },
     ).map(LinuxSpawn::Native)
     };
@@ -957,16 +968,24 @@ enum LinuxSpawn {
 /// A linuxd instance for one Linux program (ADR-018): a native process of the program's
 /// principal, on its pool, with store, fabric (and share) capabilities minted for it
 /// without DERIVE and the program's network endpoint. Returns (process, our endpoint).
-fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, pool: CapSlot, node: &str, priority: u64) -> Result<(CapSlot, CapSlot), String> {
+fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, pool: CapSlot, node: &str, priority: u64, store: StoreAccess) -> Result<(CapSlot, CapSlot), String> {
     let (elf, _) = file_bytes("linuxd").ok_or("linuxd: not installed and not in the ramdisk")?;
     let ep = ipc::endpoint_create().map_err(|e| alloc::format!("instance endpoint: {e:?}"))?;
     let mut made = Vec::new();
     let mut grants = alloc::vec![
         loader::Grant(pool, slots::MEMORY_POOL, Rights::ALL),
         loader::Grant(ep, slots::ARG0, Rights::RECV | Rights::SEND | Rights::GRANT),
-        loader::Grant(badged(STORE, badge, false, &mut made), slots::ARG2, Rights::SEND | Rights::GRANT),
-        loader::Grant(badged(FABRIC, badge, false, &mut made), slots::ARG3, Rights::SEND | Rights::GRANT),
     ];
+    // The store and the fabric only for a program that declares store use (N12,
+    // `linux_store_access`): otherwise its instance holds neither.
+    match store {
+        StoreAccess::Full => {
+            grants.push(loader::Grant(badged(STORE, badge, false, &mut made), slots::ARG2, Rights::SEND | Rights::GRANT));
+            grants.push(loader::Grant(badged(FABRIC, badge, false, &mut made), slots::ARG3, Rights::SEND | Rights::GRANT));
+        }
+        StoreAccess::RootfsOnly => grants.push(loader::Grant(badged(STORE, auth::badge(auth::P_READER, 0), false, &mut made), slots::ARG2, Rights::SEND | Rights::GRANT)),
+        StoreAccess::None => {}
+    }
     if net != 0 {
         grants.push(loader::Grant(net, slots::ARG1, Rights::SEND | Rights::GRANT));
     }
@@ -984,6 +1003,10 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         // A frame capability per populated chunk of its program's memory (Frigate's
         // passed 65 536).
         cap_slots: prism_abi::CAP_SLOTS_MAX,
+        // An instance is only as trusted as its program.
+        diagnostics: auth::is_machine(badge),
+        // It makes its program's process and their forks.
+        spawn: true,
     });
     for c in made {
         let _ = cap::delete(c);
@@ -1005,17 +1028,80 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
 /// keep the process (or instance) capability, so exit tracking, `ps` and `kill` work as for
 /// native programs. The program acts in the store as `badge` (its owner).
 #[allow(clippy::too_many_arguments)]
+/// To the node-wide linuxd: the store, fabric and (with a share mount) sharefsd
+/// capabilities of `badge`'s programs, badged as that owner and without DERIVE
+/// (`linux::OWNER`). linuxd keeps the first it got for an owner.
+fn send_owner(badge: u64, services: &[String], pool: CapSlot, access: StoreAccess) -> Result<(), String> {
+    let mut made = Vec::new();
+    // The program's budget (`pool_for`): the node-wide linuxd charges its memory there, so
+    // a program filling it fails alone and the node's memory stays for everyone else's
+    // (the console's `stop` among them).
+    let budget = cap::copy(0, pool, 0, Rights::ALL).unwrap_or(0);
+    if budget != 0 {
+        made.push(budget);
+    }
+    let as_owner = auth::program_badge(badge);
+    let (store, fabric) = match access {
+        StoreAccess::Full => (badged(STORE, as_owner, false, &mut made), badged(FABRIC, as_owner, false, &mut made)),
+        StoreAccess::RootfsOnly => (badged(STORE, auth::badge(auth::P_READER, 0), false, &mut made), CapSlot::MAX),
+        StoreAccess::None => (CapSlot::MAX, CapSlot::MAX),
+    };
+    let share = services.iter().any(|s| s.starts_with("mount=") && s.contains("share://")).then(|| badged(SHAREFS, as_owner, false, &mut made));
+    let r = if store == 0 || fabric == 0 || budget == 0 || share == Some(0) {
+        Err(String::from("no capabilities for the program's owner"))
+    } else {
+        let flag = match access {
+            StoreAccess::Full => 0,
+            StoreAccess::RootfsOnly => prism_abi::linux::OWNER_ROOTFS_ONLY,
+            StoreAccess::None => prism_abi::linux::OWNER_NO_STORE,
+        };
+        let mut m = ipc::Message::new(prism_abi::linux::OWNER).word(badge).word(flag);
+        match access {
+            StoreAccess::Full => m = m.cap(store).cap(fabric),
+            StoreAccess::RootfsOnly => m = m.cap(store),
+            StoreAccess::None => {}
+        }
+        m = m.cap(budget);
+        if let Some(s) = share {
+            m = m.cap(s);
+        }
+        match m.call(LINUXD) {
+            Ok(r) if r.label() == 0 => Ok(()),
+            Ok(r) => {
+                let mut b = [0u8; 120];
+                let n = r.bytes_at(0, &mut b);
+                Err(alloc::format!("linuxd: {}", String::from_utf8_lossy(&b[..n])))
+            }
+            Err(e) => Err(alloc::format!("linuxd: {e:?}")),
+        }
+    };
+    for c in made {
+        let _ = cap::delete(c);
+    }
+    r
+}
+
 fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64, services: &[String], net: CapSlot, badge: u64, eps: &[CapSlot], pool: CapSlot, node: &str) -> Result<LinuxSpawn, String> {
     let pin = services.iter().find_map(|s| s.strip_prefix("rootfs-digest="));
     let rootfs = services.iter().find_map(|s| s.strip_prefix("rootfs=")).map(|name| file_frame(name, pin, badge)).transpose()?;
     let shared = linux_shared(services);
+    let store = linux_store_access(services, rootfs.as_ref().is_some_and(|d| d.node.is_some()));
+    if linux_declared() {
+        // What it gets, said once per start (N12): a refusal later is then explained here.
+        let what = match store { StoreAccess::Full => "the store", StoreAccess::RootfsOnly => "its root file system only", StoreAccess::None => "no store" };
+        if net == 0 {
+            dprintln!("procd: {binary}: no network declared (no `net`, no [[network]]): it gets no outbound network; {what}");
+        } else {
+            dprintln!("procd: {binary}: network declared; {what}");
+        }
+    }
     let (process, linuxd) = if shared {
-        let process = thread::process_create(prism_abi::ProcFlags::FOREIGN_ABI).map_err(|e| alloc::format!("process: {e:?}"))?;
+        let process = thread::process_create_charged(prism_abi::ProcFlags::FOREIGN_ABI, 0, pool).map_err(|e| alloc::format!("process: {e:?}"))?;
         let _ = thread::process_set_name(process, binary);
         thread::process_set_supervisor(process, LINUXD).map_err(|e| alloc::format!("supervisor: {e:?}"))?;
         (process, LINUXD)
     } else {
-        spawn_instance(binary, services, net, badge, pool, node, priority)?
+        spawn_instance(binary, services, net, badge, pool, node, priority, store)?
     };
     // Undo a start that failed: the instance takes its program with it.
     let fail = |e: String| -> String {
@@ -1026,12 +1112,22 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
         }
         e
     };
+    // The node-wide linuxd acts as the program's owner only through capabilities procd
+    // gives it (it holds none it could mint another owner's from).
+    if shared {
+        send_owner(badge, services, pool, store).map_err(|e| fail(e))?;
+    }
     // Several networks (VLAN proposal V4): linuxd has the table before the program runs.
     if eps.len() > 1 {
         networks::send_to_linuxd(linuxd, if shared { process } else { 0 }, services, eps).map_err(|e| fail(e))?;
     }
     let elf_frame = frame_with(elf).map_err(|e| fail(e))?;
-    let trace = services.iter().any(|s| s == "trace");
+    // Tracing writes every system call (paths, arguments, sometimes secrets) to the node's
+    // console: the console's and the system's programs only, never a manifest's own say.
+    let trace = services.iter().any(|s| s == "trace") && auth::is_machine(badge);
+    if services.iter().any(|s| s == "trace") && !trace {
+        dprintln!("procd: {binary}: `trace = true` is the console's (an admin runs it there): not traced");
+    }
     let gpu_buffer = services.iter().any(|s| s == "gpu-buffer");
     let gpu_detect = services.iter().any(|s| s == "gpu-detect");
     // argv: the program name, then the manifest/command-line words.
@@ -1074,6 +1170,7 @@ fn spawn_linux(binary: &str, elf: &[u8], args: &str, con: CapSlot, priority: u64
             | (if gpu_detect { prism_abi::linux::EXEC_GPU_DETECT } else { 0 })
             | (if shared { 0 } else { prism_abi::linux::EXEC_CREATE })
             | (if rootfs.as_ref().is_some_and(|d| d.node.is_some()) { prism_abi::linux::EXEC_ROOTFS_STORE } else { 0 })
+            | (if net == 0 && linux_declared() { prism_abi::linux::EXEC_NO_NET } else { 0 })
             | ((rootfs.as_ref().map(|d| d.node.unwrap_or((d.offset / 512) as u64)).unwrap_or(0)) << prism_abi::linux::EXEC_ROOTFS_SHIFT))
         .word(badge)
         .bytes(blob.as_bytes());
@@ -1580,19 +1677,57 @@ fn field<'a>(fields: &mut impl Iterator<Item = &'a [u8]>) -> &'a str {
     fields.next().and_then(|b| core::str::from_utf8(b).ok()).unwrap_or("")
 }
 
-/// Every Linux program in a linuxd instance of its own (procd started with
-/// `linux-instance`). Off by default until S4.4 and until the principals' memory limits fit
-/// their programs (Frigate's on VM 135): Linux programs then run under the node-wide linuxd
-/// unless their manifest asks for an instance.
-static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Every Linux program in a linuxd instance of its own (ADR-018, S4.4; design note
+/// 2026-11-21-linuxd-instances-default): the default. An instance holds only capabilities
+/// minted for its one principal, and draws on that principal's budget (`pool_for`).
+static LINUX_INSTANCE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
 /// No Linux program in an instance, whatever its manifest says (procd started with
 /// `linux-instance=0`: the host's `opt/prism/linux-instance` is `0`): the fallback to the
 /// node-wide linuxd without editing a manifest.
 static LINUX_INSTANCE_OFF: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
-/// Whether a Linux program with these services runs under the node-wide linuxd.
+/// Whether a Linux program with these services runs under the node-wide linuxd: only when
+/// the host asks for the fallback (`linux-instance=0`). A manifest cannot ask for it (its
+/// `linux-shared` is not honoured: a program does not choose a weaker boundary).
+/// N12 (`linux-declared=1`, the host's opt/prism/linux-declared): a Linux program gets the
+/// outbound network and the store only when its manifest declares them. Off: as before,
+/// every Linux program has both.
+static LINUX_DECLARED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+fn linux_declared() -> bool {
+    LINUX_DECLARED.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// What of the store a Linux component may reach (N12).
+#[derive(Clone, Copy, PartialEq)]
+enum StoreAccess {
+    /// Its principal's store, and the fabric for other nodes' (without `linux-declared`,
+    /// or when the manifest declares store use).
+    Full,
+    /// Its root file system only (it is in the store, nothing else is declared): a store
+    /// capability badged `auth::P_READER`, casd's Guest (system files and `public`).
+    RootfsOnly,
+    None,
+}
+
+/// Always Full without `linux-declared`; with it, Full when the manifest declares store
+/// use (a mount of the store, not `memory:` or a share; `store` in its services), else
+/// RootfsOnly for a root file system in the store, else None.
+fn linux_store_access(services: &[String], rootfs_in_store: bool) -> StoreAccess {
+    let declared = services.iter().any(|s| s == "store")
+        || services.iter().filter_map(|s| s.strip_prefix("mount=")).any(|m| {
+            let source = m.split_whitespace().next().unwrap_or("").split_once('=').map_or("", |(_, src)| src);
+            !(source.starts_with("memory:") || source.starts_with("share:") || source.is_empty())
+        });
+    match (!linux_declared() || declared, rootfs_in_store) {
+        (true, _) => StoreAccess::Full,
+        (false, true) => StoreAccess::RootfsOnly,
+        (false, false) => StoreAccess::None,
+    }
+}
+
 fn linux_shared(services: &[String]) -> bool {
-    if services.iter().any(|s| s == "linux-shared") || LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
+    if LINUX_INSTANCE_OFF.load(core::sync::atomic::Ordering::Relaxed) {
         return true;
     }
     !(LINUX_INSTANCE.load(core::sync::atomic::Ordering::Relaxed) || services.iter().any(|s| s == "linux-instance"))
@@ -1609,9 +1744,13 @@ fn main(_arg: u64) {
         LINUX_INSTANCE.store(true, core::sync::atomic::Ordering::Relaxed);
         dprintln!("procd: each Linux program runs in a linuxd instance of its own (linux-instance)");
     }
-    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=0")) {
-        shares::LEGACY.store(false, core::sync::atomic::Ordering::Relaxed);
-        dprintln!("procd: legacy share:// mounts refused (shares-legacy=0): programs use declared shares");
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "linux-declared=1")) {
+        LINUX_DECLARED.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: a Linux program gets the outbound network and the store only when its manifest declares them (linux-declared=1)");
+    }
+    if core::str::from_utf8(&info.args[..info.args_len as usize]).is_ok_and(|a| a.split_whitespace().any(|w| w == "shares-legacy=1")) {
+        shares::LEGACY.store(true, core::sync::atomic::Ordering::Relaxed);
+        dprintln!("procd: legacy share:// mounts allowed (shares-legacy=1, the host's opt/prism/shares-legacy)");
     }
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
@@ -1672,9 +1811,14 @@ fn serve(ep: CapSlot) -> ! {
                 let mut f = scratch[..n].split(|&b| b == 0);
                 let (program, args, console_ref, hint, as_badge) = (field(&mut f), field(&mut f), field(&mut f), field(&mut f), field(&mut f));
                 let (program, args, console_ref, hint) = (program.to_string(), args.to_string(), console_ref.to_string(), hint.to_string());
-                // A login service (the shell, webd) runs programs as whoever logged in.
+                // A login service runs programs as whoever logged in: the shell (its own
+                // badge, auth::SHELL) and webd (the machine's, 0). Never as the system, and
+                // never for a program that was itself started at the console (it has the
+                // console's ordinary badge): that one runs as its caller.
+                let login_service = caller == auth::SHELL || caller == 0;
                 let badge = match as_badge.parse::<u64>() {
-                    Ok(b) if auth::is_machine(caller) => b,
+                    Ok(b) if login_service && b != 0 => b,
+                    _ if caller == auth::SHELL => auth::badge(auth::P_CONSOLE, 0),
                     _ => caller,
                 };
                 let console = msg.caps().first().copied();
@@ -2059,7 +2203,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
         // node runs Linux programs on the node-wide linuxd).
         let instance = if is_linux && !linux_shared(&tr.services) {
             let badge = badge_of(&tr.services);
-            let made = under_process_limit(badge).and_then(|_| pool_for(badge, declared_memory(&tr.services))).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority));
+            let made = under_process_limit(badge).and_then(|_| pool_for(badge, declared_memory(&tr.services))).and_then(|pool| spawn_instance(&tr.label, &tr.services, net, badge, pool, &node, tr.priority, linux_store_access(&tr.services, tr.services.iter().any(|s| s.starts_with("rootfs=")))));
             match made {
                 Ok(v) => Some(v),
                 Err(e) => {
@@ -2081,12 +2225,20 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                     return Err(String::from("the Linux layer is not installed on this node: pkg install linux"));
                 }
                 let linuxd = instance.map(|(_, ep)| ep).unwrap_or(LINUXD);
+                if instance.is_none() {
+                    let badge = badge_of(&tr.services);
+                    let pool = pool_for(badge, declared_memory(&tr.services))?;
+                    // (Arriving, its root file system may be the store's: a `rootfs=` counts.)
+                    send_owner(badge, &tr.services, pool, linux_store_access(&tr.services, tr.services.iter().any(|s| s.starts_with("rootfs="))))?;
+                }
                 // linuxd builds the program (and its descendants) and starts it.
-                let flags = if net != 0 { prism_abi::linux::EXEC_NET } else { 0 };
+                let flags = if net != 0 { prism_abi::linux::EXEC_NET } else if linux_declared() { prism_abi::linux::EXEC_NO_NET } else { 0 };
                 // Only what linuxd needs of each (the kernel copies every right sent).
                 let frame = cap::copy(0, tr.blob_cap, 0, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("blob cap: {e:?}"))?;
                 let mut sent = Vec::new();
-                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).cap(frame).cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent)?);
+                // The owner is procd's to say (the services it started the program with),
+                // not the blob's: linuxd refuses one naming another principal.
+                let mut m = ipc::Message::new(prism_abi::linux::IMPORT).word((tr.total - tr.net_len) as u64).word(flags).word(badge_of(&tr.services)).cap(frame).cap(reduced(con, Rights::SEND | Rights::GRANT, &mut sent)?);
                 if net != 0 {
                     m = m.cap(reduced(net, Rights::SEND | Rights::GRANT, &mut sent)?);
                 }

@@ -1,0 +1,15 @@
+# Test (tools/test_linux_loader.py --python): `hello --exhaust` as a workload with a 2 MiB
+# budget creates notifications until its budget refuses one: it fails alone, the node and
+# other programs carry on.
+[program]
+name = "exhaust-thief"
+singleton = true
+autostart = false
+machine = false
+memory = "2M"
+
+[[component]]
+name = "exhaust-thief"
+binary = "hello"
+args = "--exhaust"
+movable = false

@@ -3,7 +3,7 @@ import subprocess,socket,time,shutil,re,http.client,os,json,hashlib
 from pathlib import Path
 ROOT=Path(__file__).resolve().parents[1];OUT=ROOT/'out'
 Q=Path(os.environ.get('QEMU',r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
-SERIAL=14655;HTTP=18580
+PORTS=int(os.environ.get("PRISM_TEST_PORTS","0"));SERIAL=14655+PORTS;HTTP=18580+PORTS
 
 def main():
  disk=OUT/'iso-install-test.img'
