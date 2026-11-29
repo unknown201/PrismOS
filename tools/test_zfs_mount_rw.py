@@ -50,6 +50,12 @@ def main(clean):
         shutil.copyfile(VM / f'base{n}.img', disk)
     subprocess.run(['cargo', 'build', '-q', '-p', 'prism-zfs', '--examples'], cwd=ROOT, check=True)
     guid = re.search(r'guid (\d+)', reader(disks, 'datasets').stdout)[1]
+    # A file in the pool's other dataset (put there by our writer on the host; the base
+    # pool's is empty), to be read beside the dataset that is written.
+    beside = os.urandom(300000)
+    (OUT / 'zfs-mount-rw-beside.bin').write_bytes(beside)
+    put = subprocess.run([POOL.replace('pool.exe', 'rw.exe'), ','.join(str(d) for d in disks), 'mkdir', 'backup', '', 'docs', 'then', 'put', 'backup', 'docs', 'beside.bin', str(OUT / 'zfs-mount-rw-beside.bin')], capture_output=True, text=True)
+    assert put.returncode == 0, put.stdout + put.stderr
     varsfile = OUT / 'ovmf-vars-zfsmountrw.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
     args = [str(QEMU), '-machine', 'q35', '-m', '2048', '-smp', '2', *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
@@ -112,6 +118,9 @@ def main(clean):
             shell('share define zpool //zfs/tank:skydrive folder code folder many folder photos rw', rb'zpool: //')
             shell('policy allow use share:zpool to svc:zfs-write', rb'rule added')
             shell('policy allow write share:zpool to svc:zfs-write', rb'rule added|prism> ')
+            # The pool's other dataset, for reading only.
+            shell('share define zback //zfs/tank:backup folder docs', rb'zback: //')
+            shell('policy allow use share:zback to svc:zfs-write', rb'rule added')
             original = {p: checksum(p) for p in ['code/text.log', 'photos/2024/random.bin', 'many/file-with-a-long-enough-name-5.txt']}
             # Copies (a read and a write of the same pool), a folder, a rename, a cut, removals.
             run('cp /pool/code/text.log /pool/code/ours-copy.log')
@@ -147,7 +156,12 @@ def main(clean):
             assert 'renamed.bin' in listing and 'small.bin' not in listing and 'ours-gone' not in listing and 'copy.bin' not in listing, listing
             gone = run('ls /pool/many/file-with-a-long-enough-name-7.txt', ok=False)
             assert 'No such file' in gone, gone
-            print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right and says what is free', flush=True)
+            # The other dataset, after all that was written beside it: read right, not written.
+            got = re.search(r'\b([0-9a-f]{64})\b', run('sha256sum /back/beside.bin'))
+            assert got and got[1] == hashlib.sha256(beside).hexdigest(), 'the dataset beside the written one reads wrong'
+            refused = run('cp /back/beside.bin /back/ours.bin', ok=False)
+            assert 'Read-only' in refused, refused
+            print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right, says what is free, and reads (only) the dataset beside it', flush=True)
             if clean:
                 # Turned off as its owner would: the pool is committed and handed back first.
                 text = shell('svc poweroff', rb'ZFS pool\(s\) handed back', 60)

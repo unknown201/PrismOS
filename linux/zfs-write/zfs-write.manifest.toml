@@ -12,9 +12,13 @@ name = "zfs-write"
 binary = "busybox"
 rootfs = "busybox-rootfs.tar"
 args = "ls -la /pool/code"
-mounts = ["/pool/code=share:zpool/code", "/pool/many=share:zpool/many", "/pool/photos=share:zpool/photos"]
+mounts = ["/pool/code=share:zpool/code", "/pool/many=share:zpool/many", "/pool/photos=share:zpool/photos", "/back=share:zback/docs"]
 movable = false
 
 [[component.share]]
 name = "zpool"
 mode = "rw"
+
+[[component.share]]
+name = "zback"
+mode = "ro"

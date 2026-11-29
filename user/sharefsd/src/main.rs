@@ -644,11 +644,12 @@ impl Service {
                     let at = match self.zfs.iter().position(|m| m.target == target) {
                         Some(at) => at,
                         None => {
-                            // One pool is held open by one mount: a second dataset of a
-                            // pool that is mounted writable waits for that to be built.
+                            // One pool is written through one mount. Its other datasets
+                            // can be mounted beside it for reading: nothing a writer does
+                            // to one dataset frees a block of another.
                             let pool = target.split(':').next().unwrap_or("");
-                            if scope.1 && self.zfs.iter().any(|m| m.target.split(':').next() == Some(pool)) || self.zfs.iter().any(|m| m.writable() && m.target.split(':').next() == Some(pool)) {
-                                dprintln!("sharefsd: zfs: {target}: another dataset of its pool is mounted; one writable mount per pool for now");
+                            if scope.1 && self.zfs.iter().any(|m| m.writable() && m.target.split(':').next() == Some(pool)) {
+                                dprintln!("sharefsd: zfs: {target}: another dataset of its pool is mounted writable; one writable dataset per pool for now");
                                 return Err(EBUSY);
                             }
                             self.zfs.push(zfs::Mount::open(&target, scope.1)?);
