@@ -39,6 +39,7 @@ members = [
     "user/sqlite-bench",
     "user/prism-posix",
     "user/posix-check",
+    "user/prism-crt",
     "user/casd",
     "user/webd",
     "user/authd",

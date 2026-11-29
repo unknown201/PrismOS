@@ -1,0 +1,16 @@
+[package]
+name = "prism-crt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "What a native C program links below its own objects: the entry point, the runtime and the libc's bottom half (user/prism-posix) as one static library, libprism_crt.a (docs/proposals/2026-11-29-native-node.md, M0)"
+
+[lib]
+path = "src/lib.rs"
+crate-type = ["staticlib"]
+test = false
+bench = false
+
+[dependencies]
+prism-rt = { workspace = true, features = ["tls"] }
+prism-posix.workspace = true

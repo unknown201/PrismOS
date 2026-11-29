@@ -17,6 +17,9 @@ pub struct Package {
     pub deps: &'static [&'static str],
     /// Native programs (ramdisk binaries, with their `user/manifests/<name>.manifest.toml`).
     pub programs: &'static [&'static str],
+    /// Native C programs (`user/<name>/*.c`): in the ramdisk when the build PC has clang
+    /// (xtask's `native_c`), so never required.
+    pub c_programs: &'static [&'static str],
     /// Manifests in `user/manifests` that are not a program of their own.
     pub manifests: &'static [&'static str],
     /// `linux/<name>` programs: binary, `<name>-rootfs.tar` and `<name>.manifest.toml`.
@@ -36,7 +39,7 @@ pub struct Package {
 }
 
 const fn pkg(name: &'static str, deps: &'static [&'static str]) -> Package {
-    Package { name, deps, programs: &[], manifests: &[], linux: &[], repo: &[], libs: &[], dirs: &[], runtime: &[] }
+    Package { name, deps, programs: &[], c_programs: &[], manifests: &[], linux: &[], repo: &[], libs: &[], dirs: &[], runtime: &[] }
 }
 
 /// What every node has: boot, set up or join a cluster, manage the machine. Besides these
@@ -90,6 +93,7 @@ pub const PACKAGES: &[Package] = &[
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
         programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "gpu-buffer-probe"],
+        c_programs: &["c-hello"],
         manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief", "posix-jit", "posix-serve"],
         linux: &[
             "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
@@ -144,7 +148,7 @@ fn all() -> impl Iterator<Item = &'static Package> {
 
 /// The package (or [`BASE`]) a native program belongs to.
 pub fn of_program(name: &str) -> Option<&'static Package> {
-    all().find(|p| p.programs.contains(&name))
+    all().find(|p| p.programs.contains(&name) || p.c_programs.contains(&name))
 }
 
 /// The package a `user/manifests/<name>.manifest.toml` belongs to.

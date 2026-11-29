@@ -145,7 +145,7 @@ Risks worth naming now:
 | | State |
 |---|---|
 | Proposal | this document |
-| M0 | blocked: the build PC has no C compiler for ELF. LLVM 23.1.6 is downloaded and verified in `out/llvm`, but running it needs the owner's permission (asked 2026-11-29) |
+| M0 | done and tested (the owner allowed the compiler on 2026-11-29): `tools/xtask/src/native_c.rs` compiles `user/<name>/*.c` with clang 23.1.6 from `out/llvm` (`--target=x86_64-unknown-none-elf -ffreestanding -fPIE`, SSE2, red zone on) and links with `ld.lld -pie --no-dynamic-linker` against `out/sysroot/lib/libprism_crt.a` (`user/prism-crt`: entry point, runtime, `prism-posix`) into a static PIE with relative relocations only. `run c-hello`: 12 steps (arguments, relocated data, bss, compiler-emitted memcpy, SSE doubles, red zone, calls into the Rust half). A build PC without clang leaves C programs out with a note |
 | M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console, `/dev/null`, `/dev/urandom`, anonymous memory, clocks, sleep, random bytes). `run posix-check`: 42 steps |
 | M1, top half | waits for M0: musl compiled against it, C start-up, `c-libc-check` |
 | M2, kernel and bottom half | done and tested: K1, K2; `__prism_clone`, thread exit, `gettid`, `set_tid_address`, `futex`. `run posix-check threads [n [rounds]]`: 13 steps, passed on 1, 2 and 4 CPUs with 8 threads and 40,000 rounds |
