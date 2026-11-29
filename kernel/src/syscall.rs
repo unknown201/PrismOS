@@ -490,7 +490,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                     prune_after(&target, &gone);
                     drop(gone);
                 }
-                target.space.lock().map_anon(c, &obj, e, g, rights)?;
+                // And never the same pages writable here and executable there in one
+                // native process (the check and the map under one lock).
+                let mut space = target.space.lock();
+                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && obj.alias(&space.owner, e, g, rights) {
+                    return Err(Error::NoRights);
+                }
+                space.map_anon(c, &obj, e, g, rights)?;
                 return ok(0);
             }
             let (frame, cap) = {
@@ -517,7 +523,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 prune_after(&target, &gone);
                 drop(gone);
             }
-            let mapped = target.space.lock().map(c, &frame, e, g, rights);
+            let mapped = {
+                let mut space = target.space.lock();
+                // As for anonymous memory: W^X holds across two mappings of the same frames.
+                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && e.checked_add(g).is_some_and(|end| end <= frame.count as u64) && space.frame_alias(&frame, e, g, rights) {
+                    return Err(Error::NoRights);
+                }
+                space.map(c, &frame, e, g, rights)
+            };
             if mapped.is_err() {
                 // A map that failed half way took its pages back: other CPUs may have
                 // cached them meanwhile.
