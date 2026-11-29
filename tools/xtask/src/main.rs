@@ -365,6 +365,15 @@ fn main() {
                         tar.add_file(prog, &binary);
                     }
                 }
+                // And the programs built with the SDK (`cargo xtask sdk-add`), each with
+                // its manifest.
+                if let Ok(dir) = fs::read_dir(out.join("sdk-programs")) {
+                    let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+                    files.sort();
+                    for file in files {
+                        tar.add_file(&file.file_name().unwrap().to_string_lossy(), &fs::read(&file).unwrap());
+                    }
+                }
             }
             let ramdisk = dir.join("initrd.tar");
             fs::write(&ramdisk, tar.finish()).unwrap();
@@ -378,6 +387,8 @@ fn main() {
         "build" | "image" => {
             build_all(&root, &out, &opts);
         }
+        "sdk" => native_c::sdk(&root, &out, &opts),
+        "sdk-add" => native_c::sdk_add(&out, &opts),
         "run" => {
             build_all(&root, &out, &opts);
             run_qemu(&root, &out, &opts);

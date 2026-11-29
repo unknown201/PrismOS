@@ -1,0 +1,12 @@
+[package]
+name = "prism-cc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The compiler wrapper of the PrismOS SDK (docs/native-sdk.md): one host program that is x86_64-prismos-cc, -c++, -ar, -ranlib, -ld, -nm, -strip, -objcopy and -pkg-config by the name it is run under"
+
+[[bin]]
+name = "prism-cc"
+path = "src/main.rs"
+test = false
+bench = false
