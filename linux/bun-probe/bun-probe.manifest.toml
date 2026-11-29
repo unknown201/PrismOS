@@ -1,0 +1,16 @@
+# Runtime probe (docs/app-compat-status.md): the official bun build for glibc, baseline
+# CPUs (tools/build_app_compat.py bun-probe). `run bun-probe /probe/serve.js` runs another script.
+[program]
+name = "bun-probe"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service bun-probe`.
+optional = true
+
+[[component]]
+name = "bun-probe"
+binary = "bun-probe"
+args = "/probe/hello.js"
+rootfs = "bun-probe-rootfs.tar"
+mounts = ["/tmp=memory:tmp size=64M"]
+movable = false
+trace = false

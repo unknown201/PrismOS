@@ -1,0 +1,22 @@
+# ose-server (static-pie native binary, guest 120) under the Linux ABI personality, as its
+# guest runs it: the web client and the game on port 7777 of an address of its own. The
+# binary and the web client are not in the repository (tools/build_app_compat.py ose).
+[program]
+name = "ose"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service ose`.
+optional = true
+singleton = true
+network = "dhcp"
+memory = "1G"
+
+[[component]]
+name = "ose"
+binary = "ose"
+args = "--listen 0.0.0.0:7777 --static-dir /web --assets-dir /assets --db /data/ose-accounts.json --save /data/ose-save.json"
+rootfs = "ose-rootfs.tar"
+# Accounts and the universe save live in its own store folder.
+mounts = ["/data=/var/ose tags=ose", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

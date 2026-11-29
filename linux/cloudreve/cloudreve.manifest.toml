@@ -1,0 +1,22 @@
+# Cloudreve (static Go binary, guest 130) under the Linux ABI personality: `cloudreve
+# server` on port 5212 of an address of its own, with a fresh data folder (its SQLite
+# database and settings) in the store. The binary is not in the repository
+# (tools/build_app_compat.py cloudreve).
+[program]
+name = "cloudreve"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service cloudreve`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "cloudreve"
+binary = "cloudreve"
+args = "server"
+rootfs = "cloudreve-rootfs.tar"
+# It keeps data/ beside its executable (linuxd runs it as /bin/cloudreve).
+mounts = ["/bin/data=/var/cloudreve tags=cloudreve", "/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

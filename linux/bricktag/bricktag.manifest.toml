@@ -1,0 +1,22 @@
+# bricktag (guest 131) under the Linux ABI personality: its static-pie game server on
+# 127.0.0.1:9090 behind nginx on port 80 of an address of its own, started by a busybox
+# script in place of the guest's systemd units (tools/build_app_compat.py bricktag). The
+# server binary and the web client are not in the repository.
+[program]
+name = "bricktag"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service bricktag`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "bricktag"
+# The launcher is busybox (the busybox package's, from the base image).
+binary = "busybox"
+args = "sh /init.sh"
+rootfs = "bricktag-rootfs.tar"
+mounts = ["/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

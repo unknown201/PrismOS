@@ -73,6 +73,9 @@ pub const PACKAGES: &[Package] = &[
     Package { repo: &["site"], ..pkg("site", &["linux"]) },
     // rsync from Alpine (tools/build_alpine_service.py skycopy): a share copied into the store.
     Package { repo: &["skycopy"], ..pkg("skycopy", &["linux", "shares"]) },
+    // The app-compatibility trials (docs/app-compat-status.md): servers copied from their
+    // Proxmox guests and the Node.js and bun runtime probes (tools/build_app_compat.py).
+    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe"], ..pkg("app-compat", &["linux"]) },
     Package {
         repo: &["frigate"],
         linux: &[
