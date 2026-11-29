@@ -83,18 +83,68 @@ const UNBLOCKABLE: u64 = (1 << (SIGKILL - 1)) | (1 << (SIGSTOP - 1));
 
 /// Mapped read-only and executable into every Linux process.
 pub const TRAMPOLINE: u64 = 0x00FF_F100_0000;
-/// Handler entry: `fxsave64 [r10]; jmp r8` (r10 = fpstate area, r8 = the handler).
-const ENTRY: [u8; 7] = [0x49, 0x0F, 0xAE, 0x02, 0x41, 0xFF, 0xE0];
-/// Handler return (`pretcode`): `mov rcx, [rsp+224]; fxrstor64 [rcx]; mov eax, 15; syscall`
-/// (rsp points at the ucontext, whose `fpstate` pointer sits 224 bytes in: 40 bytes of
-/// uc_flags, uc_link and uc_stack, then the 24th word of the sigcontext).
-const RETURN_OFF: u64 = 16;
-const RETURN: [u8; 19] = [0x48, 0x8B, 0x8C, 0x24, 0xE0, 0x00, 0x00, 0x00, 0x48, 0x0F, 0xAE, 0x09, 0xB8, 0x0F, 0x00, 0x00, 0x00, 0x0F, 0x05];
+/// Handler entry (r10 = fpstate area, r8 = the handler) and handler return (`pretcode`;
+/// rsp points at the ucontext, whose `fpstate` pointer sits 224 bytes in: 40 bytes of
+/// uc_flags, uc_link and uc_stack, then the 24th word of the sigcontext). Two pairs: with
+/// fxsave (x87 and SSE), and with xsave for a machine whose kernel enabled AVX: a handler
+/// may use the YMM registers (Go's and glibc's memmove do), and the code it interrupted
+/// must get their upper halves back. The xsave entry keeps rdx (the handler's third
+/// argument) and leaves rax 0.
+const RETURN_OFF: u64 = 32;
+core::arch::global_asm!(
+    ".global prism_sig_entry_fx, prism_sig_entry_fx_end, prism_sig_return_fx, prism_sig_return_fx_end",
+    ".global prism_sig_entry_x, prism_sig_entry_x_end, prism_sig_return_x, prism_sig_return_x_end",
+    "prism_sig_entry_fx:", "fxsave64 [r10]", "jmp r8", "prism_sig_entry_fx_end:",
+    "prism_sig_return_fx:", "mov rcx, [rsp + 224]", "fxrstor64 [rcx]", "mov eax, 15", "syscall", "prism_sig_return_fx_end:",
+    "prism_sig_entry_x:", "push rdx", "mov eax, 7", "xor edx, edx", "xsave64 [r10]", "pop rdx", "xor eax, eax", "jmp r8", "prism_sig_entry_x_end:",
+    "prism_sig_return_x:", "mov rcx, [rsp + 224]", "mov eax, 7", "xor edx, edx", "xrstor64 [rcx]", "mov eax, 15", "syscall", "prism_sig_return_x_end:",
+);
+unsafe extern "C" {
+    static prism_sig_entry_fx: u8;
+    static prism_sig_entry_fx_end: u8;
+    static prism_sig_return_fx: u8;
+    static prism_sig_return_fx_end: u8;
+    static prism_sig_entry_x: u8;
+    static prism_sig_entry_x_end: u8;
+    static prism_sig_return_x: u8;
+    static prism_sig_return_x_end: u8;
+}
+
+/// Did the kernel enable AVX state (XCR0, as the program sees it)? Then signal frames
+/// carry an xsave image (x87, SSE, AVX: mask 7) instead of an fxsave one.
+pub fn avx_state() -> bool {
+    if core::arch::x86_64::__cpuid(1).ecx & 1 << 27 == 0 {
+        return false;
+    }
+    let lo: u32;
+    // SAFETY: OSXSAVE is set (checked above), so XGETBV is defined.
+    unsafe { core::arch::asm!("xgetbv", in("ecx") 0u32, out("eax") lo, out("edx") _, options(nomem, nostack)) };
+    lo & 6 == 6
+}
+
+/// The bytes of a signal frame's FPU image: fxsave's 512, or an xsave image with AVX.
+fn fpstate_size() -> u64 {
+    if avx_state() { 1024 } else { 512 }
+}
+
+fn code(start: &'static u8, end: &'static u8) -> &'static [u8] {
+    // SAFETY: two labels of the assembly above, in this program's read-only text.
+    unsafe { core::slice::from_raw_parts(start as *const u8, end as *const u8 as usize - start as *const u8 as usize) }
+}
 
 pub fn map_trampoline(m: &mut Mm) -> Result<(), i64> {
     m.map_anon(Some(TRAMPOLINE), PAGE_SIZE, PROT_READ | PROT_WRITE)?;
-    m.write_bytes(TRAMPOLINE, &ENTRY)?;
-    m.write_bytes(TRAMPOLINE + RETURN_OFF, &RETURN)?;
+    // SAFETY: the labels are defined above.
+    let (entry, ret) = unsafe {
+        if avx_state() {
+            (code(&prism_sig_entry_x, &prism_sig_entry_x_end), code(&prism_sig_return_x, &prism_sig_return_x_end))
+        } else {
+            (code(&prism_sig_entry_fx, &prism_sig_entry_fx_end), code(&prism_sig_return_fx, &prism_sig_return_fx_end))
+        }
+    };
+    debug_assert!(entry.len() <= RETURN_OFF as usize);
+    m.write_bytes(TRAMPOLINE, entry)?;
+    m.write_bytes(TRAMPOLINE + RETURN_OFF, ret)?;
     m.protect(TRAMPOLINE, PAGE_SIZE, PROT_READ | PROT_EXEC)
 }
 
@@ -393,9 +443,12 @@ fn push_frame(t: &mut Task, ti: usize, regs: &mut Regs, sig: u64, info: &SigInfo
     // Below the red zone (or at the top of the alternate stack): the fxsave area (64-byte
     // aligned), then the frame; the handler is entered with rsp = frame, rsp + 8 aligned.
     let sp = if use_alt { alt_sp + alt_size } else { rsp.wrapping_sub(128) };
-    let fpstate = sp.wrapping_sub(512) & !63;
+    // (an xsave image where the kernel enabled AVX: its header must start out zero, which
+    // the fill below sees to)
+    let fpsize = fpstate_size();
+    let fpstate = sp.wrapping_sub(fpsize) & !63;
     let frame = (fpstate.wrapping_sub(FRAME_SIZE) & !15).wrapping_sub(8);
-    let b = t.mm.output_slice(frame, fpstate + 512 - frame)?;
+    let b = t.mm.output_slice(frame, fpstate + fpsize - frame)?;
     b.fill(0);
     put(b, 0, TRAMPOLINE + RETURN_OFF); // pretcode
     // ucontext: uc_flags = 0, uc_link = 0, uc_stack, uc_mcontext, uc_sigmask.
