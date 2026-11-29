@@ -145,6 +145,39 @@ def serve_stream(port):
     threading.Thread(target=accept, daemon=True).start()
 
 
+SLOW_PORT = 18190 + PORTS
+SLOW_BYTES = 4 << 20
+
+
+def serve_slow_reader(port):
+    """A reader that takes its first megabyte slowly, so the sender's buffer fills
+    (sendfile's blocking and non-blocking cases). Answers `ok` when all SLOW_BYTES came
+    and match the pattern the guest sends, `no` otherwise."""
+    import hashlib
+    want = hashlib.sha256(bytes(range(256)) * (SLOW_BYTES // 256)).digest()
+
+    def one(conn):
+        with conn:
+            digest, got = hashlib.sha256(), 0
+            while got < SLOW_BYTES:
+                chunk = conn.recv(16384 if got < (1 << 20) else 1 << 20)
+                if not chunk:
+                    break
+                digest.update(chunk)
+                got += len(chunk)
+                if got < (1 << 20):
+                    time.sleep(0.01)
+            conn.sendall(b'ok' if got == SLOW_BYTES and digest.digest() == want else b'no')
+
+    def accept():
+        with socket.create_server(('127.0.0.1', port)) as server:
+            while True:
+                conn, _ = server.accept()
+                threading.Thread(target=one, args=(conn,), daemon=True).start()
+
+    threading.Thread(target=accept, daemon=True).start()
+
+
 def bench_script(name, lines):
     """Console commands that write a Python script to python-probe's /bench mount. The
     console drops backslashes and a command gets about 128 bytes of arguments, so the file
@@ -713,6 +746,43 @@ def main():
                 # built into the image).
                 serve_stream(STREAM_PORT + PORTS)
                 cases.append((f'run python-probe -S -B /stream.py {STREAM_PORT + PORTS} {STREAM_MIB}', b'python-probe: external TCP stream OK'))
+                # sendfile to a reader that is slow (the send buffer fills): a blocking socket
+                # waits and never says EAGAIN (it did, once netd stopped trapping per frame
+                # and the buffer could fill: master 9d7cdb7); a non-blocking one says EAGAIN
+                # and goes on after select; all the bytes arrive either way.
+                serve_slow_reader(SLOW_PORT)
+                sendfile = [
+                    'import os,socket,select',
+                    'p="/bench/sendfile.bin"',
+                    f'd=bytes(range(256))*{SLOW_BYTES // 256}',
+                    'f=open(p,"wb");f.write(d);f.close()',
+                    'def run(nb):',
+                    f'~s=socket.create_connection(("10.0.2.2",{SLOW_PORT}))',
+                    '~s.setblocking(not nb)',
+                    '~fd=os.open(p,os.O_RDONLY)',
+                    '~off=0;calls=0;again=0',
+                    '~while off<len(d):',
+                    '~~try:',
+                    '~~~n=os.sendfile(s.fileno(),fd,off,len(d)-off)',
+                    '~~~calls+=1;off+=n',
+                    '~~except BlockingIOError:',
+                    '~~~again+=1',
+                    '~~~select.select([],[s],[])',
+                    '~os.close(fd)',
+                    '~s.setblocking(True)',
+                    '~ack=s.recv(2)',
+                    '~s.close()',
+                    '~print("sendfile:","non-blocking" if nb else "blocking",off,"bytes in",calls,"calls,",again,"EAGAIN, reader says",ack,flush=True)',
+                    '~return ack==b"ok",again',
+                    'a=run(False)',
+                    'b=run(True)',
+                    'os.unlink(p)',
+                    'assert a[0] and a[1]==0,"blocking sendfile: %r" % (a,)',
+                    'assert b[0] and b[1]>0,"non-blocking sendfile: %r (no EAGAIN: the reader was not slow enough to fill the buffer)" % (b,)',
+                    'print("sendfile" + "-check: OK")',
+                ]
+                cases += bench_script('sendfile.py', sendfile)
+                cases.append(('run python-probe -S -B /bench/sendfile.py', b'sendfile-check: OK'))
                 cases.append(('run python-probe -S -B /file-locks.py', b'python-probe: record lock contention, GETLK, blocking and close OK; flock and prctl OK'))
                 cases.append(('run python-probe -S -B /procfs.py', b'python-probe: process discovery, fork lifetime and proc links OK'))
                 cases.append(('run python-probe -S -B /clock.py', b'python-probe: machine realtime and absolute waits OK '))
