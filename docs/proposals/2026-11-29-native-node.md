@@ -86,6 +86,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K3 | M3 | Fault delivery: a process registers one handler entry and an alternate stack; a user fault that would kill the thread instead enters the handler with the registers and flags saved, and `FaultReturn` restores them | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
 | K4 | M3 | W^X as policy (below) | policy must be enforced where mappings are made |
 | K5 | later | AVX state saved on switch (XSAVE) | only if a build needs AVX; V8 runs on SSE |
+| K6 | M1 | A source of random bytes a program can ask (a kernel call seeded as casd and authd seed theirs, or a service) | `getrandom` today is the CPU's RDRAND or ENOSYS; a libc needs it on every CPU (stack protector, hash seeds, OpenSSL) |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
 netd signals a bit when any subscribed socket changes, a kernel timer signals another, a
@@ -138,6 +139,23 @@ Risks worth naming now:
 - Every npm package with a native addon needs rebuilding for PrismOS.
 - The performance gain is bounded by what linuxd costs today (about 10 % of CPU on the
   HTTP test); the native build still goes through netd.
+
+## State
+
+| | State |
+|---|---|
+| Proposal | this document |
+| M0 | blocked: the build PC has no C compiler for ELF. LLVM 23.1.6 is downloaded and verified in `out/llvm`, but running it needs the owner's permission (asked 2026-11-29) |
+| M1, bottom half | done and tested: `user/prism-posix` (about 60 calls: descriptors, files and folders in the store, console, `/dev/null`, anonymous memory, clocks, sleep). `run posix-check` passes 40 steps natively in QEMU, calling it the way musl will |
+| M1, top half | waits for M0: musl compiled against it, C start-up, `c-libc-check` |
+
+Run the test: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
+volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
+--run "run posix-check" --expect "posix-check: OK"`.
+
+Known limits of the bottom half so far: no console input, no file-backed `mmap`, no
+executable memory (refused until K4), addresses only inside its own 1 TiB arena, one
+thread, `getrandom` only where the CPU has RDRAND (K6).
 
 ## Tests and rules
 

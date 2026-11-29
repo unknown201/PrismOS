@@ -1,0 +1,17 @@
+[package]
+name = "prism-posix"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "The bottom half of the native libc: what musl asks of an operating system, done with PrismOS means (docs/proposals/2026-11-29-native-node.md)"
+
+[lib]
+path = "src/lib.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-abi.workspace = true
+prism-rt.workspace = true
+prism-store.workspace = true
+spin.workspace = true

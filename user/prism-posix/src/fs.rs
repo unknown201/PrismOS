@@ -1,0 +1,509 @@
+//! Descriptors and files for a native program: the console it was started on, `/dev/null`,
+//! `/dev/urandom`, and the store as the program's principal sees it. A path is a store
+//! alias path; there are no mount points, no symbolic links, no owners or modes beyond
+//! what the store keeps.
+
+use alloc::string::String;
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+
+use prism_abi::{console, slots, store as s};
+use prism_rt::{dprintln, ipc};
+use prism_store::{Entry, ListEntry, Store};
+use spin::Mutex;
+
+use crate::{EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ERANGE, ESPIPE, R, bytes, bytes_mut, cstr, nr};
+
+const O_ACCMODE: i64 = 3;
+const O_WRONLY: i64 = 1;
+const O_RDWR: i64 = 2;
+const O_CREAT: i64 = 0x40;
+const O_EXCL: i64 = 0x80;
+const O_TRUNC: i64 = 0x200;
+const O_APPEND: i64 = 0x400;
+const O_DIRECTORY: i64 = 0x1_0000;
+const O_CLOEXEC: i64 = 0x8_0000;
+const AT_FDCWD: i64 = -100;
+const AT_REMOVEDIR: i64 = 0x200;
+const AT_EMPTY_PATH: i64 = 0x1000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
+const S_IFREG: u32 = 0o100000;
+const MAX_FDS: usize = 1024;
+
+fn store() -> Store {
+    Store(slots::ARG6)
+}
+
+fn errno(e: prism_store::Error) -> i64 {
+    if e.errno == 0 { EIO } else { e.errno as i64 }
+}
+
+enum Kind {
+    Console,
+    Null,
+    Random,
+    /// A store node open through `handle`.
+    File { handle: u64, id: u64, pos: u64 },
+    /// A folder; its listing is taken when it is first read.
+    Dir { path: String, entries: Option<Vec<ListEntry>>, next: usize },
+}
+
+/// An open file description: what `dup` shares.
+struct Desc {
+    kind: Kind,
+    /// The O_ flags it was opened with (access mode, O_APPEND).
+    flags: i64,
+}
+
+pub struct Files {
+    fds: Vec<Option<(Arc<Mutex<Desc>>, bool)>>,
+    cwd: String,
+}
+
+/// An absolute, normalised path of `path` seen from `base`.
+fn absolute(base: &str, path: &str) -> String {
+    let mut parts: Vec<&str> = Vec::new();
+    let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{base}/{path}") };
+    for part in joined.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            p => parts.push(p),
+        }
+    }
+    let mut out = String::from("/");
+    out.push_str(&parts.join("/"));
+    out
+}
+
+/// The x86_64 `struct stat` (144 bytes).
+fn put_stat(at: i64, ino: u64, mode: u32, size: u64, modified_ms: u64) -> R {
+    // SAFETY: the C library's `struct stat`.
+    let b = unsafe { bytes_mut(at, 144)? };
+    b.fill(0);
+    b[8..16].copy_from_slice(&ino.to_le_bytes());
+    b[16..24].copy_from_slice(&1u64.to_le_bytes());
+    b[24..28].copy_from_slice(&mode.to_le_bytes());
+    b[28..32].copy_from_slice(&1000u32.to_le_bytes());
+    b[32..36].copy_from_slice(&1000u32.to_le_bytes());
+    b[48..56].copy_from_slice(&size.to_le_bytes());
+    b[56..64].copy_from_slice(&4096u64.to_le_bytes());
+    b[64..72].copy_from_slice(&size.div_ceil(512).to_le_bytes());
+    let (sec, nsec) = (modified_ms / 1000, modified_ms % 1000 * 1_000_000);
+    for off in [72, 88, 104] {
+        b[off..off + 8].copy_from_slice(&sec.to_le_bytes());
+        b[off + 8..off + 16].copy_from_slice(&nsec.to_le_bytes());
+    }
+    Ok(0)
+}
+
+/// Write to the console the program was started on; a newline is the console's CR LF.
+fn console_write(data: &[u8]) -> R {
+    let mut out: Vec<u8> = Vec::with_capacity(data.len() + 8);
+    for &b in data {
+        if b == b'\n' {
+            out.push(b'\r');
+        }
+        out.push(b);
+    }
+    for chunk in out.chunks(console::MAX_BYTES) {
+        ipc::Message::new(console::WRITE).bytes(chunk).call(slots::ARG0).map_err(|_| EIO)?;
+    }
+    Ok(data.len() as i64)
+}
+
+impl Files {
+    pub fn new() -> Files {
+        // 0, 1 and 2: the console.
+        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR })), false));
+        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/") }
+    }
+
+    fn get(&self, fd: i64) -> Result<Arc<Mutex<Desc>>, i64> {
+        self.fds.get(usize::try_from(fd).map_err(|_| EBADF)?).and_then(|f| f.as_ref()).map(|f| f.0.clone()).ok_or(EBADF)
+    }
+
+    fn install(&mut self, desc: Arc<Mutex<Desc>>, cloexec: bool, min: usize) -> R {
+        let slot = (min..MAX_FDS).find(|&i| self.fds.get(i).is_none_or(|f| f.is_none())).ok_or(EMFILE)?;
+        if slot >= self.fds.len() {
+            self.fds.resize_with(slot + 1, || None);
+        }
+        self.fds[slot] = Some((desc, cloexec));
+        Ok(slot as i64)
+    }
+
+    /// The path a call names: `path` from the directory `dirfd` is open on, or from the
+    /// working directory.
+    fn path_at(&self, dirfd: i64, path: &str) -> Result<String, i64> {
+        if path.starts_with('/') || dirfd == AT_FDCWD {
+            return Ok(absolute(&self.cwd, path));
+        }
+        match &self.get(dirfd)?.lock().kind {
+            Kind::Dir { path: base, .. } => Ok(absolute(base, path)),
+            _ => Err(ENOTDIR),
+        }
+    }
+
+    fn open(&mut self, path: &str, flags: i64) -> R {
+        let writing = flags & O_ACCMODE != 0;
+        let kind = match path {
+            "/dev/null" => Kind::Null,
+            "/dev/urandom" | "/dev/random" => Kind::Random,
+            "/dev/tty" | "/dev/console" => Kind::Console,
+            _ => {
+                let st = store();
+                let id = match st.resolve(path) {
+                    Ok(r) => match r.entry {
+                        Entry::Folder(_) if writing || flags & O_CREAT != 0 => return Err(EISDIR),
+                        Entry::Folder(_) => {
+                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags };
+                            return self.install(Arc::new(Mutex::new(desc)), flags & O_CLOEXEC != 0, 0);
+                        }
+                        Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+                        Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
+                        Entry::Node(id) => id,
+                    },
+                    Err(e) if e.not_found() && flags & O_CREAT != 0 => st.create(&[], Some(path), false).map_err(errno)?,
+                    Err(e) => return Err(errno(e)),
+                };
+                let how = (if writing { s::OPEN_WRITE } else { 0 }) | (if writing && flags & O_TRUNC != 0 { s::OPEN_TRUNC } else { 0 });
+                let (handle, _) = st.open(id, how).map_err(errno)?;
+                Kind::File { handle, id, pos: 0 }
+            }
+        };
+        self.install(Arc::new(Mutex::new(Desc { kind, flags })), flags & O_CLOEXEC != 0, 0)
+    }
+
+    fn close(&mut self, fd: i64) -> R {
+        let slot = self.fds.get_mut(usize::try_from(fd).map_err(|_| EBADF)?).ok_or(EBADF)?;
+        let (desc, _) = slot.take().ok_or(EBADF)?;
+        // The last descriptor of an open file closes it in the store.
+        if let Ok(desc) = Arc::try_unwrap(desc)
+            && let Kind::File { handle, .. } = desc.into_inner().kind
+        {
+            store().close(handle).map_err(errno)?;
+        }
+        Ok(0)
+    }
+
+    /// Every file closed (at exit: what was written reaches the store).
+    pub fn close_all(&mut self) {
+        for fd in 0..self.fds.len() {
+            let _ = self.close(fd as i64);
+        }
+    }
+
+    fn read(&mut self, fd: i64, out: &mut [u8], at: Option<u64>) -> R {
+        let desc = self.get(fd)?;
+        let mut d = desc.lock();
+        if d.flags & O_ACCMODE == O_WRONLY {
+            return Err(EBADF);
+        }
+        match &mut d.kind {
+            Kind::Null => Ok(0),
+            Kind::Random => crate::__random(out),
+            // Lines typed at the console are not wired up yet.
+            Kind::Console => Err(ENOSYS),
+            Kind::Dir { .. } => Err(EISDIR),
+            Kind::File { handle, pos, .. } => {
+                let off = at.unwrap_or(*pos);
+                let st = store();
+                let n = if out.len() <= s::MAX_BYTES { st.read(*handle, off, out) } else { st.read_bulk(*handle, off, out) }.map_err(errno)?;
+                if at.is_none() {
+                    *pos += n as u64;
+                }
+                Ok(n as i64)
+            }
+        }
+    }
+
+    fn write(&mut self, fd: i64, data: &[u8], at: Option<u64>) -> R {
+        let desc = self.get(fd)?;
+        let mut d = desc.lock();
+        if d.flags & O_ACCMODE == 0 {
+            return Err(EBADF);
+        }
+        let append = d.flags & O_APPEND != 0;
+        match &mut d.kind {
+            Kind::Null => Ok(data.len() as i64),
+            Kind::Console => console_write(data),
+            Kind::Random => Err(EBADF),
+            Kind::Dir { .. } => Err(EISDIR),
+            Kind::File { handle, id, pos } => {
+                let st = store();
+                let off = match at {
+                    Some(off) => off,
+                    None if append => st.stat(*id).map_err(errno)?.size,
+                    None => *pos,
+                };
+                st.write(*handle, off, data).map_err(errno)?;
+                if at.is_none() {
+                    *pos = off + data.len() as u64;
+                }
+                Ok(data.len() as i64)
+            }
+        }
+    }
+
+    fn seek(&mut self, fd: i64, offset: i64, whence: i64) -> R {
+        let desc = self.get(fd)?;
+        let mut d = desc.lock();
+        match &mut d.kind {
+            Kind::File { id, pos, .. } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => *pos as i64,
+                    2 => store().stat(*id).map_err(errno)?.size as i64,
+                    _ => return Err(EINVAL),
+                };
+                let to = base.checked_add(offset).filter(|&v| v >= 0).ok_or(EINVAL)?;
+                *pos = to as u64;
+                Ok(to)
+            }
+            Kind::Dir { next, .. } if offset == 0 && whence == 0 => {
+                *next = 0;
+                Ok(0)
+            }
+            _ => Err(ESPIPE),
+        }
+    }
+
+    fn fstat(&mut self, fd: i64, at: i64) -> R {
+        let desc = self.get(fd)?;
+        let d = desc.lock();
+        match &d.kind {
+            Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
+            Kind::File { id, .. } => {
+                let st = store().stat(*id).map_err(errno)?;
+                put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
+            }
+            Kind::Dir { path, .. } => stat_path(path, at),
+        }
+    }
+
+    /// `getdents64`: as many `linux_dirent64` records as fit.
+    fn getdents(&mut self, fd: i64, out: &mut [u8]) -> R {
+        let desc = self.get(fd)?;
+        let mut d = desc.lock();
+        let Kind::Dir { path, entries, next } = &mut d.kind else { return Err(ENOTDIR) };
+        if entries.is_none() {
+            let mut list = store().list(path).map_err(errno)?;
+            // "." and "..", as a POSIX directory has them.
+            for name in ["..", "."] {
+                list.insert(0, ListEntry { folder: true, id: 1, size: 0, name: String::from(name) });
+            }
+            *entries = Some(list);
+        }
+        let list = entries.as_ref().unwrap();
+        let mut used = 0;
+        while *next < list.len() {
+            let e = &list[*next];
+            let reclen = (19 + e.name.len() + 1).next_multiple_of(8);
+            if used + reclen > out.len() {
+                if used == 0 {
+                    return Err(EINVAL);
+                }
+                break;
+            }
+            let r = &mut out[used..used + reclen];
+            r.fill(0);
+            r[0..8].copy_from_slice(&e.id.max(1).to_le_bytes());
+            r[8..16].copy_from_slice(&(*next as u64 + 1).to_le_bytes());
+            r[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
+            r[18] = if e.folder { 4 } else { 8 }; // DT_DIR, DT_REG
+            r[19..19 + e.name.len()].copy_from_slice(e.name.as_bytes());
+            used += reclen;
+            *next += 1;
+        }
+        Ok(used as i64)
+    }
+}
+
+fn stat_path(path: &str, at: i64) -> R {
+    match path {
+        "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
+        _ => {}
+    }
+    let r = store().resolve(path).map_err(errno)?;
+    match r.entry {
+        Entry::Folder(id) => put_stat(at, id.max(1), S_IFDIR | 0o755, 0, r.modified),
+        Entry::Node(id) => put_stat(at, id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
+    }
+}
+
+fn unlink(path: &str, dir: bool) -> R {
+    let st = store();
+    if dir {
+        return st.rmdir(path).map(|_| 0).map_err(errno);
+    }
+    let id = match st.resolve(path).map_err(errno)?.entry {
+        Entry::Folder(_) => return Err(EISDIR),
+        Entry::Node(id) => id,
+    };
+    st.alias_del(path).map_err(errno)?;
+    match st.delete(id) {
+        Ok(()) => Ok(0),
+        // Another alias still names the node: the name is gone, which is what unlink means.
+        Err(e) if e.not_found() => Ok(0),
+        Err(e) => Err(errno(e)),
+    }
+}
+
+/// The (base, length) pairs of an `iovec` array.
+fn iovecs(at: i64, count: i64) -> Result<Vec<(i64, i64)>, i64> {
+    if !(0..=1024).contains(&count) {
+        return Err(EINVAL);
+    }
+    // SAFETY: the C library's array of `count` iovecs.
+    let raw = unsafe { bytes(at, count * 16)? };
+    Ok(raw.chunks_exact(16).map(|c| (i64::from_le_bytes(c[..8].try_into().unwrap()), i64::from_le_bytes(c[8..].try_into().unwrap()))).collect())
+}
+
+pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
+    // SAFETY (for every `cstr`, `bytes` and `bytes_mut` below): the arguments are the C
+    // library's own strings and buffers for the call `n`.
+    unsafe {
+        match n {
+            nr::OPEN => {
+                let path = absolute(&f.cwd, cstr(a[0])?);
+                f.open(&path, a[1])
+            }
+            nr::OPENAT => {
+                let path = f.path_at(a[0], cstr(a[1])?)?;
+                f.open(&path, a[2])
+            }
+            nr::CLOSE => f.close(a[0]),
+            nr::READ => f.read(a[0], bytes_mut(a[1], a[2])?, None),
+            nr::PREAD64 => f.read(a[0], bytes_mut(a[1], a[2])?, Some(u64::try_from(a[3]).map_err(|_| EINVAL)?)),
+            nr::WRITE => f.write(a[0], bytes(a[1], a[2])?, None),
+            nr::PWRITE64 => f.write(a[0], bytes(a[1], a[2])?, Some(u64::try_from(a[3]).map_err(|_| EINVAL)?)),
+            nr::READV => {
+                let mut total = 0;
+                for (base, len) in iovecs(a[1], a[2])? {
+                    let got = f.read(a[0], bytes_mut(base, len)?, None)?;
+                    total += got;
+                    if got < len {
+                        break;
+                    }
+                }
+                Ok(total)
+            }
+            nr::WRITEV => {
+                // One write for the lot: a line built from several pieces reaches the
+                // console whole.
+                let mut all: Vec<u8> = Vec::new();
+                for (base, len) in iovecs(a[1], a[2])? {
+                    all.extend_from_slice(bytes(base, len)?);
+                }
+                f.write(a[0], &all, None)
+            }
+            nr::LSEEK => f.seek(a[0], a[1], a[2]),
+            nr::FSTAT => f.fstat(a[0], a[1]),
+            nr::STAT | nr::LSTAT => stat_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::NEWFSTATAT => {
+                let path = cstr(a[1])?;
+                if path.is_empty() {
+                    if a[3] & AT_EMPTY_PATH == 0 {
+                        return Err(ENOENT);
+                    }
+                    return f.fstat(a[0], a[2]);
+                }
+                stat_path(&f.path_at(a[0], path)?, a[2])
+            }
+            nr::ACCESS => store().resolve(&absolute(&f.cwd, cstr(a[0])?)).map(|_| 0).map_err(errno),
+            nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
+            nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
+                Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),
+                Kind::Dir { .. } | Kind::Null => Ok(0),
+                _ => Err(EINVAL),
+            },
+            nr::FTRUNCATE => match &f.get(a[0])?.lock().kind {
+                Kind::File { handle, .. } => store().truncate(*handle, u64::try_from(a[1]).map_err(|_| EINVAL)?).map(|_| 0).map_err(errno),
+                _ => Err(EINVAL),
+            },
+            nr::UNLINK => unlink(&absolute(&f.cwd, cstr(a[0])?), false),
+            nr::RMDIR => unlink(&absolute(&f.cwd, cstr(a[0])?), true),
+            nr::UNLINKAT => unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),
+            nr::MKDIR => store().mkdir(&absolute(&f.cwd, cstr(a[0])?)).map(|_| 0).map_err(errno),
+            nr::MKDIRAT => store().mkdir(&f.path_at(a[0], cstr(a[1])?)?).map(|_| 0).map_err(errno),
+            nr::RENAME => store().alias_move(&absolute(&f.cwd, cstr(a[0])?), &absolute(&f.cwd, cstr(a[1])?), true).map(|_| 0).map_err(errno),
+            // renameat2's flags (no-replace, exchange) are not done: only the plain form.
+            nr::RENAMEAT2 if a[4] != 0 => Err(EINVAL),
+            nr::RENAMEAT | nr::RENAMEAT2 => {
+                let (from, to) = (f.path_at(a[0], cstr(a[1])?)?, f.path_at(a[2], cstr(a[3])?)?);
+                store().alias_move(&from, &to, true).map(|_| 0).map_err(errno)
+            }
+            nr::GETCWD => {
+                let out = bytes_mut(a[0], a[1])?;
+                if out.len() < f.cwd.len() + 1 {
+                    return Err(ERANGE);
+                }
+                out[..f.cwd.len()].copy_from_slice(f.cwd.as_bytes());
+                out[f.cwd.len()] = 0;
+                Ok(f.cwd.len() as i64 + 1)
+            }
+            nr::CHDIR => {
+                let path = absolute(&f.cwd, cstr(a[0])?);
+                match store().resolve(&path).map_err(errno)?.entry {
+                    Entry::Folder(_) => {
+                        f.cwd = path;
+                        Ok(0)
+                    }
+                    Entry::Node(_) => Err(ENOTDIR),
+                }
+            }
+            nr::IOCTL => {
+                const TIOCGWINSZ: i64 = 0x5413;
+                let desc = f.get(a[0])?;
+                let d = desc.lock();
+                match (&d.kind, a[1]) {
+                    // The console's text grid; it does not report another size.
+                    (Kind::Console, TIOCGWINSZ) => {
+                        if a[2] == 0 {
+                            return Err(EFAULT);
+                        }
+                        let out = bytes_mut(a[2], 8)?;
+                        out[0..2].copy_from_slice(&25u16.to_le_bytes());
+                        out[2..4].copy_from_slice(&80u16.to_le_bytes());
+                        out[4..8].fill(0);
+                        Ok(0)
+                    }
+                    _ => Err(ENOTTY),
+                }
+            }
+            nr::FCNTL => {
+                const F_DUPFD: i64 = 0;
+                const F_GETFD: i64 = 1;
+                const F_SETFD: i64 = 2;
+                const F_GETFL: i64 = 3;
+                const F_SETFL: i64 = 4;
+                const F_DUPFD_CLOEXEC: i64 = 1030;
+                let desc = f.get(a[0])?;
+                match a[1] {
+                    F_DUPFD | F_DUPFD_CLOEXEC => f.install(desc, a[1] == F_DUPFD_CLOEXEC, usize::try_from(a[2]).map_err(|_| EINVAL)?),
+                    F_GETFD => Ok(f.fds[a[0] as usize].as_ref().is_some_and(|x| x.1) as i64),
+                    F_SETFD => {
+                        if let Some(x) = f.fds[a[0] as usize].as_mut() {
+                            x.1 = a[2] & 1 != 0;
+                        }
+                        Ok(0)
+                    }
+                    F_GETFL => Ok(desc.lock().flags & (O_ACCMODE | O_APPEND)),
+                    F_SETFL => {
+                        let mut d = desc.lock();
+                        d.flags = (d.flags & !O_APPEND) | (a[2] & O_APPEND);
+                        Ok(0)
+                    }
+                    other => {
+                        dprintln!("prism-posix: fcntl {other} is not implemented");
+                        Err(EINVAL)
+                    }
+                }
+            }
+            _ => Err(ENOSYS),
+        }
+    }
+}
