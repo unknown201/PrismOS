@@ -1444,6 +1444,41 @@ impl Mm {
         self.vmas.iter().map(|v| (v.start, v.end, v.prot | if v.grows_down { PROT_GROWSDOWN } else { 0 })).collect()
     }
 
+    /// The mappings as Linux's /proc/<pid>/maps lists them: one line per run of adjacent
+    /// mappings with the same protection, `[heap]` for the brk area and `[stack]` for the
+    /// main thread's stack. No file names, offsets or inodes (all read as anonymous): what
+    /// reads it here wants the address ranges (glibc's pthread_getattr_np finds the main
+    /// thread's stack bounds in it; JavaScriptCore asserts on that answer).
+    pub fn maps(&self) -> alloc::string::String {
+        use core::fmt::Write;
+        let mut out = alloc::string::String::new();
+        let mut i = 0;
+        while i < self.vmas.len() {
+            let v = &self.vmas[i];
+            let mut end = v.end;
+            let mut j = i + 1;
+            while j < self.vmas.len() && self.vmas[j].start == end && self.vmas[j].prot == v.prot && self.vmas[j].shared == v.shared && self.vmas[j].grows_down == v.grows_down {
+                end = self.vmas[j].end;
+                j += 1;
+            }
+            let bit = |b: u32, c: char| if v.prot & b != 0 { c } else { '-' };
+            let label = if v.grows_down {
+                "[stack]"
+            } else if self.brk > self.brk_start && v.start >= page_down(self.brk_start) && end <= page_up(self.brk) {
+                "[heap]"
+            } else {
+                ""
+            };
+            let _ = write!(out, "{:08x}-{:08x} {}{}{}{} 00000000 00:00 0", v.start, end, bit(PROT_READ, 'r'), bit(PROT_WRITE, 'w'), bit(PROT_EXEC, 'x'), if v.shared { 's' } else { 'p' });
+            if !label.is_empty() {
+                let _ = write!(out, "{:>26}{label}", "");
+            }
+            out.push('\n');
+            i = j;
+        }
+        out
+    }
+
     /// (brk start, brk, mmap cursor).
     pub fn layout(&self) -> (u64, u64, u64) {
         (self.brk_start, self.brk, self.mmap_cursor)

@@ -206,8 +206,9 @@ def node_probe():
     glibc(files)
     with tarfile.open(fileobj=io.BytesIO(fetch(*NODE))) as archive:
         add_tar(files, archive, prefix='usr/', strip=1, keep=lambda n: n == 'bin/node' or n == 'LICENSE')
-    for script in ('hello.js', 'http.js', 'features.js'):
+    for script in ('hello.js', 'features.js', 'server.js'):
         files['probe/' + script] = (FIXTURES / 'node' / script).read_bytes()
+    files['probe/empty.js'] = (FIXTURES / 'empty.js').read_bytes()
     print('node needs', check_needed(files, 'usr/bin/node'))
     # linuxd runs the binary as /bin/node-probe: no second copy in the rootfs.
     write('node-probe', files.pop('usr/bin/node'), files)
@@ -218,8 +219,9 @@ def bun_probe():
     glibc(files)
     with zipfile.ZipFile(io.BytesIO(fetch(*BUN))) as archive:
         files['usr/bin/bun'] = archive.read('bun-linux-x64-baseline/bun')
-    for script in ('hello.js', 'serve.js'):
+    for script in ('hello.js', 'server.js'):
         files['probe/' + script] = (FIXTURES / 'bun' / script).read_bytes()
+    files['probe/empty.js'] = (FIXTURES / 'empty.js').read_bytes()
     print('bun needs', check_needed(files, 'usr/bin/bun'))
     write('bun-probe', files.pop('usr/bin/bun'), files)
 

@@ -6,8 +6,9 @@
     python tools/test_app_compat.py nginx ose bricktag cloudreve
 
     python tools/build_app_compat.py node-probe bun-probe
-    cargo xtask probe-boot --service node-probe --service bun-probe
-    python tools/test_app_compat.py node bun
+    cargo xtask probe-boot --service node-probe --service bun-probe --service node-serve --service bun-serve
+    python tools/test_app_compat.py node bun node-serve bun-serve
+    python tools/test_app_compat.py node-bench bun-bench node-serve bun-serve --load      (figures)
 
 Each name is a set of cases: a server is started under linuxd and asked over its forwarded
 port; a runtime probe runs its scripts and must print their last line. Never deploys or
@@ -41,7 +42,7 @@ BASE = 17000 + PORTS
 # Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward; the
 # first is gate's (it answers on port 80 too), so a trial's is one of the next.
 GUESTS = ['10.0.2.17', '10.0.2.18', '10.0.2.19', '10.0.2.20', '10.0.2.21']
-SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212}
+SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212, 'node-serve': 8080, 'bun-serve': 8080}
 
 
 def request(port, method, path, body=None, headers=None, timeout=60):
@@ -145,15 +146,51 @@ def check_cloudreve(port, t):
     return ', '.join(said)
 
 
-CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve}
+def check_hello(port, t):
+    """The tiny HTTP server of a runtime probe (node-serve, bun-serve), asked from this PC."""
+    r, data = request(port, 'GET', '/probe')
+    assert r.status == 200 and data.startswith(b'hello from '), (r.status, data[:100])
+    return f'GET /probe 200 {data!r}'
+
+
+CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello}
 # Runtime probes: (console command, the line that says it worked, seconds to wait).
 PROBES = {
     'node': [('run node-probe /probe/hello.js', b'node-probe: 1+1 = 2', 120),
-             ('run node-probe /probe/http.js', b'node-probe: http OK', 120),
              ('run node-probe /probe/features.js', b'node-features: done, 0 failed', 180)],
-    'bun': [('run bun-probe /probe/hello.js', b'bun-probe: 1+1 = 2', 120),
-            ('run bun-probe /probe/serve.js', b'bun-probe: http OK', 120)],
+    'bun': [('run bun-probe /probe/hello.js', b'bun-probe: 1+1 = 2', 120)],
 }
+# Measurements (a figure each, not a gate): start-up time of a runtime, and with --load the
+# requests a second of node-serve and bun-serve.
+BENCH = {'node-bench': 'node-probe', 'bun-bench': 'bun-probe'}
+
+
+def load(port, seconds, connections):
+    """Keep-alive GETs from `connections` threads for `seconds`: (requests, errors, latencies ms)."""
+    import threading
+    counts, errors, times = [0] * connections, [], [[] for _ in range(connections)]
+    stop = time.monotonic() + seconds
+
+    def client(k):
+        try:
+            c = http.client.HTTPConnection('127.0.0.1', port, timeout=30)
+            while time.monotonic() < stop:
+                start = time.perf_counter()
+                c.request('GET', '/')
+                r = c.getresponse()
+                body = r.read()
+                assert r.status == 200 and body.startswith(b'hello from'), (r.status, body[:40])
+                times[k].append((time.perf_counter() - start) * 1000)
+                counts[k] += 1
+            c.close()
+        except Exception as e:
+            errors.append(repr(e))
+    threads = [threading.Thread(target=client, args=(k,)) for k in range(connections)]
+    for th in threads: th.start()
+    for th in threads: th.join()
+    return sum(counts), errors, sorted(x for l in times for x in l)
+
+
 UNSUPPORTED = re.compile(rb'linuxd: (\S+): unsupported syscall (\d+) \(([^)]*)\)')
 
 
@@ -198,7 +235,9 @@ def find_port(name, index, wait, t):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('names', nargs='+', choices=sorted(CHECKS) + sorted(PROBES))
+    parser.add_argument('names', nargs='+', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
+    parser.add_argument('--load', action='store_true', help='node-serve, bun-serve: also requests a second from this PC, 1 and 16 keep-alive connections')
+    parser.add_argument('--seconds', type=int, default=10, help='length of a load run')
     parser.add_argument('--smp', default='2')
     parser.add_argument('--memory', default='4096')
     parser.add_argument('--wait', type=int, default=90, help='seconds a server has to answer on its port')
@@ -259,6 +298,15 @@ def main():
                     port = find_port(name, index, options.wait, t)
                     return CHECKS[name](port, t)
                 case(name, 'start and answer', serve)
+                if results[-1][2] and options.load and CHECKS[name] is check_hello:
+                    def loaded(name=name, index=index):
+                        port, said = find_port(name, index, options.wait, t), []
+                        for connections in (1, 16):
+                            n, errors, times = load(port, options.seconds, connections)
+                            assert n and not errors, errors[:3]
+                            said.append(f'{connections} connection(s): {n / options.seconds:.0f} requests/s, median {times[len(times) // 2]:.2f} ms, p99 {times[int(len(times) * .99)]:.2f} ms')
+                        return '; '.join(said)
+                    case(name, f'load from this PC, {options.seconds} s a run', loaded)
                 if results[-1][2] and name == 'cloudreve':
                     def again(name=name, index=index):
                         t.shell(f'stop {name}', timeout=30, need=False)
@@ -274,6 +322,20 @@ def main():
                 print(t.shell('ps', timeout=10, need=False).decode(errors='replace'), flush=True)
                 t.shell(f'stop {name}', timeout=30, need=False)
                 time.sleep(1)
+            for name in options.names:
+                program = BENCH.get(name)
+                if not program: continue
+
+                def startup(program=program):
+                    took = []
+                    for _ in range(4):
+                        start = time.monotonic()
+                        t.shell(f'run {program} /probe/empty.js', b'probe: started', 120)
+                        took.append(time.monotonic() - start)
+                        t.until(b'no such marker', 2, need=False)
+                    return 'first ' + f'{took[0] * 1000:.0f} ms, then ' + ', '.join(f'{x * 1000:.0f}' for x in took[1:]) + ' ms (from the console command to the first line the script prints)'
+                case(name, 'start-up time', startup)
+
             for name in options.names:
                 for command, marker, timeout in PROBES.get(name, ()):
                     if options.only and options.only not in command: continue

@@ -1,5 +1,5 @@
 # Runtime probe (docs/app-compat-status.md): the official Node.js LTS build for glibc
-# (tools/build_app_compat.py node-probe). `run node-probe /probe/http.js` runs another script.
+# (tools/build_app_compat.py node-probe). `run node-probe /probe/features.js` runs another script.
 [program]
 name = "node-probe"
 abi = "linux"

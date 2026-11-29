@@ -1,0 +1,20 @@
+# Runtime probe (docs/app-compat-status.md): bun's tiny HTTP server on port 8080 of an
+# address of its own, asked from outside (a program started at the console has no network
+# to listen on). bun-probe's binary and root file system (tools/build_app_compat.py bun-probe).
+[program]
+name = "bun-serve"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service bun-probe --service bun-serve`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "bun-serve"
+binary = "bun-probe"
+args = "/probe/server.js"
+rootfs = "bun-probe-rootfs.tar"
+mounts = ["/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

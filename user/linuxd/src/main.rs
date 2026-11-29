@@ -415,8 +415,11 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let (tcap, index) = process::new_thread(process, loaded.entry, loaded.rsp, priority).map_err(|e| alloc::format!("thread: errno {e}"))?;
 
     let mut fds = Vec::new();
+    // Open for reading and writing, as a terminal's three descriptors are on Linux: libuv
+    // (Node.js) takes a terminal whose F_GETFL says O_RDONLY as not writable, and every
+    // console.log failed with EPIPE without a write being tried.
     for _ in 0..3 {
-        fds.push(Some(Fd::new(FdKind::Console, 0, 0)));
+        fds.push(Some(Fd::new(FdKind::Console, crate::linux::O_RDWR, 0)));
     }
     let cwd = vfs.lookup("/").unwrap_or(vfs::ROOT);
     st.tasks[slot] = Some(alloc::sync::Arc::new(TaskCell::new(Task {

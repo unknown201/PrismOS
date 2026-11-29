@@ -1,5 +1,5 @@
 # Runtime probe (docs/app-compat-status.md): the official bun build for glibc, baseline
-# CPUs (tools/build_app_compat.py bun-probe). `run bun-probe /probe/serve.js` runs another script.
+# CPUs (tools/build_app_compat.py bun-probe). `run bun-probe /probe/empty.js` runs another script.
 [program]
 name = "bun-probe"
 abi = "linux"
