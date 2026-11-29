@@ -890,6 +890,30 @@ pub mod net {
     /// TCP_NODELAY: data[0] = handle, data[1] != 0 sends small segments at once (Nagle's
     /// algorithm off). On a listener it applies to the connections it accepts from then on.
     pub const TCP_NODELAY: u64 = 48;
+    /// A watch set: the TCP handles of the caller's network whose readiness changed since
+    /// the caller last asked, so a wait over many connections costs what changed, not what
+    /// is registered (an epoll instance). Request: data[0] = bits, one Notification cap
+    /// (SEND), signalled with the bits when a handle of the set changes. Reply label 0:
+    /// data[0] = the set's id; E_LIMIT: the network has WATCH_SETS sets already.
+    pub const TCP_WATCH: u64 = 49;
+    /// Request: data[0] = set, data[1] = handle. The handle joins the set (leaving another
+    /// set or a TCP_SUBSCRIBE subscription) and is listed at once, so the first
+    /// TCP_WATCH_TAKE tells its readiness as it is. Label 1: no such set or handle.
+    pub const TCP_WATCH_ADD: u64 = 50;
+    /// Request: data[0] = set, data[1] = handle. The handle leaves the set.
+    pub const TCP_WATCH_REMOVE: u64 = 51;
+    /// Request: data[0] = set. Reply label 0: data[0] = handles still listed after this
+    /// reply, then pairs (handle, readiness bits READY_* as of now) of the handles whose
+    /// readiness changed since they were last taken, at most WATCH_PAIRS; they leave the
+    /// list. A handle's own receive, send or accept that changes its readiness lists it
+    /// too (without a signal), so what the caller remembers stays true.
+    pub const TCP_WATCH_TAKE: u64 = 52;
+    /// Request: data[0] = set. The set ends; its handles stay open, in no set.
+    pub const TCP_WATCH_CLOSE: u64 = 53;
+    pub const WATCH_PAIRS: usize = (super::IPC_DATA_WORDS - 1) / 2;
+    /// Watch sets a network may have (a program that dies without closing its set leaves
+    /// it until the network goes).
+    pub const WATCH_SETS: usize = 64;
     /// The largest datagram payload carried (an Ethernet MTU minus IPv4 and UDP headers).
     pub const UDP_MAX_BYTES: usize = 1472;
 }

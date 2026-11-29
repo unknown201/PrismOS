@@ -56,8 +56,8 @@ pub(crate) struct Desc {
     pub kind: Kind,
     /// The O_ flags it was opened with (access mode, O_APPEND, O_NONBLOCK).
     pub flags: i64,
-    /// The epoll instance a socket is registered in (its notification).
-    pub epoll: Option<prism_abi::CapSlot>,
+    /// The epoll instance a socket is registered in (its watch set at netd).
+    pub epoll: Option<u64>,
 }
 
 pub struct Files {

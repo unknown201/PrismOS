@@ -89,10 +89,10 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
-netd signals a bit when any subscribed socket changes, a kernel timer signals another, a
-wake-up from another thread a third. The loop then asks netd which sockets are ready
-(`TCP_READY`, 120 handles a call today). If that list call shows up in profiles, netd gets
-a "changed since last asked" call; that is a netd change, not a kernel one.
+netd signals a bit when any socket of the instance's watch set changes, a kernel timer
+signals another, a wake-up from another thread a third. The loop then takes from netd the
+sockets that changed, with their readiness (`TCP_WATCH_TAKE`; see "The network path").
+That is a netd change, not a kernel one.
 
 ### W^X
 
@@ -152,7 +152,7 @@ Risks worth naming now:
 | M2, top half | waits for M0: musl's pthreads on it |
 | M3, kernel and bottom half | done and tested: K3, K4, K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (8 steps), `linux/signal-async`'s AVX case |
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
-| M4, sockets and waiting | partly done and tested: TCP on netd, `eventfd2`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) in `user/prism-posix/src/net.rs`. `run posix-serve`: 10 steps, then an HTTP server in one epoll loop |
+| M4, sockets and waiting | partly done and tested: TCP on netd, `eventfd2`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) in `user/prism-posix/src/net.rs`, on netd's watch sets (a wait costs what changed, not what is registered), several threads waiting on one instance. `run posix-serve`: 12 steps, then an HTTP server in one epoll loop |
 | M4, rest | not built: UDP, name lookup, AF_UNIX, timerfd, pipes, `poll`/`select`, frame-based sends for large buffers; the libuv backend waits for M0 |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
@@ -164,8 +164,14 @@ volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app
 Known limits so far:
 
 - No console input, no file-backed `mmap`, addresses only inside the libc's own 1 TiB arena.
-- One thread waits on an epoll instance at a time; a wait's cost grows with the sockets
-  registered (see "The network path").
+- An edge-triggered item is reported when netd's view of it changes; more data arriving on
+  a socket that was readable already is no new edge (a program that reads until EAGAIN
+  after each report is not affected).
+- netd's own poll costs in proportion to all the sockets of a network (see "The network
+  path"): with 500 idle connections that, not the program's wait, is what limits a server.
+- A program that dies without closing its epoll instance leaves its watch set at netd
+  until its network goes (64 sets a network). Watch sets are not carried when a workload's
+  interface moves to another node (nor were subscriptions).
 - The two limits under "Open limits" below.
 - Random bytes on a CPU without RDRAND or RDSEED are seeded from timing jitter alone.
 - The libc's one lock is a spin lock; with many threads it wants to become a futex lock.
@@ -193,18 +199,73 @@ sleep; under linuxd each of those is a trap to linuxd first.
 
 What netd could change to make the native path cheaper, in order of worth:
 
-1. **A list of changed handles per subscriber.** Today a wait asks for the readiness of
-   every registered socket (`TCP_READY`, 120 handles a call): its cost grows with the
-   sockets registered, not with the ones that are ready. netd already knows which
-   connection it signalled for; a call that returns those (handle, readiness) pairs and
-   clears the list would make a wait cost what is ready. This is the one thing between the
-   present wait and one that scales, and it is why "cost does not grow with idle handles"
-   is not met yet.
+1. **A list of changed handles per subscriber. Done** (below, "Watch sets").
 2. **Receive with the readiness answer.** Returning the first bytes of a ready connection
    with its readiness would save the separate `TCP_RECV` for small requests (three calls a
    request become two).
 3. **A shared ring per connection** (memory both sides map) would remove the IPC from sends
    and receives altogether; that is a larger design and belongs with the send-path work.
+
+### Watch sets (done)
+
+Before, a wait asked netd for the readiness of every registered socket (`TCP_READY`, 120
+handles a call), so its cost grew with the sockets registered. Now an epoll instance has
+one watch set at netd (`net::TCP_WATCH`, `TCP_WATCH_ADD`, `_REMOVE`, `_TAKE`, `_CLOSE` in
+`crates/prism-abi`; `WatchSet` in `user/netd/src/main.rs`). netd lists in it each handle
+whose readiness changed, once, and signals the instance's notification; a handle's own
+receive, send or accept that changes its readiness lists it without a signal. A wait is
+one `TCP_WATCH_TAKE` (up to 59 handles with their readiness as of the call), then the
+program reports from what it remembers of each socket: registered, idle sockets cost
+nothing. A set lives in its caller's network's table, like the handles: a caller reaches
+only its own network's sets and handles. One notification capability a set, where there
+was one a socket.
+
+Several threads may wait on one instance: one of them at a time polls (asks netd, sleeps
+on the notification), the others sleep on a futex word and take turns; a thread that
+leaves with events wakes the next, which finds what was left over without sleeping.
+
+Measured (WHPX, 2 CPUs, `-cpu Nehalem`, load from the build PC, 8 s a run, one boot each;
+`python tools/test_app_compat.py posix-serve --load --idle 500 --seconds 8`):
+
+| requests/s (median latency) | 1 connection | 16 connections | 16 beside 500 idle |
+|---|---|---|---|
+| before (same netd, the old wait) | 2,804 (0.33 ms) | 8,543 (1.69 ms) | 2,774 (5.59 ms) |
+| after | 2,708 (0.34 ms) | 9,524 (1.52 ms) | 2,920 (5.14 ms) |
+
+Two runs of the old code in the earlier session gave 9,475 and 9,074 at 16 connections,
+so the gain there (one call fewer is not it: a wait is one call either way) is within
+what runs differ by. The idle connections are opened by the server to itself
+(`GET /idle/500`), because QEMU's user network on Windows carries no more than 64
+connections from the host (seen with the old wait: the 65th timed out, and 16 beside 60 were refused); each is
+therefore two sockets at netd, 1,000 in all.
+
+Where the CPU goes in the native run (kernel profiler, `PRISM_KERNEL_PROF=1 cargo xtask
+build`, `PRISM_TEST_PROF=1`, 8 s, the new code; `python tools/prof_symbols.py` names the
+addresses):
+
+| CPU samples | 16 connections (8,395 requests/s) | 16 beside 500 idle (2,766) |
+|---|---|---|
+| netd | 74.6 % | 94.8 % |
+| the server (`posix-check`) | 11.5 % | 0.8 % |
+| idle | 13.6 % | 4.0 % |
+
+Under linuxd the same test had netd at 42.8 %, Node at 17.7 % and linuxd at 11.7 % of a
+slower run. So with many idle connections the program's wait is no longer a cost at all
+(0.8 %), and what limits the server is netd's own poll: every poll walks every socket of
+the network (`continue_tcp` for each entry, and smoltcp's egress and ingress loops over
+its socket set; `poll_thread`, `seq_to_transmit`, `dispatch` and `InterfaceInner::now`
+lead the profile). At 1,000 sockets and about two polls a request that is most of both
+CPUs.
+
+What that says about the other two changes: neither is justified by these numbers.
+Change 2 would save one of three calls of a program that uses 11.5 % of the CPU, and
+change 3 is a larger design for the same 11.5 %. The cost is inside netd: at 16
+connections the card (`virtio::Nic::flush`, a notification per send under WHPX) and the
+two threads meeting at the stack's lock, at 500 the per-socket walk. The change that
+these numbers ask for is a fourth one, not built: netd's poll in proportion to the
+sockets that have something to do (a list of dirty connections for `continue_tcp`, and
+in the vendored smoltcp a lookup by address and port for ingress and a list of sockets
+with something to send for egress).
 
 ## Open limits (asked to close; not closed)
 

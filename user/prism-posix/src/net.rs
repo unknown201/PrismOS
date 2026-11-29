@@ -5,22 +5,28 @@
 //! `TCP_RECV`, a send `TCP_SEND` (up to about 950 bytes each; more goes in more calls).
 //! Under linuxd the same call is a trap to linuxd and linuxd's IPC to netd.
 //!
-//! Waiting: an epoll instance owns one kernel notification. Every socket in it is
-//! subscribed at netd to that notification, an eventfd in it signals it when written, and
-//! a kernel timer signals it for a timeout. `epoll_wait` asks netd for the readiness of
-//! its sockets (`TCP_READY`, 120 handles a call), and sleeps on the notification when
-//! nothing is ready. So a wait that finds nothing costs one call to netd per 120 sockets
-//! registered: it grows with the registered sockets, not only with the ready ones. Making
-//! it independent of the idle ones needs netd to keep a list of changed handles per
-//! subscriber (see the proposal); that is not built.
+//! Waiting: an epoll instance owns one kernel notification and, once it holds a socket,
+//! one watch set at netd (`TCP_WATCH`). netd lists in the set every socket of it whose
+//! readiness changed and signals the notification; an eventfd in the instance signals it
+//! when written, and a kernel timer signals it for a timeout. `epoll_wait` takes the
+//! changed sockets with their readiness (`TCP_WATCH_TAKE`, one call for up to 59 changes),
+//! remembers what each socket is, and reports from the ones that have something to
+//! report. So a wait costs one call to netd plus work for what changed and what is ready;
+//! sockets that are registered and idle cost nothing. Several threads may wait on one
+//! instance (see `epoll_wait`).
 //!
-//! One thread waits on an epoll instance at a time (a notification wakes one waiter).
+//! Edge-triggered items are reported when netd's view of them changes (readable or not,
+//! writable or not, open or not): more data arriving on a socket that was readable
+//! already is not a new edge, as it would be on Linux. A program that reads until EAGAIN
+//! after each report, as edge-triggered programs must, is not affected.
+//!
 //! A blocking call on a socket (no O_NONBLOCK) waits on a notification of its own and then
 //! gives the socket back to its epoll instance, if it is in one.
 //!
 //! Not here yet: UDP, name lookup, AF_UNIX, timerfd, pipes, `poll`/`select`, sends from a
 //! frame for large buffers.
 
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicU32, Ordering};
@@ -80,19 +86,47 @@ pub struct Event {
     watchers: Mutex<Vec<CapSlot>>,
 }
 
+enum Source {
+    /// A connection or listener: its handle at netd.
+    Socket(u64),
+    Event(Arc<Event>),
+}
+
 struct Item {
-    fd: i64,
     desc: Arc<Mutex<Desc>>,
+    source: Source,
     events: u32,
     data: u64,
+    /// What it is now, as epoll event bits: a socket's from netd's last word on it, an
+    /// eventfd's asked at each wait.
+    state: u32,
     /// What was last reported (edge-triggered: only a change is reported again).
     last: u32,
     disabled: bool,
 }
 
+struct Inner {
+    /// The registered descriptors.
+    items: BTreeMap<i64, Item>,
+    /// netd handle to descriptor, for the changes netd tells by handle.
+    by_handle: BTreeMap<u64, i64>,
+    /// The descriptors a wait has something to report for: all a wait looks at.
+    active: BTreeSet<i64>,
+    /// The eventfds among the items.
+    events: Vec<i64>,
+    /// The watch set at netd (made with the first socket).
+    set: Option<u64>,
+    /// A thread is the poller (see `epoll_wait`).
+    polling: bool,
+    /// Where the next wait starts looking in `active`.
+    cursor: i64,
+}
+
 pub struct Epoll {
     ntf: CapSlot,
-    items: Mutex<Vec<Item>>,
+    inner: Mutex<Inner>,
+    /// Changes when the poller leaves: what the other waiting threads sleep on.
+    turn: AtomicU32,
 }
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
@@ -127,8 +161,8 @@ fn wait_for(desc: &Arc<Mutex<Desc>>, handle: u64, want: u64) -> Result<(), i64> 
         let _ = ipc::wait(ntf);
     }
     let back = desc.lock().epoll;
-    if let Some(ep) = back {
-        subscribe(handle, ep, BIT_SOCKET);
+    if let Some(set) = back {
+        let _ = call(ipc::Message::new(n::TCP_WATCH_ADD).word(set).word(handle));
     }
     let _ = prism_rt::cap::delete(ntf);
     Ok(())
@@ -277,6 +311,9 @@ pub fn close(sock: Sock) {
         }
         Sock::Epoll(ep) => {
             if let Ok(ep) = Arc::try_unwrap(ep) {
+                if let Some(set) = ep.inner.lock().set {
+                    let _ = call(ipc::Message::new(n::TCP_WATCH_CLOSE).word(set));
+                }
                 let _ = prism_rt::cap::delete(ep.ntf);
             }
         }
@@ -284,14 +321,102 @@ pub fn close(sock: Sock) {
     }
 }
 
-impl Epoll {
-    /// A descriptor leaves this instance (it is being closed).
-    pub(crate) fn remove(&self, fd: i64, desc: &Arc<Mutex<Desc>>) {
-        self.items.lock().retain(|i| !(i.fd == fd && Arc::ptr_eq(&i.desc, desc)));
+// --- epoll ------------------------------------------------------------------------------------
+
+fn epoll_bits(bits: u64) -> u32 {
+    let mut ev = 0;
+    if bits & n::READY_RECV != 0 {
+        ev |= EPOLLIN;
+    }
+    if bits & n::READY_SEND != 0 {
+        ev |= EPOLLOUT;
+    }
+    if bits & n::READY_FINISHED != 0 {
+        ev |= EPOLLIN | EPOLLRDHUP;
+    }
+    if bits & n::READY_ERROR != 0 {
+        ev |= EPOLLERR | EPOLLHUP;
+    }
+    ev
+}
+
+impl Item {
+    /// Whether a wait has something to report for it.
+    fn wants(&self) -> bool {
+        // Errors and hang-ups are reported whether asked for or not.
+        let ready = self.state & (self.events | EPOLLERR | EPOLLHUP);
+        !self.disabled && if self.events & EPOLLET != 0 { ready & !self.last != 0 } else { ready != 0 }
     }
 }
 
-// --- epoll ------------------------------------------------------------------------------------
+impl Inner {
+    /// What descriptor `fd` is now; it joins or leaves the items a wait looks at.
+    fn update(&mut self, fd: i64, state: u32) {
+        let Some(item) = self.items.get_mut(&fd) else { return };
+        item.state = state;
+        // Edge-triggered: what went away may be reported when it comes back.
+        item.last &= state;
+        if item.wants() {
+            self.active.insert(fd);
+        } else {
+            self.active.remove(&fd);
+        }
+    }
+
+    fn forget(&mut self, fd: i64) -> Option<Item> {
+        let item = self.items.remove(&fd)?;
+        self.active.remove(&fd);
+        self.events.retain(|&e| e != fd);
+        if let Source::Socket(h) = &item.source {
+            self.by_handle.remove(h);
+        }
+        Some(item)
+    }
+}
+
+impl Epoll {
+    fn new(ntf: CapSlot) -> Epoll {
+        Epoll {
+            ntf,
+            inner: Mutex::new(Inner { items: BTreeMap::new(), by_handle: BTreeMap::new(), active: BTreeSet::new(), events: Vec::new(), set: None, polling: false, cursor: 0 }),
+            turn: AtomicU32::new(0),
+        }
+    }
+
+    /// A descriptor leaves this instance (it is being closed; netd forgets a closed
+    /// handle's set by itself).
+    pub(crate) fn remove(&self, fd: i64, desc: &Arc<Mutex<Desc>>) {
+        let mut g = self.inner.lock();
+        if g.items.get(&fd).is_some_and(|i| Arc::ptr_eq(&i.desc, desc)) {
+            g.forget(fd);
+        }
+    }
+
+    /// The instance's watch set at netd, made with its first socket.
+    fn set(&self) -> Result<u64, i64> {
+        if let Some(set) = self.inner.lock().set {
+            return Ok(set);
+        }
+        let r = call(ipc::Message::new(n::TCP_WATCH).word(BIT_SOCKET).cap(self.ntf))?;
+        if r.label() != 0 {
+            return Err(EMFILE);
+        }
+        let made = r.word(0);
+        let mut g = self.inner.lock();
+        match g.set {
+            // Another thread made one meanwhile.
+            Some(set) => {
+                drop(g);
+                let _ = call(ipc::Message::new(n::TCP_WATCH_CLOSE).word(made));
+                Ok(set)
+            }
+            None => {
+                g.set = Some(made);
+                Ok(made)
+            }
+        }
+    }
+}
 
 fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
     let desc = with(|st| st.files.get(fd))?;
@@ -302,131 +427,216 @@ fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
         let e = unsafe { bytes(event, 12)? };
         (u32::from_le_bytes(e[..4].try_into().unwrap()), u64::from_le_bytes(e[4..12].try_into().unwrap()))
     };
-    let mut items = ep.items.lock();
-    let at = items.iter().position(|i| i.fd == fd && Arc::ptr_eq(&i.desc, &desc));
-    match (op, at) {
+    let known = ep.inner.lock().items.get(&fd).is_some_and(|i| Arc::ptr_eq(&i.desc, &desc));
+    match (op, known) {
         // EPOLL_CTL_ADD
-        (1, None) => {
-            {
-                let mut d = desc.lock();
-                match &d.kind {
-                    Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => {
-                        subscribe(*handle, ep.ntf, BIT_SOCKET);
-                        d.epoll = Some(ep.ntf);
+        (1, false) => {
+            let source = match &desc.lock().kind {
+                Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Source::Socket(*handle),
+                Kind::Net(Sock::Event(e)) => Source::Event(e.clone()),
+                // Files are always ready on Linux too and may not be added (EPERM).
+                _ => return Err(crate::EPERM),
+            };
+            match source {
+                Source::Socket(handle) => {
+                    let set = ep.set()?;
+                    {
+                        let mut g = ep.inner.lock();
+                        g.items.insert(fd, Item { desc: desc.clone(), source: Source::Socket(handle), events, data, state: 0, last: 0, disabled: false });
+                        g.by_handle.insert(handle, fd);
                     }
-                    Kind::Net(Sock::Event(e)) => e.watchers.lock().push(ep.ntf),
-                    // Files are always ready on Linux too and may not be added (EPERM).
-                    _ => return Err(crate::EPERM),
+                    // The item is known before netd lists the handle: what it is now comes
+                    // with the next take, and wakes a wait that is asleep.
+                    let added = call(ipc::Message::new(n::TCP_WATCH_ADD).word(set).word(handle)).is_ok_and(|r| r.label() == 0);
+                    if !added {
+                        ep.inner.lock().forget(fd);
+                        return Err(EBADF);
+                    }
+                    desc.lock().epoll = Some(set);
+                }
+                Source::Event(e) => {
+                    e.watchers.lock().push(ep.ntf);
+                    let mut g = ep.inner.lock();
+                    g.items.insert(fd, Item { desc: desc.clone(), source: Source::Event(e), events, data, state: 0, last: 0, disabled: false });
+                    g.events.push(fd);
+                    drop(g);
+                    let _ = ipc::signal(ep.ntf, BIT_WAKE);
                 }
             }
-            items.push(Item { fd, desc, events, data, last: 0, disabled: false });
-            // What is ready already must be seen by a wait that is asleep or about to be.
-            let _ = ipc::signal(ep.ntf, BIT_WAKE);
             Ok(0)
         }
-        (1, Some(_)) => Err(EEXIST),
+        (1, true) => Err(EEXIST),
         // EPOLL_CTL_MOD
-        (3, Some(i)) => {
-            items[i].events = events;
-            items[i].data = data;
-            items[i].last = 0;
-            items[i].disabled = false;
+        (3, true) => {
+            let mut g = ep.inner.lock();
+            if let Some(item) = g.items.get_mut(&fd) {
+                item.events = events;
+                item.data = data;
+                item.last = 0;
+                item.disabled = false;
+                let state = item.state;
+                g.update(fd, state);
+            }
+            drop(g);
             let _ = ipc::signal(ep.ntf, BIT_WAKE);
             Ok(0)
         }
         // EPOLL_CTL_DEL
-        (2, Some(i)) => {
-            let item = items.remove(i);
-            let mut d = item.desc.lock();
-            d.epoll = None;
-            if let Kind::Net(Sock::Event(e)) = &d.kind {
-                e.watchers.lock().retain(|&w| w != ep.ntf);
+        (2, true) => {
+            let (item, set) = {
+                let mut g = ep.inner.lock();
+                (g.forget(fd), g.set)
+            };
+            match item.map(|i| i.source) {
+                Some(Source::Socket(handle)) => {
+                    desc.lock().epoll = None;
+                    if let Some(set) = set {
+                        let _ = call(ipc::Message::new(n::TCP_WATCH_REMOVE).word(set).word(handle));
+                    }
+                }
+                Some(Source::Event(e)) => e.watchers.lock().retain(|&w| w != ep.ntf),
+                None => {}
             }
             Ok(0)
         }
-        (2 | 3, None) => Err(ENOENT),
+        (2 | 3, false) => Err(ENOENT),
         _ => Err(EINVAL),
     }
 }
 
-/// What is ready among the instance's items, as epoll event bits per item.
-fn scan(items: &mut [Item]) -> Vec<u32> {
-    let mut found = alloc::vec![0u32; items.len()];
-    // The sockets' readiness, 120 handles a call to netd.
-    let socks: Vec<(usize, u64)> = items.iter().enumerate().filter(|(_, i)| !i.disabled).filter_map(|(k, i)| handle_of(&i.desc.lock()).map(|h| (k, h))).collect();
-    for group in socks.chunks(prism_abi::IPC_DATA_WORDS) {
-        let mut m = ipc::Message::new(n::TCP_READY);
-        for &(_, h) in group {
-            m = m.word(h);
+/// Ask netd which of the instance's sockets changed since the last time, and remember
+/// what each is now. One call for up to `WATCH_PAIRS` changes, however many are registered.
+fn take(ep: &Epoll) {
+    let Some(set) = ep.inner.lock().set else { return };
+    loop {
+        let mut pairs = [(0u64, 0u64); n::WATCH_PAIRS];
+        let (count, more) = match call(ipc::Message::new(n::TCP_WATCH_TAKE).word(set)) {
+            Ok(r) if r.label() == 0 => {
+                let count = (r.len().saturating_sub(1) / 2).min(n::WATCH_PAIRS);
+                for (k, p) in pairs[..count].iter_mut().enumerate() {
+                    *p = (r.word(1 + 2 * k), r.word(2 + 2 * k));
+                }
+                (count, r.word(0) != 0)
+            }
+            _ => return,
+        };
+        let mut g = ep.inner.lock();
+        for &(handle, bits) in &pairs[..count] {
+            // A handle closed or removed meanwhile is not in the map.
+            if let Some(&fd) = g.by_handle.get(&handle) {
+                g.update(fd, epoll_bits(bits));
+            }
         }
-        let Ok(r) = call(m) else { continue };
-        for (j, &(k, _)) in group.iter().enumerate() {
-            let bits = r.word(j);
-            let mut ev = 0;
-            if bits & n::READY_RECV != 0 {
-                ev |= EPOLLIN;
-            }
-            if bits & n::READY_SEND != 0 {
-                ev |= EPOLLOUT;
-            }
-            if bits & n::READY_FINISHED != 0 {
-                ev |= EPOLLIN | EPOLLRDHUP;
-            }
-            if bits & n::READY_ERROR != 0 {
-                ev |= EPOLLERR | EPOLLHUP;
-            }
-            found[k] = ev;
+        if !more {
+            return;
         }
     }
-    for (k, i) in items.iter().enumerate() {
-        if !i.disabled
-            && let Kind::Net(Sock::Event(e)) = &i.desc.lock().kind
-        {
-            found[k] = EPOLLOUT | if *e.count.lock() != 0 { EPOLLIN } else { 0 };
-        }
-    }
-    found
 }
 
+/// Write up to `max` events for the items that have something to report. The search
+/// starts after the last descriptor reported, so a busy low descriptor does not starve
+/// the others.
+fn gather(ep: &Epoll, out: i64, max: usize) -> Result<usize, i64> {
+    let mut g = ep.inner.lock();
+    // Eventfds are this program's own: asked here (a handful at most).
+    for k in 0..g.events.len() {
+        let fd = g.events[k];
+        let state = match g.items.get(&fd).map(|i| &i.source) {
+            Some(Source::Event(e)) => EPOLLOUT | if *e.count.lock() != 0 { EPOLLIN } else { 0 },
+            _ => continue,
+        };
+        g.update(fd, state);
+    }
+    let start = g.cursor;
+    let (mut from, mut wrapped, mut count) = (start, false, 0usize);
+    while count < max {
+        let fd = match g.active.range(from..).next().copied() {
+            Some(fd) if !wrapped || fd < start => fd,
+            None if !wrapped => {
+                wrapped = true;
+                from = i64::MIN;
+                continue;
+            }
+            _ => break,
+        };
+        from = fd + 1;
+        let Some(item) = g.items.get_mut(&fd) else {
+            g.active.remove(&fd);
+            continue;
+        };
+        let ready = item.state & (item.events | EPOLLERR | EPOLLHUP);
+        let report = if item.events & EPOLLET != 0 { ready & !item.last } else { ready };
+        item.last = ready;
+        if report != 0 {
+            // SAFETY: the C library's array of `max` packed epoll events.
+            let slot = unsafe { bytes_mut(out + count as i64 * 12, 12)? };
+            slot[..4].copy_from_slice(&report.to_le_bytes());
+            slot[4..].copy_from_slice(&item.data.to_le_bytes());
+            count += 1;
+            if item.events & EPOLLONESHOT != 0 {
+                item.disabled = true;
+            }
+        }
+        if !item.wants() {
+            g.active.remove(&fd);
+        }
+    }
+    g.cursor = from;
+    Ok(count)
+}
+
+/// Several threads may wait on one instance. One of them at a time is the poller: it asks
+/// netd and sleeps on the instance's notification. The others sleep on `turn` until the
+/// poller leaves with its events and wakes one of them to poll next, which finds what the
+/// first left over (more ready than it had room for) without sleeping.
 fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
     if max <= 0 {
         return Err(EINVAL);
     }
+    let max = max as usize;
     let deadline = (timeout_ms > 0).then(|| sys::uptime_us() + timeout_ms as u64 * 1000);
     loop {
-        let mut count = 0usize;
-        {
-            let mut items = ep.items.lock();
-            let found = scan(&mut items);
-            for (k, item) in items.iter_mut().enumerate() {
-                // Errors and hang-ups are reported whether asked for or not.
-                let ready = found[k] & (item.events | EPOLLERR | EPOLLHUP);
-                let report = if item.events & EPOLLET != 0 { ready & !item.last } else { ready };
-                item.last = ready;
-                if report == 0 || item.disabled || count >= max as usize {
-                    continue;
-                }
-                // SAFETY: the C library's array of `max` packed epoll events.
-                let slot = unsafe { bytes_mut(out + count as i64 * 12, 12)? };
-                slot[..4].copy_from_slice(&report.to_le_bytes());
-                slot[4..].copy_from_slice(&item.data.to_le_bytes());
-                count += 1;
-                if item.events & EPOLLONESHOT != 0 {
-                    item.disabled = true;
-                }
+        let seen = ep.turn.load(Ordering::Acquire);
+        let mine = {
+            let mut g = ep.inner.lock();
+            !core::mem::replace(&mut g.polling, true)
+        };
+        if !mine {
+            // What the poller has learnt so far, for a caller that will not wait.
+            if timeout_ms == 0 {
+                return gather(ep, out, max).map(|c| c as i64);
             }
+            let left = match deadline {
+                Some(d) => match d.checked_sub(sys::uptime_us()) {
+                    Some(left) if left > 0 => left,
+                    _ => return gather(ep, out, max).map(|c| c as i64),
+                },
+                None => 0,
+            };
+            let _ = thread::futex_wait(&ep.turn, seen, left);
+            continue;
         }
-        if count > 0 || timeout_ms == 0 {
-            return Ok(count as i64);
-        }
-        if let Some(d) = deadline {
-            let now = sys::uptime_us();
-            if now >= d {
-                return Ok(0);
+        let result = (|| {
+            loop {
+                take(ep);
+                let count = gather(ep, out, max)?;
+                if count > 0 || timeout_ms == 0 {
+                    return Ok(count as i64);
+                }
+                if let Some(d) = deadline {
+                    let now = sys::uptime_us();
+                    if now >= d {
+                        return Ok(0);
+                    }
+                    let _ = ipc::timer_set(ep.ntf, (d - now).div_ceil(1000), BIT_TIMER);
+                }
+                let _ = ipc::wait(ep.ntf);
             }
-            let _ = ipc::timer_set(ep.ntf, (d - now).div_ceil(1000), BIT_TIMER);
-        }
-        let _ = ipc::wait(ep.ntf);
+        })();
+        ep.inner.lock().polling = false;
+        ep.turn.fetch_add(1, Ordering::Release);
+        let _ = thread::futex_wake(0, ep.turn.as_ptr() as u64, 1);
+        return result;
     }
 }
 
@@ -446,7 +656,7 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
         }),
         nr::EVENTFD2 => Some(install(Sock::Event(Arc::new(Event { count: Mutex::new(a[0] as u32 as u64), version: AtomicU32::new(0), watchers: Mutex::new(Vec::new()) })), a[1])),
         nr::EPOLL_CREATE1 => Some(match ipc::notification_create() {
-            Ok(ntf) => install(Sock::Epoll(Arc::new(Epoll { ntf, items: Mutex::new(Vec::new()) })), a[0]),
+            Ok(ntf) => install(Sock::Epoll(Arc::new(Epoll::new(ntf))), a[0]),
             Err(_) => Err(EMFILE),
         }),
         nr::READ | nr::WRITE | nr::RECVFROM | nr::SENDTO | nr::BIND | nr::LISTEN | nr::ACCEPT | nr::ACCEPT4 | nr::CONNECT | nr::SHUTDOWN
