@@ -41,7 +41,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "recorderd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "sqlite-bench", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "recorderd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -85,7 +85,7 @@ struct Opts {
 
 /// Test programs: built into the base image for the QEMU tests, never part of a production
 /// volume (audit F5).
-const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"];
+const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "gpu-buffer-probe"];
 /// Test workloads among the system's manifests (user/manifests).
 const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief"];
 

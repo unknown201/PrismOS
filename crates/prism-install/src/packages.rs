@@ -89,7 +89,7 @@ pub const PACKAGES: &[Package] = &[
     // vim and git join this when they are built (Section 5).
     pkg("linux-tools", &["linux", "busybox"]),
     Package {
-        programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"],
+        programs: &["hello", "fault", "panic", "yield", "gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "gpu-buffer-probe"],
         manifests: &["vlan-a", "vlan-b", "vlan-c", "vlan-d", "gate-one", "gate-two", "infer", "burn", "rec-share", "share-holder", "share-mount-outside", "share-probe-bad", "share-probe-ro", "share-probe-rw", "share-thief", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief"],
         linux: &[
             "python-probe", "hello-linux", "echo-linux", "fork-linux", "loader-linux", "stress-linux", "detect-probe",
