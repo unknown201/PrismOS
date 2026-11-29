@@ -1,7 +1,7 @@
 """A ZFS dataset mounted writable as a share, in local snapshot QEMU, and real OpenZFS's
 opinion of what PrismOS wrote.
 
-    python tools/test_zfs_mount_rw.py
+    python tools/test_zfs_mount_rw.py [cut] [off] [load]     (cut and off unless said)
 
 Copies of the base test pool (out/zfs-vm/base0.img, base1.img: made by real OpenZFS,
 tools/fixtures/zfs-base.sh) are attached as USB disks beside the virtio system disk. The
@@ -43,8 +43,10 @@ def reader(disks, *command):
     return subprocess.run([POOL, 'file', ','.join(str(d) for d in disks), *command], capture_output=True, text=True)
 
 
-def main(clean):
-    how = 'turned off' if clean else 'power cut'
+def main(mode):
+    clean = mode == 'off'
+    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write'}[mode]
+    extra = []
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
         shutil.copyfile(VM / f'base{n}.img', disk)
@@ -133,6 +135,9 @@ def main(clean):
             before = available()
             run('cp /pool/photos/2024/random.bin /pool/photos/ours-dir/copy.bin')
             size = int(run('stat -c %s /pool/photos/2024/random.bin').split('prism> ')[-1].split()[0])
+            # (What is free is taken again at each commit: changes are committed within
+            # five seconds, as OpenZFS's transaction groups are.)
+            time.sleep(7)
             used = before - available()
             # What cannot be compressed takes its size from what is free (and a little more).
             assert size // 1024 <= used <= size // 1024 * 5 // 4 + 256, f'a {size} byte file took {used} KiB of the free space'
@@ -162,6 +167,26 @@ def main(clean):
             refused = run('cp /back/beside.bin /back/ours.bin', ok=False)
             assert 'Read-only' in refused, refused
             print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right, says what is free, and reads (only) the dataset beside it', flush=True)
+            if mode == 'load':
+                # A folder of 3000 files copied (a commit at each file made and each one
+                # closed: thousands of transaction groups), a large file that cannot be
+                # compressed, and then the power goes while another is being written.
+                started = time.monotonic()
+                run('cp -r /pool/many /pool/photos/many-copy', timeout=3000)
+                print(f'zfs-mount-rw ({how}): 3000 files copied in {time.monotonic() - started:.0f} s', flush=True)
+                started = time.monotonic()
+                run('dd if=/dev/urandom of=/pool/photos/big.bin bs=1048576 count=120', timeout=1500)
+                print(f'zfs-mount-rw ({how}): 120 MiB written in {time.monotonic() - started:.0f} s', flush=True)
+                sums['photos/big.bin'] = checksum('photos/big.bin')
+                serial.sendall(b'run zfs-write dd if=/dev/urandom of=/pool/photos/cut.bin bs=1048576 count=120' + bytes([13]))
+                until(rb'started zfs-write', 60)
+                time.sleep(8)
+                extra = ['cd /tank/skydrive && [ $(ls photos/many-copy | wc -l) -eq 3000 ] && diff -r many photos/many-copy',
+                         'cd /tank/skydrive && { [ ! -e photos/cut.bin ] || { [ $(stat -c %s photos/cut.bin) -le 125829120 ] && cat photos/cut.bin > /dev/null; }; }; ls -la photos | grep -c cut.bin; true']
+            if mode == 'cut':
+                # The power goes once the last change has had its commit: what is younger than
+                # the commit interval may be lost to a power cut, as on OpenZFS without fsync.
+                time.sleep(8)
             if clean:
                 # Turned off as its owner would: the pool is committed and handed back first.
                 text = shell('svc poweroff', rb'ZFS pool\(s\) handed back', 60)
@@ -188,7 +213,7 @@ def main(clean):
     importing = ['zpool import -d /dev/loop0 -d /dev/loop1 tank'] if clean else [
         "! zpool import -d /dev/loop0 -d /dev/loop1 tank 2>/tmp/refused; grep -q 'another system' /tmp/refused && grep -q hostid=50726973 /tmp/refused",
         'zpool import -f -d /dev/loop0 -d /dev/loop1 tank']
-    commands = ['zgenhostid -f 0a0b0c0d', zdb, *importing, expect,
+    commands = ['zgenhostid -f 0a0b0c0d', zdb, *importing, expect, *extra,
                 'cd /tank/skydrive && [ ! -e photos/small.bin ] && [ ! -e photos/ours-gone ] && [ ! -e many/file-with-a-long-enough-name-7.txt ] && [ $(ls many | wc -l) -eq 3000 ] && [ $(stat -c %s code/ours-cut.log) -eq 300000 ]',
                 "cd /tank/skydrive && [ \"$(stat -c '%a %u %g' code/ours-copy.log)\" = '644 1000 1000' ] && [ \"$(stat -c '%a %u %g %h' photos/ours-dir)\" = '755 0 0 2' ]",
                 "[ $(zfs userspace -H -p -n -o objused tank/skydrive | awk '{s+=$1} END {print s}') -eq $(find /tank/skydrive -exec stat -c %i {} + | sort -u | wc -l) ]",
@@ -209,6 +234,6 @@ def main(clean):
 
 
 if __name__ == '__main__':
-    for clean in ([False, True] if len(sys.argv) < 2 else [sys.argv[1] == 'off']):
-        main(clean)
+    for mode in (['cut', 'off'] if len(sys.argv) < 2 else sys.argv[1:]):
+        main(mode)
     print('zfs-mount-rw: OK')

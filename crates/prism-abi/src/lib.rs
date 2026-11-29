@@ -1811,6 +1811,9 @@ pub mod share {
     /// system imports them without being forced. Their mounts answer nothing after it.
     /// Reply 0, data[0] = pools handed back.
     pub const QUIESCE: u64 = 20;
+    /// From the share service's own timer thread (badge 0), every second: ZFS mounts
+    /// whose oldest uncommitted change is older than the commit interval commit.
+    pub const TICK: u64 = 21;
     /// CONNECT to a declared share: bytes "@<record name>" (needs a GRANT for the caller).
     pub const DECLARED: char = '@';
 

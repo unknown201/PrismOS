@@ -1295,6 +1295,12 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
             let label = text(msg, 0)?;
             svc.mount(&label, badge).map(|(t, path)| ipc::Message::new(0).word(t).bytes(path.as_bytes()))
         }
+        share::TICK if badge == 0 => {
+            for m in svc.zfs.iter_mut() {
+                m.tick();
+            }
+            Ok(ipc::Message::new(0))
+        }
         share::QUIESCE if badge == 0 => {
             let mut handed = 0;
             for m in svc.zfs.iter_mut() {
@@ -1391,11 +1397,9 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
     }
     match msg.label() {
         share::CLOSE => {
-            // What was written through this handle is committed when it closes.
-            let wrote = svc.zopens[slot].take().is_some_and(|o| o.wrote);
-            if wrote {
-                svc.zfs[mount].commit()?;
-            }
+            // (What was written through it is committed with the mount's next commit:
+            // within seconds, or at once by a FLUSH before the close.)
+            svc.zopens[slot] = None;
             Ok(ipc::Message::new(0))
         }
         share::FSTAT if svc.zfs[mount].writable() => svc.zfs[mount].stat(object).map(|d| ipc::Message::new(0).word(d[0]).word(d[1]).word(d[2]).word(d[3])),
@@ -1446,7 +1450,19 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
     }
 }
 
+/// Once a second, a word to the service's own loop (`share::TICK`): changes to ZFS pools
+/// are committed by age even when no request follows them.
+extern "C" fn tick_thread(_arg: u64) -> ! {
+    let ntf = ipc::notification_create().expect("tick notification");
+    loop {
+        let _ = ipc::timer_set(ntf, 1000, 1);
+        let _ = ipc::wait(ntf);
+        let _ = ipc::Message::new(share::TICK).call(SHARE_EP);
+    }
+}
+
 fn main(_arg: u64) {
+    prism_rt::thread::spawn(tick_thread, 0).expect("tick thread");
     // Off unless init says the host turned them on.
     let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
     let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new() };

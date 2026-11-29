@@ -35,11 +35,15 @@ from pathlib import Path
 # The pool the scenarios start from: 'base' (tools/fixtures/zfs-base.sh, small and fresh)
 # or 'aged' (tools/fixtures/zfs-aged.sh: the same files in a pool that has been used:
 # fragmented, many metaslabs, blocks shared by reflink copies). PRISM_ZFS_BASE or --base.
+# 'big' is zfs-base.sh run on two sparse 1.8 TiB images (tools/sparse_image.py make): the
+# real pool's geometry (16 GiB metaslabs, offsets past 2^32 sectors).
 BASE = os.environ.get('PRISM_ZFS_BASE', 'base')
 # PRISM_ZFS_HOST="ssh -i <key> -o BatchMode=yes root@<machine>": judge with that machine's
 # OpenZFS instead of the VM's (see on_host). For the Proxmox host's 2.3.4.
 HOST = os.environ.get('PRISM_ZFS_HOST', '')
 ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / 'tools'))
+import sparse_image  # noqa: E402  (copies that keep a large image's holes)
 VM = ROOT / 'out' / 'zfs-vm'
 INPUTS = VM / 'in'
 RW = ROOT / 'target' / 'debug' / 'examples' / 'rw.exe'
@@ -89,7 +93,7 @@ def base_hash(paths):
     if stamp not in known:
         copies = [VM / 'ref0.img', VM / 'ref1.img']
         for n, image in enumerate(copies):
-            shutil.copyfile(VM / f'{BASE}{n}.img', image)
+            sparse_image.copy(VM / f'{BASE}{n}.img', image)
         done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--disk', str(copies[0]), '--disk', str(copies[1]), '--',
                                'zpool import -o readonly=on -d /dev/loop0 -d /dev/loop1 tank', UNTOUCHED.format(paths=paths), '-sleep 1; zpool export tank'], capture_output=True, text=True)
         digests = [l for l in done.stdout.splitlines() if len(l) == 64 and all(c in '0123456789abcdef' for c in l)]
@@ -295,12 +299,12 @@ def run(name, scenario, keep):
                                           "[ $(find /tank/skydrive/soak -type f | wc -l) -eq %d ]" % files])
     else:
         for n, image in enumerate(work):
-            shutil.copyfile(VM / f'{scenario.get("source", BASE)}{n}.img', image)
+            sparse_image.copy(VM / f'{scenario.get("source", BASE)}{n}.img', image)
     if name == 'replay':
         # What OpenZFS itself makes of the same crashed pool, replaying at its mount.
         theirs = [VM / 'oracle0.img', VM / 'oracle1.img']
         for n, image in enumerate(theirs):
-            shutil.copyfile(VM / f'crashed{n}.img', image)
+            sparse_image.copy(VM / f'crashed{n}.img', image)
         done = subprocess.run([sys.executable, str(ROOT / 'tools' / 'zfs_vm.py'), '--disk', str(theirs[0]), '--disk', str(theirs[1]), '--',
                                'zpool import -f -d /dev/loop0 -d /dev/loop1 tank', LISTING, LISTING + " | sha256sum | cut -d' ' -f1", '-sleep 1; zpool export tank'], capture_output=True, text=True)
         (VM / 'replay-oracle.log').write_text(done.stdout + done.stderr)

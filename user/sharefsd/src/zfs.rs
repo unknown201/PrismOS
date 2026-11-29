@@ -35,6 +35,10 @@ use prism_zfs::{Disks, DisksMut, Error};
 
 /// Written bytes after which a writable mount commits without being asked.
 const COMMIT_BYTES: u64 = 64 << 20;
+/// How long a change may wait for its commit (OpenZFS's transaction groups: 5 s). A
+/// FLUSH (fsync) commits at once. A commit per file made and per file closed was 140 ms
+/// a file (3000 small files: 7 minutes).
+const COMMIT_MS: u64 = 5000;
 
 /// The block service, with the right to read foreign disks.
 const BLK: CapSlot = slots::ARG2;
@@ -157,6 +161,8 @@ pub struct Mount {
     rw: Option<(Writer, usize)>,
     written: u64,
     answered: u64,
+    /// When the oldest change not yet committed was made (uptime, ms; 0: none).
+    dirty_since: u64,
     /// STATFS's words (a read-only mount's pool does not change while it is mounted
     /// here; a writable one's are taken again after every commit).
     pub space: [u64; 3],
@@ -287,7 +293,7 @@ impl Mount {
         // Total, available and free bytes as OpenZFS's own statfs gives them: free less the
         // slop it never hands out (a thirty-second of the pool, 128 MiB to 128 GiB).
         let space = space_words(pool.space(&mut disks).map_err(errno)?);
-        Ok(Mount { target: String::from(target), disks, fs, rw, written: 0, answered: 0, space, released: false, folders: BTreeMap::new(), stats: BTreeMap::new() })
+        Ok(Mount { target: String::from(target), disks, fs, rw, written: 0, answered: 0, dirty_since: 0, space, released: false, folders: BTreeMap::new(), stats: BTreeMap::new() })
     }
 
     /// Commit and hand the pool back (its labels say "exported"): before the machine
@@ -307,10 +313,26 @@ impl Mount {
         self.rw.is_some()
     }
 
+    /// Something was changed: it is committed within `COMMIT_MS` (`tick`), or sooner by
+    /// a FLUSH, by `COMMIT_BYTES` written, or when the pool is handed back.
+    pub fn changed(&mut self) {
+        if self.dirty_since == 0 {
+            self.dirty_since = prism_rt::sys::uptime_ms().max(1);
+        }
+    }
+
+    /// The timer's word: commit if the oldest change has waited long enough.
+    pub fn tick(&mut self) {
+        if self.dirty_since != 0 && prism_rt::sys::uptime_ms() >= self.dirty_since + COMMIT_MS {
+            let _ = self.commit();
+        }
+    }
+
     /// Commit what was changed (the pool's next transaction group).
     pub fn commit(&mut self) -> R<()> {
         let Some((writer, _)) = self.rw.as_mut() else { return Ok(()) };
         self.written = 0;
+        self.dirty_since = 0;
         writer.commit(&mut self.disks, now().0).map_err(|e| {
             dprintln!("sharefsd: zfs: {}: a commit failed: {e:?}", self.target);
             errno(e)
@@ -346,6 +368,7 @@ impl Mount {
             (Ok(object), _) => {
                 if truncate {
                     writer.truncate(&mut self.disks, *fs, object, 0, now()).map_err(werrno)?;
+                    self.changed();
                 }
                 Ok(object)
             }
@@ -353,7 +376,7 @@ impl Mount {
                 // A new file is its folder's owner's, as on a file server.
                 let (uid, gid) = writer.owner(&mut self.disks, *fs, folder).map_err(werrno)?;
                 let object = writer.create_file(&mut self.disks, *fs, folder, name, 0o644, uid, gid, now()).map_err(werrno)?;
-                self.commit()?;
+                self.changed();
                 Ok(object)
             }
             (Err(e), None) => Err(e),
@@ -364,6 +387,7 @@ impl Mount {
         let (writer, fs) = self.rw.as_mut().ok_or(30u64)?;
         writer.write_file(&mut self.disks, *fs, object, offset, data, now()).map_err(werrno)?;
         self.written += data.len() as u64;
+        self.changed();
         if self.written >= COMMIT_BYTES {
             self.commit()?;
         }
@@ -372,7 +396,9 @@ impl Mount {
 
     pub fn truncate(&mut self, object: u64, size: u64) -> R<()> {
         let (writer, fs) = self.rw.as_mut().ok_or(30u64)?;
-        writer.truncate(&mut self.disks, *fs, object, size, now()).map_err(werrno)
+        writer.truncate(&mut self.disks, *fs, object, size, now()).map_err(werrno)?;
+        self.changed();
+        Ok(())
     }
 
     pub fn unlink(&mut self, path: &str, folder: bool) -> R<()> {
@@ -384,7 +410,8 @@ impl Mount {
             false => writer.remove_file(&mut self.disks, *fs, parent, name, now()),
         }
         .map_err(werrno)?;
-        self.commit()
+        self.changed();
+        Ok(())
     }
 
     pub fn mkdir(&mut self, path: &str) -> R<()> {
@@ -393,7 +420,8 @@ impl Mount {
         let (writer, fs) = self.rw.as_mut().ok_or(30u64)?;
         let (uid, gid) = writer.owner(&mut self.disks, *fs, parent).map_err(werrno)?;
         writer.mkdir(&mut self.disks, *fs, parent, name, 0o755, uid, gid, now()).map_err(werrno)?;
-        self.commit()
+        self.changed();
+        Ok(())
     }
 
     /// Rename; what has the new name is replaced, as rename does (a file by a file, an
@@ -413,7 +441,8 @@ impl Mount {
             }
         }
         writer.rename(&mut self.disks, *fs, old_parent, from_name, new_parent, to_name, now()).map_err(werrno)?;
-        self.commit()
+        self.changed();
+        Ok(())
     }
 
     fn entries(&mut self, folder: u64) -> R<&Vec<(String, u64)>> {
