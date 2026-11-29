@@ -44,6 +44,7 @@ members = [
     "user/webd",
     "user/authd",
     "tools/xtask",
+    "tools/prism-cc",
 ]
 # The web interface is a wasm32 cdylib with its own profile; xtask builds it by manifest path.
 exclude = ["ui", "third_party/smoltcp"]

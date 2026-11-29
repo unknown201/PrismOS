@@ -117,3 +117,74 @@ pub fn build(root: &Path, out: &Path, name: &str, opts: &Opts) -> Option<PathBuf
     status_ok(l.status().expect("run ld.lld"), &format!("link {name}"));
     Some(bin)
 }
+
+/// The files of the SDK's `bin`: `tools/prism-cc` under each name (it reads its own).
+const SDK_TOOLS: &[&str] = &["cc", "gcc", "c++", "g++", "ld", "ar", "ranlib", "nm", "strip", "objcopy", "objdump", "readelf", "pkg-config"];
+
+/// `cargo xtask sdk`: the SDK for building third-party programs (docs/native-sdk.md) in
+/// `out/sdk`: `bin/x86_64-prismos-*` (the compiler wrappers), `sysroot/` (musl's headers
+/// and `libc.a`, `libprism_crt.a`, `crt1.o`, `lib/pkgconfig`), `share/cmake/prismos.cmake`
+/// and `llvm.txt` (where clang is). Needs clang and `python tools/build_musl.py` first.
+pub fn sdk(root: &Path, out: &Path, opts: &Opts) {
+    let tools = tools(out).unwrap_or_else(|| panic!("xtask: sdk: no clang and ld.lld (PRISM_LLVM, out/llvm/bin or the path)"));
+    assert!(out.join("sysroot").join("lib").join("libc.a").is_file(), "xtask: sdk: no out/sysroot/lib/libc.a (python tools/build_musl.py)");
+    let built = sysroot(root, out, opts);
+    // crt1.o: where the Rust start hands over to musl's.
+    let mut c = Command::new(&tools.clang);
+    c.args(CFLAGS).arg("-isystem").arg(built.join("include")).arg("-c").arg(root.join("libc").join("crt").join("start_musl.c")).arg("-o").arg(built.join("lib").join("crt1.o"));
+    status_ok(c.status().expect("run clang"), "compile crt1.o");
+    let sdk = out.join("sdk");
+    fn sync(from: &Path, to: &Path) {
+        fs::create_dir_all(to).unwrap();
+        for e in fs::read_dir(from).unwrap_or_else(|e| panic!("{}: {e}", from.display())).flatten() {
+            let (src, dst) = (e.path(), to.join(e.file_name()));
+            if src.is_dir() {
+                sync(&src, &dst);
+            } else if newer(&src, &dst) {
+                fs::copy(&src, &dst).unwrap_or_else(|e| panic!("{}: {e}", dst.display()));
+            }
+        }
+    }
+    sync(&built, &sdk.join("sysroot"));
+    fs::create_dir_all(sdk.join("sysroot").join("lib").join("pkgconfig")).unwrap();
+    sync(&root.join("tools").join("sdk").join("cmake"), &sdk.join("share").join("cmake"));
+    fs::write(sdk.join("llvm.txt"), format!("{}
+", tools.clang.parent().unwrap().display())).unwrap();
+    let mut c = cargo();
+    c.current_dir(root).args(["build", "--package", "prism-cc"]);
+    status_ok(c.status().expect("run cargo"), "build prism-cc");
+    let exe = if cfg!(windows) { ".exe" } else { "" };
+    let wrapper = root.join("target").join("debug").join(format!("prism-cc{exe}"));
+    fs::create_dir_all(sdk.join("bin")).unwrap();
+    for tool in SDK_TOOLS {
+        let to = sdk.join("bin").join(format!("x86_64-prismos-{tool}{exe}"));
+        fs::copy(&wrapper, &to).unwrap_or_else(|e| panic!("{}: {e}", to.display()));
+    }
+    println!("xtask: SDK ready in {} (docs/native-sdk.md)", sdk.display());
+}
+
+/// `cargo xtask sdk-add <program> [<manifest.toml>]`: a program built with the SDK, for
+/// the test volumes of `cargo xtask probe-boot` (never a production volume): stripped
+/// into `out/sdk-programs/<name>`, with the manifest given or one that grants the store.
+pub fn sdk_add(out: &Path, opts: &Opts) {
+    let mut files = opts.extra.iter().map(PathBuf::from);
+    let bin = files.next().expect("usage: cargo xtask sdk-add <program> [<manifest.toml>]");
+    let name = bin.file_name().expect("a program file").to_string_lossy().into_owned();
+    assert!(!name.contains('.') && crate::native_c::C_PROGRAMS.iter().all(|p| *p != name), "xtask: sdk-add: `{name}` is not a free program name without a dot");
+    let dir = out.join("sdk-programs");
+    fs::create_dir_all(&dir).unwrap();
+    let data = crate::publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).unwrap_or_else(|e| panic!("{}: {e}", bin.display())));
+    let _ = fs::remove_file(bin.with_extension("stripped"));
+    assert!(data.starts_with(b"ELF") && data[16] == 3, "xtask: sdk-add: {} is not a position-independent ELF program", bin.display());
+    fs::write(dir.join(&name), &data).unwrap();
+    let manifest = match files.next() {
+        Some(m) => fs::read_to_string(&m).unwrap_or_else(|e| panic!("{}: {e}", m.display())),
+        None => format!("# Built with the PrismOS SDK (docs/native-sdk.md).
+[program]
+name = \"{name}\"
+services = [\"store\"]
+"),
+    };
+    fs::write(dir.join(format!("{name}.manifest.toml")), manifest).unwrap();
+    println!("xtask: {name} ({} KiB) and its manifest in {}; `cargo xtask probe-boot` puts them on its volumes", data.len() >> 10, dir.display());
+}

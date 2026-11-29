@@ -1067,6 +1067,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-cc"
+version = "0.1.0"
+
+[[package]]
 name = "prism-commands"
 version = "0.1.0"
 dependencies = [

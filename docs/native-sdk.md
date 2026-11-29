@@ -1,0 +1,126 @@
+# Building a third-party program for PrismOS (the SDK)
+
+A native PrismOS program is one static, position-independent ELF file, linked with the
+PrismOS C library (musl on `user/prism-posix`, see
+`docs/proposals/2026-11-29-native-node.md`). It talks to the kernel, the store and netd
+itself; there is no Linux layer under it. The SDK lets a program's own build system
+produce such a file on the build PC.
+
+## Make the SDK
+
+```
+python tools/build_musl.py        # once, and after a change under libc/musl
+cargo xtask sdk                   # out/sdk
+```
+
+Needs the LLVM release in `out/llvm` (or `PRISM_LLVM=<its bin folder>`) and musl 1.2.5
+unpacked in `out/musl`. The result:
+
+```
+out/sdk/
+  bin/x86_64-prismos-cc, -gcc          C compiler (clang)
+  bin/x86_64-prismos-c++, -g++         C++ compiler (once the sysroot has libc++)
+  bin/x86_64-prismos-ld                linker (ld.lld)
+  bin/x86_64-prismos-ar, -ranlib, -nm, -strip, -objcopy, -objdump, -readelf
+  bin/x86_64-prismos-pkg-config        reads only sysroot/lib/pkgconfig and share/pkgconfig
+  sysroot/include                      musl's headers, prism/call.h
+  sysroot/lib                          libc.a, libprism_crt.a, crt1.o; empty libm.a, libpthread.a, ...
+  share/cmake/prismos.cmake            CMake toolchain file
+  llvm.txt                             where clang and ld.lld are
+```
+
+All the `bin` files are one program (`tools/prism-cc`) that acts by its name. The folder
+can be moved; `PRISM_SDK` overrides where the wrapper looks. `PRISM_CC_VERBOSE=1` prints
+the clang or lld command a wrapper runs.
+
+## What the wrappers do
+
+- Compile for `x86_64-unknown-none-elf` with `-fPIE`, the sysroot's headers and
+  `-D__prismos__ -D__unix__`. `__linux__` is not defined: code that asks for Linux by
+  name gets its portable branch.
+- Link a static PIE: `-pie --no-dynamic-linker`, the program's objects, `crt1.o`, then
+  `libc.a` and `libprism_crt.a`. `-lm`, `-lpthread`, `-lrt`, `-ldl` are accepted (empty
+  libraries: everything is in `libc.a`). `-static`, `-pie` and `-pthread` are accepted and
+  change nothing.
+- `-shared` is an error: there are no shared libraries. Tell the build system to build
+  static libraries only (`--disable-shared`, `-DBUILD_SHARED_LIBS=OFF`).
+- The program's name (`argv[0]`) is the output file's name.
+- `x86_64-prismos-cc -dumpmachine` prints `x86_64-prismos`.
+
+## Build systems
+
+Plain make:
+
+```
+make CC=x86_64-prismos-cc AR=x86_64-prismos-ar RANLIB=x86_64-prismos-ranlib
+```
+
+A configure script (with `out/sdk/bin` on the path). The test programs it builds cannot
+run on the build PC, so it must be told it is cross compiling; `x86_64-elf` is a name
+every `config.sub` knows:
+
+```
+./configure --host=x86_64-elf --disable-shared --prefix=/usr \
+    CC=x86_64-prismos-cc CXX=x86_64-prismos-c++ AR=x86_64-prismos-ar \
+    RANLIB=x86_64-prismos-ranlib STRIP=x86_64-prismos-strip \
+    PKG_CONFIG=x86_64-prismos-pkg-config
+make
+make install DESTDIR=<sdk>/sysroot     # a library other programs will link
+```
+
+CMake (3.16 or later), with Ninja or make:
+
+```
+cmake -G Ninja -DCMAKE_TOOLCHAIN_FILE=<sdk>/share/cmake/prismos.cmake \
+      -DCMAKE_BUILD_TYPE=Release -S . -B build
+cmake --build build
+cmake --install build                  # into the sysroot, unless a prefix is given
+```
+
+The toolchain file names the system `PrismOS`, sets `UNIX`, turns shared libraries off,
+and makes `find_library`, `find_path`, `find_package` and pkg-config look only inside
+the sysroot (programs such as code generators are still found on the build PC).
+
+On Windows the configure and make lines need a POSIX shell and GNU make; CMake and Ninja
+need neither.
+
+## Run it
+
+A program runs under a manifest that names the services it may use:
+
+```
+[program]
+name = "mytool"
+services = ["store"]
+```
+
+For the QEMU tests, `cargo xtask sdk-add <program> [<manifest.toml>]` strips the program
+into `out/sdk-programs` with that manifest (or one granting the store), and
+`cargo xtask probe-boot ...` puts everything there on its test volumes (never on a
+production volume). Then `run mytool args` at the console:
+
+```
+cargo xtask sdk-add build/mytool
+cargo xtask build
+cargo xtask probe-boot --service redis
+PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py --run "run mytool" --expect "<what it prints last>"
+```
+
+## What a program can expect
+
+See the proposal's "State" table for what the C library does. In short: stdio, malloc,
+files and folders in the store, time, pthreads and thread-local storage, TCP and UDP
+sockets, `poll` and `epoll`, pipes, timers, anonymous and private file `mmap`. A call
+that is not there returns `ENOSYS` (and says so once on the console); it never pretends.
+Not there today: `fork` and `exec` (use `posix_spawn`, when it lands), signals, shared
+libraries and `dlopen`, users and groups, `/proc`.
+
+Known gaps in the SDK itself:
+
+- No compiler-rt builtins library yet. Code that needs the compiler's helper functions
+  for `long double` or complex arithmetic, or 128-bit integer to floating-point
+  conversions, does not link (or, for the last, must not be used: the Rust half's
+  soft-float helpers have another calling convention). Plain integer, `float` and
+  `double` code needs none of them.
+- No C++ library yet (`x86_64-prismos-c++` says so).
+- AVX is off by default (`-mavx2` works where the CPU has it; the kernel saves the state).
