@@ -3,9 +3,11 @@
 //! when it is first touched and is zero then), in an arena of the program's own address
 //! space. File-backed mappings are not here yet.
 //!
-//! Executable memory is refused until M3: the proposal's rule is that a native program
-//! never has a page writable and executable at once, and that only a program whose manifest
-//! says `jit` may make memory executable at all. Nothing can check the manifest yet.
+//! Executable memory follows the kernel's rule: never writable and executable at once
+//! (EACCES here before the kernel is asked), and executable at all only for a program
+//! whose manifest says `jit = true` (the kernel refuses the mapping otherwise: EACCES).
+//! A runtime writes its code into read-write memory and then `mprotect`s it to
+//! read-execute.
 
 use alloc::collections::BTreeMap;
 
@@ -49,7 +51,24 @@ fn page_up(v: u64) -> Option<u64> {
 
 fn rights(prot: u32) -> Rights {
     // x86 has no write-only or execute-only pages: anything accessible is readable.
-    if prot & PROT_WRITE != 0 { Rights::READ | Rights::WRITE } else { Rights::READ }
+    let mut r = Rights::READ;
+    if prot & PROT_WRITE != 0 {
+        r |= Rights::WRITE;
+    }
+    if prot & PROT_EXEC != 0 {
+        r |= Rights::EXEC;
+    }
+    r
+}
+
+/// Writable and executable at once: never.
+fn wx(prot: u32) -> bool {
+    prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC
+}
+
+fn map_error(e: prism_abi::Error) -> i64 {
+    // NoRights: executable memory without `jit = true` in the manifest.
+    if e == prism_abi::Error::NoRights { EACCES } else { ENOMEM }
 }
 
 impl Map {
@@ -143,7 +162,7 @@ impl Map {
             let _ = fd;
             return Err(ENODEV);
         }
-        if prot & PROT_EXEC != 0 {
+        if wx(prot) {
             return Err(EACCES);
         }
         let len = page_up(len).filter(|&l| l != 0 && l <= PAGES * PAGE).ok_or(EINVAL)?;
@@ -166,8 +185,10 @@ impl Map {
         let obj = self.object()?;
         if prot != 0 {
             mem::map_into(0, obj, start, rights(prot), (start - BASE) / PAGE, len / PAGE).map_err(|e| {
-                dprintln!("prism-posix: map {start:#x}+{len:#x}: {e:?}");
-                ENOMEM
+                if e != prism_abi::Error::NoRights {
+                    dprintln!("prism-posix: map {start:#x}+{len:#x}: {e:?}");
+                }
+                map_error(e)
             })?;
         }
         self.regions.insert(start, (start + len, prot));
@@ -201,7 +222,7 @@ impl Map {
         if len == 0 {
             return Ok(0);
         }
-        if prot & PROT_EXEC != 0 {
+        if wx(prot) {
             return Err(EACCES);
         }
         if addr < BASE || addr + len > END || !self.covered(addr, addr + len) {
@@ -218,8 +239,14 @@ impl Map {
             if old != 0 {
                 mem::unmap_from(0, s, pages).map_err(|_| ENOMEM)?;
             }
-            if prot != 0 {
-                mem::map_into(0, obj, s, rights(prot), (s - BASE) / PAGE, pages).map_err(|_| ENOMEM)?;
+            if prot != 0
+                && let Err(err) = mem::map_into(0, obj, s, rights(prot), (s - BASE) / PAGE, pages)
+            {
+                // Refused (executable without `jit`): the range is as it was.
+                if old != 0 {
+                    let _ = mem::map_into(0, obj, s, rights(old), (s - BASE) / PAGE, pages);
+                }
+                return Err(map_error(err));
             }
             self.regions.insert(s, (e, prot));
         }

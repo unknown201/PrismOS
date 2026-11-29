@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 
 use prism_posix::{__prism_call, nr};
 
+mod faults;
 mod threads;
 
 prism_rt::entry!(main);
@@ -256,7 +257,19 @@ fn main(_arg: u64) {
     let mut k = Check { failed: 0 };
     // `run posix-check threads [threads [rounds]]`: the thread and futex cases only.
     let mut words = prism_abi::ProgramInfo::current().args().split_whitespace();
-    if words.next() == Some("threads") {
+    let first = words.next();
+    if first == Some("faults") || first == Some("jit") {
+        let what = first.unwrap();
+        if what == "faults" {
+            faults::no_jit(&mut k);
+            faults::faults(&mut k);
+        } else {
+            faults::jit(&mut k);
+        }
+        say(&if k.failed == 0 { format!("posix-check: {what} OK\n") } else { format!("posix-check: {what} FAILED ({} steps)\n", k.failed) });
+        prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
+    if first == Some("threads") {
         let threads = words.next().and_then(|w| w.parse().ok()).unwrap_or(4);
         let rounds = words.next().and_then(|w| w.parse().ok()).unwrap_or(20_000);
         threads::run(&mut k, threads, rounds);

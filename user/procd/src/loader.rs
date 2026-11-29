@@ -29,6 +29,8 @@ pub struct SpawnSpec<'a> {
     /// May create processes (ProcFlags::SPAWN): linuxd instances, and the system's and the
     /// console's programs.
     pub spawn: bool,
+    /// May make memory executable in itself (ProcFlags::JIT): `jit = true` in its manifest.
+    pub jit: bool,
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -83,6 +85,9 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let mut flags = if spec.diagnostics { ProcFlags::DIAGNOSTICS } else { ProcFlags::empty() };
     if spec.spawn {
         flags |= ProcFlags::SPAWN;
+    }
+    if spec.jit {
+        flags |= ProcFlags::JIT;
     }
     // Its kernel memory is its own budget's (D4), not procd's.
     let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;
