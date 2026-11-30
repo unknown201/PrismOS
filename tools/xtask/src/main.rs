@@ -88,7 +88,7 @@ struct Opts {
 /// volume (audit F5).
 const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "gpu-buffer-probe"];
 /// Test workloads among the system's manifests (user/manifests).
-const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief", "posix-jit", "posix-serve"];
+const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief", "posix-jit", "posix-serve", "c-spawn-net", "c-spawn-nospawn"];
 
 /// The base image's entries a production volume leaves out: the test programs and their
 /// manifests, the test workloads' manifests, and every Linux program and manifest from

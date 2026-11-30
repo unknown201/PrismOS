@@ -112,8 +112,11 @@ See the proposal's "State" table for what the C library does. In short: stdio, m
 files and folders in the store, time, pthreads and thread-local storage, TCP and UDP
 sockets, `poll` and `epoll`, pipes, timers, anonymous and private file `mmap`. A call
 that is not there returns `ENOSYS` (and says so once on the console); it never pretends.
-Not there today: `fork` and `exec` (use `posix_spawn`, when it lands), signals, shared
-libraries and `dlopen`, users and groups, `/proc`.
+A program that starts others lists `spawn` in its manifest and uses `posix_spawn`: the
+child is another installed program, named by the last part of the path, with no service
+its parent lacks; pipes and socket pairs go to it, files and sockets do not.
+Not there today: `fork` and `exec`, signals, shared libraries and `dlopen`, users and
+groups, `/proc`.
 
 Known gaps in the SDK itself:
 

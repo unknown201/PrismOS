@@ -12,6 +12,7 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use prism_abi::CapSlot;
+use prism_abi::link::{self, PipeHeader};
 use prism_rt::{ipc, sys, thread};
 use spin::Mutex;
 
@@ -38,7 +39,7 @@ pub struct Wake {
 }
 
 impl Wake {
-    pub(crate) fn new() -> Wake {
+    pub(crate) const fn new() -> Wake {
         Wake { version: AtomicU32::new(0), watchers: Mutex::new(Vec::new()) }
     }
 
@@ -86,11 +87,117 @@ pub struct Timer {
 }
 
 pub struct Pipe {
-    buf: Mutex<VecDeque<u8>>,
-    /// Its reading end and its writing end are open.
+    buf: Mutex<Bytes>,
+    /// This program holds its reading end, its writing end.
     reader: AtomicBool,
     writer: AtomicBool,
     wake: Wake,
+}
+
+/// Where a pipe's bytes are: in the program, or, once a child was given an end of it, in
+/// a frame every holder maps (`prism_abi::link::PipeHeader`, `proc.rs`).
+enum Bytes {
+    Local(VecDeque<u8>),
+    Shared(Shared),
+}
+
+pub(crate) struct Shared {
+    pub id: u64,
+    /// The frame's capability and where it is mapped.
+    pub frame: CapSlot,
+    pub at: u64,
+}
+
+impl Shared {
+    fn header(&self) -> &PipeHeader {
+        // SAFETY: the frame's first page, mapped for as long as this lives.
+        unsafe { &*(self.at as *const PipeHeader) }
+    }
+
+    /// Run `f` on the header and the ring with the pipe's lock across its holders taken.
+    /// The lock word is the holder's process id: procd frees it if that process dies.
+    fn locked<T>(&self, f: impl FnOnce(&PipeHeader, &mut [u8]) -> T) -> T {
+        let (h, me) = (self.header(), crate::proc::pid() as u32);
+        while h.lock.compare_exchange_weak(0, me, Ordering::AcqRel, Ordering::Relaxed).is_err() {
+            sys::yield_now();
+        }
+        // SAFETY: the pages after the header, mapped writable; one holder at a time.
+        let ring = unsafe { core::slice::from_raw_parts_mut((self.at + prism_abi::PAGE_SIZE) as *mut u8, SHARED_BYTES) };
+        let r = f(h, ring);
+        h.lock.store(0, Ordering::Release);
+        r
+    }
+}
+
+impl Drop for Shared {
+    fn drop(&mut self) {
+        let _ = prism_rt::mem::unmap_from(0, self.at, link::PIPE_PAGES);
+        let _ = prism_rt::cap::delete(self.frame);
+    }
+}
+
+const SHARED_BYTES: usize = link::PIPE_BYTES as usize;
+
+impl Bytes {
+    fn len(&self) -> usize {
+        match self {
+            Bytes::Local(q) => q.len(),
+            Bytes::Shared(s) => s.header().tail.load(Ordering::Acquire).wrapping_sub(s.header().head.load(Ordering::Acquire)) as usize,
+        }
+    }
+
+    /// Take up to `out.len()` bytes.
+    fn take(&mut self, out: &mut [u8]) -> usize {
+        match self {
+            Bytes::Local(q) => {
+                let n = q.len().min(out.len());
+                for (o, b) in out.iter_mut().zip(q.drain(..n)) {
+                    *o = b;
+                }
+                n
+            }
+            Bytes::Shared(s) => s.locked(|h, ring| {
+                let (head, tail) = (h.head.load(Ordering::Acquire), h.tail.load(Ordering::Acquire));
+                let n = (tail.wrapping_sub(head) as usize).min(out.len());
+                let at = head as usize % SHARED_BYTES;
+                let first = n.min(SHARED_BYTES - at);
+                out[..first].copy_from_slice(&ring[at..at + first]);
+                out[first..n].copy_from_slice(&ring[..n - first]);
+                h.head.store(head.wrapping_add(n as u32), Ordering::Release);
+                n
+            }),
+        }
+    }
+
+    /// Add what fits of `data`; all of it or nothing when `whole`.
+    fn put(&mut self, data: &[u8], whole: bool) -> usize {
+        match self {
+            Bytes::Local(q) => {
+                let room = PIPE_BYTES.saturating_sub(q.len());
+                let n = if whole && room < data.len() { 0 } else { room.min(data.len()) };
+                q.extend(&data[..n]);
+                n
+            }
+            Bytes::Shared(s) => s.locked(|h, ring| {
+                let (head, tail) = (h.head.load(Ordering::Acquire), h.tail.load(Ordering::Acquire));
+                let room = SHARED_BYTES - tail.wrapping_sub(head) as usize;
+                let n = if whole && room < data.len() { 0 } else { room.min(data.len()) };
+                let at = tail as usize % SHARED_BYTES;
+                let first = n.min(SHARED_BYTES - at);
+                ring[at..at + first].copy_from_slice(&data[..first]);
+                ring[..n - first].copy_from_slice(&data[first..n]);
+                h.tail.store(tail.wrapping_add(n as u32), Ordering::Release);
+                n
+            }),
+        }
+    }
+
+    fn shared(&self) -> Option<u64> {
+        match self {
+            Bytes::Local(_) => None,
+            Bytes::Shared(s) => Some(s.id),
+        }
+    }
 }
 
 /// One end of one of them, as a descriptor holds it.
@@ -109,7 +216,87 @@ pub enum Obj {
 
 impl Pipe {
     fn new() -> Arc<Pipe> {
-        Arc::new(Pipe { buf: Mutex::new(VecDeque::new()), reader: AtomicBool::new(true), writer: AtomicBool::new(true), wake: Wake::new() })
+        Arc::new(Pipe { buf: Mutex::new(Bytes::Local(VecDeque::new())), reader: AtomicBool::new(true), writer: AtomicBool::new(true), wake: Wake::new() })
+    }
+
+    /// A pipe another process shared, its frame mapped; this program holds `ends` of it.
+    pub(crate) fn attached(shared: Shared, ends: u64) -> Arc<Pipe> {
+        Arc::new(Pipe { buf: Mutex::new(Bytes::Shared(shared)), reader: AtomicBool::new(ends & link::END_READ != 0), writer: AtomicBool::new(ends & link::END_WRITE != 0), wake: Wake::new() })
+    }
+
+    /// The ends this program holds.
+    pub(crate) fn ends(&self) -> u64 {
+        (if self.reader.load(Ordering::Acquire) { link::END_READ } else { 0 }) | (if self.writer.load(Ordering::Acquire) { link::END_WRITE } else { 0 })
+    }
+
+    /// Its id as a shared pipe. A pipe of this program alone becomes one first: its bytes
+    /// move into the frame `make` brings (registered with procd for the ends given).
+    pub(crate) fn share(&self, make: impl FnOnce(u64) -> Result<Shared, i64>) -> Result<u64, i64> {
+        let mut buf = self.buf.lock();
+        if let Some(id) = buf.shared() {
+            return Ok(id);
+        }
+        let mut shared = Bytes::Shared(make(self.ends())?);
+        if let Bytes::Local(q) = &mut *buf {
+            let (a, b) = q.as_slices();
+            shared.put(a, false);
+            shared.put(b, false);
+        }
+        let id = shared.shared().unwrap();
+        *buf = shared;
+        Ok(id)
+    }
+
+    /// Somebody can still write to it (in this program, or in another holding that end).
+    fn writers(&self, buf: &Bytes) -> bool {
+        match buf {
+            Bytes::Local(_) => self.writer.load(Ordering::Acquire),
+            Bytes::Shared(s) => s.header().writers.load(Ordering::Acquire) != 0,
+        }
+    }
+
+    fn readers(&self, buf: &Bytes) -> bool {
+        match buf {
+            Bytes::Local(_) => self.reader.load(Ordering::Acquire),
+            Bytes::Shared(s) => s.header().readers.load(Ordering::Acquire) != 0,
+        }
+    }
+
+    fn writers_open(&self) -> bool {
+        self.writers(&self.buf.lock())
+    }
+
+    fn readers_open(&self) -> bool {
+        self.readers(&self.buf.lock())
+    }
+
+    /// Something changed: this program's sleepers and watchers, and the other holders'.
+    fn changed(&self, shared: Option<u64>) {
+        self.wake.notify();
+        if let Some(id) = shared {
+            crate::proc::pipe_wake(id);
+        }
+    }
+
+    /// Another holder changed it (`proc.rs`, on procd's word).
+    pub(crate) fn poke(&self) {
+        self.wake.notify();
+    }
+
+    /// This program's `ends` of it are closed.
+    pub(crate) fn close_ends(&self, ends: u64) {
+        let mut closed = 0;
+        if ends & link::END_READ != 0 && self.reader.swap(false, Ordering::AcqRel) {
+            closed |= link::END_READ;
+        }
+        if ends & link::END_WRITE != 0 && self.writer.swap(false, Ordering::AcqRel) {
+            closed |= link::END_WRITE;
+        }
+        let shared = self.buf.lock().shared();
+        if let (Some(id), true) = (shared, closed != 0) {
+            crate::proc::pipe_close(id, closed);
+        }
+        self.wake.notify();
     }
 
     fn read(&self, nonblock: bool, out: &mut [u8]) -> R {
@@ -118,20 +305,19 @@ impl Pipe {
         }
         loop {
             let seen = self.wake.version();
-            {
+            let (n, open, shared) = {
                 let mut buf = self.buf.lock();
-                let n = buf.len().min(out.len());
-                if n > 0 {
-                    for (o, b) in out.iter_mut().zip(buf.drain(..n)) {
-                        *o = b;
-                    }
-                    drop(buf);
-                    self.wake.notify();
-                    return Ok(n as i64);
-                }
+                // (Asked before the bytes, so that what a writer wrote and then closed
+                // after is still read.)
+                let open = self.writers(&buf);
+                (buf.take(out), open, buf.shared())
+            };
+            if n > 0 {
+                self.changed(shared);
+                return Ok(n as i64);
             }
             // Empty: the end of the data once nobody can write any more.
-            if !self.writer.load(Ordering::Acquire) {
+            if !open {
                 return Ok(0);
             }
             if nonblock {
@@ -148,22 +334,19 @@ impl Pipe {
         }
         let mut sent = 0;
         while sent < data.len() {
+            let seen = self.wake.version();
+            let (took, open, shared) = {
+                let mut buf = self.buf.lock();
+                let open = self.readers(&buf);
+                (if open { buf.put(&data[sent..], data.len() <= PIPE_ATOMIC) } else { 0 }, open, buf.shared())
+            };
             // No signal exists to deliver for a write nobody will read: the error alone.
-            if !self.reader.load(Ordering::Acquire) {
+            if !open {
                 return if sent > 0 { Ok(sent as i64) } else { Err(EPIPE) };
             }
-            let seen = self.wake.version();
-            let rest = &data[sent..];
-            let took = {
-                let mut buf = self.buf.lock();
-                let room = PIPE_BYTES.saturating_sub(buf.len());
-                let n = if data.len() <= PIPE_ATOMIC && room < rest.len() { 0 } else { room.min(rest.len()) };
-                buf.extend(&rest[..n]);
-                n
-            };
             if took > 0 {
                 sent += took;
-                self.wake.notify();
+                self.changed(shared);
                 continue;
             }
             if nonblock {
@@ -175,7 +358,7 @@ impl Pipe {
     }
 
     fn readable(&self) -> bool {
-        !self.buf.lock().is_empty()
+        self.buf.lock().len() != 0
     }
 
     fn room(&self, want: usize) -> bool {
@@ -264,6 +447,27 @@ impl Obj {
         (Obj::PipeRead(p.clone()), Obj::PipeWrite(p))
     }
 
+    /// The ends of pipes a descriptor of this kind stands for, as a child would be handed
+    /// them: (the pipe, the ends).
+    pub(crate) fn pipes(&self) -> Vec<(&Arc<Pipe>, u64)> {
+        match self {
+            Obj::PipeRead(p) => alloc::vec![(p, link::END_READ)],
+            Obj::PipeWrite(p) => alloc::vec![(p, link::END_WRITE)],
+            Obj::Pair { rx, tx } => alloc::vec![(rx, link::END_READ), (tx, link::END_WRITE)],
+            _ => Vec::new(),
+        }
+    }
+
+    /// Ends of pipes a child was handed, as descriptors hold them.
+    pub(crate) fn from_pipes(kind: u32, a: Arc<Pipe>, b: Option<Arc<Pipe>>) -> Option<Obj> {
+        match (kind, b) {
+            (0, _) => Some(Obj::PipeRead(a)),
+            (1, _) => Some(Obj::PipeWrite(a)),
+            (2, Some(tx)) => Some(Obj::Pair { rx: a, tx }),
+            _ => None,
+        }
+    }
+
     /// A connected pair of stream sockets.
     pub fn pair() -> (Obj, Obj) {
         let (a, b) = (Pipe::new(), Pipe::new());
@@ -304,10 +508,10 @@ impl Obj {
                 let (next, _) = *t.st.lock();
                 if next != 0 && sys::uptime_us() >= next { EPOLLIN } else { 0 }
             }
-            Obj::PipeRead(p) => (if p.readable() { EPOLLIN } else { 0 }) | (if p.writer.load(Ordering::Acquire) { 0 } else { EPOLLHUP }),
-            Obj::PipeWrite(p) => (if p.room(PIPE_ATOMIC) { EPOLLOUT } else { 0 }) | (if p.reader.load(Ordering::Acquire) { 0 } else { EPOLLERR }),
+            Obj::PipeRead(p) => (if p.readable() { EPOLLIN } else { 0 }) | (if p.writers_open() { 0 } else { EPOLLHUP }),
+            Obj::PipeWrite(p) => (if p.room(PIPE_ATOMIC) { EPOLLOUT } else { 0 }) | (if p.readers_open() { 0 } else { EPOLLERR }),
             Obj::Pair { rx, tx } => {
-                let (peer_writes, peer_reads) = (rx.writer.load(Ordering::Acquire), tx.reader.load(Ordering::Acquire));
+                let (peer_writes, peer_reads) = (rx.writers_open(), tx.readers_open());
                 (if rx.readable() || !peer_writes { EPOLLIN } else { 0 })
                     | (if tx.room(1) { EPOLLOUT } else { 0 })
                     | (if peer_writes { 0 } else { EPOLLRDHUP })
@@ -409,12 +613,10 @@ impl Obj {
             return Err(EINVAL);
         }
         if how != 1 {
-            rx.reader.store(false, Ordering::Release);
-            rx.wake.notify();
+            rx.close_ends(link::END_READ);
         }
         if how != 0 {
-            tx.writer.store(false, Ordering::Release);
-            tx.wake.notify();
+            tx.close_ends(link::END_WRITE);
         }
         Ok(0)
     }
@@ -423,14 +625,8 @@ impl Obj {
     pub fn close(&self) {
         match self {
             Obj::Event(_) | Obj::Timer(_) | Obj::Console(_) => {}
-            Obj::PipeRead(p) => {
-                p.reader.store(false, Ordering::Release);
-                p.wake.notify();
-            }
-            Obj::PipeWrite(p) => {
-                p.writer.store(false, Ordering::Release);
-                p.wake.notify();
-            }
+            Obj::PipeRead(p) => p.close_ends(link::END_READ),
+            Obj::PipeWrite(p) => p.close_ends(link::END_WRITE),
             Obj::Pair { .. } => {
                 let _ = self.shutdown(2);
             }

@@ -153,6 +153,8 @@ Risks worth naming now:
 | M3, kernel and bottom half | done and tested: K3, K4 (also across two mappings), K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (14 steps), `linux/signal-async`'s AVX case |
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
+| Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
+| SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
 | M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
@@ -323,6 +325,107 @@ read-only beside executable, after the unmap, after write access is taken away).
 QEMU only, branch `native-node`, port offset 5500. Kernel changes are the table above and
 nothing else without amending this document. Unimplemented calls return an error.
 
+## Processes (posix_spawn; done, no kernel change)
+
+A C program starts another program with `posix_spawn` or `posix_spawnp`, waits for it with
+`waitpid` (`wait4`), reads its exit status, ends it with `kill`, and talks to it through
+pipes and socket pairs. `getpid` and `getppid` are procd's process ids. There is no
+`fork`, `vfork` or `exec`: they return ENOSYS (below, what they would need).
+
+### Who may start what
+
+Nothing new in the kernel, and no new authority anywhere: procd starts every process, as
+before. What is new is a second endpoint at procd, the **link** (`prism_abi::link`,
+`user/procd/src/links.rs`), served by its own thread.
+
+- A program gets a link capability (slot `slots::LINK`) when its manifest lists the
+  service `spawn`; every child gets one too. procd mints it with the process's own id as
+  its badge. A program cannot mint (the capability has no DERIVE), so procd knows which
+  process is asking without believing anything the process says.
+- `link::SPAWN` names an installed program. procd refuses unless the caller's own
+  services include `spawn`. The child is a native program (not a workload, not a Linux
+  program, no network interface of its own) and runs under the **caller's principal**:
+  the same badge, the same memory budget and process limit (`pool_for`,
+  `under_process_limit`, as for any `run`).
+- The child's services are the ones **its own manifest lists**, **that the parent
+  holds**, and that are inheritable at all (`link::INHERIT`: `store`, `net`, `spawn`,
+  `jit`). procd takes the parent's services from its own table (`Proc::services`), not
+  from the request. So a child never holds a capability its parent lacks: a child whose
+  manifest lists `net` under a parent without it gets no network, and a child whose
+  manifest does not list `spawn` cannot start anything itself. Both are test steps.
+- Another program than the caller's own needs what `run` needs: authd's yes to
+  `run program:<name>` for that principal.
+- Besides services a child receives only what the parent names in the request: the
+  start block (a frame) and the pipes it hands over, and for each pipe only ends the
+  caller holds itself (procd checks its own record of the pipe's holders).
+- `link::WAIT` and `link::KILL` act only on processes whose recorded parent is the
+  caller. (procd's older `KILL`, for the `procd` service, still ends any process of the
+  caller's principal; that is unchanged.)
+- A linked process is not moved to another node (its link, children and pipes are this
+  node's).
+
+### What a child inherits
+
+The parent's C library writes a **start block**: arguments, environment, the working
+directory, the descriptor table, and the spawn's file actions. The child's C library
+reads it before `main` (`user/prism-posix/src/proc.rs`) and carries the file actions out
+itself, in order, on the inherited descriptors: `dup2`, `close`, `open`, `chdir`; then it
+closes what was close-on-exec. An action that fails ends the child with status 127.
+
+Inherited descriptor kinds: the console, `/dev/null`, pipe ends and socket-pair ends.
+Not inherited (absent in the child, as if close-on-exec): files in the store, sockets,
+epoll instances, eventfds and timerfds. A child opens its own files (the `open` action
+covers redirecting to a file).
+
+### Pipes between processes
+
+A pipe lives in the program that made it until an end of it goes to a child. Then its
+bytes move into a frame of 17 pages (a header, 64 KiB of ring) that every holder maps,
+and procd keeps the record: which process holds the reading end and which the writing
+end. The header's `readers` and `writers` counts are procd's alone to write; a reader
+sees the end of the data when `writers` is 0, a writer gets EPIPE when `readers` is 0.
+Reads and writes are memory copies under a lock word in the header that holds the
+owner's process id. When a process ends, however it ends, procd takes it out of every
+pipe (so the other side sees the end of the data), and frees the lock if the dead
+process held it.
+
+Wake-ups go through procd: after a read or write of a shared pipe the program tells
+procd (`link::PIPE_WAKE`), which signals the other holders' link notifications; one
+thread in each program listens and wakes its sleepers, `poll` and `epoll` included (a
+shared pipe is the same local object as before, only its bytes are elsewhere). That is
+one IPC call a read or write on a shared pipe. Measured: 300,000 bytes to a child and
+back, and 100 children each with a pipe in 224 ms (2.2 ms a child, WHPX, 2 CPUs).
+
+### Exit status
+
+`exit` tells procd the status (`link::EXIT`) before the process ends; `waitpid` gets it
+from procd. A child ended by its parent's `kill` reports that signal. A child that ends
+without saying (a fault nobody handled) is reported as killed by SIGKILL until the
+signal work maps faults onto signals.
+
+### Limits
+
+- `kill` of a child ends it, whatever the signal (signals whose default is to be
+  ignored do nothing; stop signals return ENOSYS). No handler runs in the child yet.
+- No process groups, sessions, `waitid`, or `rusage` (zero).
+- 16 pipes a spawn; arguments and environment within 128 KiB.
+- A parent on a workload network interface (`vif=`) does not pass it on; `net` passes
+  only the node's outbound address.
+- `readv` and `writev` on pipes and sockets were missing and are added (stdio on a pipe
+  needs them).
+
+### fork, later
+
+`fork` returns ENOSYS. What it would need: a copy-on-write clone of the address space
+(the kernel has `AnonMem` clones for linuxd, but a native process also maps frames, its
+IPC pages and its thread blocks, which a clone must make anew), duplication of the
+capability table under procd's eye (the link badge is the process id, so procd must mint
+the child's), and every libc object that names a kernel object (netd handles, store
+handles, notifications) made valid in the child: the descriptor kinds that are not
+inherited today are exactly those. `vfork` followed at once by `exec` is easier: it is
+`posix_spawn` with the child's set-up run in the parent's memory; it could be built on
+the start block by recording the calls made between the two.
+
 ## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
 
 Every step ended with return code 0 except the Node feature script, which fails the same
@@ -367,11 +470,68 @@ symbol below an address, so `trace_stage` and `poll_thread` stand for whatever i
 after them.) netd still takes nine tenths of the CPU with 1,000 sockets: the per-socket
 walk is not gone, and finding what is left of it is step 7 of the list below.
 
-## Where the work stands (end of the session of 2026-11-29, written when it was cut short)
+## Where the work stands (2026-11-29, second session)
 
-The quick regression set for the four commits up to f02d094 finished after that session
-ended; it is written up in the next section. The work list that follows it is the current
-one.
+The order of work changed on 2026-11-29: what lets other programs be cross compiled to
+native comes before the Node-specific work. The list, with its state:
+
+1. **Housekeeping: done.** The regression set at f02d094 is written up above. The LLVM
+   23.1.6 source (`out/llvm-src-download/llvm-project-23.1.6.src.tar.xz`) is verified:
+   SHA-256 d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da, the digest
+   the release llvmorg-23.1.6 publishes, and `gh attestation verify --repo
+   llvm/llvm-project` names the release workflow at that tag. Not unpacked yet.
+2. **SDK: done, but for the proof with third-party programs.** `cargo xtask sdk`,
+   `docs/native-sdk.md`, `tools/prism-cc`, `tools/sdk`. Tested with the SDK's own CMake
+   project and a pkg-config consumer in QEMU. Open: building zlib and lua with their own
+   build systems. Neither source is on the build PC, and the PC has no GNU make (CMake
+   and Ninja come with Visual Studio); the owner was asked for the three downloads.
+3. **Process spawn: done** (section "Processes"). `run c-spawn-check`, 10 steps.
+4. **POSIX signals: not started.** Plan: per-thread masks and pending sets in
+   `prism-posix` (today one stored mask); delivery at the libc boundary for signals
+   raised in the process (`kill`, `raise`, `tgkill`, timers) and through the existing
+   fault delivery (K3) for SIGSEGV, SIGBUS, SIGFPE, SIGILL, with the SSE and AVX state
+   saved by the libc around the handler (the open limit above); a signal for a blocked
+   thread needs the thread interrupted in its wait: a sleeping `FutexWait` or `NtfWait`
+   must return early (the kernel has `foreign_interrupt` for linuxd's threads; whether a
+   native thread can be interrupted the same way is the first thing to find out, and may
+   be a kernel addition to record in the table). Between processes: procd's link gets a
+   `SIGNAL` request that sets a pending bit for the child and signals its link
+   notification; SIGCHLD is the wake-up `waitpid` already uses; SIGPIPE comes from the
+   pipe's EPIPE path; SIGINT from the console's Ctrl-C (`tty.rs` ends the program today).
+5. **libc-test subset: not started** (cloned in `out/libc-test`, commit 63e36e9; plan:
+   one runner program, each test's `main` renamed; tests needing fork or dlopen left
+   out; the spawn and signal tests can now be tried).
+6. **C++ runtime: not started.** libunwind, libc++abi and libc++ from the verified
+   source, built as build_musl.py builds musl or with the SDK's CMake toolchain file;
+   compiler-rt builtins first (musl's complex multiply needs `__muldc3` and friends;
+   Rust's soft-float builtins must not serve C's floating-point helpers). The wrapper
+   already links `-lc++ -lc++abi -lunwind` and `libclang_rt.builtins.a` when the sysroot
+   has them.
+7. **netd with 1,000 sockets, and the remaining POSIX pieces: not started** (`select`,
+   `sendmsg`/`recvmsg`, named AF_UNIX sockets, shared file mappings, file locks).
+
+Quick regression set after a kernel, netd or procd change (about ten minutes; ports
+5500, WHPX), as run for the process work (`sh tools/regress_native.sh`, results in `out/regress2`):
+
+```
+python tools/build_musl.py && cargo xtask sdk && python tools/build_sdk_check.py
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --smp 2 --run "run c-hello" --run "run c-libc-check" \
+  --run "run c-libc-check threads 16 20000" --run "run posix-check" --run "run posix-check io" \
+  --run "run posix-check threads" --run "run posix-check faults" --run "run posix-jit" \
+  --run "run c-spawn-check" --run "run c-spawn-check loop 300" \
+  --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" --expect " OK"      (and --smp 4)
+python tools/test_app_compat.py posix-serve
+python tools/test_services.py --service redis
+```
+
+Result of that run at the process commit: all 12 native checks pass on 2 and on 4 CPUs
+(100 children in 271 ms and 203 ms), posix-serve starts and answers, redis passes (basics,
+165,860 pipelined SETs a second, 50 connections, SAVE and BGSAVE, restart on its data).
+`test_linux_loader.py --python` was not run: `cargo xtask probe-boot` without a service
+needs `out/native-python`, which is not on the build PC now, and building it downloads.
+
+Earlier in the day (first session), still true:
 
 - **netd's poll follows the sockets with work** (`third_party/smoltcp/PRISMOS.md`, change 2;
   `user/netd/src/main.rs`: `tcp_insert` tags, `Net::dirty`, `check_tcp`). A build with
@@ -390,12 +550,3 @@ one.
   steps: stdio, numbers, malloc, files, time, pthreads, TLS) and `run c-libc-check threads
   16 20000` pass on 2 and 4 CPUs. C programs are no longer in the ramdisk (its 112 MiB
   slot was within 0.5 MiB of full): `cargo xtask probe-boot` puts them on test volumes.
-- Not started: the libc-test subset (cloned in `out/libc-test`, commit 63e36e9; plan: one
-  runner program, each test's `main` renamed, tests needing fork, exec, signals, dlopen
-  or cancellation left out), libc++/libc++abi/libunwind (the LLVM 23.1.6 source is in
-  `out/llvm-src-download`, verified on 2026-11-29: SHA-256
-  d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da as the release
-  llvmorg-23.1.6 publishes, and `gh attestation verify --repo llvm/llvm-project` names the
-  release workflow at that tag), compiler-rt builtins (musl's
-  complex multiply needs `__muldc3` and friends; Rust's soft-float builtins must not serve
-  C's floating-point helpers).

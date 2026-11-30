@@ -653,6 +653,77 @@ pub mod slots {
     /// workload, such as the camera VLAN beside the LAN at `ARG1`; the internal network
     /// stays at `ARG7`), granted by `procd` before it starts.
     pub const NETWORK2: CapSlot = 17;
+    /// A native program's link to procd (`link`): an endpoint capability whose badge is the
+    /// program's own process id, so procd knows which process asks. Given to a program
+    /// whose manifest lists `spawn`, and to every child such a program starts.
+    pub const LINK: CapSlot = 7;
+    /// The notification procd signals when something of the process's changed: a child
+    /// ended, a shared pipe moved. Given with `LINK`.
+    pub const LINK_NTF: CapSlot = 18;
+    /// A child's start block (`link::SPAWN`): one frame, mapped by the child's C library.
+    pub const SPAWN_BLOCK: CapSlot = 19;
+    /// The shared pipes a child inherits: frame `i` of `link::SPAWN` at `PIPE0 + i`.
+    pub const PIPE0: CapSlot = 20;
+}
+
+/// A native process and procd (docs/proposals/2026-11-29-native-node.md, "Processes"):
+/// requests on the capability at `slots::LINK`. Its badge is the caller's process id
+/// (procd mints it; the program cannot), so every request is about the caller itself, its
+/// children, or the pipes it holds. Reply label 0 unless said; label 1: data[0] = errno.
+pub mod link {
+    /// Reply: data[0] = the caller's process id, data[1] = its parent's (0: none).
+    pub const WHOAMI: u64 = 1;
+    /// Start a child: a native program of the same principal, with the services its
+    /// manifest lists that the caller holds itself and that are inheritable (`INHERIT`).
+    /// Needs `spawn` among the caller's services. data[0] = n, the pipes to hand over,
+    /// data[1..=n] = `pipe id | ends << 32` (ends the child gets: `END_READ`, `END_WRITE`;
+    /// the caller must hold them), bytes from data[n + 1] = the program's name; cap[0] =
+    /// the start block (a frame the child's C library reads: arguments, environment,
+    /// descriptors). Reply: data[0] = the child's process id.
+    pub const SPAWN: u64 = 2;
+    /// The caller ends: data[0] = its wait status (`exit code << 8`, or the signal that
+    /// ended it). Kept for its parent's `WAIT`.
+    pub const EXIT: u64 = 3;
+    /// A child that ended: data[0] = its process id (0: any child). Reply label 0: data[0]
+    /// = process id, data[1] = wait status (a child that ended without `EXIT`, or was
+    /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
+    /// Label 1 with ECHILD: no such child.
+    pub const WAIT: u64 = 4;
+    /// End a child: data[0] = its process id, data[1] = the signal to report as its end.
+    pub const KILL: u64 = 5;
+    /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
+    /// `PipeHeader` first), data[0] = the ends the caller holds. procd keeps the header's
+    /// `readers` and `writers` (the processes holding each end) from then on. Reply:
+    /// data[0] = the pipe's id.
+    pub const PIPE_SHARE: u64 = 6;
+    /// The caller closed ends of a pipe: data[0] = id, data[1] = the ends.
+    pub const PIPE_CLOSE: u64 = 7;
+    /// The caller changed a pipe (wrote, read): data[0] = id. The other processes holding
+    /// it are signalled (`slots::LINK_NTF`).
+    pub const PIPE_WAKE: u64 = 8;
+
+    pub const END_READ: u64 = 1;
+    pub const END_WRITE: u64 = 2;
+    /// The most pipes one `SPAWN` hands over.
+    pub const SPAWN_PIPES: usize = 16;
+    /// A shared pipe: one header page, then the bytes.
+    pub const PIPE_PAGES: u64 = 17;
+    pub const PIPE_BYTES: u32 = 64 << 10;
+    /// The services a child may have from its parent.
+    pub const INHERIT: [&str; 4] = ["store", "net", "spawn", "jit"];
+
+    /// The first page of a shared pipe. `lock` is the process id of whoever is moving
+    /// bytes (0: nobody); procd clears it if that process dies. `head` and `tail` count
+    /// bytes read and written (wrapping); `readers` and `writers` are procd's alone to
+    /// write.
+    #[repr(C)]
+    pub struct PipeHeader {
+        pub lock: core::sync::atomic::AtomicU32,
+        pub head: core::sync::atomic::AtomicU32,
+        pub tail: core::sync::atomic::AtomicU32,
+        pub readers: core::sync::atomic::AtomicU32,
+        pub writers: core::sync::atomic::AtomicU32,
+    }
 }
 
 pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"

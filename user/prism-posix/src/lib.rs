@@ -20,6 +20,7 @@ mod fs;
 mod local;
 mod mm;
 mod net;
+pub mod proc;
 mod random;
 pub mod thread;
 mod tty;
@@ -84,6 +85,14 @@ pub mod nr {
     pub const MADVISE: i64 = 28;
     pub const NANOSLEEP: i64 = 35;
     pub const GETPID: i64 = 39;
+    pub const DUP: i64 = 32;
+    pub const DUP2: i64 = 33;
+    pub const WAIT4: i64 = 61;
+    pub const KILL: i64 = 62;
+    pub const GETPPID: i64 = 110;
+    pub const DUP3: i64 = 292;
+    /// Not musl's: `posix_spawn` as the overlay's C side asks for it (`proc::spawn`).
+    pub const PRISM_SPAWN: i64 = 0x1000;
     pub const ARCH_PRCTL: i64 = 158;
     pub const SOCKET: i64 = 41;
     pub const CONNECT: i64 = 42;
@@ -160,7 +169,7 @@ static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock();
-    let st = guard.get_or_insert_with(|| State { files: fs::Files::new(), mm: mm::Map::new(), sigmask: 0 });
+    let st = guard.get_or_insert_with(|| State { files: proc::initial_files(), mm: mm::Map::new(), sigmask: 0 });
     f(st)
 }
 
@@ -303,7 +312,7 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
-        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 => with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f])),
+        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 => with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f])),
         // MAP_ANONYMOUS (0x20), or a file's contents.
         nr::MMAP if d & 0x20 != 0 => with(|st| st.mm.map(a as u64, b as u64, c as u32, d as u32, e)),
         nr::MMAP => with(|st| st.mm.map_file(&st.files, a as u64, b as u64, c as u32, d as u32, e, f)),
@@ -348,7 +357,13 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             }
             Ok(s)
         }),
-        nr::GETPID => Ok(1),
+        nr::GETPID => Ok(proc::pid() as i64),
+        nr::GETPPID => Ok(proc::ppid() as i64),
+        // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
+        nr::PRISM_SPAWN => unsafe { proc::spawn(a, b, c, d, e, f) },
+        nr::WAIT4 => proc::wait4(a, b, c, d),
+        // A child; a signal to the program itself has no delivery yet.
+        nr::KILL if a > 0 && a as u64 != proc::pid() => proc::kill_child(a, b),
         // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
         nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
         nr::ARCH_PRCTL => Err(EINVAL),
@@ -378,9 +393,10 @@ pub fn exit(status: i32) -> ! {
     if let Some(st) = STATE.lock().as_mut() {
         st.files.close_all();
     }
-    if status != 0 {
+    if status != 0 && !proc::linked() {
         dprintln!("prism-posix: exit status {status}");
     }
+    proc::report_exit((status as u64 & 0xff) << 8);
     // With other threads still alive the process must be ended as a whole.
     let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
     sys::thread_exit()
@@ -393,8 +409,14 @@ pub fn argv(name: &str) -> (i32, *const *const u8) {
     use alloc::vec::Vec;
     let info = prism_abi::ProgramInfo::current();
     let mut strings: Vec<Vec<u8>> = Vec::new();
-    for word in core::iter::once(name).chain(info.args().split_whitespace()) {
-        let mut s = Vec::from(word.as_bytes());
+    // A spawned program: what its parent passed, argv[0] included.
+    let given = proc::args().map(|(argv, _)| argv).filter(|a| !a.is_empty());
+    let words: Vec<&[u8]> = match &given {
+        Some(argv) => argv.clone(),
+        None => core::iter::once(name).chain(info.args().split_whitespace()).map(str::as_bytes).collect(),
+    };
+    for word in words {
+        let mut s = Vec::from(word);
         s.push(0);
         strings.push(s);
     }
@@ -405,4 +427,18 @@ pub fn argv(name: &str) -> (i32, *const *const u8) {
     core::mem::forget(strings);
     core::mem::forget(pointers);
     (argc, argv)
+}
+
+/// The environment as C wants it: `NAME=value` strings that live for the program's life.
+/// A spawned program's is what its parent passed; any other program's is empty.
+pub fn environ() -> alloc::vec::Vec<*const u8> {
+    let strings = proc::args().map(|(_, envp)| envp).unwrap_or_default();
+    strings
+        .into_iter()
+        .map(|s| {
+            let mut owned = alloc::vec::Vec::from(s);
+            owned.push(0);
+            alloc::boxed::Box::leak(owned.into_boxed_slice()).as_ptr()
+        })
+        .collect()
 }

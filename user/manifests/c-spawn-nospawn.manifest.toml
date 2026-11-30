@@ -1,0 +1,9 @@
+# Test (`run c-spawn-check`): c-spawn-check under a manifest without `spawn`. Started as a
+# child, it must be refused when it tries to start a child of its own.
+[program]
+name = "c-spawn-nospawn"
+
+[[component]]
+name = "c-spawn-nospawn"
+binary = "c-spawn-check"
+services = ["store"]
