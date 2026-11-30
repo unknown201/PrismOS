@@ -120,6 +120,9 @@ struct Thread {
     /// How deep the thread is in calls into this library (`__prism_call`): no handler
     /// runs on it from an interrupt while it is.
     depth: AtomicU64,
+    /// The thread is in a call that is a cancellation point: the address of its
+    /// cancellation flag in the C library (0: it is not).
+    cancel: AtomicU64,
 }
 
 /// A `Wake` (its address): poked by a `notify`.
@@ -176,7 +179,7 @@ impl Drop for Sleeping {
 }
 
 static THREADS: [Thread; prism_abi::MAX_THREADS_PER_PROCESS as usize] =
-    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0), sleep_lock: core::sync::atomic::AtomicBool::new(false), sleep_kind: AtomicU64::new(0), sleep_on: AtomicU64::new(0), live: core::sync::atomic::AtomicBool::new(false), depth: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
+    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0), sleep_lock: core::sync::atomic::AtomicBool::new(false), sleep_kind: AtomicU64::new(0), sleep_on: AtomicU64::new(0), live: core::sync::atomic::AtomicBool::new(false), depth: AtomicU64::new(0), cancel: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
 /// Signals for the process: any thread that does not block one takes it.
 static PROCESS: AtomicU64 = AtomicU64::new(0);
 /// Bumped whenever a signal is made pending: `sigsuspend` and `sigtimedwait` sleep on it.
@@ -195,12 +198,26 @@ pub(crate) fn thread_started(index: u64, mask: u64) {
     t.alt_size.store(0, Ordering::Release);
     t.resume.store(0, Ordering::Release);
     t.depth.store(0, Ordering::Release);
+    t.cancel.store(0, Ordering::Release);
     t.live.store(true, Ordering::Release);
 }
 
 /// The calling thread ends.
 pub(crate) fn thread_ended() {
     me().live.store(false, Ordering::Release);
+}
+
+/// The calling thread enters (`flag`: the address of its cancellation flag) or leaves (0)
+/// a call that is a cancellation point.
+pub(crate) fn cancel_point(flag: u64) {
+    me().cancel.store(flag, Ordering::Release);
+}
+
+/// Is the calling thread at a cancellation point and cancelled?
+pub(crate) fn cancelled() -> bool {
+    let flag = me().cancel.load(Ordering::Acquire);
+    // SAFETY: the thread's own flag in its C library thread block, alive while it runs.
+    flag != 0 && unsafe { core::ptr::read_volatile(flag as *const i32) } != 0
 }
 
 /// The calling thread enters a call into this library, and leaves it.

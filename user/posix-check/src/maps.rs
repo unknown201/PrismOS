@@ -61,10 +61,14 @@ pub fn maps(k: &mut Check) {
     let closed = call(nr::MMAP, [0, PAGE as i64, 1, 2, 999, 0]);
     let wx = call(nr::MMAP, [0, PAGE as i64, 7, 2, fd, 0]);
     k.step(
-        "refused: a shared file mapping (ENODEV), an offset inside a page (EINVAL), the console (ENODEV), no descriptor (EBADF), writable and executable (EACCES)",
-        (shared, odd, console, closed, wx) == (-19, -22, -19, -9, -13),
-        format!("{shared} {odd} {console} {closed} {wx}"),
+        "refused: an offset inside a page (EINVAL), the console (ENODEV), no descriptor (EBADF), writable and executable (EACCES)",
+        (odd, console, closed, wx) == (-22, -19, -9, -13),
+        format!("{odd} {console} {closed} {wx}"),
     );
+    // A shared mapping is the file as it is now (`c-posix-check` has the rest of it).
+    // SAFETY: a page just mapped readable, if the call succeeded.
+    let now = shared > 0 && unsafe { core::slice::from_raw_parts(shared as *const u8, 16) } == other;
+    k.step("a shared mapping shows the file as it is now", now && call(nr::MUNMAP, [shared, PAGE as i64, 0, 0, 0, 0]) == 0, format!("{shared:#x}"));
     let wo = call(nr::OPEN, [name.as_ptr() as i64, 1, 0, 0, 0, 0]);
     let unreadable = call(nr::MMAP, [0, PAGE as i64, 1, 2, wo, 0]);
     k.step("a file open for writing only cannot be mapped (EACCES)", unreadable == -13, format!("{unreadable}"));

@@ -12,6 +12,7 @@ extern crate alloc;
 
 mod history;
 mod links;
+mod locks;
 mod loader;
 mod manifest;
 mod shares;

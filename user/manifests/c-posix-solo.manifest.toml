@@ -1,0 +1,10 @@
+# Test (`run c-posix-solo solo`): c-posix-check under a manifest without `spawn`. procd does
+# not link it: its file locks, shared mappings and named sockets are the C library's own
+# tables, and the steps with a second process are left out. Prints `c-posix-check: solo OK`.
+[program]
+name = "c-posix-solo"
+
+[[component]]
+name = "c-posix-solo"
+binary = "c-posix-check"
+services = ["store"]

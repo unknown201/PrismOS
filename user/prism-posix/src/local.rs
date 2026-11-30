@@ -226,6 +226,8 @@ pub enum Obj {
     /// What was typed at the program's console (`tty.rs`); never a descriptor's own kind,
     /// only how a wait sees descriptors of the console.
     Console(Arc<crate::tty::Tty>),
+    /// A listening stream socket with a name (`unix.rs`).
+    Listener(Arc<crate::unix::Listener>),
 }
 
 impl Pipe {
@@ -499,6 +501,7 @@ impl Obj {
             Obj::PipeRead(p) | Obj::PipeWrite(p) => [Some(&p.wake), None],
             Obj::Pair { rx, tx } => [Some(&rx.wake), Some(&tx.wake)],
             Obj::Console(t) => [Some(&t.wake), None],
+            Obj::Listener(l) => [Some(&l.wake), None],
         }
     }
 
@@ -536,6 +539,13 @@ impl Obj {
                     | (if !peer_writes && !peer_reads { EPOLLHUP } else { 0 })
             }
             Obj::Console(t) => EPOLLOUT | (if t.readable() { EPOLLIN } else { 0 }) | (if t.closed() { EPOLLHUP } else { 0 }),
+            Obj::Listener(l) => {
+                if l.pending() {
+                    EPOLLIN
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -593,6 +603,7 @@ impl Obj {
             Obj::PipeRead(p) | Obj::Pair { rx: p, .. } => p.read(nonblock, out),
             Obj::Console(t) => t.read(nonblock, out),
             Obj::PipeWrite(_) => Err(crate::EBADF),
+            Obj::Listener(_) => Err(EINVAL),
         }
     }
 
@@ -626,6 +637,7 @@ impl Obj {
                 }
             }
             Obj::Timer(_) | Obj::PipeRead(_) | Obj::Console(_) => Err(crate::EBADF),
+            Obj::Listener(_) => Err(EINVAL),
             Obj::PipeWrite(p) | Obj::Pair { tx: p, .. } => p.write(nonblock, data),
         }
     }
@@ -648,7 +660,8 @@ impl Obj {
     /// Its last descriptor was closed.
     pub fn close(&self) {
         match self {
-            Obj::Event(_) | Obj::Timer(_) | Obj::Console(_) => {}
+            // (A listener's name goes when the last holder of it does: `unix.rs`.)
+            Obj::Event(_) | Obj::Timer(_) | Obj::Console(_) | Obj::Listener(_) => {}
             Obj::PipeRead(p) => p.close_ends(link::END_READ),
             Obj::PipeWrite(p) => p.close_ends(link::END_WRITE),
             Obj::Pair { .. } => {
