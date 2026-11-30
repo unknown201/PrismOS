@@ -56,6 +56,8 @@ fn start(_arg: u64) {
     prism_posix::random(random);
     block.extend([AT_PHDR, header.as_ptr() as usize + phoff as usize, AT_PHENT, phentsize as usize, AT_PHNUM, phnum as usize, AT_PAGESZ, 4096, AT_RANDOM, random.as_ptr() as usize, AT_NULL, 0]);
     let block = block.leak();
+    // From here on a fault is a signal (SIGSEGV and the like), not the thread's end.
+    prism_posix::signal::init();
     // SAFETY: the block is laid out as the C side reads it and lives for the program.
     unsafe { __prism_start_c(block.as_ptr()) };
     prism_posix::exit(127)

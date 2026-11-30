@@ -108,6 +108,8 @@ pub unsafe extern "C" fn __prism_clone(
         }
     };
     let id = index as i64 + 1;
+    // Its signal mask is its maker's; nothing is pending for it.
+    crate::signal::thread_started(index, crate::signal::mask());
     if flags & CLONE_PARENT_SETTID != 0 && !ptid.is_null() {
         // SAFETY: the caller's word. Written before the thread runs.
         unsafe { ptid.write(id as i32) };

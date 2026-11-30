@@ -1087,7 +1087,13 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             match target(desc)? {
                 Target::Tcp(handle) => tcp_send(desc, handle, data),
                 Target::Udp => udp_send(desc, data, if num == nr::SENDTO && a[4] != 0 { Some(sockaddr(a[4], a[5])?) } else { None }),
-                Target::Local(o) => o.write(nonblocking(desc), data),
+                // A write nobody will read: SIGPIPE for the writer too, unless the send
+                // said not to (MSG_NOSIGNAL).
+                Target::Local(o) => o.write(nonblocking(desc), data).inspect_err(|e| {
+                    if *e == EPIPE && !(num == nr::SENDTO && a[3] & 0x4000 != 0) {
+                        crate::signal::send_self(crate::signal::SIGPIPE);
+                    }
+                }),
             }
         }
         nr::BIND => {

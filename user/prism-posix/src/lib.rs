@@ -21,6 +21,7 @@ mod local;
 mod mm;
 mod net;
 pub mod proc;
+pub mod signal;
 mod random;
 pub mod thread;
 mod tty;
@@ -73,7 +74,15 @@ pub mod nr {
     pub const MPROTECT: i64 = 10;
     pub const MUNMAP: i64 = 11;
     pub const BRK: i64 = 12;
+    pub const RT_SIGACTION: i64 = 13;
     pub const RT_SIGPROCMASK: i64 = 14;
+    pub const PAUSE: i64 = 34;
+    pub const RT_SIGPENDING: i64 = 127;
+    pub const RT_SIGTIMEDWAIT: i64 = 128;
+    pub const RT_SIGSUSPEND: i64 = 130;
+    pub const SIGALTSTACK: i64 = 131;
+    pub const TKILL: i64 = 200;
+    pub const TGKILL: i64 = 234;
     pub const IOCTL: i64 = 16;
     pub const PREAD64: i64 = 17;
     pub const PWRITE64: i64 = 18;
@@ -159,17 +168,13 @@ pub mod nr {
 pub(crate) struct State {
     pub files: fs::Files,
     pub mm: mm::Map,
-    /// The signal mask musl keeps: stored and given back. No signal is ever delivered to a
-    /// native program, so the mask has nothing else to do (one for the process until
-    /// something reads it per thread).
-    sigmask: u64,
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock();
-    let st = guard.get_or_insert_with(|| State { files: proc::initial_files(), mm: mm::Map::new(), sigmask: 0 });
+    let st = guard.get_or_insert_with(|| State { files: proc::initial_files(), mm: mm::Map::new() });
     f(st)
 }
 
@@ -303,6 +308,9 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
     // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
     // under the lock the file layer takes.
     if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
+        if signal::waiting() {
+            signal::run_pending(None);
+        }
         return match r {
             Ok(v) => v,
             Err(e) => -e,
@@ -321,24 +329,16 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         nr::MADVISE => with(|st| st.mm.advise(a as u64, b as u64, c as u32)),
         // No program break: musl's malloc takes its memory with mmap when brk fails.
         nr::BRK => Err(ENOMEM),
-        nr::RT_SIGPROCMASK => with(|st| {
-            let old = st.sigmask;
-            if b != 0 {
-                // SAFETY: the C library's 8-byte signal set.
-                let set = u64::from_le_bytes(unsafe { bytes(b, 8)? }.try_into().unwrap());
-                st.sigmask = match a {
-                    0 => old | set,
-                    1 => old & !set,
-                    2 => set,
-                    _ => return Err(EINVAL),
-                };
-            }
-            if c != 0 {
-                // SAFETY: as above.
-                unsafe { bytes_mut(c, 8)? }.copy_from_slice(&old.to_le_bytes());
-            }
-            Ok(0)
-        }),
+        nr::RT_SIGACTION => signal::sigaction(a, b, c),
+        nr::RT_SIGPROCMASK => signal::sigprocmask(a, b, c),
+        nr::RT_SIGPENDING => signal::sigpending(a),
+        nr::RT_SIGSUSPEND => signal::sigsuspend(a),
+        nr::PAUSE => signal::sigsuspend(0),
+        nr::RT_SIGTIMEDWAIT => signal::sigtimedwait(a, b, c),
+        nr::SIGALTSTACK => signal::sigaltstack(a, b),
+        nr::TKILL => signal::send_thread(a, b as u32),
+        nr::TGKILL if a as u64 == proc::pid() => signal::send_thread(b, c as u32),
+        nr::TGKILL => Err(EINVAL),
         nr::SCHED_YIELD => {
             sys::yield_now();
             Ok(0)
@@ -362,8 +362,14 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
         nr::PRISM_SPAWN => unsafe { proc::spawn(a, b, c, d, e, f) },
         nr::WAIT4 => proc::wait4(a, b, c, d),
-        // A child; a signal to the program itself has no delivery yet.
-        nr::KILL if a > 0 && a as u64 != proc::pid() => proc::kill_child(a, b),
+        nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
+        // The program itself (its process group is itself), or a child.
+        nr::KILL if a == 0 || a as u64 == proc::pid() => {
+            signal::send_process(b as u32);
+            Ok(0)
+        }
+        nr::KILL if a > 0 => proc::kill_child(a, b),
+        nr::KILL => Err(EPERM),
         // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
         nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
         nr::ARCH_PRCTL => Err(EINVAL),
@@ -380,6 +386,11 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
         _ => unknown(n),
     };
+    // Signals that arrived, or that this call made deliverable, are handled before it
+    // returns: handlers run here, as calls on this thread.
+    if signal::waiting() {
+        signal::run_pending(None);
+    }
     match r {
         Ok(v) => v,
         Err(e) => -e,
@@ -390,13 +401,22 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
 /// thread ends. The exit status goes to the kernel log when it is not 0; procd does not
 /// carry a status yet.
 pub fn exit(status: i32) -> ! {
-    if let Some(st) = STATE.lock().as_mut() {
-        st.files.close_all();
-    }
     if status != 0 && !proc::linked() {
         dprintln!("prism-posix: exit status {status}");
     }
-    proc::report_exit((status as u64 & 0xff) << 8);
+    end((status as u64 & 0xff) << 8)
+}
+
+/// End the program with a wait status: an exit code in bits 8 to 15, or the signal that
+/// ended it. (A signal may end it from a thread that interrupted the file layer: the
+/// files are closed if their lock is free.)
+pub(crate) fn end(wait_status: u64) -> ! {
+    if let Some(mut guard) = STATE.try_lock()
+        && let Some(st) = guard.as_mut()
+    {
+        st.files.close_all();
+    }
+    proc::report_exit(wait_status);
     // With other threads still alive the process must be ended as a whole.
     let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
     sys::thread_exit()

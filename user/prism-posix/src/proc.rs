@@ -88,8 +88,21 @@ static SHARED: Mutex<Vec<Weak<Pipe>>> = Mutex::new(Vec::new());
 
 extern "C" fn link_thread(_arg: u64) -> ! {
     loop {
-        let _ = ipc::wait(slots::LINK_NTF);
-        CHILDREN.notify();
+        let bits = ipc::wait(slots::LINK_NTF).unwrap_or(0);
+        if bits & link::NTF_CHILD != 0 {
+            CHILDREN.notify();
+            crate::signal::send_process(crate::signal::SIGCHLD);
+        }
+        if bits & link::NTF_SIGNAL != 0 {
+            let mut signals = ask(ipc::Message::new(link::SIGNALS)).map_or(0, |r| r.word(0));
+            while signals != 0 {
+                crate::signal::from_outside(signals.trailing_zeros() + 1);
+                signals &= signals - 1;
+            }
+        }
+        if bits & link::NTF_PIPE == 0 {
+            continue;
+        }
         let pipes: Vec<Arc<Pipe>> = {
             let mut shared = SHARED.lock();
             shared.retain(|p| p.strong_count() != 0);
@@ -101,8 +114,9 @@ extern "C" fn link_thread(_arg: u64) -> ! {
     }
 }
 
-/// The thread that listens to procd runs (from the first shared pipe or child on).
-fn watch() {
+/// The thread that listens to procd runs (from the start in a child, which its parent
+/// may send signals; else from the first shared pipe or child on).
+pub(crate) fn watch() {
     static STARTED: Once<()> = Once::new();
     STARTED.call_once(|| {
         if prism_rt::thread::spawn(link_thread, 0).is_err() {
@@ -390,6 +404,8 @@ fn parse(block: &'static [u8]) -> Parsed {
         }
     }
     files.close_cloexec();
+    // Its parent may send it signals from now on.
+    watch();
     let mut text = |n: u32| -> Vec<&'static [u8]> { (0..n).map(|_| r.text()).collect() };
     let argv = text(argc);
     let envp = text(envc);
@@ -451,18 +467,13 @@ pub fn wait4(pid: i64, status: i64, options: i64, _rusage: i64) -> R {
     }
 }
 
-/// `kill(pid, sig)` of a child: it ends, and `waitpid` reports the signal. (No signal
-/// reaches a handler in another process yet; a signal whose default is to be ignored
-/// does nothing.)
+/// `kill(pid, sig)` of a child. SIGKILL: procd ends it. Any other signal goes to the
+/// child's C library (its handler, or the default action there). Signal 0 only asks
+/// whether the child is there.
 pub fn kill_child(pid: i64, sig: i64) -> R {
-    const IGNORED: [i64; 4] = [17, 18, 23, 28]; // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
-    const STOPS: [i64; 4] = [19, 20, 21, 22];
     if !(0..=64).contains(&sig) {
         return Err(EINVAL);
     }
-    if STOPS.contains(&sig) {
-        return Err(ENOSYS);
-    }
-    let sig = if IGNORED.contains(&sig) { 0 } else { sig as u64 };
-    ask(ipc::Message::new(link::KILL).word(pid as u64).word(sig)).map(|_| 0)
+    let m = if sig == 0 || sig == crate::signal::SIGKILL as i64 { ipc::Message::new(link::KILL) } else { ipc::Message::new(link::SIGNAL) };
+    ask(m.word(pid as u64).word(sig as u64)).map(|_| 0)
 }

@@ -41,6 +41,8 @@ struct Linked {
     running: bool,
     /// What it said it ended with (`link::EXIT`), or what its parent ended it with.
     status: Option<u64>,
+    /// Signals its parent sent that it has not taken yet (`link::SIGNALS`).
+    signals: u64,
 }
 
 struct Pipe {
@@ -68,7 +70,7 @@ impl Pipe {
     fn wake(&self, procs: &[Linked], but: u64) {
         for (pid, _) in self.holders.iter().filter(|(p, _)| *p != but) {
             if let Some(p) = procs.iter().find(|p| p.pid == *pid && p.running) {
-                let _ = ipc::signal(p.ntf, 1);
+                let _ = ipc::signal(p.ntf, link::NTF_PIPE);
             }
         }
     }
@@ -121,7 +123,7 @@ pub fn start(pid: u64, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result
             }
         }
     }
-    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None });
+    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None, signals: 0 });
     Ok(grants)
 }
 
@@ -157,7 +159,7 @@ pub fn gone(pid: u64) {
     // Its parent learns of it (and keeps the record until it asks); without one, forgotten.
     match procs.iter().find(|p| p.pid == parent && p.running) {
         Some(p) if parent != 0 => {
-            let _ = ipc::signal(p.ntf, 1);
+            let _ = ipc::signal(p.ntf, link::NTF_CHILD);
         }
         _ => procs.retain(|p| p.pid != pid),
     }
@@ -293,6 +295,25 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     Some(false) => ipc::Message::new(0),
                     None => error(ESRCH),
                 }
+            }
+            link::SIGNAL => {
+                let mut l = LINKS.lock();
+                match l.procs.iter_mut().find(|p| p.pid == words[0] && p.parent == caller) {
+                    Some(p) if (1..=64).contains(&words[1]) => {
+                        if p.running {
+                            p.signals |= 1 << (words[1] - 1);
+                            let _ = ipc::signal(p.ntf, link::NTF_SIGNAL);
+                        }
+                        ipc::Message::new(0)
+                    }
+                    Some(_) => error(EINVAL),
+                    None => error(ESRCH),
+                }
+            }
+            link::SIGNALS => {
+                let mut l = LINKS.lock();
+                let signals = l.procs.iter_mut().find(|p| p.pid == caller).map_or(0, |p| core::mem::take(&mut p.signals));
+                ipc::Message::new(0).word(signals)
             }
             link::PIPE_SHARE => {
                 let mut l = LINKS.lock();

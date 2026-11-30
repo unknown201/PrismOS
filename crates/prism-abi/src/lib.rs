@@ -702,6 +702,19 @@ pub mod link {
     /// it are signalled (`slots::LINK_NTF`).
     pub const PIPE_WAKE: u64 = 8;
 
+    /// A signal for a child: data[0] = its process id, data[1] = the signal. The child's
+    /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
+    pub const SIGNAL: u64 = 9;
+    /// Reply: data[0] = the signals sent to the caller since it last asked, bit `n - 1`
+    /// for signal `n`.
+    pub const SIGNALS: u64 = 10;
+
+    /// What `slots::LINK_NTF` is signalled with: a shared pipe moved, a child ended,
+    /// signals wait (`SIGNALS`).
+    pub const NTF_PIPE: u64 = 1;
+    pub const NTF_CHILD: u64 = 2;
+    pub const NTF_SIGNAL: u64 = 4;
+
     pub const END_READ: u64 = 1;
     pub const END_WRITE: u64 = 2;
     /// The most pipes one `SPAWN` hands over.

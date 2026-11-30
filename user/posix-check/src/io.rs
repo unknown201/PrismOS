@@ -232,7 +232,7 @@ fn pipes(k: &mut Check) {
     }
     close(rd);
 
-    // The reader closes: a write is EPIPE (there is no signal to deliver).
+    // The reader closes: a write is EPIPE (SIGPIPE is ignored here, see `run`).
     let (_, rd, wr) = pair(nr::PIPE2, [0, 0, 0, 0, 0, 0]);
     close(rd);
     let broken = write(wr, b"nobody");
@@ -346,6 +346,10 @@ fn polls(k: &mut Check) {
 }
 
 pub fn run(k: &mut Check) {
+    // A write nobody will read raises SIGPIPE as well as failing with EPIPE; these cases
+    // are about the error, so the signal is ignored (`struct k_sigaction` with SIG_IGN).
+    let ignore = [1u64, 0, 0, 0];
+    call(13, [13, ignore.as_ptr() as i64, 0, 8, 0, 0]);
     timers(k);
     pipes(k);
     pairs(k);
