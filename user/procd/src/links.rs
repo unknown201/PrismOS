@@ -47,6 +47,8 @@ struct Linked {
     status: Option<u64>,
     /// Signals its parent sent that it has not taken yet (`link::SIGNALS`).
     signals: u64,
+    /// procd made it a holder of the sockets its parent offered (`link::NET_HELD`).
+    sockets: bool,
 }
 
 struct Pipe {
@@ -138,6 +140,10 @@ fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
 
 struct Links {
     libraries: Vec<Library>,
+    /// The sockets a process offered its next child (`link::NET_OFFER`).
+    offers: Vec<(u64, Vec<u64>)>,
+    /// The processes netd knows as holders of shared sockets: told when one ends.
+    net_pids: Vec<u64>,
     endpoint: CapSlot,
     procs: Vec<Linked>,
     pipes: Vec<Pipe>,
@@ -150,7 +156,7 @@ struct Links {
     next_id: u64,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
 
 impl Links {
     /// A lock went: whoever waited for one looks again.
@@ -202,6 +208,10 @@ pub struct Start {
     pub block: CapSlot,
     /// The pipes handed over: (id, ends).
     pub pipes: Vec<(u64, u64)>,
+    /// The parent's sockets the child becomes a holder of, on the network (netd's id)
+    /// both are on. Empty when the child is not on its parent's network.
+    pub sockets: Vec<u64>,
+    pub net: u64,
 }
 
 /// A process is about to start with a link: its record, and the capabilities it gets
@@ -233,7 +243,22 @@ pub fn start(pid: u64, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result
             }
         }
     }
-    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None, signals: 0 });
+    // The parent's sockets: netd is told by procd, not by either process, who holds them.
+    let mut sockets = false;
+    if let Some(start) = child {
+        for handle in &start.sockets {
+            let held = ipc::Message::new(prism_abi::net::TCP_HOLD).word(start.net).word(*handle).word(pid).word(start.parent).call(crate::NET).is_ok_and(|r| r.label() == 0);
+            sockets |= held;
+        }
+        if sockets {
+            for p in [pid, start.parent] {
+                if !l.net_pids.contains(&p) {
+                    l.net_pids.push(p);
+                }
+            }
+        }
+    }
+    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None, signals: 0, sockets });
     Ok(grants)
 }
 
@@ -246,6 +271,11 @@ pub fn gone(pid: u64) {
     l.procs[at].running = false;
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
     let parent = l.procs[at].parent;
+    l.offers.retain(|(p, _)| *p != pid);
+    if let Some(n) = l.net_pids.iter().position(|p| *p == pid) {
+        l.net_pids.swap_remove(n);
+        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
+    }
     if l.locks.drop_process(pid) {
         l.wake_lockers();
     }
@@ -301,11 +331,23 @@ fn error(errno: u64) -> ipc::Message<'static> {
 }
 
 /// The services a child gets: those its manifest lists that are inheritable and that its
-/// parent holds, as the parent's principal.
+/// parent holds, as the parent's principal. `net` under a parent with a network
+/// interface of its own (a workload's `vif=`) is that interface: the child is the
+/// parent's principal, and is put where its parent is (netd shares an interface among
+/// its users). Under any other parent it is the node's outbound address, as before.
 fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
+    let interface = parent.iter().find(|p| p.starts_with("vif="));
     for s in listed {
         let s = s.strip_suffix('?').unwrap_or(s);
+        // (`vif=` says which network, `net` grants its endpoint.)
+        if s == "net"
+            && let Some(vif) = interface
+            && parent.iter().any(|p| p == "net")
+            && !out.contains(vif)
+        {
+            out.push(vif.clone());
+        }
         if link::INHERIT.contains(&s) && parent.iter().any(|p| p == s) && !out.iter().any(|o| o == s) {
             out.push(s.to_string());
         }
@@ -318,9 +360,13 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
     // Who asks, from procd's own table: nothing the caller says about itself is used.
     let parent = {
         let t = crate::TABLE.lock();
-        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.badge, p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone()))
+        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.badge, p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0)))
     };
-    let (badge, services, console_ref, priority, label) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let (badge, services, console_ref, priority, label, interface) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let offered = {
+        let mut l = LINKS.lock();
+        l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
+    };
     if !services.iter().any(|s| s == "spawn") {
         return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
     }
@@ -348,8 +394,12 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, con
             }
         }
     }
+    let parent_net = interface.is_some() || services.iter().any(|s| s == "net");
     let services = child_services(&component.services, &services);
-    let start = Start { parent: caller, block, pipes };
+    // On its parent's network (the same interface, or both on the node's outbound
+    // address) the child may hold the sockets its parent offered.
+    let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0) };
     // The console the parent handed over (its own); the spawn takes this copy and drops it.
     let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
     crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
@@ -641,6 +691,20 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     Some(None) => ipc::Message::new(2),
                     None => error(EINVAL),
                 }
+            }
+            link::NET_OFFER => {
+                let n = (words[0] as usize).min(link::SPAWN_SOCKETS);
+                let handles: Vec<u64> = (0..n).map(|i| msg.word(1 + i)).collect();
+                let mut l = LINKS.lock();
+                l.offers.retain(|(p, _)| *p != caller);
+                if l.procs.iter().any(|p| p.pid == caller && p.running) && !handles.is_empty() {
+                    l.offers.push((caller, handles));
+                }
+                ipc::Message::new(0)
+            }
+            link::NET_HELD => {
+                let held = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.sockets);
+                ipc::Message::new(0).word(held as u64)
             }
             link::LIB_OPEN => {
                 let len = msg.bytes_at(0, &mut scratch);

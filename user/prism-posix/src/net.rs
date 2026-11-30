@@ -605,11 +605,44 @@ fn udp_recv(desc: &Arc<Mutex<Desc>>, out: &mut [u8], from: (i64, i64)) -> R {
     }
 }
 
+/// The TCP sockets this process inherited from its parent (their handles at netd): it
+/// is one of their holders, and says which when it closes one (`net::TCP_HOLD`).
+static INHERITED: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// A socket a parent handed over (`proc.rs`): a connection, or a listener with its port
+/// and address.
+pub(crate) fn inherited(handle: u64, listener: Option<(u16, u32)>) -> Sock {
+    INHERITED.lock().push(handle);
+    match listener {
+        Some((port, addr)) => Sock::Listener { handle, port, addr },
+        None => Sock::Stream { handle },
+    }
+}
+
+/// What a child is told of a TCP socket: (handle, its port and address if it listens).
+pub(crate) fn tcp_of(sock: &Sock) -> Option<(u64, Option<(u16, u32)>)> {
+    match sock {
+        Sock::Stream { handle } => Some((*handle, None)),
+        Sock::Listener { handle, port, addr } => Some((*handle, Some((*port, *addr)))),
+        _ => None,
+    }
+}
+
 /// Close what a descriptor's last reference held.
 pub fn close(sock: Sock) {
     match sock {
         Sock::Stream { handle } | Sock::Listener { handle, .. } => {
-            let _ = call(ipc::Message::new(n::TCP_CLOSE).word(handle).word(0));
+            // (A socket several processes hold closes at netd with its last holder.)
+            let mut held = INHERITED.lock();
+            let me = match held.iter().position(|h| *h == handle) {
+                Some(at) => {
+                    held.swap_remove(at);
+                    crate::proc::pid()
+                }
+                None => 0,
+            };
+            drop(held);
+            let _ = call(ipc::Message::new(n::TCP_CLOSE).word(handle).word(0).word(me));
         }
         Sock::Udp(Udp { handle: Some(handle), .. }) => {
             let _ = call(ipc::Message::new(n::UDP_CLOSE).word(handle));

@@ -722,6 +722,17 @@ pub mod link {
     /// it are signalled (`slots::LINK_NTF`).
     pub const PIPE_WAKE: u64 = 8;
 
+    /// The TCP sockets the caller's next `SPAWN` hands to the child: data[0] = n,
+    /// data[1..=n] = their handles at netd. A child that is put on the caller's network
+    /// (it lists `net`, and the caller has a network) becomes a holder of each, attested
+    /// by procd to netd; a child on another network gets none. Replaces an earlier offer.
+    pub const NET_OFFER: u64 = 23;
+    /// Reply: data[0] = 1 if procd made the caller a holder of the sockets its parent
+    /// offered (then the handles in its start block are good on its network), else 0.
+    pub const NET_HELD: u64 = 24;
+    /// The most sockets one `SPAWN` hands over.
+    pub const SPAWN_SOCKETS: usize = 64;
+
     /// A signal for a child: data[0] = its process id, data[1] = the signal. The child's
     /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
     pub const SIGNAL: u64 = 9;
@@ -1079,6 +1090,15 @@ pub mod net {
     pub const TCP_WATCH_TAKE: u64 = 52;
     /// Request: data[0] = set. The set ends; its handles stay open, in no set.
     pub const TCP_WATCH_CLOSE: u64 = 53;
+    /// From procd only (badge 0): a second process holds a TCP connection or listener (a
+    /// child inherits its parent's socket). data[0] = the network (0: the node's, else an
+    /// interface's id), data[1] = the handle, data[2] = the new holder's process id,
+    /// data[3] = the process that held it so far. The connection closes when every
+    /// holder has closed it (`TCP_CLOSE` with its process id in data[2]) or is gone
+    /// (`HOLDER_GONE`). Label 1: no such connection.
+    pub const TCP_HOLD: u64 = 54;
+    /// From procd only: process data[0] ended; what it held it holds no more.
+    pub const HOLDER_GONE: u64 = 55;
     pub const WATCH_PAIRS: usize = (super::IPC_DATA_WORDS - 1) / 2;
     /// Watch sets a network may have (a program that dies without closing its set leaves
     /// it until the network goes).

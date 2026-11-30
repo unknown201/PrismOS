@@ -99,6 +99,12 @@ struct TcpConn {
     /// When the program closed it (uptime ms; 0: open): a close the peer never finishes
     /// is aborted after a minute, as Linux's tcp_fin_timeout does.
     closed_ms: u64,
+    /// The processes that hold it besides the one that made it (children that inherited
+    /// the socket; `net::TCP_HOLD`, told by procd), that one's id once procd named it,
+    /// and whether that one has closed it. It closes with its last holder.
+    holders: Vec<u64>,
+    first_holder: u64,
+    first_closed: bool,
     trace_stage: u8,
     /// An RTSP connection (remote port 554), watched for stalls (see `Watch`).
     watch: Option<alloc::boxed::Box<Watch>>,
@@ -151,7 +157,76 @@ fn mark(c: &mut TcpConn, idx: usize, sets: &mut [Option<WatchSet>], signal: bool
 
 impl TcpConn {
     fn new(handle: SocketHandle) -> TcpConn {
-        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, watch: None }
+        TcpConn { handle, subscriber: None, set: None, listed: false, last: (false, false, true), listener_of: None, listening_port: None, listening_ip: 0, backlog_base: 8, backlog_limit: BACKLOG_LIMIT, nodelay: false, closing: false, owner: 0, trace_ms: 0, trace_stage: 0, closed_ms: 0, holders: Vec::new(), first_holder: 0, first_closed: false, watch: None }
+    }
+
+    /// A holder closes it (`pid`: which, 0 or unknown: the process that made it). True
+    /// if another still holds it: then it stays as it is.
+    fn release(&mut self, pid: u64) -> bool {
+        match self.holders.iter().position(|p| *p == pid && pid != 0) {
+            Some(at) => {
+                self.holders.swap_remove(at);
+            }
+            None => self.first_closed = true,
+        }
+        !(self.first_closed && self.holders.is_empty())
+    }
+}
+
+/// Close connection `h` of a network: its program is done with it.
+fn close_tcp(net: &mut Net, h: usize, unread: bool) {
+    let Net { tcp, sockets, dirty, .. } = net;
+    if let Some(c) = tcp.get_mut(h).and_then(|c| c.take()) {
+        // The next poll looks at it: it is freed once it is closed.
+        dirty.push(h as u32);
+        if let Some((ntf, _)) = c.subscriber {
+            let _ = cap::delete(ntf);
+        }
+        if c.listening_port.is_some() {
+            // Free the backlog too.
+            sockets.remove(c.handle);
+            for slot in tcp.iter_mut() {
+                if let Some(k) = slot
+                    && k.listener_of == Some(h)
+                {
+                    sockets.get_mut::<tcp::Socket>(k.handle).abort();
+                    sockets.remove(k.handle);
+                    *slot = None;
+                }
+            }
+        } else {
+            let s = sockets.get_mut::<tcp::Socket>(c.handle);
+            if s.is_open() && !matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
+                // Let queued data and the FIN go out, also after a shutdown (an
+                // HTTP server's reply ends with one): until they are acknowledged
+                // the socket must stay to resend them. Freed when closed.
+                // Bytes the program never read make it a reset, as on Linux: a
+                // camera streaming into a socket nobody reads kept its session (and
+                // its place under the camera's session limit) for ever in FIN-WAIT-2.
+                if s.recv_queue() > 0 || unread {
+                    s.abort();
+                } else {
+                    s.close();
+                }
+                let mut c = c;
+                c.closing = true;
+                c.closed_ms = sys::uptime_ms().max(1);
+                c.subscriber = None;
+                (c.set, c.listed) = (None, false);
+                tcp[h] = Some(c);
+            } else {
+                // The reset goes out with the next poll: removed now, it never
+                // did, and the peer (often our own listener, on localhost) kept
+                // a connection nobody would ever finish. Freed once sent.
+                s.abort();
+                let mut c = c;
+                c.closing = true;
+                c.subscriber = None;
+                (c.set, c.listed) = (None, false);
+                tcp[h] = Some(c);
+            }
+        }
+    
     }
 }
 
@@ -2164,56 +2239,47 @@ fn serve(ep: CapSlot) -> ! {
                 let unread = msg.len() >= 2 && msg.word(1) != 0;
                 let mut st = STACK.lock();
                 let Stack { node, vifs, .. } = &mut *st;
-                if let Some(Net { tcp, sockets, dirty, .. }) = net_of(node, vifs, my_net)
-                    && let Some(c) = tcp.get_mut(h).and_then(|c| c.take())
+                // (data[2]: the closing process, for a connection several hold.)
+                let pid = if msg.len() >= 3 { msg.word(2) } else { 0 };
+                if let Some(net) = net_of(node, vifs, my_net)
+                    && !net.tcp.get_mut(h).and_then(|c| c.as_mut()).is_some_and(|c| c.release(pid))
                 {
-                    // The next poll looks at it: it is freed once it is closed.
-                    dirty.push(h as u32);
-                    if let Some((ntf, _)) = c.subscriber {
-                        let _ = cap::delete(ntf);
-                    }
-                    if c.listening_port.is_some() {
-                        // Free the backlog too.
-                        sockets.remove(c.handle);
-                        for slot in tcp.iter_mut() {
-                            if let Some(k) = slot
-                                && k.listener_of == Some(h)
-                            {
-                                sockets.get_mut::<tcp::Socket>(k.handle).abort();
-                                sockets.remove(k.handle);
-                                *slot = None;
-                            }
+                    close_tcp(net, h, unread);
+                }
+                drop(st);
+                kick();
+                ipc::Message::new(0)
+            }
+            net::TCP_HOLD if substrate => {
+                let (id, h, holder, first) = (msg.word(0), msg.word(1) as usize, msg.word(2), msg.word(3));
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                match net_of(node, vifs, id).and_then(|n| n.tcp.get_mut(h)).and_then(|c| c.as_mut()).filter(|c| !c.closing) {
+                    Some(c) => {
+                        if c.first_holder == 0 && !c.holders.contains(&first) {
+                            c.first_holder = first;
                         }
-                    } else {
-                        let s = sockets.get_mut::<tcp::Socket>(c.handle);
-                        if s.is_open() && !matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) {
-                            // Let queued data and the FIN go out, also after a shutdown (an
-                            // HTTP server's reply ends with one): until they are acknowledged
-                            // the socket must stay to resend them. Freed when closed.
-                            // Bytes the program never read make it a reset, as on Linux: a
-                            // camera streaming into a socket nobody reads kept its session (and
-                            // its place under the camera's session limit) for ever in FIN-WAIT-2.
-                            if s.recv_queue() > 0 || unread {
-                                s.abort();
-                            } else {
-                                s.close();
-                            }
-                            let mut c = c;
-                            c.closing = true;
-                            c.closed_ms = sys::uptime_ms().max(1);
-                            c.subscriber = None;
-                            (c.set, c.listed) = (None, false);
-                            tcp[h] = Some(c);
-                        } else {
-                            // The reset goes out with the next poll: removed now, it never
-                            // did, and the peer (often our own listener, on localhost) kept
-                            // a connection nobody would ever finish. Freed once sent.
-                            s.abort();
-                            let mut c = c;
-                            c.closing = true;
-                            c.subscriber = None;
-                            (c.set, c.listed) = (None, false);
-                            tcp[h] = Some(c);
+                        c.holders.push(holder);
+                        ipc::Message::new(0)
+                    }
+                    None => ipc::Message::new(1),
+                }
+            }
+            net::HOLDER_GONE if substrate => {
+                let pid = msg.word(0);
+                let mut st = STACK.lock();
+                let Stack { node, vifs, .. } = &mut *st;
+                for net in node.iter_mut().chain(vifs.iter_mut().map(|v| &mut v.net)) {
+                    for h in 0..net.tcp.len() {
+                        let Some(c) = net.tcp[h].as_mut().filter(|c| !c.closing) else { continue };
+                        let held = c.holders.contains(&pid);
+                        if !held && c.first_holder != pid {
+                            continue;
+                        }
+                        // (What it had not read is lost with it: a reset, as for a process
+                        // that dies on Linux with unread data.)
+                        if !c.release(if held { pid } else { 0 }) {
+                            close_tcp(net, h, true);
                         }
                     }
                 }

@@ -12,6 +12,7 @@ for smp in 2 4; do
   echo "== native checks, $smp CPUs: rc=$?" >> $R/summary.txt
 done
 python tools/test_app_compat.py --run "c-signal-check int" --type "\x03" --expect "int OK" --timeout 60 > $R/console-int.txt 2>&1; echo "== c-signal-check int (Ctrl-C at the console): rc=$?" >> $R/summary.txt
+python tools/test_app_compat.py --before "policy allow run program:c-sock-child to svc:c-sock-check" --run "run c-sock-check" --expect "sockets OK" --timeout 60 > $R/sockets.txt 2>&1; echo "== c-sock-check (TCP sockets across spawn): rc=$?" >> $R/summary.txt
 python tools/test_app_compat.py posix-serve > $R/posix-serve.txt 2>&1; echo "== posix-serve: rc=$?" >> $R/summary.txt
 python tools/test_services.py --service redis > $R/redis.txt 2>&1; echo "== redis: rc=$?" >> $R/summary.txt
 echo "== done" >> $R/summary.txt

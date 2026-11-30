@@ -257,6 +257,7 @@ def main():
     parser.add_argument('--memory', default='4096')
     parser.add_argument('--wait', type=int, default=90, help='seconds a server has to answer on its port')
     parser.add_argument('--only', help='of the runtime probes, only commands containing this text')
+    parser.add_argument('--before', action='append', default=[], metavar='COMMAND', help='a console command typed before the --run commands, its outcome not judged (a policy grant a test needs)')
     options = parser.parse_args()
     if options.run:
         PROBES['run'] = [(command, options.expect.encode(), options.timeout) for command in options.run]
@@ -378,6 +379,8 @@ def main():
                     return 'first ' + f'{took[0] * 1000:.0f} ms, then ' + ', '.join(f'{x * 1000:.0f}' for x in took[1:]) + ' ms (from the console command to the first line the script prints)'
                 case(name, 'start-up time', startup)
 
+            for command in options.before:
+                t.shell(command, timeout=20, need=False)
             for name in options.names:
                 for command, marker, timeout in PROBES.get(name, ()):
                     if options.only and options.only not in command: continue

@@ -8,7 +8,9 @@
  * that need a second process are left out and the rest runs on the library's own tables. */
 #define _GNU_SOURCE
 #include <errno.h>
+#include <arpa/inet.h>
 #include <fcntl.h>
+#include <netinet/in.h>
 #include <poll.h>
 #include <pthread.h>
 #include <semaphore.h>
@@ -37,6 +39,9 @@
 extern char **environ;
 static int failed;
 static const char *self = "c-posix-check";
+#define PORT 7100
+
+static int socket_child(const char *what, const char *arg);
 
 static void step(const char *what, int ok, const char *format, ...)
 {
@@ -91,6 +96,72 @@ static struct flock range(short type, off_t start, off_t len)
 }
 
 /* --- the children ------------------------------------------------------------------------ */
+
+static pid_t start(const char *a, const char *b, int in, int out);
+
+static int connect_to(const char *ip)
+{
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(PORT) };
+	inet_pton(AF_INET, ip, &sa.sin_addr);
+	int s = socket(AF_INET, SOCK_STREAM, 0);
+	struct timeval tv = { 5, 0 };
+	setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+	return connect(s, (struct sockaddr *)&sa, sizeof sa) ? -1 : s;
+}
+
+/* The children of the socket test (`c-posix-check sockets`, the manifest c-sock-check):
+ * they run under the manifest c-sock-child, on their parent's interface. */
+static int socket_child(const char *what, const char *arg)
+{
+	char buf[64] = "", reply[80];
+	if (!strcmp(what, "sockc") || !strcmp(what, "sockw")) {
+		/* A client: says "hi" and reads the answer, then the end of the connection.
+		 * sockw expects no answer, only the end (its server is killed). */
+		int s = connect_to(arg);
+		if (s < 0) return 100 + errno;
+		if (write(s, "hi", 2) != 2) return 11;
+		ssize_t n = read(s, buf, sizeof buf - 1);
+		if (!strcmp(what, "sockw")) return n <= 0 && errno != EAGAIN ? 0 : 12;
+		if (n != 5 || memcmp(buf + 2, ":hi", 3)) return 13;
+		n = read(s, reply, sizeof reply);
+		if (n > 0 || (n < 0 && errno == EAGAIN)) return 14;
+		return buf[0]; /* which server answered: 'y', 'a' */
+	}
+	if (!strcmp(what, "sockserve")) {
+		/* A connection its parent accepted, as standard input and output. */
+		ssize_t n = read(0, buf, sizeof buf - 1);
+		if (n != 2) return 20;
+		if (arg[0] == 's') usleep(400000);
+		snprintf(reply, sizeof reply, "yo:%s", buf);
+		return write(1, reply, 5) == 5 ? 0 : 21;
+	}
+	if (!strcmp(what, "sockaccept")) {
+		/* Its parent's listening socket, as standard input: it accepts itself. */
+		int c = accept(0, NULL, NULL);
+		if (c < 0) return 100 + errno;
+		if (read(c, buf, sizeof buf - 1) != 2) return 31;
+		snprintf(reply, sizeof reply, "ac:%s", buf);
+		return write(c, reply, 5) == 5 ? 0 : 32;
+	}
+	if (!strcmp(what, "sockhold")) {
+		/* Holds the connection it was handed and does nothing with it. */
+		sleep(60);
+		return 0;
+	}
+	if (!strcmp(what, "sockmid")) {
+		/* Accepts on its parent's listener, hands the connection to a child of its
+		 * own, says so, and waits to be killed. */
+		int c = accept(0, NULL, NULL);
+		if (c < 0) return 40;
+		self = "c-sock-child";
+		if (start("sockserve", "slow", c, c) < 0) return 41;
+		close(c);
+		if (write(1, "G", 1) != 1) return 42;
+		sleep(60);
+		return 0;
+	}
+	return 99;
+}
 
 static int child(char **argv)
 {
@@ -148,7 +219,7 @@ static int child(char **argv)
 		/* The server closes: the end of the data. */
 		return read(s, buf, sizeof buf) == 0 ? 0 : 4;
 	}
-	return 99;
+	return socket_child(what, arg);
 }
 
 /* --- the steps --------------------------------------------------------------------------- */
@@ -508,8 +579,99 @@ static void cancellation(void)
 	close(p[1]);
 }
 
+/* --- TCP sockets across posix_spawn (as the workload c-sock-check) ------------------------ */
+
+static void sockets(void)
+{
+	self = "c-sock-child";
+	/* This interface's address: what a datagram socket would send from. */
+	struct sockaddr_in sa = { .sin_family = AF_INET, .sin_port = htons(9) }, mine;
+	socklen_t len = sizeof mine;
+	char ip[32] = "";
+	int u = socket(AF_INET, SOCK_DGRAM, 0);
+	inet_pton(AF_INET, "10.0.2.2", &sa.sin_addr);
+	int ok = connect(u, (struct sockaddr *)&sa, sizeof sa) == 0 && getsockname(u, (struct sockaddr *)&mine, &len) == 0 && inet_ntop(AF_INET, &mine.sin_addr, ip, sizeof ip) && mine.sin_addr.s_addr != 0;
+	close(u);
+	struct sockaddr_in at = { .sin_family = AF_INET, .sin_port = htons(PORT) };
+	int l = socket(AF_INET, SOCK_STREAM, 0);
+	ok = ok && bind(l, (struct sockaddr *)&at, sizeof at) == 0 && listen(l, 8) == 0;
+	step("a workload listens on its own address", ok, "%s port %d (errno %d)", ip, PORT, errno);
+	if (!ok) return;
+	/* The clients are children too, on this interface: they reach the listener over
+	 * the network's loopback address. */
+	strcpy(ip, "127.0.0.1");
+	/* (No step waits for ever on a client that did not come.) */
+	struct timeval limit = { 5, 0 };
+	setsockopt(l, SOL_SOCKET, SO_RCVTIMEO, &limit, sizeof limit);
+
+	/* The parent accepts and hands the connection to a child; it closes its own copy. */
+	pid_t client = start("sockc", ip, -1, -1);
+	if (client < 0) {
+		step("a child on the workload's network is started", 0, "errno %d", errno);
+		return;
+	}
+	int c = accept(l, NULL, NULL);
+	pid_t server = c >= 0 ? start("sockserve", "", c, c) : -1;
+	close(c);
+	int rs = finish(server), rc = finish(client);
+	step("a child serves a connection its parent accepted; it ends when the child closes it", rs == 0 && rc == 'y', "server %d, client %d", rs, rc);
+
+	/* A child inherits the listening socket and accepts itself. */
+	server = start("sockaccept", "", l, -1);
+	client = start("sockc", ip, -1, -1);
+	rs = finish(server);
+	rc = finish(client);
+	step("a child accepts on the listening socket it inherited", rs == 0 && rc == 'a', "server %d, client %d", rs, rc);
+
+	/* A child that holds a connection is killed: the connection ends for its peer. */
+	client = start("sockw", ip, -1, -1);
+	c = accept(l, NULL, NULL);
+	pid_t holder = c >= 0 ? start("sockhold", "", c, c) : -1;
+	close(c);
+	usleep(200000);
+	long t0 = ms_now();
+	ok = holder > 0 && kill(holder, SIGKILL) == 0;
+	int status = 0;
+	waitpid(holder, &status, 0);
+	rc = finish(client);
+	step("a killed child's hold goes: the peer sees the connection end", ok && rc == 0, "client %d, %ld ms after the kill", rc, ms_now() - t0);
+
+	/* The process that accepted a connection is killed while its child holds it: the
+	 * connection lives, and the child answers on it afterwards. */
+	int p[2];
+	char g = 0;
+	ok = pipe(p) == 0;
+	pid_t mid = start("sockmid", "", l, p[1]);
+	close(p[1]);
+	client = start("sockc", ip, -1, -1);
+	ok = ok && read(p[0], &g, 1) == 1 && g == 'G' && kill(mid, SIGKILL) == 0;
+	waitpid(mid, &status, 0);
+	rc = finish(client);
+	step("a connection outlives the killed process that accepted it, held by that one's child", ok && rc == 'y', "client %d", rc);
+	close(p[0]);
+
+	/* The listener is still this process's: one more round. */
+	client = start("sockc", ip, -1, -1);
+	c = accept(l, NULL, NULL);
+	char buf[8] = "";
+	ok = c >= 0 && read(c, buf, sizeof buf) == 2 && write(c, "yo:hi", 5) == 5;
+	close(c);
+	rc = finish(client);
+	step("and the listening socket is still the parent's", ok && rc == 'y', "client %d", rc);
+	close(l);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "sockets")) {
+		sockets();
+		if (failed) {
+			printf("c-posix-check: %d step(s) FAILED\n", failed);
+			return 1;
+		}
+		printf("c-posix-check: sockets OK\n");
+		return 0;
+	}
 	if (argc > 1 && strcmp(argv[1], "solo")) return child(argv);
 	int linked = argc == 1;
 	mkdir("/var", 0755);

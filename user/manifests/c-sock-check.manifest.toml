@@ -1,0 +1,15 @@
+# Test of TCP sockets across posix_spawn (docs/proposals/2026-11-29-native-node.md,
+# "Sockets across posix_spawn"): c-posix-check as a workload with an address of its own.
+# It listens, and its children (c-sock-child) are put on its interface and hold the
+# sockets it hands them. `run c-sock-check` prints `c-posix-check: sockets OK`.
+[program]
+name = "c-sock-check"
+kind = "service"
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "c-sock-check"
+binary = "c-posix-check"
+args = "sockets"
+services = ["net", "store", "spawn"]
