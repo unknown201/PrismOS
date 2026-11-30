@@ -1008,7 +1008,7 @@ What it says:
 
 What it does not say: one run pair, one small file size, one folder, no concurrency, an
 empty test pool; the native `readdir` figure is one list call a pass and then memory.
-linuxd was given the same store, and its figures are in line with `tools/bench_io.py`'s.
+linuxd was given the same store; its figures were not compared with `tools/bench_io.py`'s.
 (`fsbench-linux` is a workload that restarts when it ends; the harness stops it before
 the next command.)
 
