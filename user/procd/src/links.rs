@@ -183,7 +183,7 @@ fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
     out
 }
 
-fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot) -> Result<u64, (u64, String)> {
+fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>) -> Result<u64, (u64, String)> {
     // Who asks, from procd's own table: nothing the caller says about itself is used.
     let parent = {
         let t = crate::TABLE.lock();
@@ -219,7 +219,9 @@ fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot) -> 
     }
     let services = child_services(&component.services, &services);
     let start = Start { parent: caller, block, pipes };
-    crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, None, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+    // The console the parent handed over (its own); the spawn takes this copy and drops it.
+    let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
+    crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
 }
 
 /// The thread that answers `slots::LINK` requests.
@@ -246,7 +248,7 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                 let len = msg.bytes_at(1 + n, &mut scratch);
                 let program = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
                 match caps.first() {
-                    Some(&block) if words[0] as usize <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block) {
+                    Some(&block) if words[0] as usize <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block, caps.get(1).copied()) {
                         Ok(pid) => ipc::Message::new(0).word(pid),
                         Err((errno, why)) => {
                             dprintln!("procd: {caller} could not start {program}: {why}");
