@@ -1,0 +1,468 @@
+//! Processes for the C library: `posix_spawn`, `waitpid`, `kill` of a child, `getpid`,
+//! `getppid`, and the pipes a child inherits (docs/proposals/2026-11-29-native-node.md,
+//! "Processes").
+//!
+//! There is no `fork`. A child is a new native process procd starts (`prism_abi::link`):
+//! another installed program, as this program's own principal, with no service this
+//! program does not hold. What it inherits is told to it in a start block, a frame its C
+//! library reads before `main`: its arguments and environment, the working directory, and
+//! its descriptors, which are the console, `/dev/null` and ends of pipes and socket
+//! pairs; then the spawn's file actions, which the child carries out itself. Files in the
+//! store, sockets and the other descriptor kinds are not inherited.
+//!
+//! A pipe a child gets an end of moves into a frame both map; procd keeps who holds which
+//! end and passes wake-ups (`slots::LINK_NTF`, waited on by one thread here).
+
+use alloc::string::String;
+use alloc::sync::{Arc, Weak};
+use alloc::vec::Vec;
+
+use prism_abi::{ObjectKind, Rights, link, slots};
+use prism_rt::{cap, dprintln, ipc, mem};
+use spin::{Mutex, Once};
+
+use crate::fs::{Desc, Files, Kind};
+use crate::local::{Obj, Pipe, Shared, Wake};
+use crate::net::Sock;
+use crate::{EINVAL, EIO, ENOMEM, ENOSYS, R, bytes, bytes_mut, cstr, with};
+
+const E2BIG: i64 = 7;
+const ECHILD: i64 = 10;
+const ENFILE: i64 = 23;
+const MAGIC: u32 = 0x4250_5350; // "PSPB"
+/// The start block's size: arguments, environment and descriptors must fit.
+const BLOCK_PAGES: u64 = 32;
+
+const FD_CONSOLE: u32 = 1;
+const FD_NULL: u32 = 2;
+/// A pipe's reading end, its writing end, an end of a socket pair: `Obj::from_pipes` + 3.
+const FD_PIPE: u32 = 3;
+
+/// The spawn's file actions, as musl numbers them (src/process/fdop.h).
+const FDOP_CLOSE: u32 = 1;
+const FDOP_DUP2: u32 = 2;
+const FDOP_OPEN: u32 = 3;
+const FDOP_CHDIR: u32 = 4;
+const FDOP_FCHDIR: u32 = 5;
+
+/// Does this program have a link to procd (`spawn` in its manifest, or it is a child)?
+pub fn linked() -> bool {
+    static LINKED: Once<bool> = Once::new();
+    *LINKED.call_once(|| matches!(cap::identify(slots::LINK), Ok((ObjectKind::Endpoint, _))))
+}
+
+/// A request to procd about this process. `Err` for a refusal (label 1) with its errno.
+fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
+    if !linked() {
+        return Err(ENOSYS);
+    }
+    let r = m.call(slots::LINK).map_err(|_| EIO)?;
+    if r.label() == 1 { Err(r.word(0) as i64) } else { Ok(r) }
+}
+
+static IDS: Once<(u64, u64)> = Once::new();
+
+fn ids() -> (u64, u64) {
+    *IDS.call_once(|| match ask(ipc::Message::new(link::WHOAMI)) {
+        Ok(r) => (r.word(0), r.word(1)),
+        // A program procd did not link: the one process it knows of is itself.
+        Err(_) => (1, 0),
+    })
+}
+
+/// This process's id (procd's on this node), 1 for a program without a link.
+pub fn pid() -> u64 {
+    ids().0
+}
+
+pub fn ppid() -> u64 {
+    ids().1.max(1)
+}
+
+// --- wake-ups from procd -----------------------------------------------------------------------
+
+/// Bumped when a child of this process ended.
+static CHILDREN: Wake = Wake::new();
+/// The shared pipes this process holds.
+static SHARED: Mutex<Vec<Weak<Pipe>>> = Mutex::new(Vec::new());
+
+extern "C" fn link_thread(_arg: u64) -> ! {
+    loop {
+        let _ = ipc::wait(slots::LINK_NTF);
+        CHILDREN.notify();
+        let pipes: Vec<Arc<Pipe>> = {
+            let mut shared = SHARED.lock();
+            shared.retain(|p| p.strong_count() != 0);
+            shared.iter().filter_map(Weak::upgrade).collect()
+        };
+        for p in pipes {
+            p.poke();
+        }
+    }
+}
+
+/// The thread that listens to procd runs (from the first shared pipe or child on).
+fn watch() {
+    static STARTED: Once<()> = Once::new();
+    STARTED.call_once(|| {
+        if prism_rt::thread::spawn(link_thread, 0).is_err() {
+            dprintln!("prism-posix: no thread for procd's wake-ups: waits on children and shared pipes will hang");
+        }
+    });
+}
+
+pub(crate) fn pipe_wake(id: u64) {
+    let _ = ask(ipc::Message::new(link::PIPE_WAKE).word(id));
+}
+
+pub(crate) fn pipe_close(id: u64, ends: u64) {
+    let _ = ask(ipc::Message::new(link::PIPE_CLOSE).word(id).word(ends));
+}
+
+/// A frame for a pipe that becomes shared, registered with procd for the ends held.
+fn make_shared(ends: u64) -> Result<Shared, i64> {
+    let (frame, at) = mem::alloc_mapped(link::PIPE_PAGES).map_err(|_| ENOMEM)?;
+    match ask(ipc::Message::new(link::PIPE_SHARE).word(ends).cap(frame)) {
+        Ok(r) => Ok(Shared { id: r.word(0), frame, at }),
+        Err(e) => {
+            let _ = mem::unmap_from(0, at, link::PIPE_PAGES);
+            let _ = cap::delete(frame);
+            Err(e)
+        }
+    }
+}
+
+// --- the start block ---------------------------------------------------------------------------
+
+struct Writer(Vec<u8>);
+
+impl Writer {
+    fn word(&mut self, v: u32) {
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+    fn text(&mut self, s: &[u8]) {
+        self.word(s.len() as u32);
+        self.0.extend_from_slice(s);
+        self.0.resize(self.0.len().next_multiple_of(4), 0);
+    }
+}
+
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn word(&mut self) -> u32 {
+        let (w, rest) = self.0.split_first_chunk::<4>().map_or((0, &[][..]), |(w, rest)| (u32::from_le_bytes(*w), rest));
+        self.0 = rest;
+        w
+    }
+    fn text(&mut self) -> &'a [u8] {
+        let n = self.word() as usize;
+        let padded = n.next_multiple_of(4).min(self.0.len());
+        let (s, rest) = self.0.split_at(padded);
+        self.0 = rest;
+        &s[..n.min(s.len())]
+    }
+}
+
+/// A NULL-terminated array of C strings.
+unsafe fn strings(at: i64) -> Result<Vec<&'static [u8]>, i64> {
+    let mut out = Vec::new();
+    if at == 0 {
+        return Ok(out);
+    }
+    for i in 0.. {
+        // SAFETY: the C library's array, NULL at its end.
+        let p = unsafe { *(at as *const *const core::ffi::c_char).add(i) };
+        if p.is_null() {
+            break;
+        }
+        // SAFETY: a NUL-terminated string of the caller's.
+        out.push(unsafe { core::ffi::CStr::from_ptr(p) }.to_bytes());
+    }
+    Ok(out)
+}
+
+/// `posix_spawn` (the C side, libc/musl/src/process/posix_spawn.c, flattens the file
+/// actions): `pid_out` gets the child's id. `actions` is `count` records of
+/// `{ int cmd, fd, srcfd, oflag; unsigned mode; const char *path; }`.
+///
+/// # Safety
+/// The pointers are the C library's own arguments.
+pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64, envp: i64) -> R {
+    if !linked() {
+        dprintln!("prism-posix: posix_spawn needs `spawn` among the program's services (its manifest)");
+        return Err(ENOSYS);
+    }
+    // SAFETY: the caller's contract.
+    let (path, argv, envp) = unsafe { (cstr(path)?, strings(argv)?, strings(envp)?) };
+    let program = path.rsplit('/').next().unwrap_or(path);
+    // The descriptors a child can have, and the pipes among them (shared from here on).
+    let mut handed: Vec<(u64, u64)> = Vec::new();
+    let mut seen: Vec<Arc<Mutex<Desc>>> = Vec::new();
+    let mut fds = Writer(Vec::new());
+    let mut nfd = 0u32;
+    let cwd = with(|st| -> Result<String, i64> {
+        for (fd, desc, cloexec) in st.files.all() {
+            let d = desc.lock();
+            let mut hand = |pipe: &Arc<Pipe>, ends: u64| -> Result<u32, i64> {
+                let id = pipe.share(make_shared)?;
+                let mut shared = SHARED.lock();
+                if !shared.iter().any(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(pipe))) {
+                    shared.push(Arc::downgrade(pipe));
+                }
+                match handed.iter().position(|(i, _)| *i == id) {
+                    Some(at) => {
+                        handed[at].1 |= ends;
+                        Ok(at as u32)
+                    }
+                    None if handed.len() == link::SPAWN_PIPES => Err(ENFILE),
+                    None => {
+                        handed.push((id, ends));
+                        Ok(handed.len() as u32 - 1)
+                    }
+                }
+            };
+            let (kind, a, b) = match &d.kind {
+                Kind::Console => (FD_CONSOLE, 0, 0),
+                Kind::Null => (FD_NULL, 0, 0),
+                Kind::Net(Sock::Local(obj)) => match (obj, obj.pipes().as_slice()) {
+                    (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0),
+                    (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0),
+                    (Obj::Pair { .. }, [(rx, r), (tx, w)]) => (FD_PIPE + 2, hand(rx, *r)?, hand(tx, *w)?),
+                    _ => continue,
+                },
+                _ => continue,
+            };
+            let same = seen.iter().position(|s| Arc::ptr_eq(s, &desc)).map_or(u32::MAX, |i| i as u32);
+            for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, 0] {
+                fds.word(w);
+            }
+            drop(d);
+            seen.push(desc);
+            nfd += 1;
+        }
+        Ok(String::from(st.files.cwd()))
+    })?;
+    let mut block = Writer(Vec::new());
+    for w in [MAGIC, 0, handed.len() as u32, nfd, count as u32, argv.len() as u32, envp.len() as u32, 0] {
+        block.word(w);
+    }
+    for (id, ends) in &handed {
+        block.word(*id as u32);
+        block.word(*ends as u32);
+    }
+    block.0.extend_from_slice(&fds.0);
+    // SAFETY: `count` records of 32 bytes, the C side's.
+    let records = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? };
+    for r in records.chunks_exact(32) {
+        for i in 0..5 {
+            block.word(u32::from_le_bytes(r[i * 4..i * 4 + 4].try_into().unwrap()));
+        }
+        let path = i64::from_le_bytes(r[24..32].try_into().unwrap());
+        // SAFETY: NULL or the action's own path.
+        block.text(if path == 0 { b"" } else { unsafe { cstr(path)? }.as_bytes() });
+    }
+    block.text(cwd.as_bytes());
+    for s in argv.iter().chain(&envp) {
+        block.text(s);
+    }
+    if block.0.len() > (BLOCK_PAGES * prism_abi::PAGE_SIZE) as usize {
+        return Err(E2BIG);
+    }
+    let total = block.0.len() as u32;
+    block.0[4..8].copy_from_slice(&total.to_le_bytes());
+    let (frame, at) = mem::alloc_mapped(BLOCK_PAGES).map_err(|_| ENOMEM)?;
+    // SAFETY: BLOCK_PAGES pages just mapped writable; the block fits.
+    unsafe { core::ptr::copy_nonoverlapping(block.0.as_ptr(), at as *mut u8, block.0.len()) };
+    let _ = mem::unmap_from(0, at, BLOCK_PAGES);
+    watch();
+    let mut m = ipc::Message::new(link::SPAWN).word(handed.len() as u64);
+    for (id, ends) in &handed {
+        m = m.word(id | ends << 32);
+    }
+    let r = ask(m.bytes(program.as_bytes()).cap(frame));
+    let _ = cap::delete(frame);
+    let child = r?.word(0);
+    if pid_out != 0 {
+        // SAFETY: the C library's `pid_t`.
+        unsafe { bytes_mut(pid_out, 4)? }.copy_from_slice(&(child as i32).to_le_bytes());
+    }
+    Ok(0)
+}
+
+/// The start block of a child, if this process is one.
+fn block() -> Option<&'static [u8]> {
+    static BLOCK: Once<Option<&'static [u8]>> = Once::new();
+    *BLOCK.call_once(|| {
+        if !matches!(cap::identify(slots::SPAWN_BLOCK), Ok((ObjectKind::Frame, _))) {
+            return None;
+        }
+        let at = mem::map_frame(slots::SPAWN_BLOCK, BLOCK_PAGES, Rights::READ).ok()?;
+        // SAFETY: BLOCK_PAGES pages mapped readable for the life of the program.
+        let all = unsafe { core::slice::from_raw_parts(at as *const u8, (BLOCK_PAGES * prism_abi::PAGE_SIZE) as usize) };
+        let mut r = Reader(all);
+        let (magic, total) = (r.word(), r.word() as usize);
+        (magic == MAGIC && total <= all.len()).then(|| &all[..total])
+    })
+}
+
+struct Parsed {
+    files: Files,
+    argv: Vec<&'static [u8]>,
+    envp: Vec<&'static [u8]>,
+}
+
+fn fail(what: &str, errno: i64) -> ! {
+    dprintln!("prism-posix: a spawned program could not start: {what} (errno {errno})");
+    let _ = ask(ipc::Message::new(link::EXIT).word(127 << 8));
+    let _ = prism_rt::thread::process_destroy(slots::SELF_PROCESS);
+    prism_rt::sys::thread_exit()
+}
+
+/// A child's descriptors, arguments and environment from its start block, the file
+/// actions done.
+fn parse(block: &'static [u8]) -> Parsed {
+    let mut r = Reader(block);
+    let [_, _, npipes, nfd, nact, argc, envc, _] = [(); 8].map(|_| r.word());
+    let mut pipes: Vec<Arc<Pipe>> = Vec::new();
+    for i in 0..npipes.min(link::SPAWN_PIPES as u32) {
+        let (id, ends) = (r.word() as u64, r.word() as u64);
+        let slot = slots::PIPE0 + i;
+        let at = mem::map_frame(slot, link::PIPE_PAGES, Rights::RW).unwrap_or_else(|_| fail("an inherited pipe is not there", EIO));
+        let pipe = Pipe::attached(Shared { id, frame: slot, at }, ends);
+        SHARED.lock().push(Arc::downgrade(&pipe));
+        pipes.push(pipe);
+    }
+    if !pipes.is_empty() {
+        watch();
+    }
+    let mut files = Files::empty();
+    let mut descs: Vec<Arc<Mutex<Desc>>> = Vec::new();
+    for _ in 0..nfd {
+        let [fd, kind, flags, cloexec, same, a, b, _] = [(); 8].map(|_| r.word());
+        let pipe = |i: u32| pipes.get(i as usize).cloned();
+        let desc = match descs.get(same as usize) {
+            Some(d) => d.clone(),
+            None => {
+                let kind = match kind {
+                    FD_CONSOLE => Kind::Console,
+                    FD_NULL => Kind::Null,
+                    k => match pipe(a).and_then(|pa| Obj::from_pipes(k.wrapping_sub(FD_PIPE), pa, pipe(b))) {
+                        Some(obj) => Kind::Net(Sock::Local(obj)),
+                        None => fail("a descriptor of an unknown kind", EINVAL),
+                    },
+                };
+                Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None }))
+            }
+        };
+        descs.push(desc.clone());
+        files.put(fd as usize, desc, cloexec != 0);
+    }
+    drop(descs);
+    // The pipes live on in the descriptors that hold them; one that none holds is given up.
+    for p in pipes {
+        if Arc::strong_count(&p) == 1 {
+            p.close_ends(link::END_READ | link::END_WRITE);
+        }
+    }
+    let actions: Vec<([u32; 5], &[u8])> = (0..nact).map(|_| ([(); 5].map(|_| r.word()), r.text())).collect();
+    let cwd = r.text();
+    files.set_cwd(core::str::from_utf8(cwd).unwrap_or("/"));
+    for ([cmd, fd, srcfd, oflag, _mode], path) in actions {
+        let (fd, srcfd) = (fd as i32 as i64, srcfd as i32 as i64);
+        let path = core::str::from_utf8(path).unwrap_or("");
+        let done = match cmd {
+            FDOP_CLOSE => files.close(fd).map(|_| ()),
+            FDOP_DUP2 => files.dup2(srcfd, fd),
+            FDOP_OPEN => files.open_from_cwd(path, oflag as i32 as i64).and_then(|got| {
+                if got == fd {
+                    return Ok(());
+                }
+                files.dup2(got, fd)?;
+                files.close(got).map(|_| ())
+            }),
+            FDOP_CHDIR => files.chdir(path),
+            FDOP_FCHDIR => Err(ENOSYS),
+            _ => Err(EINVAL),
+        };
+        if let Err(e) = done {
+            fail("a file action failed", e);
+        }
+    }
+    files.close_cloexec();
+    let mut text = |n: u32| -> Vec<&'static [u8]> { (0..n).map(|_| r.text()).collect() };
+    let argv = text(argc);
+    let envp = text(envc);
+    Parsed { files, argv, envp }
+}
+
+static PARSED: Mutex<Option<Parsed>> = Mutex::new(None);
+
+fn parsed<T>(f: impl FnOnce(&mut Parsed) -> T) -> Option<T> {
+    let block = block()?;
+    let mut p = PARSED.lock();
+    Some(f(p.get_or_insert_with(|| parse(block))))
+}
+
+/// The descriptors a program starts with: the console three times, or what its parent
+/// handed it.
+pub(crate) fn initial_files() -> Files {
+    parsed(|p| core::mem::replace(&mut p.files, Files::empty())).unwrap_or_else(Files::new)
+}
+
+/// A child's arguments and environment as its parent gave them.
+pub(crate) fn args() -> Option<(Vec<&'static [u8]>, Vec<&'static [u8]>)> {
+    parsed(|p| (p.argv.clone(), p.envp.clone()))
+}
+
+// --- the end, waiting, ending a child ----------------------------------------------------------
+
+/// Tell procd how this process ends (its parent's `waitpid` reads it).
+pub(crate) fn report_exit(status: u64) {
+    if linked() {
+        let _ = ask(ipc::Message::new(link::EXIT).word(status));
+    }
+}
+
+/// `wait4(pid, status, options, rusage)`.
+pub fn wait4(pid: i64, status: i64, options: i64, _rusage: i64) -> R {
+    const WNOHANG: i64 = 1;
+    if !linked() {
+        return Err(ECHILD);
+    }
+    watch();
+    // A process group is the process itself here: 0, -1 and -n all mean any child.
+    let which = if pid > 0 { pid as u64 } else { 0 };
+    loop {
+        let seen = CHILDREN.version();
+        let r = ask(ipc::Message::new(link::WAIT).word(which))?;
+        if r.label() == 0 {
+            let (child, how) = (r.word(0), r.word(1));
+            if status != 0 {
+                // SAFETY: the C library's `int`.
+                unsafe { bytes_mut(status, 4)? }.copy_from_slice(&(how as u32).to_le_bytes());
+            }
+            return Ok(child as i64);
+        }
+        if options & WNOHANG != 0 {
+            return Ok(0);
+        }
+        CHILDREN.sleep(seen, 0);
+    }
+}
+
+/// `kill(pid, sig)` of a child: it ends, and `waitpid` reports the signal. (No signal
+/// reaches a handler in another process yet; a signal whose default is to be ignored
+/// does nothing.)
+pub fn kill_child(pid: i64, sig: i64) -> R {
+    const IGNORED: [i64; 4] = [17, 18, 23, 28]; // SIGCHLD, SIGCONT, SIGURG, SIGWINCH
+    const STOPS: [i64; 4] = [19, 20, 21, 22];
+    if !(0..=64).contains(&sig) {
+        return Err(EINVAL);
+    }
+    if STOPS.contains(&sig) {
+        return Err(ENOSYS);
+    }
+    let sig = if IGNORED.contains(&sig) { 0 } else { sig as u64 };
+    ask(ipc::Message::new(link::KILL).word(pid as u64).word(sig)).map(|_| 0)
+}

@@ -45,7 +45,9 @@ fn start(_arg: u64) {
     block.push(argc as usize);
     // SAFETY: argv has argc pointers and a NULL after them.
     block.extend((0..=argc as usize).map(|i| unsafe { *argv.add(i) } as usize));
-    // No environment yet (it will come from the manifest).
+    // The environment: a spawned program's from its parent, otherwise empty (it will
+    // come from the manifest).
+    block.extend(prism_posix::environ().into_iter().map(|p| p as usize));
     block.push(0);
     // SAFETY: the program's own ELF header, mapped with its first segment.
     let header = unsafe { &*core::ptr::addr_of!(__ehdr_start) };

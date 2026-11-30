@@ -1016,8 +1016,42 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
             }
             Some(on(num, a, &desc))
         }
+        // `readv` and `writev` on a socket, a pipe or the like (the C library's stdio uses
+        // them): one read or write of the pieces together, so a pipe's small writes stay
+        // whole. Anything else is the file layer's.
+        nr::READV | nr::WRITEV => {
+            let desc = with(|st| st.files.get(a[0])).ok()?;
+            if !matches!(desc.lock().kind, Kind::Net(_)) {
+                return None;
+            }
+            Some(vectored(num, a, &desc))
+        }
         _ => None,
     }
+}
+
+fn vectored(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
+    let pieces = crate::fs::iovecs(a[1], a[2])?;
+    let total: i64 = pieces.iter().map(|(_, len)| *len).sum();
+    let mut all = alloc::vec![0u8; total as usize];
+    if num == nr::WRITEV {
+        let mut at = 0;
+        for (p, len) in &pieces {
+            // SAFETY: the C library's buffers for the call.
+            all[at..at + *len as usize].copy_from_slice(unsafe { bytes(*p, *len)? });
+            at += *len as usize;
+        }
+        return on(nr::WRITE, [a[0], all.as_ptr() as i64, total, 0, 0, 0], desc);
+    }
+    let n = on(nr::READ, [a[0], all.as_mut_ptr() as i64, total, 0, 0, 0], desc)?;
+    let mut at = 0usize;
+    for (p, len) in &pieces {
+        let take = (*len as usize).min(n as usize - at);
+        // SAFETY: as above.
+        unsafe { bytes_mut(*p, take as i64)? }.copy_from_slice(&all[at..at + take]);
+        at += take;
+    }
+    Ok(n)
 }
 
 /// What a read or a write goes to.

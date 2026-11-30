@@ -144,6 +144,70 @@ impl Files {
         Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/") }
     }
 
+    /// No descriptors at all (a spawned program's table before its start block fills it).
+    pub(crate) fn empty() -> Files {
+        Files { fds: Vec::new(), cwd: String::from("/") }
+    }
+
+    /// Every open descriptor: (number, what it is open on, close-on-exec).
+    pub(crate) fn all(&self) -> Vec<(i64, Arc<Mutex<Desc>>, bool)> {
+        self.fds.iter().enumerate().filter_map(|(fd, f)| f.as_ref().map(|(d, c)| (fd as i64, d.clone(), *c))).collect()
+    }
+
+    pub(crate) fn put(&mut self, fd: usize, desc: Arc<Mutex<Desc>>, cloexec: bool) {
+        if fd < MAX_FDS {
+            if fd >= self.fds.len() {
+                self.fds.resize_with(fd + 1, || None);
+            }
+            self.fds[fd] = Some((desc, cloexec));
+        }
+    }
+
+    pub(crate) fn cwd(&self) -> &str {
+        &self.cwd
+    }
+
+    pub(crate) fn set_cwd(&mut self, path: &str) {
+        self.cwd = absolute("/", path);
+    }
+
+    pub(crate) fn chdir(&mut self, path: &str) -> Result<(), i64> {
+        let path = absolute(&self.cwd, path);
+        match store().resolve(&path).map_err(errno)?.entry {
+            Entry::Folder(_) => {
+                self.cwd = path;
+                Ok(())
+            }
+            Entry::Node(_) => Err(ENOTDIR),
+        }
+    }
+
+    pub(crate) fn open_from_cwd(&mut self, path: &str, flags: i64) -> R {
+        let path = absolute(&self.cwd, path);
+        self.open(&path, flags)
+    }
+
+    /// `dup2`: `to` becomes another descriptor of what `from` is open on (and is not
+    /// close-on-exec); what `to` was open on is closed.
+    pub(crate) fn dup2(&mut self, from: i64, to: i64) -> Result<(), i64> {
+        let desc = self.get(from)?;
+        let slot = usize::try_from(to).ok().filter(|&t| t < MAX_FDS).ok_or(EBADF)?;
+        if from != to {
+            let _ = self.close(to);
+        }
+        self.put(slot, desc, false);
+        Ok(())
+    }
+
+    /// What `exec` would close.
+    pub(crate) fn close_cloexec(&mut self) {
+        for fd in 0..self.fds.len() {
+            if self.fds[fd].as_ref().is_some_and(|f| f.1) {
+                let _ = self.close(fd as i64);
+            }
+        }
+    }
+
     pub(crate) fn get(&self, fd: i64) -> Result<Arc<Mutex<Desc>>, i64> {
         self.fds.get(usize::try_from(fd).map_err(|_| EBADF)?).and_then(|f| f.as_ref()).map(|f| f.0.clone()).ok_or(EBADF)
     }
@@ -210,7 +274,7 @@ impl Files {
         self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None })), flags & O_CLOEXEC != 0, 0)
     }
 
-    fn close(&mut self, fd: i64) -> R {
+    pub(crate) fn close(&mut self, fd: i64) -> R {
         let slot = self.fds.get_mut(usize::try_from(fd).map_err(|_| EBADF)?).ok_or(EBADF)?;
         let (desc, _) = slot.take().ok_or(EBADF)?;
         // It leaves the epoll instances it is in.
@@ -435,7 +499,7 @@ fn unlink(path: &str, dir: bool) -> R {
 }
 
 /// The (base, length) pairs of an `iovec` array.
-fn iovecs(at: i64, count: i64) -> Result<Vec<(i64, i64)>, i64> {
+pub(crate) fn iovecs(at: i64, count: i64) -> Result<Vec<(i64, i64)>, i64> {
     if !(0..=1024).contains(&count) {
         return Err(EINVAL);
     }
@@ -527,15 +591,20 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 out[f.cwd.len()] = 0;
                 Ok(f.cwd.len() as i64 + 1)
             }
-            nr::CHDIR => {
-                let path = absolute(&f.cwd, cstr(a[0])?);
-                match store().resolve(&path).map_err(errno)?.entry {
-                    Entry::Folder(_) => {
-                        f.cwd = path;
-                        Ok(0)
-                    }
-                    Entry::Node(_) => Err(ENOTDIR),
+            nr::CHDIR => f.chdir(cstr(a[0])?).map(|_| 0),
+            nr::DUP => {
+                let desc = f.get(a[0])?;
+                f.install(desc, false, 0)
+            }
+            // (`dup2` of a descriptor onto itself only checks it; `dup3` refuses that.)
+            nr::DUP2 if a[0] == a[1] => f.get(a[0]).map(|_| a[1]),
+            nr::DUP3 if a[0] == a[1] || a[2] & !O_CLOEXEC != 0 => Err(EINVAL),
+            nr::DUP2 | nr::DUP3 => {
+                f.dup2(a[0], a[1])?;
+                if n == nr::DUP3 && a[2] & O_CLOEXEC != 0 {
+                    f.fds[a[1] as usize].as_mut().unwrap().1 = true;
                 }
+                Ok(a[1])
             }
             nr::IOCTL => {
                 const TIOCGWINSZ: i64 = 0x5413;
