@@ -77,7 +77,34 @@ fn sysroot(root: &Path, out: &Path, opts: &Opts) -> PathBuf {
     if newer(&built, &lib) {
         seal(&built, &lib, out);
     }
+    shared_libc(out, &sysroot);
     sysroot
+}
+
+/// `libc.so`, the shared C library and the interpreter of dynamically linked programs
+/// (the proposal's "Dynamic linking"): musl's objects compiled for a shared library with
+/// its dynamic linker (`python tools/build_musl.py` lists them) and the Rust half, in one
+/// object. As musl links its own: its functions bind inside the library, the few data
+/// symbols and the allocator of musl's `dynamic.list` stay open to the program. The
+/// Rust half and compiler-rt are not exported. Its entry point is the Rust start.
+/// `libc.so.stripped` beside it is what goes on a volume.
+fn shared_libc(out: &Path, sysroot: &Path) {
+    let build = out.join("musl-build");
+    let (list, lib) = (build.join("shared-objects.txt"), sysroot.join("lib").join("libc.so"));
+    let Some(tools) = tools(out).filter(|_| list.is_file()) else { return };
+    let rust = sysroot.join("lib").join("libprism_crt.a");
+    let stripped = lib.with_extension("so.stripped");
+    if !newer(&rust, &lib) && !newer(&list, &lib) && stripped.is_file() {
+        return;
+    }
+    let mut l = Command::new(&tools.lld);
+    l.args(["-shared", "-soname", "libc.so", "-e", "_start", "--hash-style=both", "-Bsymbolic", "--gc-sections", "--no-undefined", "-z", "now", "-z", "max-page-size=0x1000", "--build-id=none", "--exclude-libs=ALL"]);
+    l.arg(format!("--dynamic-list={}", build.join("dynamic.list").display())).arg("-o").arg(&lib).arg(format!("@{}", list.display())).arg(&rust);
+    l.args(Some(sysroot.join("lib").join("libclang_rt.builtins.a")).filter(|p| p.is_file()));
+    status_ok(l.status().expect("run ld.lld"), "link libc.so");
+    let strip = tools.lld.parent().unwrap().join(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });
+    status_ok(Command::new(strip).arg("-o").arg(&stripped).arg(&lib).status().expect("run llvm-strip"), "strip libc.so");
+    println!("xtask: libc.so ({} KiB stripped) in {}", fs::metadata(&stripped).map_or(0, |m| m.len() >> 10), sysroot.join("lib").display());
 }
 
 /// `libprism_crt.a` for the sysroot: the Rust half as one object that keeps the compiler's
@@ -210,6 +237,18 @@ pub fn sdk_add(out: &Path, opts: &Opts) {
     let mut files = opts.extra.iter().map(PathBuf::from);
     let bin = files.next().expect("usage: cargo xtask sdk-add <program> [<manifest.toml>]");
     let name = bin.file_name().expect("a program file").to_string_lossy().into_owned();
+    // A shared library (`<name>.so`): staged as it is named; on a volume it is an
+    // installed object, which procd maps for the programs that load it. No manifest.
+    if name.ends_with(".so") {
+        let dir = out.join("sdk-programs");
+        fs::create_dir_all(&dir).unwrap();
+        let data = crate::publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).unwrap_or_else(|e| panic!("{}: {e}", bin.display())));
+        let _ = fs::remove_file(bin.with_extension("stripped"));
+        assert!(data.starts_with(b"ELF") && data[16] == 3 && name != "libc.so", "xtask: sdk-add: {} is not a shared library of its own name", bin.display());
+        fs::write(dir.join(&name), &data).unwrap();
+        println!("xtask: {name} ({} KiB) in {}; `cargo xtask probe-boot` puts it on its volumes", data.len() >> 10, dir.display());
+        return;
+    }
     assert!(!name.contains('.') && crate::native_c::C_PROGRAMS.iter().all(|p| *p != name), "xtask: sdk-add: `{name}` is not a free program name without a dot");
     let dir = out.join("sdk-programs");
     fs::create_dir_all(&dir).unwrap();

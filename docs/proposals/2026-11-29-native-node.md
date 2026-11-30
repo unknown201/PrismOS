@@ -886,7 +886,19 @@ a shared object beside a program.
 
 ### State
 
-Design only; nothing of it is built yet.
+Partly built (2026-11-30), stopped at a usage limit.
+
+- Run in QEMU: a dynamically linked C program (`libc.so` as its interpreter, procd
+  loading both, musl's linker relocating it, `main` with its arguments); the static
+  checks `c-hello` and `c-libc-check` after the start code's change.
+- Written and compiling, **not yet run**: `LIB_OPEN` and `LIB_EXEC` at procd, the library
+  descriptor and executable mapping in the C library, the SDK wrapper's `-shared` and
+  dynamic links, CMake's shared libraries, `cargo xtask sdk-add <name>.so`, and the tests
+  (`tools/sdk/dyn`, `tools/sdk/dyncmake`, `python tools/build_dyn_check.py`: not yet
+  built once).
+- Not rerun after these changes: the native regression set, libc-test, the Linux side.
+- Decided by the coordinator on 2026-11-30 (the owner may overrule): any program may
+  load any installed library, no authd question; the seam is `link::LIB_OPEN`.
 
 ## netd beside 1,000 sockets: found and fixed
 

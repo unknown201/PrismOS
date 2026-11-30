@@ -48,6 +48,10 @@ pub struct Reloc {
 pub struct Elf<'a> {
     bytes: &'a [u8],
     pub pie: bool,
+    /// It names a program interpreter (PT_INTERP): a dynamically linked program.
+    pub interp: bool,
+    /// Relocations left for a dynamic linker (anything but the relative ones).
+    pub symbolic: usize,
     pub entry: u64,
     pub segments: Vec<Segment>,
     pub relocs: Vec<Reloc>,
@@ -59,6 +63,7 @@ pub struct Elf<'a> {
 
 const PT_LOAD: u32 = 1;
 const PT_DYNAMIC: u32 = 2;
+const PT_INTERP: u32 = 3;
 const PF_X: u32 = 1;
 const PF_W: u32 = 2;
 const PF_R: u32 = 4;
@@ -79,7 +84,28 @@ fn u64_at(b: &[u8], o: usize) -> u64 {
 }
 
 impl<'a> Elf<'a> {
+    /// A program: static, or with an interpreter (then the relocations that need symbols
+    /// are left to the interpreter).
     pub fn parse(bytes: &'a [u8]) -> Result<Self, ElfError> {
+        Self::parse_as(bytes, false)
+    }
+
+    /// A shared object: only its relative relocations are ours, the rest its linker's.
+    pub fn parse_shared(bytes: &'a [u8]) -> Result<Self, ElfError> {
+        Self::parse_as(bytes, true)
+    }
+
+    /// Is a segment writable and executable at once?
+    pub fn writable_code(&self) -> bool {
+        self.segments.iter().any(|s| s.write && s.exec)
+    }
+
+    /// Does [offset, offset + len) of the file lie inside one executable segment's bytes?
+    pub fn executable(&self, offset: u64, len: u64) -> bool {
+        self.segments.iter().any(|s| s.exec && !s.write && offset >= (s.offset & !(PAGE - 1)) && offset.saturating_add(len) <= (s.offset + s.filesz).next_multiple_of(PAGE))
+    }
+
+    fn parse_as(bytes: &'a [u8], shared: bool) -> Result<Self, ElfError> {
         if bytes.len() < 64 {
             return Err(ElfError::TooShort);
         }
@@ -109,6 +135,7 @@ impl<'a> Elf<'a> {
 
         let mut segments = Vec::new();
         let mut dynamic: Option<(u64, u64)> = None; // (offset in file, size)
+        let mut interp = false;
         let mut image_start = u64::MAX;
         let mut image_end = 0u64;
         for i in 0..phnum {
@@ -140,6 +167,7 @@ impl<'a> Elf<'a> {
                     image_end = image_end.max((p_vaddr + p_memsz).next_multiple_of(PAGE));
                 }
                 PT_DYNAMIC => dynamic = Some((p_offset, p_filesz)),
+                PT_INTERP => interp = true,
                 _ => {}
             }
         }
@@ -148,6 +176,7 @@ impl<'a> Elf<'a> {
         }
 
         let mut relocs = Vec::new();
+        let mut symbolic = 0;
         if let Some((dyn_off, dyn_sz)) = dynamic {
             let mut rela_addr = None;
             let mut rela_sz = 0u64;
@@ -183,6 +212,7 @@ impl<'a> Elf<'a> {
                             addend: r_addend,
                         }),
                         R_X86_64_NONE => {}
+                        _ if shared || interp => symbolic += 1,
                         other => return Err(ElfError::UnsupportedRelocation(other)),
                     }
                     o += rela_ent as usize;
@@ -193,6 +223,8 @@ impl<'a> Elf<'a> {
         Ok(Elf {
             bytes,
             pie,
+            interp,
+            symbolic,
             entry,
             segments,
             relocs,

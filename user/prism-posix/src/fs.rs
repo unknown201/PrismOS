@@ -175,6 +175,9 @@ pub(crate) enum Kind {
     Text { data: Vec<u8>, pos: usize },
     /// A store node open through `handle`.
     File { handle: u64, id: u64, pos: u64 },
+    /// An installed shared object, opened by name through procd (`/lib/<name>`;
+    /// "Dynamic linking" in the proposal): its bytes mapped read-only at `at`.
+    Lib { id: u64, at: u64, len: u64, pos: u64, frame: prism_abi::CapSlot },
     /// A folder; its listing is taken when it is first read.
     Dir { path: String, entries: Option<Vec<ListEntry>>, next: usize },
 }
@@ -367,11 +370,16 @@ impl Files {
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
                         Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
-                        Entry::Node(id) => id,
+                        Entry::Node(id) => Kind::File { handle: 0, id, pos: 0 },
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
-                        st.create(&[], Some(path), false).map_err(errno)?
+                        Kind::File { handle: 0, id: st.create(&[], Some(path), false).map_err(errno)?, pos: 0 }
+                    }
+                    // `/lib/<name>`: an installed shared object, which procd knows.
+                    Err(e) if !writing && e.not_found() && path.starts_with("/lib/") && !path[5..].contains('/') && crate::proc::linked() => {
+                        let (id, len, at, frame) = crate::proc::lib_open(&path[5..]).map_err(|_| ENOENT)?;
+                        Kind::Lib { id, at, len, pos: 0, frame }
                     }
                     // What a C library's resolver reads, when the store holds (or shows) no such
                     // files: the DNS server the program's network was told, and localhost.
@@ -386,9 +394,14 @@ impl Files {
                     }
                     Err(e) => return Err(errno(e)),
                 };
-                let how = (if writing { s::OPEN_WRITE } else { 0 }) | (if writing && flags & O_TRUNC != 0 { s::OPEN_TRUNC } else { 0 });
-                let (handle, _) = st.open(id, how).map_err(errno)?;
-                Kind::File { handle, id, pos: 0 }
+                match id {
+                    Kind::File { id, .. } => {
+                        let how = (if writing { s::OPEN_WRITE } else { 0 }) | (if writing && flags & O_TRUNC != 0 { s::OPEN_TRUNC } else { 0 });
+                        let (handle, _) = st.open(id, how).map_err(errno)?;
+                        Kind::File { handle, id, pos: 0 }
+                    }
+                    lib => lib,
+                }
             }
         };
         self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0)
@@ -462,10 +475,24 @@ impl Files {
                     }
                 }
                 Kind::Net(sock) => crate::net::close(sock),
+                Kind::Lib { at, len, frame, .. } => {
+                    let _ = prism_rt::mem::unmap_from(0, at, len.div_ceil(4096).max(1));
+                    let _ = prism_rt::cap::delete(frame);
+                }
                 _ => {}
             }
         }
         Ok(0)
+    }
+
+    /// The bytes of the installed shared object open on `fd`, and its id at procd.
+    pub(crate) fn library(&self, fd: i64) -> Option<(u64, &'static [u8])> {
+        match &self.get(fd).ok()?.lock().kind {
+            // SAFETY: `len` bytes mapped readable until the last descriptor closes; a
+            // mapping made from them is made under the lock that a close also takes.
+            Kind::Lib { id, at, len, .. } => Some((*id, unsafe { core::slice::from_raw_parts(*at as *const u8, *len as usize) })),
+            _ => None,
+        }
     }
 
     /// The store handle of a regular file open for reading, for `mmap`.
@@ -510,6 +537,16 @@ impl Files {
                 }
                 Ok(n as i64)
             }
+            Kind::Lib { at: base, len, pos, .. } => {
+                let off = at.unwrap_or(*pos).min(*len);
+                let n = (*len - off).min(out.len() as u64) as usize;
+                // SAFETY: `len` bytes mapped readable while the descriptor is open.
+                out[..n].copy_from_slice(unsafe { core::slice::from_raw_parts((*base + off) as *const u8, n) });
+                if at.is_none() {
+                    *pos = off + n as u64;
+                }
+                Ok(n as i64)
+            }
             Kind::File { handle, pos, .. } => {
                 let off = at.unwrap_or(*pos);
                 let st = store();
@@ -533,7 +570,7 @@ impl Files {
             Kind::Null => Ok(data.len() as i64),
             Kind::Net(_) => Err(EINVAL),
             Kind::Console => console_write(data),
-            Kind::Random | Kind::Text { .. } => Err(EBADF),
+            Kind::Random | Kind::Text { .. } | Kind::Lib { .. } => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
             Kind::File { handle, id, pos } => {
                 let st = store();
@@ -578,6 +615,17 @@ impl Files {
                 *pos = to as usize;
                 Ok(to)
             }
+            Kind::Lib { len, pos, .. } => {
+                let base = match whence {
+                    0 => 0,
+                    1 => *pos as i64,
+                    2 => *len as i64,
+                    _ => return Err(EINVAL),
+                };
+                let to = base.checked_add(offset).filter(|&v| v >= 0).ok_or(EINVAL)?;
+                *pos = to as u64;
+                Ok(to)
+            }
             Kind::Dir { next, .. } if offset == 0 && whence == 0 => {
                 *next = 0;
                 Ok(0)
@@ -593,6 +641,8 @@ impl Files {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
             Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
+            // (An inode of its own kind: the dynamic linker tells libraries apart by it.)
+            Kind::Lib { id, len, .. } => put_stat(at, 0x4c49_4200_0000_0000 | *id, S_IFREG | 0o555, *len, 0),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
             Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
                 Ok(r) => put_stat(at, *id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),

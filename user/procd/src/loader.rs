@@ -31,6 +31,44 @@ pub struct SpawnSpec<'a> {
     pub spawn: bool,
     /// May make memory executable in itself (ProcFlags::JIT): `jit = true` in its manifest.
     pub jit: bool,
+    /// The shared C library, for a dynamically linked program: loaded at
+    /// `prism_abi::LIBC_BASE`, and the program starts at its entry point.
+    pub interp: Option<&'a [u8]>,
+}
+
+/// Load an image into `process` at `load_base`: its relative relocations applied, each
+/// page with the rights its segment asks for, never writable and executable at once.
+/// Returns the entry point.
+fn load_image(process: CapSlot, pool: CapSlot, elf: &prism_elf::Elf, load_base: u64, name: &str) -> Result<u64, String> {
+    if elf.writable_code() {
+        return Err(alloc::format!("{name}: a segment is writable and executable"));
+    }
+    let pages = elf.page_count();
+    let (image, image_va) = mem::alloc_mapped_from(pool, pages).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
+    // SAFETY: `pages` writable pages were just mapped at image_va.
+    let image_bytes = unsafe { core::slice::from_raw_parts_mut(image_va as *mut u8, (pages * PAGE_SIZE) as usize) };
+    let entry = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"));
+    let _ = mem::unmap_from(0, image_va, pages);
+    let entry = entry?;
+    for page in 0..pages {
+        let (r, w, x) = elf.page_perms(page);
+        let mut rights = Rights::empty();
+        if r {
+            rights |= Rights::READ;
+        }
+        if w {
+            rights |= Rights::WRITE;
+        }
+        if x {
+            rights |= Rights::EXEC;
+        }
+        if rights.is_empty() {
+            continue;
+        }
+        mem::map_into(process, image, load_base + page * PAGE_SIZE, rights, page, 1).map_err(|e| alloc::format!("map {name}: {e:?}"))?;
+    }
+    let _ = cap::delete(image);
+    Ok(entry)
 }
 
 /// Map a fresh read-only ProgramInfo page into `process`.
@@ -79,7 +117,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let (image, image_va) = mem::alloc_mapped_from(spec.pool, pages).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
     // SAFETY: `pages` writable pages were just mapped at image_va.
     let image_bytes = unsafe { core::slice::from_raw_parts_mut(image_va as *mut u8, (pages * PAGE_SIZE) as usize) };
-    let load_base = if elf.pie { 0x0000_0000_0040_0000 } else { elf.image_start };
+    let load_base = if elf.pie { prism_abi::PROGRAM_BASE } else { elf.image_start };
     let entry_point = elf.populate(image_bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
 
     let mut flags = if spec.diagnostics { ProcFlags::DIAGNOSTICS } else { ProcFlags::empty() };
@@ -108,6 +146,18 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
             .map_err(|e| alloc::format!("map image: {e:?}"))?;
     }
     let _ = mem::unmap_from(0, image_va, pages);
+    // A dynamically linked program starts in the shared C library, which links it.
+    let entry_point = match spec.interp {
+        Some(bytes) if elf.interp => {
+            let libc = prism_elf::Elf::parse_shared(bytes).map_err(|e| alloc::format!("{}: {e:?}", prism_abi::LIBC_NAME))?;
+            if !libc.pie {
+                return Err(alloc::format!("{} is not a shared object", prism_abi::LIBC_NAME));
+            }
+            load_image(process, spec.pool, &libc, prism_abi::LIBC_BASE, prism_abi::LIBC_NAME)?
+        }
+        _ if elf.interp => return Err(alloc::format!("{}: dynamically linked, and no shared C library was given", spec.binary)),
+        _ => entry_point,
+    };
 
     let stack_pages = INIT_STACK_SIZE / PAGE_SIZE;
     let stack = mem::alloc_frames_from(spec.pool, stack_pages, 1).map_err(|e| alloc::format!("stack: {e:?} (memory budget)"))?;

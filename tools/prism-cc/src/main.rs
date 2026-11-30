@@ -11,9 +11,11 @@
 //! `lib/libprism_crt.a`, `lib/crt1.o`, `lib/pkgconfig`) and `llvm.txt` (where clang and
 //! lld are; `PRISM_LLVM` goes first, the path last).
 //!
-//! A PrismOS program is a static PIE with relative relocations only: the compiler is told
-//! `-fPIE`, the linker `-pie --no-dynamic-linker`. There are no shared libraries; `-shared`
-//! is refused. The target clang is given is `x86_64-unknown-none-elf`: no Linux, no
+//! By default a PrismOS program is a static PIE with relative relocations only: the
+//! compiler is told `-fPIE`, the linker `-pie --no-dynamic-linker`. `-shared` (with
+//! `-fPIC`) makes a shared library, and a link that names one makes a dynamically linked
+//! program, whose interpreter is the sysroot's `libc.so` (the proposal's "Dynamic
+//! linking"). The target clang is given is `x86_64-unknown-none-elf`: no Linux, no
 //! `__linux__`. `__prismos__` and `__unix__` are defined.
 
 use std::env;
@@ -118,6 +120,58 @@ fn link_tail(sdk: &Sdk, cxx: bool, start: &Path, driver: bool) -> Vec<OsString> 
 /// tables (C++ exceptions find their frames through it).
 const LINK_FLAGS: &[&str] = &["-pie", "--no-dynamic-linker", "-z", "now", "-z", "max-page-size=0x1000", "--gc-sections", "--build-id=none", "--eh-frame-hdr", "-e", "_start"];
 
+/// A dynamically linked program: a PIE whose interpreter is the shared C library
+/// (docs/proposals/2026-11-29-native-node.md, "Dynamic linking"); it starts at musl's
+/// `_start` (Scrt1.o), where the library's dynamic linker hands over.
+const DYNAMIC_FLAGS: &[&str] = &["-pie", "--dynamic-linker=/lib/ld-prism-x86_64.so.1", "-z", "now", "-z", "max-page-size=0x1000", "--gc-sections", "--build-id=none", "--eh-frame-hdr", "-e", "_start"];
+/// A shared library: 4 KiB pages, code and data in segments of their own (procd maps
+/// only a segment that is executable and not writable as code).
+const SHARED_FLAGS: &[&str] = &["-shared", "-z", "now", "-z", "max-page-size=0x1000", "-z", "separate-code", "--build-id=none", "--eh-frame-hdr"];
+
+/// Is a shared library named among a link's inputs: a `.so` file, or a `-l` name that an
+/// `-L` folder (or the sysroot) has only as a shared library? Then the program is linked
+/// dynamically; `PRISM_CC_DYNAMIC=1` and `-rdynamic` ask for it outright.
+fn wants_dynamic(sdk: &Sdk, text: &[String]) -> bool {
+    let shared_name = |a: &str| a.ends_with(".so") || a.contains(".so.");
+    if env::var_os("PRISM_CC_DYNAMIC").is_some() || text.iter().any(|a| a == "-rdynamic" || (!a.starts_with('-') && shared_name(a))) {
+        return true;
+    }
+    let mut dirs: Vec<PathBuf> = text.iter().filter_map(|a| a.strip_prefix("-L").filter(|d| !d.is_empty()).map(PathBuf::from)).collect();
+    dirs.push(sdk.sysroot.join("lib"));
+    text.iter().filter_map(|a| a.strip_prefix("-l").filter(|n| !n.is_empty())).any(|name| {
+        // The first folder that has the library decides, as the linker would.
+        dirs.iter().find_map(|d| if d.join(format!("lib{name}.a")).is_file() { Some(false) } else if d.join(format!("lib{name}.so")).is_file() { Some(true) } else { None }).unwrap_or(false)
+    })
+}
+
+/// What a dynamic link is given besides its own objects. A program carries the whole C++
+/// runtime and exports it, so that the C++ shared libraries it loads use the same one
+/// (exceptions and `dynamic_cast` across the boundary need one runtime in the process); a
+/// C++ shared library links none of it and takes it from the program.
+fn dynamic_tail(sdk: &Sdk, cxx: bool, start: Option<&Path>, driver: bool) -> Vec<OsString> {
+    let lib = sdk.sysroot.join("lib");
+    let mut v: Vec<OsString> = Vec::new();
+    let wl = |s: &str| -> OsString { if driver { format!("-Wl,{s}").into() } else { s.into() } };
+    if let Some(start) = start {
+        v.push(start.into());
+        v.push(lib.join("Scrt1.o").into());
+        if cxx {
+            v.push(wl("--export-dynamic"));
+            v.push(wl("--whole-archive"));
+            for name in ["c++", "c++abi", "unwind"] {
+                v.push(lib.join(format!("lib{name}.a")).into());
+            }
+            v.push(wl("--no-whole-archive"));
+        }
+    }
+    v.push(lib.join("libc.so").into());
+    if lib.join("libclang_rt.builtins.a").is_file() {
+        v.push(wl("--exclude-libs=libclang_rt.builtins.a"));
+        v.push(lib.join("libclang_rt.builtins.a").into());
+    }
+    v
+}
+
 /// The object that carries the program's name (argv[0]): compiled per link, from the
 /// output's file name.
 fn name_object(sdk: &Sdk, output: &Path) -> PathBuf {
@@ -157,9 +211,10 @@ fn compiler(cxx: bool, args: Vec<OsString>) -> ! {
         println!("{TRIPLE}");
         exit(0)
     }
-    if text.iter().any(|a| a == "-shared" || a == "-rdynamic") {
-        die("no shared libraries on PrismOS: a program is one static PIE (build static libraries only)");
-    }
+    let shared = text.iter().any(|a| a == "-shared");
+    // Position-independent code for a shared library when it is asked for; a program's
+    // own code is position-independent as an executable's.
+    let pic = shared || text.iter().any(|a| matches!(a.as_str(), "-fpic" | "-fPIC"));
     let no_link = text.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E" | "-M" | "-MM" | "-fsyntax-only" | "--version" | "-V" | "-qversion" | "--help" | "-dumpversion" | "-print-search-dirs" | "-r") || a.starts_with("-print-") || a.starts_with("--print-"));
     let inputs = text.iter().any(|a| !a.starts_with('-') || a == "-");
     let cxx_inc = sdk.sysroot.join("include").join("c++").join("v1");
@@ -176,7 +231,7 @@ fn compiler(cxx: bool, args: Vec<OsString>) -> ! {
         c.arg("--driver-mode=g++").arg("-D_GNU_SOURCE");
     }
     c.arg(format!("--target={TARGET}"));
-    c.args(["-nostdlibinc", "-fPIE", "-fno-stack-protector", "-D__prismos__=1", "-D__unix__=1", "-D__unix=1", "-Wno-unused-command-line-argument"]);
+    c.args(["-nostdlibinc", if pic { "-fPIC" } else { "-fPIE" }, "-fno-stack-protector", "-D__prismos__=1", "-D__unix__=1", "-D__unix=1", "-Wno-unused-command-line-argument"]);
     c.arg(format!("--sysroot={}", sdk.sysroot.display()));
     if cxx && !bootstrap {
         c.arg("-nostdinc++").arg("-isystem").arg(&cxx_inc);
@@ -184,9 +239,24 @@ fn compiler(cxx: bool, args: Vec<OsString>) -> ! {
     c.arg("-isystem").arg(sdk.sysroot.join("include"));
     // A program's own -pie, -static and -pthread say what is the case anyway; the linker
     // is told below.
-    c.args(args.iter().zip(&text).filter(|(_, t)| !matches!(t.as_str(), "-pie" | "-static" | "-static-pie" | "-no-pie" | "-pthread" | "-fpic" | "-fPIC" | "-fno-pie" | "-fno-PIE" | "-fno-pic" | "-fno-PIC")).map(|(a, _)| a));
+    c.args(args.iter().zip(&text).filter(|(_, t)| !matches!(t.as_str(), "-pie" | "-static" | "-static-pie" | "-no-pie" | "-pthread" | "-fpic" | "-fPIC" | "-fno-pie" | "-fno-PIE" | "-fno-pic" | "-fno-PIC" | "-rdynamic" | "-shared")).map(|(a, _)| a));
     if no_link || !inputs {
         finish(&mut c, None)
+    }
+    if shared || wants_dynamic(&sdk, &text) {
+        if !sdk.sysroot.join("lib").join("libc.so").is_file() {
+            die("the sysroot has no shared C library (python tools/build_musl.py, then cargo xtask sdk)");
+        }
+        let start = (!shared).then(|| {
+            let output = text.iter().position(|a| a == "-o").and_then(|i| text.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
+            name_object(&sdk, Path::new(&output))
+        });
+        c.args(["-nostdlib", "-nostartfiles", "-fuse-ld=lld"]);
+        c.arg(format!("-B{}", sdk.llvm("ld.lld").parent().unwrap().display()));
+        c.arg(format!("-Wl,{}", if shared { SHARED_FLAGS } else { DYNAMIC_FLAGS }.join(",")));
+        c.arg(format!("-L{}", sdk.sysroot.join("lib").display()));
+        c.args(dynamic_tail(&sdk, cxx, start.as_deref(), true));
+        finish(&mut c, start.as_deref())
     }
     let output = text.iter().position(|a| a == "-o").and_then(|i| text.get(i + 1)).cloned().or_else(|| text.iter().find_map(|a| a.strip_prefix("-o").filter(|r| !r.is_empty()).map(str::to_string))).unwrap_or_else(|| "a.out".into());
     let start = name_object(&sdk, Path::new(&output));
@@ -207,10 +277,15 @@ fn linker(args: Vec<OsString>) -> ! {
         c.args(args);
         finish(&mut c, None)
     }
-    if text.iter().any(|a| a == "-shared" || a == "--shared") {
-        die("no shared libraries on PrismOS: a program is one static PIE");
-    }
     let output = text.iter().position(|a| a == "-o").and_then(|i| text.get(i + 1)).cloned().unwrap_or_else(|| "a.out".into());
+    let shared = text.iter().any(|a| a == "-shared" || a == "--shared");
+    if shared || wants_dynamic(&sdk, &text) {
+        let start = (!shared).then(|| name_object(&sdk, Path::new(&output)));
+        c.args(if shared { SHARED_FLAGS } else { DYNAMIC_FLAGS }).arg(format!("-L{}", sdk.sysroot.join("lib").display()));
+        c.args(args.iter().zip(&text).filter(|(_, t)| !matches!(t.as_str(), "-static" | "-pie" | "-no-pie" | "-shared" | "--shared")).map(|(a, _)| a));
+        c.args(dynamic_tail(&sdk, false, start.as_deref(), false));
+        finish(&mut c, start.as_deref())
+    }
     let start = name_object(&sdk, Path::new(&output));
     c.args(LINK_FLAGS).arg(format!("-L{}", sdk.sysroot.join("lib").display()));
     c.args(args.iter().zip(&text).filter(|(_, t)| !matches!(t.as_str(), "-static" | "-pie" | "-no-pie" | "--no-dynamic-linker")).map(|(a, _)| a));

@@ -304,7 +304,7 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
 /// A file by its name in a package or the boot image (`gpu`, `gpu.manifest.toml`,
 /// `nginx-rootfs.tar`): the store's installed node with that identity
 /// (`program:gpu installed`), else the ramdisk's copy (before the store is seeded).
-fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
+pub(crate) fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
     let (prefix, rest, _) = prism_store::identity(name);
     if let Ok(Some(data)) = prism_store::Store(STORE).installed_bytes(&alloc::format!("{prefix}{rest}")) {
         return Some((data, "store"));
@@ -707,7 +707,21 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     }
     let mut made = Vec::new();
     // A linked process's id is in its link's badge: taken before it starts.
-    let linked = !is_linux && (child.is_some() || services.iter().any(|s| s == "spawn"));
+    // A dynamically linked program (it names an interpreter): the shared C library is
+    // loaded beside it, and it is linked, because its libraries come through the link.
+    let dynamic = !is_linux && prism_elf::Elf::parse(&elf_bytes).is_ok_and(|e| e.interp);
+    let libc = match dynamic.then(|| file_bytes(prism_abi::LIBC_NAME)) {
+        Some(None) => {
+            if owned { let _ = cap::delete(con); }
+            if let Some(v) = vif { vif_down(v); }
+            if let Some(v) = internal_vif { vif_down(v); }
+            for v in extra_vifs { vif_down(v); }
+            return Err(alloc::format!("{binary} is dynamically linked and {} is not installed", prism_abi::LIBC_NAME));
+        }
+        Some(Some((bytes, _))) => Some(bytes),
+        None => None,
+    };
+    let linked = !is_linux && (child.is_some() || dynamic || services.iter().any(|s| s == "spawn"));
     let link_pid = linked.then(|| {
         let mut t = TABLE.lock();
         t.next_pid += 1;
@@ -767,6 +781,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             diagnostics: auth::is_machine(badge),
             spawn: auth::is_machine(badge),
             jit: services.iter().any(|s| s == "jit"),
+            interp: libc.as_deref(),
         },
     ).map(LinuxSpawn::Native)
     };
@@ -1046,6 +1061,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         cap_slots: prism_abi::CAP_SLOTS_MAX,
         // An instance is only as trusted as its program.
         diagnostics: auth::is_machine(badge),
+        interp: None,
         // It makes its program's process and their forks.
         spawn: true,
         // linuxd maps its programs' code into them, never executable code into itself.

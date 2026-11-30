@@ -365,6 +365,10 @@ fn main() {
                         tar.add_file(prog, &binary);
                     }
                 }
+                // The shared C library, for dynamically linked programs.
+                if let Ok(libc) = fs::read(out.join("sysroot").join("lib").join("libc.so.stripped")) {
+                    tar.add_file("libc.so", &libc);
+                }
                 // And the programs built with the SDK (`cargo xtask sdk-add`), each with
                 // its manifest.
                 if let Ok(dir) = fs::read_dir(out.join("sdk-programs")) {
