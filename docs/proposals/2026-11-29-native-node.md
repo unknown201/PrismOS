@@ -147,7 +147,7 @@ Risks worth naming now:
 |---|---|
 | Proposal | this document |
 | M0 | done and tested (the owner allowed the compiler on 2026-11-29): `tools/xtask/src/native_c.rs` compiles `user/<name>/*.c` with clang 23.1.6 from `out/llvm` (`--target=x86_64-unknown-none-elf -ffreestanding -fPIE`, SSE2, red zone on) and links with `ld.lld -pie --no-dynamic-linker` against `out/sysroot/lib/libprism_crt.a` (`user/prism-crt`: entry point, runtime, `prism-posix`) into a static PIE with relative relocations only. `run c-hello`: 12 steps (arguments, relocated data, bss, compiler-emitted memcpy, SSE doubles, red zone, calls into the Rust half). A build PC without clang leaves C programs out with a note |
-| M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console output and input with `termios`, `/dev/null`, `/dev/urandom`, anonymous memory, private file mappings, clocks, sleep, random bytes). `run posix-check`: 50 steps; `posix-check tty` (typed as a command, the test types at it): 7 steps |
+| M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console output and input with `termios`, `/dev/null`, `/dev/urandom`, anonymous memory, private file mappings, clocks, sleep, random bytes). `run posix-check`: 51 steps; `posix-check tty` (typed as a command, the test types at it): 7 steps |
 | M1, top half | done and tested: musl 1.2.5 on it (`python tools/build_musl.py`); `run c-libc-check` (41 steps) |
 | M2, kernel and bottom half | done and tested: K1, K2; `__prism_clone`, thread exit, `gettid`, `set_tid_address`, `futex`. `run posix-check threads [n [rounds]]`: 13 steps, passed on 1, 2 and 4 CPUs with 8 threads and 40,000 rounds |
 | M2, top half | done and tested: musl's pthreads; `run c-libc-check threads 16 20000` |
@@ -156,9 +156,10 @@ Risks worth naming now:
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
 | Signals | done and tested, with K7 (section "Signals"): `run c-signal-check` (28 steps) on 2 and 4 CPUs, its stress, and Ctrl-C at the console |
-| libc-test | 105 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
+| libc-test | 110 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
-| M4, rest | done and tested: `select`, `pselect`, `sendmsg`/`recvmsg` without control messages (`run c-libc-check`, 44 steps). Not built: AF_UNIX sockets with names, shared file mappings, file locks, descriptor passing, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers, the libuv backend |
+| M4, rest | done and tested: `select`, `pselect`, `sendmsg`/`recvmsg` without control messages (`run c-libc-check`, 44 steps). Not built: descriptor passing, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers, the libuv backend |
+| POSIX, rest | done and tested (section "The remaining POSIX pieces"): file times, `statfs`, socket timeouts, file locks, files across `posix_spawn`, shared file mappings and `msync`, named semaphores, AF_UNIX stream sockets with names, thread cancellation. `run c-posix-check` (35 steps), `run c-posix-solo solo` (29 steps). Not built: sockets across `posix_spawn` (needs two decisions, same section) |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
@@ -171,8 +172,8 @@ Known limits so far:
 - Addresses only inside the libc's own 1 TiB arena.
 - A private file mapping is the file read into anonymous memory when it is made: right
   for what the call promises, but it costs the mapping's size at once (not page by page),
-  and pages past the file's end read zero where Linux faults. Shared file mappings
-  (`MAP_SHARED` with a descriptor) are refused (ENODEV).
+  and pages past the file's end read zero where Linux faults. A shared file mapping
+  is a frame written back at `msync`, `munmap` and exit ("The remaining POSIX pieces").
 - Console input reaches only a program started at the console and waited for by the shell
   (typed as a command; `run <name>` starts it beside the shell, which then reads the keys
   too). No signals: Ctrl-C ends the program, as an unhandled SIGINT does. One thread of
@@ -374,7 +375,9 @@ itself, in order, on the inherited descriptors: `dup2`, `close`, `open`, `chdir`
 closes what was close-on-exec. An action that fails ends the child with status 127.
 
 Inherited descriptor kinds: the console, `/dev/null`, pipe ends and socket-pair ends.
-Not inherited (absent in the child, as if close-on-exec): files in the store, sockets,
+A file in the store is inherited as an open of its own in the child, at the parent's
+position ("The remaining POSIX pieces"). Not inherited (absent in the child, as if
+close-on-exec): folders, sockets,
 epoll instances, eventfds and timerfds. A child opens its own files (the `open` action
 covers redirecting to a file).
 
@@ -590,7 +593,7 @@ objects and their destructors; an exception carried out of a thread by a future,
 Not looked at: `std::filesystem` beyond compiling, `std::random_device`, locales other
 than "C", C++ modules, `libc++experimental.a` (installed, untested).
 
-## libc-test (a subset; 105 of 119 pass)
+## libc-test (a subset; 110 of 119 pass)
 
 libc-test (commit 63e36e9 of 2026-11-01, in `out/libc-test`, not in the repository) is
 musl's own test suite. `python tools/build_libc_test.py` builds its functional and
@@ -611,19 +614,23 @@ exhaust memory, address space or descriptors on purpose or set resource limits, 
 makes Linux system calls by number. The math tests (`src/math`) and the header checks
 (`src/api`) were not built.
 
-**119 built, 105 pass** (WHPX, 2 CPUs, one run). The 14 that do not:
+**119 built, 110 pass** (WHPX, 2 CPUs, one run, 2026-11-30; 105 before the remaining
+POSIX pieces). The 9 that do not:
 
 | Test | Why |
 |---|---|
-| `functional/pthread_cancel` (ended after 30 s), `regression/pthread_cond_wait-cancel_ignored` | thread cancellation is not there: it needs a signal to reach a thread blocked in a call at once, with the interrupted instruction known (the limit under "Signals") |
 | `functional/pthread_mutex_pi` | priority-inheritance mutexes: ENOSYS (no PI futex) |
 | `functional/pthread_robust` (ended after 30 s), `regression/pthread-robust-detach` | robust mutexes: `set_robust_list` is ENOSYS |
-| `functional/sem_open`, `regression/sem_close-unmap` (both end by SIGSEGV after the failure) | named semaphores need a shared file mapping: ENODEV (not built; item 7 of the list) |
-| `functional/utime` | `utimensat` and `futimens`: ENOSYS (the store keeps one time and a program cannot set it) |
-| `regression/statvfs` | `statfs`: ENOSYS |
-| `functional/socket` | `SO_RCVTIMEO` is not there, and a program without a network of its own cannot listen (it may only connect out) |
+| `functional/utime` | the access time: the store keeps one time for a file, so an access time set alone reads back as the modification time (the modification time is set and read back) |
+| `functional/socket` | a program without a network of its own cannot listen (it may only connect out); its `SO_RCVTIMEO` step passes now |
 | `functional/strptime` | musl 1.2.5 itself: its `strptime` has no `%s`, `%z` or `%F` (read in its source); the test is newer than the release |
 | `functional/mntent`, `regression/regex-backref-oob`, `regression/regexec-backref` | library code with nothing of the system in it (string parsing, the regular-expression matcher); the suite is of November 2026, the release of 2024. Taken to be musl 1.2.5's own; not checked against a Linux build of 1.2.5 |
+
+Passing since the remaining POSIX pieces: `functional/pthread_cancel`,
+`regression/pthread_cond_wait-cancel_ignored`, `functional/sem_open`,
+`regression/sem_close-unmap`, `regression/statvfs`. (`sem_close-unmap` also needed the
+runner's build to compile each test's `main` as `main`: renamed by the preprocessor, a
+`main` that ends without a `return` returned what was in the register.)
 
 Fixed on the way, all found by these tests:
 
@@ -635,6 +642,251 @@ Fixed on the way, all found by these tests:
   child (`link::SPAWN`, cap[1]).
 - `readv`/`writev` on pipes (found by the spawn work, needed here by every test that
   prints).
+
+## The remaining POSIX pieces (done, but for sockets across spawn; no kernel change)
+
+Built on 2026-11-30, all in the C library and at procd's link; nothing in the kernel, in
+netd or in casd. `run c-posix-check` (35 steps, the program is its own child) and `run
+c-posix-solo solo` (the same program under a manifest without `spawn`, 29 steps).
+
+What procd's link gained (`prism_abi::link`, `user/procd/src/links.rs`), each kept **by
+the caller's principal** (procd takes the principal from its own table, by the process id
+in the capability's badge, as for `SPAWN`) and each cleared when the process ends, however
+it ends:
+
+| Request | What procd keeps |
+|---|---|
+| `LOCK`, `LOCK_DROP` | the file locks of the principal's processes (`user/procd/src/locks.rs`): who holds which bytes of which store file, and which processes wait |
+| `MAP_SHARE`, `MAP_UNSHARE` | one frame for each (file, first page, pages) that processes have mapped shared, and who maps it |
+| `UNIX_BIND`, `UNIX_LISTEN`, `UNIX_CONNECT`, `UNIX_ACCEPT`, `UNIX_CLOSE` | the names of listening stream sockets and the connections waiting at them |
+
+A process of another principal cannot name any of these: locks, mappings and socket names
+are looked up under the caller's principal only. Within a principal they give nothing the
+store does not: the processes can already read and write each other's files. The cost is
+that two principals that share a file do not see each other's locks.
+
+**File times** (`utimensat`, `futimens`, `utimes`, `utime`). The store keeps one time for a
+file. A time a program sets is the attribute `posix.mtime`, in the form linuxd and casd
+already use (`prism_abi::store::set_mtime`): it stands until the store stamps the file
+again, and a write by the same program drops it at once. `stat` and `fstat` report it
+(`fstat` now asks by node, `#id`, as `stat` asks by path). The access time is not kept: it
+reads as the modification time, and setting it alone changes nothing. Folders keep no time
+a program can set.
+
+**`statfs`, `fstatfs`, `statvfs`**: the pool's size and free space as the program's
+principal has them (its quota, if it has one), 4 KiB blocks, names of 255 bytes. The store
+has no table of files to run out of; `f_files` is the block count.
+
+**Socket timeouts** (`SO_RCVTIMEO`, `SO_SNDTIMEO`, set and read back): a blocking receive,
+accept, send or connect ends with EAGAIN after that long. Kept with the open file
+(`Desc::timeouts`); TCP, UDP, socket pairs and named sockets.
+
+**File locks** (`user/prism-posix/src/lock.rs`): `flock`, and `fcntl` with F_GETLK, F_SETLK,
+F_SETLKW. A lock is on a store node. For a linked program procd's table holds them, so
+they hold between processes; any other program keeps the same table for itself. As on
+Linux, an `fcntl` lock is the process's (closing any descriptor of the file drops them), an
+`flock` lock is the open file's, and the two kinds do not see each other. A blocked
+F_SETLKW or `flock` is woken by procd (`NTF_LOCK`) and ends with EINTR on a signal. Not
+done: open-file-description locks (F_OFD_*: EINVAL), deadlock detection, an `flock` lock
+passing to a child with its descriptor.
+
+**Files across `posix_spawn`**: a store file a parent has open is open in the child too:
+the child's library opens it again by its node, with the parent's flags and position
+(`FD_FILE` in the start block). The position is then each one's own, where POSIX shares
+it; a child that appends (`O_APPEND`, a shell's `>>`) or only reads from where the parent
+was is right, two processes that both move one shared position are not. Folders and
+sockets are still not inherited.
+
+**Shared file mappings** (`MAP_SHARED` with a descriptor, `msync`; `mm.rs`). The mapping is
+a frame filled from the file. What the program writes reaches the file at `msync`,
+`munmap` and exit: the pages whose page-table dirty bit is set are written back. Two
+linked processes of one principal that map the same pages of the same file get the same
+frame from procd, and so see each other's writes at once (the test counts to 2,000 from
+two children in memory the parent holds). W^X is untouched: such a frame is never mapped
+executable (EACCES), in any process. What it is not, each of which the file says at its
+top: the file's `read` and `write` and the mapping do not see each other's changes before a
+sync; a killed program loses what it had not synced; programs procd does not link each
+have a copy; a mapping is unmapped and protected whole, never at a fixed address, 64 MiB
+at most.
+
+**Named semaphores** (`sem_open`, `sem_close`, `sem_unlink`) are musl's own on top of that:
+a file under `/dev/shm` (a folder of the store, made on first use), mapped shared, and
+`link` (new: a second alias for a node; `unlink` now leaves a node that another name still
+has). A futex wait on a word in memory that another process may hold cannot be woken from
+there, since the kernel's futexes are a process's own (K2). Such a wait is cut into 2 ms
+pieces and reports a wake-up without cause, on which the C library looks at the word
+again: a child's `sem_post` ends its parent's `sem_wait` within that time, at the price of
+500 wake-ups a second for each thread waiting on a semaphore shared between processes. A
+futex call that names a process would be the kernel's way to do without it (not asked for).
+
+**Stream sockets with names** (AF_UNIX: `bind`, `listen`, `accept`, `connect`; `unix.rs`). A
+connection is a socket pair. Inside one program it is made and queued in the library.
+Between processes the connecting side shares the pair's two pipes (`PIPE_SHARE`, as for a
+child) and asks procd to connect them to the name; procd makes the listening process a
+holder of the other ends, and `accept` maps the frames. A name is known among the linked
+processes of one principal. It is not a file: nothing appears at the path, and it is free
+when the listener closes or its process ends. Not done: datagram sockets, abstract names,
+descriptor passing, peer credentials.
+
+**Thread cancellation** (`pthread_cancel`, cleanup handlers, `pthread_setcancelstate` and
+`-type`, `pthread_testcancel`). musl's design needs the cancellation signal's handler to
+know whether the interrupted instruction is inside a cancellation point's system call.
+Here a call is a function of the bottom half, so the test is made there: a cancellation
+point goes through `__prism_call_cp`, which names the thread's cancellation flag for the
+length of the call. A signal that finds the flag set ends the call with EINTR, the call is
+not restarted, and musl's own `__syscall_cp_c` ends the thread; a request that arrives
+between the C library's look at the flag and the call is seen before the call does
+anything. The handler itself (the overlay's `pthread_cancel.c`) only acts on an
+asynchronous request, which ends a thread that makes no calls at all through K7.
+
+**Not built: sockets across `posix_spawn`.** It is not a library matter. A child does not
+get its parent's network interface: a workload on its own interface (`vif=`) passes on only
+the node's outbound address, so a socket the parent accepted is on a network the child is
+not on; and netd's connections have one holder (a second process closing its copy would
+close it for both). It needs two decisions that are the owner's: whether a child may be
+put on its parent's interface (procd), and a holder count on a connection (netd). Neither
+is made here.
+
+## Dynamic linking (design of 2026-11-30; state at the end of the section)
+
+Shared libraries, `dlopen`, `dlsym` and `dlclose` for native programs, with W^X as it
+is: a program without `jit` never holds memory that is executable and was ever writable
+by it.
+
+### What does the linking
+
+musl's own dynamic linker (`ldso/dynlink.c`, `ldso/dlstart.c`), unchanged, built into a
+shared C library, `libc.so`, together with the Rust bottom half. As on Linux with musl,
+that one object is both the C library of every dynamically linked program and its program
+interpreter: symbol lookup, relocation, constructors, thread-local storage of shared
+objects and `dlopen` are musl's code. What is PrismOS's is underneath it: how the process
+starts, where a library's bytes come from, and how its code becomes executable.
+
+Statically linked programs stay as they are (static PIE, relocated by procd). A static
+program has no `dlopen` (musl's static `dlopen` fails, as on Linux).
+
+### Start of a dynamically linked program
+
+The program is a PIE with a `PT_INTERP` header and `DT_NEEDED` entries (the SDK's
+compiler, without `-static`). procd, which loads every native program:
+
+1. sees `PT_INTERP`, and loads two images into the new process instead of one: the
+   program at its usual base, and the installed `libc.so` at a fixed base of its own.
+   For both it applies the relative relocations, as it does today, and leaves the
+   symbolic ones to the dynamic linker (`prism-elf` learns to pass over them for an
+   object that has an interpreter or is one). Pages are mapped with the rights their
+   segments ask for and never writable and executable at once: a segment that asks for
+   both is refused, as the kernel would refuse it.
+2. gives the process a link to procd (`slots::LINK`), whatever its manifest says of
+   `spawn` (starting children stays bound to `spawn`).
+3. starts it at `libc.so`'s entry point, not the program's.
+
+`libc.so`'s entry is the same Rust start code a static program has (`user/prism-crt`):
+the heap, then what a Linux kernel leaves on a new program's stack: argument count,
+arguments, environment, auxiliary vector. In a dynamic start the vector also says where
+the program's headers and entry are (read from the program's ELF header at its fixed
+base) and where `libc.so` itself is (`AT_BASE`). The block is laid at the top of the
+thread's stack, because the dynamic linker hands the stack, from the block down, to the
+program. Then musl's `_dlstart_c` runs: it relocates `libc.so`'s own symbols, loads the
+program's libraries, relocates everything, runs constructors and jumps to the program's
+`_start` (musl's `crt1.o`), which calls `__libc_start_main` and `main`.
+
+No kernel change, and nothing new in the process-start interface: no auxiliary vector
+from procd, no new page.
+
+### Where libraries live and how one is opened
+
+A shared library is an installed object of the machine, like a program: a store node
+with the identity tag `program:<file name>` and `installed`, or a file of the boot volume
+(what `procd::file_bytes` finds today for a program's binary). Those tags are the
+machine's (`store::MACHINE_TAGS`, identity prefixes): only the machine and administrators
+set them, through pkgd. A workload cannot make one.
+
+Libraries are found **by name through procd, not by path through the store**. To a
+program, `/lib/<name>` is the folder of installed shared objects: `open("/lib/libz.so")`
+that the store does not answer goes to procd (`link::LIB_OPEN`, the name), which answers
+with a read-only frame holding the file and the file's length. The C library makes an
+ordinary read-only descriptor of it (`read`, `pread`, `lseek`, `fstat`, `mmap`, `close`).
+musl's linker searches `/lib` by default, so `DT_NEEDED libz.so` and `dlopen("libz.so")`
+arrive there without any change to it; `dlopen` of a path elsewhere finds a store file,
+which can be read and mapped as data but never executed (below).
+
+procd keeps one frame for each installed library that is open somewhere, by the
+content's digest, and drops it when the last process that opened it is gone.
+
+### How code becomes executable
+
+musl maps a library as a file: one mapping per segment, with the segment's rights. In the
+C library's `mmap` (`user/prism-posix/src/mm.rs`):
+
+- A mapping without PROT_EXEC is what a private file mapping is today: the program's own
+  copy in its anonymous memory (data, relocation targets, RELRO; `mprotect` to read-only
+  after relocation works as for any memory).
+- A mapping with PROT_EXEC of a library descriptor goes to procd (`link::LIB_EXEC`:
+  which library, which pages of the file, at which address of the caller). procd maps
+  **those pages of its own frame** into the caller, readable and executable. The process
+  never has them writable, and neither does anyone else once procd has filled the frame:
+  procd's own writable view is unmapped before the first process sees the frame.
+- A mapping with PROT_EXEC of anything else is the old rule: anonymous memory made
+  executable, which the kernel allows only with `jit = true`.
+- `mprotect` never adds PROT_WRITE or changes anything on pages procd mapped (EACCES).
+
+So the text of a library is shared by every process that loads it (one frame), and W^X
+holds without the kernel learning anything: K4 already refuses a native process a
+writable mapping of pages it has executable.
+
+**Text relocations are refused** as a consequence, not by a special rule: a library with
+`DT_TEXTREL` makes musl ask for its text writable and executable at once, the C library
+answers EACCES before the kernel is asked, and the load fails with musl's error message.
+
+### What is checked, and where
+
+| Check | By |
+|---|---|
+| the object is installed (the machine's tags, or the boot volume) | procd, at `LIB_OPEN`, from the store itself, not from anything the process says |
+| it is an ELF shared object for x86_64 whose segments are page-aligned and none of which is writable and executable | procd, at `LIB_OPEN` |
+| executable pages are pages of that file, inside a segment the file marks executable | procd, at `LIB_EXEC`, against the program headers it parsed |
+| never writable and executable; no write access to procd-mapped pages | the C library (`mmap`, `mprotect`), and the kernel (K4) behind it |
+| symbols, versions, relocation types | musl's linker, in the process: a wrong relocation breaks only that process |
+
+### Who may load what
+
+- Any dynamically linked program may load any installed shared object. They are the
+  machine's files, readable by every principal already (`store::system_file`), and code
+  loaded into a process runs with that process's capabilities and no others: loading
+  gives no authority.
+- A program's own plug-ins are shared objects installed with it, under names of its own
+  (`<program>-<plugin>.so`): that is the package's business, not a new mechanism.
+- A file a program wrote, or any store file that is not installed, can be opened and
+  mapped as data and never as code: an attacker who can write files and call `dlopen` in a
+  program without `jit` gains nothing executable. A program with `jit = true` can make
+  code of anything, as before; that is what the flag says.
+- Not decided here, and asked of the owner if it is wanted: an authd question for loading
+  a library (`load library:<name>` per principal), in the way `run program:<name>` is one.
+
+### Limits of the design
+
+- Each library is mapped once per process at an address the C library picks; there is no
+  prelinking and no address randomisation beyond what the arena's search gives.
+- `dlclose` is musl's: it runs nothing and unmaps nothing (a library stays for the
+  life of the process), as on any musl system.
+- The data of a library (its writable segments) is a private copy per process, charged
+  to the process's memory pool; its text is charged to procd's.
+- A linked process that dies keeps nothing: procd drops its holds on library frames.
+- `LD_PRELOAD`, `LD_LIBRARY_PATH` and rpath work as far as they name `/lib`; a path
+  elsewhere finds only data files. `LD_PRELOAD` is read from the environment a parent
+  passes; a program started by procd itself has an empty one.
+
+### What the SDK gains
+
+`x86_64-prismos-cc -shared -fPIC` for libraries, dynamic linking of programs when a
+shared library is named on the link line (static stays the default), `libc.so` and
+`crt1.o` in the sysroot, CMake's `add_library(... SHARED)`, and `cargo xtask sdk-add` for
+a shared object beside a program.
+
+### State
+
+Design only; nothing of it is built yet.
 
 ## netd beside 1,000 sockets: found and fixed
 
@@ -718,7 +970,7 @@ symbol below an address, so `trace_stage` and `poll_thread` stand for whatever i
 after them.) netd still takes nine tenths of the CPU with 1,000 sockets: the per-socket
 walk is not gone, and finding what is left of it is step 7 of the list below.
 
-## Where the work stands (2026-11-29, second session)
+## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
 native comes before the Node-specific work. The list, with its state:
@@ -737,32 +989,38 @@ native comes before the Node-specific work. The list, with its state:
 4. **POSIX signals: done** (section "Signals"), with one kernel addition (K7,
    `ThreadInterrupt`): handlers interrupt busy threads and threads asleep on C-library
    locks.
-5. **libc-test subset: done** (section "libc-test"): 119 tests built, 105 pass; the
-   other 14 are listed with their reasons, the 25 left out too.
+5. **libc-test subset: done** (section "libc-test"): 119 tests built, 110 pass; the
+   other 9 are listed with their reasons, the 25 left out too.
 6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,
    libc++abi, libc++; `run sdk-cxx-check` and `run sdk-rt-check`.
 7. **netd with 1,000 sockets: done** (section "netd beside 1,000 sockets"): 3,004 to
    8,454 requests a second beside 500 idle connections. Open: every network is polled
    on every poll.
 
-What comes next, in the order given on 2026-11-30 (nothing of it is started):
+8. **The remaining POSIX pieces: done, but for sockets across `posix_spawn`** (section
+   "The remaining POSIX pieces"): file times, `statfs`, socket timeouts, file locks,
+   files across spawn, shared file mappings, named semaphores, AF_UNIX names, thread
+   cancellation. `run c-posix-check` and `run c-posix-solo solo`. No kernel, netd or casd
+   change; procd's link gained locks, shared mappings and socket names, each by
+   principal. Sockets across spawn wait for two decisions of the owner's.
+0. **Linux-side regression of this branch's kernel and netd changes: run on 2026-11-30**
+   (`sh tools/regress_linux.sh`, results in `out/regress-linux`; `out/native-python` was
+   copied from another worktree's `out`, where four copies are identical). Passed:
+   `test_linux_loader.py --python` (with `signal-async`), redis, site, nginx, ose, bricktag,
+   cloudreve, node-serve, the Node probes but for the three known feature steps, and
+   bun and bun-serve when QEMU is given a CPU with SSE4.2 (`PRISM_TEST_QEMU_ARGS="-cpu
+   max"`; without it bun refuses to start, which is bun's own check). Of
+   `--stress`: framepipe, timers, mixed (its known deadline note), busytimers, netready,
+   sockpipe, epollchurn, sigparked, loopsend, relay and sendrate pass; notify passed on
+   its second run (the first timed out in the boot, before the case began); exitbusy
+   fails (a fork of 13,299 pages took 747 ms against its limit of 100 ms), which the
+   forked-memory proposal lists as failing on the base too; it was not run against a
+   master build here. The cases the suite runs after exitbusy other than those four
+   (steal, futexstorm, memlife and the rest) were not run.
 
-8. **The remaining POSIX pieces.** `select`, `pselect` and `sendmsg`/`recvmsg` are done.
-   To do: AF_UNIX sockets with names (they need a meeting point between processes:
-   procd's link is the candidate, as for shared pipes), shared file mappings
-   (`MAP_SHARED` of a store file: the store must hand out the frames a file is in, or
-   the library writes back on `msync` and `munmap`), file locks (`flock`, `fcntl`
-   F_SETLK: a registry at procd, since they only mean something across processes),
-   files and sockets inherited across `posix_spawn` (a file can be reopened in the child
-   by node id and offset; a socket needs netd to share a handle between two processes
-   of one network), and the cheap ones among libc-test's 14: `utimensat`, `statfs`,
-   socket timeouts (`SO_RCVTIMEO`), named semaphores (after shared mappings). Thread
-   cancellation may be within reach now that K7 exists (musl's cancel handler looks at
-   the interrupted rip, which the dispatcher has for an interrupt but does not pass on
-   yet): `functional/pthread_cancel` still hangs.
-9. **Dynamic linking**: shared libraries and `dlopen`/`dlsym` through musl's dynamic
-   linker on the native loader, W^X intact, text relocations refused. Design into this
-   document first, with what the loader or procd must verify.
+What comes next, in the order given on 2026-11-30:
+
+9. **Dynamic linking**: designed (section "Dynamic linking"), not built.
 10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
     subset of libuv's tests. libuv's source (and Node's) are new downloads: ask first.
 11. Step 2b whenever the owner allows the downloads (GNU make, zlib 1.3.1, lua 5.4.7).
@@ -786,8 +1044,11 @@ python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
 ```
 
-Last full run, at ff9af27 (after K7): 16 native checks pass on 2 and on 4 CPUs, Ctrl-C at
-the console, posix-serve and redis pass, libc-test 105 of 119 as before.
+Last full run, on 2026-11-30 with the remaining POSIX pieces: 18 native checks pass on 2
+and on 4 CPUs, Ctrl-C at the console, posix-serve and redis pass, libc-test 110 of 119.
+After a change to the Rust half the SDK's copy must be made again before programs built
+with the SDK are (`cargo xtask sdk`, then `build_sdk_check.py` and `build_libc_test.py`):
+libc-test once ran against the copy of an hour before.
 
 Result of that run at the process commit: all 12 native checks pass on 2 and on 4 CPUs
 (100 children in 271 ms and 203 ms), posix-serve starts and answers, redis passes (basics,
