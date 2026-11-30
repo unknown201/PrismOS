@@ -82,6 +82,10 @@ int main(int argc, char **argv)
 	int protect = mprotect(code, 4096, PROT_READ | PROT_WRITE);
 	int e = errno;
 	step("no writable mapping of a library's file, no write access to its code", w == MAP_FAILED && x == MAP_FAILED && protect == -1 && e == EACCES && dynpart_add(1, 1) == 2, "errno %d", e);
+	/* And not behind the C library's back: the frame procd handed out cannot be mapped
+	 * writable at all (0x1001: the C library asks the kernel for exactly that). */
+	long raw = syscall(0x1001, in);
+	step("the kernel gives no writable page of the library's frame", raw == 0, "%ld", raw);
 	close(in);
 
 	void *bad = dlopen("dyn-textrel.so", RTLD_NOW);

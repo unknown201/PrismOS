@@ -117,6 +117,9 @@ pub mod nr {
     pub const DUP3: i64 = 292;
     /// Not musl's: `posix_spawn` as the overlay's C side asks for it (`proc::spawn`).
     pub const PRISM_SPAWN: i64 = 0x1000;
+    /// Not musl's, for tests: try to map the frame of the installed library open on a
+    /// descriptor writable. 0: no writable page came of it (as it must be); 1: one did.
+    pub const PRISM_LIB_PROBE: i64 = 0x1001;
     pub const ARCH_PRCTL: i64 = 158;
     pub const SOCKET: i64 = 41;
     pub const CONNECT: i64 = 42;
@@ -455,6 +458,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::GETPPID => Ok(proc::ppid() as i64),
         // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
         nr::PRISM_SPAWN => unsafe { proc::spawn(a, b, c, d, e, f) },
+        nr::PRISM_LIB_PROBE => with(|st| st.files.library_writable(a)),
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.

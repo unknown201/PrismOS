@@ -237,13 +237,19 @@ fn compiler(cxx: bool, args: Vec<OsString>) -> ! {
         c.arg("-nostdinc++").arg("-isystem").arg(&cxx_inc);
     }
     c.arg("-isystem").arg(sdk.sysroot.join("include"));
+    // (clang's driver for a target without an operating system asks for a static link;
+    // a link with shared libraries says otherwise before its first input.)
+    let dynamic = !no_link && inputs && (shared || wants_dynamic(&sdk, &text));
+    if dynamic {
+        c.arg("-Wl,-Bdynamic");
+    }
     // A program's own -pie, -static and -pthread say what is the case anyway; the linker
     // is told below.
     c.args(args.iter().zip(&text).filter(|(_, t)| !matches!(t.as_str(), "-pie" | "-static" | "-static-pie" | "-no-pie" | "-pthread" | "-fpic" | "-fPIC" | "-fno-pie" | "-fno-PIE" | "-fno-pic" | "-fno-PIC" | "-rdynamic" | "-shared")).map(|(a, _)| a));
     if no_link || !inputs {
         finish(&mut c, None)
     }
-    if shared || wants_dynamic(&sdk, &text) {
+    if dynamic {
         if !sdk.sysroot.join("lib").join("libc.so").is_file() {
             die("the sysroot has no shared C library (python tools/build_musl.py, then cargo xtask sdk)");
         }
