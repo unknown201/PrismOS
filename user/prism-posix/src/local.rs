@@ -16,6 +16,7 @@ use prism_abi::link::{self, PipeHeader};
 use prism_rt::{ipc, sys, thread};
 use spin::Mutex;
 
+use crate::signal::EINTR;
 use crate::{EAGAIN, EINVAL, R, bytes, bytes_mut};
 
 pub const EPIPE: i64 = 32;
@@ -56,8 +57,21 @@ impl Wake {
         }
     }
 
-    /// Sleep until the next change after `seen` was read (`timeout_us` 0: no limit).
-    pub(crate) fn sleep(&self, seen: u32, timeout_us: u64) {
+    /// Sleep until the next change after `seen` was read (`timeout_us` 0: no limit), or
+    /// until a signal the calling thread would take arrives (`signal.rs`): then true, and
+    /// the call that sleeps returns EINTR.
+    #[must_use]
+    pub(crate) fn sleep(&self, seen: u32, timeout_us: u64) -> bool {
+        let _asleep = crate::signal::sleeping(crate::signal::SLEEP_WAKE, self as *const Wake as u64);
+        if crate::signal::waiting() {
+            return true;
+        }
+        let _ = thread::futex_wait(&self.version, seen, timeout_us);
+        crate::signal::waiting()
+    }
+
+    /// The same for a thread of the library's own, which takes no signals.
+    pub(crate) fn sleep_plain(&self, seen: u32, timeout_us: u64) {
         let _ = thread::futex_wait(&self.version, seen, timeout_us);
     }
 
@@ -323,7 +337,9 @@ impl Pipe {
             if nonblock {
                 return Err(EAGAIN);
             }
-            self.wake.sleep(seen, 0);
+            if self.wake.sleep(seen, 0) {
+                return Err(EINTR);
+            }
         }
     }
 
@@ -352,7 +368,9 @@ impl Pipe {
             if nonblock {
                 return if sent > 0 { Ok(sent as i64) } else { Err(EAGAIN) };
             }
-            self.wake.sleep(seen, 0);
+            if self.wake.sleep(seen, 0) {
+                return if sent > 0 { Ok(sent as i64) } else { Err(EINTR) };
+            }
         }
         Ok(sent as i64)
     }
@@ -546,7 +564,9 @@ impl Obj {
                     if nonblock {
                         return Err(EAGAIN);
                     }
-                    e.wake.sleep(seen, 0);
+                    if e.wake.sleep(seen, 0) {
+                        return Err(EINTR);
+                    }
                 }
             }
             Obj::Timer(t) => {
@@ -565,7 +585,9 @@ impl Obj {
                     }
                     // Until it expires, or until it is set again.
                     let next = t.st.lock().0;
-                    t.wake.sleep(seen, if next == 0 { 0 } else { next.saturating_sub(sys::uptime_us()).max(1) });
+                    if t.wake.sleep(seen, if next == 0 { 0 } else { next.saturating_sub(sys::uptime_us()).max(1) }) {
+                        return Err(EINTR);
+                    }
                 }
             }
             Obj::PipeRead(p) | Obj::Pair { rx: p, .. } => p.read(nonblock, out),
@@ -598,7 +620,9 @@ impl Obj {
                     if nonblock {
                         return Err(EAGAIN);
                     }
-                    e.wake.sleep(seen, 0);
+                    if e.wake.sleep(seen, 0) {
+                        return Err(EINTR);
+                    }
                 }
             }
             Obj::Timer(_) | Obj::PipeRead(_) | Obj::Console(_) => Err(crate::EBADF),

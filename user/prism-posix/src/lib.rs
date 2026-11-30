@@ -77,6 +77,9 @@ pub mod nr {
     pub const RT_SIGACTION: i64 = 13;
     pub const RT_SIGPROCMASK: i64 = 14;
     pub const PAUSE: i64 = 34;
+    pub const GETITIMER: i64 = 36;
+    pub const ALARM: i64 = 37;
+    pub const SETITIMER: i64 = 38;
     pub const RT_SIGPENDING: i64 = 127;
     pub const RT_SIGTIMEDWAIT: i64 = 128;
     pub const RT_SIGSUSPEND: i64 = 130;
@@ -268,15 +271,23 @@ fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
 }
 
 /// Sleep for a `struct timespec`'s time.
-fn sleep(ts: i64) -> R {
+fn sleep(ts: i64, rem: i64) -> R {
     // SAFETY: the C library's `struct timespec`.
     let t = unsafe { bytes(ts, 16)? };
     let (sec, nsec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
     if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
         return Err(EINVAL);
     }
-    thread::sleep_us(sec as u64 * 1_000_000 + (nsec as u64).div_ceil(1000));
-    Ok(0)
+    match thread::sleep_us_or_signal(sec as u64 * 1_000_000 + (nsec as u64).div_ceil(1000)) {
+        Ok(()) => Ok(0),
+        // A signal: what is left of the time, for a caller that wants to sleep on.
+        Err(left) => {
+            if rem != 0 {
+                put_timespec(rem, ((left / 1_000_000) as i64, (left % 1_000_000) as i64 * 1000))?;
+            }
+            Err(signal::EINTR)
+        }
+    }
 }
 
 // --- random bytes ---------------------------------------------------------------------------------
@@ -305,18 +316,36 @@ pub(crate) fn __random(out: &mut [u8]) -> R {
 /// valid memory, as the C library guarantees for its own calls.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
-    // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
-    // under the lock the file layer takes.
-    if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
-        if signal::waiting() {
-            signal::run_pending(None);
+    loop {
+        // SAFETY: the caller's contract.
+        let r = unsafe { call(n, a, b, c, d, e, f) };
+        // Signals that arrived, or that this call made deliverable, are handled before it
+        // returns: handlers run here, as calls on this thread.
+        let (ran, restart) = if signal::waiting() { signal::run_pending(None) } else { (false, true) };
+        // A call a signal ended starts again if its handlers say so (SA_RESTART), or if no
+        // handler ran on this thread at all (another thread took the signal).
+        if r == Err(signal::EINTR) && RESTARTS.contains(&n) && (!ran || restart) {
+            continue;
         }
         return match r {
             Ok(v) => v,
             Err(e) => -e,
         };
     }
-    let r: R = match n {
+}
+
+/// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
+/// `epoll_wait` and the signal waits never do).
+const RESTARTS: [i64; 11] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
+
+/// One call, without the signal handling at its edge.
+unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
+    // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
+    // under the lock the file layer takes.
+    if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
+        return r;
+    }
+    match n {
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
@@ -336,6 +365,8 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         nr::PAUSE => signal::sigsuspend(0),
         nr::RT_SIGTIMEDWAIT => signal::sigtimedwait(a, b, c),
         nr::SIGALTSTACK => signal::sigaltstack(a, b),
+        nr::SETITIMER => signal::itimer(a, b, c),
+        nr::GETITIMER => signal::itimer(a, 0, b),
         nr::TKILL => signal::send_thread(a, b as u32),
         nr::TGKILL if a as u64 == proc::pid() => signal::send_thread(b, c as u32),
         nr::TGKILL => Err(EINVAL),
@@ -343,9 +374,9 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             sys::yield_now();
             Ok(0)
         }
-        nr::NANOSLEEP => sleep(a),
+        nr::NANOSLEEP => sleep(a, b),
         // Relative sleeps on the clocks we have; an absolute deadline is not done yet.
-        nr::CLOCK_NANOSLEEP if b == 0 && clock(a).is_ok() => sleep(c),
+        nr::CLOCK_NANOSLEEP if b == 0 && clock(a).is_ok() => sleep(c, d),
         nr::CLOCK_NANOSLEEP => Err(EINVAL),
         nr::CLOCK_GETTIME => clock(a).and_then(|t| put_timespec(b, t)),
         nr::CLOCK_GETRES => clock(a).and_then(|_| if b == 0 { Ok(0) } else { put_timespec(b, (0, 1000)) }),
@@ -385,15 +416,6 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         nr::EXIT if thread::tid() != 1 => thread::exit_thread(),
         nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
         _ => unknown(n),
-    };
-    // Signals that arrived, or that this call made deliverable, are handled before it
-    // returns: handlers run here, as calls on this thread.
-    if signal::waiting() {
-        signal::run_pending(None);
-    }
-    match r {
-        Ok(v) => v,
-        Err(e) => -e,
     }
 }
 

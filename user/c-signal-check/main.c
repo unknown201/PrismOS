@@ -2,7 +2,9 @@
  * (docs/proposals/2026-11-29-native-node.md, "Signals"): sigaction, masks and pending
  * sets per thread, raise, kill and pthread_kill, handlers on an alternate stack,
  * sigsuspend and sigwait, faults as SIGSEGV, SIGFPE and SIGILL with the registers in the
- * handler's context, SIGPIPE, SIGCHLD, and signals between a program and its children.
+ * handler's context, SIGPIPE, SIGCHLD, signals between a program and its children,
+ * blocked calls ended by a handler (EINTR, SA_RESTART), SIGALRM and the interval timer.
+ * `c-signal-check int`, typed at the console, waits for Ctrl-C (SIGINT).
  * `c-signal-check <case>` are the children's parts. Each step prints a line; the last is
  * `c-signal-check: OK`. `c-signal-check stress [threads [rounds]]` is the stress alone. */
 #define _GNU_SOURCE
@@ -13,12 +15,14 @@
 #include <signal.h>
 #include <spawn.h>
 #include <stdarg.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/time.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <ucontext.h>
@@ -44,6 +48,7 @@ static void nap(int ms)
 	nanosleep(&(struct timespec){ ms / 1000, ms % 1000 * 1000000L }, NULL);
 }
 
+static void after(int ms);
 static atomic_int got[65], last_code;
 static atomic_long last_thread;
 
@@ -374,6 +379,21 @@ static int child(int argc, char **argv)
 		write(1, "up", 2);
 		for (volatile unsigned long i = 0;; i++);
 	}
+	if (!strcmp(what, "alarm")) {
+		after(30);
+		for (volatile unsigned long i = 0;; i++);
+	}
+	if (!strcmp(what, "int")) {
+		/* Typed at the console: Ctrl-C is SIGINT for the program that reads it. */
+		char buf[16];
+		install(SIGINT, count, 0);
+		puts("c-signal-check: type Ctrl-C");
+		ssize_t n = read(0, buf, sizeof buf);
+		int e = errno;
+		step("Ctrl-C at the console: SIGINT's handler runs and the read ends with EINTR", n == -1 && e == EINTR && got[SIGINT] == 1, "%zd %d", n, e);
+		puts(failed ? "c-signal-check: FAILED" : "c-signal-check: int OK");
+		return failed != 0;
+	}
 	if (!strcmp(what, "segv")) *(volatile int *)8 = 1;
 	if (!strcmp(what, "abort")) abort();
 	if (!strcmp(what, "pipe")) {
@@ -455,6 +475,102 @@ static void pipes_and_children(void)
 	nap(20);
 	step("SIGCHLD's handler ran for the children that ended", got[SIGCHLD] >= 1 && got[SIGCHLD] <= 6, "%d times for 6 children", got[SIGCHLD]);
 	signal(SIGCHLD, SIG_DFL);
+}
+
+/* --- blocked calls, timers ------------------------------------------------------------------ */
+
+static void after(int ms)
+{
+	setitimer(ITIMER_REAL, &(struct itimerval){ { 0, 0 }, { ms / 1000, ms % 1000 * 1000 } }, NULL);
+}
+
+static void *late_writer(void *arg)
+{
+	sigset_t all;
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, NULL);
+	nap(150);
+	write(*(int *)arg, "late", 4);
+	return NULL;
+}
+
+static void *poker(void *arg)
+{
+	sigset_t all;
+	sigfillset(&all);
+	pthread_sigmask(SIG_BLOCK, &all, NULL);
+	nap(40);
+	pthread_kill(*(pthread_t *)arg, SIGUSR1);
+	return NULL;
+}
+
+static void interrupts(void)
+{
+	int p[2];
+	char buf[8];
+	pthread_t helper, self = pthread_self();
+	pipe(p);
+	install(SIGALRM, count, 0);
+	got[SIGALRM] = 0;
+	after(40);
+	ssize_t n = read(p[0], buf, sizeof buf);
+	int e = errno;
+	install(SIGUSR1, count, 0);
+	got[SIGUSR1] = 0;
+	pthread_create(&helper, NULL, poker, &self);
+	ssize_t n2 = read(p[0], buf, sizeof buf);
+	int e2 = errno;
+	pthread_join(helper, NULL);
+	step("a handler ends a blocked read with EINTR: SIGALRM from the timer, and pthread_kill from a thread", n == -1 && e == EINTR && got[SIGALRM] == 1 && n2 == -1 && e2 == EINTR && got[SIGUSR1] == 1, "%zd %d, %zd %d", n, e, n2, e2);
+
+	install(SIGALRM, count, SA_RESTART);
+	pthread_create(&helper, NULL, late_writer, &p[1]);
+	after(40);
+	n = read(p[0], buf, sizeof buf);
+	pthread_join(helper, NULL);
+	step("with SA_RESTART the read goes on after the handler and gets what is written later", n == 4 && !memcmp(buf, "late", 4) && got[SIGALRM] == 2, "%zd, %d handlers", n, got[SIGALRM]);
+
+	install(SIGALRM, count, 0);
+	struct timespec rem = { 9, 9 };
+	after(30);
+	int r = nanosleep(&(struct timespec){ 1, 0 }, &rem);
+	e = errno;
+	struct pollfd pf = { p[0], POLLIN, 0 };
+	after(30);
+	int r2 = poll(&pf, 1, 2000);
+	e2 = errno;
+	step("nanosleep ends early with EINTR and the time left; poll ends with EINTR", r == -1 && e == EINTR && rem.tv_sec == 0 && rem.tv_nsec > 500000000 && r2 == -1 && e2 == EINTR, "%ld ns left", rem.tv_nsec);
+
+	/* The interval timer. */
+	struct itimerval every = { { 0, 10000 }, { 0, 10000 } }, now, stopped = { { 0, 0 }, { 0, 0 } };
+	struct timespec a, b;
+	got[SIGALRM] = 0;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	setitimer(ITIMER_REAL, &every, NULL);
+	while (got[SIGALRM] < 5) pause();
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	getitimer(ITIMER_REAL, &now);
+	setitimer(ITIMER_REAL, &stopped, NULL);
+	int ticks = got[SIGALRM];
+	nap(40);
+	long ms = (b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000;
+	step("an interval timer: 5 SIGALRMs through pause() in about 50 ms; getitimer shows it; stopped, none follow", ticks == 5 && got[SIGALRM] == 5 && ms >= 45 && ms < 500 && now.it_interval.tv_usec == 10000 && now.it_value.tv_usec > 0, "%ld ms", ms);
+
+	/* waitpid, and a busy child with nobody to handle its alarm. */
+	int fd, status = 0;
+	pid_t pid = start("sleeps", &fd);
+	up(fd);
+	after(30);
+	r = waitpid(pid, &status, 0);
+	e = errno;
+	kill(pid, SIGKILL);
+	ended(pid);
+	int alarmed = ended(start("alarm", NULL));
+	step("waitpid ends with EINTR; a busy child whose alarm nobody handles ends by SIGALRM", r == -1 && e == EINTR && WIFSIGNALED(alarmed) && WTERMSIG(alarmed) == SIGALRM, "%#x", alarmed);
+	close(p[0]);
+	close(p[1]);
+	signal(SIGALRM, SIG_DFL);
+	signal(SIGUSR1, SIG_DFL);
 }
 
 /* --- stress: signals against threads ------------------------------------------------------- */
@@ -551,6 +667,7 @@ int main(int argc, char **argv)
 		threads();
 		faults();
 		pipes_and_children();
+		interrupts();
 		stress(4, 500);
 	}
 	puts(failed ? "c-signal-check: FAILED" : "c-signal-check: OK");

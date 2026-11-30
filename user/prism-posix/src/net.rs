@@ -255,6 +255,7 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
         }
     }
     let deadline = timeout_us.map(|t| sys::uptime_us().saturating_add(t));
+    let mut interrupted = false;
     let count = loop {
         let count = look(items);
         if count > 0 {
@@ -271,6 +272,12 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
                 continue;
             }
             let _ = ipc::timer_set(ntf, (at - now).div_ceil(1000), BIT_TIMER);
+        }
+        // A signal for this thread signals the notification: the wait ends with EINTR.
+        let _asleep = crate::signal::sleeping(crate::signal::SLEEP_NTF, ntf as u64);
+        if crate::signal::waiting() {
+            interrupted = true;
+            break 0;
         }
         let _ = ipc::wait(ntf);
     };
@@ -294,7 +301,7 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
         }
     }
     let _ = prism_rt::cap::delete(ntf);
-    Ok(count)
+    if interrupted { Err(crate::signal::EINTR) } else { Ok(count) }
 }
 
 /// Sleep until `desc` shows one of `want` (epoll bits), an error or a hang-up.
@@ -899,6 +906,10 @@ fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
                 },
                 None => 0,
             };
+            let _asleep = crate::signal::sleeping(crate::signal::SLEEP_FUTEX, ep.turn.as_ptr() as u64);
+            if crate::signal::waiting() {
+                return Err(crate::signal::EINTR);
+            }
             let _ = thread::futex_wait(&ep.turn, seen, left);
             continue;
         }
@@ -919,6 +930,10 @@ fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
                         continue;
                     }
                     let _ = ipc::timer_set(ep.ntf, (at - now).div_ceil(1000), BIT_TIMER);
+                }
+                let _asleep = crate::signal::sleeping(crate::signal::SLEEP_NTF, ep.ntf as u64);
+                if crate::signal::waiting() {
+                    return Err(crate::signal::EINTR);
                 }
                 if ipc::wait(ep.ntf).is_ok_and(|bits| bits & BIT_UDP != 0) {
                     ep.inner.lock().udp_dirty = true;

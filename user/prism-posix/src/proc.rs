@@ -449,6 +449,7 @@ pub fn wait4(pid: i64, status: i64, options: i64, _rusage: i64) -> R {
     watch();
     // A process group is the process itself here: 0, -1 and -n all mean any child.
     let which = if pid > 0 { pid as u64 } else { 0 };
+    let mut interrupted = false;
     loop {
         let seen = CHILDREN.version();
         let r = ask(ipc::Message::new(link::WAIT).word(which))?;
@@ -463,7 +464,12 @@ pub fn wait4(pid: i64, status: i64, options: i64, _rusage: i64) -> R {
         if options & WNOHANG != 0 {
             return Ok(0);
         }
-        CHILDREN.sleep(seen, 0);
+        // A signal ends the wait, but not before one more look: the signal is often
+        // SIGCHLD for the very child waited for.
+        if interrupted {
+            return Err(crate::signal::EINTR);
+        }
+        interrupted = CHILDREN.sleep(seen, 0);
     }
 }
 

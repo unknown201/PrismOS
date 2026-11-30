@@ -154,6 +154,7 @@ Risks worth naming now:
 | M3, rest | waits for M0: libc++, libc++abi, libunwind |
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
+| Signals | done and tested in the C library, no kernel change (section "Signals"): `run c-signal-check` (24 steps), its stress, and Ctrl-C at the console. Limits there: a handler waits for a running thread's next call |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
 | M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
 
@@ -193,7 +194,8 @@ The first number for the path alone: `posix-serve` is a Rust HTTP responder on t
 bottom half (no JavaScript, no HTTP parser to speak of), so it is the ceiling for what
 going native can give a server, not what Node will reach.
 
-WHPX, 2 CPUs, load from the build PC, one boot (`python tools/test_app_compat.py posix-serve
+WHPX, 2 CPUs, load from the build PC, one boot (`python tools/test_app_compat.py --run "c-signal-check int" --type "\x03" --expect "int OK"
+python tools/test_app_compat.py posix-serve
 node-serve bun-serve posix-serve --load` with `PRISM_TEST_QEMU_ARGS="-cpu Nehalem"`):
 
 | | 1 connection | 16 connections |
@@ -311,14 +313,11 @@ read-only beside executable, after the unmap, after write access is taken away).
 
 ## Open limits (asked to close; not closed)
 
-- **SSE and AVX registers in a fault.** The fault frame holds the general registers and
-  flags. The kernel does not touch the thread's SSE or AVX registers on the way into a
-  handler, so they are still the interrupted code's when the handler starts; a handler
-  that may use them (any compiled C or Rust may) must save and restore them around its
-  body, as linuxd's signal trampoline does with xsave. Putting the image in the frame
-  would add up to 1 KiB of copying to every fault for every program; the C library's
-  signal layer is the place that knows whether it is needed, and will do it there (M3's
-  top half).
+- **SSE and AVX registers in a fault: closed for C programs.** The kernel's fault frame
+  still holds the general registers and flags only, and the kernel does not touch the
+  SSE or AVX registers on the way into a handler. The C library's signal layer now saves
+  and restores them around a signal handler (section "Signals"). A Rust program that
+  registers its own fault handler (`posix-check faults`) still has to mind them itself.
 
 ## Tests and rules
 
@@ -399,14 +398,15 @@ back, and 100 children each with a pipe in 224 ms (2.2 ms a child, WHPX, 2 CPUs)
 ### Exit status
 
 `exit` tells procd the status (`link::EXIT`) before the process ends; `waitpid` gets it
-from procd. A child ended by its parent's `kill` reports that signal. A child that ends
-without saying (a fault nobody handled) is reported as killed by SIGKILL until the
-signal work maps faults onto signals.
+from procd. A child ended by its parent's `kill` reports that signal. A child that a signal
+ends (a fault nobody handled, SIGTERM, SIGPIPE, `abort`) says so itself: the C library's
+default action reports the signal as the status. One that ends without a word is
+reported as killed by SIGKILL.
 
 ### Limits
 
-- `kill` of a child ends it, whatever the signal (signals whose default is to be
-  ignored do nothing; stop signals return ENOSYS). No handler runs in the child yet.
+- `kill` of a child with SIGKILL is procd's; other signals go to the child's C library
+  (section "Signals").
 - No process groups, sessions, `waitid`, or `rusage` (zero).
 - 16 pipes a spawn; arguments and environment within 128 KiB.
 - A parent on a workload network interface (`vif=`) does not pass it on; `net` passes
@@ -425,6 +425,90 @@ handles, notifications) made valid in the child: the descriptor kinds that are n
 inherited today are exactly those. `vfork` followed at once by `exec` is easier: it is
 `posix_spawn` with the child's set-up run in the parent's memory; it could be built on
 the start block by recording the calls made between the two.
+
+## Signals (done in the C library; no kernel change)
+
+The kernel knows nothing of signals. They are the C library's
+(`user/prism-posix/src/signal.rs`): a pending set a thread and one for the process, a mask
+a thread, the process's actions. What works: `sigaction` (SA_SIGINFO, SA_ONSTACK,
+SA_RESTART, SA_NODEFER, SA_RESETHAND), `sigprocmask`/`pthread_sigmask`, `sigpending`,
+`sigaltstack`, `sigsuspend`, `pause`, `sigwait`/`sigtimedwait`, `raise`, `kill` (itself and
+its children), `pthread_kill`, `abort`, `alarm`, `setitimer`/`getitimer` (the real-time
+timer), SIGCHLD, SIGPIPE, SIGINT from the console, and the default actions.
+
+### How a handler comes to run
+
+- **At the edge of a library call.** Every call into the bottom half ends by looking at
+  what is pending and not blocked for its thread, and runs those handlers there, as
+  ordinary calls on that thread (on the alternate stack when the action says so). So
+  `raise` has run its handler when it returns, and a signal from another thread or
+  process reaches a thread at its next call.
+- **In a blocked call.** A thread asleep in `read` on a pipe, a socket pair or the
+  console, in a socket call, `poll`, `epoll_wait`, `nanosleep` or `waitpid` is woken for
+  a signal it would take. Each such sleep first says what it sleeps on; whoever makes a
+  signal pending pokes exactly that (bumps the sleeper's version word, or signals its
+  notification), so the wake-up cannot fall between the sleeper's last look and its
+  sleep. The call returns EINTR, the handler runs at the edge, and the call starts again
+  when every handler that ran has SA_RESTART and the call is one that restarts (`read`,
+  `write`, `readv`, `writev`, `recv`, `send`, `accept`, `connect`, `waitpid`). `waitpid`
+  looks once more for an ended child before it gives EINTR.
+- **A fault.** The kernel's fault delivery (K3) enters the library's handler, which maps
+  the CPU exception onto SIGSEGV, SIGBUS, SIGFPE, SIGILL or SIGTRAP with `si_addr` and
+  `si_code`. Without a handler (or with the signal blocked or ignored) the program ends
+  with that signal as its wait status and a line in the kernel log (exception, rip,
+  address). With one, the library answers the kernel's frame at once with a jump into
+  its own dispatcher, so the kernel no longer counts the thread as inside a fault: the
+  handler may fault again, or leave with `siglongjmp`. The dispatcher saves the
+  interrupted code's x87, SSE and AVX registers (`xsave64`, or `fxsave64` on a CPU
+  without it) around the handler: this closes the open limit "SSE and AVX registers in a
+  fault" for C programs. The handler gets the registers in `ucontext_t` and may change
+  them (rip, rax and the rest are loaded back). To resume, the dispatcher takes one
+  deliberate invalid-opcode fault that the first handler answers with the kernel's
+  `FaultReturn` of the saved frame: every register and the flags come back exactly, with
+  no register juggling in user mode.
+
+### Between processes, timers, the console
+
+`kill(child, sig)`: SIGKILL is procd's `link::KILL` as before. Any other signal goes
+through procd (`link::SIGNAL`, a child of the caller only) to the child's C library,
+which takes it with `link::SIGNALS` when procd signals its link notification. SIGCHLD is
+raised in the parent by the same notification when a child ends.
+
+Three threads of the library never run a handler: the one that listens to procd, the
+interval timer's, and the console's reader. They are where SIGTERM and friends, SIGALRM
+and SIGINT (Ctrl-C with ISIG) arrive. If the signal's action is the default and that
+default ends the program, they end it at once, whatever its other threads are doing: a
+program that is busy and makes no calls is still ended by SIGTERM, SIGALRM or Ctrl-C.
+Otherwise they make it pending and poke the sleepers.
+
+### Limits
+
+- **A handler does not interrupt a thread that is running its own code.** It runs at
+  that thread's next library call. (Ending the program by default does not wait.) To
+  change that the kernel would have to enter the fault handler of a running thread on
+  request: a small addition (a `ThreadInterrupt`, delivered like a fault with its own
+  vector), not built, not needed by the tests asked for.
+- A thread asleep on a C-library lock, condition variable or semaphore is woken for a
+  signal on a best effort: the word it sleeps on is the C library's, so a wake-up that
+  comes just before it sleeps is lost and the handler then runs when the wait ends.
+  Closing that also needs the kernel (a futex wait that a pending interrupt ends).
+- A stack overflow cannot be caught on the alternate stack: the kernel writes the fault
+  frame below the faulting stack pointer, and when that fails the thread ends. (The
+  kernel has a per-thread fault stack, `FaultStack`; using it for this is not done.)
+- Signals do not queue (`sigqueue` and the real-time signals' counts are not there).
+  No job control: the stop signals do nothing. `timer_create` and the CPU-time interval
+  timers return ENOSYS. A signal to a child is not carried in `posix_spawn`'s
+  attributes (mask and defaults: a new process starts with everything unblocked and
+  default).
+- `ucontext_t` at a call's edge has no registers (they are only there for faults).
+
+Tests: `run c-signal-check` (24 steps: handlers and masks, the alternate stack, threads,
+`sigsuspend` and `sigwait`, faults with `siglongjmp` and with repair and resume, changed
+registers, SIGPIPE, children, SIGCHLD, a handler ending a blocked `read` (from the timer
+and from `pthread_kill`), SA_RESTART, `nanosleep` and `poll` ended early, the interval
+timer, `waitpid` ended early, a busy child ended by its alarm, and a stress of signals
+against threads), `run c-signal-check stress 8 2000`, and `c-signal-check int` typed at
+the console with Ctrl-C.
 
 ## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
 
@@ -486,18 +570,10 @@ native comes before the Node-specific work. The list, with its state:
    build systems. Neither source is on the build PC, and the PC has no GNU make (CMake
    and Ninja come with Visual Studio); the owner was asked for the three downloads.
 3. **Process spawn: done** (section "Processes"). `run c-spawn-check`, 10 steps.
-4. **POSIX signals: not started.** Plan: per-thread masks and pending sets in
-   `prism-posix` (today one stored mask); delivery at the libc boundary for signals
-   raised in the process (`kill`, `raise`, `tgkill`, timers) and through the existing
-   fault delivery (K3) for SIGSEGV, SIGBUS, SIGFPE, SIGILL, with the SSE and AVX state
-   saved by the libc around the handler (the open limit above); a signal for a blocked
-   thread needs the thread interrupted in its wait: a sleeping `FutexWait` or `NtfWait`
-   must return early (the kernel has `foreign_interrupt` for linuxd's threads; whether a
-   native thread can be interrupted the same way is the first thing to find out, and may
-   be a kernel addition to record in the table). Between processes: procd's link gets a
-   `SIGNAL` request that sets a pending bit for the child and signals its link
-   notification; SIGCHLD is the wake-up `waitpid` already uses; SIGPIPE comes from the
-   pipe's EPIPE path; SIGINT from the console's Ctrl-C (`tty.rs` ends the program today).
+4. **POSIX signals: done** (section "Signals"), in the C library alone. Open, and
+   named there: a handler for a thread that is running its own code waits for that
+   thread's next call, and waits on C-library locks are interrupted on a best effort;
+   both would take a small kernel addition.
 5. **libc-test subset: not started** (cloned in `out/libc-test`, commit 63e36e9; plan:
    one runner program, each test's `main` renamed; tests needing fork or dlopen left
    out; the spawn and signal tests can now be tried).
@@ -520,6 +596,7 @@ python tools/test_app_compat.py --smp 2 --run "run c-hello" --run "run c-libc-ch
   --run "run c-libc-check threads 16 20000" --run "run posix-check" --run "run posix-check io" \
   --run "run posix-check threads" --run "run posix-check faults" --run "run posix-jit" \
   --run "run c-spawn-check" --run "run c-spawn-check loop 300" \
+  --run "run c-signal-check" --run "run c-signal-check stress 8 2000" \
   --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" --expect " OK"      (and --smp 4)
 python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
