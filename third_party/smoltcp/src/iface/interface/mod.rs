@@ -843,7 +843,10 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    super::socket_set::KEEP_REASON[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    break; // Device buffer full.
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -864,12 +867,16 @@ impl Interface {
                         outcomes.push((
                             index,
                             match socket.poll_at(&mut self.inner) {
-                                PollAt::Now => super::socket_set::Outcome::Keep,
+                                PollAt::Now => {
+                                    super::socket_set::KEEP_REASON[socket.poll_now_reason(&mut self.inner)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                    super::socket_set::Outcome::Keep
+                                }
                                 PollAt::Time(at) => super::socket_set::Outcome::Timer(at),
                                 PollAt::Ingress => super::socket_set::Outcome::Clean,
                             },
                         ));
                     } else if lazy && matches!(item.socket, Socket::Tcp(_)) {
+                        super::socket_set::KEEP_REASON[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
                         outcomes.push((index, super::socket_set::Outcome::Keep));
                     }
                 }

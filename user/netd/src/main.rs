@@ -166,9 +166,18 @@ fn limit_hit(person: u32, used: usize) {
     }
 }
 
+/// A connection has been traced since netd started (`TRACE_PORTS`).
+static TRACED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// Report the next stage of a traced connection's life, once, with the time since it
 /// became acceptable.
 fn trace_stage(net: u64, h: usize, stage: u8, what: &str) {
+    // Called for every send and receive: the stack's lock is taken only if a connection
+    // was ever traced (a second taking of it per call was time spent waiting for the poll
+    // thread).
+    if !TRACED.load(core::sync::atomic::Ordering::Relaxed) {
+        return;
+    }
     let mut st = STACK.lock();
     let Stack { node, vifs, .. } = &mut *st;
     let Some(Net { tcp, .. }) = net_of(node, vifs, net) else { return };
@@ -1041,10 +1050,14 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     // also applies it to a connection whose peer has been quiet that long when there is
     // something to send, so an idle MQTT connection was cut at Frigate's next publish or
     // keep-alive (every 30-60 s); it is cleared once the connection is up.
+    // (Looked at without a mutable borrow first: a mutable borrow puts the socket on the
+    // stack's dispatch list, a dispatch brings it back here, and so every connected socket
+    // went round on every poll for as long as it lived: 500 idle connections cost a
+    // dispatch and this look each, a poll.)
     if c.listening_port.is_none() && c.listener_of.is_none() {
-        let s = sockets.get_mut::<tcp::Socket>(c.handle);
+        let s = sockets.get::<tcp::Socket>(c.handle);
         if s.timeout().is_some() && s.state() == tcp::State::Established {
-            s.set_timeout(None);
+            sockets.get_mut::<tcp::Socket>(c.handle).set_timeout(None);
         }
     }
     if let Some(c) = tcp[i].as_mut()
@@ -1082,6 +1095,7 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     {
         let c = tcp[i].as_mut().unwrap();
         c.trace_ms = sys::uptime_ms().max(1);
+        TRACED.store(true, core::sync::atomic::Ordering::Relaxed);
         c.trace_stage = 1;
     }
     let c = tcp[i].as_ref().unwrap();
@@ -1205,6 +1219,12 @@ fn card_summary(last: &mut u64) {
     let take = |c: &core::sync::atomic::AtomicU64| c.swap(0, Relaxed);
     let (sent, tx_kicks, returned, rx_kicks) = (take(&virtio::TX_FRAMES), take(&virtio::TX_KICKS), take(&virtio::RX_RETURNED), take(&virtio::RX_KICKS));
     let (by_thread, here, interrupts) = (take(&POLLS_THREAD), take(&POLLS_HERE), take(&INTERRUPTS));
+    let (passes, listed, timers) = (take(&smoltcp::iface::EGRESS_PASSES), take(&smoltcp::iface::EGRESS_LISTED), take(&smoltcp::iface::EGRESS_TIMERS));
+    if passes >= 1000 {
+        dprintln!("netd: stack in 30 s: {passes} egress passes, {} TCP sockets dispatched and {} timers filed a pass", listed / passes, timers / passes);
+        let why: Vec<u64> = smoltcp::iface::KEEP_REASON.iter().map(take).collect();
+        dprintln!("netd: stack: sockets kept on the list: {} sent; nothing sent but due now: {} no timestamp, {} closed, {} a segment, {} a window update, {} an acknowledgement, {} a timer; {} passes ended with the device full", why[0], why[1], why[2], why[3], why[4], why[5], why[6], why[7]);
+    }
     if sent + returned >= 1000 {
         dprintln!("netd: card in 30 s: {sent} frames sent with {tx_kicks} kicks, {returned} receive buffers given back with {rx_kicks} kicks, {interrupts} interrupts; polls: {by_thread} by the poll thread, {here} in serve threads");
     }
