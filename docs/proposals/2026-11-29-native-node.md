@@ -744,14 +744,29 @@ native comes before the Node-specific work. The list, with its state:
 7. **netd with 1,000 sockets: done** (section "netd beside 1,000 sockets"): 3,004 to
    8,454 requests a second beside 500 idle connections. Open: every network is polled
    on every poll.
-   **Remaining POSIX pieces:** `select`, `pselect` and `sendmsg`/`recvmsg` are done.
-   Not started: AF_UNIX sockets with names (they need a meeting point between
-   processes: procd's link is the candidate, as for shared pipes), shared file mappings
-   (`MAP_SHARED` of a store file: needs the store to hand out the frames a file is in,
-   or a write-back on `msync` and `munmap`), file locks (`flock`, `fcntl` F_SETLK:
-   meaningful only across processes, so again a registry at procd), descriptor passing
-   (`SCM_RIGHTS`), `utimensat`, `statfs`, socket timeouts (`SO_RCVTIMEO`), thread
-   cancellation, robust and priority-inheritance mutexes, `timer_create`.
+
+What comes next, in the order given on 2026-11-30 (nothing of it is started):
+
+8. **The remaining POSIX pieces.** `select`, `pselect` and `sendmsg`/`recvmsg` are done.
+   To do: AF_UNIX sockets with names (they need a meeting point between processes:
+   procd's link is the candidate, as for shared pipes), shared file mappings
+   (`MAP_SHARED` of a store file: the store must hand out the frames a file is in, or
+   the library writes back on `msync` and `munmap`), file locks (`flock`, `fcntl`
+   F_SETLK: a registry at procd, since they only mean something across processes),
+   files and sockets inherited across `posix_spawn` (a file can be reopened in the child
+   by node id and offset; a socket needs netd to share a handle between two processes
+   of one network), and the cheap ones among libc-test's 14: `utimensat`, `statfs`,
+   socket timeouts (`SO_RCVTIMEO`), named semaphores (after shared mappings). Thread
+   cancellation may be within reach now that K7 exists (musl's cancel handler looks at
+   the interrupted rip, which the dispatcher has for an interrupt but does not pass on
+   yet): `functional/pthread_cancel` still hangs.
+9. **Dynamic linking**: shared libraries and `dlopen`/`dlsym` through musl's dynamic
+   linker on the native loader, W^X intact, text relocations refused. Design into this
+   document first, with what the loader or procd must verify.
+10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
+    subset of libuv's tests. libuv's source (and Node's) are new downloads: ask first.
+11. Step 2b whenever the owner allows the downloads (GNU make, zlib 1.3.1, lua 5.4.7).
+
 
 Quick regression set after a kernel, netd or procd change (about ten minutes; ports
 5500, WHPX), as run for the process work (`sh tools/regress_native.sh`, results in `out/regress2`):
@@ -770,6 +785,9 @@ python tools/test_app_compat.py --smp 2 --run "run c-hello" --run "run c-libc-ch
 python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
 ```
+
+Last full run, at ff9af27 (after K7): 16 native checks pass on 2 and on 4 CPUs, Ctrl-C at
+the console, posix-serve and redis pass, libc-test 105 of 119 as before.
 
 Result of that run at the process commit: all 12 native checks pass on 2 and on 4 CPUs
 (100 children in 271 ms and 203 ms), posix-serve starts and answers, redis passes (basics,
