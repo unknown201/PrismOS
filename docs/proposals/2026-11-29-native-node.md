@@ -87,6 +87,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K4 | M3 | W^X, checked in `MemMap`: a native process's memory is never mapped writable and executable at once; a native process maps executable memory into itself only with `ProcFlags::JIT`, which procd gives from `jit = true` in the manifest. Across mappings too: the same pages are never writable through one mapping and executable through another in one native process. Each mapping record carries its rights (`Mapping::rights`, an anonymous record's registration `Reg::rights`); `MemMap` refuses (NoRights) a mapping that would pair with another record of the same frames (compared by physical pages, so through a `FrameSub` view as well) or of the same pages of the same anonymous object. An anonymous object that holds frames' pages (`AnonAttach`) is never executable in a native process, and nothing is attached to one a native process maps executable | policy must be enforced where mappings are made |
 | K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
 | K7 | signals | `ThreadInterrupt(index)`: interrupt a native thread of the caller's own process, named by its index (no other process's thread can be named). One interrupt is remembered a thread (`Thread::interrupt_pending`, the flag linuxd's threads already had). It is taken in one of three places: a `FutexWait` the thread sleeps in ends with `Interrupted` (`futex::interrupt`); a `FutexWait` it is about to make returns `Interrupted` instead of sleeping (checked under the bucket lock the sender takes, so one of the two sees it); or, when the thread next returns to its own code from an interrupt (the timer's at the latest), it enters the process's fault handler as for a fault, with the vector `fault::INTERRUPT` and its registers and flags in the frame (`fault::check_interrupt`, called where linuxd's threads are checked). `FaultReturn` continues it, exactly as after a fault. Not taken while the thread is inside its fault handler; dropped if the process has none | only the kernel can stop a thread that is running its own code, and only the kernel can end, or refuse, a futex wait without a lost wake-up |
+| K8 | named semaphores | `FutexWait` takes a fourth argument, `shared`: the wait is keyed by the word's physical address instead of (process, address), the key Linux threads' shared futexes already had (`futex::key_for`). `FutexWake` already woke a word's waiters under both keys. A process can name such a word only if it maps the page, and native processes come to map the same page only where procd handed both the frame (a shared file mapping of one principal's file) | a wake from another process has to find the sleeper; before this a waiter on a semaphore shared between processes looked again every 2 ms |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
@@ -643,9 +644,9 @@ Fixed on the way, all found by these tests:
 - `readv`/`writev` on pipes (found by the spawn work, needed here by every test that
   prints).
 
-## The remaining POSIX pieces (done; no kernel change)
+## The remaining POSIX pieces (done; one kernel addition, K8)
 
-Built on 2026-11-30, in the C library and at procd's link; nothing in the kernel or in
+Built on 2026-11-30, in the C library and at procd's link; in the kernel only the shared futex key (K8), nothing in
 casd, and in netd only the holders of a connection (last part of this section). `run c-posix-check` (35 steps, the program is its own child) and `run
 c-posix-solo solo` (the same program under a manifest without `spawn`, 29 steps).
 
@@ -712,12 +713,10 @@ at most.
 **Named semaphores** (`sem_open`, `sem_close`, `sem_unlink`) are musl's own on top of that:
 a file under `/dev/shm` (a folder of the store, made on first use), mapped shared, and
 `link` (new: a second alias for a node; `unlink` now leaves a node that another name still
-has). A futex wait on a word in memory that another process may hold cannot be woken from
-there, since the kernel's futexes are a process's own (K2). Such a wait is cut into 2 ms
-pieces and reports a wake-up without cause, on which the C library looks at the word
-again: a child's `sem_post` ends its parent's `sem_wait` within that time, at the price of
-500 wake-ups a second for each thread waiting on a semaphore shared between processes. A
-futex call that names a process would be the kernel's way to do without it (not asked for).
+has). A futex wait on a word in memory that another process may map is keyed by the
+word's frame (K8, added for this), so a child's `sem_post` wakes its parent's `sem_wait`
+at once; the C library asks for that key for addresses inside the shared mappings procd
+keeps.
 
 **Stream sockets with names** (AF_UNIX: `bind`, `listen`, `accept`, `connect`; `unix.rs`). A
 connection is a socket pair. Inside one program it is made and queued in the library.

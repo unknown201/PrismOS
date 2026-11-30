@@ -93,7 +93,14 @@ pub fn futex_wake(process: CapSlot, addr: u64, max: u32) -> Result<u64> {
 /// for at most `timeout_us` microseconds (0: no limit). `WouldBlock`: the word holds
 /// something else; `TimedOut`.
 pub fn futex_wait(addr: *const core::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) -> Result<()> {
-    check(syscall3(Syscall::FutexWait, addr as u64, expected as u64, timeout_us)).map(|_| ())
+    // (The fourth argument says whether the word is keyed by its frame: 0, by this process.)
+    check(crate::sys::syscall4(Syscall::FutexWait, addr as u64, expected as u64, timeout_us, 0)).map(|_| ())
+}
+
+/// `futex_wait` on a word in memory other processes map too (a shared frame): a
+/// `futex_wake` of the word from any of them ends the wait.
+pub fn futex_wait_shared(addr: *const core::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) -> Result<()> {
+    check(crate::sys::syscall4(Syscall::FutexWait, addr as u64, expected as u64, timeout_us, 1)).map(|_| ())
 }
 
 /// This process's fault handler (`Syscall::FaultHandler`): a native thread that faults

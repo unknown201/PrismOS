@@ -280,9 +280,12 @@ pub fn write_user_u32(space: &Lock<AddressSpace>, vaddr: u64, value: u32) -> boo
     }
 }
 
-/// A native thread's `FutexWait(addr, expected, timeout_us)`: the same waiters, buckets
-/// and wake as a Linux thread's, keyed by (process, address).
-pub fn wait_native(t: &Arc<Thread>, addr: u64, val: u32, timeout_us: u64) -> Result<Outcome, prism_abi::Error> {
+/// A native thread's `FutexWait(addr, expected, timeout_us, shared)`: the same waiters,
+/// buckets and wake as a Linux thread's, keyed by (process, address). With `shared` the
+/// key is the word's physical address instead: a wake from any process that maps the
+/// same page ends the wait (`FutexWake` wakes a word's waiters under both keys), and
+/// from no other, since only a process that maps the page can name it.
+pub fn wait_native(t: &Arc<Thread>, addr: u64, val: u32, timeout_us: u64, shared: bool) -> Result<Outcome, prism_abi::Error> {
     use prism_abi::Error;
     let process = t.process.as_ref().ok_or(Error::InvalidCap)?;
     if !addr.is_multiple_of(4) || addr.checked_add(4).is_none_or(|end| end > USER_END) {
@@ -292,7 +295,7 @@ pub fn wait_native(t: &Arc<Thread>, addr: u64, val: u32, timeout_us: u64) -> Res
     crate::mm::addrspace::touch(process, addr, 4, false).map_err(|_| Error::Fault)?;
     let now = uptime_us();
     let deadline = (timeout_us != 0).then(|| now.saturating_add(timeout_us));
-    let key = (Arc::as_ptr(process) as u64, addr);
+    let key = if shared { (0, process.space.lock().translate(addr).ok_or(Error::Fault)?) } else { (Arc::as_ptr(process) as u64, addr) };
     // As in `on_syscall`: blocked before the waiter can be seen; the word read and the
     // waiter published under the one lock a waker takes.
     sched::block_current(ThreadState::BlockedFutex);
