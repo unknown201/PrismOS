@@ -609,6 +609,44 @@ Fixed on the way, all found by these tests:
 - `readv`/`writev` on pipes (found by the spawn work, needed here by every test that
   prints).
 
+## netd beside 1,000 sockets: found and fixed
+
+After the work lists, netd still took 92 % of the CPU beside 500 idle connections and the
+server answered a third of the requests. A profiler build put 38 % of all samples in two
+64-byte stretches of code, both the spin of `STACK.lock()`: one in the poll thread, one
+in `trace_stage`. The rest was spread thin over smoltcp's dispatch. Two causes:
+
+1. **Every connected socket went round on every poll.** `continue_tcp` took a mutable
+   borrow of each outgoing connection's socket to look whether its connect timeout
+   should be cleared. A mutable borrow puts a socket on the stack's dispatch list; the
+   dispatch (which sends nothing) reports the socket as touched; netd looks at touched
+   sockets with `continue_tcp`; and so on, for as long as the connection lives. Counted
+   (`netd: stack in 30 s`, new): 89 TCP sockets dispatched an egress pass on average over
+   all networks, with no socket kept for having something to send. Now it looks with a
+   shared borrow and takes the mutable one only to clear the timeout. After: 0 a pass.
+2. **A second taking of the stack's lock per send and per receive**, in `trace_stage`,
+   to see whether the connection is one being traced (ports 5000 and 5001 only). That is
+   where the serve thread waited for the poll thread. Now a flag says whether any
+   connection was ever traced, and the lock is not taken otherwise.
+
+Measured (WHPX, 2 CPUs, load from the build PC, 12 s a run, one boot each,
+`python tools/test_app_compat.py posix-serve --load --idle 500 --seconds 12`):
+
+| requests/s (median latency) | 1 connection | 16 connections | 16 beside 500 idle |
+|---|---|---|---|
+| before | 2,686 (0.35 ms) | 9,213 (1.60 ms) | 3,004 (4.98 ms) |
+| after | 2,658 (0.34 ms) | 8,930 (1.61 ms) | 8,454 (1.70 ms) |
+
+So 1,000 idle sockets now cost about 5 % where they cost two thirds. A build with
+`PRISM_NETD_CHECK=1` ran the same load and redis with no `CHECK FAILED` line (the
+network stress cases of `test_linux_loader.py` were not run: they need the Python probe).
+
+What the counters also show, and is not changed: about 11 egress passes a poll (every
+network of the node is polled, twice, on each poll, whichever of them has work), and two
+to three polls a request. That is the next thing to look at if netd's share at 16
+connections (about 80 %) is to come down: poll only the network a call or a frame was
+for.
+
 ## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
 
 Every step ended with return code 0 except the Node feature script, which fails the same
@@ -677,12 +715,9 @@ native comes before the Node-specific work. The list, with its state:
    other 14 are listed with their reasons, the 25 left out too.
 6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,
    libc++abi, libc++; `run sdk-cxx-check` and `run sdk-rt-check`.
-7. **netd with 1,000 sockets: not started.** The profile above still has netd at 92 % of
-   the CPU beside 500 idle connections; the addresses point at its poll path and
-   smoltcp's `seq_to_transmit` and `flush_neighbor_cache`. Next step: a profiler build
-   (`PRISM_KERNEL_PROF=1 cargo xtask build`, `PRISM_TEST_PROF=1`) and
-   `python tools/prof_symbols.py` with inlined frames resolved, to see which loop still
-   visits every socket.
+7. **netd with 1,000 sockets: done** (section "netd beside 1,000 sockets"): 3,004 to
+   8,454 requests a second beside 500 idle connections. Open: every network is polled
+   on every poll.
    **Remaining POSIX pieces:** `select`, `pselect` and `sendmsg`/`recvmsg` are done.
    Not started: AF_UNIX sockets with names (they need a meeting point between
    processes: procd's link is the candidate, as for shared pipes), shared file mappings

@@ -100,6 +100,16 @@ pub struct SocketSet<'a> {
     lazy: Option<Lazy>,
 }
 
+/// PrismOS: egress passes over lazy sets, the TCP sockets on their dispatch lists and the
+/// timers filed, summed (a set's owner reads and clears them for its statistics).
+pub static EGRESS_PASSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static EGRESS_LISTED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+/// PrismOS: why a dispatched TCP socket stayed on the list: 0 it sent a segment; 1 to 6
+/// it sent nothing and its `poll_at` still says now (`tcp::Socket::poll_now_reason`); 7 the
+/// device was full and the pass ended.
+pub static KEEP_REASON: [core::sync::atomic::AtomicU64; 8] = [const { core::sync::atomic::AtomicU64::new(0) }; 8];
+pub static EGRESS_TIMERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl<'a> SocketSet<'a> {
     /// Create a socket set using the provided storage.
     pub fn new<SocketsT>(sockets: SocketsT) -> SocketSet<'a>
@@ -420,6 +430,10 @@ impl<'a> SocketSet<'a> {
         }
         let lazy = self.lazy.as_ref()?;
         let mut list = lazy.others.clone();
+        // PrismOS: how long the list is, for its owner's statistics.
+        EGRESS_PASSES.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+        EGRESS_LISTED.fetch_add(lazy.dirty.len() as u64, core::sync::atomic::Ordering::Relaxed);
+        EGRESS_TIMERS.fetch_add(lazy.timers.len() as u64, core::sync::atomic::Ordering::Relaxed);
         list.extend(lazy.dirty.iter().copied().filter(|&i| self.sockets.get(i).and_then(|s| s.inner.as_ref()).is_some_and(|item| item.meta.lazy_dirty)));
         Some(list)
     }

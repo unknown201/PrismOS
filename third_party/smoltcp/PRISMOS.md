@@ -42,6 +42,16 @@ What: `SocketSet::set_lazy(true)` turns on lists the set keeps (`struct Lazy` in
 - **`Interface::poll_at`** asks the sockets on the dispatch list and takes the first timer.
 - Sockets of other kinds (UDP, DHCP, DNS, ICMP) are walked as before, from a list of them.
 
+- **Counters** (`EGRESS_PASSES`, `EGRESS_LISTED`, `EGRESS_TIMERS`, `KEEP_REASON`,
+  re-exported from `iface`): egress passes, the length of the dispatch list and of the
+  timers summed over them, and why a dispatched socket stayed on the list
+  (`tcp::Socket::poll_now_reason`). netd prints and clears them every 30 s.
+
+A warning for the set's owner: `get_mut` puts a socket on the dispatch list and a
+dispatch reports it as touched. An owner that answers "touched" with `get_mut` on the
+same socket keeps it going round on every poll (netd did, for every outgoing
+connection). Look with `get`; borrow mutably only to change something.
+
 The rule everything rests on: a TCP socket's need to send changes only through a mutable
 borrow by the application, a processed segment, or time reaching what its `poll_at` said.
 That is upstream's own contract for `poll_at` (a caller may sleep until then).
