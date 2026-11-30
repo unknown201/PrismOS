@@ -965,6 +965,53 @@ What turned out differently from the design above, or was learned on the way:
   who may install one (the machine's tags) and that procd maps it from the installed
   object. The seam for a permission is `link::LIB_OPEN` in `user/procd/src/links.rs`.
 
+## Files: native against linuxd (measured 2026-11-30)
+
+One C source, `tools/fsbench/fsbench.c`, plain POSIX, built twice by
+`python tools/build_fsbench.py` with the same clang:
+
+- `fsbench`, native: the SDK (musl on `user/prism-posix`, each call an IPC to casd).
+- `fsbench-linux`, a static Linux program run under linuxd, with `/data` mounted on the
+  store. The build PC has no Linux C library, so the script compiles musl 1.2.5 a third
+  time from the source already on disk, as upstream means it for x86_64 Linux (no
+  overlay, its own system call assembly), into `out/musl-linux`. Nothing was downloaded.
+
+2,000 files of 1 KiB in one store folder; QEMU with WHPX, 2 CPUs, a fresh boot each run,
+two runs (the second with the two programs in the other order). Operations a second;
+the two runs differ by a few percent, the first is shown:
+
+| Phase | native | under linuxd | native / linuxd |
+|---|---|---|---|
+| create, write 1 KiB, close | 1,879 | 1,167 | 1.6 |
+| stat (6,000) | 139,860 | 9,299 | 15 |
+| stat of a missing name | 185,082 | 9,372 | 20 |
+| open, read, close | 31,690 | 3,175 | 10 |
+| open, append 100 bytes, close | 2,129 | 1,313 | 1.6 |
+| pwrite + pread of 64 bytes, one open file (16,000) | 178,382 | 10,123 | 18 |
+| open, write, fsync, close (200) | 1,410 | 973 | 1.4 |
+| rename | 26,440 | 5,433 | 4.9 |
+| readdir (10,000 entries listed) | 1,072,616 | 20,821 | 52 |
+| unlink | 2,107 | 1,558 | 1.4 |
+
+What it says:
+
+- **Where the store does little work, linuxd is most of the cost**: looking a name up,
+  reading a small file, small reads and writes on an open file, listing a folder are 10
+  to 50 times faster native. A native call is one IPC to casd; under linuxd it is a trap
+  into the kernel, a message to linuxd, linuxd's own file layer and then the same IPC.
+- **Where the store commits something, the store is the cost**: creating, appending,
+  unlinking and fsync are 1.4 to 1.6 times faster native, about 0.5 ms an operation
+  either way. That is casd's and the disk's time, not the caller's.
+- So a program that mostly reads and stats (a runtime resolving modules, a build, a
+  static file server) gains an order of magnitude on its file calls; one that mostly
+  writes small files gains half again.
+
+What it does not say: one run pair, one small file size, one folder, no concurrency, an
+empty test pool; the native `readdir` figure is one list call a pass and then memory.
+linuxd was given the same store, and its figures are in line with `tools/bench_io.py`'s.
+(`fsbench-linux` is a workload that restarts when it ends; the harness stops it before
+the next command.)
+
 ## netd beside 1,000 sockets: found and fixed
 
 After the work lists, netd still took 92 % of the CPU beside 500 idle connections and the
@@ -1098,6 +1145,7 @@ native comes before the Node-specific work. The list, with its state:
 
 What comes next, in the order given on 2026-11-30:
 
+10b. **Files, native against linuxd: measured** (section "Files: native against linuxd").
 9. **Dynamic linking: done** (section "Dynamic linking"): `run dyn-check`, `run
    dyn-cxx-check`, `run sdk-dyn-cmake-check`. Open: a `libc++.so`.
 10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
@@ -1123,9 +1171,12 @@ python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
 ```
 
-Last full run, on 2026-11-30 with dynamic linking: 21 native checks pass on 2 CPUs and
-20 of 21 on 4, Ctrl-C at the console, posix-serve and redis pass, libc-test 110 of 119.
-**Open: `c-signal-check stress 8 2000` hung once on 4 CPUs** in that run (every CPU busy
+Last full run, on 2026-11-30 at the final code of that day (dynamic linking, sockets
+across spawn, K8): 21 native checks pass on 2 and on 4 CPUs, Ctrl-C at the console,
+`c-sock-check`, posix-serve and redis pass, libc-test 110 of 119; the Linux-side set
+(`sh tools/regress_linux.sh` and the stress cases after exitbusy) gave what it gave
+before these changes (item 0 below). In the run before that one:
+**Open: `c-signal-check stress 8 2000` hung once on 4 CPUs** (every CPU busy
 in the program, ended by the 120 s limit); 36 further runs on 4 CPUs passed in 20 to 30
 ms each. Not found, and not known whether it is older than this session's changes (the
 cancellation check in `__prism_call` is the one that touches that path).
