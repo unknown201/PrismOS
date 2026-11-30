@@ -31,6 +31,7 @@ const ENOMEM: u64 = 12;
 const EACCES: u64 = 13;
 const EINVAL: u64 = 22;
 const ENOENT: u64 = 2;
+const ENOEXEC: u64 = 8;
 const EADDRINUSE: u64 = 98;
 const ECONNREFUSED: u64 = 111;
 const SIGKILL: u64 = 9;
@@ -102,7 +103,41 @@ struct Listener {
     waiting: Vec<(u64, u64)>,
 }
 
+/// An installed shared object some process has open (`link::LIB_OPEN`): the file in a
+/// frame nobody has writable, from which executable pages are mapped (`link::LIB_EXEC`).
+struct Library {
+    id: u64,
+    name: String,
+    frame: CapSlot,
+    len: u64,
+    /// The pages of the file that lie in executable segments: (first, count).
+    exec: Vec<(u64, u64)>,
+    /// The processes that opened it and still live.
+    holders: Vec<u64>,
+}
+
+/// Bring an installed shared object into a frame: (frame, length, executable page ranges).
+/// The bytes are the store's (the installed node of that name) or the boot volume's:
+/// nothing of them comes from the process that asked.
+fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
+    const PAGE: u64 = prism_abi::PAGE_SIZE;
+    let (bytes, _) = crate::file_bytes(name).ok_or(ENOENT)?;
+    let elf = prism_elf::Elf::parse_shared(&bytes).map_err(|_| ENOEXEC)?;
+    if !elf.pie || elf.interp || elf.writable_code() {
+        return Err(ENOEXEC);
+    }
+    let exec: Vec<(u64, u64)> = elf.segments.iter().filter(|s| s.exec).map(|s| (s.offset / PAGE, (s.offset + s.filesz).div_ceil(PAGE) - s.offset / PAGE)).collect();
+    let pages = (bytes.len() as u64).div_ceil(PAGE).max(1);
+    let (frame, at) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+    // SAFETY: `pages` writable pages just mapped; the file fits.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    // Nobody has it writable from here on.
+    let _ = mem::unmap_from(0, at, pages);
+    Ok((frame, bytes.len() as u64, exec))
+}
+
 struct Links {
+    libraries: Vec<Library>,
     endpoint: CapSlot,
     procs: Vec<Linked>,
     pipes: Vec<Pipe>,
@@ -115,7 +150,7 @@ struct Links {
     next_id: u64,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
 
 impl Links {
     /// A lock went: whoever waited for one looks again.
@@ -225,6 +260,13 @@ pub fn gone(pid: u64) {
     while let Some(at) = l.listeners.iter().position(|x| x.pid == pid) {
         l.close_listener(at);
     }
+    l.libraries.retain_mut(|lib| {
+        lib.holders.retain(|p| *p != pid);
+        if lib.holders.is_empty() {
+            let _ = cap::delete(lib.frame);
+        }
+        !lib.holders.is_empty()
+    });
     let Links { procs, pipes, .. } = &mut *l;
     pipes.retain_mut(|pipe| {
         let Some(h) = pipe.holders.iter().position(|(p, _)| *p == pid) else { return true };
@@ -318,7 +360,12 @@ pub extern "C" fn serve(_arg: u64) -> ! {
     let ep = LINKS.lock().endpoint;
     let mut scratch = [0u8; 256];
     let mut msg = ipc::recv(ep).expect("link recv");
+    // A capability made for a reply: ours goes once the reply carried a copy.
+    let mut minted: Option<CapSlot> = None;
     loop {
+        if let Some(c) = minted.take() {
+            let _ = cap::delete(c);
+        }
         // Everything of the request is read before any other call reuses the buffer.
         let (caller, label) = (msg.badge(), msg.label());
         let words: [u64; 5] = [msg.word(0), msg.word(1), msg.word(2), msg.word(3), msg.word(4)];
@@ -593,6 +640,61 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     }
                     Some(None) => ipc::Message::new(2),
                     None => error(EINVAL),
+                }
+            }
+            link::LIB_OPEN => {
+                let len = msg.bytes_at(0, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
+                // A shared object's file name, nothing else.
+                let named = !name.is_empty() && !name.contains(['/', '\\', ' ']) && (name.ends_with(".so") || name.contains(".so."));
+                let known = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.running);
+                let found = if !named || !known {
+                    Err(if named { ESRCH } else { ENOENT })
+                } else {
+                    let have = LINKS.lock().libraries.iter().any(|x| x.name == name);
+                    // (Read with the lock free: only this thread adds libraries.)
+                    let loaded = if have { Ok(None) } else { load_library(&name).map(Some) };
+                    loaded.map(|new| {
+                        let mut l = LINKS.lock();
+                        if let Some((frame, len, exec)) = new {
+                            let id = l.next_id;
+                            l.next_id += 1;
+                            l.libraries.push(Library { id, name: name.clone(), frame, len, exec, holders: Vec::new() });
+                        }
+                        let lib = l.libraries.iter_mut().find(|x| x.name == name).expect("the library just found or added");
+                        if !lib.holders.contains(&caller) {
+                            lib.holders.push(caller);
+                        }
+                        (lib.id, lib.len, lib.frame)
+                    })
+                };
+                // The process gets the frame to read and map, never to write.
+                match found.and_then(|(id, len, frame)| cap::copy(0, frame, 0, Rights::READ | Rights::MAP).map(|ro| (id, len, ro)).map_err(|_| ENOMEM)) {
+                    Ok((id, len, ro)) => {
+                        minted = Some(ro);
+                        ipc::Message::new(0).word(id).word(len).cap(ro)
+                    }
+                    Err(errno) => error(errno),
+                }
+            }
+            link::LIB_EXEC => {
+                let (id, first, pages, at) = (words[0], words[1], words[2], words[3]);
+                let process = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| p.cap);
+                let l = LINKS.lock();
+                let lib = l.libraries.iter().find(|x| x.id == id && x.holders.contains(&caller));
+                match (process, lib) {
+                    (Some(process), Some(lib)) => {
+                        let inside = pages != 0 && lib.exec.iter().any(|(s, n)| first >= *s && first.saturating_add(pages) <= s + n);
+                        if !inside || at % prism_abi::PAGE_SIZE != 0 {
+                            error(EACCES)
+                        } else {
+                            match mem::map_into(process, lib.frame, at, Rights::READ | Rights::EXEC, first, pages) {
+                                Ok(()) => ipc::Message::new(0),
+                                Err(_) => error(EINVAL),
+                            }
+                        }
+                    }
+                    _ => error(ESRCH),
                 }
             }
             link::UNIX_CLOSE => {

@@ -1,15 +1,29 @@
 # CMake's description of PrismOS as a target system (found through the toolchain file's
-# CMAKE_MODULE_PATH). A Unix-like C library (musl), ELF, static programs only.
+# CMAKE_MODULE_PATH). A Unix-like C library (musl), ELF. Programs are static unless they
+# link a shared library (add_library(... SHARED), or BUILD_SHARED_LIBS=ON).
 set(UNIX 1)
 set(PRISMOS 1)
-set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS FALSE)
+set_property(GLOBAL PROPERTY TARGET_SUPPORTS_SHARED_LIBS TRUE)
+set(CMAKE_SHARED_LIBRARY_PREFIX "lib")
+set(CMAKE_SHARED_LIBRARY_SUFFIX ".so")
+set(CMAKE_SHARED_MODULE_PREFIX "lib")
+set(CMAKE_SHARED_MODULE_SUFFIX ".so")
+foreach(lang C CXX)
+  set(CMAKE_${lang}_COMPILE_OPTIONS_PIC "-fPIC")
+  set(CMAKE_SHARED_LIBRARY_${lang}_FLAGS "-fPIC")
+  set(CMAKE_SHARED_LIBRARY_CREATE_${lang}_FLAGS "-shared")
+  set(CMAKE_SHARED_MODULE_CREATE_${lang}_FLAGS "-shared")
+  set(CMAKE_SHARED_LIBRARY_SONAME_${lang}_FLAG "-Wl,-soname,")
+endforeach()
+# Libraries are found by name on the machine (/lib): no run path in a program.
+set(CMAKE_SKIP_RPATH TRUE)
 set(CMAKE_EXECUTABLE_SUFFIX "")
 set(CMAKE_STATIC_LIBRARY_PREFIX "lib")
 set(CMAKE_STATIC_LIBRARY_SUFFIX ".a")
 set(CMAKE_FIND_LIBRARY_PREFIXES "lib")
-set(CMAKE_FIND_LIBRARY_SUFFIXES ".a")
+set(CMAKE_FIND_LIBRARY_SUFFIXES ".a" ".so")
 set(CMAKE_DL_LIBS "")
-set(BUILD_SHARED_LIBS OFF CACHE BOOL "PrismOS has no shared libraries" FORCE)
+set(BUILD_SHARED_LIBS OFF CACHE BOOL "static libraries unless a project asks for shared ones")
 # Where things are inside the sysroot (CMAKE_FIND_ROOT_PATH puts it in front).
 set(CMAKE_SYSTEM_PREFIX_PATH "/")
 set(CMAKE_SYSTEM_LIBRARY_PATH "/lib")

@@ -26,6 +26,13 @@ pub const PROGRAM_INFO_ADDR: u64 = 0x0000_7FFF_E000_0000;
 /// Initial stack (top) for the first thread of a process started by the kernel or `init`.
 pub const INIT_STACK_TOP: u64 = 0x0000_7FFF_D000_0000;
 pub const INIT_STACK_SIZE: u64 = 256 * 1024;
+/// Where procd puts a position-independent program, and where it puts the shared C
+/// library of a dynamically linked one (docs/proposals/2026-11-29-native-node.md,
+/// "Dynamic linking"): the library's start code finds the program's headers at the first.
+pub const PROGRAM_BASE: u64 = 0x0000_0000_0040_0000;
+pub const LIBC_BASE: u64 = 0x0000_0100_0000_0000;
+/// The installed object that is the shared C library and every dynamic program's interpreter.
+pub const LIBC_NAME: &str = "libc.so";
 
 /// Default user stack size handed to new threads by `prism-rt`.
 pub const USER_STACK_SIZE: u64 = 256 * 1024;
@@ -760,6 +767,21 @@ pub mod link {
     pub const UNIX_ACCEPT: u64 = 18;
     /// The listener data[0] is closed: its name is free, connections nobody accepted end.
     pub const UNIX_CLOSE: u64 = 19;
+
+    /// Open an installed shared object by its file name (bytes from data[0]). Reply:
+    /// data[0] = the library's id, data[1] = its length in bytes, cap[0] = a frame
+    /// holding the file, readable only. procd keeps the frame for as long as a process
+    /// that opened the library lives (its text stays shared). Any linked process may open any installed
+    /// shared object: it is the machine's file, and code loaded from it runs with the
+    /// loading process's own authority. (The seam for a per-principal permission, should
+    /// one be wanted, is this request.) Label 1 with ENOENT: nothing installed has that
+    /// name; ENOEXEC: it is not a shared object procd will map.
+    pub const LIB_OPEN: u64 = 20;
+    /// Map pages of an open library executable in the caller: data[0] = the library's id,
+    /// data[1] = the first page of the file, data[2] = pages, data[3] = the address in
+    /// the caller. They must lie inside a segment the file marks executable. The pages
+    /// are procd's frame, mapped readable and executable, never writable.
+    pub const LIB_EXEC: u64 = 21;
 
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;

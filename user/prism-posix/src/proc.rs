@@ -175,6 +175,26 @@ pub(crate) fn attach_pipe(id: u64, frame: prism_abi::CapSlot, ends: u64) -> Resu
     Ok(pipe)
 }
 
+/// Open an installed shared object by its file name (`link::LIB_OPEN`): its id, its
+/// length, and where its bytes are mapped (read-only) with the frame's capability.
+pub(crate) fn lib_open(name: &str) -> Result<(u64, u64, u64, prism_abi::CapSlot), i64> {
+    let r = ask(ipc::Message::new(link::LIB_OPEN).bytes(name.as_bytes()))?;
+    let (id, len) = (r.word(0), r.word(1));
+    let frame = *r.caps().first().ok_or(EIO)?;
+    match mem::map_frame(frame, len.div_ceil(prism_abi::PAGE_SIZE).max(1), Rights::READ) {
+        Ok(at) => Ok((id, len, at, frame)),
+        Err(_) => {
+            let _ = cap::delete(frame);
+            Err(ENOMEM)
+        }
+    }
+}
+
+/// Have procd map pages of an open library executable at `at` (`link::LIB_EXEC`).
+pub(crate) fn lib_exec(id: u64, first_page: u64, pages: u64, at: u64) -> Result<(), i64> {
+    ask(ipc::Message::new(link::LIB_EXEC).word(id).word(first_page).word(pages).word(at)).map(|_| ())
+}
+
 // --- the start block ---------------------------------------------------------------------------
 
 struct Writer(Vec<u8>);

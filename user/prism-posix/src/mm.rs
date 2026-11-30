@@ -120,6 +120,9 @@ impl SharedMap {
 }
 
 pub struct Map {
+    /// The address ranges procd mapped from an installed library, readable and
+    /// executable ("Dynamic linking"): never this program's to change.
+    libs: Vec<(u64, u64)>,
     /// The shared file mappings, by where they start; each is a region too.
     shared: BTreeMap<u64, SharedMap>,
     /// Open files whose mappings went: for the file layer to let go of.
@@ -161,7 +164,7 @@ fn map_error(e: prism_abi::Error) -> i64 {
 
 impl Map {
     pub const fn new() -> Map {
-        Map { shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
+        Map { libs: Vec::new(), shared: BTreeMap::new(), released: Vec::new(), anon: None, regions: BTreeMap::new(), cursor: BASE }
     }
 
     fn object(&mut self) -> Result<CapSlot, i64> {
@@ -294,6 +297,9 @@ impl Map {
         if flags & (MAP_SHARED | MAP_PRIVATE) == 0 || prot & !(PROT_READ | PROT_WRITE | PROT_EXEC) != 0 || offset < 0 || offset as u64 % PAGE != 0 || len == 0 {
             return Err(EINVAL);
         }
+        if let Some((id, bytes)) = files.library(fd) {
+            return self.map_library(id, bytes, addr, len, prot, flags, offset as u64);
+        }
         if flags & MAP_SHARED != 0 {
             return self.map_shared(files, len, prot, flags, fd, offset as u64);
         }
@@ -313,6 +319,60 @@ impl Map {
                 Err(e)
             }
         }
+    }
+
+    /// A private mapping of an installed shared object (`bytes`, procd's read-only frame).
+    /// Without PROT_EXEC it is the program's copy, as of any file. With it, procd maps
+    /// the pages themselves, readable and executable: this program never has them
+    /// writable, and needs no `jit` for them.
+    #[allow(clippy::too_many_arguments)]
+    fn map_library(&mut self, id: u64, bytes: &[u8], addr: u64, len: u64, prot: u32, flags: u32, offset: u64) -> R {
+        if flags & MAP_SHARED != 0 || wx(prot) {
+            return Err(EACCES);
+        }
+        let exec = prot & PROT_EXEC != 0;
+        // Address and bookkeeping as for anonymous memory; code starts with nothing mapped.
+        let at = self.map(addr, len, if exec { 0 } else { PROT_READ | PROT_WRITE }, (flags & !MAP_POPULATE) | MAP_ANONYMOUS, -1)? as u64;
+        let len = page_up(len).ok_or(EINVAL)?;
+        if exec {
+            return match crate::proc::lib_exec(id, offset / PAGE, len / PAGE, at) {
+                Ok(()) => {
+                    self.regions.insert(at, (at + len, prot));
+                    self.libs.push((at, at + len));
+                    Ok(at as i64)
+                }
+                Err(_) => {
+                    let _ = self.unmap(at, len);
+                    Err(EACCES)
+                }
+            };
+        }
+        let from = (offset as usize).min(bytes.len());
+        let n = (bytes.len() - from).min(len as usize);
+        // SAFETY: the mapping just made: `len` bytes, readable and writable.
+        unsafe { core::slice::from_raw_parts_mut(at as *mut u8, n) }.copy_from_slice(&bytes[from..from + n]);
+        if prot != PROT_READ | PROT_WRITE {
+            self.protect(at, len, prot)?;
+        }
+        Ok(at as i64)
+    }
+
+    /// [start, end) is no longer a library's code (it was unmapped).
+    fn forget_library(&mut self, start: u64, end: u64) {
+        let mut rest = Vec::new();
+        for (s, e) in core::mem::take(&mut self.libs) {
+            if e <= start || s >= end {
+                rest.push((s, e));
+                continue;
+            }
+            if s < start {
+                rest.push((s, start));
+            }
+            if e > end {
+                rest.push((end, e));
+            }
+        }
+        self.libs = rest;
     }
 
     /// A shared mapping of the file open on `fd`: see the top of the file.
@@ -473,6 +533,7 @@ impl Map {
         for start in self.shared_in(addr, addr + len)? {
             self.unmap_shared(start);
         }
+        self.forget_library(addr, addr + len);
         let Some(obj) = self.anon else { return Ok(0) };
         for (s, e, prot) in self.pieces(addr, addr + len) {
             let pages = (e - s) / PAGE;
@@ -498,8 +559,22 @@ impl Map {
         if wx(prot) {
             return Err(EACCES);
         }
+        // Outside the arena are the images procd loaded (the program, the shared C
+        // library): the dynamic linker makes their relocated data read-only. Access can
+        // be taken away there, never added.
+        if addr < BASE && addr + len <= BASE {
+            if prot & (PROT_WRITE | PROT_EXEC) != 0 {
+                return Err(EACCES);
+            }
+            let keep = if prot == 0 { Rights::empty() } else { Rights::READ };
+            return mem::protect(0, addr, len / PAGE, keep, false).map(|_| 0).map_err(|_| ENOMEM);
+        }
         if addr < BASE || addr + len > END || !self.covered(addr, addr + len) {
             return Err(ENOMEM);
+        }
+        // A library's code is procd's mapping: as it is, or not at all.
+        if self.libs.iter().any(|(s, e)| *s < addr + len && addr < *e) {
+            return if prot == PROT_READ | PROT_EXEC { Ok(0) } else { Err(EACCES) };
         }
         // A shared mapping: whole, never executable, writable only if its file is.
         for start in self.shared_in(addr, addr + len).map_err(|_| EACCES)? {

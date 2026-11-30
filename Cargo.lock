@@ -1106,6 +1106,7 @@ dependencies = [
 name = "prism-crt"
 version = "0.1.0"
 dependencies = [
+ "prism-abi",
  "prism-posix",
  "prism-rt",
 ]

@@ -12,13 +12,20 @@ repository) and the PrismOS overlay in libc/musl:
 
 musl's own sources are compiled unchanged, as its Makefile would for x86_64, except the
 assembly that makes Linux system calls itself (DROPPED below): the overlay or musl's
-portable C takes its place. No dynamic linker, no crt1 (the entry point is user/prism-crt).
+portable C takes its place. The entry point is user/prism-crt.
+
+The same sources are compiled a second time, position-independent and with -DSHARED,
+together with musl's dynamic linker (ldso/*.c) and the overlay's ldso/*.c, for the shared C
+library: `cargo xtask sdk` (or build) links them with the Rust half into
+out/sysroot/lib/libc.so (docs/proposals/2026-11-29-native-node.md, "Dynamic linking").
 
 Output:
   out/sysroot/include           musl's headers (with the generated bits/alltypes.h and
                                 bits/syscall.h) beside libc/include
   out/sysroot/lib/libc.a        and empty libm.a, libpthread.a, librt.a, libdl.a, ...
-  out/musl-build/               objects and generated headers
+  out/sysroot/lib/Scrt1.o       the start of a dynamically linked program (overlay crt/Scrt1.c)
+  out/musl-build/               objects and generated headers; shared-objects.txt lists
+                                the shared library's objects
 
 The compiler is the LLVM of tools/xtask/src/native_c.rs: PRISM_LLVM, else out/llvm/bin.
 """
@@ -124,21 +131,25 @@ def main():
     fresh = stamp_file.exists() and stamp_file.read_text() == stamp
 
     def compile_one(item):
-        name, src = item
-        obj = BUILD / 'obj' / (name + '.o')
+        name, src, shared = item
+        obj = BUILD / ('obj-shared' if shared else 'obj') / (name + '.o')
         if fresh and obj.exists() and obj.stat().st_mtime >= src.stat().st_mtime:
             return obj, None
         obj.parent.mkdir(parents=True, exist_ok=True)
         # memcpy and friends must not be compiled into calls of themselves.
         extra = ['-fno-builtin'] if name.startswith('src/string/mem') else []
-        r = subprocess.run([clang, *flags, *extra, '-c', str(src), '-o', str(obj)], capture_output=True, text=True)
+        how = [f for f in flags if f != '-fPIE'] + ['-fPIC', '-DSHARED'] if shared else flags
+        r = subprocess.run([clang, *how, *extra, '-c', str(src), '-o', str(obj)], capture_output=True, text=True)
         return obj, (None if r.returncode == 0 else f'{src}:\n{r.stderr[-3000:]}')
 
-    items = sorted(sources().items())
-    objects, errors, built = [], [], 0
+    static = sorted(sources().items())
+    # The shared library: the same, and the dynamic linker.
+    linker = {f'ldso/{f.stem}': f for d in (MUSL / 'ldso', OVERLAY / 'ldso') for f in sorted(d.glob('*.c'))}
+    items = [(n, f, False) for n, f in static] + [(n, f, True) for n, f in sorted({**dict(static), **linker}.items())]
+    objects, shared_objects, errors = [], [], []
     with concurrent.futures.ThreadPoolExecutor(options.jobs) as pool:
-        for obj, error in pool.map(compile_one, items):
-            objects.append(obj)
+        for (_, _, shared), (obj, error) in zip(items, pool.map(compile_one, items)):
+            (shared_objects if shared else objects).append(obj)
             if error:
                 errors.append(error)
     if errors:
@@ -152,6 +163,11 @@ def main():
     listing = BUILD / 'objects.txt'
     listing.write_text('\n'.join(str(o).replace('\\', '/') for o in objects) + '\n')
     subprocess.run([ar, 'rcs', str(lib / 'libc.a'), f'@{listing}'], check=True)
+    (BUILD / 'shared-objects.txt').write_text('\n'.join(str(o).replace('\\', '/') for o in shared_objects) + '\n')
+    r = subprocess.run([clang, *[f for f in flags if f != '-fPIE'], '-fPIC', '-c', str(OVERLAY / 'crt/Scrt1.c'), '-o', str(lib / 'Scrt1.o')], capture_output=True, text=True)
+    if r.returncode:
+        sys.exit(f'build_musl: Scrt1.o:\n{r.stderr[-3000:]}')
+    shutil.copyfile(MUSL / 'dynamic.list', BUILD / 'dynamic.list')
     for name in EMPTY_LIBS:
         (lib / f'lib{name}.a').unlink(missing_ok=True)
         subprocess.run([ar, 'rcs', str(lib / f'lib{name}.a')], check=True)
