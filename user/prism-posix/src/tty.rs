@@ -11,8 +11,8 @@
 //! out of canonical mode bytes are given as they come. What is ready to read is one of the
 //! program's own waitable things (`local.rs`), so `poll` and `epoll` work on it.
 //!
-//! No signal exists to deliver: with ISIG set, Ctrl-C ends the program (status 130),
-//! which is what an unhandled SIGINT does. Ctrl-Z and Ctrl-\ are bytes like any other.
+//! With ISIG set, Ctrl-C is SIGINT for the program (`signal.rs`): its handler runs, or by
+//! default the program ends by that signal. Ctrl-Z and Ctrl-\ are bytes like any other.
 //! The window size is fixed (`TIOCGWINSZ` in fs.rs); output processing is the console's.
 
 use alloc::collections::VecDeque;
@@ -138,9 +138,12 @@ impl Tty {
         let b = if byte == b'\r' && tio.iflag & ICRNL != 0 { b'\n' } else { byte };
         let echoing = tio.lflag & ECHO != 0;
         if tio.lflag & ISIG != 0 && b == tio.cc[VINTR] {
+            // SIGINT: its handler at the program's next call (a read asleep on this
+            // console is woken for it), or, by default, the program's end here and now.
             drop(st);
             echo(b"^C\r\n");
-            crate::exit(130);
+            crate::signal::from_outside(crate::signal::SIGINT);
+            return;
         }
         if tio.lflag & ICANON == 0 {
             st.ready.push_back(b);
@@ -231,7 +234,9 @@ impl Tty {
             if nonblock {
                 return Err(EAGAIN);
             }
-            self.wake.sleep(seen, 0);
+            if self.wake.sleep(seen, 0) {
+                return Err(crate::signal::EINTR);
+            }
         }
     }
 }

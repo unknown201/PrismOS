@@ -146,7 +146,15 @@ pub fn futex(addr: i64, op: i64, val: i64, timeout: i64, _addr2: i64, _val3: i64
                 // 0 means "no timeout" to the kernel: a timeout of nothing is one microsecond.
                 (sec as u64).saturating_mul(1_000_000).saturating_add((nsec as u64).div_ceil(1000)).max(1)
             };
+            // A signal for this thread wakes it on a best effort (the word is the C
+            // library's; see `signal.rs`): the handler runs at this call's edge and the C
+            // library waits again where its wait is not one a signal ends.
+            let _asleep = crate::signal::sleeping(crate::signal::SLEEP_FUTEX, addr as u64);
+            if crate::signal::waiting() {
+                return Err(crate::signal::EINTR);
+            }
             match thread::futex_wait(addr as *const core::sync::atomic::AtomicU32, val as u32, us) {
+                _ if crate::signal::waiting() => Err(crate::signal::EINTR),
                 Ok(()) => Ok(0),
                 Err(Error::WouldBlock) => Err(EAGAIN),
                 Err(Error::TimedOut) => Err(ETIMEDOUT),
@@ -161,6 +169,22 @@ pub fn futex(addr: i64, op: i64, val: i64, timeout: i64, _addr2: i64, _val3: i64
             thread::futex_wake(0, addr as u64, n).map(|n| n as i64).map_err(|_| EINVAL)
         }
         _ => Err(ENOSYS),
+    }
+}
+
+/// Sleep for `us` microseconds, or until a signal the thread would take arrives: then
+/// what was left of the time.
+pub fn sleep_us_or_signal(us: u64) -> Result<(), u64> {
+    let wake = crate::local::Wake::new();
+    let until = sys::uptime_us() + us;
+    loop {
+        let now = sys::uptime_us();
+        if now >= until {
+            return Ok(());
+        }
+        if wake.sleep(0, until - now) {
+            return Err(until.saturating_sub(sys::uptime_us()));
+        }
     }
 }
 

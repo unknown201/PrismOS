@@ -19,6 +19,21 @@
 //!   `ucontext_t`, and resumes what was interrupted through one more deliberate fault
 //!   that the first handler turns into the kernel's `FaultReturn`.
 //!
+//! **A thread asleep in a library call** (a read of a pipe, a socket or the console, `poll`,
+//! `epoll_wait`, `nanosleep`, `waitpid`) is woken for a signal it would take: each such
+//! sleep says what it sleeps on (`sleeping`), and whoever makes a signal pending pokes
+//! that: the sleeper's version word or its notification, so the wake-up cannot be lost.
+//! The call returns EINTR, the handler runs at the call's edge, and the call starts again
+//! if every handler that ran has SA_RESTART and the call is one that restarts. A thread
+//! asleep on a C-library lock, condition or semaphore is woken on a best effort (its word
+//! is the C library's; a wake-up before it sleeps is lost, and it then takes the signal
+//! when its wait ends). A thread running its own code takes a signal at its next call.
+//!
+//! **Timers**: `setitimer(ITIMER_REAL)` and `alarm` are kept by one thread here, which
+//! sends SIGALRM. That thread, the one listening to procd and the console's reader carry
+//! out a default action that ends the program themselves, so SIGALRM, SIGTERM and SIGINT
+//! end a program that is busy and makes no calls.
+//!
 //! A default action is: end the program (its wait status is the signal), or nothing for
 //! SIGCHLD, SIGCONT, SIGURG and SIGWINCH. Stopping is not there: the stop signals do
 //! nothing.
@@ -88,10 +103,68 @@ struct Thread {
     alt_size: AtomicU64,
     /// The frame `dispatch` wants resumed (its deliberate fault is under way).
     resume: AtomicU64,
+    /// What the thread sleeps on in a library call (`SLEEP_*`, 0: it is not asleep there),
+    /// under `sleep_lock`.
+    sleep_lock: core::sync::atomic::AtomicBool,
+    sleep_kind: AtomicU64,
+    sleep_on: AtomicU64,
+}
+
+/// A `Wake` (its address): poked by a `notify`.
+pub(crate) const SLEEP_WAKE: u64 = 1;
+/// A notification (its capability): signalled with the bit that means "look again".
+pub(crate) const SLEEP_NTF: u64 = 2;
+/// A futex word of the C library's (its address): woken, on a best effort.
+pub(crate) const SLEEP_FUTEX: u64 = 3;
+
+impl Thread {
+    fn locked<T>(&self, f: impl FnOnce() -> T) -> T {
+        while self.sleep_lock.compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed).is_err() {
+            core::hint::spin_loop();
+        }
+        let r = f();
+        self.sleep_lock.store(false, Ordering::Release);
+        r
+    }
+
+    /// Wake it from the sleep it registered, if any.
+    fn poke(&self) {
+        self.locked(|| {
+            let on = self.sleep_on.load(Ordering::Relaxed);
+            match self.sleep_kind.load(Ordering::Relaxed) {
+                // SAFETY: the sleeper keeps the `Wake` alive until it has taken its
+                // registration back, which it does under this lock.
+                SLEEP_WAKE => unsafe { &*(on as *const Wake) }.notify(),
+                SLEEP_NTF => drop(prism_rt::ipc::signal(on as prism_abi::CapSlot, crate::local::BIT_WAKE)),
+                SLEEP_FUTEX => drop(thread::futex_wake(0, on, u32::MAX)),
+                _ => {}
+            }
+        })
+    }
+}
+
+/// The calling thread is about to sleep on something; dropped when it is awake again.
+pub(crate) struct Sleeping(&'static Thread);
+
+/// Say what the calling thread will sleep on. After this, and before sleeping, it looks
+/// at `waiting()`: a signal that arrives later pokes what was named here.
+pub(crate) fn sleeping(kind: u64, on: u64) -> Sleeping {
+    let t = me();
+    t.locked(|| {
+        t.sleep_on.store(on, Ordering::Relaxed);
+        t.sleep_kind.store(kind, Ordering::Relaxed);
+    });
+    Sleeping(t)
+}
+
+impl Drop for Sleeping {
+    fn drop(&mut self) {
+        self.0.locked(|| self.0.sleep_kind.store(0, Ordering::Relaxed));
+    }
 }
 
 static THREADS: [Thread; prism_abi::MAX_THREADS_PER_PROCESS as usize] =
-    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
+    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0), sleep_lock: core::sync::atomic::AtomicBool::new(false), sleep_kind: AtomicU64::new(0), sleep_on: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
 /// Signals for the process: any thread that does not block one takes it.
 static PROCESS: AtomicU64 = AtomicU64::new(0);
 /// Bumped whenever a signal is made pending: `sigsuspend` and `sigtimedwait` sleep on it.
@@ -122,6 +195,13 @@ pub fn send_process(sig: u32) {
     if (1..NSIG as u32).contains(&sig) {
         PROCESS.fetch_or(bit(sig), Ordering::AcqRel);
         ARRIVED.notify();
+        // Every thread asleep in a call that would take it: one will, the others go
+        // back to sleep.
+        for t in THREADS.iter() {
+            if t.sleep_kind.load(Ordering::Relaxed) != 0 && t.mask.load(Ordering::Relaxed) & bit(sig) == 0 {
+                t.poke();
+            }
+        }
     }
 }
 
@@ -133,6 +213,7 @@ pub fn send_thread(tid: i64, sig: u32) -> R {
     if sig != 0 {
         THREADS[tid as usize - 1].pending.fetch_or(bit(sig), Ordering::AcqRel);
         ARRIVED.notify();
+        THREADS[tid as usize - 1].poke();
     }
     Ok(0)
 }
@@ -286,7 +367,7 @@ pub fn sigsuspend(set: i64) -> R {
         if run_pending(Some(before)).0 {
             return Err(EINTR);
         }
-        ARRIVED.sleep(seen, 0);
+        ARRIVED.sleep_plain(seen, 0);
     }
 }
 
@@ -326,7 +407,7 @@ pub fn sigtimedwait(set: i64, info: i64, timeout: i64) -> R {
                 _ => return Err(EAGAIN),
             },
         };
-        ARRIVED.sleep(seen, left);
+        ARRIVED.sleep_plain(seen, left);
     }
 }
 
@@ -590,6 +671,86 @@ extern "C" fn dispatch(frame: *mut u64) -> ! {
     t.resume.store(frame as u64, Ordering::Release);
     // SAFETY: an invalid opcode on purpose: `fault_entry` answers it with the frame.
     unsafe { asm!("ud2", options(noreturn)) }
+}
+
+// --- timers ----------------------------------------------------------------------------------------------
+
+const SIGALRM: u32 = 14;
+pub const SIGINT: u32 = 2;
+/// The real-time interval timer: (when it next expires, uptime in microseconds, 0: not
+/// set; its interval, 0: once).
+static ITIMER: Mutex<(u64, u64)> = Mutex::new((0, 0));
+static ITIMER_SET: Wake = Wake::new();
+
+extern "C" fn timer_thread(_arg: u64) -> ! {
+    loop {
+        let seen = ITIMER_SET.version();
+        let now = prism_rt::sys::uptime_us();
+        let due = {
+            let mut t = ITIMER.lock();
+            let (next, interval) = *t;
+            if next != 0 && now >= next {
+                // (An interval that fell behind is not made up for: signals do not queue.)
+                t.0 = if interval == 0 { 0 } else { (next + interval).max(now + 1) };
+                None
+            } else {
+                Some(next)
+            }
+        };
+        match due {
+            None => from_outside(SIGALRM),
+            Some(next) => ITIMER_SET.sleep_plain(seen, if next == 0 { 0 } else { next - now }),
+        }
+    }
+}
+
+fn timeval(b: &[u8]) -> Result<u64, i64> {
+    let (sec, usec) = (i64::from_le_bytes(b[..8].try_into().unwrap()), i64::from_le_bytes(b[8..16].try_into().unwrap()));
+    if sec < 0 || !(0..1_000_000).contains(&usec) {
+        return Err(EINVAL);
+    }
+    Ok((sec as u64).saturating_mul(1_000_000).saturating_add(usec as u64))
+}
+
+/// `setitimer(which, new, old)` and `getitimer` (no `new`) on `struct itimerval`: the
+/// interval, then the time until the next expiry (each seconds and microseconds). The
+/// real-time timer only; the CPU-time ones are not there (ENOSYS).
+pub fn itimer(which: i64, new: i64, old: i64) -> R {
+    if which != 0 {
+        return Err(if matches!(which, 1 | 2) { crate::ENOSYS } else { EINVAL });
+    }
+    let set = match new {
+        0 => None,
+        // SAFETY: the C library's `struct itimerval`.
+        at => Some(unsafe { bytes(at, 32) }.and_then(|b| Ok((timeval(&b[..16])?, timeval(&b[16..])?)))?),
+    };
+    let now = prism_rt::sys::uptime_us();
+    let before = {
+        let mut t = ITIMER.lock();
+        let before = *t;
+        if let Some((interval, value)) = set {
+            *t = (if value == 0 { 0 } else { now + value }, if value == 0 { 0 } else { interval });
+        }
+        before
+    };
+    if set.is_some() {
+        static STARTED: spin::Once<()> = spin::Once::new();
+        STARTED.call_once(|| {
+            if thread::spawn(timer_thread, 0).is_err() {
+                dprintln!("prism-posix: no thread for the interval timer: SIGALRM will not come");
+            }
+        });
+        ITIMER_SET.notify();
+    }
+    if old != 0 {
+        let left = if before.0 == 0 { 0 } else { before.0.saturating_sub(now).max(1) };
+        // SAFETY: as above.
+        let b = unsafe { bytes_mut(old, 32)? };
+        for (i, v) in [before.1 / 1_000_000, before.1 % 1_000_000, left / 1_000_000, left % 1_000_000].into_iter().enumerate() {
+            b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+    }
+    Ok(0)
 }
 
 /// A C program's start: faults go to signals from here on.
