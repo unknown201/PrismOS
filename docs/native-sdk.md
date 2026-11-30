@@ -9,22 +9,28 @@ produce such a file on the build PC.
 ## Make the SDK
 
 ```
-python tools/build_musl.py        # once, and after a change under libc/musl
-cargo xtask sdk                   # out/sdk
+python tools/build_musl.py           # once, and after a change under libc/musl
+python tools/build_compiler_rt.py    # the compiler's helper functions (needs out/llvm-src)
+cargo xtask sdk                      # out/sdk: enough for C
+python tools/build_cxx.py            # libunwind, libc++abi, libc++ (needs out/llvm-src)
+cargo xtask sdk                      # again: C++ too
 ```
 
-Needs the LLVM release in `out/llvm` (or `PRISM_LLVM=<its bin folder>`) and musl 1.2.5
-unpacked in `out/musl`. The result:
+Needs the LLVM release in `out/llvm` (or `PRISM_LLVM=<its bin folder>`), musl 1.2.5
+unpacked in `out/musl`, and for the two middle steps the LLVM source's runtime parts in
+`out/llvm-src` (`python -I tools/unpack_llvm_src.py`, from the verified archive). CMake
+and Ninja are needed for the C++ step. The result:
 
 ```
 out/sdk/
   bin/x86_64-prismos-cc, -gcc          C compiler (clang)
-  bin/x86_64-prismos-c++, -g++         C++ compiler (once the sysroot has libc++)
+  bin/x86_64-prismos-c++, -g++         C++ compiler (libc++; needs the C++ step above)
   bin/x86_64-prismos-ld                linker (ld.lld)
   bin/x86_64-prismos-ar, -ranlib, -nm, -strip, -objcopy, -objdump, -readelf
   bin/x86_64-prismos-pkg-config        reads only sysroot/lib/pkgconfig and share/pkgconfig
-  sysroot/include                      musl's headers, prism/call.h
-  sysroot/lib                          libc.a, libprism_crt.a, crt1.o; empty libm.a, libpthread.a, ...
+  sysroot/include                      musl's headers, prism/call.h, c++/v1
+  sysroot/lib                          libc.a, libprism_crt.a, crt1.o, libclang_rt.builtins.a,
+                                       libc++.a, libc++abi.a, libunwind.a; empty libm.a, libpthread.a, ...
   share/cmake/prismos.cmake            CMake toolchain file
   llvm.txt                             where clang and ld.lld are
 ```
@@ -39,7 +45,9 @@ the clang or lld command a wrapper runs.
   `-D__prismos__ -D__unix__`. `__linux__` is not defined: code that asks for Linux by
   name gets its portable branch.
 - Link a static PIE: `-pie --no-dynamic-linker`, the program's objects, `crt1.o`, then
-  `libc.a` and `libprism_crt.a`. `-lm`, `-lpthread`, `-lrt`, `-ldl` are accepted (empty
+  `libc.a`, `libprism_crt.a` and compiler-rt's builtins; for C++ also `libc++.a`,
+  `libc++abi.a` and `libunwind.a`. C++ has exceptions, RTTI, `thread_local` and
+  `std::thread`; it is compiled with `_GNU_SOURCE`. `-lm`, `-lpthread`, `-lrt`, `-ldl` are accepted (empty
   libraries: everything is in `libc.a`). `-static`, `-pie` and `-pthread` are accepted and
   change nothing.
 - `-shared` is an error: there are no shared libraries. Tell the build system to build
@@ -123,10 +131,9 @@ Not there today: `fork` and `exec`, shared libraries and `dlopen`, users and gro
 
 Known gaps in the SDK itself:
 
-- No compiler-rt builtins library yet. Code that needs the compiler's helper functions
-  for `long double` or complex arithmetic, or 128-bit integer to floating-point
-  conversions, does not link (or, for the last, must not be used: the Rust half's
-  soft-float helpers have another calling convention). Plain integer, `float` and
-  `double` code needs none of them.
-- No C++ library yet (`x86_64-prismos-c++` says so).
+- Without `python tools/build_compiler_rt.py` there is no builtins library: code that
+  needs the compiler's helper functions (128-bit division, `long double` or complex
+  arithmetic) does not link. With it, it does (`run sdk-rt-check`).
 - AVX is off by default (`-mavx2` works where the CPU has it; the kernel saves the state).
+- A program's own build must not expect to run what it builds on the build PC (code
+  generators have to be built for the build PC separately, as in any cross build).

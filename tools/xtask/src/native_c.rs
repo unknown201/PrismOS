@@ -72,8 +72,46 @@ fn sysroot(root: &Path, out: &Path, opts: &Opts) -> PathBuf {
     println!("xtask: building prism-crt (libprism_crt.a) for {TARGET}");
     status_ok(c.status().expect("run cargo"), "build prism-crt");
     fs::create_dir_all(sysroot.join("lib")).unwrap();
-    fs::copy(root.join("target").join(TARGET).join(profile_dir(opts)).join("libprism_crt.a"), sysroot.join("lib").join("libprism_crt.a")).expect("copy libprism_crt.a");
+    let built = root.join("target").join(TARGET).join(profile_dir(opts)).join("libprism_crt.a");
+    let lib = sysroot.join("lib").join("libprism_crt.a");
+    if newer(&built, &lib) {
+        seal(&built, &lib, out);
+    }
     sysroot
+}
+
+/// `libprism_crt.a` for the sysroot: the Rust half as one object that keeps the compiler's
+/// helper functions to itself. Rust for this target is soft-float: its `__floattidf`,
+/// `__muldc3` and the like take and return floating-point values in integer registers,
+/// while compiled C expects them in SSE registers. Left global they would answer C's
+/// calls (wrongly) before compiler-rt's builtins (`libclang_rt.builtins.a`) could, or
+/// compiler-rt's would answer Rust's. So the archive is linked into one relocatable
+/// object and every such helper (a name of two underscores, then letters and digits) is
+/// made local to it. The memory functions (`memcpy` and friends) stay global: a C program
+/// without a libc uses them.
+fn seal(built: &Path, lib: &Path, out: &Path) {
+    let tools = tools(out).expect("clang and ld.lld");
+    let dir = tools.lld.parent().unwrap();
+    let exe = |name: &str| dir.join(if cfg!(windows) { format!("{name}.exe") } else { name.to_string() });
+    let work = out.join("native").join("obj");
+    fs::create_dir_all(&work).unwrap();
+    let object = work.join("prism_crt.o");
+    let mut l = Command::new(&tools.lld);
+    l.args(["-r", "--whole-archive"]).arg(built).arg("-o").arg(&object);
+    status_ok(l.status().expect("run ld.lld"), "link libprism_crt.a into one object");
+    let names = Command::new(exe("llvm-nm")).args(["--defined-only", "--extern-only", "--format=just-symbols"]).arg(&object).output().expect("run llvm-nm");
+    let helper = |n: &&str| n.len() > 2 && n.starts_with("__") && n[2..].bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit());
+    let local: Vec<&str> = std::str::from_utf8(&names.stdout).expect("llvm-nm's output").lines().map(str::trim).filter(helper).collect();
+    assert!(local.contains(&"__udivti3"), "xtask: the Rust half has no compiler helpers to keep to itself?");
+    let list = work.join("prism_crt.local.txt");
+    fs::write(&list, local.join("\n") + "\n").unwrap();
+    let mut c = Command::new(exe("llvm-objcopy"));
+    c.arg(format!("--localize-symbols={}", list.display())).arg(&object);
+    status_ok(c.status().expect("run llvm-objcopy"), "keep the Rust half's compiler helpers local");
+    let _ = fs::remove_file(lib);
+    let mut a = Command::new(exe("llvm-ar"));
+    a.arg("rcs").arg(lib).arg(&object);
+    status_ok(a.status().expect("run llvm-ar"), "make libprism_crt.a");
 }
 
 /// Build one C program; `None` (with a note) when the build PC has no clang and ld.lld.
@@ -108,11 +146,13 @@ pub fn build(root: &Path, out: &Path, name: &str, opts: &Opts) -> Option<PathBuf
     let mut l = Command::new(&tools.lld);
     // A static PIE: no interpreter, every relocation relative and applied by the loader.
     l.args(["-pie", "--no-dynamic-linker", "-z", "now", "-z", "max-page-size=0x1000", "--gc-sections", "--build-id=none", "-e", "_start", "-o"]).arg(&bin).args(&objects);
+    // compiler-rt's builtins, when they are built (python tools/build_compiler_rt.py).
+    let builtins = Some(sysroot.join("lib").join("libclang_rt.builtins.a")).filter(|p| p.is_file());
     if musl {
         // The two halves of the libc need each other.
-        l.arg("--start-group").arg(sysroot.join("lib").join("libc.a")).arg(sysroot.join("lib").join("libprism_crt.a")).arg("--end-group");
+        l.arg("--start-group").arg(sysroot.join("lib").join("libc.a")).arg(sysroot.join("lib").join("libprism_crt.a")).args(&builtins).arg("--end-group");
     } else {
-        l.arg(sysroot.join("lib").join("libprism_crt.a"));
+        l.arg(sysroot.join("lib").join("libprism_crt.a")).args(&builtins);
     }
     status_ok(l.status().expect("run ld.lld"), &format!("link {name}"));
     Some(bin)
