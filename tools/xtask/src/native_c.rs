@@ -86,7 +86,7 @@ fn sysroot(root: &Path, out: &Path, opts: &Opts) -> PathBuf {
 /// its dynamic linker (`python tools/build_musl.py` lists them) and the Rust half, in one
 /// object. As musl links its own: its functions bind inside the library, the few data
 /// symbols and the allocator of musl's `dynamic.list` stay open to the program. The
-/// Rust half and compiler-rt are not exported. Its entry point is the Rust start.
+/// Rust half's names are not exported. Its entry point is the Rust start.
 /// `libc.so.stripped` beside it is what goes on a volume.
 fn shared_libc(out: &Path, sysroot: &Path) {
     let build = out.join("musl-build");
@@ -98,8 +98,21 @@ fn shared_libc(out: &Path, sysroot: &Path) {
         return;
     }
     let mut l = Command::new(&tools.lld);
-    l.args(["-shared", "-soname", "libc.so", "-e", "_start", "--hash-style=both", "-Bsymbolic", "--gc-sections", "--no-undefined", "-z", "now", "-z", "max-page-size=0x1000", "--build-id=none", "--exclude-libs=ALL"]);
-    l.arg(format!("--dynamic-list={}", build.join("dynamic.list").display())).arg("-o").arg(&lib).arg(format!("@{}", list.display())).arg(&rust);
+    l.args(["-shared", "-soname", "libc.so", "-e", "_start", "--hash-style=both", "-Bsymbolic", "--gc-sections", "--no-undefined", "-z", "now", "-z", "max-page-size=0x1000", "--build-id=none"]);
+    // The Rust half's own names stay inside. (Not --exclude-libs, for it or for
+    // compiler-rt: both define memcpy and its kin beside musl's, and excluding an
+    // archive hides those names whichever definition is linked.)
+    let script = build.join("libc.so.version");
+    fs::write(&script, "{ local: _R*; _ZN*; __prism_*; __rust_*; rust_*; _start; };").unwrap();
+    l.arg(format!("--version-script={}", script.display()));
+    // The Rust half defines memcpy and its kin too, weak and hidden; a hidden definition
+    // anywhere in a link hides the name, musl's included. In the copy linked here they
+    // are the Rust half's own.
+    let (sealed, own) = (out.join("native").join("obj").join("prism_crt.o"), build.join("prism_crt.shared.o"));
+    let mut c = Command::new(tools.lld.parent().unwrap().join(if cfg!(windows) { "llvm-objcopy.exe" } else { "llvm-objcopy" }));
+    c.args(["memcpy", "memmove", "memset", "memcmp", "bcmp", "strlen"].map(|n| format!("--localize-symbol={n}"))).arg(&sealed).arg(&own);
+    status_ok(c.status().expect("run llvm-objcopy"), "the Rust half for libc.so");
+    l.arg(format!("--dynamic-list={}", build.join("dynamic.list").display())).arg("-o").arg(&lib).arg(format!("@{}", list.display())).arg(&own);
     l.args(Some(sysroot.join("lib").join("libclang_rt.builtins.a")).filter(|p| p.is_file()));
     status_ok(l.status().expect("run ld.lld"), "link libc.so");
     let strip = tools.lld.parent().unwrap().join(if cfg!(windows) { "llvm-strip.exe" } else { "llvm-strip" });

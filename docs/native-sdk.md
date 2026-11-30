@@ -50,8 +50,11 @@ the clang or lld command a wrapper runs.
   `std::thread`; it is compiled with `_GNU_SOURCE`. `-lm`, `-lpthread`, `-lrt`, `-ldl` are accepted (empty
   libraries: everything is in `libc.a`). `-static`, `-pie` and `-pthread` are accepted and
   change nothing.
-- `-shared` is an error: there are no shared libraries. Tell the build system to build
-  static libraries only (`--disable-shared`, `-DBUILD_SHARED_LIBS=OFF`).
+- `-shared` (with `-fPIC`) makes a shared library. A link that names a shared library (a
+  `.so` file, or a `-l` name that an `-L` folder has only as `.so`) makes a dynamically
+  linked program; so do `-rdynamic` and `PRISM_CC_DYNAMIC=1`. Everything else is static,
+  and static is what a build system should be told unless shared libraries are the point
+  (`--disable-shared`, `-DBUILD_SHARED_LIBS=OFF`). See "Shared libraries" below.
 - The program's name (`argv[0]`) is the output file's name.
 - `x86_64-prismos-cc -dumpmachine` prints `x86_64-prismos`.
 
@@ -85,8 +88,8 @@ cmake --build build
 cmake --install build                  # into the sysroot, unless a prefix is given
 ```
 
-The toolchain file names the system `PrismOS`, sets `UNIX`, turns shared libraries off,
-and makes `find_library`, `find_path`, `find_package` and pkg-config look only inside
+The toolchain file names the system `PrismOS`, sets `UNIX`, builds static libraries
+unless a project says `SHARED` (or `BUILD_SHARED_LIBS=ON`), and makes `find_library`, `find_path`, `find_package` and pkg-config look only inside
 the sysroot (programs such as code generators are still found on the build PC).
 
 On Windows the configure and make lines need a POSIX shell and GNU make; CMake and Ninja
@@ -114,6 +117,30 @@ cargo xtask probe-boot --service redis
 PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py --run "run mytool" --expect "<what it prints last>"
 ```
 
+## Shared libraries
+
+```
+x86_64-prismos-cc -O2 -fPIC -shared -o libpart.so part.c
+x86_64-prismos-cc -O2 -o mytool main.c -L. -lpart
+cargo xtask sdk-add libpart.so && cargo xtask sdk-add mytool
+```
+
+- A dynamically linked program's interpreter is the sysroot's `libc.so` (musl's dynamic
+  linker and C library in one). `dlopen`, `dlsym`, `dlclose` and `dlerror` are musl's.
+  A static program has no `dlopen`.
+- On the machine a shared library is an installed object, like a program, and is found
+  **by its file name**: `DT_NEEDED libpart.so` and `dlopen("libpart.so")` find the
+  installed `libpart.so` (to the program it is `/lib/libpart.so`). Run paths are not
+  used. A file a program wrote itself can be opened and read but never loaded as code.
+- A library whose text needs relocating does not load (build with `-fPIC`).
+- C++: a dynamically linked C++ program carries the whole C++ runtime and exports it; a
+  C++ shared library links none and takes the program's, so exceptions and
+  `dynamic_cast` work across the boundary. A C++ shared library therefore needs a C++
+  program to load it (there is no `libc++.so` yet).
+- CMake: `add_library(part SHARED ...)` works with the toolchain file.
+- `tools/build_dyn_check.py` builds the examples in `tools/sdk/dyn` and
+  `tools/sdk/dyncmake`: `run dyn-check`, `run dyn-cxx-check`, `run sdk-dyn-cmake-check`.
+
 ## What a program can expect
 
 See the proposal's "State" table for what the C library does. In short: stdio, malloc,
@@ -124,7 +151,7 @@ A program that starts others lists `spawn` in its manifest and uses `posix_spawn
 child is another installed program, named by the last part of the path, with no service
 its parent lacks; pipes and socket pairs go to it, files and sockets do not.
 Signals work as POSIX describes; a handler reaches a busy thread within a timer tick.
-Not there today: `fork` and `exec`, shared libraries and `dlopen`, users and groups,
+Not there today: `fork` and `exec`, users and groups,
 `/proc`.
 
 Known gaps in the SDK itself:

@@ -485,6 +485,24 @@ impl Files {
         Ok(0)
     }
 
+    /// What a program could try behind the library's back: map the frame procd handed
+    /// out for the library on `fd` writable. The kernel gives a mapping no right its
+    /// capability lacks (it maps with what is left): Ok(0) when the page it made is
+    /// not writable, or none was made.
+    pub(crate) fn library_writable(&self, fd: i64) -> R {
+        match &self.get(fd)?.lock().kind {
+            Kind::Lib { frame, .. } => match prism_rt::mem::map_frame(*frame, 1, prism_abi::Rights::RW) {
+                Ok(at) => {
+                    let writable = prism_rt::mem::query(0, at).is_ok_and(|(_, rights)| rights.contains(prism_abi::Rights::WRITE));
+                    let _ = prism_rt::mem::unmap_from(0, at, 1);
+                    Ok(writable as i64)
+                }
+                Err(_) => Ok(0),
+            },
+            _ => Err(EINVAL),
+        }
+    }
+
     /// The bytes of the installed shared object open on `fd`, and its id at procd.
     pub(crate) fn library(&self, fd: i64) -> Option<(u64, &'static [u8])> {
         match &self.get(fd).ok()?.lock().kind {

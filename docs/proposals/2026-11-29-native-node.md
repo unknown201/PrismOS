@@ -884,21 +884,63 @@ shared library is named on the link line (static stays the default), `libc.so` a
 `crt1.o` in the sysroot, CMake's `add_library(... SHARED)`, and `cargo xtask sdk-add` for
 a shared object beside a program.
 
-### State
+### State (built and tested, 2026-11-30)
 
-Partly built (2026-11-30), stopped at a usage limit.
+`python tools/build_musl.py`, `cargo xtask sdk`, `python tools/build_dyn_check.py`, then
+`run dyn-check` (11 steps), `run dyn-cxx-check` (5 steps) and `run sdk-dyn-cmake-check`,
+on 2 and on 4 CPUs with the regression set. No kernel change.
 
-- Run in QEMU: a dynamically linked C program (`libc.so` as its interpreter, procd
-  loading both, musl's linker relocating it, `main` with its arguments); the static
-  checks `c-hello` and `c-libc-check` after the start code's change.
-- Written and compiling, **not yet run**: `LIB_OPEN` and `LIB_EXEC` at procd, the library
-  descriptor and executable mapping in the C library, the SDK wrapper's `-shared` and
-  dynamic links, CMake's shared libraries, `cargo xtask sdk-add <name>.so`, and the tests
-  (`tools/sdk/dyn`, `tools/sdk/dyncmake`, `python tools/build_dyn_check.py`: not yet
-  built once).
-- Not rerun after these changes: the native regression set, libc-test, the Linux side.
-- Decided by the coordinator on 2026-11-30 (the owner may overrule): any program may
-  load any installed library, no authd question; the seam is `link::LIB_OPEN`.
+- **A dynamically linked C program** with a shared library of its own: functions, a
+  constructor, a variable, the program's C library used from the library.
+- **`dlopen`, `dlsym`, `dlclose`** of a plug-in that itself needs the program's library
+  (one instance, shared state); a missing symbol and a missing library are errors with
+  musl's messages.
+- **Thread-local storage in shared objects**: in a library linked in, and in one loaded
+  later and then used from a new thread.
+- **C++**: a shared library and a program; `std::runtime_error` thrown in the library
+  and caught in the program, the library's own exception type caught by its base and
+  found by `dynamic_cast`, the program's exception passing through a library frame whose
+  destructor runs, `std::string` across, `thread_local` in the library.
+- **Refused**, each a test step: a copy of the plug-in in a file the program wrote
+  (`Permission denied`: its code would have to be made executable by the program); a
+  writable or writable-and-executable mapping of a library's file; `mprotect` of a
+  library's code to writable; a library with text relocations.
+- **The frame cannot be written behind the C library's back**: the capability a process
+  gets for a library's frame carries READ and MAP only, and the kernel gives a mapping
+  no right its capability lacks (asked for read and write, it maps read-only). The test
+  asks the kernel exactly that and looks at the page's rights.
+- **SDK**: `x86_64-prismos-cc -shared`, dynamic links, `Scrt1.o` and `libc.so` in the
+  sysroot, CMake's `add_library(... SHARED)`, `cargo xtask sdk-add <name>.so`
+  (`docs/native-sdk.md`, "Shared libraries").
+
+What turned out differently from the design above, or was learned on the way:
+
+- **The C++ runtime is in the program, not in a shared library of its own.** The
+  runtime's archives are built for executables (their thread-local storage is of the
+  kind a shared object may not have), so a `libc++.so` needs them built again as
+  position-independent code. Until then a dynamically linked C++ program links the whole
+  runtime and exports it, and a C++ shared library takes it from there: one runtime in
+  the process, which is what exceptions across the boundary need. A C++ shared library
+  cannot be loaded by a C program. The size is about 1.5 MiB a C++ program.
+- **`mprotect` on a loaded image** (the program, `libc.so`): musl makes relocated data
+  read-only. Outside the library's own arena `mprotect` now takes access away with the
+  kernel's `protect` and never adds any.
+- **`libc.so`'s symbols**: the Rust half defines `memcpy` and its kin weak and hidden, and
+  a hidden definition anywhere in a link hides the name; in the copy of the Rust half
+  linked into `libc.so` those are local. The Rust half's own names are kept out of the
+  dynamic symbol table by a version script.
+- `membarrier` is ENOSYS; musl then installs a new library's thread-local storage in
+  running threads its other way (a signal to each), which works here.
+- A library's frame is kept by name while a process that opened it lives; a package
+  update of a library in use reaches programs started after the last user ended.
+- Each process still copies a library's read-only data (musl maps it as a file, and a
+  private file mapping here is a copy); only the code is shared. Text is charged to
+  procd's memory.
+- The library-loading rule stands as the coordinator decided on 2026-11-30 (the owner may
+  overrule): any program may load any installed library, with no authd question, because
+  a library runs with the loading program's authority and gains nothing; what matters is
+  who may install one (the machine's tags) and that procd maps it from the installed
+  object. The seam for a permission is `link::LIB_OPEN` in `user/procd/src/links.rs`.
 
 ## netd beside 1,000 sockets: found and fixed
 
@@ -1032,7 +1074,8 @@ native comes before the Node-specific work. The list, with its state:
 
 What comes next, in the order given on 2026-11-30:
 
-9. **Dynamic linking**: designed (section "Dynamic linking"), not built.
+9. **Dynamic linking: done** (section "Dynamic linking"): `run dyn-check`, `run
+   dyn-cxx-check`, `run sdk-dyn-cmake-check`. Open: a `libc++.so`.
 10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
     subset of libuv's tests. libuv's source (and Node's) are new downloads: ask first.
 11. Step 2b whenever the owner allows the downloads (GNU make, zlib 1.3.1, lua 5.4.7).
@@ -1056,8 +1099,12 @@ python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
 ```
 
-Last full run, on 2026-11-30 with the remaining POSIX pieces: 18 native checks pass on 2
-and on 4 CPUs, Ctrl-C at the console, posix-serve and redis pass, libc-test 110 of 119.
+Last full run, on 2026-11-30 with dynamic linking: 21 native checks pass on 2 CPUs and
+20 of 21 on 4, Ctrl-C at the console, posix-serve and redis pass, libc-test 110 of 119.
+**Open: `c-signal-check stress 8 2000` hung once on 4 CPUs** in that run (every CPU busy
+in the program, ended by the 120 s limit); 36 further runs on 4 CPUs passed in 20 to 30
+ms each. Not found, and not known whether it is older than this session's changes (the
+cancellation check in `__prism_call` is the one that touches that path).
 After a change to the Rust half the SDK's copy must be made again before programs built
 with the SDK are (`cargo xtask sdk`, then `build_sdk_check.py` and `build_libc_test.py`):
 libc-test once ran against the copy of an hour before.
