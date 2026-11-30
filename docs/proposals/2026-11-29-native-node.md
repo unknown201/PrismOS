@@ -157,7 +157,7 @@ Risks worth naming now:
 | Signals | done and tested in the C library, no kernel change (section "Signals"): `run c-signal-check` (24 steps), its stress, and Ctrl-C at the console. Limits there: a handler waits for a running thread's next call |
 | libc-test | 105 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
-| M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
+| M4, rest | done and tested: `select`, `pselect`, `sendmsg`/`recvmsg` without control messages (`run c-libc-check`, 44 steps). Not built: AF_UNIX sockets with names, shared file mappings, file locks, descriptor passing, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers, the libuv backend |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
@@ -677,8 +677,20 @@ native comes before the Node-specific work. The list, with its state:
    other 14 are listed with their reasons, the 25 left out too.
 6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,
    libc++abi, libc++; `run sdk-cxx-check` and `run sdk-rt-check`.
-7. **netd with 1,000 sockets, and the remaining POSIX pieces: not started** (`select`,
-   `sendmsg`/`recvmsg`, named AF_UNIX sockets, shared file mappings, file locks).
+7. **netd with 1,000 sockets: not started.** The profile above still has netd at 92 % of
+   the CPU beside 500 idle connections; the addresses point at its poll path and
+   smoltcp's `seq_to_transmit` and `flush_neighbor_cache`. Next step: a profiler build
+   (`PRISM_KERNEL_PROF=1 cargo xtask build`, `PRISM_TEST_PROF=1`) and
+   `python tools/prof_symbols.py` with inlined frames resolved, to see which loop still
+   visits every socket.
+   **Remaining POSIX pieces:** `select`, `pselect` and `sendmsg`/`recvmsg` are done.
+   Not started: AF_UNIX sockets with names (they need a meeting point between
+   processes: procd's link is the candidate, as for shared pipes), shared file mappings
+   (`MAP_SHARED` of a store file: needs the store to hand out the frames a file is in,
+   or a write-back on `msync` and `munmap`), file locks (`flock`, `fcntl` F_SETLK:
+   meaningful only across processes, so again a registry at procd), descriptor passing
+   (`SCM_RIGHTS`), `utimensat`, `statfs`, socket timeouts (`SO_RCVTIMEO`), thread
+   cancellation, robust and priority-inheritance mutexes, `timer_create`.
 
 Quick regression set after a kernel, netd or procd change (about ten minutes; ports
 5500, WHPX), as run for the process work (`sh tools/regress_native.sh`, results in `out/regress2`):

@@ -1031,6 +1031,53 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
             }
             Some(on(num, a, &desc))
         }
+        // `select` (a `struct timeval`) and `pselect6` (a `struct timespec`, and a signal
+        // mask for the wait): `poll` on the descriptors the three sets name.
+        nr::SELECT => Some(
+            (|| {
+                let limit = match a[4] {
+                    0 => None,
+                    // SAFETY: the C library's `struct timeval`.
+                    at => Some(unsafe { bytes(at, 16) }.and_then(|t| {
+                        let (sec, usec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
+                        if sec < 0 || usec < 0 { Err(EINVAL) } else { Ok((sec as u64).saturating_mul(1_000_000).saturating_add(usec as u64)) }
+                    })?),
+                };
+                select(a[0], [a[1], a[2], a[3]], limit)
+            })(),
+        ),
+        nr::PSELECT6 => Some(timespec_us(a[4]).and_then(|limit| {
+            // The sixth argument is a pointer to (the mask's address, its size).
+            let mask = match a[5] {
+                0 => 0,
+                // SAFETY: the C library's pair of words.
+                at => i64::from_le_bytes(unsafe { bytes(at, 8)? }.try_into().unwrap()),
+            };
+            if mask == 0 {
+                return select(a[0], [a[1], a[2], a[3]], limit);
+            }
+            let mut before = [0u8; 8];
+            crate::signal::sigprocmask(2, mask, before.as_mut_ptr() as i64)?;
+            let r = select(a[0], [a[1], a[2], a[3]], limit);
+            // A signal the wait let in is handled before the old mask is back.
+            if crate::signal::waiting() {
+                crate::signal::run_pending(Some(u64::from_le_bytes(before)));
+            }
+            crate::signal::sigprocmask(2, before.as_ptr() as i64, 0)?;
+            r
+        })),
+        // `sendmsg` and `recvmsg`: the pieces as one send or receive, with the address.
+        // Control messages (passing descriptors, credentials) are not there.
+        nr::SENDMSG | nr::RECVMSG => {
+            let desc = match with(|st| st.files.get(a[0])) {
+                Ok(d) => d,
+                Err(e) => return Some(Err(e)),
+            };
+            if !matches!(desc.lock().kind, Kind::Net(_)) {
+                return Some(Err(ENOTSOCK));
+            }
+            Some(message(num, a, &desc))
+        }
         // `readv` and `writev` on a socket, a pipe or the like (the C library's stdio uses
         // them): one read or write of the pieces together, so a pipe's small writes stay
         // whole. Anything else is the file layer's.
@@ -1043,6 +1090,91 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
         }
         _ => None,
     }
+}
+
+/// `select(n, read, write, except, limit)` on `fd_set`s (a bit a descriptor).
+fn select(n: i64, sets: [i64; 3], timeout_us: Option<u64>) -> R {
+    const WANT: [u16; 3] = [0x1, 0x4, 0x2]; // POLLIN, POLLOUT, POLLPRI
+    // What makes a descriptor "ready" in each set: for reading also its end or an error.
+    const GOT: [u16; 3] = [0x1 | 0x8 | 0x10, 0x4 | 0x8, 0x2];
+    if !(0..=1024).contains(&n) {
+        return Err(EINVAL);
+    }
+    let len = (n as usize).div_ceil(8) as i64;
+    let mut asked = [[0u8; 128]; 3];
+    for (set, at) in asked.iter_mut().zip(sets) {
+        if at != 0 {
+            // SAFETY: the C library's `fd_set`, at least `n` bits of it.
+            set[..len as usize].copy_from_slice(unsafe { bytes(at, len)? });
+        }
+    }
+    let mut fds: Vec<u8> = Vec::new();
+    for fd in 0..n as usize {
+        let events = (0..3).filter(|&k| asked[k][fd / 8] >> (fd % 8) & 1 != 0).fold(0u16, |e, k| e | WANT[k]);
+        if events != 0 {
+            fds.extend_from_slice(&(fd as i32).to_le_bytes());
+            fds.extend_from_slice(&events.to_le_bytes());
+            fds.extend_from_slice(&[0, 0]);
+        }
+    }
+    poll(fds.as_mut_ptr() as i64, (fds.len() / 8) as i64, timeout_us)?;
+    let mut answer = [[0u8; 128]; 3];
+    let mut count = 0;
+    for p in fds.chunks_exact(8) {
+        let (fd, got) = (i32::from_le_bytes(p[..4].try_into().unwrap()) as usize, u16::from_le_bytes(p[6..8].try_into().unwrap()));
+        if got & EPOLLNVAL as u16 != 0 {
+            return Err(EBADF);
+        }
+        for k in 0..3 {
+            if asked[k][fd / 8] >> (fd % 8) & 1 != 0 && got & GOT[k] != 0 {
+                answer[k][fd / 8] |= 1 << (fd % 8);
+                count += 1;
+            }
+        }
+    }
+    for (set, at) in answer.iter().zip(sets) {
+        if at != 0 {
+            // SAFETY: as above.
+            unsafe { bytes_mut(at, len)? }.copy_from_slice(&set[..len as usize]);
+        }
+    }
+    Ok(count)
+}
+
+/// `sendmsg` and `recvmsg` on `struct msghdr`: the name and its length, the pieces and
+/// their count, the control data and its length, the flags.
+fn message(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
+    // SAFETY (here and below): the C library's `struct msghdr` and what it points to.
+    let header = unsafe { bytes_mut(a[1], 56)? };
+    let word = |i: usize| i64::from_le_bytes(header[i..i + 8].try_into().unwrap());
+    let (name, name_len, iov, count, control_len) = (word(0), u32::from_le_bytes(header[8..12].try_into().unwrap()) as i64, word(16), word(24), word(40));
+    let pieces = crate::fs::iovecs(iov, count)?;
+    let total: i64 = pieces.iter().map(|(_, len)| *len).sum();
+    let mut all = alloc::vec![0u8; total as usize];
+    if num == nr::SENDMSG {
+        if control_len != 0 {
+            return Err(ENOSYS);
+        }
+        let mut at = 0;
+        for (p, len) in &pieces {
+            all[at..at + *len as usize].copy_from_slice(unsafe { bytes(*p, *len)? });
+            at += *len as usize;
+        }
+        return on(nr::SENDTO, [a[0], all.as_ptr() as i64, total, a[2], name, if name == 0 { 0 } else { name_len }], desc);
+    }
+    let mut got_len = (name_len as u32).to_le_bytes();
+    let n = on(nr::RECVFROM, [a[0], all.as_mut_ptr() as i64, total, a[2], name, if name == 0 { 0 } else { got_len.as_mut_ptr() as i64 }], desc)?;
+    let mut at = 0usize;
+    for (p, len) in &pieces {
+        let take = (*len as usize).min(n as usize - at);
+        unsafe { bytes_mut(*p, take as i64)? }.copy_from_slice(&all[at..at + take]);
+        at += take;
+    }
+    // The address's length as it came back; no control data; no flags.
+    header[8..12].copy_from_slice(&(if name == 0 { [0u8; 4] } else { got_len }));
+    header[40..48].fill(0);
+    header[48..52].fill(0);
+    Ok(n)
 }
 
 fn vectored(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {

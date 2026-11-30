@@ -18,6 +18,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/mman.h>
+#include <sys/select.h>
+#include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/stat.h>
 #include <sys/time.h>
 #include <time.h>
@@ -298,6 +301,50 @@ static void threads(int n)
 	step("a read-write lock: two readers, then no writer until they leave", pthread_rwlock_rdlock(&rw) == 0 && pthread_rwlock_rdlock(&rw) == 0 && pthread_rwlock_trywrlock(&rw) == EBUSY && pthread_rwlock_unlock(&rw) == 0 && pthread_rwlock_unlock(&rw) == 0 && pthread_rwlock_wrlock(&rw) == 0, "");
 }
 
+/* --- select, sendmsg and recvmsg, a temporary file -------------------------------------- */
+
+static void waits(void)
+{
+	int p[2], sv[2];
+	char buf[32] = "";
+	pipe(p);
+	fd_set r, w;
+	FD_ZERO(&r);
+	FD_SET(p[0], &r);
+	int none = select(p[0] + 1, &r, NULL, NULL, &(struct timeval){ 0, 20000 });
+	write(p[1], "x", 1);
+	FD_ZERO(&r);
+	FD_ZERO(&w);
+	FD_SET(p[0], &r);
+	FD_SET(p[1], &w);
+	int both = select(p[1] + 1, &r, &w, NULL, NULL);
+	int marked = FD_ISSET(p[0], &r) && FD_ISSET(p[1], &w);
+	close(p[1]);
+	read(p[0], buf, 1);
+	FD_ZERO(&r);
+	FD_SET(p[0], &r);
+	int ended = pselect(p[0] + 1, &r, NULL, NULL, &(struct timespec){ 1, 0 }, NULL);
+	FD_ZERO(&r);
+	FD_SET(999, &r);
+	int bad = select(1000, &r, NULL, NULL, &(struct timeval){ 0, 0 });
+	step("select: nothing within its time, then a readable and a writable end, the writer's close, a closed descriptor", none == 0 && both == 2 && marked && ended == 1 && bad == -1 && errno == EBADF, "%d %d %d %d", none, both, ended, bad);
+	close(p[0]);
+
+	socketpair(AF_UNIX, SOCK_STREAM, 0, sv);
+	struct iovec out[2] = { { "hello, ", 7 }, { "world", 5 } }, in[2] = { { buf, 4 }, { buf + 4, 20 } };
+	struct msghdr sent = { .msg_iov = out, .msg_iovlen = 2 }, got = { .msg_iov = in, .msg_iovlen = 2 };
+	ssize_t s = sendmsg(sv[0], &sent, 0), g = recvmsg(sv[1], &got, 0);
+	step("sendmsg and recvmsg: two pieces out, two pieces in", s == 12 && g == 12 && !memcmp(buf, "hello, world", 12) && got.msg_controllen == 0, "%zd %zd", s, g);
+	close(sv[0]);
+	close(sv[1]);
+
+	FILE *t = tmpfile();
+	int kept = t && fputs("kept while open", t) >= 0 && fflush(t) == 0 && fseek(t, 5, SEEK_SET) == 0 && fgets(buf, sizeof buf, t) && !strcmp(buf, "while open");
+	struct stat st;
+	step("tmpfile: a file that is unlinked and still read and written", kept && fstat(fileno(t), &st) == 0 && st.st_size == 15, "%s", buf);
+	if (t) fclose(t);
+}
+
 int main(int argc, char **argv)
 {
 	atexit(at_exit);
@@ -314,6 +361,7 @@ int main(int argc, char **argv)
 	memory();
 	files();
 	times();
+	waits();
 	threads(4);
 	printf(failed ? "c-libc-check: FAILED (%d steps)\n" : "c-libc-check: OK\n", failed);
 	return failed != 0;

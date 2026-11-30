@@ -69,6 +69,10 @@ pub mod nr {
     pub const FSTAT: i64 = 5;
     pub const LSTAT: i64 = 6;
     pub const POLL: i64 = 7;
+    pub const SELECT: i64 = 23;
+    pub const SENDMSG: i64 = 46;
+    pub const RECVMSG: i64 = 47;
+    pub const PSELECT6: i64 = 270;
     pub const LSEEK: i64 = 8;
     pub const MMAP: i64 = 9;
     pub const MPROTECT: i64 = 10;
@@ -336,7 +340,7 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
 
 /// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
 /// `epoll_wait` and the signal waits never do).
-const RESTARTS: [i64; 11] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
+const RESTARTS: [i64; 13] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::SENDMSG, nr::RECVMSG, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
 
 /// One call, without the signal handling at its edge.
 unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
