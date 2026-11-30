@@ -81,6 +81,9 @@ pub(crate) struct Desc {
 pub struct Files {
     fds: Vec<Option<(Arc<Mutex<Desc>>, bool)>>,
     cwd: String,
+    /// Nodes that were unlinked while open here: their names are gone, the nodes go when
+    /// their last descriptor closes (a temporary file is made, unlinked and then used).
+    doomed: Vec<u64>,
 }
 
 /// An absolute, normalised path of `path` seen from `base`.
@@ -141,12 +144,12 @@ impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
         let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None })), false));
-        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/") }
+        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/"), doomed: Vec::new() }
     }
 
     /// No descriptors at all (a spawned program's table before its start block fills it).
     pub(crate) fn empty() -> Files {
-        Files { fds: Vec::new(), cwd: String::from("/") }
+        Files { fds: Vec::new(), cwd: String::from("/"), doomed: Vec::new() }
     }
 
     /// Every open descriptor: (number, what it is open on, close-on-exec).
@@ -274,6 +277,37 @@ impl Files {
         self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None })), flags & O_CLOEXEC != 0, 0)
     }
 
+    /// Is the store node `id` open on some descriptor?
+    fn is_open(&self, id: u64) -> bool {
+        self.fds.iter().flatten().any(|f| f.0.try_lock().is_some_and(|d| matches!(d.kind, Kind::File { id: open, .. } if open == id)))
+    }
+
+    /// `unlink` (and `rmdir`): the name goes at once; a file that is open here goes when
+    /// its last descriptor closes.
+    fn unlink(&mut self, path: &str, dir: bool) -> R {
+        let st = store();
+        if dir {
+            return st.rmdir(path).map(|_| 0).map_err(errno);
+        }
+        let id = match st.resolve(path).map_err(errno)?.entry {
+            Entry::Folder(_) => return Err(EISDIR),
+            Entry::Node(id) => id,
+        };
+        st.alias_del(path).map_err(errno)?;
+        if self.is_open(id) {
+            if !self.doomed.contains(&id) {
+                self.doomed.push(id);
+            }
+            return Ok(0);
+        }
+        match st.delete(id) {
+            Ok(()) => Ok(0),
+            // Another alias still names the node: the name is gone, which is what unlink means.
+            Err(e) if e.not_found() => Ok(0),
+            Err(e) => Err(errno(e)),
+        }
+    }
+
     pub(crate) fn close(&mut self, fd: i64) -> R {
         let slot = self.fds.get_mut(usize::try_from(fd).map_err(|_| EBADF)?).ok_or(EBADF)?;
         let (desc, _) = slot.take().ok_or(EBADF)?;
@@ -288,8 +322,13 @@ impl Files {
         // The last descriptor of an open file closes it in the store (a socket: at netd).
         if let Ok(desc) = Arc::try_unwrap(desc) {
             match desc.into_inner().kind {
-                Kind::File { handle, .. } => {
+                Kind::File { handle, id, .. } => {
                     store().close(handle).map_err(errno)?;
+                    // Unlinked while it was open, and this was its last descriptor.
+                    if self.doomed.contains(&id) && !self.is_open(id) {
+                        self.doomed.retain(|d| *d != id);
+                        let _ = store().delete(id);
+                    }
                 }
                 Kind::Net(sock) => crate::net::close(sock),
                 _ => {}
@@ -480,24 +519,6 @@ fn stat_path(path: &str, at: i64) -> R {
     }
 }
 
-fn unlink(path: &str, dir: bool) -> R {
-    let st = store();
-    if dir {
-        return st.rmdir(path).map(|_| 0).map_err(errno);
-    }
-    let id = match st.resolve(path).map_err(errno)?.entry {
-        Entry::Folder(_) => return Err(EISDIR),
-        Entry::Node(id) => id,
-    };
-    st.alias_del(path).map_err(errno)?;
-    match st.delete(id) {
-        Ok(()) => Ok(0),
-        // Another alias still names the node: the name is gone, which is what unlink means.
-        Err(e) if e.not_found() => Ok(0),
-        Err(e) => Err(errno(e)),
-    }
-}
-
 /// The (base, length) pairs of an `iovec` array.
 pub(crate) fn iovecs(at: i64, count: i64) -> Result<Vec<(i64, i64)>, i64> {
     if !(0..=1024).contains(&count) {
@@ -570,9 +591,9 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 Kind::File { handle, .. } => store().truncate(*handle, u64::try_from(a[1]).map_err(|_| EINVAL)?).map(|_| 0).map_err(errno),
                 _ => Err(EINVAL),
             },
-            nr::UNLINK => unlink(&absolute(&f.cwd, cstr(a[0])?), false),
-            nr::RMDIR => unlink(&absolute(&f.cwd, cstr(a[0])?), true),
-            nr::UNLINKAT => unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),
+            nr::UNLINK => f.unlink(&absolute(&f.cwd, cstr(a[0])?), false),
+            nr::RMDIR => f.unlink(&absolute(&f.cwd, cstr(a[0])?), true),
+            nr::UNLINKAT => f.unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),
             nr::MKDIR => store().mkdir(&absolute(&f.cwd, cstr(a[0])?)).map(|_| 0).map_err(errno),
             nr::MKDIRAT => store().mkdir(&f.path_at(a[0], cstr(a[1])?)?).map(|_| 0).map_err(errno),
             nr::RENAME => store().alias_move(&absolute(&f.cwd, cstr(a[0])?), &absolute(&f.cwd, cstr(a[1])?), true).map(|_| 0).map_err(errno),

@@ -155,6 +155,7 @@ Risks worth naming now:
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
 | Signals | done and tested in the C library, no kernel change (section "Signals"): `run c-signal-check` (24 steps), its stress, and Ctrl-C at the console. Limits there: a handler waits for a running thread's next call |
+| libc-test | 105 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
 | M4, rest | not built: `select`, `sendmsg`/`recvmsg`, AF_UNIX sockets with names, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers; the libuv backend waits for M1 |
 
@@ -355,7 +356,7 @@ before. What is new is a second endpoint at procd, the **link** (`prism_abi::lin
 - Another program than the caller's own needs what `run` needs: authd's yes to
   `run program:<name>` for that principal.
 - Besides services a child receives only what the parent names in the request: the
-  start block (a frame) and the pipes it hands over, and for each pipe only ends the
+  start block (a frame), the parent's own console, and the pipes it hands over, and for each pipe only ends the
   caller holds itself (procd checks its own record of the pipe's holders).
 - `link::WAIT` and `link::KILL` act only on processes whose recorded parent is the
   caller. (procd's older `KILL`, for the `procd` service, still ends any process of the
@@ -562,6 +563,52 @@ objects and their destructors; an exception carried out of a thread by a future,
 Not looked at: `std::filesystem` beyond compiling, `std::random_device`, locales other
 than "C", C++ modules, `libc++experimental.a` (installed, untested).
 
+## libc-test (a subset; 105 of 119 pass)
+
+libc-test (commit 63e36e9 of 2026-11-01, in `out/libc-test`, not in the repository) is
+musl's own test suite. `python tools/build_libc_test.py` builds its functional and
+regression tests with the SDK's compiler and upstream's flags into one program,
+`libc-test` (each test's `main` renamed, its other symbols made local); the runner
+(`libc/libc-test/runner.c`) starts each test as a child process with `posix_spawn`, ends
+one that runs longer than 30 s, and prints a line a test and the count.
+
+```
+python tools/build_libc_test.py && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --run "run libc-test" --expect "libc-test: done" --timeout 900
+```
+
+144 tests in the two folders. **25 left out** (`out/libc-test-build/report.txt` lists each
+with its reason): 13 need `fork`, `exec` or a shell (among them `popen`, `vfork`,
+`wordexp`, upstream's `spawn` test, which runs `/bin/sh`), 5 need shared libraries, 6
+exhaust memory, address space or descriptors on purpose or set resource limits, and one
+makes Linux system calls by number. The math tests (`src/math`) and the header checks
+(`src/api`) were not built.
+
+**119 built, 105 pass** (WHPX, 2 CPUs, one run). The 14 that do not:
+
+| Test | Why |
+|---|---|
+| `functional/pthread_cancel` (ended after 30 s), `regression/pthread_cond_wait-cancel_ignored` | thread cancellation is not there: it needs a signal to reach a thread blocked in a call at once, with the interrupted instruction known (the limit under "Signals") |
+| `functional/pthread_mutex_pi` | priority-inheritance mutexes: ENOSYS (no PI futex) |
+| `functional/pthread_robust` (ended after 30 s), `regression/pthread-robust-detach` | robust mutexes: `set_robust_list` is ENOSYS |
+| `functional/sem_open`, `regression/sem_close-unmap` (both end by SIGSEGV after the failure) | named semaphores need a shared file mapping: ENODEV (not built; item 7 of the list) |
+| `functional/utime` | `utimensat` and `futimens`: ENOSYS (the store keeps one time and a program cannot set it) |
+| `regression/statvfs` | `statfs`: ENOSYS |
+| `functional/socket` | `SO_RCVTIMEO` is not there, and a program without a network of its own cannot listen (it may only connect out) |
+| `functional/strptime` | musl 1.2.5 itself: its `strptime` has no `%s`, `%z` or `%F` (read in its source); the test is newer than the release |
+| `functional/mntent`, `regression/regex-backref-oob`, `regression/regexec-backref` | library code with nothing of the system in it (string parsing, the regular-expression matcher); the suite is of November 2026, the release of 2024. Taken to be musl 1.2.5's own; not checked against a Linux build of 1.2.5 |
+
+Fixed on the way, all found by these tests:
+
+- **A file unlinked while open** was gone at once (so `tmpfile()` did not work: four
+  tests). Now `unlink` removes the name and the node goes when its last descriptor in
+  the program closes (`fs.rs`, `doomed`).
+- **A child's console** was the node's, not its parent's: what a child printed did not
+  reach the console its parent was started on. A parent now hands its own console to the
+  child (`link::SPAWN`, cap[1]).
+- `readv`/`writev` on pipes (found by the spawn work, needed here by every test that
+  prints).
+
 ## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
 
 Every step ended with return code 0 except the Node feature script, which fails the same
@@ -626,9 +673,8 @@ native comes before the Node-specific work. The list, with its state:
    named there: a handler for a thread that is running its own code waits for that
    thread's next call, and waits on C-library locks are interrupted on a best effort;
    both would take a small kernel addition.
-5. **libc-test subset: not started** (cloned in `out/libc-test`, commit 63e36e9; plan:
-   one runner program, each test's `main` renamed; tests needing fork or dlopen left
-   out; the spawn and signal tests can now be tried).
+5. **libc-test subset: done** (section "libc-test"): 119 tests built, 105 pass; the
+   other 14 are listed with their reasons, the 25 left out too.
 6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,
    libc++abi, libc++; `run sdk-cxx-check` and `run sdk-rt-check`.
 7. **netd with 1,000 sockets, and the remaining POSIX pieces: not started** (`select`,

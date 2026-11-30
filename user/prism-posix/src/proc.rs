@@ -294,7 +294,8 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
     }
-    let r = ask(m.bytes(program.as_bytes()).cap(frame));
+    // The child's console is this program's own.
+    let r = ask(m.bytes(program.as_bytes()).cap(frame).cap(slots::ARG0));
     let _ = cap::delete(frame);
     let child = r?.word(0);
     if pid_out != 0 {

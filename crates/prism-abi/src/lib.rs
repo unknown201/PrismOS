@@ -679,7 +679,8 @@ pub mod link {
     /// data[1..=n] = `pipe id | ends << 32` (ends the child gets: `END_READ`, `END_WRITE`;
     /// the caller must hold them), bytes from data[n + 1] = the program's name; cap[0] =
     /// the start block (a frame the child's C library reads: arguments, environment,
-    /// descriptors). Reply: data[0] = the child's process id.
+    /// descriptors), cap[1] = the console for the child (the caller's own; without one the
+    /// child gets the node's). Reply: data[0] = the child's process id.
     pub const SPAWN: u64 = 2;
     /// The caller ends: data[0] = its wait status (`exit code << 8`, or the signal that
     /// ended it). Kept for its parent's `WAIT`.
