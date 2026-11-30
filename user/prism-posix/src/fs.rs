@@ -54,6 +54,117 @@ fn errno(e: prism_store::Error) -> i64 {
     if e.errno == 0 { EIO } else { e.errno as i64 }
 }
 
+/// A store file's size now.
+pub(crate) fn size_of(id: u64) -> Result<u64, i64> {
+    store().stat(id).map(|st| st.size).map_err(errno)
+}
+
+/// Bytes of an open file written at `offset`.
+pub(crate) fn write_at(handle: u64, offset: u64, data: &[u8]) -> Result<(), i64> {
+    store().write(handle, offset, data).map(|_| ()).map_err(errno)
+}
+
+pub(crate) fn sync(handle: u64) -> Result<(), i64> {
+    store().fsync(handle).map_err(errno)
+}
+
+/// `/dev/shm` is a folder of the store like any other, made when it is first written to
+/// (POSIX shared memory and named semaphores keep their files there).
+fn shm_folder(path: &str) {
+    if path.starts_with("/dev/shm/") {
+        let _ = store().mkdir("/dev");
+        let _ = store().mkdir("/dev/shm");
+    }
+}
+
+/// `utimensat`'s time for the file: None to leave it (UTIME_OMIT), else milliseconds.
+/// The store keeps one time for a file, its modification time, so the access time given
+/// is not kept (it reads as the modification time).
+fn time_given(times: i64) -> Result<Option<u64>, i64> {
+    const UTIME_NOW: i64 = 0x3fff_ffff;
+    const UTIME_OMIT: i64 = 0x3fff_fffe;
+    if times == 0 {
+        return Ok(Some(prism_rt::sys::wall_ms()));
+    }
+    // SAFETY: the C library's `struct timespec[2]`; the second is the modification time.
+    let t = unsafe { bytes(times + 16, 16)? };
+    let (sec, nsec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
+    match nsec {
+        UTIME_NOW => Ok(Some(prism_rt::sys::wall_ms())),
+        UTIME_OMIT => Ok(None),
+        _ if sec < 0 || !(0..1_000_000_000).contains(&nsec) => Err(EINVAL),
+        _ => Ok(Some(sec as u64 * 1000 + nsec as u64 / 1_000_000)),
+    }
+}
+
+/// The files this program gave a time and has not written since. The store drops a set
+/// time when it next stamps the file, which is when written bytes settle and may be
+/// after the close; a write of this program's own drops it at once (`written`).
+static TIMES_SET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+
+/// This program wrote to (or cut) the file: a time it was given no longer stands.
+fn written(id: u64) {
+    let mut set = TIMES_SET.lock();
+    if let Some(at) = set.iter().position(|x| *x == id) {
+        set.swap_remove(at);
+        let _ = store().del_attr(id, "posix.mtime");
+    }
+}
+
+/// A file whose name went is deleted, unless another name (a link) still has it.
+fn delete_unnamed(id: u64) -> Result<(), i64> {
+    let st = store();
+    match st.stat(id) {
+        Ok(s) if !s.aliases.is_empty() => Ok(()),
+        Ok(_) => match st.delete(id) {
+            Ok(()) => Ok(()),
+            Err(e) if e.not_found() => Ok(()),
+            Err(e) => Err(errno(e)),
+        },
+        Err(e) if e.not_found() => Ok(()),
+        Err(e) => Err(errno(e)),
+    }
+}
+
+/// Give a store file a modification time: the `posix.mtime` attribute beside the store's
+/// own time at this moment, which stands until the file is written again (as linuxd
+/// keeps it, `prism_abi::store::set_mtime`).
+fn set_mtime(id: u64, ms: u64) -> Result<(), i64> {
+    let mut set = TIMES_SET.lock();
+    if !set.contains(&id) {
+        set.push(id);
+    }
+    let st = store();
+    // What was written is the file's contents before its time is read (the store stamps
+    // a node when its bytes settle): asking for the digest settles it.
+    st.digest(id).map_err(errno)?;
+    let now = st.stat(id).map_err(errno)?.modified;
+    st.set_attr(id, "posix.mtime", alloc::format!("{ms}@{now}").as_bytes()).map_err(errno)
+}
+
+/// `struct statfs` (120 bytes) of the store as the program's principal sees it: the
+/// pool's size and free space, within the principal's quota if it has one.
+fn put_statfs(at: i64) -> R {
+    let st = store();
+    let info = st.info().map_err(errno)?;
+    let total = info[4].saturating_mul(info[5]);
+    let free = info[4].saturating_sub(info[3]).saturating_mul(info[5]).saturating_add(info[15]).min(total);
+    let (total, free) = match st.usage() {
+        Ok([used, quota, ..]) if quota != u64::MAX => (quota.min(total), free.min(quota.saturating_sub(used))),
+        _ => (total, free),
+    };
+    // SAFETY: the C library's `struct statfs`.
+    let out = unsafe { bytes_mut(at, 120)? };
+    out.fill(0);
+    // Type ("pris"), block size, blocks, free, available, files and free files (the
+    // store has no table of files to run out of: as many as there are blocks), the
+    // longest name, the fragment size.
+    for (offset, value) in [(0, 0x7072_6973u64), (8, 4096), (16, total / 4096), (24, free / 4096), (32, free / 4096), (40, total / 4096), (48, free / 4096), (64, 255), (72, 4096)] {
+        out[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+    }
+    Ok(0)
+}
+
 pub(crate) enum Kind {
     /// A socket, an eventfd or an epoll instance (`net.rs`).
     Net(crate::net::Sock),
@@ -76,6 +187,9 @@ pub(crate) struct Desc {
     /// The epoll instance it is registered in (one: the instance a wait outside it gives
     /// it back to).
     pub epoll: Option<alloc::sync::Weak<crate::net::Epoll>>,
+    /// How long a blocking receive and a blocking send wait, in microseconds (0: for
+    /// ever): SO_RCVTIMEO and SO_SNDTIMEO.
+    pub timeouts: [u64; 2],
 }
 
 pub struct Files {
@@ -87,7 +201,7 @@ pub struct Files {
 }
 
 /// An absolute, normalised path of `path` seen from `base`.
-fn absolute(base: &str, path: &str) -> String {
+pub(crate) fn absolute(base: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
     let joined = if path.starts_with('/') { String::from(path) } else { alloc::format!("{base}/{path}") };
     for part in joined.split('/') {
@@ -143,7 +257,7 @@ fn console_write(data: &[u8]) -> R {
 impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
-        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None })), false));
+        let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2] })), false));
         Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/"), doomed: Vec::new() }
     }
 
@@ -248,14 +362,17 @@ impl Files {
                     Ok(r) => match r.entry {
                         Entry::Folder(_) if writing || flags & O_CREAT != 0 => return Err(EISDIR),
                         Entry::Folder(_) => {
-                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None };
+                            let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None, timeouts: [0; 2] };
                             return self.install(Arc::new(Mutex::new(desc)), flags & O_CLOEXEC != 0, 0);
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
                         Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
                         Entry::Node(id) => id,
                     },
-                    Err(e) if e.not_found() && flags & O_CREAT != 0 => st.create(&[], Some(path), false).map_err(errno)?,
+                    Err(e) if e.not_found() && flags & O_CREAT != 0 => {
+                        shm_folder(path);
+                        st.create(&[], Some(path), false).map_err(errno)?
+                    }
                     // What a C library's resolver reads, when the store holds (or shows) no such
                     // files: the DNS server the program's network was told, and localhost.
                     Err(_) if !writing && matches!(path, "/etc/resolv.conf" | "/etc/hosts") => {
@@ -265,7 +382,7 @@ impl Files {
                             let server = crate::net::dns_server().ok_or(ENOENT)?.to_be_bytes();
                             alloc::format!("nameserver {}.{}.{}.{}\n", server[0], server[1], server[2], server[3]).into_bytes()
                         };
-                        return self.install(Arc::new(Mutex::new(Desc { kind: Kind::Text { data, pos: 0 }, flags, epoll: None })), flags & O_CLOEXEC != 0, 0);
+                        return self.install(Arc::new(Mutex::new(Desc { kind: Kind::Text { data, pos: 0 }, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
                     }
                     Err(e) => return Err(errno(e)),
                 };
@@ -274,7 +391,15 @@ impl Files {
                 Kind::File { handle, id, pos: 0 }
             }
         };
-        self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None })), flags & O_CLOEXEC != 0, 0)
+        self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0)
+    }
+
+    /// A store file a parent had open, opened again by its node in a child: the same
+    /// file, flags and position, but an open of its own (the position is not shared).
+    pub(crate) fn open_node(id: u64, flags: i64, pos: u64) -> Result<Arc<Mutex<Desc>>, i64> {
+        let how = if flags & O_ACCMODE != 0 { s::OPEN_WRITE } else { 0 };
+        let (handle, _) = store().open(id, how).map_err(errno)?;
+        Ok(Arc::new(Mutex::new(Desc { kind: Kind::File { handle, id, pos }, flags, epoll: None, timeouts: [0; 2] })))
     }
 
     /// Is the store node `id` open on some descriptor?
@@ -300,12 +425,7 @@ impl Files {
             }
             return Ok(0);
         }
-        match st.delete(id) {
-            Ok(()) => Ok(0),
-            // Another alias still names the node: the name is gone, which is what unlink means.
-            Err(e) if e.not_found() => Ok(0),
-            Err(e) => Err(errno(e)),
-        }
+        delete_unnamed(id).map(|_| 0)
     }
 
     pub(crate) fn close(&mut self, fd: i64) -> R {
@@ -319,7 +439,18 @@ impl Files {
                 ep.remove(fd, &desc);
             }
         }
-        // The last descriptor of an open file closes it in the store (a socket: at netd).
+        // Its file locks: the process's own on the file go with any descriptor of it.
+        let token = Arc::as_ptr(&desc) as u64;
+        let file = desc.try_lock().and_then(|d| if let Kind::File { id, .. } = &d.kind { Some(*id) } else { None });
+        if let Some(id) = file {
+            crate::lock::closed(id, (Arc::strong_count(&desc) == 1).then_some(token));
+        }
+        self.release(desc)
+    }
+
+    /// One holder less of an open file: its last (a descriptor, or a shared mapping of
+    /// it) closes it in the store (a socket: at netd).
+    pub(crate) fn release(&mut self, desc: Arc<Mutex<Desc>>) -> R {
         if let Ok(desc) = Arc::try_unwrap(desc) {
             match desc.into_inner().kind {
                 Kind::File { handle, id, .. } => {
@@ -327,7 +458,7 @@ impl Files {
                     // Unlinked while it was open, and this was its last descriptor.
                     if self.doomed.contains(&id) && !self.is_open(id) {
                         self.doomed.retain(|d| *d != id);
-                        let _ = store().delete(id);
+                        let _ = delete_unnamed(id);
                     }
                 }
                 Kind::Net(sock) => crate::net::close(sock),
@@ -412,6 +543,7 @@ impl Files {
                     None => *pos,
                 };
                 st.write(*handle, off, data).map_err(errno)?;
+                written(*id);
                 if at.is_none() {
                     *pos = off + data.len() as u64;
                 }
@@ -461,10 +593,14 @@ impl Files {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
             Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
-            Kind::File { id, .. } => {
-                let st = store().stat(*id).map_err(errno)?;
-                put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
-            }
+            // By its node (`#id`): the answer carries a time the program set, as a path's does.
+            Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
+                Ok(r) => put_stat(at, *id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
+                Err(_) => {
+                    let st = store().stat(*id).map_err(errno)?;
+                    put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
+                }
+            },
             Kind::Dir { path, .. } => stat_path(path, at),
         }
     }
@@ -588,9 +724,62 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 _ => Err(EINVAL),
             },
             nr::FTRUNCATE => match &f.get(a[0])?.lock().kind {
-                Kind::File { handle, .. } => store().truncate(*handle, u64::try_from(a[1]).map_err(|_| EINVAL)?).map(|_| 0).map_err(errno),
+                Kind::File { handle, id, .. } => {
+                    written(*id);
+                    store().truncate(*handle, u64::try_from(a[1]).map_err(|_| EINVAL)?).map(|_| 0).map_err(errno)
+                }
                 _ => Err(EINVAL),
             },
+            nr::UTIMENSAT => {
+                let set = time_given(a[2])?;
+                // The file: the one `dirfd` is open on (`futimens`), or a path's.
+                let id = if a[1] == 0 {
+                    match &f.get(a[0])?.lock().kind {
+                        Kind::File { id, .. } => Some(*id),
+                        _ => None,
+                    }
+                } else {
+                    let path = f.path_at(a[0], cstr(a[1])?)?;
+                    // (A name below one of the device files: that is no folder.)
+                    if ["/dev/null/", "/dev/urandom/", "/dev/random/", "/dev/tty/", "/dev/console/"].iter().any(|d| path.starts_with(d)) {
+                        return Err(ENOTDIR);
+                    }
+                    match store().resolve(&path).map_err(errno)?.entry {
+                        Entry::Node(id) => Some(id),
+                        // A folder keeps no time a program can set.
+                        Entry::Folder(_) => None,
+                    }
+                };
+                match (id, set) {
+                    (Some(id), Some(ms)) => set_mtime(id, ms).map(|_| 0),
+                    _ => Ok(0),
+                }
+            }
+            nr::STATFS => {
+                let path = absolute(&f.cwd, cstr(a[0])?);
+                if !path.starts_with("/dev/") {
+                    store().resolve(&path).map_err(errno)?;
+                }
+                put_statfs(a[1])
+            }
+            nr::FSTATFS => {
+                f.get(a[0])?;
+                put_statfs(a[1])
+            }
+            // A second name for a file (the store's aliases): never for a folder.
+            nr::LINK => {
+                let (from, to) = (absolute(&f.cwd, cstr(a[0])?), absolute(&f.cwd, cstr(a[1])?));
+                match store().resolve(&from).map_err(errno)?.entry {
+                    Entry::Node(id) => {
+                        if store().resolve(&to).is_ok() {
+                            return Err(EEXIST);
+                        }
+                        shm_folder(&to);
+                        store().alias_set(id, &to, false).map(|_| 0).map_err(errno)
+                    }
+                    Entry::Folder(_) => Err(crate::EPERM),
+                }
+            }
             nr::UNLINK => f.unlink(&absolute(&f.cwd, cstr(a[0])?), false),
             nr::RMDIR => f.unlink(&absolute(&f.cwd, cstr(a[0])?), true),
             nr::UNLINKAT => f.unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),

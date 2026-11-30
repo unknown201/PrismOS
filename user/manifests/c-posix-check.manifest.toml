@@ -1,0 +1,7 @@
+# Test of the later POSIX pieces for C programs (docs/proposals/2026-11-29-native-node.md,
+# "The remaining POSIX pieces"): `run c-posix-check` prints `c-posix-check: all OK`. `spawn`
+# lets it start itself as a child, and makes procd its meeting point with its children for
+# file locks, shared mappings and named sockets.
+[program]
+name = "c-posix-check"
+services = ["store", "spawn"]

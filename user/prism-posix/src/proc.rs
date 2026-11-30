@@ -6,9 +6,10 @@
 //! another installed program, as this program's own principal, with no service this
 //! program does not hold. What it inherits is told to it in a start block, a frame its C
 //! library reads before `main`: its arguments and environment, the working directory, and
-//! its descriptors, which are the console, `/dev/null` and ends of pipes and socket
-//! pairs; then the spawn's file actions, which the child carries out itself. Files in the
-//! store, sockets and the other descriptor kinds are not inherited.
+//! its descriptors, which are the console, `/dev/null`, ends of pipes and socket pairs,
+//! and files in the store (opened again by the child, at the parent's position; the
+//! position is then each one's own); then the spawn's file actions, which the child
+//! carries out itself. Folders, sockets and the other descriptor kinds are not inherited.
 //!
 //! A pipe a child gets an end of moves into a frame both map; procd keeps who holds which
 //! end and passes wake-ups (`slots::LINK_NTF`, waited on by one thread here).
@@ -29,7 +30,7 @@ use crate::{EINVAL, EIO, ENOMEM, ENOSYS, R, bytes, bytes_mut, cstr, with};
 const E2BIG: i64 = 7;
 const ECHILD: i64 = 10;
 const ENFILE: i64 = 23;
-const MAGIC: u32 = 0x4250_5350; // "PSPB"
+const MAGIC: u32 = 0x4350_5350; // "PSPC"
 /// The start block's size: arguments, environment and descriptors must fit.
 const BLOCK_PAGES: u64 = 32;
 
@@ -37,6 +38,8 @@ const FD_CONSOLE: u32 = 1;
 const FD_NULL: u32 = 2;
 /// A pipe's reading end, its writing end, an end of a socket pair: `Obj::from_pipes` + 3.
 const FD_PIPE: u32 = 3;
+/// A file in the store: its node and the position, for the child to open again.
+const FD_FILE: u32 = 6;
 
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
@@ -52,7 +55,7 @@ pub fn linked() -> bool {
 }
 
 /// A request to procd about this process. `Err` for a refusal (label 1) with its errno.
-fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
+pub(crate) fn ask(m: ipc::Message) -> Result<ipc::Reply, i64> {
     if !linked() {
         return Err(ENOSYS);
     }
@@ -100,6 +103,12 @@ extern "C" fn link_thread(_arg: u64) -> ! {
                 signals &= signals - 1;
             }
         }
+        if bits & link::NTF_LOCK != 0 {
+            crate::lock::FREED.notify();
+        }
+        if bits & link::NTF_UNIX != 0 {
+            crate::unix::poke();
+        }
         if bits & link::NTF_PIPE == 0 {
             continue;
         }
@@ -144,6 +153,26 @@ fn make_shared(ends: u64) -> Result<Shared, i64> {
             Err(e)
         }
     }
+}
+
+/// A pipe of this program becomes one other processes can hold ends of; its id at procd.
+pub(crate) fn share_pipe(pipe: &Arc<Pipe>) -> Result<u64, i64> {
+    let id = pipe.share(make_shared)?;
+    let mut shared = SHARED.lock();
+    if !shared.iter().any(|w| core::ptr::eq(w.as_ptr(), Arc::as_ptr(pipe))) {
+        shared.push(Arc::downgrade(pipe));
+    }
+    Ok(id)
+}
+
+/// A shared pipe another process made, whose frame procd handed over: this process
+/// holds `ends` of it.
+pub(crate) fn attach_pipe(id: u64, frame: prism_abi::CapSlot, ends: u64) -> Result<Arc<Pipe>, i64> {
+    let at = mem::map_frame(frame, link::PIPE_PAGES, Rights::RW).map_err(|_| ENOMEM)?;
+    let pipe = Pipe::attached(Shared { id, frame, at }, ends);
+    SHARED.lock().push(Arc::downgrade(&pipe));
+    watch();
+    Ok(pipe)
 }
 
 // --- the start block ---------------------------------------------------------------------------
@@ -236,19 +265,20 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
                     }
                 }
             };
-            let (kind, a, b) = match &d.kind {
-                Kind::Console => (FD_CONSOLE, 0, 0),
-                Kind::Null => (FD_NULL, 0, 0),
+            let (kind, a, b, c, e) = match &d.kind {
+                Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
+                Kind::Null => (FD_NULL, 0, 0, 0, 0),
+                Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
                 Kind::Net(Sock::Local(obj)) => match (obj, obj.pipes().as_slice()) {
-                    (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0),
-                    (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0),
-                    (Obj::Pair { .. }, [(rx, r), (tx, w)]) => (FD_PIPE + 2, hand(rx, *r)?, hand(tx, *w)?),
+                    (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0, 0, 0),
+                    (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0, 0, 0),
+                    (Obj::Pair { .. }, [(rx, r), (tx, w)]) => (FD_PIPE + 2, hand(rx, *r)?, hand(tx, *w)?, 0, 0),
                     _ => continue,
                 },
                 _ => continue,
             };
             let same = seen.iter().position(|s| Arc::ptr_eq(s, &desc)).map_or(u32::MAX, |i| i as u32);
-            for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, 0] {
+            for w in [fd as u32, kind, d.flags as u32, cloexec as u32, same, a, b, c, e, 0] {
                 fds.word(w);
             }
             drop(d);
@@ -354,10 +384,15 @@ fn parse(block: &'static [u8]) -> Parsed {
     let mut files = Files::empty();
     let mut descs: Vec<Arc<Mutex<Desc>>> = Vec::new();
     for _ in 0..nfd {
-        let [fd, kind, flags, cloexec, same, a, b, _] = [(); 8].map(|_| r.word());
+        let [fd, kind, flags, cloexec, same, a, b, c, e, _] = [(); 10].map(|_| r.word());
         let pipe = |i: u32| pipes.get(i as usize).cloned();
         let desc = match descs.get(same as usize) {
             Some(d) => d.clone(),
+            // The parent's open file, opened again here by its node.
+            None if kind == FD_FILE => match Files::open_node(a as u64 | (b as u64) << 32, flags as i64, c as u64 | (e as u64) << 32) {
+                Ok(d) => d,
+                Err(errno) => fail("an inherited file could not be opened", errno),
+            },
             None => {
                 let kind = match kind {
                     FD_CONSOLE => Kind::Console,
@@ -367,7 +402,7 @@ fn parse(block: &'static [u8]) -> Parsed {
                         None => fail("a descriptor of an unknown kind", EINVAL),
                     },
                 };
-                Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None }))
+                Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None, timeouts: [0; 2] }))
             }
         };
         descs.push(desc.clone());

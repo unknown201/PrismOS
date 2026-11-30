@@ -722,11 +722,61 @@ pub mod link {
     /// for signal `n`.
     pub const SIGNALS: u64 = 10;
 
+    /// An advisory lock on a store file (`flock`, `fcntl` F_SETLK), kept for the caller's
+    /// principal: data[0] = the file's node id, data[1] = the lock's owner in the caller
+    /// (0: the process, an `fcntl` lock; anything else: one open file, an `flock` lock;
+    /// the two kinds do not see each other), data[2] = `LOCK_UNLOCK`, `LOCK_SHARED` or
+    /// `LOCK_EXCLUSIVE`, with `LOCK_TEST` to ask only, data[3] = first byte, data[4] =
+    /// the byte after the last (u64::MAX: to the end). Reply label 0: done (a test: data[0]
+    /// = 0, nothing is in the way). Label 2: a lock of another owner is in the way,
+    /// data[0] = its kind, data[1] = first byte, data[2] = end, data[3] = its process; the
+    /// caller is signalled `NTF_LOCK` when a lock of this principal goes.
+    pub const LOCK: u64 = 11;
+    /// Every lock of owner data[1] of the caller on file data[0] goes (a close).
+    pub const LOCK_DROP: u64 = 12;
+    /// A shared mapping of a store file (`mmap` with MAP_SHARED): data[0] = the file's
+    /// node id, data[1] = the first page of the file mapped, data[2] = pages, cap[0] = a
+    /// frame of that many pages holding the file's bytes. The first process to ask gives
+    /// the mapping its frame; a later one of the same principal, asking for the same
+    /// pages of the same file, is given that frame and maps it instead of its own. Reply:
+    /// data[0] = the mapping's id, data[1] = 1 with cap[0] = the frame to use instead.
+    pub const MAP_SHARE: u64 = 13;
+    /// The caller unmapped the mapping data[0]. The record goes with its last holder.
+    pub const MAP_UNSHARE: u64 = 14;
+    /// A name for a stream socket (`bind` of an AF_UNIX socket), among the caller's
+    /// principal: bytes from data[0] = the path. Reply: data[0] = the listener's id.
+    /// Label 1 with EADDRINUSE while a process holds the name.
+    pub const UNIX_BIND: u64 = 15;
+    /// The listener data[0] takes connections from now on (`listen`).
+    pub const UNIX_LISTEN: u64 = 16;
+    /// Connect to a name: data[0] = the shared pipe the caller reads from, data[1] = the
+    /// one it writes to (both the caller's, `PIPE_SHARE`), bytes from data[2] = the path.
+    /// The listening process becomes a holder of the other end of each and finds the
+    /// connection with `UNIX_ACCEPT`. Label 1 with ECONNREFUSED: nobody listens there.
+    pub const UNIX_CONNECT: u64 = 17;
+    /// The next connection of listener data[0]: reply data[0] = the pipe the caller
+    /// reads from (the connecting side's writing pipe), data[1] = the one it writes to,
+    /// cap[0] and cap[1] = their frames. Label 2: none waits.
+    pub const UNIX_ACCEPT: u64 = 18;
+    /// The listener data[0] is closed: its name is free, connections nobody accepted end.
+    pub const UNIX_CLOSE: u64 = 19;
+
+    pub const LOCK_UNLOCK: u64 = 0;
+    pub const LOCK_SHARED: u64 = 1;
+    pub const LOCK_EXCLUSIVE: u64 = 2;
+    pub const LOCK_TEST: u64 = 0x100;
+    /// The most connections that wait at one listener.
+    pub const UNIX_BACKLOG: usize = 64;
+    /// The largest shared file mapping, in pages (64 MiB).
+    pub const MAP_PAGES: u64 = 16384;
+
     /// What `slots::LINK_NTF` is signalled with: a shared pipe moved, a child ended,
-    /// signals wait (`SIGNALS`).
+    /// signals wait (`SIGNALS`), a file lock went, a connection waits at a listener.
     pub const NTF_PIPE: u64 = 1;
     pub const NTF_CHILD: u64 = 2;
     pub const NTF_SIGNAL: u64 = 4;
+    pub const NTF_LOCK: u64 = 8;
+    pub const NTF_UNIX: u64 = 16;
 
     pub const END_READ: u64 = 1;
     pub const END_WRITE: u64 = 2;

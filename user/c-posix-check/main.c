@@ -1,0 +1,531 @@
+/* c-posix-check: the later POSIX pieces for C programs on PrismOS
+ * (docs/proposals/2026-11-29-native-node.md, "The remaining POSIX pieces"): file times,
+ * statfs, socket timeouts, file locks, files inherited by a child, shared file mappings,
+ * named semaphores, stream sockets with names, thread cancellation. The program is its
+ * own child: `c-posix-check <case> ...` are the children's parts. Each step prints a
+ * line; the last is `c-posix-check: OK`.
+ * Under the manifest c-posix-solo (no `spawn`: procd does not link the program) the steps
+ * that need a second process are left out and the rest runs on the library's own tables. */
+#define _GNU_SOURCE
+#include <errno.h>
+#include <fcntl.h>
+#include <poll.h>
+#include <pthread.h>
+#include <semaphore.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/file.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/statvfs.h>
+#include <sys/time.h>
+#include <sys/un.h>
+#include <sys/vfs.h>
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
+
+#define DIR "/var/c-posix-check"
+#define SOCK DIR "/sock"
+#define SEM "/c-posix-check-sem"
+
+extern char **environ;
+static int failed;
+static const char *self = "c-posix-check";
+
+static void step(const char *what, int ok, const char *format, ...)
+{
+	char detail[200] = "";
+	va_list ap;
+	va_start(ap, format);
+	vsnprintf(detail, sizeof detail, format, ap);
+	va_end(ap);
+	printf("c-posix-check: %s %s%s%s\n", ok ? "ok  " : "FAIL", what, detail[0] ? ": " : "", detail);
+	fflush(stdout);
+	if (!ok) failed++;
+}
+
+static long ms_now(void)
+{
+	struct timespec t;
+	clock_gettime(CLOCK_MONOTONIC, &t);
+	return t.tv_sec * 1000 + t.tv_nsec / 1000000;
+}
+
+/* Start this program as a child with `a b`; `in` and `out` (or -1) become its standard
+ * input and output. */
+static pid_t start(const char *a, const char *b, int in, int out)
+{
+	posix_spawn_file_actions_t fa;
+	posix_spawn_file_actions_init(&fa);
+	if (in >= 0) posix_spawn_file_actions_adddup2(&fa, in, 0);
+	if (out >= 0) posix_spawn_file_actions_adddup2(&fa, out, 1);
+	char *argv[] = { (char *)self, (char *)a, (char *)b, NULL };
+	pid_t pid = -1;
+	int e = posix_spawn(&pid, self, &fa, NULL, argv, environ);
+	posix_spawn_file_actions_destroy(&fa);
+	if (e) {
+		errno = e;
+		return -1;
+	}
+	return pid;
+}
+
+/* A child's exit code, or -1. */
+static int finish(pid_t pid)
+{
+	int status = 0;
+	if (pid < 0 || waitpid(pid, &status, 0) != pid || !WIFEXITED(status)) return -1;
+	return WEXITSTATUS(status);
+}
+
+static struct flock range(short type, off_t start, off_t len)
+{
+	struct flock l = { .l_type = type, .l_whence = SEEK_SET, .l_start = start, .l_len = len };
+	return l;
+}
+
+/* --- the children ------------------------------------------------------------------------ */
+
+static int child(char **argv)
+{
+	const char *what = argv[1], *arg = argv[2] ? argv[2] : "";
+	if (!strcmp(what, "locktry")) {
+		/* What a second process finds of the parent's lock on bytes 0 to 99. */
+		int fd = open(arg, O_RDWR);
+		struct flock in = range(F_WRLCK, 50, 10), out = range(F_WRLCK, 200, 10), ask = range(F_WRLCK, 0, 0);
+		int busy = fcntl(fd, F_SETLK, &in) == -1 && errno == EAGAIN;
+		int free_ok = fcntl(fd, F_SETLK, &out) == 0;
+		int told = fcntl(fd, F_GETLK, &ask) == 0 && ask.l_type == F_WRLCK && ask.l_start == 0 && ask.l_len == 100 && ask.l_pid == getppid();
+		int shared = flock(fd, LOCK_EX | LOCK_NB) == 0;
+		return (busy ? 0 : 1) | (free_ok ? 0 : 2) | (told ? 0 : 4) | (shared ? 0 : 8);
+	}
+	if (!strcmp(what, "lockhold")) {
+		/* Takes the lock, says so, and keeps it until it ends 300 ms later. */
+		int fd = open(arg, O_RDWR);
+		struct flock l = range(F_WRLCK, 0, 10);
+		if (fcntl(fd, F_SETLK, &l)) return 1;
+		if (write(1, "L", 1) != 1) return 2;
+		usleep(300000);
+		return 0;
+	}
+	if (!strcmp(what, "cat")) {
+		/* Standard input (a file its parent had open) to standard output; then a line
+		 * appended through descriptor 9, the same file open for appending. */
+		char buf[64];
+		ssize_t n = read(0, buf, sizeof buf);
+		if (n < 0 || write(1, buf, n) != n) return 1;
+		return write(9, "xyz", 3) == 3 ? 0 : 2;
+	}
+	if (!strcmp(what, "mapinc")) {
+		/* Counts in memory the parent has mapped too. */
+		int fd = open(arg, O_RDWR);
+		volatile unsigned *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		if (p == MAP_FAILED) return 1;
+		if (p[0] != 7) return 2;
+		for (int i = 0; i < 1000; i++) __sync_fetch_and_add(&p[1], 1);
+		return 0;
+	}
+	if (!strcmp(what, "sempost")) {
+		sem_t *s = sem_open(arg, 0);
+		if (s == SEM_FAILED) return 1;
+		usleep(50000);
+		return sem_post(s) ? 2 : 0;
+	}
+	if (!strcmp(what, "unixc")) {
+		struct sockaddr_un sa = { .sun_family = AF_UNIX };
+		strcpy(sa.sun_path, arg);
+		int s = socket(AF_UNIX, SOCK_STREAM, 0);
+		char buf[8] = "";
+		if (connect(s, (struct sockaddr *)&sa, sizeof sa)) return 1;
+		if (write(s, "ping", 4) != 4) return 2;
+		if (read(s, buf, sizeof buf) != 4 || memcmp(buf, "pong", 4)) return 3;
+		/* The server closes: the end of the data. */
+		return read(s, buf, sizeof buf) == 0 ? 0 : 4;
+	}
+	return 99;
+}
+
+/* --- the steps --------------------------------------------------------------------------- */
+
+static void times_and_statfs(void)
+{
+	const char *path = DIR "/times";
+	struct stat st;
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	int ok = fd >= 0 && write(fd, "abc", 3) == 3;
+	struct timespec set[2] = { { .tv_nsec = UTIME_OMIT }, { .tv_sec = 1000000000, .tv_nsec = 500000000 } };
+	ok = ok && futimens(fd, set) == 0 && fstat(fd, &st) == 0 && st.st_mtim.tv_sec == 1000000000 && st.st_mtim.tv_nsec == 500000000;
+	step("futimens sets a file's time, fstat reads it", ok, "%lld.%03ld (errno %d)", (long long)st.st_mtim.tv_sec, st.st_mtim.tv_nsec / 1000000, errno);
+	memset(&st, 0, sizeof st);
+	ok = stat(path, &st) == 0 && st.st_mtim.tv_sec == 1000000000;
+	set[1].tv_sec = 1234567890;
+	set[1].tv_nsec = 0;
+	ok = ok && utimensat(AT_FDCWD, path, set, 0) == 0 && stat(path, &st) == 0 && st.st_mtim.tv_sec == 1234567890;
+	struct timeval tv[2] = { { 5, 0 }, { 86400, 0 } };
+	ok = ok && utimes(path, tv) == 0 && stat(path, &st) == 0 && st.st_mtim.tv_sec == 86400;
+	step("utimensat and utimes by path, stat reads it", ok, "%lld (errno %d)", (long long)st.st_mtim.tv_sec, errno);
+	time_t before = time(NULL);
+	ok = utimensat(AT_FDCWD, path, NULL, 0) == 0 && stat(path, &st) == 0 && st.st_mtim.tv_sec >= before - 1 && st.st_mtim.tv_sec <= before + 5;
+	step("a time of now", ok, "%lld beside %lld", (long long)st.st_mtim.tv_sec, (long long)before);
+	set[1].tv_sec = 1000000000;
+	ok = futimens(fd, set) == 0 && write(fd, "more", 4) == 4 && fsync(fd) == 0 && fstat(fd, &st) == 0 && st.st_mtim.tv_sec >= before - 1;
+	step("a time set does not outlive a later write", ok, "%lld", (long long)st.st_mtim.tv_sec);
+	ok = utimensat(AT_FDCWD, DIR "/missing", NULL, 0) == -1 && errno == ENOENT;
+	step("a missing file: ENOENT", ok, "errno %d", errno);
+	close(fd);
+
+	struct statfs fs;
+	struct statvfs vfs;
+	ok = statfs(DIR, &fs) == 0 && fs.f_bsize == 4096 && fs.f_blocks > 0 && fs.f_bfree <= fs.f_blocks && fs.f_bavail <= fs.f_bfree && fs.f_namelen == 255;
+	ok = ok && statvfs(path, &vfs) == 0 && vfs.f_blocks == fs.f_blocks && vfs.f_namemax == 255;
+	fd = open(path, O_RDONLY);
+	ok = ok && fstatfs(fd, &fs) == 0 && fs.f_blocks == vfs.f_blocks;
+	close(fd);
+	step("statfs, statvfs, fstatfs", ok, "%llu MiB, %llu MiB free", (unsigned long long)fs.f_blocks * 4096 >> 20, (unsigned long long)fs.f_bfree * 4096 >> 20);
+	ok = statfs(DIR "/missing", &fs) == -1 && errno == ENOENT;
+	step("statfs of a missing path: ENOENT", ok, "errno %d", errno);
+}
+
+static void timeouts(void)
+{
+	int sv[2];
+	char c;
+	struct timeval tv = { 0, 150000 }, got = { 9, 9 };
+	socklen_t len = sizeof got;
+	int ok = socketpair(AF_UNIX, SOCK_STREAM, 0, sv) == 0 && setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv) == 0;
+	ok = ok && getsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &got, &len) == 0 && got.tv_sec == 0 && got.tv_usec == 150000;
+	long t0 = ms_now();
+	ssize_t n = ok ? read(sv[0], &c, 1) : 0;
+	long took = ms_now() - t0;
+	step("SO_RCVTIMEO ends a blocked read with EAGAIN", ok && n == -1 && errno == EAGAIN && took >= 140 && took < 1000, "after %ld ms (errno %d)", took, errno);
+	ok = write(sv[1], "x", 1) == 1 && read(sv[0], &c, 1) == 1 && c == 'x';
+	step("and not one that has data", ok, "");
+	/* A full pipe and a send timeout. */
+	tv.tv_usec = 100000;
+	ok = setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0;
+	static char block[4096];
+	t0 = ms_now();
+	long sent = 0;
+	while (ok && (n = write(sv[1], block, sizeof block)) > 0) sent += n;
+	took = ms_now() - t0;
+	step("SO_SNDTIMEO ends a blocked write with EAGAIN", ok && n == -1 && errno == EAGAIN && took >= 90 && took < 2000, "after %ld bytes and %ld ms (errno %d)", sent, took, errno);
+	close(sv[0]);
+	close(sv[1]);
+}
+
+static void locks(int linked)
+{
+	const char *path = DIR "/locked";
+	int a = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), b = open(path, O_RDWR);
+	int ok = a >= 0 && b >= 0 && ftruncate(a, 1000) == 0;
+	ok = ok && flock(a, LOCK_EX) == 0;
+	int busy = flock(b, LOCK_EX | LOCK_NB) == -1 && errno == EWOULDBLOCK && flock(b, LOCK_SH | LOCK_NB) == -1;
+	int d = dup(a);
+	ok = ok && busy && flock(d, LOCK_SH) == 0 && flock(b, LOCK_SH | LOCK_NB) == 0 && flock(a, LOCK_EX | LOCK_NB) == -1;
+	step("flock: two opens of a file exclude each other, a dup shares its lock", ok, "errno %d", errno);
+	close(d);
+	ok = flock(b, LOCK_UN) == 0 && flock(a, LOCK_UN) == 0 && flock(b, LOCK_EX | LOCK_NB) == 0;
+	close(b);
+	b = open(path, O_RDWR);
+	ok = ok && flock(a, LOCK_EX | LOCK_NB) == 0 && flock(a, LOCK_UN) == 0;
+	step("flock: unlocked, and dropped when the open file closes", ok, "errno %d", errno);
+
+	/* The process's own locks never stand in its way; ranges split and join. */
+	struct flock l = range(F_WRLCK, 0, 100), mid = range(F_UNLCK, 40, 20), ask = range(F_WRLCK, 0, 0);
+	ok = fcntl(a, F_SETLK, &l) == 0 && fcntl(b, F_SETLK, &l) == 0 && fcntl(a, F_GETLK, &ask) == 0 && ask.l_type == F_UNLCK;
+	step("fcntl locks: a process's own do not conflict", ok, "errno %d", errno);
+	struct flock rd = range(F_RDLCK, 0, 10);
+	int ro = open(path, O_RDONLY);
+	ok = fcntl(ro, F_SETLK, &l) == -1 && errno == EBADF && fcntl(ro, F_SETLK, &rd) == 0;
+	close(ro); /* drops every lock of the process on the file */
+	step("a write lock needs a descriptor open for writing", ok, "errno %d", errno);
+	ok = fcntl(a, F_SETLK, &l) == 0;
+	if (linked) {
+		int r = finish(start("locktry", path, -1, -1));
+		step("another process: refused inside the range, free outside, F_GETLK names the holder, flock is apart", ok && r == 0, "child said %d", r);
+		ok = fcntl(a, F_SETLK, &mid) == 0;
+		l = range(F_UNLCK, 0, 0);
+		ok = ok && fcntl(a, F_SETLK, &l) == 0;
+		int p[2];
+		char c = 0;
+		ok = ok && pipe(p) == 0;
+		pid_t pid = start("lockhold", path, -1, p[1]);
+		close(p[1]);
+		ok = ok && read(p[0], &c, 1) == 1 && c == 'L';
+		l = range(F_WRLCK, 5, 1);
+		int refused = fcntl(a, F_SETLK, &l) == -1 && errno == EAGAIN;
+		long t0 = ms_now();
+		int got = fcntl(a, F_SETLKW, &l) == 0;
+		long took = ms_now() - t0;
+		step("F_SETLKW waits for the holder to end", ok && refused && got && took >= 100 && took < 3000 && finish(pid) == 0, "refused %d, then granted after %ld ms", refused, took);
+		close(p[0]);
+	} else {
+		step("unlock a part", fcntl(a, F_SETLK, &mid) == 0, "errno %d", errno);
+	}
+	close(a);
+	close(b);
+}
+
+static void inherit(void)
+{
+	const char *path = DIR "/inherit";
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644), p[2];
+	int ok = fd >= 0 && write(fd, "abcdef", 6) == 6 && lseek(fd, 2, SEEK_SET) == 2 && pipe(p) == 0;
+	int app = open(path, O_WRONLY | O_APPEND);
+	ok = ok && app >= 0 && dup2(app, 9) == 9;
+	char buf[32] = "";
+	int r = finish(start("cat", "", fd, p[1]));
+	close(p[1]);
+	ssize_t n = read(p[0], buf, sizeof buf - 1);
+	ok = ok && r == 0 && n == 4 && !memcmp(buf, "cdef", 4);
+	step("a child reads a file its parent had open, from the parent's position", ok, "child %d, read \"%s\"", r, buf);
+	ok = pread(fd, buf, sizeof buf, 0) == 9 && !memcmp(buf, "abcdefxyz", 9);
+	step("and appends through another inherited descriptor", ok, "\"%.9s\"", buf);
+	close(p[0]);
+	close(fd);
+	close(app);
+	close(9);
+}
+
+static void mappings(int linked)
+{
+	const char *path = DIR "/mapped";
+	static char page[8192];
+	int fd = open(path, O_RDWR | O_CREAT | O_TRUNC, 0644);
+	memset(page, 'a', sizeof page);
+	int ok = fd >= 0 && write(fd, page, sizeof page) == sizeof page;
+	char *m = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+	ok = ok && m != MAP_FAILED && m[0] == 'a' && m[8191] == 'a';
+	if (!ok) {
+		step("a shared mapping of a file", 0, "errno %d", errno);
+		return;
+	}
+	memcpy(m + 4090, "0123456789", 10);
+	ok = msync(m, 8192, MS_SYNC) == 0 && pread(fd, page, 10, 4090) == 10 && !memcmp(page, "0123456789", 10) && pread(fd, page, 1, 0) == 1 && page[0] == 'a';
+	step("MAP_SHARED: msync writes what the program changed to the file", ok, "errno %d", errno);
+	m[100] = 'Z';
+	ok = munmap(m, 8192) == 0 && pread(fd, page, 1, 100) == 1 && page[0] == 'Z';
+	step("and so does munmap", ok, "'%c'", page[0]);
+	int ro = open(path, O_RDONLY);
+	char *r = mmap(NULL, 4096, PROT_READ, MAP_SHARED, ro, 4096);
+	ok = r != MAP_FAILED && !memcmp(r, "6789", 4) && mprotect(r, 4096, PROT_READ | PROT_WRITE) == -1 && errno == EACCES;
+	ok = ok && mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES;
+	ok = ok && mmap(NULL, 4096, PROT_READ | PROT_EXEC, MAP_SHARED, ro, 0) == MAP_FAILED && errno == EACCES;
+	close(ro); /* the mapping keeps the file */
+	ok = ok && r[0] == '6' && munmap(r, 4096) == 0;
+	step("a read-only file: mapped from an offset, never writable, never executable", ok, "errno %d", errno);
+	if (linked) {
+		volatile unsigned *p = mmap(NULL, 8192, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+		ok = p != MAP_FAILED;
+		if (ok) {
+			p[0] = 7;
+			p[1] = 0;
+			int c1 = start("mapinc", path, -1, -1), c2 = start("mapinc", path, -1, -1);
+			int r1 = finish(c1), r2 = finish(c2);
+			unsigned counted = p[1], on_disk = 0;
+			ok = r1 == 0 && r2 == 0 && counted == 2000 && munmap((void *)p, 8192) == 0 && pread(fd, &on_disk, 4, 4) == 4 && on_disk == 2000;
+			step("two children and the parent share the mapping's memory", ok, "children %d %d, counted %u, in the file %u", r1, r2, counted, on_disk);
+		} else {
+			step("two children and the parent share the mapping's memory", 0, "errno %d", errno);
+		}
+	}
+	close(fd);
+}
+
+static void semaphores(int linked)
+{
+	sem_unlink(SEM);
+	sem_t *s = sem_open(SEM, O_CREAT | O_EXCL, 0600, 1), *again = sem_open(SEM, 0);
+	int value = -1;
+	int ok = s != SEM_FAILED && again == s && sem_getvalue(s, &value) == 0 && value == 1 && sem_trywait(s) == 0 && sem_trywait(s) == -1 && errno == EAGAIN;
+	ok = ok && sem_open(SEM, O_CREAT | O_EXCL, 0600, 1) == SEM_FAILED && errno == EEXIST;
+	step("sem_open: a named semaphore, found again by its name", ok, "value %d (errno %d)", value, errno);
+	if (ok && linked) {
+		pid_t pid = start("sempost", SEM, -1, -1);
+		struct timespec until;
+		clock_gettime(CLOCK_REALTIME, &until);
+		until.tv_sec += 5;
+		long t0 = ms_now();
+		int got = sem_timedwait(s, &until) == 0;
+		step("a child's sem_post ends the parent's sem_wait", got && finish(pid) == 0, "after %ld ms (errno %d)", ms_now() - t0, errno);
+	}
+	if (s != SEM_FAILED) {
+		ok = sem_close(s) == 0 && sem_close(again) == 0 && sem_unlink(SEM) == 0 && sem_open(SEM, 0) == SEM_FAILED && errno == ENOENT;
+		step("sem_close and sem_unlink", ok, "errno %d", errno);
+	}
+}
+
+static void named_sockets(int linked)
+{
+	struct sockaddr_un sa = { .sun_family = AF_UNIX };
+	strcpy(sa.sun_path, SOCK);
+	int l = socket(AF_UNIX, SOCK_STREAM, 0), other = socket(AF_UNIX, SOCK_STREAM, 0), c = socket(AF_UNIX, SOCK_STREAM, 0);
+	char buf[16] = "";
+	int ok = l >= 0 && connect(c, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == ECONNREFUSED;
+	ok = ok && bind(l, (struct sockaddr *)&sa, sizeof sa) == 0 && bind(other, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == EADDRINUSE;
+	ok = ok && connect(c, (struct sockaddr *)&sa, sizeof sa) == -1 && errno == ECONNREFUSED && listen(l, 8) == 0;
+	step("AF_UNIX: bind and listen; a name in use and a name nobody listens at are refused", ok, "errno %d", errno);
+	struct pollfd pfd = { .fd = l, .events = POLLIN };
+	ok = poll(&pfd, 1, 0) == 0 && connect(c, (struct sockaddr *)&sa, sizeof sa) == 0 && poll(&pfd, 1, 1000) == 1 && (pfd.revents & POLLIN);
+	int s = ok ? accept(l, NULL, NULL) : -1;
+	ok = ok && s >= 0 && write(c, "hello", 5) == 5 && read(s, buf, sizeof buf) == 5 && write(s, "back", 4) == 4 && read(c, buf, sizeof buf) == 4 && !memcmp(buf, "back", 4);
+	close(c);
+	ok = ok && read(s, buf, sizeof buf) == 0;
+	close(s);
+	step("a connection inside the program: poll, accept, both ways, end of data", ok, "errno %d", errno);
+	if (linked) {
+		pid_t pid = start("unixc", SOCK, -1, -1);
+		ok = poll(&pfd, 1, 5000) == 1;
+		s = ok ? accept(l, NULL, NULL) : -1;
+		ok = ok && s >= 0 && read(s, buf, sizeof buf) == 4 && !memcmp(buf, "ping", 4) && write(s, "pong", 4) == 4;
+		close(s);
+		int r = finish(pid);
+		step("a connection from a child process", ok && r == 0, "child said %d (errno %d)", r, errno);
+	}
+	fcntl(l, F_SETFL, O_NONBLOCK);
+	ok = accept(l, NULL, NULL) == -1 && errno == EAGAIN;
+	close(l);
+	/* The name is free once its listener is closed. */
+	ok = ok && bind(other, (struct sockaddr *)&sa, sizeof sa) == 0;
+	close(other);
+	step("nothing waiting: EAGAIN; a closed listener's name is free", ok, "errno %d", errno);
+}
+
+/* --- cancellation ------------------------------------------------------------------------ */
+
+static int cleaned;
+static sem_t ready;
+static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t cond = PTHREAD_COND_INITIALIZER;
+
+static void cleanup(void *arg)
+{
+	cleaned += (int)(long)arg;
+}
+
+static void *in_read(void *arg)
+{
+	char c;
+	pthread_cleanup_push(cleanup, (void *)1L);
+	sem_post(&ready);
+	(void)!read(*(int *)arg, &c, 1);
+	pthread_cleanup_pop(0);
+	return NULL;
+}
+
+static void *in_sleep(void *arg)
+{
+	(void)arg;
+	pthread_cleanup_push(cleanup, (void *)10L);
+	sem_post(&ready);
+	sleep(30);
+	pthread_cleanup_pop(0);
+	return NULL;
+}
+
+static void unlock(void *arg)
+{
+	cleaned += 100;
+	pthread_mutex_unlock(arg);
+}
+
+static void *in_cond(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&mutex);
+	pthread_cleanup_push(unlock, &mutex);
+	sem_post(&ready);
+	for (;;) pthread_cond_wait(&cond, &mutex);
+	pthread_cleanup_pop(0);
+	return NULL;
+}
+
+static volatile unsigned long spins;
+
+static void *busy(void *arg)
+{
+	(void)arg;
+	pthread_setcanceltype(PTHREAD_CANCEL_ASYNCHRONOUS, NULL);
+	sem_post(&ready);
+	for (;;) spins++;
+	return NULL;
+}
+
+static void *deaf(void *arg)
+{
+	(void)arg;
+	pthread_setcancelstate(PTHREAD_CANCEL_DISABLE, NULL);
+	sem_post(&ready);
+	/* (The request's signal ends a sleep early, as any handled signal does.) */
+	for (long t0 = ms_now(); ms_now() - t0 < 200;) usleep(20000);
+	cleaned += 1000;
+	pthread_setcancelstate(PTHREAD_CANCEL_ENABLE, NULL);
+	pthread_testcancel();
+	cleaned += 5000;
+	return NULL;
+}
+
+static int cancel_one(void *(*f)(void *), void *arg, long *took)
+{
+	pthread_t t;
+	void *result = NULL;
+	if (pthread_create(&t, NULL, f, arg)) return 0;
+	sem_wait(&ready);
+	usleep(20000);
+	long t0 = ms_now();
+	int ok = pthread_cancel(t) == 0 && pthread_join(t, &result) == 0 && result == PTHREAD_CANCELED;
+	*took = ms_now() - t0;
+	return ok;
+}
+
+static void cancellation(void)
+{
+	int p[2];
+	long took = 0;
+	sem_init(&ready, 0, 0);
+	int ok = pipe(p) == 0 && cancel_one(in_read, &p[0], &took) && cleaned == 1 && took < 1000;
+	step("pthread_cancel ends a thread blocked in read; its cleanup runs", ok, "%ld ms, cleanup %d", took, cleaned);
+	ok = cancel_one(in_sleep, NULL, &took) && cleaned == 11 && took < 1000;
+	step("and one in sleep", ok, "%ld ms, cleanup %d", took, cleaned);
+	ok = cancel_one(in_cond, NULL, &took) && cleaned == 111 && pthread_mutex_trylock(&mutex) == 0;
+	pthread_mutex_unlock(&mutex);
+	step("and one in pthread_cond_wait, holding the mutex in its cleanup", ok, "%ld ms, cleanup %d", took, cleaned);
+	ok = cancel_one(busy, NULL, &took) && took < 1000;
+	step("asynchronous cancellation ends a thread that makes no calls", ok, "%ld ms, after %lu rounds", took, spins);
+	ok = cancel_one(deaf, NULL, &took) && cleaned == 1111 && took >= 100;
+	step("a thread with cancellation disabled is cancelled when it enables it", ok, "%ld ms, cleanup %d", took, cleaned);
+	/* The pipe still works: nothing was left locked by the cancelled read. */
+	char c = 0;
+	ok = write(p[1], "k", 1) == 1 && read(p[0], &c, 1) == 1 && c == 'k';
+	step("the pipe a thread was cancelled on still works", ok, "");
+	close(p[0]);
+	close(p[1]);
+}
+
+int main(int argc, char **argv)
+{
+	if (argc > 1 && strcmp(argv[1], "solo")) return child(argv);
+	int linked = argc == 1;
+	mkdir("/var", 0755);
+	mkdir(DIR, 0755);
+	times_and_statfs();
+	timeouts();
+	locks(linked);
+	if (linked) inherit();
+	mappings(linked);
+	semaphores(linked);
+	named_sockets(linked);
+	cancellation();
+	if (failed) {
+		printf("c-posix-check: %d step(s) FAILED\n", failed);
+		return 1;
+	}
+	printf("c-posix-check: %s OK\n", linked ? "all" : "solo");
+	return 0;
+}

@@ -72,9 +72,14 @@ def main():
             return name, None, f'left out: {SKIP[name]}'
         symbol = 'libc_test_' + re.sub(r'\W', '_', name)
         obj = BUILD / 'obj' / (symbol + '.o')
-        r = run(CC, *CFLAGS, f'-Dmain={symbol}', '-c', f, '-o', obj)
+        # Compiled as `main` (a main that ends without a return gives 0: only `main` may),
+        # renamed in the object.
+        r = run(CC, *CFLAGS, '-c', f, '-o', obj)
         if r.returncode:
             return name, None, 'does not compile: ' + (re.findall(r'error: (.*)', r.stderr) or ['?'])[0]
+        r = run(OBJCOPY, f'--redefine-sym=main={symbol}', obj)
+        if r.returncode:
+            return name, None, 'objcopy: ' + r.stderr.strip()[:200]
         part = f.with_name(f.stem + '_dso.c')
         if part.is_file():
             both = [obj.with_suffix('.main.o'), obj.with_suffix('.part.o')]

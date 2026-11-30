@@ -93,8 +93,11 @@ pub enum Sock {
     Listener { handle: u64, port: u16, addr: u32 },
     Stream { handle: u64 },
     Udp(Udp),
-    /// An eventfd, a timerfd, an end of a pipe or of a socket pair.
+    /// An eventfd, a timerfd, an end of a pipe or of a socket pair, a listening socket
+    /// with a name.
     Local(Obj),
+    /// `socket(AF_UNIX, SOCK_STREAM)` made it; `bind` may have given it a name.
+    Unix(Option<Arc<crate::unix::Listener>>),
     Epoll(Arc<Epoll>),
 }
 
@@ -304,9 +307,65 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
     if interrupted { Err(crate::signal::EINTR) } else { Ok(count) }
 }
 
-/// Sleep until `desc` shows one of `want` (epoll bits), an error or a hang-up.
+/// Sleep until `desc` shows one of `want` (epoll bits), an error or a hang-up; no longer
+/// than the descriptor's receive or send timeout (SO_RCVTIMEO, SO_SNDTIMEO): then EAGAIN.
 fn wait_for(desc: &Arc<Mutex<Desc>>, source: Source, want: u32) -> Result<(), i64> {
-    wait_ready(&mut [(desc.clone(), source, want, 0)], None).map(|_| ())
+    let limit = desc.lock().timeouts[(want & EPOLLOUT != 0) as usize];
+    match wait_ready(&mut [(desc.clone(), source, want, 0)], (limit != 0).then_some(limit))? {
+        0 => Err(EAGAIN),
+        _ => Ok(()),
+    }
+}
+
+/// A read or write of one of the program's own things, with the descriptor's timeout.
+fn local_io(desc: &Arc<Mutex<Desc>>, o: &Obj, want: u32, mut io: impl FnMut(bool) -> R) -> R {
+    let limit = desc.lock().timeouts[(want & EPOLLOUT != 0) as usize];
+    if nonblocking(desc) || limit == 0 {
+        return io(nonblocking(desc));
+    }
+    let deadline = sys::uptime_us().saturating_add(limit);
+    loop {
+        match io(true) {
+            Err(EAGAIN) => {
+                let left = deadline.saturating_sub(sys::uptime_us());
+                if left == 0 || wait_ready(&mut [(desc.clone(), Source::Local(o.clone()), want, 0)], Some(left))? == 0 {
+                    return Err(EAGAIN);
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
+/// The path in a `sockaddr_un`, absolute.
+fn unix_path(at: i64, len: i64) -> Result<alloc::string::String, i64> {
+    if !(3..=110).contains(&len) {
+        return Err(EINVAL);
+    }
+    // SAFETY: the C library's sockaddr of `len` bytes.
+    let b = unsafe { bytes(at, len)? };
+    if u16::from_le_bytes([b[0], b[1]]) as i64 != AF_UNIX {
+        return Err(EAFNOSUPPORT);
+    }
+    let name = &b[2..];
+    let name = &name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())];
+    // (An abstract name starts with a NUL: not done.)
+    let name = core::str::from_utf8(name).ok().filter(|n| !n.is_empty()).ok_or(EINVAL)?;
+    Ok(with(|st| crate::fs::absolute(st.files.cwd(), name)))
+}
+
+/// An address for a socket that has none to tell (a stream socket of AF_UNIX).
+fn put_unix_unnamed(at: i64, len_at: i64) -> Result<(), i64> {
+    if at == 0 || len_at == 0 {
+        return Ok(());
+    }
+    // SAFETY: the C library's socklen_t and the buffer it describes.
+    let room = u32::from_le_bytes(unsafe { bytes(len_at, 4)? }.try_into().unwrap()) as usize;
+    // SAFETY: as above.
+    unsafe { bytes_mut(at, room.min(2) as i64)? }.copy_from_slice(&(AF_UNIX as u16).to_le_bytes()[..room.min(2)]);
+    // SAFETY: as above.
+    unsafe { bytes_mut(len_at, 4)? }.copy_from_slice(&2u32.to_le_bytes());
+    Ok(())
 }
 
 /// `poll(fds, count, timeout)` on `struct pollfd` (descriptor, events, returned events).
@@ -354,7 +413,7 @@ fn nonblocking(desc: &Arc<Mutex<Desc>>) -> bool {
 /// A new descriptor for `sock`: `access` is its O_ access mode, `flags` may hold
 /// O_NONBLOCK and O_CLOEXEC (the SOCK_ and EFD_ flags have the same values).
 fn install(sock: Sock, access: i64, flags: i64) -> R {
-    let desc = Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: access | (flags & O_NONBLOCK), epoll: None }));
+    let desc = Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: access | (flags & O_NONBLOCK), epoll: None, timeouts: [0; 2] }));
     with(|st| st.files.install(desc, flags & O_CLOEXEC != 0, 0))
 }
 
@@ -570,7 +629,8 @@ pub fn close(sock: Sock) {
                 let _ = prism_rt::cap::delete(ep.ntf);
             }
         }
-        Sock::Fresh { .. } | Sock::Udp(_) => {}
+        // (A name that was bound goes with the listener: `unix.rs`.)
+        Sock::Fresh { .. } | Sock::Udp(_) | Sock::Unix(_) => {}
     }
 }
 
@@ -971,7 +1031,10 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
             (AF_INET, SOCK_STREAM) => install(Sock::Fresh { port: 0, addr: 0 }, O_RDWR, a[1]),
             (AF_INET, SOCK_DGRAM) => install(Sock::Udp(Udp { handle: None, port: 0, addr: 0, peer: None }), O_RDWR, a[1]),
             (AF_INET, _) => Err(EINVAL),
-            // AF_UNIX sockets exist as pairs (`socketpair`); IPv6 is not carried by netd.
+            (AF_UNIX, SOCK_STREAM) => install(Sock::Unix(None), O_RDWR, a[1]),
+            // Datagram sockets of AF_UNIX are not done.
+            (AF_UNIX, _) => Err(EOPNOTSUPP),
+            // IPv6 is not carried by netd.
             _ => Err(EAFNOSUPPORT),
         }),
         nr::SOCKETPAIR => Some(match (a[0], a[1] & 0xf) {
@@ -1226,7 +1289,7 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             match target(desc)? {
                 Target::Tcp(handle) => tcp_recv(desc, handle, out),
                 Target::Udp => udp_recv(desc, out, if num == nr::RECVFROM { (a[4], a[5]) } else { (0, 0) }),
-                Target::Local(o) => o.read(nonblocking(desc), out),
+                Target::Local(o) => local_io(desc, &o, EPOLLIN, |nonblock| o.read(nonblock, out)),
             }
         }
         nr::WRITE | nr::SENDTO => {
@@ -1236,11 +1299,22 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 Target::Udp => udp_send(desc, data, if num == nr::SENDTO && a[4] != 0 { Some(sockaddr(a[4], a[5])?) } else { None }),
                 // A write nobody will read: SIGPIPE for the writer too, unless the send
                 // said not to (MSG_NOSIGNAL).
-                Target::Local(o) => o.write(nonblocking(desc), data).inspect_err(|e| {
+                Target::Local(o) => local_io(desc, &o, EPOLLOUT, |nonblock| o.write(nonblock, data)).inspect_err(|e| {
                     if *e == EPIPE && !(num == nr::SENDTO && a[3] & 0x4000 != 0) {
                         crate::signal::send_self(crate::signal::SIGPIPE);
                     }
                 }),
+            }
+        }
+        nr::BIND if matches!(desc.lock().kind, Kind::Net(Sock::Unix(_))) => {
+            let path = unix_path(a[1], a[2])?;
+            let mut d = desc.lock();
+            match &mut d.kind {
+                Kind::Net(Sock::Unix(bound @ None)) => {
+                    *bound = Some(crate::unix::bind(path)?);
+                    Ok(0)
+                }
+                _ => Err(EINVAL),
             }
         }
         nr::BIND => {
@@ -1262,6 +1336,19 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
         }
         nr::LISTEN => {
             let mut d = desc.lock();
+            match &d.kind {
+                Kind::Net(Sock::Unix(Some(listener))) => {
+                    let listener = listener.clone();
+                    listener.listen()?;
+                    d.kind = Kind::Net(Sock::Local(Obj::Listener(listener)));
+                    return Ok(0);
+                }
+                // Listening again changes nothing.
+                Kind::Net(Sock::Local(Obj::Listener(_))) => return Ok(0),
+                // Not bound: there is no name to listen at.
+                Kind::Net(Sock::Unix(None)) => return Err(EINVAL),
+                _ => {}
+            }
             let Kind::Net(Sock::Fresh { port, addr }) = d.kind else { return Err(EOPNOTSUPP) };
             let backlog = a[1].clamp(1, 4096) as u64;
             let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog))?;
@@ -1276,6 +1363,16 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             }
         }
         nr::ACCEPT | nr::ACCEPT4 => {
+            let named = match &desc.lock().kind {
+                Kind::Net(Sock::Local(Obj::Listener(l))) => Some(l.clone()),
+                _ => None,
+            };
+            if let Some(listener) = named {
+                let limit = desc.lock().timeouts[0];
+                let stream = listener.accept(nonblocking(desc), limit)?;
+                put_unix_unnamed(a[1], a[2])?;
+                return install(Sock::Local(stream), O_RDWR, if num == nr::ACCEPT4 { a[3] } else { 0 });
+            }
             let Kind::Net(Sock::Listener { handle, .. }) = desc.lock().kind else { return Err(EINVAL) };
             loop {
                 let r = call(ipc::Message::new(n::TCP_ACCEPT).word(handle))?;
@@ -1290,6 +1387,11 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     _ => return Err(EINVAL),
                 }
             }
+        }
+        nr::CONNECT if matches!(desc.lock().kind, Kind::Net(Sock::Unix(_))) => {
+            let stream = crate::unix::connect(&unix_path(a[1], a[2])?)?;
+            desc.lock().kind = Kind::Net(Sock::Local(stream));
+            Ok(0)
         }
         nr::CONNECT => {
             let (addr, port) = sockaddr(a[1], a[2])?;
@@ -1365,6 +1467,8 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
         nr::SETSOCKOPT => {
             const SOL_SOCKET: i64 = 1;
             const SO_REUSEADDR: i64 = 2;
+            const SO_RCVTIMEO: i64 = 20;
+            const SO_SNDTIMEO: i64 = 21;
             const IPPROTO_TCP: i64 = 6;
             const TCP_NODELAY: i64 = 1;
             // SAFETY: the C library's option value.
@@ -1377,6 +1481,21 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 // netd holds no port back after a listener is closed: what the option asks
                 // for is how it behaves anyway.
                 (SOL_SOCKET, SO_REUSEADDR) => Ok(0),
+                // How long a blocking receive (and accept) or send (and connect) waits: a
+                // `struct timeval`, nothing for "for ever".
+                (SOL_SOCKET, SO_RCVTIMEO | SO_SNDTIMEO) => {
+                    if a[4] < 16 {
+                        return Err(EINVAL);
+                    }
+                    // SAFETY: the C library's option value.
+                    let t = unsafe { bytes(a[3], 16)? };
+                    let (sec, usec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
+                    if sec < 0 || !(0..1_000_000).contains(&usec) {
+                        return Err(crate::EDOM);
+                    }
+                    desc.lock().timeouts[(a[2] == SO_SNDTIMEO) as usize] = (sec as u64).saturating_mul(1_000_000).saturating_add(usec as u64);
+                    Ok(0)
+                }
                 (IPPROTO_TCP, TCP_NODELAY) => match tcp {
                     Some(h) => call(ipc::Message::new(n::TCP_NODELAY).word(h).word(on as u64)).map(|_| 0),
                     None => Err(EINVAL),
@@ -1387,6 +1506,16 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
         nr::GETSOCKOPT => {
             const SOL_SOCKET: i64 = 1;
             const SO_ERROR: i64 = 4;
+            if a[1] == SOL_SOCKET && (a[2] == 20 || a[2] == 21) {
+                let us = desc.lock().timeouts[(a[2] == 21) as usize];
+                // SAFETY: the C library's `struct timeval` and socklen_t.
+                let out = unsafe { bytes_mut(a[3], 16)? };
+                out[..8].copy_from_slice(&((us / 1_000_000) as i64).to_le_bytes());
+                out[8..].copy_from_slice(&((us % 1_000_000) as i64).to_le_bytes());
+                // SAFETY: as above.
+                unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&16u32.to_le_bytes());
+                return Ok(0);
+            }
             let tcp = match &desc.lock().kind {
                 Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Some(*handle),
                 _ => None,

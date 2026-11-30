@@ -11,13 +11,13 @@
 //! pool. A call this half does not implement returns `-ENOSYS` and is logged once; nothing
 //! pretends to have worked.
 //!
-//! Not here yet: shared file mappings.
 #![no_std]
 
 extern crate alloc;
 
 mod fs;
 mod local;
+mod lock;
 mod mm;
 mod net;
 pub mod proc;
@@ -25,6 +25,7 @@ pub mod signal;
 mod random;
 pub mod thread;
 mod tty;
+mod unix;
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
@@ -51,6 +52,7 @@ pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
 pub const ENOTTY: i64 = 25;
 pub const ESPIPE: i64 = 29;
+pub const EDOM: i64 = 33;
 pub const ERANGE: i64 = 34;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
@@ -77,6 +79,12 @@ pub mod nr {
     pub const MMAP: i64 = 9;
     pub const MPROTECT: i64 = 10;
     pub const MUNMAP: i64 = 11;
+    pub const MSYNC: i64 = 26;
+    pub const FLOCK: i64 = 73;
+    pub const LINK: i64 = 86;
+    pub const STATFS: i64 = 137;
+    pub const FSTATFS: i64 = 138;
+    pub const UTIMENSAT: i64 = 280;
     pub const BRK: i64 = 12;
     pub const RT_SIGACTION: i64 = 13;
     pub const RT_SIGPROCMASK: i64 = 14;
@@ -178,6 +186,15 @@ pub(crate) struct State {
 }
 
 static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+impl State {
+    /// The files of shared mappings that were unmapped are let go of.
+    fn let_go(&mut self) {
+        for desc in self.mm.take_released() {
+            let _ = self.files.release(desc);
+        }
+    }
+}
 
 pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
     let mut guard = STATE.lock();
@@ -324,6 +341,13 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         // (No handler runs on this thread from an interrupt while it is in here: the
         // library's locks may be held. Signals are looked at below, at the edge.)
         signal::enter();
+        // A cancellation point of a thread that was cancelled meanwhile (the request may
+        // have come, and its signal been taken, between the C library's look at it and
+        // this call): the call is not made. `close` always is.
+        if n != nr::CLOSE && signal::cancelled() {
+            signal::leave();
+            return -signal::EINTR;
+        }
         // SAFETY: the caller's contract.
         let r = unsafe { call(n, a, b, c, d, e, f) };
         signal::leave();
@@ -332,7 +356,8 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
         let (ran, restart) = if signal::waiting() { signal::run_pending(None) } else { (false, true) };
         // A call a signal ended starts again if its handlers say so (SA_RESTART), or if no
         // handler ran on this thread at all (another thread took the signal).
-        if r == Err(signal::EINTR) && RESTARTS.contains(&n) && (!ran || restart) {
+        // (Not for a cancelled thread at a cancellation point: the C library acts on it.)
+        if r == Err(signal::EINTR) && RESTARTS.contains(&n) && (!ran || restart) && !signal::cancelled() {
             continue;
         }
         return match r {
@@ -340,6 +365,22 @@ pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e:
             Err(e) => -e,
         };
     }
+}
+
+/// A call that is a cancellation point (musl's `__syscall_cp`; the overlay's
+/// `src/thread/syscall_cp_asm.c`): `cancel` is the calling thread's cancellation flag.
+/// While the call runs, a signal that finds the flag set ends it with EINTR and it is not
+/// started again; the C library then ends the thread.
+///
+/// # Safety
+/// As `__prism_call`; `cancel` points to the thread's own flag (an `int`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __prism_call_cp(cancel: *const i32, n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    signal::cancel_point(cancel as u64);
+    // SAFETY: the caller's contract.
+    let r = unsafe { __prism_call(n, a, b, c, d, e, f) };
+    signal::cancel_point(0);
+    r
 }
 
 /// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
@@ -354,14 +395,28 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         return r;
     }
     match n {
+        // File locks may wait for another holder: not under the file layer's lock.
+        nr::FLOCK => lock::flock(a, b),
+        nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
-        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 => with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f])),
+        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK => {
+            with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
+        }
         // MAP_ANONYMOUS (0x20), or a file's contents.
-        nr::MMAP if d & 0x20 != 0 => with(|st| st.mm.map(a as u64, b as u64, c as u32, d as u32, e)),
+        nr::MMAP if d & 0x20 != 0 => with(|st| {
+            let r = st.mm.map(a as u64, b as u64, c as u32, d as u32, e);
+            st.let_go();
+            r
+        }),
         nr::MMAP => with(|st| st.mm.map_file(&st.files, a as u64, b as u64, c as u32, d as u32, e, f)),
-        nr::MUNMAP => with(|st| st.mm.unmap(a as u64, b as u64)),
+        nr::MUNMAP => with(|st| {
+            let r = st.mm.unmap(a as u64, b as u64);
+            st.let_go();
+            r
+        }),
+        nr::MSYNC => with(|st| st.mm.sync(a as u64, b as u64, c as u32)),
         nr::MPROTECT => with(|st| st.mm.protect(a as u64, b as u64, c as u32)),
         nr::MADVISE => with(|st| st.mm.advise(a as u64, b as u64, c as u32)),
         // No program break: musl's malloc takes its memory with mmap when brk fails.
@@ -444,6 +499,8 @@ pub(crate) fn end(wait_status: u64) -> ! {
     if let Some(mut guard) = STATE.try_lock()
         && let Some(st) = guard.as_mut()
     {
+        // What shared mappings changed reaches their files, then every file is closed.
+        st.mm.sync_all();
         st.files.close_all();
     }
     proc::report_exit(wait_status);
