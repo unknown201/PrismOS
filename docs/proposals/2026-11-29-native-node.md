@@ -147,11 +147,11 @@ Risks worth naming now:
 | Proposal | this document |
 | M0 | done and tested (the owner allowed the compiler on 2026-11-29): `tools/xtask/src/native_c.rs` compiles `user/<name>/*.c` with clang 23.1.6 from `out/llvm` (`--target=x86_64-unknown-none-elf -ffreestanding -fPIE`, SSE2, red zone on) and links with `ld.lld -pie --no-dynamic-linker` against `out/sysroot/lib/libprism_crt.a` (`user/prism-crt`: entry point, runtime, `prism-posix`) into a static PIE with relative relocations only. `run c-hello`: 12 steps (arguments, relocated data, bss, compiler-emitted memcpy, SSE doubles, red zone, calls into the Rust half). A build PC without clang leaves C programs out with a note |
 | M1, bottom half | done and tested: `user/prism-posix` (descriptors, files and folders in the store, console output and input with `termios`, `/dev/null`, `/dev/urandom`, anonymous memory, private file mappings, clocks, sleep, random bytes). `run posix-check`: 50 steps; `posix-check tty` (typed as a command, the test types at it): 7 steps |
-| M1, top half | waits for M0: musl compiled against it, C start-up, `c-libc-check` |
+| M1, top half | done and tested: musl 1.2.5 on it (`python tools/build_musl.py`); `run c-libc-check` (41 steps) |
 | M2, kernel and bottom half | done and tested: K1, K2; `__prism_clone`, thread exit, `gettid`, `set_tid_address`, `futex`. `run posix-check threads [n [rounds]]`: 13 steps, passed on 1, 2 and 4 CPUs with 8 threads and 40,000 rounds |
-| M2, top half | waits for M0: musl's pthreads on it |
+| M2, top half | done and tested: musl's pthreads; `run c-libc-check threads 16 20000` |
 | M3, kernel and bottom half | done and tested: K3, K4 (also across two mappings), K5; executable memory by `mprotect`. `run posix-check faults` (12 steps), `run posix-jit` (14 steps), `linux/signal-async`'s AVX case |
-| M3, rest | waits for M0: libc++, libc++abi, libunwind |
+| M3, rest | done and tested: compiler-rt builtins, libunwind, libc++abi, libc++ (section "The C++ runtime"); `run sdk-cxx-check`, `run sdk-rt-check` |
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
 | Signals | done and tested in the C library, no kernel change (section "Signals"): `run c-signal-check` (24 steps), its stress, and Ctrl-C at the console. Limits there: a handler waits for a running thread's next call |
@@ -510,6 +510,58 @@ timer, `waitpid` ended early, a busy child ended by its alarm, and a stress of s
 against threads), `run c-signal-check stress 8 2000`, and `c-signal-check int` typed at
 the console with Ctrl-C.
 
+## The C++ runtime (done)
+
+libunwind, libc++abi and libc++ 23.1.6, static, from the verified LLVM source, and
+compiler-rt's builtins. Nothing of them is in the repository: they are built on the build
+PC into the sysroot.
+
+```
+python -I tools/unpack_llvm_src.py     # the runtime parts of the verified archive, out/llvm-src
+python tools/build_compiler_rt.py      # out/sysroot/lib/libclang_rt.builtins.a (172 files)
+cargo xtask sdk
+python tools/build_cxx.py              # LLVM's runtimes build: CMake, Ninja, the SDK's toolchain file
+cargo xtask sdk                        # the new headers and libraries into out/sdk
+```
+
+- **Builtins.** The compiler's helper functions (128-bit division, conversions between
+  128-bit integers and floating point, `long double`, complex multiply and divide) come
+  from compiler-rt, compiled like C. The Rust half has helpers of the same names for its
+  own soft-float code, with another calling convention. `cargo xtask` therefore links
+  `libprism_crt.a` into one relocatable object and makes those names local to it
+  (`native_c.rs`, `seal`): C gets compiler-rt's, Rust keeps its own, neither can answer
+  the other's calls. (Before this the Rust helpers were global: a C call to one,
+  complex division for instance, could have been answered by code that expects its
+  arguments elsewhere.)
+- **Two changes to the LLVM source**, applied by `tools/build_cxx.py` (`PATCHES`):
+  libc++ files the POSIX locale interface of glibc and musl under `__linux__`, and
+  libc++abi builds its list of `thread_local` destructors for Linux and Fuchsia only;
+  both conditions get `|| defined(__prismos__)`. `__linux__` itself stays undefined, so
+  libc++ uses none of its Linux-only paths (no futex system call of its own: its waits
+  go through pthread; no `sendfile` or `copy_file_range`).
+- **How it is configured**: no shared libraries, pthread threads, musl
+  (`LIBCXX_HAS_MUSL_LIBC`), compiler-rt and the LLVM unwinder, no time-zone database
+  (there is no tzdata), no tests or benchmarks. CMake's checks link real programs against
+  the sysroot's C library, so a function is "found" only if musl has it.
+- **Unwinding** finds a program's frames through `.eh_frame_hdr` and musl's
+  `dl_iterate_phdr`, which reads the program headers the start-up code passes in the
+  auxiliary vector. The wrapper links with `--eh-frame-hdr`. musl itself is built without
+  unwind tables: an exception cannot pass through a C library function that calls back
+  (`qsort`'s comparison, a signal handler's caller).
+- C++ is compiled with `_GNU_SOURCE`, as clang does on the systems it knows (libc++ and
+  libunwind rely on the C library's whole interface).
+
+Tested in QEMU: `run sdk-cxx-check` (`tools/sdk/check/cxx.cpp`, 9 steps: constructors
+before `main`; an exception through 21 frames with its destructors; rethrow through
+`exception_ptr`, a thrown `int`, `vector::at`, `bad_cast`; virtual calls, `dynamic_cast`,
+`typeid`; 8 `std::thread`s on a mutex and a condition variable with `thread_local`
+objects and their destructors; an exception carried out of a thread by a future,
+`std::async`, `call_once`, `sleep_for`; string streams; containers, `std::function`,
+`shared_ptr`; `std::cout`) and `run sdk-rt-check` (the builtins).
+
+Not looked at: `std::filesystem` beyond compiling, `std::random_device`, locales other
+than "C", C++ modules, `libc++experimental.a` (installed, untested).
+
 ## Regression set and measurements at f02d094 (run 2026-11-29, `out/regress`)
 
 Every step ended with return code 0 except the Node feature script, which fails the same
@@ -577,12 +629,8 @@ native comes before the Node-specific work. The list, with its state:
 5. **libc-test subset: not started** (cloned in `out/libc-test`, commit 63e36e9; plan:
    one runner program, each test's `main` renamed; tests needing fork or dlopen left
    out; the spawn and signal tests can now be tried).
-6. **C++ runtime: not started.** libunwind, libc++abi and libc++ from the verified
-   source, built as build_musl.py builds musl or with the SDK's CMake toolchain file;
-   compiler-rt builtins first (musl's complex multiply needs `__muldc3` and friends;
-   Rust's soft-float builtins must not serve C's floating-point helpers). The wrapper
-   already links `-lc++ -lc++abi -lunwind` and `libclang_rt.builtins.a` when the sysroot
-   has them.
+6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,
+   libc++abi, libc++; `run sdk-cxx-check` and `run sdk-rt-check`.
 7. **netd with 1,000 sockets, and the remaining POSIX pieces: not started** (`select`,
    `sendmsg`/`recvmsg`, named AF_UNIX sockets, shared file mappings, file locks).
 
@@ -590,14 +638,16 @@ Quick regression set after a kernel, netd or procd change (about ten minutes; po
 5500, WHPX), as run for the process work (`sh tools/regress_native.sh`, results in `out/regress2`):
 
 ```
-python tools/build_musl.py && cargo xtask sdk && python tools/build_sdk_check.py
+python tools/build_musl.py && python tools/build_compiler_rt.py && cargo xtask sdk
+python tools/build_cxx.py && cargo xtask sdk && python tools/build_sdk_check.py
 cargo xtask build && cargo xtask probe-boot --service redis
 python tools/test_app_compat.py --smp 2 --run "run c-hello" --run "run c-libc-check" \
   --run "run c-libc-check threads 16 20000" --run "run posix-check" --run "run posix-check io" \
   --run "run posix-check threads" --run "run posix-check faults" --run "run posix-jit" \
   --run "run c-spawn-check" --run "run c-spawn-check loop 300" \
   --run "run c-signal-check" --run "run c-signal-check stress 8 2000" \
-  --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" --expect " OK"      (and --smp 4)
+  --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" \
+  --run "run sdk-rt-check" --run "run sdk-cxx-check" --expect " OK"      (and --smp 4)
 python tools/test_app_compat.py posix-serve
 python tools/test_services.py --service redis
 ```

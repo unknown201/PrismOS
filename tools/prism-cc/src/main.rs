@@ -95,7 +95,14 @@ fn link_tail(sdk: &Sdk, cxx: bool, start: &Path, driver: bool) -> Vec<OsString> 
     v.push(lib.join("crt1.o").into());
     v.push(wl("--start-group"));
     if cxx {
-        v.extend(["-lc++", "-lc++abi", "-lunwind"].map(OsString::from));
+        // (While the C++ library itself is being built, PRISM_CC_BOOTSTRAP, its build
+        // system's checks link what there is so far.)
+        let bootstrap = env::var_os("PRISM_CC_BOOTSTRAP").is_some();
+        for name in ["c++", "c++abi", "unwind"] {
+            if !bootstrap || lib.join(format!("lib{name}.a")).is_file() {
+                v.push(format!("-l{name}").into());
+            }
+        }
     }
     v.push(lib.join("libc.a").into());
     v.push(lib.join("libprism_crt.a").into());
@@ -107,8 +114,9 @@ fn link_tail(sdk: &Sdk, cxx: bool, start: &Path, driver: bool) -> Vec<OsString> 
 }
 
 /// The linker's own flags: a static PIE the native loader takes (no interpreter, every
-/// relocation relative), 4 KiB pages, the Rust entry point.
-const LINK_FLAGS: &[&str] = &["-pie", "--no-dynamic-linker", "-z", "now", "-z", "max-page-size=0x1000", "--gc-sections", "--build-id=none", "-e", "_start"];
+/// relocation relative), 4 KiB pages, the Rust entry point, and the index of the unwind
+/// tables (C++ exceptions find their frames through it).
+const LINK_FLAGS: &[&str] = &["-pie", "--no-dynamic-linker", "-z", "now", "-z", "max-page-size=0x1000", "--gc-sections", "--build-id=none", "--eh-frame-hdr", "-e", "_start"];
 
 /// The object that carries the program's name (argv[0]): compiled per link, from the
 /// output's file name.
@@ -155,17 +163,22 @@ fn compiler(cxx: bool, args: Vec<OsString>) -> ! {
     let no_link = text.iter().any(|a| matches!(a.as_str(), "-c" | "-S" | "-E" | "-M" | "-MM" | "-fsyntax-only" | "--version" | "-V" | "-qversion" | "--help" | "-dumpversion" | "-print-search-dirs" | "-r") || a.starts_with("-print-") || a.starts_with("--print-"));
     let inputs = text.iter().any(|a| !a.starts_with('-') || a == "-");
     let cxx_inc = sdk.sysroot.join("include").join("c++").join("v1");
-    if cxx && !cxx_inc.is_dir() {
-        die(&format!("the sysroot has no C++ library yet ({} is missing)", cxx_inc.display()));
+    // PRISM_CC_BOOTSTRAP: the C++ library itself is being built (tools/build_cxx.py); its
+    // build brings its own headers and links nothing.
+    let bootstrap = env::var_os("PRISM_CC_BOOTSTRAP").is_some();
+    if cxx && !bootstrap && !cxx_inc.is_dir() {
+        die(&format!("the sysroot has no C++ library yet ({} is missing; python tools/build_cxx.py)", cxx_inc.display()));
     }
     let mut c = Command::new(sdk.llvm("clang"));
     if cxx {
-        c.arg("--driver-mode=g++");
+        // (C++ sees the C library's whole interface, as clang arranges on the systems it
+        // knows: libc++ and libunwind rely on it.)
+        c.arg("--driver-mode=g++").arg("-D_GNU_SOURCE");
     }
     c.arg(format!("--target={TARGET}"));
     c.args(["-nostdlibinc", "-fPIE", "-fno-stack-protector", "-D__prismos__=1", "-D__unix__=1", "-D__unix=1", "-Wno-unused-command-line-argument"]);
     c.arg(format!("--sysroot={}", sdk.sysroot.display()));
-    if cxx {
+    if cxx && !bootstrap {
         c.arg("-nostdinc++").arg("-isystem").arg(&cxx_inc);
     }
     c.arg("-isystem").arg(sdk.sysroot.join("include"));

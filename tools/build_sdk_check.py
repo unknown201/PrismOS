@@ -5,7 +5,8 @@
     cargo xtask build && cargo xtask probe-boot --service redis
     python tools/test_app_compat.py --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" --expect " OK"
 
-sdk-cmake-check: tools/sdk/check built by CMake and Ninja with the SDK's toolchain file,
+sdk-rt-check (with compiler-rt's builtins in the sysroot): 128-bit division, long double,
+complex division, compiled by x86_64-prismos-cc. sdk-cmake-check: tools/sdk/check built by CMake and Ninja with the SDK's toolchain file,
 its library installed into the SDK's sysroot. sdk-pkg-check: a program compiled by
 x86_64-prismos-cc with the flags x86_64-prismos-pkg-config gives for that library.
 CMake and Ninja: on the path, else the ones Visual Studio 2022 brings.
@@ -52,9 +53,20 @@ def main():
     flags = run(pkg, '--cflags', '--libs', 'sdkpart').split()
     assert '-DSDKPART=1' in flags and '-lsdkpart' in flags and '-lm' in flags and all((SDK / 'sysroot').as_posix() in f for f in flags if f[:2] in ('-I', '-L')), flags
     run(SDK / f'bin/x86_64-prismos-cc{EXE}', '-O2', '-Wall', '-Werror', '-o', BUILD / 'sdk-pkg-check', ROOT / 'tools/sdk/check/use.c', *flags)
-    for name in ('sdk-cmake-check', 'sdk-pkg-check'):
+    names = ['sdk-cmake-check', 'sdk-pkg-check']
+    # The compiler's helper functions, when compiler-rt's builtins are in the sysroot
+    # (python tools/build_compiler_rt.py, then cargo xtask sdk).
+    if (SDK / 'sysroot/lib/libclang_rt.builtins.a').is_file():
+        run(SDK / f'bin/x86_64-prismos-cc{EXE}', '-O1', '-Wall', '-Werror', '-DQHI=0x10c6fULL', '-DQLO=0x45449cb59c68de59ULL', '-DREM=265454ULL',
+            '-o', BUILD / 'sdk-rt-check', ROOT / 'tools/sdk/check/rt.c', '-lm')
+        names.append('sdk-rt-check')
+    # The C++ runtime, when it is in the sysroot (python tools/build_cxx.py, cargo xtask sdk).
+    if (SDK / 'sysroot/lib/libc++.a').is_file():
+        run(SDK / f'bin/x86_64-prismos-c++{EXE}', '-std=c++20', '-O2', '-Wall', '-Werror', '-o', BUILD / 'sdk-cxx-check', ROOT / 'tools/sdk/check/cxx.cpp')
+        names.append('sdk-cxx-check')
+    for name in names:
         run('cargo', 'xtask', 'sdk-add', BUILD / name)
-    print('build_sdk_check: sdk-cmake-check and sdk-pkg-check staged in out/sdk-programs')
+    print(f'build_sdk_check: {", ".join(names)} staged in out/sdk-programs')
 
 
 if __name__ == '__main__':
