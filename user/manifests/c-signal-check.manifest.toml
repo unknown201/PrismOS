@@ -1,0 +1,6 @@
+# Test of POSIX signals for C programs (docs/proposals/2026-11-29-native-node.md,
+# "Signals"): `run c-signal-check` prints `c-signal-check: OK`. `spawn`: it sends signals
+# to children it starts.
+[program]
+name = "c-signal-check"
+services = ["store", "spawn"]
