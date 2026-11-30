@@ -1,0 +1,17 @@
+# tools/fsbench/fsbench.c as a static Linux program under linuxd (tools/build_fsbench.py
+# builds it on the build PC): `run fsbench-linux /data 2000`. /data is on the store. The
+# same source as the native `fsbench`, for comparing the two
+# (docs/proposals/2026-11-29-native-node.md, "Files: native against linuxd").
+[program]
+name = "fsbench-linux"
+abi = "linux"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "fsbench-linux"
+binary = "fsbench-linux"
+mounts = ["/data=/var/fsbench-linux/data tags=fsbench-linux"]
+latency_class = "interactive"
+movable = false
