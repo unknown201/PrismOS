@@ -1,0 +1,9 @@
+# Test (`run c-sock-check`): the children of c-sock-check. `net` under a parent with an
+# interface of its own is that interface; `spawn` lets one of them start a grandchild.
+[program]
+name = "c-sock-child"
+
+[[component]]
+name = "c-sock-child"
+binary = "c-posix-check"
+services = ["net", "store", "spawn"]

@@ -9,7 +9,10 @@
 //! its descriptors, which are the console, `/dev/null`, ends of pipes and socket pairs,
 //! and files in the store (opened again by the child, at the parent's position; the
 //! position is then each one's own); then the spawn's file actions, which the child
-//! carries out itself. Folders, sockets and the other descriptor kinds are not inherited.
+//! carries out itself. TCP sockets are inherited by a child that procd puts on this
+//! process's network: procd tells netd that the child holds them too, and a socket
+//! closes there with its last holder. Folders, UDP sockets and the other descriptor
+//! kinds are not inherited.
 //!
 //! A pipe a child gets an end of moves into a frame both map; procd keeps who holds which
 //! end and passes wake-ups (`slots::LINK_NTF`, waited on by one thread here).
@@ -40,6 +43,9 @@ const FD_NULL: u32 = 2;
 const FD_PIPE: u32 = 3;
 /// A file in the store: its node and the position, for the child to open again.
 const FD_FILE: u32 = 6;
+/// A TCP connection or listener: its handle at netd, good in a child that procd put on
+/// this process's network and made a holder of it (`link::NET_OFFER`, `link::NET_HELD`).
+const FD_TCP: u32 = 7;
 
 /// The spawn's file actions, as musl numbers them (src/process/fdop.h).
 const FDOP_CLOSE: u32 = 1;
@@ -264,6 +270,7 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     let mut seen: Vec<Arc<Mutex<Desc>>> = Vec::new();
     let mut fds = Writer(Vec::new());
     let mut nfd = 0u32;
+    let mut sockets: Vec<u64> = Vec::new();
     let cwd = with(|st| -> Result<String, i64> {
         for (fd, desc, cloexec) in st.files.all() {
             let d = desc.lock();
@@ -289,6 +296,17 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
                 Kind::Console => (FD_CONSOLE, 0, 0, 0, 0),
                 Kind::Null => (FD_NULL, 0, 0, 0, 0),
                 Kind::File { id, pos, .. } => (FD_FILE, *id as u32, (*id >> 32) as u32, *pos as u32, (*pos >> 32) as u32),
+                Kind::Net(sock) if crate::net::tcp_of(sock).is_some() => {
+                    let (handle, listener) = crate::net::tcp_of(sock).unwrap();
+                    if !sockets.contains(&handle) {
+                        if sockets.len() == link::SPAWN_SOCKETS {
+                            continue;
+                        }
+                        sockets.push(handle);
+                    }
+                    let (port, addr) = listener.unwrap_or((0, 0));
+                    (FD_TCP, handle as u32, listener.is_some() as u32, port as u32, addr)
+                }
                 Kind::Net(Sock::Local(obj)) => match (obj, obj.pipes().as_slice()) {
                     (Obj::PipeRead(_), [(p, e)]) => (FD_PIPE, hand(p, *e)?, 0, 0, 0),
                     (Obj::PipeWrite(_), [(p, e)]) => (FD_PIPE + 1, hand(p, *e)?, 0, 0, 0),
@@ -340,6 +358,15 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     unsafe { core::ptr::copy_nonoverlapping(block.0.as_ptr(), at as *mut u8, block.0.len()) };
     let _ = mem::unmap_from(0, at, BLOCK_PAGES);
     watch();
+    // The TCP sockets on offer: procd makes the child a holder of them at netd if it
+    // puts the child on this process's network, and tells the child so.
+    if !sockets.is_empty() {
+        let mut offer = ipc::Message::new(link::NET_OFFER).word(sockets.len() as u64);
+        for handle in &sockets {
+            offer = offer.word(*handle);
+        }
+        let _ = ask(offer);
+    }
     let mut m = ipc::Message::new(link::SPAWN).word(handed.len() as u64);
     for (id, ends) in &handed {
         m = m.word(id | ends << 32);
@@ -402,7 +429,9 @@ fn parse(block: &'static [u8]) -> Parsed {
         watch();
     }
     let mut files = Files::empty();
-    let mut descs: Vec<Arc<Mutex<Desc>>> = Vec::new();
+    // (None: a descriptor the child does not get, a socket on a network it is not on.)
+    let mut descs: Vec<Option<Arc<Mutex<Desc>>>> = Vec::new();
+    let mut held: Option<bool> = None;
     for _ in 0..nfd {
         let [fd, kind, flags, cloexec, same, a, b, c, e, _] = [(); 10].map(|_| r.word());
         let pipe = |i: u32| pipes.get(i as usize).cloned();
@@ -410,10 +439,18 @@ fn parse(block: &'static [u8]) -> Parsed {
             Some(d) => d.clone(),
             // The parent's open file, opened again here by its node.
             None if kind == FD_FILE => match Files::open_node(a as u64 | (b as u64) << 32, flags as i64, c as u64 | (e as u64) << 32) {
-                Ok(d) => d,
+                Ok(d) => Some(d),
                 Err(errno) => fail("an inherited file could not be opened", errno),
             },
-            None => {
+            // The parent's socket, if procd says this process holds what was offered.
+            None if kind == FD_TCP => {
+                let held = *held.get_or_insert_with(|| ask(ipc::Message::new(link::NET_HELD)).is_ok_and(|r| r.word(0) == 1));
+                held.then(|| {
+                    let sock = crate::net::inherited(a as u64, (b != 0).then_some((c as u16, e)));
+                    Arc::new(Mutex::new(Desc { kind: Kind::Net(sock), flags: flags as i64, epoll: None, timeouts: [0; 2] }))
+                })
+            }
+            None => Some({
                 let kind = match kind {
                     FD_CONSOLE => Kind::Console,
                     FD_NULL => Kind::Null,
@@ -423,10 +460,12 @@ fn parse(block: &'static [u8]) -> Parsed {
                     },
                 };
                 Arc::new(Mutex::new(Desc { kind, flags: flags as i64, epoll: None, timeouts: [0; 2] }))
-            }
+            }),
         };
         descs.push(desc.clone());
-        files.put(fd as usize, desc, cloexec != 0);
+        if let Some(desc) = desc {
+            files.put(fd as usize, desc, cloexec != 0);
+        }
     }
     drop(descs);
     // The pipes live on in the descriptors that hold them; one that none holds is given up.

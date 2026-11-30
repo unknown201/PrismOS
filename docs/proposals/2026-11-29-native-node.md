@@ -159,7 +159,7 @@ Risks worth naming now:
 | libc-test | 110 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
 | M4, rest | done and tested: `select`, `pselect`, `sendmsg`/`recvmsg` without control messages (`run c-libc-check`, 44 steps). Not built: descriptor passing, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers, the libuv backend |
-| POSIX, rest | done and tested (section "The remaining POSIX pieces"): file times, `statfs`, socket timeouts, file locks, files across `posix_spawn`, shared file mappings and `msync`, named semaphores, AF_UNIX stream sockets with names, thread cancellation. `run c-posix-check` (35 steps), `run c-posix-solo solo` (29 steps). Not built: sockets across `posix_spawn` (needs two decisions, same section) |
+| POSIX, rest | done and tested (section "The remaining POSIX pieces"): file times, `statfs`, socket timeouts, file locks, files across `posix_spawn`, shared file mappings and `msync`, named semaphores, AF_UNIX stream sockets with names, thread cancellation. `run c-posix-check` (35 steps), `run c-posix-solo solo` (29 steps). TCP sockets across `posix_spawn`: `run c-sock-check` (6 steps) |
 
 Run the tests: `cargo xtask build`, `cargo xtask probe-boot --service redis` (any service
 volume), then `PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx python tools/test_app_compat.py
@@ -377,7 +377,7 @@ closes what was close-on-exec. An action that fails ends the child with status 1
 Inherited descriptor kinds: the console, `/dev/null`, pipe ends and socket-pair ends.
 A file in the store is inherited as an open of its own in the child, at the parent's
 position ("The remaining POSIX pieces"). Not inherited (absent in the child, as if
-close-on-exec): folders, sockets,
+close-on-exec): folders, UDP sockets,
 epoll instances, eventfds and timerfds. A child opens its own files (the `open` action
 covers redirecting to a file).
 
@@ -643,10 +643,10 @@ Fixed on the way, all found by these tests:
 - `readv`/`writev` on pipes (found by the spawn work, needed here by every test that
   prints).
 
-## The remaining POSIX pieces (done, but for sockets across spawn; no kernel change)
+## The remaining POSIX pieces (done; no kernel change)
 
-Built on 2026-11-30, all in the C library and at procd's link; nothing in the kernel, in
-netd or in casd. `run c-posix-check` (35 steps, the program is its own child) and `run
+Built on 2026-11-30, in the C library and at procd's link; nothing in the kernel or in
+casd, and in netd only the holders of a connection (last part of this section). `run c-posix-check` (35 steps, the program is its own child) and `run
 c-posix-solo solo` (the same program under a manifest without `spawn`, 29 steps).
 
 What procd's link gained (`prism_abi::link`, `user/procd/src/links.rs`), each kept **by
@@ -695,7 +695,7 @@ the child's library opens it again by its node, with the parent's flags and posi
 (`FD_FILE` in the start block). The position is then each one's own, where POSIX shares
 it; a child that appends (`O_APPEND`, a shell's `>>`) or only reads from where the parent
 was is right, two processes that both move one shared position are not. Folders and
-sockets are still not inherited.
+UDP sockets are not inherited (TCP sockets: the end of this section).
 
 **Shared file mappings** (`MAP_SHARED` with a descriptor, `msync`; `mm.rs`). The mapping is
 a frame filled from the file. What the program writes reaches the file at `msync`,
@@ -739,13 +739,37 @@ between the C library's look at the flag and the call is seen before the call do
 anything. The handler itself (the overlay's `pthread_cancel.c`) only acts on an
 asynchronous request, which ends a thread that makes no calls at all through K7.
 
-**Not built: sockets across `posix_spawn`.** It is not a library matter. A child does not
-get its parent's network interface: a workload on its own interface (`vif=`) passes on only
-the node's outbound address, so a socket the parent accepted is on a network the child is
-not on; and netd's connections have one holder (a second process closing its copy would
-close it for both). It needs two decisions that are the owner's: whether a child may be
-put on its parent's interface (procd), and a holder count on a connection (netd). Neither
-is made here.
+**TCP sockets across `posix_spawn`** (built on 2026-11-30, on the coordinator's word that
+the owner may overrule; `run c-sock-check`, 6 steps). Two things were missing, and each
+is now there:
+
+- *A child on its parent's network.* A child whose manifest lists `net`, under a parent
+  that holds `net` and has an interface of its own (a workload's `vif=`), is put on that
+  interface: procd gives the child the parent's `vif=` entry, and netd shares an
+  interface among its users as it already did for a workload's components. The child is
+  the parent's principal, as every child is; it can listen and accept there. Under a
+  parent without an interface `net` is the node's outbound address, as before. The seam
+  is `child_services` in `user/procd/src/links.rs`.
+- *Holders of a connection* (`net::TCP_HOLD`, `net::HOLDER_GONE`, both taken from procd
+  only). The parent's C library offers the TCP sockets a child would inherit
+  (`link::NET_OFFER`); when procd starts the child on the parent's network it tells netd
+  that the child holds each of them too, and the child's library asks procd whether
+  that happened (`link::NET_HELD`) before it believes the handles in its start block. A
+  connection or listener closes at netd when every holder has closed it or is gone:
+  procd tells netd when a holder ends, however it ends. Who holds what is procd's word
+  to netd; neither process can claim a hold.
+
+Tested: a child serves a connection its parent accepted and the peer sees the end when
+the child closes; a child accepts on the listening socket it inherited; a child that
+holds a connection is killed and the peer sees it end (31 ms); the process that accepted
+a connection is killed while its own child holds it, and that child still answers on it.
+
+Limits: netd wakes one waiter per connection, so two processes should not both wait on
+the same socket (hand it over, as servers do). UDP sockets are not inherited. A child on
+another network than its parent (none listed, or the parent has none) gets no sockets.
+A process that is killed while it alone holds connections it never shared still leaves
+them at netd, as before this work (netd learns of an end only for processes procd named
+to it as holders).
 
 ## Dynamic linking (design of 2026-11-30; state at the end of the section)
 
@@ -1051,12 +1075,13 @@ native comes before the Node-specific work. The list, with its state:
    8,454 requests a second beside 500 idle connections. Open: every network is polled
    on every poll.
 
-8. **The remaining POSIX pieces: done, but for sockets across `posix_spawn`** (section
+8. **The remaining POSIX pieces: done, sockets across `posix_spawn` included** (section
    "The remaining POSIX pieces"): file times, `statfs`, socket timeouts, file locks,
    files across spawn, shared file mappings, named semaphores, AF_UNIX names, thread
    cancellation. `run c-posix-check` and `run c-posix-solo solo`. No kernel, netd or casd
    change; procd's link gained locks, shared mappings and socket names, each by
-   principal. Sockets across spawn wait for two decisions of the owner's.
+   principal. TCP sockets across spawn: a child on its parent's interface, and holders of
+   a connection at netd (`run c-sock-check`).
 0. **Linux-side regression of this branch's kernel and netd changes: run on 2026-11-30**
    (`sh tools/regress_linux.sh`, results in `out/regress-linux`; `out/native-python` was
    copied from another worktree's `out`, where four copies are identical). Passed:
