@@ -299,7 +299,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if cur.is_foreign() {
                 return Err(Error::InvalidArgument);
             }
-            crate::futex::wait_native(cur, a, b as u32, c)
+            crate::futex::wait_native(cur, a, b as u32, c, d & 1 != 0)
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
         Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),

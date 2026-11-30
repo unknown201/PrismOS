@@ -152,18 +152,16 @@ pub fn futex(addr: i64, op: i64, val: i64, timeout: i64, _addr2: i64, _val3: i64
             // call's edge and the C library waits again where its wait is not one a
             // signal ends.
             // A word in memory another process maps too (a named semaphore): its wake
-            // comes from that process, which the kernel's futex does not carry. Such a
-            // wait is a few milliseconds long and then reports a wake-up without cause;
-            // the C library looks at the word and waits again.
+            // comes from that process. The kernel keys such a wait by the word's frame
+            // (`futex_wait_shared`, K8), and a wake from any process that maps it ends it.
             let across = crate::mm::shared_with_others(addr as u64);
-            let (us, cut) = if across && (us == 0 || us > 2000) { (2000, true) } else { (us, false) };
             let _asleep = crate::signal::sleeping(crate::signal::SLEEP_FUTEX, addr as u64);
             if crate::signal::waiting() {
                 return Err(crate::signal::EINTR);
             }
-            match thread::futex_wait(addr as *const core::sync::atomic::AtomicU32, val as u32, us) {
+            let word = addr as *const core::sync::atomic::AtomicU32;
+            match if across { thread::futex_wait_shared(word, val as u32, us) } else { thread::futex_wait(word, val as u32, us) } {
                 _ if crate::signal::waiting() => Err(crate::signal::EINTR),
-                Err(Error::TimedOut) if cut => Ok(0),
                 // Interrupted for a signal another thread took meanwhile: a wake-up
                 // without cause, which a futex wait may always have.
                 Ok(()) | Err(Error::Interrupted) => Ok(0),
