@@ -321,8 +321,12 @@ pub(crate) fn __random(out: &mut [u8]) -> R {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
     loop {
+        // (No handler runs on this thread from an interrupt while it is in here: the
+        // library's locks may be held. Signals are looked at below, at the edge.)
+        signal::enter();
         // SAFETY: the caller's contract.
         let r = unsafe { call(n, a, b, c, d, e, f) };
+        signal::leave();
         // Signals that arrived, or that this call made deliverable, are handled before it
         // returns: handlers run here, as calls on this thread.
         let (ran, restart) = if signal::waiting() { signal::run_pending(None) } else { (false, true) };

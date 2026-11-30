@@ -86,6 +86,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K3 | M3 | `FaultHandler(entry)` per process, `FaultStack(top)` per thread, `FaultReturn(frame)`: a native thread's fault enters the handler with registers, rip, rsp, flags, vector, error code and address in a frame (`prism_abi::fault`); the handler returns through the frame, changed or not. A fault inside the handler kills the thread | V8's stack guards and WebAssembly traps, and libc's SIGSEGV, need the faulting context |
 | K4 | M3 | W^X, checked in `MemMap`: a native process's memory is never mapped writable and executable at once; a native process maps executable memory into itself only with `ProcFlags::JIT`, which procd gives from `jit = true` in the manifest. Across mappings too: the same pages are never writable through one mapping and executable through another in one native process. Each mapping record carries its rights (`Mapping::rights`, an anonymous record's registration `Reg::rights`); `MemMap` refuses (NoRights) a mapping that would pair with another record of the same frames (compared by physical pages, so through a `FrameSub` view as well) or of the same pages of the same anonymous object. An anonymous object that holds frames' pages (`AnonAttach`) is never executable in a native process, and nothing is attached to one a native process maps executable | policy must be enforced where mappings are made |
 | K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
+| K7 | signals | `ThreadInterrupt(index)`: interrupt a native thread of the caller's own process, named by its index (no other process's thread can be named). One interrupt is remembered a thread (`Thread::interrupt_pending`, the flag linuxd's threads already had). It is taken in one of three places: a `FutexWait` the thread sleeps in ends with `Interrupted` (`futex::interrupt`); a `FutexWait` it is about to make returns `Interrupted` instead of sleeping (checked under the bucket lock the sender takes, so one of the two sees it); or, when the thread next returns to its own code from an interrupt (the timer's at the latest), it enters the process's fault handler as for a fault, with the vector `fault::INTERRUPT` and its registers and flags in the frame (`fault::check_interrupt`, called where linuxd's threads are checked). `FaultReturn` continues it, exactly as after a fault. Not taken while the thread is inside its fault handler; dropped if the process has none | only the kernel can stop a thread that is running its own code, and only the kernel can end, or refuse, a futex wait without a lost wake-up |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
@@ -154,7 +155,7 @@ Risks worth naming now:
 | M3, rest | done and tested: compiler-rt builtins, libunwind, libc++abi, libc++ (section "The C++ runtime"); `run sdk-cxx-check`, `run sdk-rt-check` |
 | M4, sockets and waiting | done and tested for the calls listed: TCP and UDP on netd, `eventfd2`, `timerfd_create/settime/gettime`, `pipe`/`pipe2`, `socketpair` (AF_UNIX stream), `poll`/`ppoll`, `epoll_create1/ctl/pwait` (level, edge, one-shot, timeout) on netd's watch sets with several threads waiting on one instance, `/etc/resolv.conf` and `/etc/hosts` made up from the network's DNS server when the store has none (`user/prism-posix/src/net.rs`, `local.rs`). `run posix-check io`: 26 steps. `run posix-serve`: 18 steps (UDP over loopback, a DNS query answered through QEMU's resolver), then an HTTP server in one epoll loop |
 | Processes | done and tested: `posix_spawn`/`posix_spawnp` with file actions, `waitpid`, exit status, `kill` of a child, `getpid`/`getppid`, pipes and socket pairs shared with children, arguments and environment (section "Processes"). `run c-spawn-check`: 10 steps, on 2 and 4 CPUs; `run c-spawn-check loop 300` |
-| Signals | done and tested in the C library, no kernel change (section "Signals"): `run c-signal-check` (24 steps), its stress, and Ctrl-C at the console. Limits there: a handler waits for a running thread's next call |
+| Signals | done and tested, with K7 (section "Signals"): `run c-signal-check` (28 steps) on 2 and 4 CPUs, its stress, and Ctrl-C at the console |
 | libc-test | 105 of 119 functional and regression tests pass (section "libc-test"); `run libc-test` |
 | SDK | done and tested: `cargo xtask sdk` (`docs/native-sdk.md`): compiler wrappers, CMake toolchain file, pkg-config on the sysroot. `python tools/build_sdk_check.py`, then `run sdk-cmake-check a b` and `run sdk-pkg-check` |
 | M4, rest | done and tested: `select`, `pselect`, `sendmsg`/`recvmsg` without control messages (`run c-libc-check`, 44 steps). Not built: AF_UNIX sockets with names, shared file mappings, file locks, descriptor passing, IPv6, `EFD_SEMAPHORE`, frame-based sends for large buffers, the libuv backend |
@@ -427,9 +428,10 @@ inherited today are exactly those. `vfork` followed at once by `exec` is easier:
 `posix_spawn` with the child's set-up run in the parent's memory; it could be built on
 the start block by recording the calls made between the two.
 
-## Signals (done in the C library; no kernel change)
+## Signals (done in the C library; one kernel addition, K7)
 
-The kernel knows nothing of signals. They are the C library's
+The kernel knows nothing of signals; it has one call to interrupt a thread (K7 in the
+table). Signals are the C library's
 (`user/prism-posix/src/signal.rs`): a pending set a thread and one for the process, a mask
 a thread, the process's actions. What works: `sigaction` (SA_SIGINFO, SA_ONSTACK,
 SA_RESTART, SA_NODEFER, SA_RESETHAND), `sigprocmask`/`pthread_sigmask`, `sigpending`,
@@ -468,6 +470,26 @@ timer), SIGCHLD, SIGPIPE, SIGINT from the console, and the default actions.
   `FaultReturn` of the saved frame: every register and the flags come back exactly, with
   no register juggling in user mode.
 
+### Interrupting a thread (K7)
+
+Whoever makes a signal pending for a thread asks the kernel to interrupt it
+(`ThreadInterrupt`). For a signal for the process, the sleepers are poked as before and
+one thread that lets the signal in is interrupted, in turn.
+
+- The thread is **asleep in a futex wait**, or about to be: the wait returns
+  `Interrupted`. The library turns that into EINTR if a signal is waiting for the
+  thread, and into a wake-up without cause otherwise. musl then does what POSIX wants:
+  `sem_wait` returns EINTR (unless SA_RESTART), a condition variable or mutex waits
+  again after the handler ran.
+- The thread is **running**: the kernel enters the library's fault handler with the
+  vector `INTERRUPT`. If the thread is in its own code or in musl, the handler answers
+  with a jump into the dispatcher, which saves the SSE and AVX registers, runs what is
+  pending, restores them and resumes the interrupted code through the kernel's
+  `FaultReturn` (the same deliberate-fault path as for faults): every register and the
+  flags as they were. If the thread is inside a call into the bottom half, nothing runs
+  there; the interrupt is asked for again, so that a futex wait the call may be heading
+  for does not begin, and the call's edge runs the handler.
+
 ### Between processes, timers, the console
 
 `kill(child, sig)`: SIGKILL is procd's `link::KILL` as before. Any other signal goes
@@ -484,15 +506,17 @@ Otherwise they make it pending and poke the sleepers.
 
 ### Limits
 
-- **A handler does not interrupt a thread that is running its own code.** It runs at
-  that thread's next library call. (Ending the program by default does not wait.) To
-  change that the kernel would have to enter the fault handler of a running thread on
-  request: a small addition (a `ThreadInterrupt`, delivered like a fault with its own
-  vector), not built, not needed by the tests asked for.
-- A thread asleep on a C-library lock, condition variable or semaphore is woken for a
-  signal on a best effort: the word it sleeps on is the C library's, so a wake-up that
-  comes just before it sleeps is lost and the handler then runs when the wait ends.
-  Closing that also needs the kernel (a futex wait that a pending interrupt ends).
+- (Closed with K7:) a handler now interrupts a thread that is running its own code,
+  within a timer tick, and a thread asleep on a C-library lock, condition variable or
+  semaphore is woken for it without a lost wake-up. See "Interrupting a thread" below.
+- A handler does not run on a thread while that thread is inside a call into the
+  library's bottom half (its locks may be held): it runs at that call's edge. Calls
+  that sleep are ended for it; one that is busy for long without sleeping (a large read
+  from the store) delays the handler until it returns.
+- Delivery to a busy thread waits for the next interrupt on its CPU: the timer tick. On
+  the test machine a 30 ms alarm reached a spinning thread after 38 to 40 ms, and a
+  1 ms interval timer produced about 50 (2 CPUs) to 190 (4 CPUs) handler runs a
+  second, not 1,000.
 - A stack overflow cannot be caught on the alternate stack: the kernel writes the fault
   frame below the faulting stack pointer, and when that fails the thread ends. (The
   kernel has a per-thread fault stack, `FaultStack`; using it for this is not done.)
@@ -503,12 +527,15 @@ Otherwise they make it pending and poke the sleepers.
   default).
 - `ucontext_t` at a call's edge has no registers (they are only there for faults).
 
-Tests: `run c-signal-check` (24 steps: handlers and masks, the alternate stack, threads,
+Tests: `run c-signal-check` (28 steps: handlers and masks, the alternate stack, threads,
 `sigsuspend` and `sigwait`, faults with `siglongjmp` and with repair and resume, changed
 registers, SIGPIPE, children, SIGCHLD, a handler ending a blocked `read` (from the timer
 and from `pthread_kill`), SA_RESTART, `nanosleep` and `poll` ended early, the interval
-timer, `waitpid` ended early, a busy child ended by its alarm, and a stress of signals
-against threads), `run c-signal-check stress 8 2000`, and `c-signal-check int` typed at
+timer, `waitpid` ended early, a busy child ended by its alarm; a handler interrupting a
+loop that makes no calls, from the timer and from `pthread_kill`; four threads computing
+with carries and doubles under a 1 ms timer, every result as without it; a thread asleep
+on a semaphore or about to be, 200 times, each handler at once; a thread asleep on a
+condition variable; and a stress of signals against threads), `run c-signal-check stress 8 2000`, and `c-signal-check int` typed at
 the console with Ctrl-C.
 
 ## The C++ runtime (done)
@@ -707,10 +734,9 @@ native comes before the Node-specific work. The list, with its state:
    build systems. Neither source is on the build PC, and the PC has no GNU make (CMake
    and Ninja come with Visual Studio); the owner was asked for the three downloads.
 3. **Process spawn: done** (section "Processes"). `run c-spawn-check`, 10 steps.
-4. **POSIX signals: done** (section "Signals"), in the C library alone. Open, and
-   named there: a handler for a thread that is running its own code waits for that
-   thread's next call, and waits on C-library locks are interrupted on a best effort;
-   both would take a small kernel addition.
+4. **POSIX signals: done** (section "Signals"), with one kernel addition (K7,
+   `ThreadInterrupt`): handlers interrupt busy threads and threads asleep on C-library
+   locks.
 5. **libc-test subset: done** (section "libc-test"): 119 tests built, 105 pass; the
    other 14 are listed with their reasons, the 25 left out too.
 6. **C++ runtime: done** (section "The C++ runtime"): compiler-rt builtins, libunwind,

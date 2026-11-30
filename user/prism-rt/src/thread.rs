@@ -107,6 +107,12 @@ pub fn set_fault_stack(top: u64) -> Result<()> {
     check(crate::sys::syscall1(Syscall::FaultStack, top)).map(|_| ())
 }
 
+/// Interrupt the thread of this process with that index (`Syscall::ThreadInterrupt`): its
+/// futex wait ends with `Interrupted`, or it enters the fault handler from its own code.
+pub fn interrupt(index: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::ThreadInterrupt, index)).map(|_| ())
+}
+
 /// End a fault handler: the thread continues with the frame's registers and flags.
 pub fn fault_return(frame: *mut u64) -> ! {
     crate::sys::syscall1(Syscall::FaultReturn, frame as u64);

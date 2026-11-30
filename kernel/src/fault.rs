@@ -93,6 +93,31 @@ pub fn deliver(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64) -> bool {
     true
 }
 
+/// An interrupt was asked for the current native thread (`ThreadInterrupt`) and `frame`
+/// returns it to its own code: enter its program's fault handler instead, as for a fault,
+/// with `INTERRUPT` as the vector. Left pending while the thread is inside its handler
+/// already (the next return finds it), dropped if the program has no handler.
+pub fn check_interrupt(frame: &mut TrapFrame) {
+    if !frame.from_user() {
+        return;
+    }
+    let Some(cur) = crate::sched::current() else { return };
+    if cur.is_foreign() || !cur.interrupt_pending.load(Ordering::Acquire) || cur.state() != crate::obj::ThreadState::Running {
+        return;
+    }
+    if cur.in_fault.load(Ordering::Relaxed) {
+        return;
+    }
+    cur.interrupt_pending.store(false, Ordering::Release);
+    let (vector, error) = (frame.vector, frame.error_code);
+    frame.vector = prism_abi::fault::INTERRUPT;
+    frame.error_code = 0;
+    // (Without a handler, or if its stack cannot take the frame, the thread just goes on.)
+    let _ = deliver(&cur, frame, 0);
+    frame.vector = vector;
+    frame.error_code = error;
+}
+
 /// `FaultReturn(frame)`: load the registers and flags of the frame at `ptr`. The value
 /// for rax comes back to the syscall path, which stores it.
 pub fn resume(t: &Arc<Thread>, f: &mut TrapFrame, ptr: u64) -> Result<u64, Error> {

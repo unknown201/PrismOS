@@ -11,6 +11,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
+#include <semaphore.h>
 #include <setjmp.h>
 #include <signal.h>
 #include <spawn.h>
@@ -573,6 +574,217 @@ static void interrupts(void)
 	signal(SIGUSR1, SIG_DFL);
 }
 
+/* --- busy threads, threads asleep on locks -------------------------------------------------- */
+
+static long since(const struct timespec *a)
+{
+	struct timespec b;
+	clock_gettime(CLOCK_MONOTONIC, &b);
+	return (b.tv_sec - a->tv_sec) * 1000 + (b.tv_nsec - a->tv_nsec) / 1000000;
+}
+
+static void *spinner(void *arg)
+{
+	(void)arg;
+	ready++;
+	/* No call into the C library: only an interrupt gets a handler in here. */
+	while (!got[SIGUSR1]);
+	return (void *)(long)(last_thread == (long)pthread_self());
+}
+
+/* Work whose result shows a register, a flag or an SSE register that came back wrong:
+ * carries from one addition into the next, and sums of doubles, in a loop without calls. */
+__attribute__((noinline)) static unsigned long churn(unsigned long seed, long rounds, double *sum_out)
+{
+	unsigned __int128 wide = seed;
+	unsigned long a = seed, b = ~seed, c = 12345;
+	double x = 1.0, y = 0.5, sum = 0;
+	for (long i = 0; i < rounds; i++) {
+		wide = wide * 6364136223846793005ULL + 1442695040888963407ULL + (wide >> 64);
+		a += (unsigned long)(wide >> 64) + (a < b);
+		b ^= a + (c > a);
+		c = c * 31 + (b >> 7);
+		x = x * 1.0000001 + y;
+		y = y * 0.9999999 + 1e-9;
+		sum += x - y;
+	}
+	*sum_out = sum;
+	return a ^ b ^ c ^ (unsigned long)wide;
+}
+
+static atomic_long ticks;
+
+__attribute__((noinline)) static double scribble(double v)
+{
+	/* The handler uses registers and SSE freely. */
+	volatile double q = v * 3.5 + 1.25;
+	volatile unsigned long r = (unsigned long)q * 0x9e3779b97f4a7c15UL;
+	return q / (double)(r | 1);
+}
+
+static void tick(int sig)
+{
+	(void)sig;
+	ticks++;
+	scribble((double)ticks);
+}
+
+struct churner {
+	pthread_t thread;
+	unsigned long want, got;
+	double want_sum, got_sum;
+	long rounds;
+	int passes, wrong;
+};
+
+static void *churning(void *arg)
+{
+	struct churner *c = arg;
+	for (int i = 0; i < c->passes; i++) {
+		/* The reference was made before the timer ran (below). */
+		c->got = churn(42, c->rounds, &c->got_sum);
+		if (c->got != c->want || c->got_sum != c->want_sum) c->wrong++;
+	}
+	return NULL;
+}
+
+static atomic_int sem_rounds, sem_back;
+static sem_t the_sem;
+
+static void *sem_sleeper(void *arg)
+{
+	int rounds = *(int *)arg;
+	for (int i = 0; i < rounds; i++) {
+		sem_rounds++;
+		/* Ends with EINTR if the signal finds it asleep (or going to sleep); if the
+		 * handler ran just before, it sleeps until the main thread posts. */
+		sem_wait(&the_sem);
+		sem_back++;
+	}
+	return NULL;
+}
+
+static pthread_mutex_t held = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t never = PTHREAD_COND_INITIALIZER;
+static atomic_int release;
+
+static void *cond_sleeper(void *arg)
+{
+	(void)arg;
+	pthread_mutex_lock(&held);
+	ready++;
+	while (!release) pthread_cond_wait(&never, &held);
+	pthread_mutex_unlock(&held);
+	return (void *)(long)got[SIGUSR1];
+}
+
+static void busy_threads(void)
+{
+	struct timespec a;
+	/* A handler for a thread that is busy in its own code and makes no calls. */
+	install(SIGALRM, count, 0);
+	got[SIGALRM] = 0;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	after(30);
+	volatile unsigned long spins = 0;
+	while (!got[SIGALRM]) spins++;
+	long alarm_ms = since(&a);
+	struct sigaction sa = { .sa_flags = SA_SIGINFO };
+	sa.sa_sigaction = info_handler;
+	sigaction(SIGUSR1, &sa, NULL);
+	got[SIGUSR1] = 0;
+	ready = 0;
+	pthread_t t;
+	void *on_it = NULL;
+	pthread_create(&t, NULL, spinner, NULL);
+	while (!ready) nap(1);
+	nap(5);
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	pthread_kill(t, SIGUSR1);
+	pthread_join(t, &on_it);
+	long kill_ms = since(&a);
+	step("a handler interrupts a busy loop that makes no calls: SIGALRM in this thread, pthread_kill in another", alarm_ms >= 25 && alarm_ms < 500 && kill_ms < 500 && on_it, "after %ld ms (%lu spins) and %ld ms", alarm_ms, spins, kill_ms);
+
+	/* Threads computing while a timer interrupts them every millisecond: the results
+	 * must be what they are without the timer. */
+	enum { N = 4 };
+	struct churner c[N] = { 0 };
+	long rounds = 1600000;
+	double want_sum;
+	unsigned long want = churn(42, rounds, &want_sum);
+	install(SIGALRM, tick, SA_RESTART);
+	ticks = 0;
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	for (int i = 0; i < N; i++) {
+		c[i] = (struct churner){ .want = want, .want_sum = want_sum, .rounds = rounds, .passes = 300 };
+		pthread_create(&c[i].thread, NULL, churning, &c[i]);
+	}
+	/* The timer's signals are for the computing threads, not for this one. */
+	sigset_t alarm, old;
+	sigemptyset(&alarm);
+	sigaddset(&alarm, SIGALRM);
+	pthread_sigmask(SIG_BLOCK, &alarm, &old);
+	setitimer(ITIMER_REAL, &(struct itimerval){ { 0, 1000 }, { 0, 1000 } }, NULL);
+	int wrong = 0;
+	for (int i = 0; i < N; i++) {
+		pthread_join(c[i].thread, NULL);
+		wrong += c[i].wrong;
+	}
+	setitimer(ITIMER_REAL, &(struct itimerval){ { 0, 0 }, { 0, 0 } }, NULL);
+	signal(SIGALRM, SIG_IGN);
+	pthread_sigmask(SIG_SETMASK, &old, NULL);
+	long ms = since(&a);
+	step("4 threads computing under a 1 ms timer: every result as without it (registers, flags, SSE intact)", wrong == 0 && ticks >= 20, "%ld handler runs in %ld ms, %d results wrong", (long)ticks, ms, wrong);
+	signal(SIGALRM, SIG_DFL);
+
+	/* A thread asleep on a semaphore, or just going to sleep: the handler runs at once. */
+	int rounds_sem = 200, late = 0, ended = 0;
+	sem_init(&the_sem, 0, 0);
+	install(SIGUSR1, count, 0);
+	sem_rounds = sem_back = 0;
+	pthread_create(&t, NULL, sem_sleeper, &rounds_sem);
+	for (int i = 0; i < rounds_sem; i++) {
+		while (sem_rounds <= i) sched_yield();
+		/* Sometimes before it sleeps, sometimes after. */
+		for (volatile int k = 0; k < (i % 7) * 300; k++);
+		if (i % 3 == 0) nap(1);
+		int before = got[SIGUSR1];
+		clock_gettime(CLOCK_MONOTONIC, &a);
+		pthread_kill(t, SIGUSR1);
+		while (got[SIGUSR1] == before && since(&a) < 2000) sched_yield();
+		if (got[SIGUSR1] == before) late++;
+		/* Back by itself (EINTR)? Otherwise it sleeps on, rightly, and is let go. */
+		for (int k = 0; k < 2000 && sem_back <= i; k++) sched_yield();
+		if (sem_back > i) ended++;
+		else sem_post(&the_sem);
+		while (sem_back <= i) sched_yield();
+	}
+	pthread_join(t, NULL);
+	step("a thread asleep on a semaphore, or about to be: the handler runs at once, 200 times", late == 0, "%d late; %d of the waits ended with EINTR", late, ended);
+
+	/* A thread asleep on a condition variable: the handler runs, the wait goes on. */
+	got[SIGUSR1] = 0;
+	ready = release = 0;
+	void *seen = NULL;
+	pthread_create(&t, NULL, cond_sleeper, NULL);
+	while (!ready) nap(1);
+	pthread_mutex_lock(&held);
+	pthread_mutex_unlock(&held);
+	nap(5);
+	clock_gettime(CLOCK_MONOTONIC, &a);
+	pthread_kill(t, SIGUSR1);
+	while (!got[SIGUSR1] && since(&a) < 2000) sched_yield();
+	long cond_ms = since(&a);
+	int still = pthread_tryjoin_np(t, NULL) == EBUSY;
+	pthread_mutex_lock(&held);
+	release = 1;
+	pthread_cond_broadcast(&never);
+	pthread_mutex_unlock(&held);
+	pthread_join(t, &seen);
+	step("a thread asleep on a condition variable: its handler runs at once and the wait goes on", got[SIGUSR1] == 1 && cond_ms < 500 && still && seen, "%ld ms", cond_ms);
+	signal(SIGUSR1, SIG_DFL);
+}
+
 /* --- stress: signals against threads ------------------------------------------------------- */
 
 static atomic_long raised, handled, crossed, acked[64];
@@ -668,6 +880,7 @@ int main(int argc, char **argv)
 		faults();
 		pipes_and_children();
 		interrupts();
+		busy_threads();
 		stress(4, 500);
 	}
 	puts(failed ? "c-signal-check: FAILED" : "c-signal-check: OK");

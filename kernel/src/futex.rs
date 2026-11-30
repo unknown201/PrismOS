@@ -311,6 +311,13 @@ pub fn wait_native(t: &Arc<Thread>, addr: u64, val: u32, timeout_us: u64) -> Res
             t.set_state(ThreadState::Running);
             return Err(Error::WouldBlock);
         }
+        // An interrupt asked for before the wait began (`ThreadInterrupt`): under the
+        // lock its sender takes to end a wait, so one or the other sees it.
+        if t.interrupt_pending.swap(false, Ordering::AcqRel) {
+            drop(w);
+            t.set_state(ThreadState::Running);
+            return Err(Error::Interrupted);
+        }
         w.push(Waiter { native: true, key, bitset: u32::MAX, thread: t.clone(), deadline, addr, val, since: now });
         PARKED.fetch_add(1, Ordering::Relaxed);
     }
@@ -405,11 +412,15 @@ pub fn wake_in(process: &Arc<crate::obj::Process>, addr: u64, max: u32) -> u64 {
 pub fn interrupt(t: &Arc<Thread>) -> bool {
     // Its bucket is not known from the thread: every bucket is looked at (a signal is
     // rare beside waits and wakes, and a bucket holds a few entries).
-    let mut found = false;
+    let (mut found, mut native) = (false, false);
     for b in &WAITERS {
         let mut w = b.lock();
         let before = w.len();
-        w.retain(|x| !Arc::ptr_eq(&x.thread, t));
+        w.retain(|x| {
+            let it = Arc::ptr_eq(&x.thread, t);
+            native |= it && x.native;
+            !it
+        });
         if w.len() != before {
             PARKED.fetch_sub(before - w.len(), Ordering::Relaxed);
             found = true;
@@ -417,7 +428,12 @@ pub fn interrupt(t: &Arc<Thread>) -> bool {
         }
     }
     if found && t.state() == ThreadState::BlockedFutex {
-        sched::complete(t, EINTR as u64, 0);
+        // A native thread's wait (`ThreadInterrupt`) ends with the kernel's own error;
+        // the interrupt is taken by that.
+        if native {
+            t.interrupt_pending.store(false, Ordering::Release);
+        }
+        sched::complete(t, if native { prism_abi::Error::Interrupted as i64 as u64 } else { EINTR as u64 }, 0);
     }
     found
 }

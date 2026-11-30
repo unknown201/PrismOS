@@ -24,10 +24,17 @@
 //! sleep says what it sleeps on (`sleeping`), and whoever makes a signal pending pokes
 //! that: the sleeper's version word or its notification, so the wake-up cannot be lost.
 //! The call returns EINTR, the handler runs at the call's edge, and the call starts again
-//! if every handler that ran has SA_RESTART and the call is one that restarts. A thread
-//! asleep on a C-library lock, condition or semaphore is woken on a best effort (its word
-//! is the C library's; a wake-up before it sleeps is lost, and it then takes the signal
-//! when its wait ends). A thread running its own code takes a signal at its next call.
+//! if every handler that ran has SA_RESTART and the call is one that restarts.
+//!
+//! **A thread running its own code, or asleep on a word of the C library's** (a lock, a
+//! condition, a semaphore) is interrupted through the kernel (`ThreadInterrupt`, K7): a
+//! futex wait ends, or is not begun, with `Interrupted`; a running thread enters the
+//! fault handler from wherever it is, with the vector `INTERRUPT`. If it is in its own
+//! code (or the C library's upper half) its handlers run there and then, the registers
+//! and flags as the kernel saved them and the SSE and AVX state saved here around them.
+//! If it is inside a call into this library (`depth`), nothing runs: this library's
+//! locks may be held, and the call's edge is near; the interrupt is asked for again, so
+//! a futex wait the call may be heading for does not begin.
 //!
 //! **Timers**: `setitimer(ITIMER_REAL)` and `alarm` are kept by one thread here, which
 //! sends SIGALRM. That thread, the one listening to procd and the console's reader carry
@@ -108,6 +115,11 @@ struct Thread {
     sleep_lock: core::sync::atomic::AtomicBool,
     sleep_kind: AtomicU64,
     sleep_on: AtomicU64,
+    /// A thread of the C program's runs under this index (not one of the library's own).
+    live: core::sync::atomic::AtomicBool,
+    /// How deep the thread is in calls into this library (`__prism_call`): no handler
+    /// runs on it from an interrupt while it is.
+    depth: AtomicU64,
 }
 
 /// A `Wake` (its address): poked by a `notify`.
@@ -164,7 +176,7 @@ impl Drop for Sleeping {
 }
 
 static THREADS: [Thread; prism_abi::MAX_THREADS_PER_PROCESS as usize] =
-    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0), sleep_lock: core::sync::atomic::AtomicBool::new(false), sleep_kind: AtomicU64::new(0), sleep_on: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
+    [const { Thread { mask: AtomicU64::new(0), pending: AtomicU64::new(0), alt_base: AtomicU64::new(0), alt_size: AtomicU64::new(0), resume: AtomicU64::new(0), sleep_lock: core::sync::atomic::AtomicBool::new(false), sleep_kind: AtomicU64::new(0), sleep_on: AtomicU64::new(0), live: core::sync::atomic::AtomicBool::new(false), depth: AtomicU64::new(0) } }; prism_abi::MAX_THREADS_PER_PROCESS as usize];
 /// Signals for the process: any thread that does not block one takes it.
 static PROCESS: AtomicU64 = AtomicU64::new(0);
 /// Bumped whenever a signal is made pending: `sigsuspend` and `sigtimedwait` sleep on it.
@@ -182,6 +194,30 @@ pub(crate) fn thread_started(index: u64, mask: u64) {
     t.pending.store(0, Ordering::Release);
     t.alt_size.store(0, Ordering::Release);
     t.resume.store(0, Ordering::Release);
+    t.depth.store(0, Ordering::Release);
+    t.live.store(true, Ordering::Release);
+}
+
+/// The calling thread ends.
+pub(crate) fn thread_ended() {
+    me().live.store(false, Ordering::Release);
+}
+
+/// The calling thread enters a call into this library, and leaves it.
+pub(crate) fn enter() {
+    me().depth.fetch_add(1, Ordering::Relaxed);
+}
+
+pub(crate) fn leave() {
+    me().depth.fetch_sub(1, Ordering::Relaxed);
+}
+
+/// Have the kernel interrupt a thread (not the caller: it is in a call and looks at its
+/// signals at the call's edge).
+fn interrupt(index: usize) {
+    if index as u64 != prism_rt::thread_block().thread_index {
+        let _ = thread::interrupt(index as u64);
+    }
 }
 
 pub(crate) fn mask() -> u64 {
@@ -202,6 +238,18 @@ pub fn send_process(sig: u32) {
                 t.poke();
             }
         }
+        // And one thread that lets the signal in is interrupted, whatever it is doing:
+        // the caller itself if it does (it takes the signal at this call's edge).
+        let open = |t: &Thread| t.live.load(Ordering::Relaxed) && t.mask.load(Ordering::Relaxed) & bit(sig) == 0;
+        let own = prism_rt::thread_block().thread_index as usize % THREADS.len();
+        if !open(&THREADS[own]) {
+            // (Taking turns, so that one thread does not take every signal of a timer.)
+            static TURN: AtomicU64 = AtomicU64::new(0);
+            let from = TURN.fetch_add(1, Ordering::Relaxed) as usize;
+            if let Some(index) = (0..THREADS.len()).map(|k| (from + k) % THREADS.len()).find(|&i| open(&THREADS[i])) {
+                interrupt(index);
+            }
+        }
     }
 }
 
@@ -214,6 +262,7 @@ pub fn send_thread(tid: i64, sig: u32) -> R {
         THREADS[tid as usize - 1].pending.fetch_or(bit(sig), Ordering::AcqRel);
         ARRIVED.notify();
         THREADS[tid as usize - 1].poke();
+        interrupt(tid as usize - 1);
     }
     Ok(0)
 }
@@ -582,6 +631,25 @@ extern "C" fn fault_entry(frame: *mut u64) -> ! {
     }
     // SAFETY: the kernel's frame (`prism_abi::fault::WORDS` words).
     let w = unsafe { core::slice::from_raw_parts(frame, f::WORDS) };
+    if w[f::VECTOR] == f::INTERRUPT {
+        // Not a fault: another thread asked for this one to be interrupted, for a signal.
+        if !waiting() {
+            thread::fault_return(frame);
+        }
+        if t.depth.load(Ordering::Relaxed) != 0 {
+            // Inside a call into this library: its edge handles the signal. Asked for
+            // again, so that a futex wait the call may be about to make does not begin.
+            let _ = thread::interrupt(prism_rt::thread_block().thread_index);
+            thread::fault_return(frame);
+        }
+        // In the program's own code: its handlers run now, below the interrupted stack.
+        let mut jump = [0u64; f::WORDS];
+        jump.copy_from_slice(w);
+        jump[f::RIP] = dispatch as *const () as usize as u64;
+        jump[f::RSP] = ((frame as u64 - 64) & !15) - 8;
+        jump[f::RDI] = frame as u64;
+        thread::fault_return(jump.as_mut_ptr());
+    }
     let (sig, _) = fault_signal(w[f::VECTOR], w[f::ERROR]);
     let action = ACTIONS.lock()[sig as usize];
     // No handler, or the signal is blocked or ignored: a fault cannot be waited out.
@@ -637,6 +705,22 @@ extern "C" fn dispatch(frame: *mut u64) -> ! {
         } else {
             asm!("fxsave64 [{}]", in(reg) regs.0.as_mut_ptr(), options(nostack));
         }
+    }
+    if w[f::VECTOR] == f::INTERRUPT {
+        // An interrupt for signals (`fault_entry`): what is pending for this thread runs
+        // here, as at a call's edge, and the interrupted code goes on.
+        run_pending(None);
+        // SAFETY: the area saved above.
+        unsafe {
+            if xsave {
+                asm!("xrstor64 [{}]", in(reg) regs.0.as_ptr(), in("eax") u32::MAX, in("edx") u32::MAX, options(nostack));
+            } else {
+                asm!("fxrstor64 [{}]", in(reg) regs.0.as_ptr(), options(nostack));
+            }
+        }
+        t.resume.store(frame as u64, Ordering::Release);
+        // SAFETY: as at the end of this function.
+        unsafe { asm!("ud2", options(noreturn)) }
     }
     let mut info = [0u8; 128];
     info[8..12].copy_from_slice(&code.to_le_bytes());
@@ -755,6 +839,7 @@ pub fn itimer(which: i64, new: i64, old: i64) -> R {
 
 /// A C program's start: faults go to signals from here on.
 pub fn init() {
+    THREADS[0].live.store(true, Ordering::Release);
     if thread::set_fault_handler(Some(fault_entry)).is_err() {
         dprintln!("prism-posix: no fault handler: a fault ends the thread it happens on, without a signal");
     }
