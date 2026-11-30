@@ -135,6 +135,7 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
     }
     if frame.vector >= 32 {
         crate::foreign::check_interrupt(frame);
+        crate::fault::check_interrupt(frame);
     }
     crate::sched::finish(frame)
 }

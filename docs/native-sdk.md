@@ -123,9 +123,7 @@ that is not there returns `ENOSYS` (and says so once on the console); it never p
 A program that starts others lists `spawn` in its manifest and uses `posix_spawn`: the
 child is another installed program, named by the last part of the path, with no service
 its parent lacks; pipes and socket pairs go to it, files and sockets do not.
-Signals work as POSIX describes, with one difference to know: a handler runs when its
-thread is in, or next enters, a library call (a thread busy in its own code is not
-interrupted; a signal whose default ends the program does end a busy program).
+Signals work as POSIX describes; a handler reaches a busy thread within a timer tick.
 Not there today: `fork` and `exec`, shared libraries and `dlopen`, users and groups,
 `/proc`.
 

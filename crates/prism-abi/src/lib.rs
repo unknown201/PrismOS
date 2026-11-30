@@ -187,6 +187,14 @@ pub enum Syscall {
     /// (frame): end a fault handler: the registers, rip, rsp and status flags of the
     /// `FaultFrame` at `frame` are loaded and the thread continues there.
     FaultReturn = 99,
+    /// (thread index): interrupt a native thread of the caller's own process. If it sleeps
+    /// in `FutexWait`, or enters one before anything else takes the interrupt, the wait
+    /// ends with `Interrupted`. Otherwise, when it next returns to its own code from an
+    /// interrupt (the timer's at the latest), it enters the process's fault handler with
+    /// `fault::INTERRUPT` as the vector and its registers in the frame, as for a fault;
+    /// `FaultReturn` continues it. One interrupt is remembered a thread; it waits while
+    /// the thread is inside its fault handler. A C library's signals are built on it.
+    ThreadInterrupt = 100,
     /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
@@ -348,6 +356,7 @@ impl Syscall {
             97 => FaultHandler,
             98 => FaultStack,
             99 => FaultReturn,
+            100 => ThreadInterrupt,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -619,6 +628,9 @@ pub mod fault {
     pub const ERROR: usize = 19;
     /// The address a page fault was for (0 for other exceptions).
     pub const ADDRESS: usize = 20;
+    /// `VECTOR` of a frame that is no CPU exception: the thread was interrupted on request
+    /// (`Syscall::ThreadInterrupt`).
+    pub const INTERRUPT: u64 = 0x200;
     pub const WORDS: usize = 21;
     pub const BYTES: usize = WORDS * 8;
     pub const ERROR_PRESENT: u64 = 1;

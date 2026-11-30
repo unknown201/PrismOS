@@ -279,6 +279,22 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(0)
         }
         Syscall::FaultReturn => ok(crate::fault::resume(cur, f, a)?),
+        Syscall::ThreadInterrupt => {
+            if cur.is_foreign() {
+                return Err(Error::InvalidArgument);
+            }
+            // A thread of the caller's own process, by its index: nothing of another
+            // process can be named.
+            let target = proc_.threads.lock().iter().filter_map(alloc::sync::Weak::upgrade).find(|t| t.index as u64 == a).ok_or(Error::InvalidArgument)?;
+            target.interrupt_pending.store(true, core::sync::atomic::Ordering::Release);
+            // Asleep on a futex word: the wait ends now. (About to sleep on one: its wait
+            // finds the interrupt under the bucket's lock.) Running: `fault::check_interrupt`
+            // takes it at the next return to its code from an interrupt.
+            if target.state() == ThreadState::BlockedFutex {
+                crate::futex::interrupt(&target);
+            }
+            ok(0)
+        }
         Syscall::FutexWait => {
             if cur.is_foreign() {
                 return Err(Error::InvalidArgument);

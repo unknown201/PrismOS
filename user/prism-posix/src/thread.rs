@@ -38,6 +38,7 @@ pub fn set_clear_address(addr: i64) -> R {
 
 /// The calling thread ends (the C library's `exit` call: one thread, not the program).
 pub fn exit_thread() -> ! {
+    crate::signal::thread_ended();
     sys::thread_exit_clearing(prism_rt::thread_block().local)
 }
 
@@ -146,16 +147,19 @@ pub fn futex(addr: i64, op: i64, val: i64, timeout: i64, _addr2: i64, _val3: i64
                 // 0 means "no timeout" to the kernel: a timeout of nothing is one microsecond.
                 (sec as u64).saturating_mul(1_000_000).saturating_add((nsec as u64).div_ceil(1000)).max(1)
             };
-            // A signal for this thread wakes it on a best effort (the word is the C
-            // library's; see `signal.rs`): the handler runs at this call's edge and the C
-            // library waits again where its wait is not one a signal ends.
+            // A signal for this thread ends the wait, or keeps it from beginning (the
+            // kernel's `ThreadInterrupt`; see `signal.rs`): the handler runs at this
+            // call's edge and the C library waits again where its wait is not one a
+            // signal ends.
             let _asleep = crate::signal::sleeping(crate::signal::SLEEP_FUTEX, addr as u64);
             if crate::signal::waiting() {
                 return Err(crate::signal::EINTR);
             }
             match thread::futex_wait(addr as *const core::sync::atomic::AtomicU32, val as u32, us) {
                 _ if crate::signal::waiting() => Err(crate::signal::EINTR),
-                Ok(()) => Ok(0),
+                // Interrupted for a signal another thread took meanwhile: a wake-up
+                // without cause, which a futex wait may always have.
+                Ok(()) | Err(Error::Interrupted) => Ok(0),
                 Err(Error::WouldBlock) => Err(EAGAIN),
                 Err(Error::TimedOut) => Err(ETIMEDOUT),
                 Err(Error::Fault) => Err(EFAULT),
