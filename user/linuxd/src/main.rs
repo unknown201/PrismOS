@@ -415,8 +415,11 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
     let (tcap, index) = process::new_thread(process, loaded.entry, loaded.rsp, priority).map_err(|e| alloc::format!("thread: errno {e}"))?;
 
     let mut fds = Vec::new();
+    // Open for reading and writing, as a terminal's three descriptors are on Linux: libuv
+    // (Node.js) takes a terminal whose F_GETFL says O_RDONLY as not writable, and every
+    // console.log failed with EPIPE without a write being tried.
     for _ in 0..3 {
-        fds.push(Some(Fd::new(FdKind::Console, 0, 0)));
+        fds.push(Some(Fd::new(FdKind::Console, crate::linux::O_RDWR, 0)));
     }
     let cwd = vfs.lookup("/").unwrap_or(vfs::ROOT);
     st.tasks[slot] = Some(alloc::sync::Arc::new(TaskCell::new(Task {
@@ -652,13 +655,7 @@ pub fn teardown(cell: alloc::sync::Arc<TaskCell>) {
 fn reply_for(act: &Action, regs: &Regs) -> ipc::Message<'static> {
     match act {
         Action::Ret(v) => ipc::Message::new(REPLY_RETURN).word(*v as u64),
-        Action::Regs => {
-            let mut m = ipc::Message::new(REPLY_REGISTERS);
-            for w in regs.0 {
-                m = m.word(w);
-            }
-            m
-        }
+        Action::Regs => regs.reply(),
         Action::Kill => ipc::Message::new(REPLY_KILL),
         Action::Park(_) => ipc::Message::new(REPLY_PARK),
     }
@@ -1484,11 +1481,7 @@ fn serve(ep: CapSlot) -> ! {
 
 /// Resume a parked thread with full registers (a signal frame, or a result with a frame on top).
 pub fn resume_regs(capslot: CapSlot, regs: &Regs) {
-    let mut m = ipc::Message::new(REPLY_REGISTERS);
-    for w in regs.0 {
-        m = m.word(w);
-    }
-    let _ = m;
+    let _ = regs.reply();
     if let Err(e) = thread::foreign_resume(capslot) {
         dprintln!("linuxd: resume failed: {e:?}");
     }

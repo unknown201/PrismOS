@@ -1,0 +1,11 @@
+# A signal taken between any two instructions (linux/signal-async/signal_async.rs, built by
+# tools/build_linux_rust.py): the interrupted code finds its flags and registers as they
+# were. `run signal-async` prints `signal-async: OK`.
+[program]
+name = "signal-async"
+abi = "linux"
+
+[[component]]
+name = "signal-async"
+binary = "signal-async"
+latency_class = "interactive"

@@ -1,0 +1,20 @@
+# Runtime probe (docs/app-compat-status.md): Node.js's tiny HTTP server on port 8080 of an
+# address of its own, asked from outside (a program started at the console has no network
+# to listen on). node-probe's binary and root file system (tools/build_app_compat.py node-probe).
+[program]
+name = "node-serve"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service node-probe --service node-serve`.
+optional = true
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "node-serve"
+binary = "node-probe"
+args = "/probe/server.js"
+rootfs = "node-probe-rootfs.tar"
+mounts = ["/tmp=memory:tmp size=64M"]
+latency_class = "interactive"
+movable = false
+trace = false

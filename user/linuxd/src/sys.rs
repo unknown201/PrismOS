@@ -316,7 +316,14 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         SYS_DUP3 => ret(dup(t, a[0], Some(a[1]), a[2] as u32)),
         SYS_IOCTL => ret(ioctl(t, a[0], a[1], a[2])),
         SYS_STATFS | SYS_FSTATFS => ret(statfs(t, nr == SYS_FSTATFS, a[0], a[1])),
-        SYS_SENDFILE => ret(sendfile(t, a)),
+        // A full send buffer blocks a blocking TCP socket's sendfile as it does its write
+        // (nothing was sent and no position moved: the call runs again when woken). It
+        // answered EAGAIN, which a plain sendfile loop takes for an error: seen once
+        // netd stopped kicking the card for every frame and the buffer could fill.
+        SYS_SENDFILE => match sendfile(t, a) {
+            Err(EAGAIN) if crate::net::is_stream(t, a[0]) && t.fd(a[0]).is_ok_and(|f| f.flags() & O_NONBLOCK == 0) => Action::Park(Wait::Socket { deadline: None }),
+            r => ret(r),
+        },
         SYS_PIPE => ret(crate::pipe::pipe2(t, a[0], 0)),
         SYS_PIPE2 => ret(crate::pipe::pipe2(t, a[0], a[1] as u32)),
 

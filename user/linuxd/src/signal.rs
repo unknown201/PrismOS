@@ -406,7 +406,10 @@ fn push_frame(t: &mut Task, ti: usize, regs: &mut Regs, sig: u64, info: &SigInfo
     for (i, r) in MC_REGS.iter().enumerate() {
         put(b, MC_OFF + i * 8, regs.0[*r]);
     }
-    put(b, MC_OFF + 17 * 8, 0x202); // eflags
+    // eflags: the interrupted code's status flags and DF, which rt_sigreturn gives back
+    // (a handler entered from an interrupt, as Go's preemption signal is, lands between
+    // any two instructions: a compare and its branch among them).
+    put(b, MC_OFF + 17 * 8, 0x202 | (regs.1 & RFLAGS_USER));
     put(b, MC_OFF + 18 * 8, 0x33 | (0x2b << 48)); // cs, ss
     put(b, MC_OFF + 21 * 8, saved_mask); // oldmask
     put(b, MC_OFF + 22 * 8, info.addr); // cr2
@@ -428,6 +431,8 @@ fn push_frame(t: &mut Task, ti: usize, regs: &mut Regs, sig: u64, info: &SigInfo
     regs.0[R_RSI] = frame + INFO_OFF as u64;
     regs.0[R_RDX] = frame + UC_OFF;
     regs.0[R_RAX] = 0;
+    // The handler starts with the flags clear (DF above all: the ABI's function entry state).
+    regs.1 = 0;
     regs.0[R_R10] = fpstate;
     regs.0[R_R8] = handler;
     regs.0[R_RIP] = TRAMPOLINE;
@@ -444,6 +449,7 @@ pub fn sigreturn(t: &mut Task, ti: usize, regs: &mut Regs) -> Result<(), i64> {
     for (i, r) in MC_REGS.iter().enumerate() {
         regs.0[*r] = get(b, mc + i * 8);
     }
+    regs.1 = get(b, mc + 17 * 8) & RFLAGS_USER;
     t.threads[ti].sigmask = get(b, MASK_OFF - UC_OFF as usize) & !UNBLOCKABLE;
     Ok(())
 }

@@ -1,0 +1,17 @@
+# Diagnostic (docs/app-compat-status.md): Cloudreve's first start repeated on a fresh data
+# folder, to count how often its Go runtime dies. `run cloudreve-loop sh /loop.sh 20 GODEBUG=...`.
+# The binary is not in the repository (tools/build_app_compat.py cloudreve-loop).
+[program]
+name = "cloudreve-loop"
+abi = "linux"
+# Never a boot-image seed: `cargo xtask probe-boot --service cloudreve-loop`.
+optional = true
+
+[[component]]
+name = "cloudreve-loop"
+binary = "busybox"
+args = "sh /loop.sh 10"
+rootfs = "cloudreve-loop-rootfs.tar"
+mounts = ["/tmp=memory:tmp size=64M"]
+movable = false
+trace = false

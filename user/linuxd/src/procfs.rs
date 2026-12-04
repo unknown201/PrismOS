@@ -137,7 +137,9 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
             }).collect() } else { Vec::new() };
             let mut cmdline = t.argv.join("\0");
             cmdline.push('\0');
-            Some((t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline))
+            // Its own mappings only: another process's layout is not for a relative to read.
+            let maps = if t.pid == pid { t.mm.maps() } else { String::new() };
+            Some((t.pid, comm, exe, stat, status, alloc::format!("{virtual_pages} {resident} 0 0 0 {resident} 0\n"), mounts, fds, cmdline, maps))
         }).collect();
     // The viewer busy elsewhere (another of its threads in a call): its /proc stays as it
     // was this time.
@@ -178,11 +180,14 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
         vfs.put_file("/proc/meminfo", alloc::format!("MemTotal:\t{} kB\nMemFree:\t{} kB\nMemAvailable:\t{} kB\nBuffers:\t0 kB\nCached:\t{} kB\nShmem:\t{} kB\nSwapTotal:\t0 kB\nSwapFree:\t0 kB\n", total * 4, free * 4, free * 4, cached_kb, crate::mm::SHARED_BYTES.load(core::sync::atomic::Ordering::Relaxed) >> 10).as_bytes());
     }
     vfs.put_file("/proc/filesystems", b"nodev\ttmpfs\nnodev\tproc\nnodev\tcasfs\n");
-    for (process, comm, exe, stat, status, statm, mounts, fds, cmdline) in snapshots {
+    for (process, comm, exe, stat, status, statm, mounts, fds, cmdline, maps) in snapshots {
         for base in [alloc::format!("/proc/{process}"), String::from("/proc/self")] {
             if base == "/proc/self" && process != pid { continue; }
             for (name, bytes) in [("stat", stat.as_bytes()), ("status", status.as_bytes()), ("statm", statm.as_bytes()), ("comm", comm.as_bytes()), ("mounts", mounts.as_bytes()), ("cmdline", cmdline.as_bytes())] {
                 vfs.put_file(&alloc::format!("{base}/{name}"), bytes);
+            }
+            if process == pid {
+                vfs.put_file(&alloc::format!("{base}/maps"), maps.as_bytes());
             }
             for directory in ["fd", "fdinfo"] {
                 if let Ok(node) = vfs.mkdir_p(&alloc::format!("{base}/{directory}")) && want_fds {

@@ -852,6 +852,15 @@ pub mod foreign {
     pub const FAULT_VECTOR: usize = 18;
     pub const FAULT_CODE: usize = 19;
     pub const FAULT_ADDR: usize = 20;
+    /// The thread's rflags, after the fault words in every register message (words 18..=20
+    /// are zero in a syscall or interrupt message). A `REPLY_REGISTERS` that carries this
+    /// word sets the flags in `RFLAGS_USER`; a shorter reply leaves the thread's flags as
+    /// they are. A signal handler entered from an interrupt changes the flags, and the
+    /// code it interrupted (between a compare and its branch, say) must get its own back.
+    pub const R_RFLAGS: usize = 21;
+    /// What a supervisor may set of a thread's rflags: the status flags (CF, PF, AF, ZF,
+    /// SF, OF) and DF. Never IF, IOPL, TF, NT or AC.
+    pub const RFLAGS_USER: u64 = 0xCD5;
     /// `FAULT_VECTOR` of a fault the kernel could not serve for lack of memory: a first
     /// touch or copy-on-write write to anonymous memory (`AnonMem`) with the pool or the
     /// frames used up. The supervisor ends or signals the thread; running it again

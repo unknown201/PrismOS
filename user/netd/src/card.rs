@@ -53,6 +53,15 @@ impl Nic {
         each!(self, n => n.rx_done(id))
     }
 
+    /// Tell the card of the frames queued and the receive buffers given back since the
+    /// last flush (virtio: its notifications; the Intel driver writes its tail registers
+    /// as it goes).
+    pub fn flush(&mut self) {
+        if let Nic::Virtio(n) = self {
+            n.flush();
+        }
+    }
+
     pub fn tx_available(&mut self) -> bool {
         each!(self, n => n.tx_available())
     }

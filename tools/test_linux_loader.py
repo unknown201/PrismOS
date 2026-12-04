@@ -424,6 +424,10 @@ def main():
             # madvise: DONTNEED zeroes private memory, unknown advice is EINVAL.
             if 'madvise-check' in names:
                 cases.append(('run madvise-check', b'madvise-check: OK'))
+            # A signal between any two instructions: flags and registers come back as they
+            # were (Go's preemption signal; rflags once did not, and Go heaps went bad).
+            if 'signal-async' in names:
+                cases.append(('run signal-async', b'signal-async: OK'))
             if options.live:
                 # The live cameras take minutes to connect and record under TCG.
                 cases.append(('run frigate-live-check', b'frigate-app: live cameras, streams and recordings '))

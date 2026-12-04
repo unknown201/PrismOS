@@ -12,9 +12,10 @@ use crate::mm::Mm;
 use crate::signal::SigInfo;
 use crate::vfs::Vfs;
 
-/// The register words of a supervisor message, in message order.
+/// The register words of a supervisor message, in message order, and the thread's rflags
+/// (`R_RFLAGS`: the status flags and DF are what a reply sets).
 #[derive(Clone, Copy, Default)]
-pub struct Regs(pub [u64; R_COUNT]);
+pub struct Regs(pub [u64; R_COUNT], pub u64);
 
 impl Regs {
     pub fn from_msg(r: &prism_rt::ipc::Reply) -> Regs {
@@ -22,7 +23,17 @@ impl Regs {
         for (i, w) in g.0.iter_mut().enumerate() {
             *w = r.word(i);
         }
+        g.1 = r.word(R_RFLAGS);
         g
+    }
+    /// A `REPLY_REGISTERS` message of these registers and flags.
+    pub fn reply(&self) -> prism_rt::ipc::Message<'static> {
+        let mut m = prism_rt::ipc::Message::new(REPLY_REGISTERS);
+        for w in self.0 {
+            m = m.word(w);
+        }
+        // The fault words' places, then the flags.
+        m.word(0).word(0).word(0).word(self.1)
     }
     pub fn nr(&self) -> u64 {
         self.0[R_RAX]

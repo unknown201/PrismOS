@@ -73,6 +73,9 @@ pub const PACKAGES: &[Package] = &[
     Package { repo: &["site"], ..pkg("site", &["linux"]) },
     // rsync from Alpine (tools/build_alpine_service.py skycopy): a share copied into the store.
     Package { repo: &["skycopy"], ..pkg("skycopy", &["linux", "shares"]) },
+    // The app-compatibility trials (docs/app-compat-status.md): servers copied from their
+    // Proxmox guests and the Node.js and bun runtime probes (tools/build_app_compat.py).
+    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe", "node-serve", "bun-serve", "cloudreve-loop"], ..pkg("app-compat", &["linux"]) },
     Package {
         repo: &["frigate"],
         linux: &[
@@ -96,7 +99,7 @@ pub const PACKAGES: &[Package] = &[
             "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
             "signal-isolation", "signal-target", "rec-decode-check", "detect-thief-linux", "trace-thief", "net-start-check", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
             "zfs-check", "zfs-write", "zfs-first",
-            "madvise-check", "pin-check", "isolation-budget", "isolation-toobig",
+            "madvise-check", "signal-async", "pin-check", "isolation-budget", "isolation-toobig",
         ],
         libs: &["gpu-buffer", "musl-compat"],
         ..pkg("dev-probes", &[])

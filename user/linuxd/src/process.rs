@@ -152,11 +152,7 @@ pub fn new_thread(process: CapSlot, rip: u64, rsp: u64, priority: u64) -> Result
 
 /// Load a not-yet-started foreign thread's registers (`ForeignResume` with REPLY_REGISTERS).
 pub fn load_registers(tcap: CapSlot, regs: &Regs) -> Result<(), i64> {
-    let mut m = ipc::Message::new(REPLY_REGISTERS);
-    for w in regs.0 {
-        m = m.word(w);
-    }
-    let _ = m;
+    let _ = regs.reply();
     thread::foreign_resume(tcap).map_err(|_| EAGAIN)
 }
 

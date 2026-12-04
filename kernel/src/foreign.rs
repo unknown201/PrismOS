@@ -43,7 +43,11 @@ fn fill_registers(t: &Thread, frame: &TrapFrame, label: u64) -> bool {
     buf.data[R_FS_BASE] = t.fs_base.load(Ordering::Relaxed);
     buf.data[R_RCX] = frame.rcx;
     buf.data[R_R11] = frame.r11;
-    buf.len = R_COUNT as u32;
+    buf.data[FAULT_VECTOR] = 0;
+    buf.data[FAULT_CODE] = 0;
+    buf.data[FAULT_ADDR] = 0;
+    buf.data[R_RFLAGS] = frame.rflags;
+    buf.len = (R_RFLAGS + 1) as u32;
     true
 }
 
@@ -158,7 +162,7 @@ pub fn on_fault_as(t: &Arc<Thread>, frame: &mut TrapFrame, addr: u64, vector: u6
         buf.data[FAULT_VECTOR] = vector;
         buf.data[FAULT_CODE] = frame.error_code;
         buf.data[FAULT_ADDR] = addr;
-        buf.len = (FAULT_ADDR + 1) as u32;
+        buf.len = (R_RFLAGS + 1) as u32;
     }
     match call_supervisor(t) {
         Call::Sent => true,
@@ -298,6 +302,10 @@ pub fn on_reply(t: &Arc<Thread>, spread: bool) {
             if buf.len as usize > R_R11 {
                 f.rcx = buf.data[R_RCX];
                 f.r11 = buf.data[R_R11];
+            }
+            // The status flags and DF, nothing else of rflags (never IF or IOPL).
+            if buf.len as usize > R_RFLAGS {
+                f.rflags = (f.rflags & !RFLAGS_USER) | (buf.data[R_RFLAGS] & RFLAGS_USER);
             }
             drop(s);
             t.fs_base.store(buf.data[R_FS_BASE], Ordering::Relaxed);
