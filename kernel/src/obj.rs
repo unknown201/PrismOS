@@ -698,6 +698,9 @@ pub struct Thread {
     /// Uptime (us) when the thread last became ready (queued, or preempted): how long it
     /// then waited for a CPU is reported when that was long (`sched::switch_to`).
     pub ready_at: core::sync::atomic::AtomicU64,
+    /// A foreign thread's call to its supervisor (uptime us): made, sent, received,
+    /// replied; and the call's number (diagnostic: `sched::report_slow_call`).
+    pub stages: [core::sync::atomic::AtomicU64; 5],
     /// A foreign thread's Linux syscall on its way to the supervisor: (TSC at entry, its
     /// number), for the profiler's per-call service times. 0: none being timed.
     pub linux_call: [core::sync::atomic::AtomicU64; 2],

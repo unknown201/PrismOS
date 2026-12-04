@@ -25,6 +25,7 @@ if mode == 'beat':
     last = start
     worst = worst_at = 0.0
     ticks = 0
+    gaps = []
     while time.monotonic() < end:
         time.sleep(0.1)
         slept = time.monotonic()
@@ -33,11 +34,14 @@ if mode == 'beat':
         gap = now - last
         if gap > worst:
             worst, worst_at = gap, last - start
-        # A long gap is said when it happens, so the log around it shows what else ran.
+        # Long gaps are kept and said at the end: a line written here would wait for the
+        # console and count as the next tick's gap.
         if gap >= 0.4:
-            print(f'python-probe: isolation beat gap {gap:.2f} s at {last - start:.1f} s (sleep {slept - last:.2f} s, stat {now - slept:.2f} s)', flush=True)
+            gaps.append(f'python-probe: isolation beat gap {gap:.2f} s at {last - start:.1f} s (sleep {slept - last:.2f} s, stat {now - slept:.2f} s)')
         last = now
         ticks += 1
+    for line in gaps[:20]:
+        print(line, flush=True)
     verdict = 'OK' if worst < 1.0 else 'FAILED'
     print(f'python-probe: isolation beat {verdict} ({ticks} ticks, worst gap {worst:.2f} s at {worst_at:.1f} s)', flush=True)
 elif mode == 'load':

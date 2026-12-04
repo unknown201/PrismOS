@@ -191,6 +191,7 @@ fn make_idle() {
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         ready_at: core::sync::atomic::AtomicU64::new(0),
+        stages: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -710,7 +711,7 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
 
 /// A ready thread that waited this long for a CPU is reported (one line, at most one a
 /// second): who it was, and what waited beside it on this CPU, by priority.
-const LONG_READY_US: u64 = 300_000;
+const LONG_READY_US: u64 = 100_000;
 static LONG_READY_SAID: AtomicU64 = AtomicU64::new(0);
 
 fn report_long_ready(sched: &Scheduler, next: &Arc<Thread>) {
@@ -720,7 +721,7 @@ fn report_long_ready(sched: &Scheduler, next: &Arc<Thread>) {
     }
     let now = crate::arch::x86_64::tsc::uptime_us();
     let waited = now.saturating_sub(at);
-    if waited < LONG_READY_US || now.saturating_sub(LONG_READY_SAID.load(Ordering::Relaxed)) < 1_000_000 {
+    if waited < LONG_READY_US || (!next.is_foreign() && now.saturating_sub(LONG_READY_SAID.load(Ordering::Relaxed)) < 1_000_000) {
         return;
     }
     LONG_READY_SAID.store(now, Ordering::Relaxed);
@@ -738,8 +739,27 @@ fn report_long_ready(sched: &Scheduler, next: &Arc<Thread>) {
     crate::kprintln!("{line}");
 }
 
+/// A foreign thread whose call took 200 ms from the trap to running again: where the
+/// time went (to the supervisor's CPU, waiting for a supervisor thread, the supervisor's
+/// work, back to a CPU).
+fn report_slow_call(next: &Arc<Thread>) {
+    if !next.is_foreign() {
+        return;
+    }
+    let s: [u64; 5] = core::array::from_fn(|i| next.stages[i].load(Ordering::Relaxed));
+    if s[0] == 0 || s[3] == 0 {
+        return;
+    }
+    next.stages[0].store(0, Ordering::Relaxed);
+    let now = crate::arch::x86_64::tsc::uptime_us();
+    if now.saturating_sub(s[0]) >= 200_000 {
+        crate::kprintln!("sched: {} call {} took {} ms: {} ms to its supervisor's CPU ({} moves), {} ms until received, {} ms handled, {} ms until it ran again (cpu{})", next.name(), s[4] & 0xffff_ffff, (now - s[0]) / 1000, s[1].saturating_sub(s[0]) / 1000, s[4] >> 32, s[2].saturating_sub(s[1]) / 1000, s[3].saturating_sub(s[2]) / 1000, now.saturating_sub(s[3]) / 1000, crate::cpu::current());
+    }
+}
+
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
     report_long_ready(sched, &next);
+    report_slow_call(&next);
     let frame_ptr = {
         let mut s = next.sched.borrow();
         next.set_state(ThreadState::Running);

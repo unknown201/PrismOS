@@ -99,6 +99,22 @@ const EXCEPTION_NAMES: [&str; 32] = [
     "reserved",
 ];
 
+/// When each CPU last took a timer interrupt (uptime us).
+static LAST_TICK: [core::sync::atomic::AtomicU64; crate::cpu::MAX_CPUS] = [const { core::sync::atomic::AtomicU64::new(0) }; crate::cpu::MAX_CPUS];
+
+/// Says when a CPU went without its 1 kHz tick for 150 ms: interrupts were off that long
+/// (a kernel path), or the machine below did not run the CPU. Timers, time slices and
+/// the serial ring all stand still meanwhile.
+fn tick_gap(frame: &TrapFrame) {
+    use core::sync::atomic::Ordering;
+    let now = super::tsc::uptime_us();
+    let cpu = crate::cpu::current() as usize;
+    let last = LAST_TICK[cpu].swap(now, Ordering::Relaxed);
+    if last != 0 && now - last >= 150_000 {
+        crate::kprintln!("tick: cpu{cpu} had no timer tick for {} ms; now in {} at rip {:#x} ({})", (now - last) / 1000, crate::sched::current_name(), frame.rip, if frame.cs & 3 == 3 { "user" } else { "kernel" });
+    }
+}
+
 /// Called from the assembly entry for every vector with interrupts disabled. Returns the
 /// frame to resume.
 pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
@@ -109,6 +125,7 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
     match vector {
         0..=31 => handle_exception(frame),
         VECTOR_TIMER => {
+            tick_gap(frame);
             apic::on_timer_tick();
             crate::prof::sample(frame);
             super::serial::drain();

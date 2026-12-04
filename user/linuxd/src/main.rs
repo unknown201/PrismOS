@@ -2027,6 +2027,10 @@ extern "C" fn event_thread(ntf: u64) -> ! {
     loop {
         let bits = ipc::wait(ntf).unwrap_or(0);
         let now = sys::now_us();
+        let late = wake::woke_late(now);
+        if late >= 200_000 {
+            dprintln!("linuxd: the event thread woke {} ms after its timer was due (bits {bits:#x})", late / 1000);
+        }
         let due = wake::take(bits);
         for (k, d) in due.deadlines {
             let e = deadlines.entry(k).or_insert(d);

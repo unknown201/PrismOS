@@ -133,6 +133,17 @@ pub fn where_are_we_over(now: u64, min_us: u64) -> alloc::string::String {
 pub fn leave() {
     let i = me();
     let kpid = CURRENT[i].swap(0, Ordering::Relaxed);
+    // A task held for 200 ms by one request: said when it ends, with what it was.
+    let held = prism_rt::sys::uptime_us().saturating_sub(SINCE[i].load(Ordering::Relaxed));
+    if kpid != 0 && held >= 200_000 {
+        let nr = DOING[i].load(Ordering::Relaxed);
+        let what = if nr == u64::MAX { "a request" } else { crate::linux::name(nr) };
+        if kpid == u64::MAX {
+            crate::dprintln!("linuxd: the event thread's pass took {} ms (last step: {})", held / 1000, phase_of(i));
+        } else {
+            crate::dprintln!("linuxd: thread {i} held task {kpid} for {} ms in {what} (last step: {})", held / 1000, phase_of(i));
+        }
+    }
     // What the task kicked in itself and no round re-checked (the rounds are capped): to
     // the event thread. Dropped, the object's waiter list was already taken by the kick,
     // so the parked thread waited for the once-a-second full pass.
@@ -492,6 +503,12 @@ fn holder_of(kpid: u64, now: u64) -> alloc::string::String {
         out.push_str("no thread of ours names it (a lock held outside a call: procfs, the fallback thread, a fault or interrupt)");
     }
     out
+}
+
+/// How late the event thread woke after the deadline it was armed for (us; 0: not late).
+pub fn woke_late(now: u64) -> u64 {
+    let armed = ARMED.load(Ordering::Relaxed);
+    if armed == 0 || armed == u64::MAX { 0 } else { now.saturating_sub(armed) }
 }
 
 /// The event thread sleeps until `deadline` (or a kick).

@@ -30,6 +30,9 @@ fn transfer(from: &Arc<Thread>, to: &Arc<Thread>, badge: u64, grant: bool) {
     let (Some(src), Some(dst)) = (from.ipc_buffer(), to.ipc_buffer()) else {
         return;
     };
+    if from.is_foreign() {
+        from.stages[2].store(crate::arch::x86_64::tsc::uptime_us(), core::sync::atomic::Ordering::Relaxed);
+    }
     dst.label = src.label;
     let len = (src.len as usize).min(IPC_DATA_WORDS);
     dst.len = len as u32;
@@ -146,6 +149,7 @@ pub fn reply(cur: &Arc<Thread>) -> Result<(), Error> {
     // Replies may carry capabilities (e.g. a server handing out a notification).
     transfer(cur, &caller, 0, true);
     if caller.is_foreign() {
+        caller.stages[3].store(crate::arch::x86_64::tsc::uptime_us(), core::sync::atomic::Ordering::Relaxed);
         // The reply is the result of a redirected syscall (spec 4.2).
         crate::foreign::on_supervisor_reply(&caller);
     } else {
