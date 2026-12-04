@@ -189,10 +189,11 @@ def main():
     parser.add_argument('--bench-io', dest='bench_io', help='only the I/O benchmark (tools/bench_io.py): SECONDS[:case,case]')
     parser.add_argument('--sqlite-bench', dest='sqlite_bench', help='only the SQLite benchmark, native (user/sqlite-bench) then POSIX (the same build under linuxd): SECONDS[:case,case]')
     parser.add_argument('--isolation', action='store_true', help='only the roadmap 4g isolation cases between Linux programs (one linuxd instance each)')
+    parser.add_argument('--reply-race', dest='reply_race', action='store_true', help="only review 3's H1: a sibling thread rewrites a thread's IPC page while linuxd's register replies are applied; the node must not panic")
     parser.add_argument('--declared', action='store_true', help="only N12's cases: with the host's opt/prism/linux-declared = 1 a Linux program reaches the network and the store only as its manifest declares")
     parser.add_argument('--stress', action='store_true', help='only the quick stress cases (tools/fixtures/python-stress.py): what the Frigate soaks showed, in seconds each')
     options = parser.parse_args()
-    options.python |= options.stress or options.isolation or options.declared
+    options.python |= options.stress or options.isolation or options.declared or options.reply_race
     options.frigate |= options.serve or options.live
     options.native |= options.inference or options.frigate
     options.python |= options.native or options.sqlite or options.share_bench or options.share_bench_lan or options.share_media or options.shares_strict or options.share_media_lan or options.share_no_credentials or bool(options.sqlite_bench)
@@ -514,6 +515,8 @@ def main():
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} exclusive', b'sqlite-bench: done'),
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
                          (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
+            elif options.reply_race:
+                cases = [('run python-probe -S -B /reply-race.py 15', b'reply-race: survived')]
             elif options.declared:
                 # N12 (docs/proposals/2026-11-28-linux-declared-access.md), the host's
                 # linux-declared = 1: no `net`, no connecting out; `net`, it connects; a store
