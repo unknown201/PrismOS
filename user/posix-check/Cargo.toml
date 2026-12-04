@@ -1,0 +1,17 @@
+[package]
+name = "posix-check"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Test of the native libc's bottom half (user/prism-posix), called the way musl will call it"
+
+[[bin]]
+name = "posix-check"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+prism-rt = { workspace = true, features = ["tls"] }
+prism-abi.workspace = true
+prism-posix.workspace = true

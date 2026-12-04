@@ -135,6 +135,7 @@ pub fn handle_trap(frame: &mut TrapFrame) -> *mut TrapFrame {
     }
     if frame.vector >= 32 {
         crate::foreign::check_interrupt(frame);
+        crate::fault::check_interrupt(frame);
     }
     crate::sched::finish(frame)
 }
@@ -222,6 +223,14 @@ fn handle_exception(frame: &mut TrapFrame) {
         && let Some(cur) = crate::sched::current()
         && cur.is_foreign()
         && crate::foreign::on_fault(&cur, frame, cr2.unwrap_or(0))
+    {
+        return;
+    }
+    // A native program with a fault handler takes its own fault (`crate::fault`).
+    if frame.from_user()
+        && let Some(cur) = crate::sched::current()
+        && !cur.is_foreign()
+        && crate::fault::deliver(&cur, frame, cr2.unwrap_or(0))
     {
         return;
     }

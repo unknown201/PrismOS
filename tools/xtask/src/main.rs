@@ -28,6 +28,7 @@
 
 mod image;
 mod media;
+mod native_c;
 mod optional;
 mod pin;
 use pin::pin_rootfs;
@@ -41,7 +42,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Stdio};
 
 const TARGET: &str = "x86_64-unknown-none";
-const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "recorderd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "sqlite-bench", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
+const USER_PROGRAMS: &[&str] = &["init", "console", "shell", "netd", "fabricd", "procd", "hello", "pkgd", "recorderd", "blkd", "linuxd", "sharefsd", "casd", "authd", "gpud", "detectd", "webd", "gate", "gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
 /// Shell commands, built from the `prism-commands` package (one binary each).
 const COMMANDS: &[&str] = &["route", "store", "gpu", "gpu-buffer-probe", "help", "echo", "uptime", "caps", "net", "nodes", "ping", "hostname", "services", "say", "run", "ps", "kill", "stop", "move", "where", "top", "explain", "feature", "pkg", "clear", "yield", "fault", "panic", "svc", "llm", "detect", "web", "user", "policy", "cluster", "ls", "cat", "rm", "mkdir", "mv", "stat", "find", "cp", "touch", "head", "tail", "wc", "grep", "du", "df", "hexdump", "date", "sleep", "share"];
 /// Programs published as packages by `cargo xtask publish` (binary + its manifest if any).
@@ -85,9 +86,9 @@ struct Opts {
 
 /// Test programs: built into the base image for the QEMU tests, never part of a production
 /// volume (audit F5).
-const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "gpu-buffer-probe"];
+const TEST_PROGRAMS: &[&str] = &["gate-probe", "vlan-probe", "sqlite-bench", "posix-check", "gpu-buffer-probe"];
 /// Test workloads among the system's manifests (user/manifests).
-const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief"];
+const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder", "share-thief", "share-probe-ro", "share-probe-rw", "share-probe-bad", "share-mount-outside", "ramdisk-view", "detect-thief", "gpu-thief", "console-thief", "run-as-thief", "diag-thief", "slot-clash", "spawn-thief", "exhaust-thief", "posix-jit", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-posix-solo", "c-sock-check", "c-sock-child"];
 
 /// The base image's entries a production volume leaves out: the test programs and their
 /// manifests, the test workloads' manifests, and every Linux program and manifest from
@@ -95,7 +96,7 @@ const TEST_MANIFESTS: &[&str] = &["recorder-check", "rec-share", "share-holder",
 /// prism-frigate, is added by the volume itself).
 fn test_only(root: &Path, out: &Path) -> Vec<String> {
     let mut names: Vec<String> = Vec::new();
-    for p in TEST_PROGRAMS {
+    for p in TEST_PROGRAMS.iter().chain(native_c::C_PROGRAMS) {
         names.push(p.to_string());
         names.push(format!("{p}.manifest.toml"));
     }
@@ -357,6 +358,32 @@ fn main() {
                 }
                 tar.add_file(&format!("{name}.manifest.toml"), &fs::read(root.join(format!("linux/{name}/{name}.manifest.toml"))).unwrap());
             }
+            // The native C programs the last build made (test programs: never production).
+            if !production {
+                for &prog in native_c::C_PROGRAMS.iter().chain(ramdisk::VOLUME_PROGRAMS) {
+                    if let Ok(binary) = fs::read(out.join("native").join(format!("{prog}.packed"))) {
+                        tar.add_file(prog, &binary);
+                    }
+                }
+                // Their manifests, and the test workloads' that run them.
+                for name in ramdisk::VOLUME_MANIFESTS {
+                    let file = format!("{name}.manifest.toml");
+                    tar.add_file(&file, &fs::read(root.join("user").join("manifests").join(&file)).unwrap_or_else(|e| panic!("{file}: {e}")));
+                }
+                // The shared C library, for dynamically linked programs.
+                if let Ok(libc) = fs::read(out.join("sysroot").join("lib").join("libc.so.stripped")) {
+                    tar.add_file("libc.so", &libc);
+                }
+                // And the programs built with the SDK (`cargo xtask sdk-add`), each with
+                // its manifest.
+                if let Ok(dir) = fs::read_dir(out.join("sdk-programs")) {
+                    let mut files: Vec<PathBuf> = dir.flatten().map(|e| e.path()).filter(|p| p.is_file()).collect();
+                    files.sort();
+                    for file in files {
+                        tar.add_file(&file.file_name().unwrap().to_string_lossy(), &fs::read(&file).unwrap());
+                    }
+                }
+            }
             let ramdisk = dir.join("initrd.tar");
             fs::write(&ramdisk, tar.finish()).unwrap();
             let efi = image::ensure_uefi_bootloader(&out);
@@ -369,6 +396,8 @@ fn main() {
         "build" | "image" => {
             build_all(&root, &out, &opts);
         }
+        "sdk" => native_c::sdk(&root, &out, &opts),
+        "sdk-add" => native_c::sdk_add(&out, &opts),
         "run" => {
             build_all(&root, &out, &opts);
             run_qemu(&root, &out, &opts);
@@ -631,6 +660,28 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             ramdisk::Src::Bytes(b) => b,
         };
         tar.add_file(&name, &data);
+    }
+    // C programs (native_c): built beside the ramdisk, into out/native/<name>.packed, for
+    // `probe-boot` to put on a test volume. One that cannot be built (no clang, no libc)
+    // leaves no stale file behind.
+    for &prog in native_c::C_PROGRAMS {
+        let packed = out.join("native").join(format!("{prog}.packed"));
+        let _ = fs::remove_file(&packed);
+        if sel.has(prism_install::packages::of_program(prog).expect("a C program's package"))
+            && let Some(bin) = native_c::build(root, out, prog, opts)
+        {
+            fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program"))).expect("write C program");
+        }
+    }
+    // And the test programs in Rust that are kept out of the ramdisk the same way.
+    for &prog in ramdisk::VOLUME_PROGRAMS {
+        let packed = out.join("native").join(format!("{prog}.packed"));
+        let _ = fs::remove_file(&packed);
+        if sel.has(prism_install::packages::of_program(prog).expect("a test program's package")) {
+            let bin = build_target_pkg(root, prog, opts);
+            fs::create_dir_all(packed.parent().unwrap()).unwrap();
+            fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read test program"))).expect("write test program");
+        }
     }
     // The installer (setup proposal S6): the ESP template a live boot writes to a disk.
     let efi = image::ensure_uefi_bootloader(out);
@@ -1015,6 +1066,8 @@ fn clippy(root: &Path) {
         "prism-tar",
         "--package",
         "prism-rt",
+        "--package",
+        "prism-crt",
         "--package",
         "prism-web",
     ]);

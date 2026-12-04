@@ -184,6 +184,26 @@ fn prepare_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
     crate::mm::addrspace::touch(&p, ptr, len, write)
 }
 
+/// The W^X rule for native programs (docs/proposals/2026-11-29-native-node.md, K4), where
+/// mappings are made. A native process's memory is never writable and executable at once,
+/// whoever maps it. And a native process that maps into itself (code it made while
+/// running) gets no executable mapping unless it has `ProcFlags::JIT`, which procd gives
+/// from `jit = true` in its manifest; a creator mapping a new program's image (procd's
+/// loader) is not that. Linux processes are their supervisor's business and not judged here.
+fn exec_allowed(cur: &Arc<Thread>, target: &Arc<Process>, rights: Rights) -> Result<(), Error> {
+    if !rights.contains(Rights::EXEC) || target.flags.contains(ProcFlags::FOREIGN_ABI) {
+        return Ok(());
+    }
+    if rights.contains(Rights::WRITE) {
+        return Err(Error::NoRights);
+    }
+    let itself = cur.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, target));
+    if itself && !target.flags.contains(ProcFlags::JIT) {
+        return Err(Error::NoRights);
+    }
+    Ok(())
+}
+
 /// Resolve a process argument: 0 means the caller's own process.
 fn target_process(cur: &Arc<Thread>, slot: u64) -> Result<Arc<Process>, Error> {
     let me = cur.process.clone().ok_or(Error::InvalidCap)?;
@@ -224,8 +244,62 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(0)
         }
         Syscall::ThreadExit => {
+            // The word a joiner waits on (rdi, 0 for none): cleared and its waiters woken
+            // here, where the thread has run its last user instruction. A bad address is
+            // the program's loss, not a reason to keep the thread.
+            if a != 0 && a.is_multiple_of(4) && !cur.is_foreign() && crate::mm::addrspace::touch(&proc_, a, 4, true).is_ok() {
+                if crate::futex::write_user_u32(&proc_.space, a, 0) {
+                    crate::futex::wake_in(&proc_, a, u32::MAX);
+                }
+            }
             sched::exit_current();
             Ok(Outcome::Blocked)
+        }
+        Syscall::ThreadSetFsBase => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            cur.fs_base.store(a, core::sync::atomic::Ordering::Relaxed);
+            // In force now, and at every switch back to this thread (`sched::switch_to`).
+            x86_64::registers::model_specific::FsBase::write(x86_64::VirtAddr::new(if a != 0 { a } else { cur.ipc_vaddr }));
+            ok(0)
+        }
+        Syscall::FaultHandler => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            proc_.fault_entry.store(a, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
+        Syscall::FaultStack => {
+            if cur.is_foreign() || a >= crate::mm::addrspace::USER_END {
+                return Err(Error::InvalidArgument);
+            }
+            cur.fault_stack.store(a, core::sync::atomic::Ordering::Relaxed);
+            ok(0)
+        }
+        Syscall::FaultReturn => ok(crate::fault::resume(cur, f, a)?),
+        Syscall::ThreadInterrupt => {
+            if cur.is_foreign() {
+                return Err(Error::InvalidArgument);
+            }
+            // A thread of the caller's own process, by its index: nothing of another
+            // process can be named.
+            let target = proc_.threads.lock().iter().filter_map(alloc::sync::Weak::upgrade).find(|t| t.index as u64 == a).ok_or(Error::InvalidArgument)?;
+            target.interrupt_pending.store(true, core::sync::atomic::Ordering::Release);
+            // Asleep on a futex word: the wait ends now. (About to sleep on one: its wait
+            // finds the interrupt under the bucket's lock.) Running: `fault::check_interrupt`
+            // takes it at the next return to its code from an interrupt.
+            if target.state() == ThreadState::BlockedFutex {
+                crate::futex::interrupt(&target);
+            }
+            ok(0)
+        }
+        Syscall::FutexWait => {
+            if cur.is_foreign() {
+                return Err(Error::InvalidArgument);
+            }
+            crate::futex::wait_native(cur, a, b as u32, c, d & 1 != 0)
         }
         Syscall::Uptime => ok(crate::arch::x86_64::apic::uptime_ms()),
         Syscall::UptimeUs => ok(crate::arch::x86_64::tsc::uptime_us()),
@@ -416,6 +490,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             };
             if let Some((obj, cap_rights)) = anon {
                 let rights = Rights::from_bits_truncate(d as u32) & cap_rights & Rights::RWX;
+                exec_allowed(cur, &target, rights)?;
                 let stale = {
                     let mut space = target.space.lock();
                     if space.deferred_overlaps(c, g) {
@@ -431,7 +506,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                     prune_after(&target, &gone);
                     drop(gone);
                 }
-                target.space.lock().map_anon(c, &obj, e, g, rights)?;
+                // And never the same pages writable here and executable there in one
+                // native process (the check and the map under one lock).
+                let mut space = target.space.lock();
+                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && obj.alias(&space.owner, e, g, rights) {
+                    return Err(Error::NoRights);
+                }
+                space.map_anon(c, &obj, e, g, rights)?;
                 return ok(0);
             }
             let (frame, cap) = {
@@ -440,6 +521,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 (fr, cap.clone())
             };
             let rights = Rights::from_bits_truncate(d as u32) & cap.rights & Rights::RWX;
+            exec_allowed(cur, &target, rights)?;
             // Addresses unmapped lazily are flushed everywhere before they mean something
             // new.
             let stale = {
@@ -457,7 +539,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 prune_after(&target, &gone);
                 drop(gone);
             }
-            let mapped = target.space.lock().map(c, &frame, e, g, rights);
+            let mapped = {
+                let mut space = target.space.lock();
+                // As for anonymous memory: W^X holds across two mappings of the same frames.
+                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && e.checked_add(g).is_some_and(|end| end <= frame.count as u64) && space.frame_alias(&frame, e, g, rights) {
+                    return Err(Error::NoRights);
+                }
+                space.map(c, &frame, e, g, rights)
+            };
             if mapped.is_err() {
                 // A map that failed half way took its pages back: other CPUs may have
                 // cached them meanwhile.
@@ -1124,6 +1213,8 @@ pub fn create_thread(
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fault_stack: core::sync::atomic::AtomicU64::new(0),
+        in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],

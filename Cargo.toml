@@ -37,10 +37,14 @@ members = [
     "user/linuxd",
     "user/sharefsd",
     "user/sqlite-bench",
+    "user/prism-posix",
+    "user/posix-check",
+    "user/prism-crt",
     "user/casd",
     "user/webd",
     "user/authd",
     "tools/xtask",
+    "tools/prism-cc",
 ]
 # The web interface is a wasm32 cdylib with its own profile; xtask builds it by manifest path.
 exclude = ["ui", "third_party/smoltcp"]
@@ -71,6 +75,7 @@ prism-lockfree = { path = "crates/prism-lockfree" }
 prism-esp = { path = "crates/prism-esp" }
 prism-rt = { path = "user/prism-rt" }
 prism-store = { path = "user/prism-store" }
+prism-posix = { path = "user/prism-posix" }
 bootloader_api = "0.11.17"
 x86_64 = { version = "0.15", default-features = false, features = ["instructions"] }
 spin = { version = "0.10", default-features = false, features = ["spin_mutex", "rwlock", "once", "lazy"] }

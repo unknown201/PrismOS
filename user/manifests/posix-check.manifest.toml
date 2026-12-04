@@ -1,0 +1,5 @@
+# Test of the native libc's bottom half (user/prism-posix; tools/test_native_libc.py):
+# `run posix-check` prints `posix-check: OK`. It writes under /var/posix-check in the store.
+[program]
+name = "posix-check"
+services = ["store"]

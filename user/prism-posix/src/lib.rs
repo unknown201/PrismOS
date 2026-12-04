@@ -1,0 +1,561 @@
+//! The bottom half of the native libc (docs/proposals/2026-11-29-native-node.md, M1).
+//!
+//! musl funnels everything it asks of an operating system through `__syscall(n, ...)`. In a
+//! PrismOS build that is a call to [`__prism_call`] here, in the same program: a `match` on
+//! musl's internal call numbers (the x86_64 Linux ones, because that is how musl's upper
+//! half names them) that does the work with PrismOS means. The numbers never reach the
+//! kernel and nothing goes through linuxd.
+//!
+//! What a call can reach is what the program's own capabilities reach: the console it was
+//! started on, the store as its principal sees it (`services = ["store"]`), its own memory
+//! pool. A call this half does not implement returns `-ENOSYS` and is logged once; nothing
+//! pretends to have worked.
+//!
+#![no_std]
+
+extern crate alloc;
+
+mod fs;
+mod local;
+mod lock;
+mod mm;
+mod net;
+pub mod proc;
+pub mod signal;
+mod random;
+pub mod thread;
+mod tty;
+mod unix;
+
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use prism_rt::{dprintln, sys};
+use spin::Mutex;
+
+pub use fs::Files;
+
+// --- errno (the values musl's headers give them) ------------------------------------------
+
+pub const EPERM: i64 = 1;
+pub const ENOENT: i64 = 2;
+pub const EIO: i64 = 5;
+pub const EBADF: i64 = 9;
+pub const EAGAIN: i64 = 11;
+pub const ENOMEM: i64 = 12;
+pub const EACCES: i64 = 13;
+pub const EFAULT: i64 = 14;
+pub const EEXIST: i64 = 17;
+pub const ENODEV: i64 = 19;
+pub const ENOTDIR: i64 = 20;
+pub const EISDIR: i64 = 21;
+pub const EINVAL: i64 = 22;
+pub const EMFILE: i64 = 24;
+pub const ENOTTY: i64 = 25;
+pub const ESPIPE: i64 = 29;
+pub const EDOM: i64 = 33;
+pub const ERANGE: i64 = 34;
+pub const ENOSYS: i64 = 38;
+pub const ENOTEMPTY: i64 = 39;
+pub const ETIMEDOUT: i64 = 110;
+
+pub type R = Result<i64, i64>;
+
+// --- call numbers (musl's, x86_64) -----------------------------------------------------------
+
+pub mod nr {
+    pub const READ: i64 = 0;
+    pub const WRITE: i64 = 1;
+    pub const OPEN: i64 = 2;
+    pub const CLOSE: i64 = 3;
+    pub const STAT: i64 = 4;
+    pub const FSTAT: i64 = 5;
+    pub const LSTAT: i64 = 6;
+    pub const POLL: i64 = 7;
+    pub const SELECT: i64 = 23;
+    pub const SENDMSG: i64 = 46;
+    pub const RECVMSG: i64 = 47;
+    pub const PSELECT6: i64 = 270;
+    pub const LSEEK: i64 = 8;
+    pub const MMAP: i64 = 9;
+    pub const MPROTECT: i64 = 10;
+    pub const MUNMAP: i64 = 11;
+    pub const MSYNC: i64 = 26;
+    pub const FLOCK: i64 = 73;
+    pub const LINK: i64 = 86;
+    pub const STATFS: i64 = 137;
+    pub const FSTATFS: i64 = 138;
+    pub const UTIMENSAT: i64 = 280;
+    pub const BRK: i64 = 12;
+    pub const RT_SIGACTION: i64 = 13;
+    pub const RT_SIGPROCMASK: i64 = 14;
+    pub const PAUSE: i64 = 34;
+    pub const GETITIMER: i64 = 36;
+    pub const ALARM: i64 = 37;
+    pub const SETITIMER: i64 = 38;
+    pub const RT_SIGPENDING: i64 = 127;
+    pub const RT_SIGTIMEDWAIT: i64 = 128;
+    pub const RT_SIGSUSPEND: i64 = 130;
+    pub const SIGALTSTACK: i64 = 131;
+    pub const TKILL: i64 = 200;
+    pub const TGKILL: i64 = 234;
+    pub const IOCTL: i64 = 16;
+    pub const PREAD64: i64 = 17;
+    pub const PWRITE64: i64 = 18;
+    pub const READV: i64 = 19;
+    pub const WRITEV: i64 = 20;
+    pub const ACCESS: i64 = 21;
+    pub const PIPE: i64 = 22;
+    pub const SCHED_YIELD: i64 = 24;
+    pub const MADVISE: i64 = 28;
+    pub const NANOSLEEP: i64 = 35;
+    pub const GETPID: i64 = 39;
+    pub const DUP: i64 = 32;
+    pub const DUP2: i64 = 33;
+    pub const WAIT4: i64 = 61;
+    pub const KILL: i64 = 62;
+    pub const GETPPID: i64 = 110;
+    pub const DUP3: i64 = 292;
+    /// Not musl's: `posix_spawn` as the overlay's C side asks for it (`proc::spawn`).
+    pub const PRISM_SPAWN: i64 = 0x1000;
+    /// Not musl's, for tests: try to map the frame of the installed library open on a
+    /// descriptor writable. 0: no writable page came of it (as it must be); 1: one did.
+    pub const PRISM_LIB_PROBE: i64 = 0x1001;
+    /// Not musl's, for diagnosis: the signal state of every thread, to the kernel log.
+    pub const PRISM_SIGNAL_DUMP: i64 = 0x1002;
+    pub const ARCH_PRCTL: i64 = 158;
+    pub const SOCKET: i64 = 41;
+    pub const CONNECT: i64 = 42;
+    pub const ACCEPT: i64 = 43;
+    pub const SENDTO: i64 = 44;
+    pub const RECVFROM: i64 = 45;
+    pub const SHUTDOWN: i64 = 48;
+    pub const BIND: i64 = 49;
+    pub const LISTEN: i64 = 50;
+    pub const GETSOCKNAME: i64 = 51;
+    pub const GETPEERNAME: i64 = 52;
+    pub const SOCKETPAIR: i64 = 53;
+    pub const SETSOCKOPT: i64 = 54;
+    pub const GETSOCKOPT: i64 = 55;
+    pub const EPOLL_WAIT: i64 = 232;
+    pub const EPOLL_CTL: i64 = 233;
+    pub const PPOLL: i64 = 271;
+    pub const EPOLL_PWAIT: i64 = 281;
+    pub const TIMERFD_CREATE: i64 = 283;
+    pub const TIMERFD_SETTIME: i64 = 286;
+    pub const TIMERFD_GETTIME: i64 = 287;
+    pub const ACCEPT4: i64 = 288;
+    pub const EVENTFD2: i64 = 290;
+    pub const EPOLL_CREATE1: i64 = 291;
+    pub const PIPE2: i64 = 293;
+    pub const EXIT: i64 = 60;
+    pub const FCNTL: i64 = 72;
+    pub const FSYNC: i64 = 74;
+    pub const FDATASYNC: i64 = 75;
+    pub const FTRUNCATE: i64 = 77;
+    pub const GETCWD: i64 = 79;
+    pub const CHDIR: i64 = 80;
+    pub const RENAME: i64 = 82;
+    pub const MKDIR: i64 = 83;
+    pub const RMDIR: i64 = 84;
+    pub const UNLINK: i64 = 87;
+    pub const GETTIMEOFDAY: i64 = 96;
+    pub const GETUID: i64 = 102;
+    pub const GETGID: i64 = 104;
+    pub const GETEUID: i64 = 107;
+    pub const GETEGID: i64 = 108;
+    pub const GETTID: i64 = 186;
+    pub const FUTEX: i64 = 202;
+    pub const TIME: i64 = 201;
+    pub const GETDENTS64: i64 = 217;
+    pub const SET_TID_ADDRESS: i64 = 218;
+    pub const CLOCK_GETTIME: i64 = 228;
+    pub const CLOCK_GETRES: i64 = 229;
+    pub const CLOCK_NANOSLEEP: i64 = 230;
+    pub const EXIT_GROUP: i64 = 231;
+    pub const OPENAT: i64 = 257;
+    pub const MKDIRAT: i64 = 258;
+    pub const NEWFSTATAT: i64 = 262;
+    pub const UNLINKAT: i64 = 263;
+    pub const RENAMEAT: i64 = 264;
+    pub const RENAMEAT2: i64 = 316;
+    pub const GETRANDOM: i64 = 318;
+}
+
+// --- the program's state -----------------------------------------------------------------------
+
+/// One lock for the descriptor table and the memory map: a C program's threads call in from
+/// anywhere (M2), and each call here is short or an IPC the caller waits for anyway.
+pub(crate) struct State {
+    pub files: fs::Files,
+    pub mm: mm::Map,
+}
+
+static STATE: Mutex<Option<State>> = Mutex::new(None);
+
+impl State {
+    /// The files of shared mappings that were unmapped are let go of.
+    fn let_go(&mut self) {
+        for desc in self.mm.take_released() {
+            let _ = self.files.release(desc);
+        }
+    }
+}
+
+pub(crate) fn with<T>(f: impl FnOnce(&mut State) -> T) -> T {
+    let mut guard = STATE.lock();
+    let st = guard.get_or_insert_with(|| State { files: proc::initial_files(), mm: mm::Map::new() });
+    f(st)
+}
+
+/// Calls nobody implements, logged once each (the first 512 numbers).
+static UNKNOWN: [AtomicU64; 8] = [const { AtomicU64::new(0) }; 8];
+
+fn unknown(n: i64) -> R {
+    let (word, bit) = ((n as usize / 64) % 8, 1u64 << (n as u64 % 64));
+    if UNKNOWN[word].fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+        dprintln!("prism-posix: call {n} is not implemented (ENOSYS)");
+    }
+    Err(ENOSYS)
+}
+
+// --- memory the caller hands us ---------------------------------------------------------------
+
+/// # Safety
+/// `p..p+len` is the caller's own readable memory (the C library passes its buffers).
+pub(crate) unsafe fn bytes<'a>(p: i64, len: i64) -> Result<&'a [u8], i64> {
+    if len < 0 || (p == 0 && len != 0) {
+        return Err(EFAULT);
+    }
+    // (Nothing, at whatever address: a C program may pass NULL with a length of 0.)
+    if len == 0 {
+        return Ok(Default::default());
+    }
+    // SAFETY: the caller's contract; same address space, so a bad pointer is the program's
+    // own fault (it faults, as it would in the C library itself).
+    Ok(unsafe { core::slice::from_raw_parts(p as *const u8, len as usize) })
+}
+
+/// # Safety
+/// As [`bytes`], writable.
+pub(crate) unsafe fn bytes_mut<'a>(p: i64, len: i64) -> Result<&'a mut [u8], i64> {
+    if len < 0 || (p == 0 && len != 0) {
+        return Err(EFAULT);
+    }
+    // (Nothing, at whatever address: a C program may pass NULL with a length of 0.)
+    if len == 0 {
+        return Ok(Default::default());
+    }
+    // SAFETY: as `bytes`.
+    Ok(unsafe { core::slice::from_raw_parts_mut(p as *mut u8, len as usize) })
+}
+
+/// # Safety
+/// `p` is a NUL-terminated string of the caller's.
+pub(crate) unsafe fn cstr<'a>(p: i64) -> Result<&'a str, i64> {
+    if p == 0 {
+        return Err(EFAULT);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { core::ffi::CStr::from_ptr(p as *const core::ffi::c_char) }.to_str().map_err(|_| EINVAL)
+}
+
+// --- time -------------------------------------------------------------------------------------------
+
+const CLOCK_REALTIME: i64 = 0;
+const CLOCK_MONOTONIC: i64 = 1;
+const CLOCK_PROCESS_CPUTIME_ID: i64 = 2;
+const CLOCK_MONOTONIC_RAW: i64 = 4;
+const CLOCK_REALTIME_COARSE: i64 = 5;
+const CLOCK_MONOTONIC_COARSE: i64 = 6;
+const CLOCK_BOOTTIME: i64 = 7;
+
+/// (seconds, nanoseconds) of a clock.
+fn clock(id: i64) -> Result<(i64, i64), i64> {
+    match id {
+        // The wall clock is in milliseconds; the microseconds below come from the uptime
+        // counter so that two readings in one millisecond still differ in order.
+        CLOCK_REALTIME | CLOCK_REALTIME_COARSE => {
+            let ms = sys::wall_ms();
+            Ok(((ms / 1000) as i64, (ms % 1000) as i64 * 1_000_000 + (sys::uptime_us() % 1000) as i64 * 1000))
+        }
+        CLOCK_MONOTONIC | CLOCK_MONOTONIC_RAW | CLOCK_MONOTONIC_COARSE | CLOCK_BOOTTIME => {
+            let us = sys::uptime_us();
+            Ok(((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000))
+        }
+        // The process's CPU time is not something a program can ask the kernel for yet.
+        CLOCK_PROCESS_CPUTIME_ID => Err(EINVAL),
+        _ => Err(EINVAL),
+    }
+}
+
+fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
+    // SAFETY: the C library's `struct timespec` (two 64-bit words).
+    let out = unsafe { bytes_mut(at, 16)? };
+    out[..8].copy_from_slice(&sec.to_le_bytes());
+    out[8..].copy_from_slice(&nsec.to_le_bytes());
+    Ok(0)
+}
+
+/// Sleep for a `struct timespec`'s time.
+fn sleep(ts: i64, rem: i64) -> R {
+    // SAFETY: the C library's `struct timespec`.
+    let t = unsafe { bytes(ts, 16)? };
+    let (sec, nsec) = (i64::from_le_bytes(t[..8].try_into().unwrap()), i64::from_le_bytes(t[8..].try_into().unwrap()));
+    if sec < 0 || !(0..1_000_000_000).contains(&nsec) {
+        return Err(EINVAL);
+    }
+    match thread::sleep_us_or_signal(sec as u64 * 1_000_000 + (nsec as u64).div_ceil(1000)) {
+        Ok(()) => Ok(0),
+        // A signal: what is left of the time, for a caller that wants to sleep on.
+        Err(left) => {
+            if rem != 0 {
+                put_timespec(rem, ((left / 1_000_000) as i64, (left % 1_000_000) as i64 * 1000))?;
+            }
+            Err(signal::EINTR)
+        }
+    }
+}
+
+// --- random bytes ---------------------------------------------------------------------------------
+
+fn getrandom(at: i64, len: i64) -> R {
+    // SAFETY: the C library's buffer.
+    __random(unsafe { bytes_mut(at, len)? })
+}
+
+/// Random bytes for the start-up code (the auxiliary vector's AT_RANDOM).
+pub fn random(out: &mut [u8]) {
+    random::fill(out);
+}
+
+pub(crate) fn __random(out: &mut [u8]) -> R {
+    random::fill(out);
+    Ok(out.len() as i64)
+}
+
+// --- the call ----------------------------------------------------------------------------------------
+
+/// What musl's `__syscall` is in a PrismOS program. Returns the result, or `-errno`.
+///
+/// # Safety
+/// The arguments are what the call `n` takes; pointers among them are the caller's own
+/// valid memory, as the C library guarantees for its own calls.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __prism_call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    loop {
+        // (No handler runs on this thread from an interrupt while it is in here: the
+        // library's locks may be held. Signals are looked at below, at the edge.)
+        signal::enter();
+        // A cancellation point of a thread that was cancelled meanwhile (the request may
+        // have come, and its signal been taken, between the C library's look at it and
+        // this call): the call is not made. `close` always is.
+        if n != nr::CLOSE && signal::cancelled() {
+            signal::leave();
+            return -signal::EINTR;
+        }
+        // SAFETY: the caller's contract.
+        let r = unsafe { call(n, a, b, c, d, e, f) };
+        signal::leave();
+        // Signals that arrived, or that this call made deliverable, are handled before it
+        // returns: handlers run here, as calls on this thread.
+        let (ran, restart) = if signal::waiting() { signal::run_pending(None) } else { (false, true) };
+        // A call a signal ended starts again if its handlers say so (SA_RESTART), or if no
+        // handler ran on this thread at all (another thread took the signal).
+        // (Not for a cancelled thread at a cancellation point: the C library acts on it.)
+        if r == Err(signal::EINTR) && RESTARTS.contains(&n) && (!ran || restart) && !signal::cancelled() {
+            continue;
+        }
+        return match r {
+            Ok(v) => v,
+            Err(e) => -e,
+        };
+    }
+}
+
+/// A call that is a cancellation point (musl's `__syscall_cp`; the overlay's
+/// `src/thread/syscall_cp_asm.c`): `cancel` is the calling thread's cancellation flag.
+/// While the call runs, a signal that finds the flag set ends it with EINTR and it is not
+/// started again; the C library then ends the thread.
+///
+/// # Safety
+/// As `__prism_call`; `cancel` points to the thread's own flag (an `int`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __prism_call_cp(cancel: *const i32, n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> i64 {
+    signal::cancel_point(cancel as u64);
+    // SAFETY: the caller's contract.
+    let r = unsafe { __prism_call(n, a, b, c, d, e, f) };
+    signal::cancel_point(0);
+    r
+}
+
+/// The calls that start again after a handler with SA_RESTART (the sleeps, `poll`,
+/// `epoll_wait` and the signal waits never do).
+const RESTARTS: [i64; 13] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::RECVFROM, nr::SENDTO, nr::SENDMSG, nr::RECVMSG, nr::ACCEPT, nr::ACCEPT4, nr::CONNECT, nr::WAIT4, nr::FUTEX];
+
+/// One call, without the signal handling at its edge.
+unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
+    // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
+    // under the lock the file layer takes.
+    if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
+        return r;
+    }
+    match n {
+        // File locks may wait for another holder: not under the file layer's lock.
+        nr::FLOCK => lock::flock(a, b),
+        nr::FCNTL if lock::is_lock_command(b) => lock::fcntl(a, b, c),
+        nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
+        | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
+        | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
+        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK => {
+            with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
+        }
+        // MAP_ANONYMOUS (0x20), or a file's contents.
+        nr::MMAP if d & 0x20 != 0 => with(|st| {
+            let r = st.mm.map(a as u64, b as u64, c as u32, d as u32, e);
+            st.let_go();
+            r
+        }),
+        nr::MMAP => with(|st| st.mm.map_file(&st.files, a as u64, b as u64, c as u32, d as u32, e, f)),
+        nr::MUNMAP => with(|st| {
+            let r = st.mm.unmap(a as u64, b as u64);
+            st.let_go();
+            r
+        }),
+        nr::MSYNC => with(|st| st.mm.sync(a as u64, b as u64, c as u32)),
+        nr::MPROTECT => with(|st| st.mm.protect(a as u64, b as u64, c as u32)),
+        nr::MADVISE => with(|st| st.mm.advise(a as u64, b as u64, c as u32)),
+        // No program break: musl's malloc takes its memory with mmap when brk fails.
+        nr::BRK => Err(ENOMEM),
+        nr::RT_SIGACTION => signal::sigaction(a, b, c),
+        nr::RT_SIGPROCMASK => signal::sigprocmask(a, b, c),
+        nr::RT_SIGPENDING => signal::sigpending(a),
+        nr::RT_SIGSUSPEND => signal::sigsuspend(a),
+        nr::PAUSE => signal::sigsuspend(0),
+        nr::RT_SIGTIMEDWAIT => signal::sigtimedwait(a, b, c),
+        nr::SIGALTSTACK => signal::sigaltstack(a, b),
+        nr::SETITIMER => signal::itimer(a, b, c),
+        nr::GETITIMER => signal::itimer(a, 0, b),
+        nr::TKILL => signal::send_thread(a, b as u32),
+        nr::TGKILL if a as u64 == proc::pid() => signal::send_thread(b, c as u32),
+        nr::TGKILL => Err(EINVAL),
+        nr::SCHED_YIELD => {
+            sys::yield_now();
+            Ok(0)
+        }
+        nr::NANOSLEEP => sleep(a, b),
+        // Relative sleeps on the clocks we have; an absolute deadline is not done yet.
+        nr::CLOCK_NANOSLEEP if b == 0 && clock(a).is_ok() => sleep(c, d),
+        nr::CLOCK_NANOSLEEP => Err(EINVAL),
+        nr::CLOCK_GETTIME => clock(a).and_then(|t| put_timespec(b, t)),
+        nr::CLOCK_GETRES => clock(a).and_then(|_| if b == 0 { Ok(0) } else { put_timespec(b, (0, 1000)) }),
+        nr::GETTIMEOFDAY => clock(CLOCK_REALTIME).and_then(|(s, ns)| if a == 0 { Ok(0) } else { put_timespec(a, (s, ns / 1000)) }),
+        nr::TIME => clock(CLOCK_REALTIME).and_then(|(s, _)| {
+            if a != 0 {
+                // SAFETY: the C library's `time_t`.
+                unsafe { bytes_mut(a, 8)? }.copy_from_slice(&s.to_le_bytes());
+            }
+            Ok(s)
+        }),
+        nr::GETPID => Ok(proc::pid() as i64),
+        nr::GETPPID => Ok(proc::ppid() as i64),
+        // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
+        nr::PRISM_SPAWN => unsafe { proc::spawn(a, b, c, d, e, f) },
+        nr::PRISM_LIB_PROBE => with(|st| st.files.library_writable(a)),
+        nr::PRISM_SIGNAL_DUMP => {
+            signal::dump();
+            Ok(0)
+        }
+        nr::WAIT4 => proc::wait4(a, b, c, d),
+        nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
+        // The program itself (its process group is itself), or a child.
+        nr::KILL if a == 0 || a as u64 == proc::pid() => {
+            signal::send_process(b as u32);
+            Ok(0)
+        }
+        nr::KILL if a > 0 => proc::kill_child(a, b),
+        nr::KILL => Err(EPERM),
+        // ARCH_SET_FS: the C library's thread pointer (the kernel keeps it with the thread).
+        nr::ARCH_PRCTL if a == 0x1002 => prism_rt::thread::set_fs_base(b as u64).map(|_| 0).map_err(|_| EINVAL),
+        nr::ARCH_PRCTL => Err(EINVAL),
+        nr::GETTID => Ok(thread::tid()),
+        nr::SET_TID_ADDRESS => thread::set_clear_address(a),
+        nr::FUTEX => thread::futex(a, b, c, d, e, f),
+        // The program is its principal; a C program asking for a user id gets the one
+        // unprivileged answer there is. (Who it is to the system is its badge, not this.)
+        nr::GETUID | nr::GETGID | nr::GETEUID | nr::GETEGID => Ok(1000),
+        nr::GETRANDOM => getrandom(a, b),
+        // `exit` ends the calling thread (the first thread's is the program's end too:
+        // the C library calls `exit_group` for that); `exit_group` ends the program.
+        nr::EXIT if thread::tid() != 1 => thread::exit_thread(),
+        nr::EXIT | nr::EXIT_GROUP => exit(a as i32),
+        _ => unknown(n),
+    }
+}
+
+/// End the program: its open files are closed (what they hold reaches the store), then the
+/// thread ends. The exit status goes to the kernel log when it is not 0; procd does not
+/// carry a status yet.
+pub fn exit(status: i32) -> ! {
+    if status != 0 && !proc::linked() {
+        dprintln!("prism-posix: exit status {status}");
+    }
+    end((status as u64 & 0xff) << 8)
+}
+
+/// End the program with a wait status: an exit code in bits 8 to 15, or the signal that
+/// ended it. (A signal may end it from a thread that interrupted the file layer: the
+/// files are closed if their lock is free.)
+pub(crate) fn end(wait_status: u64) -> ! {
+    if let Some(mut guard) = STATE.try_lock()
+        && let Some(st) = guard.as_mut()
+    {
+        // What shared mappings changed reaches their files, then every file is closed.
+        st.mm.sync_all();
+        st.files.close_all();
+    }
+    proc::report_exit(wait_status);
+    // With other threads still alive the process must be ended as a whole.
+    let _ = prism_rt::thread::process_destroy(prism_abi::slots::SELF_PROCESS);
+    sys::thread_exit()
+}
+
+/// The program's arguments as C wants them: the words of the command line it was started
+/// with, after its own name. NUL-terminated strings that live for the program's life, and
+/// a NULL-terminated array of pointers to them.
+pub fn argv(name: &str) -> (i32, *const *const u8) {
+    use alloc::vec::Vec;
+    let info = prism_abi::ProgramInfo::current();
+    let mut strings: Vec<Vec<u8>> = Vec::new();
+    // A spawned program: what its parent passed, argv[0] included.
+    let given = proc::args().map(|(argv, _)| argv).filter(|a| !a.is_empty());
+    let words: Vec<&[u8]> = match &given {
+        Some(argv) => argv.clone(),
+        None => core::iter::once(name).chain(info.args().split_whitespace()).map(str::as_bytes).collect(),
+    };
+    for word in words {
+        let mut s = Vec::from(word);
+        s.push(0);
+        strings.push(s);
+    }
+    let mut pointers: Vec<*const u8> = strings.iter().map(|s| s.as_ptr()).collect();
+    pointers.push(core::ptr::null());
+    let argc = strings.len() as i32;
+    let argv = pointers.as_ptr();
+    core::mem::forget(strings);
+    core::mem::forget(pointers);
+    (argc, argv)
+}
+
+/// The environment as C wants it: `NAME=value` strings that live for the program's life.
+/// A spawned program's is what its parent passed; any other program's is empty.
+pub fn environ() -> alloc::vec::Vec<*const u8> {
+    let strings = proc::args().map(|(_, envp)| envp).unwrap_or_default();
+    strings
+        .into_iter()
+        .map(|s| {
+            let mut owned = alloc::vec::Vec::from(s);
+            owned.push(0);
+            alloc::boxed::Box::leak(owned.into_boxed_slice()).as_ptr()
+        })
+        .collect()
+}

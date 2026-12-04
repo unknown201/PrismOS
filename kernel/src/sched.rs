@@ -186,6 +186,8 @@ fn make_idle() {
         home: core::sync::atomic::AtomicU32::new(crate::cpu::current()),
         visits: crate::cpu::CpuCell::new((0, 0, 0)),
         interrupt_pending: core::sync::atomic::AtomicBool::new(false),
+        fault_stack: core::sync::atomic::AtomicU64::new(0),
+        in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
@@ -690,9 +692,15 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
     if let Some(c) = &cur
         && c.process.is_some()
     {
-        // SAFETY: the area is this thread's own, 16-byte aligned, and nothing else touches
-        // it while we run with interrupts disabled.
-        unsafe { core::arch::asm!("fxsave64 [{0}]", in(reg) c.fpu.as_ptr(), options(nostack, preserves_flags)) };
+        // SAFETY: the area is this thread's own, 64-byte aligned and large enough for the
+        // enabled state (`limit_xsave`), and nothing else touches it while we run with
+        // interrupts disabled.
+        unsafe {
+            match crate::arch::x86_64::smp::xsave_mask() {
+                0 => core::arch::asm!("fxsave64 [{0}]", in(reg) c.fpu.as_ptr(), options(nostack, preserves_flags)),
+                mask => core::arch::asm!("xsave64 [{0}]", in(reg) c.fpu.as_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32, options(nostack, preserves_flags)),
+            }
+        }
     }
     switch_to(&mut sched, next)
 }
@@ -714,11 +722,22 @@ fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
     if let Some(p) = &next.process {
         p.space.lock().activate();
         percpu::set_kernel_stack(next.kstack.top());
-        let fs = if next.is_foreign() { next.fs_base.load(Ordering::Relaxed) } else { next.ipc_vaddr };
+        // A Linux thread's FS base is its supervisor's choice. A native thread's is its
+        // IPC page until it sets one of its own (`ThreadSetFsBase`: a C library's
+        // thread-local storage); its GS base is always its IPC page.
+        let set = next.fs_base.load(Ordering::Relaxed);
+        let fs = if next.is_foreign() || set != 0 { set } else { next.ipc_vaddr };
         // Never a panic on a bad value (the supervisor's are checked in `foreign`).
         FsBase::write(VirtAddr::try_new(fs).unwrap_or(VirtAddr::zero()));
-        // SAFETY: a valid fxsave64 image (initial or saved by `finish`), 16-byte aligned.
-        unsafe { core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)) };
+        // In the kernel the user's GS base waits in this register for the `swapgs` back.
+        x86_64::registers::model_specific::KernelGsBase::write(VirtAddr::new(if next.is_foreign() { 0 } else { next.ipc_vaddr }));
+        // SAFETY: a valid image (initial or saved by `finish` with the same mask), 64-byte aligned.
+        unsafe {
+            match crate::arch::x86_64::smp::xsave_mask() {
+                0 => core::arch::asm!("fxrstor64 [{0}]", in(reg) next.fpu.as_ptr(), options(nostack, preserves_flags)),
+                mask => core::arch::asm!("xrstor64 [{0}]", in(reg) next.fpu.as_ptr(), in("eax") mask as u32, in("edx") (mask >> 32) as u32, options(nostack, preserves_flags)),
+            }
+        }
     } else {
         // A kernel thread (idle) runs on the kernel's own table, so that no CPU keeps a
         // dead process's table loaded.

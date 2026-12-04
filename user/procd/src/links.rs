@@ -1,0 +1,785 @@
+//! Native processes that start children (`prism_abi::link`; the native-node proposal,
+//! "Processes"): who is whose child, the status a child ended with, and the pipes
+//! processes share.
+//!
+//! A program whose manifest lists `spawn`, and every child of one, holds an endpoint
+//! capability at `slots::LINK` whose badge is its own process id: procd mints it, the
+//! program cannot, so each request here is known to come from that process. A process can
+//! start a child only as its own principal and only with services it holds itself; it can
+//! wait for and end only its own children; it can hand a child only pipe ends it holds.
+//!
+//! A shared pipe's bytes are in a frame its holders map; procd keeps who holds which end
+//! (the header's `readers` and `writers` are procd's to write), passes wake-ups between
+//! the holders, and takes a process that ended out of every pipe it held.
+
+use alloc::string::{String, ToString};
+use alloc::vec::Vec;
+use core::sync::atomic::Ordering;
+
+use prism_abi::link::{self, PipeHeader};
+use prism_abi::{CapSlot, Rights, procd, slots};
+use prism_rt::{cap, dprintln, ipc, mem};
+use spin::Mutex;
+
+use crate::loader::Grant;
+use crate::locks::{Owner, Table};
+
+const ESRCH: u64 = 3;
+const ECHILD: u64 = 10;
+const EAGAIN: u64 = 11;
+const ENOMEM: u64 = 12;
+const EACCES: u64 = 13;
+const EINVAL: u64 = 22;
+const ENOENT: u64 = 2;
+const ENOEXEC: u64 = 8;
+const EADDRINUSE: u64 = 98;
+const ECONNREFUSED: u64 = 111;
+const SIGKILL: u64 = 9;
+
+struct Linked {
+    pid: u64,
+    /// 0: started by procd itself, or its parent ended.
+    parent: u64,
+    /// Signalled when something of its changed (procd's capability to its notification).
+    ntf: CapSlot,
+    running: bool,
+    /// What it said it ended with (`link::EXIT`), or what its parent ended it with.
+    status: Option<u64>,
+    /// Signals its parent sent that it has not taken yet (`link::SIGNALS`).
+    signals: u64,
+    /// procd made it a holder of the sockets its parent offered (`link::NET_HELD`).
+    sockets: bool,
+}
+
+struct Pipe {
+    id: u64,
+    frame: CapSlot,
+    header: u64,
+    /// (process, the ends it holds)
+    holders: Vec<(u64, u64)>,
+}
+
+impl Pipe {
+    fn header(&self) -> &PipeHeader {
+        // SAFETY: the pipe's first page, mapped here for as long as the record lives.
+        unsafe { &*(self.header as *const PipeHeader) }
+    }
+
+    /// The header's counts from the holders, and a word to everyone but `but`.
+    fn recount(&self, procs: &[Linked], but: u64) {
+        let count = |end: u64| self.holders.iter().filter(|(_, e)| e & end != 0).count() as u32;
+        self.header().readers.store(count(link::END_READ), Ordering::Release);
+        self.header().writers.store(count(link::END_WRITE), Ordering::Release);
+        self.wake(procs, but);
+    }
+
+    fn wake(&self, procs: &[Linked], but: u64) {
+        for (pid, _) in self.holders.iter().filter(|(p, _)| *p != but) {
+            if let Some(p) = procs.iter().find(|p| p.pid == *pid && p.running) {
+                let _ = ipc::signal(p.ntf, link::NTF_PIPE);
+            }
+        }
+    }
+}
+
+/// A file's pages as memory several processes of one principal map (`link::MAP_SHARE`).
+struct Mapping {
+    id: u64,
+    badge: u64,
+    file: u64,
+    first: u64,
+    pages: u64,
+    frame: CapSlot,
+    /// The processes that map it, once for each mapping they hold.
+    holders: Vec<u64>,
+}
+
+/// A named stream socket (`link::UNIX_BIND`): a name among one principal's processes.
+struct Listener {
+    id: u64,
+    badge: u64,
+    path: String,
+    pid: u64,
+    listening: bool,
+    /// Connections nobody accepted yet: (the pipe the listener reads, the one it writes).
+    waiting: Vec<(u64, u64)>,
+}
+
+/// An installed shared object some process has open (`link::LIB_OPEN`): the file in a
+/// frame nobody has writable, from which executable pages are mapped (`link::LIB_EXEC`).
+struct Library {
+    id: u64,
+    name: String,
+    frame: CapSlot,
+    len: u64,
+    /// The pages of the file that lie in executable segments: (first, count).
+    exec: Vec<(u64, u64)>,
+    /// The processes that opened it and still live.
+    holders: Vec<u64>,
+}
+
+/// Bring an installed shared object into a frame: (frame, length, executable page ranges).
+/// The bytes are the store's (the installed node of that name) or the boot volume's:
+/// nothing of them comes from the process that asked.
+fn load_library(name: &str) -> Result<(CapSlot, u64, Vec<(u64, u64)>), u64> {
+    const PAGE: u64 = prism_abi::PAGE_SIZE;
+    let (bytes, _) = crate::file_bytes(name).ok_or(ENOENT)?;
+    let elf = prism_elf::Elf::parse_shared(&bytes).map_err(|_| ENOEXEC)?;
+    if !elf.pie || elf.interp || elf.writable_code() {
+        return Err(ENOEXEC);
+    }
+    let exec: Vec<(u64, u64)> = elf.segments.iter().filter(|s| s.exec).map(|s| (s.offset / PAGE, (s.offset + s.filesz).div_ceil(PAGE) - s.offset / PAGE)).collect();
+    let pages = (bytes.len() as u64).div_ceil(PAGE).max(1);
+    let (frame, at) = mem::alloc_mapped(pages).map_err(|_| ENOMEM)?;
+    // SAFETY: `pages` writable pages just mapped; the file fits.
+    unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), at as *mut u8, bytes.len()) };
+    // Nobody has it writable from here on.
+    let _ = mem::unmap_from(0, at, pages);
+    Ok((frame, bytes.len() as u64, exec))
+}
+
+struct Links {
+    libraries: Vec<Library>,
+    /// The sockets a process offered its next child (`link::NET_OFFER`).
+    offers: Vec<(u64, Vec<u64>)>,
+    /// The processes netd knows as holders of shared sockets: told when one ends.
+    net_pids: Vec<u64>,
+    endpoint: CapSlot,
+    procs: Vec<Linked>,
+    pipes: Vec<Pipe>,
+    next_pipe: u64,
+    locks: Table,
+    /// The processes a lock kept waiting: told when one goes.
+    lock_waiters: Vec<u64>,
+    maps: Vec<Mapping>,
+    listeners: Vec<Listener>,
+    next_id: u64,
+}
+
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
+
+impl Links {
+    /// A lock went: whoever waited for one looks again.
+    fn wake_lockers(&mut self) {
+        for pid in core::mem::take(&mut self.lock_waiters) {
+            if let Some(p) = self.procs.iter().find(|p| p.pid == pid && p.running) {
+                let _ = ipc::signal(p.ntf, link::NTF_LOCK);
+            }
+        }
+    }
+
+    /// `pid` gives up `ends` of pipe `id`; the pipe goes with its last holder.
+    fn close_ends(&mut self, id: u64, pid: u64, ends: u64) {
+        let Links { procs, pipes, .. } = self;
+        let Some(at) = pipes.iter().position(|p| p.id == id) else { return };
+        let pipe = &mut pipes[at];
+        let Some(h) = pipe.holders.iter().position(|(p, _)| *p == pid) else { return };
+        pipe.holders[h].1 &= !ends;
+        if pipe.holders[h].1 == 0 {
+            pipe.holders.swap_remove(h);
+        }
+        pipe.recount(procs, pid);
+        if pipe.holders.is_empty() {
+            let _ = mem::unmap_from(0, pipe.header, 1);
+            let _ = cap::delete(pipe.frame);
+            pipes.swap_remove(at);
+        }
+    }
+
+    /// A listener is closed: its name is free, and what waited at it ends.
+    fn close_listener(&mut self, at: usize) {
+        let listener = self.listeners.swap_remove(at);
+        for (reads, writes) in listener.waiting {
+            self.close_ends(reads, listener.pid, link::END_READ);
+            self.close_ends(writes, listener.pid, link::END_WRITE);
+        }
+    }
+}
+
+/// The principal a process runs as, from procd's table (taken before this module's lock).
+fn badge_of(pid: u64) -> Option<u64> {
+    crate::TABLE.lock().procs.iter().find(|p| p.pid == pid && p.state == procd::STATE_RUNNING).map(|p| p.badge)
+}
+
+/// What a child is started with.
+pub struct Start {
+    pub parent: u64,
+    /// The start block's frame (procd's received copy).
+    pub block: CapSlot,
+    /// The pipes handed over: (id, ends).
+    pub pipes: Vec<(u64, u64)>,
+    /// The parent's sockets the child becomes a holder of, on the network (netd's id)
+    /// both are on. Empty when the child is not on its parent's network.
+    pub sockets: Vec<u64>,
+    pub net: u64,
+}
+
+/// A process is about to start with a link: its record, and the capabilities it gets
+/// (the link badged with `pid`, its notification, a child's start block and pipes).
+/// Copies made for it are listed in `made` for the caller to drop after the spawn.
+pub fn start(pid: u64, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result<Vec<Grant>, String> {
+    let mut l = LINKS.lock();
+    let ntf = ipc::notification_create().map_err(|e| alloc::format!("link notification: {e:?}"))?;
+    let badged = match cap::mint(0, l.endpoint, 0, Rights::SEND | Rights::GRANT, pid) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = cap::delete(ntf);
+            return Err(alloc::format!("link capability: {e:?}"));
+        }
+    };
+    made.push(badged);
+    let mut grants = alloc::vec![Grant(badged, slots::LINK, Rights::SEND | Rights::GRANT), Grant(ntf, slots::LINK_NTF, Rights::RECV)];
+    if let Some(start) = child {
+        grants.push(Grant(start.block, slots::SPAWN_BLOCK, Rights::READ | Rights::MAP));
+        for (i, (id, ends)) in start.pipes.iter().enumerate() {
+            let Some(pipe) = l.pipes.iter_mut().find(|p| p.id == *id) else { continue };
+            pipe.holders.push((pid, *ends));
+            grants.push(Grant(pipe.frame, slots::PIPE0 + i as CapSlot, Rights::READ | Rights::WRITE | Rights::MAP));
+        }
+        let Links { procs, pipes, .. } = &*l;
+        for (id, _) in &start.pipes {
+            if let Some(pipe) = pipes.iter().find(|p| p.id == *id) {
+                pipe.recount(procs, pid);
+            }
+        }
+    }
+    // The parent's sockets: netd is told by procd, not by either process, who holds them.
+    let mut sockets = false;
+    if let Some(start) = child {
+        for handle in &start.sockets {
+            let held = ipc::Message::new(prism_abi::net::TCP_HOLD).word(start.net).word(*handle).word(pid).word(start.parent).call(crate::NET).is_ok_and(|r| r.label() == 0);
+            sockets |= held;
+        }
+        if sockets {
+            for p in [pid, start.parent] {
+                if !l.net_pids.contains(&p) {
+                    l.net_pids.push(p);
+                }
+            }
+        }
+    }
+    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None, signals: 0, sockets });
+    Ok(grants)
+}
+
+/// A process ended (it exited, was killed, or never started): out of its pipes, its
+/// parent told, its children on their own. Called with procd's table locked or not; takes
+/// only this module's lock.
+pub fn gone(pid: u64) {
+    let mut l = LINKS.lock();
+    let Some(at) = l.procs.iter().position(|p| p.pid == pid) else { return };
+    l.procs[at].running = false;
+    let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
+    let parent = l.procs[at].parent;
+    l.offers.retain(|(p, _)| *p != pid);
+    if let Some(n) = l.net_pids.iter().position(|p| *p == pid) {
+        l.net_pids.swap_remove(n);
+        let _ = ipc::Message::new(prism_abi::net::HOLDER_GONE).word(pid).call(crate::NET);
+    }
+    if l.locks.drop_process(pid) {
+        l.wake_lockers();
+    }
+    l.lock_waiters.retain(|p| *p != pid);
+    l.maps.retain_mut(|m| {
+        m.holders.retain(|p| *p != pid);
+        if m.holders.is_empty() {
+            let _ = cap::delete(m.frame);
+        }
+        !m.holders.is_empty()
+    });
+    while let Some(at) = l.listeners.iter().position(|x| x.pid == pid) {
+        l.close_listener(at);
+    }
+    l.libraries.retain_mut(|lib| {
+        lib.holders.retain(|p| *p != pid);
+        if lib.holders.is_empty() {
+            let _ = cap::delete(lib.frame);
+        }
+        !lib.holders.is_empty()
+    });
+    let Links { procs, pipes, .. } = &mut *l;
+    pipes.retain_mut(|pipe| {
+        let Some(h) = pipe.holders.iter().position(|(p, _)| *p == pid) else { return true };
+        pipe.holders.swap_remove(h);
+        // It may have ended in the middle of moving bytes.
+        let _ = pipe.header().lock.compare_exchange(pid as u32, 0, Ordering::AcqRel, Ordering::Acquire);
+        pipe.recount(procs, pid);
+        if pipe.holders.is_empty() {
+            let _ = mem::unmap_from(0, pipe.header, 1);
+            let _ = cap::delete(pipe.frame);
+        }
+        !pipe.holders.is_empty()
+    });
+    // Its children have nobody to wait for them any more; the ended ones are forgotten.
+    procs.retain_mut(|p| {
+        if p.parent == pid {
+            p.parent = 0;
+        }
+        p.parent != 0 || p.running
+    });
+    // Its parent learns of it (and keeps the record until it asks); without one, forgotten.
+    match procs.iter().find(|p| p.pid == parent && p.running) {
+        Some(p) if parent != 0 => {
+            let _ = ipc::signal(p.ntf, link::NTF_CHILD);
+        }
+        _ => procs.retain(|p| p.pid != pid),
+    }
+}
+
+fn error(errno: u64) -> ipc::Message<'static> {
+    ipc::Message::new(1).word(errno)
+}
+
+/// The services a child gets: those its manifest lists that are inheritable and that its
+/// parent holds, as the parent's principal. `net` under a parent with a network
+/// interface of its own (a workload's `vif=`) is that interface: the child is the
+/// parent's principal, and is put where its parent is (netd shares an interface among
+/// its users). Under any other parent it is the node's outbound address, as before.
+fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let interface = parent.iter().find(|p| p.starts_with("vif="));
+    for s in listed {
+        let s = s.strip_suffix('?').unwrap_or(s);
+        // (`vif=` says which network, `net` grants its endpoint.)
+        if s == "net"
+            && let Some(vif) = interface
+            && parent.iter().any(|p| p == "net")
+            && !out.contains(vif)
+        {
+            out.push(vif.clone());
+        }
+        if link::INHERIT.contains(&s) && parent.iter().any(|p| p == s) && !out.iter().any(|o| o == s) {
+            out.push(s.to_string());
+        }
+    }
+    out.extend(parent.iter().filter(|p| p.starts_with("principal=")).cloned());
+    out
+}
+
+fn spawn(caller: u64, program: &str, pipes: Vec<(u64, u64)>, block: CapSlot, console: Option<CapSlot>) -> Result<u64, (u64, String)> {
+    // Who asks, from procd's own table: nothing the caller says about itself is used.
+    let parent = {
+        let t = crate::TABLE.lock();
+        t.procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| (p.badge, p.services.clone(), p.console_ref.clone(), p.priority, p.label.clone(), p.vif.map(|v| v.0)))
+    };
+    let (badge, services, console_ref, priority, label, interface) = parent.ok_or((ESRCH, String::from("no such process")))?;
+    let offered = {
+        let mut l = LINKS.lock();
+        l.offers.iter().position(|(p, _)| *p == caller).map(|at| l.offers.swap_remove(at).1).unwrap_or_default()
+    };
+    if !services.iter().any(|s| s == "spawn") {
+        return Err((EACCES, alloc::format!("{label} may not start programs (its manifest does not list `spawn`)")));
+    }
+    if program.is_empty() || program.contains(['/', '\\', ' ']) {
+        return Err((ENOENT, alloc::format!("`{program}` is not a program's name")));
+    }
+    let manifest = crate::load_manifest(program, "").map_err(|e| (ENOENT, e))?;
+    let [component] = manifest.components.as_slice() else {
+        return Err((EINVAL, alloc::format!("{program} is not a single native program")));
+    };
+    if manifest.singleton || !manifest.network.is_empty() || !manifest.networks.is_empty() || manifest.machine || component.services.iter().any(|s| s == "linux" || s == "endpoint") {
+        return Err((EINVAL, alloc::format!("{program} is a workload or a Linux program, not something a program starts as its child")));
+    }
+    // Another program than its own: its principal must be allowed to run that one.
+    if label.split('/').next() != Some(program) && badge != 0 {
+        prism_rt::auth::check(crate::AUTHD, badge, "run", &alloc::format!("program:{program}")).map_err(|e| (EACCES, alloc::format!("not allowed: {e}")))?;
+    }
+    // Only ends the caller holds.
+    {
+        let l = LINKS.lock();
+        for (id, ends) in &pipes {
+            let held = l.pipes.iter().find(|p| p.id == *id).and_then(|p| p.holders.iter().find(|(p, _)| *p == caller)).map_or(0, |(_, e)| *e);
+            if *ends == 0 || ends & !held != 0 {
+                return Err((EINVAL, alloc::format!("pipe {id}: not the caller's to hand over")));
+            }
+        }
+    }
+    let parent_net = interface.is_some() || services.iter().any(|s| s == "net");
+    let services = child_services(&component.services, &services);
+    // On its parent's network (the same interface, or both on the node's outbound
+    // address) the child may hold the sockets its parent offered.
+    let same_net = parent_net && services.iter().any(|s| s == "net" || s.starts_with("vif="));
+    let start = Start { parent: caller, block, pipes, sockets: if same_net { offered } else { Vec::new() }, net: interface.unwrap_or(0) };
+    // The console the parent handed over (its own); the spawn takes this copy and drops it.
+    let console = console.and_then(|c| cap::copy(0, c, 0, Rights::SEND | Rights::GRANT).ok());
+    crate::spawn_local_with(&component.binary, "", &console_ref, &manifest.name, &alloc::format!("child of {caller}"), priority, false, &services, true, console, Some(&start)).map_err(|e| (if e.contains("budget") || e.contains("limit") { EAGAIN } else { ENOMEM }, e))
+}
+
+/// The thread that answers `slots::LINK` requests.
+pub extern "C" fn serve(_arg: u64) -> ! {
+    let ep = LINKS.lock().endpoint;
+    let mut scratch = [0u8; 256];
+    let mut msg = ipc::recv(ep).expect("link recv");
+    // A capability made for a reply: ours goes once the reply carried a copy.
+    let mut minted: Option<CapSlot> = None;
+    loop {
+        if let Some(c) = minted.take() {
+            let _ = cap::delete(c);
+        }
+        // Everything of the request is read before any other call reuses the buffer.
+        let (caller, label) = (msg.badge(), msg.label());
+        let words: [u64; 5] = [msg.word(0), msg.word(1), msg.word(2), msg.word(3), msg.word(4)];
+        // The caller's principal, for what is kept by principal (taken before the lock).
+        let badge = if (link::LOCK..=link::UNIX_CLOSE).contains(&label) { badge_of(caller) } else { None };
+        let caps: Vec<CapSlot> = msg.caps().to_vec();
+        let reply = match label {
+            link::WHOAMI => {
+                let l = LINKS.lock();
+                match l.procs.iter().find(|p| p.pid == caller) {
+                    Some(p) => ipc::Message::new(0).word(caller).word(p.parent),
+                    None => error(ESRCH),
+                }
+            }
+            link::SPAWN => {
+                let n = (words[0] as usize).min(link::SPAWN_PIPES);
+                let pipes: Vec<(u64, u64)> = (0..n).map(|i| msg.word(1 + i)).map(|w| (w & 0xffff_ffff, w >> 32)).collect();
+                let len = msg.bytes_at(1 + n, &mut scratch);
+                let program = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
+                match caps.first() {
+                    Some(&block) if words[0] as usize <= link::SPAWN_PIPES => match spawn(caller, &program, pipes, block, caps.get(1).copied()) {
+                        Ok(pid) => ipc::Message::new(0).word(pid),
+                        Err((errno, why)) => {
+                            dprintln!("procd: {caller} could not start {program}: {why}");
+                            error(errno)
+                        }
+                    },
+                    _ => error(EINVAL),
+                }
+            }
+            link::EXIT => {
+                let mut l = LINKS.lock();
+                if let Some(p) = l.procs.iter_mut().find(|p| p.pid == caller) {
+                    p.status.get_or_insert(words[0] & 0xffff);
+                }
+                ipc::Message::new(0)
+            }
+            link::WAIT => {
+                let mut l = LINKS.lock();
+                let mine = |p: &Linked| p.parent == caller && (words[0] == 0 || p.pid == words[0]);
+                match l.procs.iter().position(|p| mine(p) && !p.running) {
+                    Some(at) => {
+                        let p = l.procs.swap_remove(at);
+                        ipc::Message::new(0).word(p.pid).word(p.status.unwrap_or(SIGKILL))
+                    }
+                    None if l.procs.iter().any(mine) => ipc::Message::new(2),
+                    None => error(ECHILD),
+                }
+            }
+            link::KILL => {
+                let child = {
+                    let mut l = LINKS.lock();
+                    // (Signal 0 only asks whether the child is there.)
+                    l.procs.iter_mut().find(|p| p.pid == words[0] && p.parent == caller).map(|p| {
+                        if p.running && words[1] != 0 {
+                            p.status.get_or_insert(words[1] & 0x7f);
+                        }
+                        p.running && words[1] != 0
+                    })
+                };
+                match child {
+                    Some(true) => {
+                        crate::kill_local(words[0]);
+                        ipc::Message::new(0)
+                    }
+                    // Ended already and not waited for yet: there is nothing left to end.
+                    Some(false) => ipc::Message::new(0),
+                    None => error(ESRCH),
+                }
+            }
+            link::SIGNAL => {
+                let mut l = LINKS.lock();
+                match l.procs.iter_mut().find(|p| p.pid == words[0] && p.parent == caller) {
+                    Some(p) if (1..=64).contains(&words[1]) => {
+                        if p.running {
+                            p.signals |= 1 << (words[1] - 1);
+                            let _ = ipc::signal(p.ntf, link::NTF_SIGNAL);
+                        }
+                        ipc::Message::new(0)
+                    }
+                    Some(_) => error(EINVAL),
+                    None => error(ESRCH),
+                }
+            }
+            link::SIGNALS => {
+                let mut l = LINKS.lock();
+                let signals = l.procs.iter_mut().find(|p| p.pid == caller).map_or(0, |p| core::mem::take(&mut p.signals));
+                ipc::Message::new(0).word(signals)
+            }
+            link::PIPE_SHARE => {
+                let mut l = LINKS.lock();
+                let known = l.procs.iter().any(|p| p.pid == caller && p.running);
+                match caps.first().copied() {
+                    Some(frame) if known && words[0] != 0 && words[0] & !(link::END_READ | link::END_WRITE) == 0 => match mem::map_frame(frame, 1, Rights::RW) {
+                        Ok(header) => {
+                            let id = l.next_pipe;
+                            l.next_pipe += 1;
+                            let pipe = Pipe { id, frame, header, holders: alloc::vec![(caller, words[0])] };
+                            pipe.recount(&l.procs, caller);
+                            l.pipes.push(pipe);
+                            // The frame is kept: not dropped with the other capabilities below.
+                            let reply = ipc::Message::new(0).word(id);
+                            drop(l);
+                            for c in caps.iter().skip(1) {
+                                let _ = cap::delete(*c);
+                            }
+                            msg = reply.reply_recv(ep).expect("link reply");
+                            continue;
+                        }
+                        Err(_) => error(ENOMEM),
+                    },
+                    _ => error(EINVAL),
+                }
+            }
+            link::PIPE_CLOSE => {
+                LINKS.lock().close_ends(words[0], caller, words[1]);
+                ipc::Message::new(0)
+            }
+            link::PIPE_WAKE => {
+                let l = LINKS.lock();
+                if let Some(pipe) = l.pipes.iter().find(|p| p.id == words[0] && p.holders.iter().any(|(p, _)| *p == caller)) {
+                    pipe.wake(&l.procs, caller);
+                }
+                ipc::Message::new(0)
+            }
+            link::LOCK | link::LOCK_DROP => match badge {
+                Some(space) => {
+                    let mut l = LINKS.lock();
+                    let owner = Owner { pid: caller, token: words[1] };
+                    let (op, test) = (words[2] & 0xff, words[2] & link::LOCK_TEST != 0);
+                    let (file, start, end) = (words[0], words[3], words[4]);
+                    let outcome = if label == link::LOCK_DROP {
+                        if l.locks.drop_owner(space, file, owner) {
+                            l.wake_lockers();
+                        }
+                        Ok(())
+                    } else if op > link::LOCK_EXCLUSIVE {
+                        Err(None)
+                    } else if test {
+                        l.locks.conflict(space, file, owner, start, end, op == link::LOCK_EXCLUSIVE).map_or(Ok(()), |o| Err(Some(o)))
+                    } else {
+                        match l.locks.set(space, file, owner, start, end, (op != link::LOCK_UNLOCK).then_some(op == link::LOCK_EXCLUSIVE)) {
+                            // (A lock made weaker or smaller lets others in too.)
+                            Ok(()) => {
+                                l.wake_lockers();
+                                Ok(())
+                            }
+                            Err(o) => {
+                                if !l.lock_waiters.contains(&caller) {
+                                    l.lock_waiters.push(caller);
+                                }
+                                Err(Some(o))
+                            }
+                        }
+                    };
+                    match outcome {
+                        Ok(()) => ipc::Message::new(0).word(0),
+                        Err(Some(o)) => ipc::Message::new(2).word(if o.exclusive { link::LOCK_EXCLUSIVE } else { link::LOCK_SHARED }).word(o.start).word(o.end).word(o.owner.pid),
+                        Err(None) => error(EINVAL),
+                    }
+                }
+                None => error(ESRCH),
+            },
+            link::MAP_SHARE => {
+                let (file, first, pages) = (words[0], words[1], words[2]);
+                let frame = caps.first().copied().filter(|f| pages != 0 && pages <= link::MAP_PAGES && mem::frame_info(*f).is_ok_and(|(_, count)| count >= pages));
+                match (badge, frame) {
+                    (Some(space), Some(frame)) => {
+                        let mut l = LINKS.lock();
+                        match l.maps.iter().position(|m| m.badge == space && m.file == file && m.first == first && m.pages == pages) {
+                            Some(at) => {
+                                l.maps[at].holders.push(caller);
+                                ipc::Message::new(0).word(l.maps[at].id).word(1).cap(l.maps[at].frame)
+                            }
+                            None => {
+                                let id = l.next_id;
+                                l.next_id += 1;
+                                l.maps.push(Mapping { id, badge: space, file, first, pages, frame, holders: alloc::vec![caller] });
+                                drop(l);
+                                // The frame is kept: not dropped with the other capabilities below.
+                                for c in caps.iter().skip(1) {
+                                    let _ = cap::delete(*c);
+                                }
+                                msg = ipc::Message::new(0).word(id).word(0).reply_recv(ep).expect("link reply");
+                                continue;
+                            }
+                        }
+                    }
+                    _ => error(EINVAL),
+                }
+            }
+            link::MAP_UNSHARE => {
+                let mut l = LINKS.lock();
+                if let Some(at) = l.maps.iter().position(|m| m.id == words[0])
+                    && let Some(h) = l.maps[at].holders.iter().position(|p| *p == caller)
+                {
+                    l.maps[at].holders.swap_remove(h);
+                    if l.maps[at].holders.is_empty() {
+                        let _ = cap::delete(l.maps.swap_remove(at).frame);
+                    }
+                }
+                ipc::Message::new(0)
+            }
+            link::UNIX_BIND => {
+                let len = msg.bytes_at(0, &mut scratch);
+                let path = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
+                match badge {
+                    Some(space) if path.starts_with('/') => {
+                        let mut l = LINKS.lock();
+                        if l.listeners.iter().any(|x| x.badge == space && x.path == path) {
+                            error(EADDRINUSE)
+                        } else {
+                            let id = l.next_id;
+                            l.next_id += 1;
+                            l.listeners.push(Listener { id, badge: space, path, pid: caller, listening: false, waiting: Vec::new() });
+                            ipc::Message::new(0).word(id)
+                        }
+                    }
+                    _ => error(EINVAL),
+                }
+            }
+            link::UNIX_LISTEN => {
+                let mut l = LINKS.lock();
+                match l.listeners.iter_mut().find(|x| x.id == words[0] && x.pid == caller) {
+                    Some(x) => {
+                        x.listening = true;
+                        ipc::Message::new(0)
+                    }
+                    None => error(EINVAL),
+                }
+            }
+            link::UNIX_CONNECT => {
+                let len = msg.bytes_at(2, &mut scratch);
+                let path = core::str::from_utf8(&scratch[..len]).unwrap_or("");
+                let (reads, writes) = (words[0], words[1]);
+                let mut l = LINKS.lock();
+                // Both pipes are the caller's, with the ends it hands over.
+                let holds = |l: &Links, id: u64, end: u64| l.pipes.iter().find(|p| p.id == id).and_then(|p| p.holders.iter().find(|(p, _)| *p == caller)).is_some_and(|(_, e)| e & end != 0);
+                let mine = reads != writes && holds(&l, reads, link::END_WRITE) && holds(&l, writes, link::END_READ);
+                let at = l.listeners.iter().position(|x| Some(x.badge) == badge && x.path == path && x.listening && x.pid != caller && x.waiting.len() < link::UNIX_BACKLOG);
+                match at {
+                    _ if !mine => error(EINVAL),
+                    None => error(ECONNREFUSED),
+                    Some(at) => {
+                        let pid = l.listeners[at].pid;
+                        // The listener writes what the caller reads, and reads what it writes.
+                        l.listeners[at].waiting.push((writes, reads));
+                        let Links { procs, pipes, .. } = &mut *l;
+                        for (id, end) in [(reads, link::END_WRITE), (writes, link::END_READ)] {
+                            if let Some(pipe) = pipes.iter_mut().find(|p| p.id == id) {
+                                pipe.holders.push((pid, end));
+                                pipe.recount(procs, caller);
+                            }
+                        }
+                        if let Some(p) = procs.iter().find(|p| p.pid == pid && p.running) {
+                            let _ = ipc::signal(p.ntf, link::NTF_UNIX);
+                        }
+                        ipc::Message::new(0)
+                    }
+                }
+            }
+            link::UNIX_ACCEPT => {
+                let mut l = LINKS.lock();
+                let next = l.listeners.iter_mut().find(|x| x.id == words[0] && x.pid == caller).map(|x| if x.waiting.is_empty() { None } else { Some(x.waiting.remove(0)) });
+                match next {
+                    Some(Some((reads, writes))) => {
+                        let frame = |id: u64| l.pipes.iter().find(|p| p.id == id).map(|p| p.frame);
+                        match (frame(reads), frame(writes)) {
+                            (Some(a), Some(b)) => ipc::Message::new(0).word(reads).word(writes).cap(a).cap(b),
+                            _ => error(ECONNREFUSED),
+                        }
+                    }
+                    Some(None) => ipc::Message::new(2),
+                    None => error(EINVAL),
+                }
+            }
+            link::NET_OFFER => {
+                let n = (words[0] as usize).min(link::SPAWN_SOCKETS);
+                let handles: Vec<u64> = (0..n).map(|i| msg.word(1 + i)).collect();
+                let mut l = LINKS.lock();
+                l.offers.retain(|(p, _)| *p != caller);
+                if l.procs.iter().any(|p| p.pid == caller && p.running) && !handles.is_empty() {
+                    l.offers.push((caller, handles));
+                }
+                ipc::Message::new(0)
+            }
+            link::NET_HELD => {
+                let held = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.sockets);
+                ipc::Message::new(0).word(held as u64)
+            }
+            link::LIB_OPEN => {
+                let len = msg.bytes_at(0, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..len]).unwrap_or("").to_string();
+                // A shared object's file name, nothing else.
+                let named = !name.is_empty() && !name.contains(['/', '\\', ' ']) && (name.ends_with(".so") || name.contains(".so."));
+                let known = LINKS.lock().procs.iter().any(|p| p.pid == caller && p.running);
+                let found = if !named || !known {
+                    Err(if named { ESRCH } else { ENOENT })
+                } else {
+                    let have = LINKS.lock().libraries.iter().any(|x| x.name == name);
+                    // (Read with the lock free: only this thread adds libraries.)
+                    let loaded = if have { Ok(None) } else { load_library(&name).map(Some) };
+                    loaded.map(|new| {
+                        let mut l = LINKS.lock();
+                        if let Some((frame, len, exec)) = new {
+                            let id = l.next_id;
+                            l.next_id += 1;
+                            l.libraries.push(Library { id, name: name.clone(), frame, len, exec, holders: Vec::new() });
+                        }
+                        let lib = l.libraries.iter_mut().find(|x| x.name == name).expect("the library just found or added");
+                        if !lib.holders.contains(&caller) {
+                            lib.holders.push(caller);
+                        }
+                        (lib.id, lib.len, lib.frame)
+                    })
+                };
+                // The process gets the frame to read and map, never to write.
+                match found.and_then(|(id, len, frame)| cap::copy(0, frame, 0, Rights::READ | Rights::MAP).map(|ro| (id, len, ro)).map_err(|_| ENOMEM)) {
+                    Ok((id, len, ro)) => {
+                        minted = Some(ro);
+                        ipc::Message::new(0).word(id).word(len).cap(ro)
+                    }
+                    Err(errno) => error(errno),
+                }
+            }
+            link::LIB_EXEC => {
+                let (id, first, pages, at) = (words[0], words[1], words[2], words[3]);
+                let process = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| p.cap);
+                let l = LINKS.lock();
+                let lib = l.libraries.iter().find(|x| x.id == id && x.holders.contains(&caller));
+                match (process, lib) {
+                    (Some(process), Some(lib)) => {
+                        let inside = pages != 0 && lib.exec.iter().any(|(s, n)| first >= *s && first.saturating_add(pages) <= s + n);
+                        if !inside || at % prism_abi::PAGE_SIZE != 0 {
+                            error(EACCES)
+                        } else {
+                            match mem::map_into(process, lib.frame, at, Rights::READ | Rights::EXEC, first, pages) {
+                                Ok(()) => ipc::Message::new(0),
+                                Err(_) => error(EINVAL),
+                            }
+                        }
+                    }
+                    _ => error(ESRCH),
+                }
+            }
+            link::UNIX_CLOSE => {
+                let mut l = LINKS.lock();
+                if let Some(at) = l.listeners.iter().position(|x| x.id == words[0] && x.pid == caller) {
+                    l.close_listener(at);
+                }
+                ipc::Message::new(0)
+            }
+            _ => error(EINVAL),
+        };
+        for c in caps {
+            let _ = cap::delete(c);
+        }
+        msg = reply.reply_recv(ep).expect("link reply");
+    }
+}
+
+/// The link endpoint and its thread.
+pub fn init() {
+    let ep = ipc::endpoint_create().expect("link endpoint");
+    LINKS.lock().endpoint = ep;
+    prism_rt::thread::spawn(serve, 0).expect("link thread");
+}

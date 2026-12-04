@@ -426,6 +426,9 @@ pub struct Process {
     /// life, and Frigate's long-lived processes, starting short-lived threads all along,
     /// ran out ("can't start new thread" from its recording maintainer).
     pub free_thread_indices: Mutex<Vec<u32>>,
+    /// Where a native thread of this process goes when it faults (`FaultHandler`); 0: it
+    /// is killed.
+    pub fault_entry: AtomicU64,
     pub supervisor: Mutex<Option<Arc<Endpoint>>>,
     /// The supervisor used instead while a thread runs on each CPU (index = CPU), so a
     /// syscall can be served on the CPU it was made on. `supervisor` covers the rest.
@@ -492,6 +495,7 @@ impl Process {
             threads: Mutex::new(Vec::new()),
             next_thread_index: AtomicU32::new(0),
             free_thread_indices: Mutex::new(Vec::new()),
+            fault_entry: AtomicU64::new(0),
             supervisor: Mutex::new(None),
             supervisors: Mutex::new(Vec::new()),
             live_threads: AtomicU32::new(0),
@@ -681,6 +685,10 @@ pub struct Thread {
     /// `ForeignInterrupt` was requested: call the supervisor at the next return to user
     /// mode from an interrupt.
     pub interrupt_pending: core::sync::atomic::AtomicBool,
+    /// A native thread's fault stack (`FaultStack`; 0: its own stack), and whether it is
+    /// in its program's fault handler now (a fault there kills it).
+    pub fault_stack: AtomicU64,
+    pub in_fault: core::sync::atomic::AtomicBool,
     /// `CpuPin`: stays on its home CPU (never stolen or rehomed).
     pub pinned: core::sync::atomic::AtomicBool,
     /// Uptime (us) when an idle CPU last took this thread (`give_work`): a thread is
@@ -690,14 +698,16 @@ pub struct Thread {
     /// A foreign thread's Linux syscall on its way to the supervisor: (TSC at entry, its
     /// number), for the profiler's per-call service times. 0: none being timed.
     pub linux_call: [core::sync::atomic::AtomicU64; 2],
-    /// x87/SSE state while the thread is switched out (`fxsave64` image).
+    /// x87, SSE and (where the CPU has it) AVX state while the thread is switched out.
     pub fpu: FpuArea,
 }
 
-/// A 512-byte, 16-byte-aligned `fxsave64` image. Written and read only by the scheduler
-/// on the single CPU with interrupts disabled.
-#[repr(C, align(16))]
-pub struct FpuArea(pub core::cell::UnsafeCell<[u8; 512]>);
+/// Room for an `xsave64` image of x87, SSE and AVX state (832 bytes), 64-byte aligned;
+/// its first 512 bytes are the `fxsave64` image on a CPU without XSAVE. Written and read
+/// only by the scheduler on the single CPU with interrupts disabled.
+pub const FPU_AREA: usize = 1024;
+#[repr(C, align(64))]
+pub struct FpuArea(pub core::cell::UnsafeCell<[u8; FPU_AREA]>);
 
 // SAFETY: see above; the scheduler is the only accessor and runs with interrupts off.
 unsafe impl Sync for FpuArea {}
@@ -706,9 +716,12 @@ impl FpuArea {
     /// The state a fresh thread starts with: x87 control word 0x37F (all exceptions
     /// masked, extended precision) and MXCSR 0x1F80 (all SIMD exceptions masked).
     pub fn initial() -> FpuArea {
-        let mut b = [0u8; 512];
+        let mut b = [0u8; FPU_AREA];
         b[0..2].copy_from_slice(&0x37Fu16.to_le_bytes());
         b[24..28].copy_from_slice(&0x1F80u32.to_le_bytes());
+        // The XSAVE header (XSTATE_BV): the x87 and SSE state above are in the image; the
+        // AVX state is not, so a restore gives it its initial value (zero).
+        b[512..520].copy_from_slice(&3u64.to_le_bytes());
         FpuArea(core::cell::UnsafeCell::new(b))
     }
 

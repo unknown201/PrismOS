@@ -1024,6 +1024,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "posix-check"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-posix",
+ "prism-rt",
+]
+
+[[package]]
 name = "ppv-lite86"
 version = "0.2.21"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1058,6 +1067,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "prism-cc"
+version = "0.1.0"
+
+[[package]]
 name = "prism-commands"
 version = "0.1.0"
 dependencies = [
@@ -1087,6 +1100,15 @@ dependencies = [
  "spin 0.10.1",
  "uart_16550",
  "x86_64",
+]
+
+[[package]]
+name = "prism-crt"
+version = "0.1.0"
+dependencies = [
+ "prism-abi",
+ "prism-posix",
+ "prism-rt",
 ]
 
 [[package]]
@@ -1123,6 +1145,18 @@ version = "0.1.0"
 [[package]]
 name = "prism-netcfg"
 version = "0.1.0"
+
+[[package]]
+name = "prism-posix"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "prism-abi",
+ "prism-rt",
+ "prism-store",
+ "rand_chacha",
+ "spin 0.10.1",
+]
 
 [[package]]
 name = "prism-rec"

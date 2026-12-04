@@ -1,0 +1,11 @@
+# posix-check with `jit = true` (tools: `run posix-jit` prints `posix-check: jit OK`): the
+# one way a native program may make memory executable in itself (W^X,
+# docs/proposals/2026-11-29-native-node.md).
+[program]
+name = "posix-jit"
+jit = true
+
+[[component]]
+name = "posix-jit"
+binary = "posix-check"
+args = "jit"

@@ -259,6 +259,63 @@ def reap(pids):
             pass
 
 
+def camlike(seconds):
+    """A steady load shaped like Frigate's, for comparing CPU between builds (not a
+    pass/fail case): four cameras, each a process that takes a TCP stream from the PC at
+    500 KiB/s through netd, and passes it through a pipe to a process of its own that
+    works on it (zlib's CRC and a SHA-256, compiled code with SSE); each process also has
+    a thread in 10 ms sleeps, and the parent polls a timer. Nothing saturates a CPU."""
+    import hashlib
+    import socket
+    import threading
+    import zlib
+    end = time.monotonic() + seconds
+    pids = []
+
+    def ticker():
+        while time.monotonic() < end:
+            time.sleep(0.01)
+
+    for cam in range(4):
+        r, w = os.pipe()
+        work = os.fork()
+        if work == 0:
+            os.close(w)
+            threading.Thread(target=ticker, daemon=True).start()
+            crc, h = 0, hashlib.sha256()
+            while True:
+                d = os.read(r, 65536)
+                if not d:
+                    os._exit(0)
+                crc = zlib.crc32(d, crc)
+                h.update(d)
+        os.close(r)
+        take = os.fork()
+        if take == 0:
+            threading.Thread(target=ticker, daemon=True).start()
+            sock = socket.create_connection(('10.0.2.2', 15999), 10)
+            sock.sendall(struct.pack('<Q', 1 << 62 | 500 << 10))
+            total = 0
+            while time.monotonic() < end:
+                d = sock.recv(65536)
+                if not d:
+                    break
+                total += len(d)
+                os.write(w, d)
+            sock.close()
+            os._exit(0 if total > (seconds - 10) * (400 << 10) else 1)
+        os.close(w)
+        pids += [work, take]
+    import select
+    while time.monotonic() < end:
+        select.select([], [], [], 0.05)
+    failed = 0
+    for pid in pids:
+        _, status = os.waitpid(pid, 0)
+        failed += status != 0
+    return failed == 0, '4 cameras at 500 KiB/s for %d s; %d of 8 processes failed (a camera that took under 400 KiB/s fails)' % (seconds, failed)
+
+
 def sockpipe(seconds):
     import socket
     load = background(seconds + 5)
@@ -1445,7 +1502,7 @@ def wssource(seconds):
     return ok, f'{sent} B taken by nginx in {took:.1f} s ({sent / took / 1e6:.2f} MB/s), longest stall {worst_gap:.1f} s, {pending} B never taken'
 
 
-CASES = {'wssource': wssource, 'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'wssource': wssource, 'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'camlike': camlike, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

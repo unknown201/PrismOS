@@ -599,22 +599,31 @@ impl Interface {
             return Some(Instant::from_millis(0));
         }
 
+        let mut each = |item: &super::socket_set::Item<'_>| {
+            let socket_poll_at = item.socket.poll_at(&mut self.inner);
+            match item.meta.poll_at(
+                socket_poll_at,
+                |ip_addr| self.inner.has_neighbor(&ip_addr),
+                timestamp,
+            ) {
+                PollAt::Ingress => None,
+                PollAt::Time(instant) => Some(instant),
+                PollAt::Now => Some(Instant::from_millis(0)),
+            }
+        };
+        // PrismOS: with the set's work lists on, only the sockets on them are asked; the
+        // others' answers are the timers the set keeps for them.
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let lazy = sockets
+            .poll_at_items()
+            .map(|(items, timer)| items.filter_map(&mut each).min().into_iter().chain(timer).min());
+        #[cfg(not(all(feature = "alloc", feature = "socket-tcp")))]
+        let lazy: Option<Option<Instant>> = None;
         #[allow(unused_mut)]
-        let mut res = sockets
-            .items()
-            .filter_map(|item| {
-                let socket_poll_at = item.socket.poll_at(&mut self.inner);
-                match item.meta.poll_at(
-                    socket_poll_at,
-                    |ip_addr| self.inner.has_neighbor(&ip_addr),
-                    timestamp,
-                ) {
-                    PollAt::Ingress => None,
-                    PollAt::Time(instant) => Some(instant),
-                    PollAt::Now => Some(Instant::from_millis(0)),
-                }
-            })
-            .min();
+        let mut res = match lazy {
+            Some(res) => res,
+            None => sockets.items().filter_map(&mut each).min(),
+        };
 
         #[cfg(feature = "proto-ipv6-slaac")]
         if self.inner.slaac_enabled {
@@ -722,7 +731,33 @@ impl Interface {
         }
 
         let mut result = PollResult::None;
-        for item in sockets.items_mut() {
+        // PrismOS: with the set's work lists on, the pass looks at the sockets on them
+        // (`SocketSet::egress_begin`) and tells the set what it found for each TCP socket.
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let (list, mut outcomes) = (
+            sockets.egress_begin(self.inner.now),
+            alloc::vec::Vec::<(usize, super::socket_set::Outcome)>::new(),
+        );
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let count = list.as_ref().map_or(sockets.slots(), |l| l.len());
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let mut position = 0;
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let mut next = |sockets: &mut SocketSet<'_>| -> Option<usize> {
+            while position < count {
+                let index = list.as_ref().map_or(position, |l| l[position]);
+                position += 1;
+                if sockets.item_at(index).is_some() {
+                    return Some(index);
+                }
+            }
+            None
+        };
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        let lazy = sockets.is_lazy();
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        while let Some(index) = next(sockets) {
+            let item = sockets.item_at(index).unwrap();
             if !item
                 .meta
                 .egress_permitted(self.inner.now, |ip_addr| self.inner.has_neighbor(&ip_addr))
@@ -808,7 +843,10 @@ impl Interface {
             };
 
             match result {
-                Err(EgressError::Exhausted) => break, // Device buffer full.
+                Err(EgressError::Exhausted) => {
+                    super::socket_set::KEEP_REASON[7].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                    break; // Device buffer full.
+                }
                 Err(EgressError::Dispatch) => {
                     // `NeighborCache` already takes care of rate limiting the neighbor discovery
                     // requests from the socket. However, without an additional rate limiting
@@ -819,7 +857,51 @@ impl Interface {
                         neighbor_addr.expect("non-IP response packet"),
                     );
                 }
-                Ok(()) => {}
+                Ok(()) => {
+                    // PrismOS: a TCP socket that sent nothing leaves the work list, with
+                    // the time its own timers want it dispatched again.
+                    if lazy
+                        && neighbor_addr.is_none()
+                        && let Socket::Tcp(socket) = &item.socket
+                    {
+                        outcomes.push((
+                            index,
+                            match socket.poll_at(&mut self.inner) {
+                                PollAt::Now => {
+                                    super::socket_set::KEEP_REASON[socket.poll_now_reason(&mut self.inner)].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                                    super::socket_set::Outcome::Keep
+                                }
+                                PollAt::Time(at) => super::socket_set::Outcome::Timer(at),
+                                PollAt::Ingress => super::socket_set::Outcome::Clean,
+                            },
+                        ));
+                    } else if lazy && matches!(item.socket, Socket::Tcp(_)) {
+                        super::socket_set::KEEP_REASON[0].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        outcomes.push((index, super::socket_set::Outcome::Keep));
+                    }
+                }
+            }
+        }
+        #[cfg(all(feature = "alloc", feature = "socket-tcp"))]
+        {
+            sockets.egress_end(&outcomes);
+            // The check of the lists: a walk of every TCP socket that is not on the work
+            // list. One that wants a dispatch now, or sooner than its timer says, was missed.
+            if sockets.lazy_checked() {
+                let mut missed = 0;
+                for index in 0..sockets.slots() {
+                    if let Some(item) = sockets.item_at(index)
+                        && !item.meta.lazy_dirty
+                        && let Socket::Tcp(socket) = &item.socket
+                    {
+                        missed += match socket.poll_at(&mut self.inner) {
+                            PollAt::Now => 1,
+                            PollAt::Time(at) => item.meta.lazy_timer.is_none_or(|t| t > at) as u32,
+                            PollAt::Ingress => 0,
+                        };
+                    }
+                }
+                sockets.lazy_missed(missed);
             }
         }
         result

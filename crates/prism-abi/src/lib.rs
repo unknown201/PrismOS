@@ -26,6 +26,13 @@ pub const PROGRAM_INFO_ADDR: u64 = 0x0000_7FFF_E000_0000;
 /// Initial stack (top) for the first thread of a process started by the kernel or `init`.
 pub const INIT_STACK_TOP: u64 = 0x0000_7FFF_D000_0000;
 pub const INIT_STACK_SIZE: u64 = 256 * 1024;
+/// Where procd puts a position-independent program, and where it puts the shared C
+/// library of a dynamically linked one (docs/proposals/2026-11-29-native-node.md,
+/// "Dynamic linking"): the library's start code finds the program's headers at the first.
+pub const PROGRAM_BASE: u64 = 0x0000_0000_0040_0000;
+pub const LIBC_BASE: u64 = 0x0000_0100_0000_0000;
+/// The installed object that is the shared C library and every dynamic program's interpreter.
+pub const LIBC_NAME: &str = "libc.so";
 
 /// Default user stack size handed to new threads by `prism-rt`.
 pub const USER_STACK_SIZE: u64 = 256 * 1024;
@@ -47,6 +54,10 @@ pub enum Syscall {
     /// (ptr, len): write bytes to the kernel debug log.
     DebugLog = 0,
     Yield = 1,
+    /// (clear address | 0): the calling thread ends. With an address (a 4-byte aligned
+    /// word of the process), the kernel writes 0 there and wakes the word's futex waiters
+    /// once the thread can run no more user code: what a `pthread_join` waits for before
+    /// it frees the thread's stack.
     ThreadExit = 2,
     /// -> uptime in milliseconds
     Uptime = 3,
@@ -157,6 +168,40 @@ pub enum Syscall {
     /// Wake futex waiters of a word in a process: (process, address, max). For the
     /// supervisor of foreign threads, whose futex waits the kernel holds.
     FutexWake = 81,
+    /// (base): the calling native thread's FS base from now on (its thread-local storage;
+    /// a user-half address). Saved with the thread: it follows it across context switches
+    /// and CPUs. Until a thread calls this its FS base is its IPC page, as before; its GS
+    /// base is always its IPC page, which is how a runtime that gave FS to a C library
+    /// finds its `ThreadBlock` (`prism-rt`'s feature `tls`). InvalidArgument for a foreign
+    /// thread (its supervisor sets FS through the register reply) or a kernel address.
+    ThreadSetFsBase = 95,
+    /// (address, expected, timeout in microseconds | 0 for none): sleep while the 32-bit
+    /// word at `address` in the caller's process holds `expected`, until `FutexWake` on
+    /// that address (returns 0). `WouldBlock` if the word holds something else (checked
+    /// under the lock a waker takes, so a change followed by a wake is never missed),
+    /// `TimedOut` after the timeout, `Fault` for a word not mapped or misaligned. The key
+    /// is (process, address): one process cannot wait on or wake another's words.
+    FutexWait = 96,
+    /// (entry | 0): the calling process's fault handler. A native thread of it that
+    /// faults (a page fault the kernel does not serve, a general protection fault, an
+    /// invalid opcode, a divide error...) enters `entry(frame: *mut FaultFrame)` on its
+    /// fault stack instead of being killed; see `fault`. 0 takes the handler away.
+    FaultHandler = 97,
+    /// (stack top | 0): the stack the calling thread's fault handler runs on (a stack
+    /// overflow cannot be handled on the stack that overflowed). 0: its current stack,
+    /// below the red zone.
+    FaultStack = 98,
+    /// (frame): end a fault handler: the registers, rip, rsp and status flags of the
+    /// `FaultFrame` at `frame` are loaded and the thread continues there.
+    FaultReturn = 99,
+    /// (thread index): interrupt a native thread of the caller's own process. If it sleeps
+    /// in `FutexWait`, or enters one before anything else takes the interrupt, the wait
+    /// ends with `Interrupted`. Otherwise, when it next returns to its own code from an
+    /// interrupt (the timer's at the latest), it enters the process's fault handler with
+    /// `fault::INTERRUPT` as the vector and its registers in the frame, as for a fault;
+    /// `FaultReturn` continues it. One interrupt is remembered a thread; it waits while
+    /// the thread is inside its fault handler. A C library's signals are built on it.
+    ThreadInterrupt = 100,
     /// Kernel counters for `top`: futex waits (rax), wakes (rdx), timeouts (rsi), threads
     /// parked in a futex wait now (r8), and a mask of CPUs whose inbox holds messages
     /// not yet drained (r9).
@@ -313,6 +358,12 @@ impl Syscall {
             92 => AnonAttach,
             93 => MemTouch,
             94 => FrameSub,
+            95 => ThreadSetFsBase,
+            96 => FutexWait,
+            97 => FaultHandler,
+            98 => FaultStack,
+            99 => FaultReturn,
+            100 => ThreadInterrupt,
             40 => EpCreate,
             41 => Send,
             42 => Recv,
@@ -355,6 +406,8 @@ pub enum Error {
     Unsupported = -15,
     /// The process holds device or foreign capabilities and cannot be migrated.
     NotMovable = -16,
+    /// A wait's timeout passed (`FutexWait`).
+    TimedOut = -17,
 }
 
 impl Error {
@@ -377,6 +430,7 @@ impl Error {
             -14 => Fault,
             -15 => Unsupported,
             -16 => NotMovable,
+            -17 => TimedOut,
             _ => return None,
         })
     }
@@ -434,6 +488,12 @@ bitflags! {
         /// the node-wide linuxd, procd to linuxd instances (a Linux program's fork is a
         /// process its instance makes) and to the console's and the system's programs.
         const SPAWN = 1 << 2;
+        /// May make memory executable in itself (a program whose manifest says `jit =
+        /// true`: a language runtime that compiles code as it runs). Without it a native
+        /// process's own `MemMap` with EXEC is refused. No process, with or without it,
+        /// gets a mapping that is writable and executable at once. Given by a creator
+        /// with SPAWN (procd, from the manifest).
+        const JIT = 1 << 3;
     }
 }
 
@@ -544,6 +604,47 @@ pub struct ThreadBlock {
     pub ipc: IpcBuffer,
 }
 
+/// The frame a native thread's fault handler gets (`Syscall::FaultHandler`): 64-bit words
+/// in this order. The handler may change the registers, `RIP`, `RSP` and the status flags
+/// before `FaultReturn`; `VECTOR`, `ERROR` and `ADDRESS` are for it to read.
+pub mod fault {
+    pub const RAX: usize = 0;
+    pub const RBX: usize = 1;
+    pub const RCX: usize = 2;
+    pub const RDX: usize = 3;
+    pub const RSI: usize = 4;
+    pub const RDI: usize = 5;
+    pub const RBP: usize = 6;
+    pub const RSP: usize = 7;
+    pub const R8: usize = 8;
+    pub const R9: usize = 9;
+    pub const R10: usize = 10;
+    pub const R11: usize = 11;
+    pub const R12: usize = 12;
+    pub const R13: usize = 13;
+    pub const R14: usize = 14;
+    pub const R15: usize = 15;
+    pub const RIP: usize = 16;
+    pub const RFLAGS: usize = 17;
+    /// The CPU exception: 14 a page fault, 13 general protection, 6 invalid opcode, 0 divide.
+    pub const VECTOR: usize = 18;
+    /// The exception's error code. For a page fault: bit 1 a write, bit 4 an instruction
+    /// fetch, bit 0 the page was present. Bit 0 is the CPU's word and no more: a page whose
+    /// protection forbids the access but that has not been touched since it was mapped
+    /// faults as not present.
+    pub const ERROR: usize = 19;
+    /// The address a page fault was for (0 for other exceptions).
+    pub const ADDRESS: usize = 20;
+    /// `VECTOR` of a frame that is no CPU exception: the thread was interrupted on request
+    /// (`Syscall::ThreadInterrupt`).
+    pub const INTERRUPT: u64 = 0x200;
+    pub const WORDS: usize = 21;
+    pub const BYTES: usize = WORDS * 8;
+    pub const ERROR_PRESENT: u64 = 1;
+    pub const ERROR_WRITE: u64 = 2;
+    pub const ERROR_EXEC: u64 = 16;
+}
+
 /// Well-known capability slots. The kernel fills the root process's table with these;
 /// `init` uses the same layout for the services it spawns, so every program can rely on
 /// `SELF_PROCESS` and `MEMORY_POOL` and look at `ARG0..` for what it was handed.
@@ -571,6 +672,167 @@ pub mod slots {
     /// workload, such as the camera VLAN beside the LAN at `ARG1`; the internal network
     /// stays at `ARG7`), granted by `procd` before it starts.
     pub const NETWORK2: CapSlot = 17;
+    /// A native program's link to procd (`link`): an endpoint capability whose badge is the
+    /// program's own process id, so procd knows which process asks. Given to a program
+    /// whose manifest lists `spawn`, and to every child such a program starts.
+    pub const LINK: CapSlot = 7;
+    /// The notification procd signals when something of the process's changed: a child
+    /// ended, a shared pipe moved. Given with `LINK`.
+    pub const LINK_NTF: CapSlot = 18;
+    /// A child's start block (`link::SPAWN`): one frame, mapped by the child's C library.
+    pub const SPAWN_BLOCK: CapSlot = 19;
+    /// The shared pipes a child inherits: frame `i` of `link::SPAWN` at `PIPE0 + i`.
+    pub const PIPE0: CapSlot = 20;
+}
+
+/// A native process and procd (docs/proposals/2026-11-29-native-node.md, "Processes"):
+/// requests on the capability at `slots::LINK`. Its badge is the caller's process id
+/// (procd mints it; the program cannot), so every request is about the caller itself, its
+/// children, or the pipes it holds. Reply label 0 unless said; label 1: data[0] = errno.
+pub mod link {
+    /// Reply: data[0] = the caller's process id, data[1] = its parent's (0: none).
+    pub const WHOAMI: u64 = 1;
+    /// Start a child: a native program of the same principal, with the services its
+    /// manifest lists that the caller holds itself and that are inheritable (`INHERIT`).
+    /// Needs `spawn` among the caller's services. data[0] = n, the pipes to hand over,
+    /// data[1..=n] = `pipe id | ends << 32` (ends the child gets: `END_READ`, `END_WRITE`;
+    /// the caller must hold them), bytes from data[n + 1] = the program's name; cap[0] =
+    /// the start block (a frame the child's C library reads: arguments, environment,
+    /// descriptors), cap[1] = the console for the child (the caller's own; without one the
+    /// child gets the node's). Reply: data[0] = the child's process id.
+    pub const SPAWN: u64 = 2;
+    /// The caller ends: data[0] = its wait status (`exit code << 8`, or the signal that
+    /// ended it). Kept for its parent's `WAIT`.
+    pub const EXIT: u64 = 3;
+    /// A child that ended: data[0] = its process id (0: any child). Reply label 0: data[0]
+    /// = process id, data[1] = wait status (a child that ended without `EXIT`, or was
+    /// killed: the signal's number); the child is forgotten. Label 2: none has ended yet.
+    /// Label 1 with ECHILD: no such child.
+    pub const WAIT: u64 = 4;
+    /// End a child: data[0] = its process id, data[1] = the signal to report as its end.
+    pub const KILL: u64 = 5;
+    /// Share a pipe with children to come: cap[0] = its frame (`PIPE_PAGES` pages, a
+    /// `PipeHeader` first), data[0] = the ends the caller holds. procd keeps the header's
+    /// `readers` and `writers` (the processes holding each end) from then on. Reply:
+    /// data[0] = the pipe's id.
+    pub const PIPE_SHARE: u64 = 6;
+    /// The caller closed ends of a pipe: data[0] = id, data[1] = the ends.
+    pub const PIPE_CLOSE: u64 = 7;
+    /// The caller changed a pipe (wrote, read): data[0] = id. The other processes holding
+    /// it are signalled (`slots::LINK_NTF`).
+    pub const PIPE_WAKE: u64 = 8;
+
+    /// The TCP sockets the caller's next `SPAWN` hands to the child: data[0] = n,
+    /// data[1..=n] = their handles at netd. A child that is put on the caller's network
+    /// (it lists `net`, and the caller has a network) becomes a holder of each, attested
+    /// by procd to netd; a child on another network gets none. Replaces an earlier offer.
+    pub const NET_OFFER: u64 = 23;
+    /// Reply: data[0] = 1 if procd made the caller a holder of the sockets its parent
+    /// offered (then the handles in its start block are good on its network), else 0.
+    pub const NET_HELD: u64 = 24;
+    /// The most sockets one `SPAWN` hands over.
+    pub const SPAWN_SOCKETS: usize = 64;
+
+    /// A signal for a child: data[0] = its process id, data[1] = the signal. The child's
+    /// C library takes it with `SIGNALS` and acts on it (its handler, or the default).
+    pub const SIGNAL: u64 = 9;
+    /// Reply: data[0] = the signals sent to the caller since it last asked, bit `n - 1`
+    /// for signal `n`.
+    pub const SIGNALS: u64 = 10;
+
+    /// An advisory lock on a store file (`flock`, `fcntl` F_SETLK), kept for the caller's
+    /// principal: data[0] = the file's node id, data[1] = the lock's owner in the caller
+    /// (0: the process, an `fcntl` lock; anything else: one open file, an `flock` lock;
+    /// the two kinds do not see each other), data[2] = `LOCK_UNLOCK`, `LOCK_SHARED` or
+    /// `LOCK_EXCLUSIVE`, with `LOCK_TEST` to ask only, data[3] = first byte, data[4] =
+    /// the byte after the last (u64::MAX: to the end). Reply label 0: done (a test: data[0]
+    /// = 0, nothing is in the way). Label 2: a lock of another owner is in the way,
+    /// data[0] = its kind, data[1] = first byte, data[2] = end, data[3] = its process; the
+    /// caller is signalled `NTF_LOCK` when a lock of this principal goes.
+    pub const LOCK: u64 = 11;
+    /// Every lock of owner data[1] of the caller on file data[0] goes (a close).
+    pub const LOCK_DROP: u64 = 12;
+    /// A shared mapping of a store file (`mmap` with MAP_SHARED): data[0] = the file's
+    /// node id, data[1] = the first page of the file mapped, data[2] = pages, cap[0] = a
+    /// frame of that many pages holding the file's bytes. The first process to ask gives
+    /// the mapping its frame; a later one of the same principal, asking for the same
+    /// pages of the same file, is given that frame and maps it instead of its own. Reply:
+    /// data[0] = the mapping's id, data[1] = 1 with cap[0] = the frame to use instead.
+    pub const MAP_SHARE: u64 = 13;
+    /// The caller unmapped the mapping data[0]. The record goes with its last holder.
+    pub const MAP_UNSHARE: u64 = 14;
+    /// A name for a stream socket (`bind` of an AF_UNIX socket), among the caller's
+    /// principal: bytes from data[0] = the path. Reply: data[0] = the listener's id.
+    /// Label 1 with EADDRINUSE while a process holds the name.
+    pub const UNIX_BIND: u64 = 15;
+    /// The listener data[0] takes connections from now on (`listen`).
+    pub const UNIX_LISTEN: u64 = 16;
+    /// Connect to a name: data[0] = the shared pipe the caller reads from, data[1] = the
+    /// one it writes to (both the caller's, `PIPE_SHARE`), bytes from data[2] = the path.
+    /// The listening process becomes a holder of the other end of each and finds the
+    /// connection with `UNIX_ACCEPT`. Label 1 with ECONNREFUSED: nobody listens there.
+    pub const UNIX_CONNECT: u64 = 17;
+    /// The next connection of listener data[0]: reply data[0] = the pipe the caller
+    /// reads from (the connecting side's writing pipe), data[1] = the one it writes to,
+    /// cap[0] and cap[1] = their frames. Label 2: none waits.
+    pub const UNIX_ACCEPT: u64 = 18;
+    /// The listener data[0] is closed: its name is free, connections nobody accepted end.
+    pub const UNIX_CLOSE: u64 = 19;
+
+    /// Open an installed shared object by its file name (bytes from data[0]). Reply:
+    /// data[0] = the library's id, data[1] = its length in bytes, cap[0] = a frame
+    /// holding the file, readable only. procd keeps the frame for as long as a process
+    /// that opened the library lives (its text stays shared). Any linked process may open any installed
+    /// shared object: it is the machine's file, and code loaded from it runs with the
+    /// loading process's own authority. (The seam for a per-principal permission, should
+    /// one be wanted, is this request.) Label 1 with ENOENT: nothing installed has that
+    /// name; ENOEXEC: it is not a shared object procd will map.
+    pub const LIB_OPEN: u64 = 20;
+    /// Map pages of an open library executable in the caller: data[0] = the library's id,
+    /// data[1] = the first page of the file, data[2] = pages, data[3] = the address in
+    /// the caller. They must lie inside a segment the file marks executable. The pages
+    /// are procd's frame, mapped readable and executable, never writable.
+    pub const LIB_EXEC: u64 = 21;
+
+    pub const LOCK_UNLOCK: u64 = 0;
+    pub const LOCK_SHARED: u64 = 1;
+    pub const LOCK_EXCLUSIVE: u64 = 2;
+    pub const LOCK_TEST: u64 = 0x100;
+    /// The most connections that wait at one listener.
+    pub const UNIX_BACKLOG: usize = 64;
+    /// The largest shared file mapping, in pages (64 MiB).
+    pub const MAP_PAGES: u64 = 16384;
+
+    /// What `slots::LINK_NTF` is signalled with: a shared pipe moved, a child ended,
+    /// signals wait (`SIGNALS`), a file lock went, a connection waits at a listener.
+    pub const NTF_PIPE: u64 = 1;
+    pub const NTF_CHILD: u64 = 2;
+    pub const NTF_SIGNAL: u64 = 4;
+    pub const NTF_LOCK: u64 = 8;
+    pub const NTF_UNIX: u64 = 16;
+
+    pub const END_READ: u64 = 1;
+    pub const END_WRITE: u64 = 2;
+    /// The most pipes one `SPAWN` hands over.
+    pub const SPAWN_PIPES: usize = 16;
+    /// A shared pipe: one header page, then the bytes.
+    pub const PIPE_PAGES: u64 = 17;
+    pub const PIPE_BYTES: u32 = 64 << 10;
+    /// The services a child may have from its parent.
+    pub const INHERIT: [&str; 4] = ["store", "net", "spawn", "jit"];
+
+    /// The first page of a shared pipe. `lock` is the process id of whoever is moving
+    /// bytes (0: nobody); procd clears it if that process dies. `head` and `tail` count
+    /// bytes read and written (wrapping); `readers` and `writers` are procd's alone to
+    /// write.
+    #[repr(C)]
+    pub struct PipeHeader {
+        pub lock: core::sync::atomic::AtomicU32,
+        pub head: core::sync::atomic::AtomicU32,
+        pub tail: core::sync::atomic::AtomicU32,
+        pub readers: core::sync::atomic::AtomicU32,
+        pub writers: core::sync::atomic::AtomicU32,
+    }
 }
 
 pub const PROGRAM_INFO_MAGIC: u64 = 0x5052_4953_4D4F_5301; // "PRISMOS"
@@ -808,6 +1070,39 @@ pub mod net {
     /// TCP_NODELAY: data[0] = handle, data[1] != 0 sends small segments at once (Nagle's
     /// algorithm off). On a listener it applies to the connections it accepts from then on.
     pub const TCP_NODELAY: u64 = 48;
+    /// A watch set: the TCP handles of the caller's network whose readiness changed since
+    /// the caller last asked, so a wait over many connections costs what changed, not what
+    /// is registered (an epoll instance). Request: data[0] = bits, one Notification cap
+    /// (SEND), signalled with the bits when a handle of the set changes. Reply label 0:
+    /// data[0] = the set's id; E_LIMIT: the network has WATCH_SETS sets already.
+    pub const TCP_WATCH: u64 = 49;
+    /// Request: data[0] = set, data[1] = handle. The handle joins the set (leaving another
+    /// set or a TCP_SUBSCRIBE subscription) and is listed at once, so the first
+    /// TCP_WATCH_TAKE tells its readiness as it is. Label 1: no such set or handle.
+    pub const TCP_WATCH_ADD: u64 = 50;
+    /// Request: data[0] = set, data[1] = handle. The handle leaves the set.
+    pub const TCP_WATCH_REMOVE: u64 = 51;
+    /// Request: data[0] = set. Reply label 0: data[0] = handles still listed after this
+    /// reply, then pairs (handle, readiness bits READY_* as of now) of the handles whose
+    /// readiness changed since they were last taken, at most WATCH_PAIRS; they leave the
+    /// list. A handle's own receive, send or accept that changes its readiness lists it
+    /// too (without a signal), so what the caller remembers stays true.
+    pub const TCP_WATCH_TAKE: u64 = 52;
+    /// Request: data[0] = set. The set ends; its handles stay open, in no set.
+    pub const TCP_WATCH_CLOSE: u64 = 53;
+    /// From procd only (badge 0): a second process holds a TCP connection or listener (a
+    /// child inherits its parent's socket). data[0] = the network (0: the node's, else an
+    /// interface's id), data[1] = the handle, data[2] = the new holder's process id,
+    /// data[3] = the process that held it so far. The connection closes when every
+    /// holder has closed it (`TCP_CLOSE` with its process id in data[2]) or is gone
+    /// (`HOLDER_GONE`). Label 1: no such connection.
+    pub const TCP_HOLD: u64 = 54;
+    /// From procd only: process data[0] ended; what it held it holds no more.
+    pub const HOLDER_GONE: u64 = 55;
+    pub const WATCH_PAIRS: usize = (super::IPC_DATA_WORDS - 1) / 2;
+    /// Watch sets a network may have (a program that dies without closing its set leaves
+    /// it until the network goes).
+    pub const WATCH_SETS: usize = 64;
     /// The largest datagram payload carried (an Ethernet MTU minus IPv4 and UDP headers).
     pub const UDP_MAX_BYTES: usize = 1472;
 }

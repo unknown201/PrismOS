@@ -1,0 +1,5 @@
+# Test of musl on PrismOS (docs/proposals/2026-11-29-native-node.md, M1): `run c-libc-check`
+# prints `c-libc-check: OK`. It writes under /var/c-libc-check in the store.
+[program]
+name = "c-libc-check"
+services = ["store"]

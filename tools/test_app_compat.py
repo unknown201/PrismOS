@@ -43,7 +43,7 @@ BASE = 17000 + PORTS
 # Workload addresses under QEMU's user network are handed out from 10.0.2.16 upward; the
 # first is gate's (it answers on port 80 too), so a trial's is one of the next.
 GUESTS = ['10.0.2.17', '10.0.2.18', '10.0.2.19', '10.0.2.20', '10.0.2.21']
-SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212, 'node-serve': 8080, 'bun-serve': 8080}
+SERVICE_PORTS = {'nginx': 80, 'ose': 7777, 'bricktag': 80, 'cloudreve': 5212, 'node-serve': 8080, 'bun-serve': 8080, 'posix-serve': 8080}
 
 
 def request(port, method, path, body=None, headers=None, timeout=60):
@@ -154,7 +154,7 @@ def check_hello(port, t):
     return f'GET /probe 200 {data!r}'
 
 
-CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello}
+CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello, 'posix-serve': check_hello}
 # Runtime probes: (console command, the line that says it worked, seconds to wait).
 PROBES = {
     'node': [('run node-probe /probe/hello.js', b'node-probe: 1+1 = 2', 120),
@@ -190,6 +190,15 @@ def load(port, seconds, connections):
     for th in threads: th.start()
     for th in threads: th.join()
     return sum(counts), errors, sorted(x for l in times for x in l)
+
+
+def idle_connections(port, count, t):
+    """Have posix-serve open `count` connections to itself and keep them, quiet (QEMU's
+    user network on Windows carries no more than 64 connections from this PC)."""
+    if count:
+        request(port, 'GET', f'/idle/{count}')
+        said = t.until(b'idle connections open', 60, also=(b'idle connection ',))
+        assert f'{count} idle connections open'.encode() in said, said.decode(errors='replace')[-300:]
 
 
 UNSUPPORTED = re.compile(rb'linuxd: (\S+): unsupported syscall (\d+) \(([^)]*)\)')
@@ -239,13 +248,16 @@ def main():
     parser.add_argument('names', nargs='*', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
     parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect')
     parser.add_argument('--expect', default='done', help='the text a --run command prints when it has finished')
+    parser.add_argument('--type', default='', help="keys for a --run command that reads the console: pieces separated by |, each typed when the command prints 'type ' (Python escapes: \r, \x7f, \x04)")
     parser.add_argument('--timeout', type=int, default=300, help='seconds a --run command may take')
     parser.add_argument('--load', action='store_true', help='node-serve, bun-serve: also requests a second from this PC, 1 and 16 keep-alive connections')
     parser.add_argument('--seconds', type=int, default=10, help='length of a load run')
+    parser.add_argument('--idle', type=int, default=0, help='with --load: a 16-connection run more, beside this many open connections that stay quiet')
     parser.add_argument('--smp', default='2')
     parser.add_argument('--memory', default='4096')
     parser.add_argument('--wait', type=int, default=90, help='seconds a server has to answer on its port')
     parser.add_argument('--only', help='of the runtime probes, only commands containing this text')
+    parser.add_argument('--before', action='append', default=[], metavar='COMMAND', help='a console command typed before the --run commands, its outcome not judged (a policy grant a test needs)')
     options = parser.parse_args()
     if options.run:
         PROBES['run'] = [(command, options.expect.encode(), options.timeout) for command in options.run]
@@ -318,14 +330,17 @@ def main():
                         # PRISM_TEST_PROF=1 (a kernel built with PRISM_KERNEL_PROF=1): where the
                         # CPUs were and how long each Linux call took, over the 16-connection run.
                         prof = bool(os.environ.get('PRISM_TEST_PROF'))
-                        for connections in (16,) if prof else (1, 16):
+                        runs = [(16, 0)] if prof else [(1, 0), (16, 0)]
+                        if options.idle and name == 'posix-serve': runs.append((16, options.idle))
+                        for connections, idle in runs:
+                            idle_connections(port, idle, t)
                             if prof: t.shell('top prof start', timeout=10, need=False)
                             n, errors, times = load(port, options.seconds, connections)
                             if prof:
                                 t.shell('top prof stop', timeout=10, need=False)
                                 t.until(b'no such marker', 8, need=False)
                             assert n and not errors, errors[:3]
-                            said.append(f'{connections} connection(s): {n / options.seconds:.0f} requests/s, median {times[len(times) // 2]:.2f} ms, p99 {times[int(len(times) * .99)]:.2f} ms')
+                            said.append(f'{connections} connection(s){f" beside {idle} idle" if idle else ""}: {n / options.seconds:.0f} requests/s, median {times[len(times) // 2]:.2f} ms, p99 {times[int(len(times) * .99)]:.2f} ms')
                         # linuxd's own count of the program's calls (its 30 s summary), if one comes.
                         busiest = t.until(b'busiest calls', 35, need=False) + t.until(b'no such marker', 1, need=False)
                         for line in busiest.decode(errors='replace').replace(chr(13), '').splitlines():
@@ -364,6 +379,8 @@ def main():
                     return 'first ' + f'{took[0] * 1000:.0f} ms, then ' + ', '.join(f'{x * 1000:.0f}' for x in took[1:]) + ' ms (from the console command to the first line the script prints)'
                 case(name, 'start-up time', startup)
 
+            for command in options.before:
+                t.shell(command, timeout=20, need=False)
             for name in options.names:
                 for command, marker, timeout in PROBES.get(name, ()):
                     if options.only and options.only not in command: continue
@@ -371,7 +388,21 @@ def main():
                         program = command.split()[1]
                         # The program's end (procd's line), a fault or the marker, whichever is first.
                         ends = (f'{program} exited'.encode(), f'{program} killed'.encode()) + (() if name == 'run' else (b'fault', b'terminated'))
-                        data = t.shell(command, marker, timeout, need=False, also=ends)
+                        if options.type and not command.startswith('run '):
+                            # A command that reads the console: each piece is typed when the
+                            # command has asked for it (`... type ...`).
+                            t.serial.sendall(command.encode() + bytes([13]))
+                            data = b''
+                            for i, piece in enumerate(options.type.split('|')):
+                                while data.count(b': type ') <= i and not any(e in data for e in ends):
+                                    more = t.until(b': type ', 30, need=False, also=ends)
+                                    if not more: break
+                                    data += more
+                                time.sleep(.2)
+                                t.serial.sendall(piece.encode().decode('unicode_escape').encode('latin1'))
+                            if marker not in data: data += t.until(marker, timeout, need=False, also=ends)
+                        else:
+                            data = t.shell(command, marker, timeout, need=False, also=ends)
                         data += t.until(b'no such marker', 2, need=False)
                         text = data.decode(errors='replace').replace(chr(13), '')
                         lines = [l for l in text.splitlines() if l.strip() and 'unsupported syscall' not in l]

@@ -5,6 +5,12 @@ edition.workspace = true
 license.workspace = true
 description = "PrismOS user-space runtime: entry point, syscalls, allocator, panic handler"
 
+[features]
+# The program gives the FS base to a C library's thread-local storage
+# (`thread::set_fs_base`): the runtime finds its thread block through GS instead, which
+# the kernel keeps on the thread's IPC page. Needs a kernel with `ThreadSetFsBase`.
+tls = []
+
 [dependencies]
 prism-abi.workspace = true
 linked_list_allocator.workspace = true

@@ -11,6 +11,8 @@
 extern crate alloc;
 
 mod history;
+mod links;
+mod locks;
 mod loader;
 mod manifest;
 mod shares;
@@ -302,7 +304,7 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
 /// A file by its name in a package or the boot image (`gpu`, `gpu.manifest.toml`,
 /// `nginx-rootfs.tar`): the store's installed node with that identity
 /// (`program:gpu installed`), else the ramdisk's copy (before the store is seeded).
-fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
+pub(crate) fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
     let (prefix, rest, _) = prism_store::identity(name);
     if let Ok(Some(data)) = prism_store::Store(STORE).installed_bytes(&alloc::format!("{prefix}{rest}")) {
         return Some((data, "store"));
@@ -601,6 +603,14 @@ fn missing_layer(binary: &str, services: &[String]) -> Option<String> {
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool, console: Option<CapSlot>) -> Result<u64, String> {
+    spawn_local_with(binary, args, console_ref, label, reason, priority, movable, services, quiet, console, None)
+}
+
+/// `spawn_local`, and for a child a native program starts (`links.rs`): what it is
+/// started with. A native program with `spawn` among its services, and every such child,
+/// gets its link to procd.
+#[allow(clippy::too_many_arguments)]
+fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, reason: &str, priority: u64, movable: bool, services: &[String], quiet: bool, console: Option<CapSlot>, child: Option<&links::Start>) -> Result<u64, String> {
     if let Some(why) = missing_layer(binary, services) {
         return Err(why);
     }
@@ -696,6 +706,27 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         return Err(e);
     }
     let mut made = Vec::new();
+    // A linked process's id is in its link's badge: taken before it starts.
+    // A dynamically linked program (it names an interpreter): the shared C library is
+    // loaded beside it, and it is linked, because its libraries come through the link.
+    let dynamic = !is_linux && prism_elf::Elf::parse(&elf_bytes).is_ok_and(|e| e.interp);
+    let libc = match dynamic.then(|| file_bytes(prism_abi::LIBC_NAME)) {
+        Some(None) => {
+            if owned { let _ = cap::delete(con); }
+            if let Some(v) = vif { vif_down(v); }
+            if let Some(v) = internal_vif { vif_down(v); }
+            for v in extra_vifs { vif_down(v); }
+            return Err(alloc::format!("{binary} is dynamically linked and {} is not installed", prism_abi::LIBC_NAME));
+        }
+        Some(Some((bytes, _))) => Some(bytes),
+        None => None,
+    };
+    let linked = !is_linux && (child.is_some() || dynamic || services.iter().any(|s| s == "spawn"));
+    let link_pid = linked.then(|| {
+        let mut t = TABLE.lock();
+        t.next_pid += 1;
+        t.next_pid - 1
+    });
     let res = if is_linux {
         // Every network's endpoint, in manifest order (`vif=` then each `vif+=`).
         let eps: Vec<CapSlot> = vif.iter().chain(extra_vifs.iter()).map(|(_, c)| *c).collect();
@@ -718,6 +749,23 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         if let Some(i) = extra_specs.iter().position(|s| !networks::is_internal(s)) {
             grants.push(loader::Grant(extra_vifs[i].1, slots::NETWORK2, Rights::SEND | Rights::GRANT));
         }
+        let link = match link_pid {
+            Some(pid) => links::start(pid, child, &mut made),
+            None => Ok(Vec::new()),
+        };
+        match link {
+            Ok(link) => grants.extend(link),
+            Err(e) => {
+                for c in made {
+                    let _ = cap::delete(c);
+                }
+                if owned { let _ = cap::delete(con); }
+                if let Some(v) = vif { vif_down(v); }
+                if let Some(v) = internal_vif { vif_down(v); }
+                for v in extra_vifs { vif_down(v); }
+                return Err(e);
+            }
+        }
         loader::spawn(
         &elf_bytes,
         &loader::SpawnSpec {
@@ -732,6 +780,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             // The system's and the console's own programs (`top`, `gpu`, commands).
             diagnostics: auth::is_machine(badge),
             spawn: auth::is_machine(badge),
+            jit: services.iter().any(|s| s == "jit"),
+            interp: libc.as_deref(),
         },
     ).map(LinuxSpawn::Native)
     };
@@ -751,12 +801,17 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
             if let Some(v) = vif { vif_down(v); }
             if let Some(v) = internal_vif { vif_down(v); }
             for v in extra_vifs { vif_down(v); }
+            if let Some(pid) = link_pid {
+                links::gone(pid);
+            }
             return Err(e);
         }
     };
     let mut t = TABLE.lock();
-    let pid = t.next_pid;
-    t.next_pid += 1;
+    let pid = link_pid.unwrap_or_else(|| {
+        t.next_pid += 1;
+        t.next_pid - 1
+    });
     let _ = thread::process_set_exit_notification(cap, t.exit_ntf, 1);
     t.procs.push(Proc {
         pid,
@@ -768,7 +823,8 @@ fn spawn_local(binary: &str, args: &str, console_ref: &str, label: &str, reason:
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
         watchers: Vec::new(),
-        movable: movable && internal_vif.is_none() && extra_vifs.is_empty(),
+        // (A linked process stays: its link, its children and its pipes are this node's.)
+        movable: movable && internal_vif.is_none() && extra_vifs.is_empty() && link_pid.is_none(),
         priority,
         console_ref: String::from(console_ref),
         history: alloc::vec![alloc::format!("created on {node}: {reason}")],
@@ -1005,8 +1061,11 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         cap_slots: prism_abi::CAP_SLOTS_MAX,
         // An instance is only as trusted as its program.
         diagnostics: auth::is_machine(badge),
+        interp: None,
         // It makes its program's process and their forks.
         spawn: true,
+        // linuxd maps its programs' code into them, never executable code into itself.
+        jit: false,
     });
     for c in made {
         let _ = cap::delete(c);
@@ -1528,7 +1587,10 @@ fn kill_local(pid: u64) -> bool {
         Some(p) => {
             let _ = thread::process_destroy(p.cap);
             p.state = procd::STATE_KILLED;
-            dprintln!("procd: {node}:{pid} {} killed", p.label);
+            if !p.quiet {
+                dprintln!("procd: {node}:{pid} {} killed", p.label);
+            }
+            links::gone(pid);
             notify_watchers(p);
             release_vif(p);
             core::mem::take(&mut p.group)
@@ -1658,6 +1720,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 if !p.quiet {
                     dprintln!("procd: {node}:{} {} exited", p.pid, p.label);
                 }
+                links::gone(p.pid);
                 notify_watchers(p);
                 release_vif(p);
                 if !p.group.is_empty() {
@@ -1778,6 +1841,7 @@ fn main(_arg: u64) {
         t.exit_ntf = exit_ntf;
     }
     thread::spawn(reaper_thread, exit_ntf as u64).expect("reaper");
+    links::init();
     let mover_ntf = ipc::notification_create().expect("mover notification");
     *MOVER_NTF.lock() = mover_ntf;
     thread::spawn(mover_thread, mover_ntf as u64).expect("mover");

@@ -1,0 +1,16 @@
+# The SDK's own check (tools/build_sdk_check.py): a static library with a pkg-config file,
+# installed into the sysroot, and a program that links it.
+cmake_minimum_required(VERSION 3.16)
+project(sdkcheck VERSION 1.2.3 LANGUAGES C)
+if(NOT UNIX OR NOT PRISMOS)
+  message(FATAL_ERROR "not configured for PrismOS")
+endif()
+add_library(sdkpart part.c)
+find_library(LIBM m REQUIRED)
+target_link_libraries(sdkpart PUBLIC ${LIBM})
+add_executable(sdk-cmake-check main.c)
+target_link_libraries(sdk-cmake-check sdkpart)
+file(WRITE ${CMAKE_CURRENT_BINARY_DIR}/sdkpart.pc "prefix=/usr\nlibdir=\${prefix}/lib\nincludedir=\${prefix}/include/sdkpart\n\nName: sdkpart\nDescription: the SDK check's library\nVersion: ${PROJECT_VERSION}\nLibs: -L\${libdir} -lsdkpart\nLibs.private: -lm\nCflags: -I\${includedir} -DSDKPART=1\n")
+install(TARGETS sdkpart ARCHIVE DESTINATION lib)
+install(FILES part.h DESTINATION include/sdkpart)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/sdkpart.pc DESTINATION lib/pkgconfig)

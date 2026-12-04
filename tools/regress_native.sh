@@ -1,0 +1,18 @@
+#!/bin/sh
+# Quick regression set after kernel, netd, procd or libc changes: the native checks on 2
+# and 4 CPUs, the console cases, a native server, a Linux service. QEMU, ports 5500, WHPX.
+cd "$(dirname "$0")/.."
+export PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx
+R=out/regress2
+mkdir -p $R
+NATIVE='--run "run c-hello" --run "run c-libc-check" --run "run c-libc-check threads 16 20000" --run "run posix-check" --run "run posix-check io" --run "run posix-check threads" --run "run posix-check faults" --run "run posix-jit" --run "run c-spawn-check" --run "run c-spawn-check loop 300" --run "run c-signal-check" --run "run c-signal-check stress 8 2000" --run "run c-posix-check" --run "run c-posix-solo solo" --run "run sdk-cmake-check a b" --run "run sdk-pkg-check" --run "run sdk-rt-check" --run "run sdk-cxx-check" --run "run dyn-check" --run "run dyn-cxx-check" --run "run sdk-dyn-cmake-check"'
+: > $R/summary.txt
+for smp in 2 4; do
+  eval python tools/test_app_compat.py --smp $smp $NATIVE --expect '" OK"' --timeout 120 > $R/native-smp$smp.txt 2>&1
+  echo "== native checks, $smp CPUs: rc=$?" >> $R/summary.txt
+done
+python tools/test_app_compat.py --run "c-signal-check int" --type "\x03" --expect "int OK" --timeout 60 > $R/console-int.txt 2>&1; echo "== c-signal-check int (Ctrl-C at the console): rc=$?" >> $R/summary.txt
+python tools/test_app_compat.py --before "policy allow run program:c-sock-child to svc:c-sock-check" --run "run c-sock-check" --expect "sockets OK" --timeout 60 > $R/sockets.txt 2>&1; echo "== c-sock-check (TCP sockets across spawn): rc=$?" >> $R/summary.txt
+python tools/test_app_compat.py posix-serve > $R/posix-serve.txt 2>&1; echo "== posix-serve: rc=$?" >> $R/summary.txt
+python tools/test_services.py --service redis > $R/redis.txt 2>&1; echo "== redis: rc=$?" >> $R/summary.txt
+echo "== done" >> $R/summary.txt

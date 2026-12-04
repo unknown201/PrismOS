@@ -1,0 +1,9 @@
+# Test (`run c-spawn-check`): c-spawn-check under a manifest that lists `net`. Started as a
+# child by c-spawn-check, which has no `net`, it must find itself without a network.
+[program]
+name = "c-spawn-net"
+
+[[component]]
+name = "c-spawn-net"
+binary = "c-spawn-check"
+services = ["store", "net", "spawn"]

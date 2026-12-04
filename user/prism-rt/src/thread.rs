@@ -89,6 +89,51 @@ pub fn futex_wake(process: CapSlot, addr: u64, max: u32) -> Result<u64> {
     check(syscall3(Syscall::FutexWake, process as u64, addr, max as u64))
 }
 
+/// Sleep while the word at `addr` holds `expected`, until `futex_wake(0, addr, ..)` or
+/// for at most `timeout_us` microseconds (0: no limit). `WouldBlock`: the word holds
+/// something else; `TimedOut`.
+pub fn futex_wait(addr: *const core::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) -> Result<()> {
+    // (The fourth argument says whether the word is keyed by its frame: 0, by this process.)
+    check(crate::sys::syscall4(Syscall::FutexWait, addr as u64, expected as u64, timeout_us, 0)).map(|_| ())
+}
+
+/// `futex_wait` on a word in memory other processes map too (a shared frame): a
+/// `futex_wake` of the word from any of them ends the wait.
+pub fn futex_wait_shared(addr: *const core::sync::atomic::AtomicU32, expected: u32, timeout_us: u64) -> Result<()> {
+    check(crate::sys::syscall4(Syscall::FutexWait, addr as u64, expected as u64, timeout_us, 1)).map(|_| ())
+}
+
+/// This process's fault handler (`Syscall::FaultHandler`): a native thread that faults
+/// enters `entry(frame)` with a `prism_abi::fault` frame instead of being killed.
+pub fn set_fault_handler(entry: Option<extern "C" fn(*mut u64) -> !>) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::FaultHandler, entry.map_or(0, |f| f as *const () as usize as u64))).map(|_| ())
+}
+
+/// The stack this thread's fault handler runs on (0: its current stack).
+pub fn set_fault_stack(top: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::FaultStack, top)).map(|_| ())
+}
+
+/// Interrupt the thread of this process with that index (`Syscall::ThreadInterrupt`): its
+/// futex wait ends with `Interrupted`, or it enters the fault handler from its own code.
+pub fn interrupt(index: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::ThreadInterrupt, index)).map(|_| ())
+}
+
+/// End a fault handler: the thread continues with the frame's registers and flags.
+pub fn fault_return(frame: *mut u64) -> ! {
+    crate::sys::syscall1(Syscall::FaultReturn, frame as u64);
+    // Only reached if the frame was refused (a kernel address in it): nothing to go back to.
+    crate::sys::thread_exit()
+}
+
+/// This thread's FS base from now on (a C library's thread pointer). Only in a program
+/// built with the feature `tls`: without it the runtime itself reads FS.
+#[cfg(feature = "tls")]
+pub fn set_fs_base(base: u64) -> Result<()> {
+    check(crate::sys::syscall1(Syscall::ThreadSetFsBase, base)).map(|_| ())
+}
+
 pub fn process_freeze(process: CapSlot) -> Result<u64> {
     check(syscall1(Syscall::ProcFreeze, process as u64))
 }

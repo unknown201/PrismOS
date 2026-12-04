@@ -1,0 +1,6 @@
+# Test of processes for C programs (docs/proposals/2026-11-29-native-node.md, "Processes"):
+# `run c-spawn-check` prints `c-spawn-check: OK`. `spawn` lets it start children: each is
+# a native program of its own principal with no service it does not hold itself.
+[program]
+name = "c-spawn-check"
+services = ["store", "spawn"]

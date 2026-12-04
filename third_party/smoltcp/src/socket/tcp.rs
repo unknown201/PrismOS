@@ -2964,6 +2964,25 @@ impl<'a> Socket<'a> {
     }
 
     #[allow(clippy::if_same_then_else)]
+    /// PrismOS: which of `poll_at`'s conditions says "now" (statistics): 1 no timestamp
+    /// yet, 2 closed, 3 a segment to transmit, 4 a window update, 5 an acknowledgement
+    /// due, 6 a timer.
+    pub(crate) fn poll_now_reason(&self, cx: &mut Context) -> usize {
+        if self.remote_last_ts.is_none() {
+            1
+        } else if self.state == State::Closed {
+            2
+        } else if self.seq_to_transmit(cx) {
+            3
+        } else if self.window_to_update() {
+            4
+        } else if self.ack_to_transmit() {
+            5
+        } else {
+            6
+        }
+    }
+
     pub(crate) fn poll_at(&self, cx: &mut Context) -> PollAt {
         // The logic here mirrors the beginning of dispatch() closely.
         if self.tuple.is_none() {
