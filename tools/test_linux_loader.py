@@ -578,7 +578,10 @@ def main():
                 # Roadmap 4g (ADR-018): programs of different principals, one instance each.
                 # The beat program must not notice the others: the outsider's kill(-1), a
                 # program eating its budget, or a busy program's instance being stopped.
-                cases = [('run isolation-beat', b'python-probe: isolation beat started'),
+                # First what a program's own output costs it (thirty lines at the console:
+                # seconds when the console service scrolled the framebuffer in its server loop).
+                cases = [('run python-probe -S -B /isolation.py console', b'python-probe: console lines OK'),
+                         ('run isolation-beat', b'python-probe: isolation beat started'),
                          ('run isolation-load', b'python-probe: isolation load up'),
                          ('run python-probe -S -B /isolation.py outsider', b'python-probe: isolation outsider OK'),
                          # Its instance runs out of its principal's budget, not the node's

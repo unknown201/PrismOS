@@ -1,6 +1,6 @@
 #!/bin/sh
 # Linux-side regression after kernel, netd or procd changes: the loader with the CPython
-# probe, its network stress cases, the Linux services and the Node and bun probes. QEMU,
+# probe, its network stress cases, the isolation cases, the Linux services and the Node and bun probes. QEMU,
 # ports 5500, WHPX. Needs out/linux and out/native-python (neither is built here).
 cd "$(dirname "$0")/.."
 export PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx
@@ -12,6 +12,7 @@ step build cargo xtask build
 step probe-python cargo xtask probe-boot
 step loader-python python tools/test_linux_loader.py --python
 step stress python tools/test_linux_loader.py --stress
+step isolation python tools/test_linux_loader.py --isolation
 step probe-services cargo xtask probe-boot --service redis --service site
 step redis python tools/test_services.py --service redis
 step site python tools/test_services.py --service site

@@ -119,12 +119,19 @@ fn main(_arg: u64) {
     // is then handled on the CPU that made it, and the kernel's idle CPUs can spread
     // Linux threads over the machine without every syscall pulling them back.
     let cpus = prism_rt::sys::cpu_count().min(MAX_SERVE_CPUS as u32);
-    // An instance starts with the fallback endpoint alone (a quiet program costs one serve
-    // thread, not one per CPU) and adds the per-CPU ones once its calls say it is busy
-    // (`grow_serving`).
-    if !state::instance() {
+    // An instance on a node of many CPUs starts with the fallback endpoint alone (a quiet
+    // program costs one serve thread, not one per CPU) and adds the per-CPU ones once
+    // its calls say it is busy (`grow_serving`). Up to `EAGER_SERVE_CPUS` it serves on
+    // every CPU from the start: the fallback endpoint belongs to one CPU, and a quiet
+    // program's every call went there and waited behind the node's services (priority
+    // 12) while another CPU stood idle: a stat took up to 0.55 s while other programs
+    // started (the isolation test's beat; 0.5 MiB more per instance on two CPUs).
+    let eager = !state::instance() || cpus as usize <= EAGER_SERVE_CPUS;
+    if eager {
+        CPU_SERVING.store(true, Ordering::Release);
         start_cpu_serving(cpus);
-    } else {
+    }
+    if state::instance() {
         let ep = ipc::endpoint_create().expect("syscall endpoint");
         SYSCALL_EP.store(ep, Ordering::Release);
         let t = thread::spawn(serve_syscalls, ep as u64).expect("syscall serve thread");
@@ -133,7 +140,7 @@ fn main(_arg: u64) {
     // Every CPU's endpoint exists before the first process (which gets them all).
     let waiting_since = sys::now_us();
     let mut said = false;
-    while !state::instance() && (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
+    while eager && (0..cpus).any(|c| SUPERVISORS[c as usize].load(Ordering::Acquire) == 0) {
         prism_rt::sys::yield_now();
         // Start-up that never finished (2 of 6 boots on VM 135 after perf-cameras): which
         // CPUs' pinned serve threads have not run yet.
@@ -237,6 +244,9 @@ fn grow_serving() {
     report_instance("serving on every CPU");
 }
 
+/// An instance on a node of at most this many CPUs serves on each from its start (a serve
+/// thread is a 256 KiB stack; see `init`).
+const EAGER_SERVE_CPUS: usize = 8;
 /// CPUs that get a supervisor endpoint of their own.
 const MAX_SERVE_CPUS: usize = 64;
 /// Each CPU's supervisor endpoint, 0 until its serve thread made it.
@@ -2243,19 +2253,31 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             drop(st);
             wake::leave();
         }
-        for (k, d) in wake::pending_deadlines() {
-            let e = deadlines.entry(k).or_insert(d);
-            *e = (*e).min(d);
-        }
-        let mut next = deadlines.values().copied().min().unwrap_or(u64::MAX);
-        if any_task {
-            next = next.min(full_at);
-        }
         if !busy.is_empty() {
             wake::requeue(&busy);
-            next = next.min(sys::now_us() + 1_000);
         }
-        wake::arm(next);
+        // Armed first, then the deadlines noted meanwhile are looked at once more: one
+        // noted between that look and the arming saw the last pass's (past) deadline
+        // armed, did not signal, and was slept through until the once-a-second pass.
+        let mut next;
+        loop {
+            next = deadlines.values().copied().min().unwrap_or(u64::MAX);
+            if any_task {
+                next = next.min(full_at);
+            }
+            if !busy.is_empty() {
+                next = next.min(now + 1_000);
+            }
+            wake::arm(next);
+            let noted = wake::pending_deadlines();
+            if noted.is_empty() {
+                break;
+            }
+            for (k, d) in noted {
+                let e = deadlines.entry(k).or_insert(d);
+                *e = (*e).min(d);
+            }
+        }
         if next != u64::MAX {
             let ms = (next.saturating_sub(now)).div_ceil(1000).max(1);
             let _ = ipc::timer_set(ntf, ms, BIT_KICK);

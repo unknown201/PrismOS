@@ -2,6 +2,7 @@
 
     /isolation.py beat SECONDS   a program that must not notice the others: 10 Hz ticks and
                                  a stat of its own file each tick; fails on a gap over 1 s
+    /isolation.py console        thirty lines to the console in under a second
     /isolation.py load           a busy program (forks, pipes, sleeps) until it is stopped
     /isolation.py outsider       another program: sees no foreign process in /proc, and
                                  kill(-1) reaches nothing outside itself
@@ -44,6 +45,16 @@ if mode == 'beat':
         print(line, flush=True)
     verdict = 'OK' if worst < 1.0 else 'FAILED'
     print(f'python-probe: isolation beat {verdict} ({ticks} ticks, worst gap {worst:.2f} s at {worst_at:.1f} s)', flush=True)
+elif mode == 'console':
+    # Thirty lines, each its own write, once its own start has settled: what a program's
+    # output costs it at the console (50 to 130 ms a line when the console service
+    # scrolled the framebuffer in its server loop).
+    time.sleep(2)
+    started = time.monotonic()
+    for i in range(30):
+        print(f'python-probe: console line {i}', flush=True)
+    took = time.monotonic() - started
+    print(f"python-probe: console lines {'OK' if took < 1.0 else 'SLOW'} ({took * 1000:.0f} ms for 30)", flush=True)
 elif mode == 'load':
     print(f'python-probe: isolation load up (pid {os.getpid()})', flush=True)
     while True:

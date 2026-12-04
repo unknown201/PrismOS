@@ -108,9 +108,9 @@ fn publish_queued(sched: &Scheduler) {
     let me = crate::cpu::current() as usize;
     let n = sched.queues.iter().map(|q| q.len() as u64).sum();
     QUEUED[me].store(n, Ordering::Relaxed);
-    // What an idle CPU could take: ready and not pinned. Pinned threads (linuxd's serve
+    // What an idle CPU could take: ready, not pinned and not just arrived for this CPU. Pinned threads (linuxd's serve
     // threads, a driver's) wait here whatever an idle CPU asks.
-    let takeable = sched.queues.iter().flatten().filter(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed)).count();
+    let takeable = sched.queues.iter().flatten().filter(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && !t.arriving.load(Ordering::Relaxed)).count();
     STEALABLE[me].store(takeable as u64, Ordering::Relaxed);
 }
 
@@ -190,8 +190,7 @@ fn make_idle() {
         in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
-        ready_at: core::sync::atomic::AtomicU64::new(0),
-        stages: [const { core::sync::atomic::AtomicU64::new(0) }; 5],
+        arriving: core::sync::atomic::AtomicBool::new(false),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -225,6 +224,12 @@ pub fn move_current(to: u32) {
             *v = (to, 0, now);
         }
     }
+    // It goes there for something only that CPU can do (an endpoint or a notification
+    // that CPU owns, its supervisor): stolen before it has run there, it would only ask
+    // to move again. A Linux program whose linuxd instance served on one CPU was stolen
+    // back 209 times over one stat, 1.07 s, while services of a higher priority kept
+    // that CPU (the isolation test's beat).
+    cur.arriving.store(true, Ordering::Relaxed);
     cur.set_state(ThreadState::Moving);
     sched.moving.push((cur, to));
     sched.need_resched = true;
@@ -357,7 +362,6 @@ pub fn queue_here(t: &Arc<Thread>) {
             return;
         }
         t.set_state(ThreadState::Ready);
-        t.ready_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
         s.slice_left = SLICE_TICKS;
         s.priority as usize
     };
@@ -546,7 +550,7 @@ pub fn give_work(thief: u32) {
         for q in sched.queues.iter_mut().rev() {
             // Pinned threads stay; stale entries are skipped here and dropped by `pick_next`.
             let now = crate::arch::x86_64::tsc::uptime_us();
-            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && now.saturating_sub(t.stolen_at.load(Ordering::Relaxed)) >= STEAL_HOLD_US) {
+            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && !t.arriving.load(Ordering::Relaxed) && now.saturating_sub(t.stolen_at.load(Ordering::Relaxed)) >= STEAL_HOLD_US) {
                 found = q.remove(i);
                 break;
             }
@@ -563,8 +567,8 @@ pub fn give_work(thief: u32) {
     if let Some(t) = taken {
         STOLEN.fetch_add(1, Ordering::Relaxed);
         t.stolen_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
-        // A foreign (Linux) thread needs no particular CPU: its supervisor is served on
-        // every one. The thief's CPU becomes its home, so its next wake-up keeps it there
+        // A foreign (Linux) thread needs no particular CPU between its calls (its supervisor
+        // serves on every one, or the thread moves to the one that serves when it calls). The thief's CPU becomes its home, so its next wake-up keeps it there
         // and the machine stays balanced; a native thread goes back to its objects.
         if t.is_foreign() {
             t.home.store(thief, Ordering::Relaxed);
@@ -662,7 +666,6 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
         s.saved_frame = frame;
         if c.state() == ThreadState::Running {
             c.set_state(ThreadState::Ready);
-            c.ready_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
             s.slice_left = SLICE_TICKS;
             let p = s.priority as usize;
             drop(s);
@@ -709,57 +712,8 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
     switch_to(&mut sched, next)
 }
 
-/// A ready thread that waited this long for a CPU is reported (one line, at most one a
-/// second): who it was, and what waited beside it on this CPU, by priority.
-const LONG_READY_US: u64 = 100_000;
-static LONG_READY_SAID: AtomicU64 = AtomicU64::new(0);
-
-fn report_long_ready(sched: &Scheduler, next: &Arc<Thread>) {
-    let at = next.ready_at.swap(0, Ordering::Relaxed);
-    if at == 0 || next.process.is_none() {
-        return;
-    }
-    let now = crate::arch::x86_64::tsc::uptime_us();
-    let waited = now.saturating_sub(at);
-    if waited < LONG_READY_US || (!next.is_foreign() && now.saturating_sub(LONG_READY_SAID.load(Ordering::Relaxed)) < 1_000_000) {
-        return;
-    }
-    LONG_READY_SAID.store(now, Ordering::Relaxed);
-    let mut line = alloc::format!("sched: {} (priority {}) was ready {} ms before it ran on cpu{}; before it:", next.name(), next.sched.borrow().priority, waited / 1000, crate::cpu::current());
-    if let Some(c) = &sched.current {
-        line.push_str(&alloc::format!(" {} (priority {});", c.name(), c.sched.borrow().priority));
-    }
-    line.push_str(" still queued here:");
-    for (p, q) in sched.queues.iter().enumerate().rev() {
-        let ready: Vec<String> = q.iter().filter(|t| t.state() == ThreadState::Ready).take(6).map(|t| t.name()).collect();
-        if !ready.is_empty() {
-            line.push_str(&alloc::format!(" priority {p}: {} ({} in all);", ready.join(" "), q.len()));
-        }
-    }
-    crate::kprintln!("{line}");
-}
-
-/// A foreign thread whose call took 200 ms from the trap to running again: where the
-/// time went (to the supervisor's CPU, waiting for a supervisor thread, the supervisor's
-/// work, back to a CPU).
-fn report_slow_call(next: &Arc<Thread>) {
-    if !next.is_foreign() {
-        return;
-    }
-    let s: [u64; 5] = core::array::from_fn(|i| next.stages[i].load(Ordering::Relaxed));
-    if s[0] == 0 || s[3] == 0 {
-        return;
-    }
-    next.stages[0].store(0, Ordering::Relaxed);
-    let now = crate::arch::x86_64::tsc::uptime_us();
-    if now.saturating_sub(s[0]) >= 200_000 {
-        crate::kprintln!("sched: {} call {} took {} ms: {} ms to its supervisor's CPU ({} moves), {} ms until received, {} ms handled, {} ms until it ran again (cpu{})", next.name(), s[4] & 0xffff_ffff, (now - s[0]) / 1000, s[1].saturating_sub(s[0]) / 1000, s[4] >> 32, s[2].saturating_sub(s[1]) / 1000, s[3].saturating_sub(s[2]) / 1000, now.saturating_sub(s[3]) / 1000, crate::cpu::current());
-    }
-}
-
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
-    report_long_ready(sched, &next);
-    report_slow_call(&next);
+    next.arriving.store(false, Ordering::Relaxed);
     let frame_ptr = {
         let mut s = next.sched.borrow();
         next.set_state(ThreadState::Running);

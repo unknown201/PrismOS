@@ -62,14 +62,6 @@ enum Call {
 /// Send the message in the thread's IPC buffer to the supervisor as a `call`.
 fn call_supervisor(t: &Arc<Thread>) -> Call {
     let Some(p) = &t.process else { return Call::NoSupervisor };
-    // (A call run again on the supervisor's CPU keeps the time it was first made.)
-    if t.stages[0].load(Ordering::Relaxed) == 0 || t.stages[1].load(Ordering::Relaxed) != 0 {
-        for s in &t.stages[1..4] {
-            s.store(0, Ordering::Relaxed);
-        }
-        t.stages[0].store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
-        t.stages[4].store(t.ipc_buffer().map(|b| if b.label == SYSCALL { b.data[R_RAX] } else { 1000 + b.label }).unwrap_or(0), Ordering::Relaxed);
-    }
     let me = crate::cpu::current();
     // The supervisor serving this CPU, if the supervisor runs one here; otherwise the
     // process's one supervisor, wherever it is.
@@ -77,7 +69,6 @@ fn call_supervisor(t: &Arc<Thread>) -> Call {
     let Some(ep) = here.or_else(|| p.supervisor.lock().clone()) else { return Call::NoSupervisor };
     let owner = ep.senders.owner();
     if owner != me {
-        t.stages[4].fetch_add(1 << 32, Ordering::Relaxed);
         return Call::MoveTo(owner);
     }
     let cap = Capability {
@@ -88,7 +79,6 @@ fn call_supervisor(t: &Arc<Thread>) -> Call {
     // Always blocks (the supervisor replies through `on_reply`), unless the supervisor is
     // already waiting, in which case the thread parks in BlockedReply straight away.
     *t.supervisor_call.lock() = (true, None);
-    t.stages[1].store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
     let _ = ipc::send(t, &ep, &cap, true);
     Call::Sent
 }

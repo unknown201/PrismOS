@@ -695,12 +695,9 @@ pub struct Thread {
     /// not stolen again within a few ms, or two idle CPUs pass it back and forth with
     /// every message for it chasing it in IPIs.
     pub stolen_at: core::sync::atomic::AtomicU64,
-    /// Uptime (us) when the thread last became ready (queued, or preempted): how long it
-    /// then waited for a CPU is reported when that was long (`sched::switch_to`).
-    pub ready_at: core::sync::atomic::AtomicU64,
-    /// A foreign thread's call to its supervisor (uptime us): made, sent, received,
-    /// replied; and the call's number (diagnostic: `sched::report_slow_call`).
-    pub stages: [core::sync::atomic::AtomicU64; 5],
+    /// Set while the thread is on its way to a CPU it asked for (`sched::move_current`)
+    /// and has not run there yet: an idle CPU does not steal it meanwhile.
+    pub arriving: core::sync::atomic::AtomicBool,
     /// A foreign thread's Linux syscall on its way to the supervisor: (TSC at entry, its
     /// number), for the profiler's per-call service times. 0: none being timed.
     pub linux_call: [core::sync::atomic::AtomicU64; 2],
