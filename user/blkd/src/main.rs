@@ -878,7 +878,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         return Err(String::from("out of range"));
                     }
                     let (_, pages) = mem::frame_info(frame).map_err(|_| "not a frame")?;
-                    if ((pages * 4096) as usize) < off + sectors * SECTOR {
+                    if !blk::frame_fits(off, sectors, (pages * 4096) as usize) {
                         return Err(String::from("frame too small"));
                     }
                     if disk.req.is_none() {
@@ -930,7 +930,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         return Err(String::from("out of range"));
                     }
                     let (_, pages) = mem::frame_info(frame).map_err(|_| "not a frame")?;
-                    if ((pages * 4096) as usize) < off + sectors * SECTOR {
+                    if !blk::frame_fits(off, sectors, (pages * 4096) as usize) {
                         return Err(String::from("frame too small"));
                     }
                     if disk.req.is_none() {
@@ -967,11 +967,11 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                 let frame = msg.caps().first().copied();
                 let r = match frame {
                     Some(frame) => {
-                        if len == 0 || sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba + sectors as u64 > len {
+                        if len == 0 || !blk::lba_fits(lba, sectors, len) {
                             Err(String::from("out of range"))
                         } else {
                             match mem::frame_info(frame) {
-                                Ok((_, pages)) if (pages * 4096) as usize >= off + sectors * SECTOR => match mem::map_frame(frame, pages, if write { Rights::READ } else { Rights::RW }) {
+                                Ok((_, pages)) if blk::frame_fits(off, sectors, (pages * 4096) as usize) => match mem::map_frame(frame, pages, if write { Rights::READ } else { Rights::RW }) {
                                     Ok(va) => {
                                         // SAFETY: pages pages mapped at va until unmapped below; the
                                         // range checked above.
@@ -1024,7 +1024,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     Some(frame) => match mem::frame_info(frame) {
                         Ok((pa, pages)) => {
                             let bytes = (pages * 4096) as usize;
-                            if len == 0 || writes.iter().any(|&(lba, sectors, off)| sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba + sectors as u64 > len || off + sectors * SECTOR > bytes) {
+                            if len == 0 || writes.iter().any(|&(lba, sectors, off)| !blk::lba_fits(lba, sectors, len) || !blk::frame_fits(off, sectors, bytes)) {
                                 Err(String::from("out of range"))
                             } else {
                                 for w in writes.iter_mut() {
