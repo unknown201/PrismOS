@@ -189,6 +189,10 @@ pub struct ZOpen {
     pub attrs: [u64; 4],
     /// Written through since it was opened (its close commits).
     pub wrote: bool,
+    /// Opened for writing (the caller's view allowed it then): WRITE, WRITE_FRAME and
+    /// TRUNCATE need it. A mount is shared by everyone granted its target, writable when one
+    /// grant is; a read-only grantee's handle must not write through it (review 3, H3).
+    pub write: bool,
 }
 
 /// Now, as file times are kept: seconds since 1970 and nanoseconds.
