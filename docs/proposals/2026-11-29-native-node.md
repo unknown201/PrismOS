@@ -1012,6 +1012,43 @@ linuxd was given the same store; its figures were not compared with `tools/bench
 (`fsbench-linux` is a workload that restarts when it ends; the harness stops it before
 the next command.)
 
+## A camera-like load under linuxd: this branch against master (2026-12-04)
+
+Asked because Frigate on VM 136 used 0.65 cores with this branch against 0.52 on master
+(and master itself drifts from 0.51 to 0.76 with uptime). Not run on the VM. In QEMU:
+the stress case `camlike` (`tools/fixtures/python-stress.py`): four processes each take a
+TCP stream from the build PC at 500 KiB/s through virtio-net and netd, pass it through a
+pipe to a process of their own that runs zlib's CRC and SHA-256 over it; a thread in
+10 ms sleeps in each; nothing saturates a CPU. The kernel's profiler over 25 s of it,
+from 10 s in (`PRISM_KERNEL_PROF=1 cargo xtask build`, then `PRISM_TEST_STRESS=camlike
+PRISM_TEST_PROF=10:25 python tools/test_linux_loader.py --stress`; the report is in
+`out/linux-loader-serial.log`). Ten fresh boots of each build, alternating, WHPX, 2 CPUs;
+master was 9a332ad in a worktree of its own, the branch 8eea742. Share of the two CPUs:
+
+| | master, mean (range) | branch, mean (range) |
+|---|---|---|
+| idle | 67.7 % (63.8 to 75.5) | 65.6 % (58.8 to 74.9) |
+| linuxd | 14.8 % (11.0 to 17.0) | 15.5 % (10.1 to 18.3) |
+| netd | 11.7 % (9.1 to 13.3) | 12.1 % (9.0 to 14.5) |
+| the Python processes | 5.1 % (3.8 to 6.2) | 6.0 % (4.8 to 7.7) |
+
+That is 0.65 cores on master and 0.69 on the branch, a difference of 0.04 with runs of
+one build 0.2 apart: **no difference shows on fresh boots**. The work done is the same:
+each camera process made 9,870 to 9,990 `poll`, `recvfrom` and `write` calls in 30 s on
+both, and the kernel's counts of signals, replies and resumes are within a few percent.
+What moves between runs is the time per operation (a notification signal took 15 to 22
+microseconds in either build), which under WHPX is the host's.
+
+Not examined: growth with uptime. Nothing in this load opens and closes connections, and
+no run was longer than a minute. One thing of this branch can grow in netd and was known:
+a native program that dies without closing its epoll instance leaves its watch set (64 a
+network); Frigate runs under linuxd and does not use watch sets.
+
+On the way: the stress cases `netready` and `sockpipe` sit at their own time limits on
+this PC on both builds (`netready` failed 1 run in 4 on master and 1 in 3 on the branch;
+`sockpipe` 2 in 3 on master and 3 in 9 on the branch, each time by 0.51 to 0.57 s against
+a limit of 0.5 s), so a single failure of either says nothing about a change.
+
 ## netd beside 1,000 sockets: found and fixed
 
 After the work lists, netd still took 92 % of the CPU beside 500 idle connections and the

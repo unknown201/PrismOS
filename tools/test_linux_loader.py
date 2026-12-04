@@ -114,6 +114,20 @@ def serve_stream(port):
     def one(conn):
         with conn:
             total = struct.unpack('<Q', conn.recv(8, socket.MSG_WAITALL))[0]
+            if total >> 62 == 1:
+                # A camera (stress case camlike): 1,400-byte pieces at a steady rate of so
+                # many bytes a second, until the reader closes.
+                rate, sent, start = total & 0xffff_ffff, 0, time.monotonic()
+                try:
+                    while True:
+                        conn.sendall(b'c' * 1400)
+                        sent += 1400
+                        ahead = sent / rate - (time.monotonic() - start)
+                        if ahead > 0:
+                            time.sleep(ahead)
+                except OSError:
+                    pass
+                return
             if total >> 63:
                 # Paced messages (stress case netready): 64 bytes every 100 ms.
                 try:
@@ -613,6 +627,10 @@ def main():
                 cases = [(f'run {"loopback-check-a" if case in LOCALHOST_CASES else "python-probe"} -S -B /stress.py {case} {seconds}', f'python-probe: stress {case} OK'.encode())
                          if case != 'wssource' else ('run ws-proxy-check', b'python-probe: stress wssource OK')
                          for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
+                # camlike (a steady camera-like load, for CPU comparisons with
+                # PRISM_TEST_PROF): only when asked for by name.
+                if 'camlike' in chosen:
+                    cases.append((f'run python-probe -S -B /stress.py camlike {os.environ.get("PRISM_CAMLIKE_SECONDS", "45")}', b'python-probe: stress camlike OK'))
                 # ws-proxy-check (nginx and the source) keeps nginx running: stop it after.
                 for i in [i for i, (c, _) in enumerate(cases) if c == 'run ws-proxy-check'][::-1]:
                     cases.insert(i + 1, ('stop ws-proxy-check', b'ws-proxy-check: stopping'))
@@ -912,6 +930,21 @@ def main():
                 # The external stream takes about 3 s per MiB under QEMU.
                 # PRISM_SURVEY=1 (with PRISM_LINUX_DECLARED=1): a case that fails is noted
                 # and the next one runs (which programs need a line in their manifest, N12).
+                # PRISM_TEST_PROF=warm:seconds: the kernel's profiler over a stretch of a
+                # stress case (its report is in the serial log: `prof: ...`).
+                if os.environ.get('PRISM_TEST_PROF') and '/stress.py' in command:
+                    warm, length = (int(x) for x in os.environ['PRISM_TEST_PROF'].split(':'))
+                    for line, wait in ((b'', warm), (b'top prof start', length), (b'top prof stop', 6)):
+                        if line:
+                            serial.sendall(line + bytes([13]))
+                        end = time.monotonic() + wait
+                        while time.monotonic() < end:
+                            try:
+                                chunk = serial.recv(65536)
+                                if chunk:
+                                    log.write(chunk); log.flush()
+                            except socket.timeout:
+                                pass
                 try:
                     data = until(expect, 180 if command == 'run ws-proxy-check' else 150 if options.isolation and command == 'ps' else 120 if options.isolation else max(90, STREAM_MIB * 6) if '/stream.py' in command else 900 if '/bench-io.py' in command or 'sqlite-bench' in command else 3 * int(command.split()[-1]) + 60 if '/stress.py' in command or 'stress-linux' in command else 3600 if options.live else 1200 if options.frigate else 600 if 'share-bench' in command else 180 if 'share-media' in command or 'share-list' in command else 90 if options.native or options.sqlite or options.share or options.share_bench or options.share_bench_lan else 30)
                 except AssertionError as survey_failure:
