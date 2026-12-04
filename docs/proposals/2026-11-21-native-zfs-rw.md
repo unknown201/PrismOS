@@ -641,3 +641,46 @@ when a leaf is changed. The gang fixture (403 files) still reads equal to OpenZF
 sums. Left to the security thread: H3 and L7 (the share service's handles). Still open
 here: L10 (every PrismOS machine writes the same host id) and L11 (membership by pool
 GUID; the same-disk check after a USB disk returns).
+
+## 15. The second write to `cloud-store`: sustained (2026-12-04)
+
+On the owner's word of 2026-12-04 20:22 UTC ("You can continue to write to cloud store";
+typed again in the thread at 21:37 for stopping a download client of his that held the
+pool). The host's procedure was Section 13's; the workload is `tools/zfs_real_write.py`,
+all of it inside `skydrive/prismos-write-test`.
+
+1. **Rehearsed without the pool**: `python tools/test_zfs_real_write.py` on the test pool
+   of real size (two sparse 1.8 TiB images), judged by OpenZFS 2.4.4; then the same on a
+   throwaway pool on the host (two sparse 3 TiB files), judged by the host's 2.3.4:
+   2,051 files right, scrub clean, no leaks.
+2. **The outage**, 21:38:15 to 22:44:03 UTC (66 minutes; 40 had been announced).
+   Container 125's shutdown hung and it was stopped outright; the export, unforced,
+   succeeded at 21:49.
+3. **On copy-on-write snapshots of the two disks**: mounted at txg 5601669. A 2 GiB file
+   of random bytes in 40 to 46 seconds; 512 MiB cut to 100 MB; 256 MiB of zeros. The
+   2,048 small files were not finished: after some 1,070 of them every new file took 22
+   seconds of the share service (below). The run was stopped by turning the VM off (the
+   pool was handed back), started again on the same snapshots with 8 small files,
+   and that passed. The host's OpenZFS imported the snapshots unforced and read-only,
+   found the 11 files with the checksums PrismOS had read and no others, and `zdb -e -b`
+   walked 35,678,285 block pointers in 28 minutes: no leaks.
+4. **The real write**: the same on the two partitions, 209 seconds from the first file to
+   the last checksum (2 GiB in 70 s with the disks to itself no longer), handed back at
+   txg 5601715. `zpool import cloud-store` unforced; the 11 files match and are the only
+   ones in the folder (the first write's `random.bin` was removed by PrismOS); no known
+   data errors; everything started again; a scrub started at 22:45 UTC.
+
+What the rehearsal on the snapshots found, and what was done about it:
+
+- **A new file's object number was looked for from the dataset's first object after
+  every commit.** `skydrive` has some 2.7 million objects; once the free numbers low in
+  the table were used (about 1,070 of them), each new file read through every dnode: 22
+  seconds. Not seen on test pools (3,000 objects). Fixed after the write: the place the
+  search had come to is kept across commits, and runs of the object table that its
+  indirect blocks say are full (32,768 numbers each) are passed at once. Judged on a
+  test pool with 70,000 files made by OpenZFS: freed numbers are taken first, then new
+  ones, across commits; zdb finds no leak. Not yet repeated on the real pool.
+- **`rm -r` of a large folder on a share left files behind** (found in the first
+  rehearsal, before the host): linuxd listed the folder anew at every getdents and took
+  the position as an index into the new listing. Fixed in linuxd (the open folder keeps
+  the listing taken when reading began).

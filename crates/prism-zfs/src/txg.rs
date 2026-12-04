@@ -578,20 +578,44 @@ impl Set {
     }
 
     /// Give `dnode` a free object number: the lowest at or after the last one given
-    /// (numbers freed below it are found again when the set is next opened).
+    /// (numbers freed below it are found again when the dataset is next opened).
     pub fn create(&mut self, disks: &mut dyn Disks, dnode: Dnode) -> Result<u64> {
-        for id in self.next_free.max(1)..1 << 47 {
-            if self.objects.contains_key(&id) {
-                continue;
+        // What one indirect block of the object table covers, in object numbers. Where
+        // the table says every one of them is in use (the pointer's fill count, as it is
+        // on disk: numbers freed since are free only after the next commit), the whole
+        // run is passed at once: a dataset of millions of files is not read through
+        // dnode by dnode to find the first free number.
+        let per_block = (self.meta.dnode.block_size / DNODE_BYTES) as u64;
+        let run = per_block << self.meta.dnode.fanout_shift();
+        let mut id = self.next_free.max(1);
+        let mut asked = u64::MAX;
+        while id < 1 << 47 {
+            if self.meta.dnode.levels > 1 && id / run != asked && id / per_block <= self.meta.dnode.max_block {
+                asked = id / run;
+                let pointer = self.meta.dnode.pointer(disks, 1, asked)?;
+                if !pointer.is_hole() && pointer.fill >= run {
+                    id = (asked + 1) * run;
+                    continue;
+                }
             }
             // Beyond the last dnode block everything reads as zeros: free.
-            if self.meta.read(disks, id * DNODE_BYTES as u64, 1)?[0] == 0 {
+            if !self.objects.contains_key(&id) && self.meta.read(disks, id * DNODE_BYTES as u64, 1)?[0] == 0 {
                 self.objects.insert(id, Object::open(dnode));
                 self.next_free = id + 1;
                 return Ok(id);
             }
+            id += 1;
         }
         Err(Error::Corrupt("object set: no free object number"))
+    }
+
+    /// The set as it is on disk after a commit, looking for free object numbers from
+    /// where this one had come to (from the start again, every new file after a commit
+    /// passed over every object of the dataset).
+    pub fn reopened(&self, os: &ObjSet) -> Set {
+        let mut set = Set::open(os);
+        set.next_free = self.next_free;
+        set
     }
 
     /// Write everything changed and return the pointer to the new object-set block (the
