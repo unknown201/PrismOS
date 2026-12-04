@@ -18,6 +18,9 @@ pub struct Image<'a> {
     pub phnum: u64,
 }
 
+/// The most PT_LOAD headers an image may have (real programs and libraries have a few).
+pub const MAX_LOAD_SEGMENTS: usize = 64;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +65,38 @@ mod tests {
             put64(&mut b, 208, 16);
         }
         b
+    }
+
+    #[test]
+    fn too_many_load_segments_are_refused() {
+        // 65 PT_LOAD headers, each a valid page of its own: refused (review 3, M8).
+        let n = MAX_LOAD_SEGMENTS + 1;
+        let mut b = vec![0; 64 + n * 56 + 4096];
+        b[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        put16(&mut b, 16, 2);
+        put16(&mut b, 18, 62);
+        put32(&mut b, 20, 1);
+        put64(&mut b, 24, 0x400000);
+        put64(&mut b, 32, 64);
+        put16(&mut b, 52, 64);
+        put16(&mut b, 54, 56);
+        put16(&mut b, 56, n as u16);
+        for i in 0..n {
+            let at = 64 + i * 56;
+            put32(&mut b, at, 1);
+            put32(&mut b, at + 4, 5);
+            put64(&mut b, at + 16, 0x400000 + (i as u64) * 4096);
+            // (The first holds the headers: the interpreter reads them through AT_PHDR.)
+            if i == 0 {
+                put64(&mut b, at + 32, 4096);
+            }
+            put64(&mut b, at + 40, 4096);
+            put64(&mut b, at + 48, 4096);
+        }
+        assert!(matches!(Image::parse(&b), Err(ElfError::BadProgramHeader)));
+        // The limit itself is fine.
+        put16(&mut b, 56, MAX_LOAD_SEGMENTS as u16);
+        assert!(Image::parse(&b).is_ok(), "{:?}", Image::parse(&b).err());
     }
 
     #[test]
@@ -183,6 +218,7 @@ impl<'a> Image<'a> {
             return Err(ElfError::BadProgramHeader);
         }
         let mut segments = Vec::new();
+        let mut loads = 0usize;
         let mut interpreter = None;
         let mut start = u64::MAX;
         let mut end = 0;
@@ -192,6 +228,15 @@ impl<'a> Image<'a> {
             let ty = u32_at(ph, 0);
             if ty != 1 && ty != 3 {
                 continue;
+            }
+            // A program has a handful of loadable segments; the loader's work grows with
+            // segments times pages, so thousands of them in a large image tied up linuxd
+            // (review 3, M8).
+            if ty == 1 {
+                loads += 1;
+                if loads > MAX_LOAD_SEGMENTS {
+                    return Err(ElfError::BadProgramHeader);
+                }
             }
             let flags = u32_at(ph, 4);
             let offset = u64_at(ph, 8);
