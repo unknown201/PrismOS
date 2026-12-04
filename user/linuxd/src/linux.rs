@@ -33,6 +33,7 @@ pub const ENOTSOCK: i64 = 88;
 pub const EMSGSIZE: i64 = 90;
 pub const EOPNOTSUPP: i64 = 95;
 pub const EPROTONOSUPPORT: i64 = 93;
+pub const ESOCKTNOSUPPORT: i64 = 94;
 pub const EAFNOSUPPORT: i64 = 97;
 pub const EADDRINUSE: i64 = 98;
 pub const EADDRNOTAVAIL: i64 = 99;
@@ -324,6 +325,12 @@ pub const SYS_FACCESSAT2: u64 = 439;
 pub const SYS_MBIND: u64 = 237;
 pub const SYS_WAITID: u64 = 247;
 pub const SYS_PIDFD_OPEN: u64 = 434;
+pub const SYS_CAPGET: u64 = 125;
+pub const SYS_CAPSET: u64 = 126;
+pub const SYS_INOTIFY_INIT: u64 = 253;
+pub const SYS_INOTIFY_ADD_WATCH: u64 = 254;
+pub const SYS_INOTIFY_RM_WATCH: u64 = 255;
+pub const SYS_INOTIFY_INIT1: u64 = 294;
 pub const SYS_CLOSE_RANGE: u64 = 436;
 pub const SYS_CLONE3: u64 = 435;
 
@@ -458,6 +465,12 @@ pub fn name(n: u64) -> &'static str {
         SYS_GETRANDOM => "getrandom",
         SYS_STATX => "statx",
         SYS_RSEQ => "rseq",
+        SYS_CAPGET => "capget",
+        SYS_CAPSET => "capset",
+        SYS_INOTIFY_INIT => "inotify_init",
+        SYS_INOTIFY_ADD_WATCH => "inotify_add_watch",
+        SYS_INOTIFY_RM_WATCH => "inotify_rm_watch",
+        SYS_INOTIFY_INIT1 => "inotify_init1",
         _ => "?",
     }
 }

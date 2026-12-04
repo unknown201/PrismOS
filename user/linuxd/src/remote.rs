@@ -337,6 +337,12 @@ pub fn chmod(ino: u64, mode: u32) -> Result<(), i64> {
 
 /// A descriptor's visible alias in this task's mount namespace. Never use the
 /// ambient caller when describing a different supervised process.
+/// The names file `ino` has in the store (as the caller's owner sees them).
+pub fn aliases(ino: u64) -> Vec<String> {
+    if share::is_share_ino(ino) || ino & DIR_INO != 0 { return Vec::new(); }
+    s().stat(ino).map(|s| s.aliases).unwrap_or_default()
+}
+
 pub fn descriptor_path(owner: u64, ino: u64, mounts: &[(String, String)]) -> Option<String> {
     let stat = store_of(owner).stat(ino).ok()?;
     for alias in stat.aliases {

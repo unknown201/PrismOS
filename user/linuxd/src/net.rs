@@ -20,6 +20,7 @@ const NETD: CapSlot = slots::ARG1;
 const AF_UNIX: u64 = 1;
 const AF_INET: u64 = 2;
 const AF_INET6: u64 = 10;
+use crate::netlink::AF_NETLINK;
 const SOCK_STREAM: u64 = 1;
 const SOCK_DGRAM: u64 = 2;
 const SOCK_NONBLOCK: u64 = 0x800;
@@ -113,6 +114,38 @@ fn task_ip(t: &Task) -> u32 {
         _ => 0,
     }
 }
+/// The interfaces a program has, for netlink's dumps: loopback, then one per network of
+/// its workload (eth0, eth1, ... in the manifest's order) with what netd says of it now.
+/// A program without a network of its own sends from the node's address: it sees that
+/// address (as getsockname shows it already) on an eth0 without the node's MAC. One that
+/// declared no network sees loopback alone.
+pub fn interfaces(t: &Task) -> Vec<crate::netlink::Interface> {
+    use crate::netlink::Interface;
+    let mut list = alloc::vec![Interface { name: alloc::string::String::from("lo"), loopback: true, mac: [0; 6], ip: 0x7F00_0001, prefix: 8, link_up: true }];
+    let mut add = |ep: CapSlot, own: bool| {
+        if let Ok(r) = ipc::Message::new(net::INFO).call(ep)
+            && r.label() == 0
+        {
+            let mac = r.word(0).to_be_bytes();
+            let mut m = [0u8; 6];
+            if own {
+                m.copy_from_slice(&mac[2..8]);
+            }
+            list.push(Interface { name: alloc::format!("eth{}", list.len() - 1), loopback: false, mac: m, ip: r.word(1) as u32, prefix: r.word(2) as u8, link_up: r.word(4) != 0 });
+        }
+    };
+    if let Some(nets) = t.nets.as_deref() {
+        for n in &nets.0 {
+            add(n.ep, true);
+        }
+    } else if t.net != 0 {
+        add(t.net, true);
+    } else if !t.no_network {
+        add(NETD, false);
+    }
+    list
+}
+
 /// `netd` handles referenced by more than one task (after `fork`): handle -> tasks. A handle
 /// that is absent belongs to one task.
 /// Keyed by (endpoint, handle): handles are per network in netd.
@@ -780,6 +813,8 @@ fn ready_bits(t: &Task, fd: u64, want: u32, known: &[((CapSlot, u64), u64)]) -> 
         FdKind::Epoll(_) => 0,
         FdKind::Unix(socket) => socket.ready(),
         FdKind::Shm(_) => EPOLLIN | EPOLLOUT,
+        FdKind::Netlink(s) => crate::netlink::ready(s),
+        FdKind::Inotify(i) => crate::inotify::ready(i),
     }
 }
 
@@ -790,6 +825,12 @@ fn deadline_ms(timeout: i64) -> Option<u64> {
 }
 
 pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) -> Action {
+    // A netlink socket's calls are its own (netlink.rs).
+    if matches!(nr, SYS_BIND | SYS_LISTEN | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDTO | SYS_RECVFROM | SYS_SENDMSG | SYS_RECVMSG | SYS_SHUTDOWN | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SENDMMSG | SYS_RECVMMSG)
+        && let Ok(FdKind::Netlink(s)) = t.fd(a[0]).map(|f| f.kind.clone())
+    {
+        return crate::netlink::syscall(t, &s, nr, a);
+    }
     let r: Result<i64, i64> = match nr {
         SYS_SOCKET => socket(t, a[0], a[1], a[2]),
         SYS_SOCKETPAIR => crate::local::socketpair(t, a),
@@ -944,6 +985,7 @@ pub fn syscall(t: &mut Task, ti: usize, nr: u64, a: [u64; 6], _regs: &mut Regs) 
 
 fn socket(t: &mut Task, domain: u64, stype: u64, proto: u64) -> Result<i64, i64> {
     if domain == AF_UNIX { return crate::unix::socket(t, stype, proto); }
+    if domain == AF_NETLINK { return crate::netlink::socket(t, stype, proto); }
     match domain {
         AF_INET => {}
         AF_INET6 | AF_UNIX => return Err(EAFNOSUPPORT),
@@ -1412,7 +1454,7 @@ pub fn sendfile_store(t: &mut Task, fd: u64, ino: u64, pos: u64, count: u64) -> 
     Ok(sent as i64)
 }
 
-fn msghdr_iov(t: &mut Task, msg: u64) -> Result<Vec<(u64, u64)>, i64> {
+pub(crate) fn msghdr_iov(t: &mut Task, msg: u64) -> Result<Vec<(u64, u64)>, i64> {
     // struct msghdr: name, namelen, iov, iovlen, control, controllen, flags
     let iov = t.mm.read_u64(msg + 16)?;
     let iovlen = t.mm.read_u64(msg + 24)?.min(64);

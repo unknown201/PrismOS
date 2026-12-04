@@ -296,7 +296,7 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
             FdKind::RemoteDir(_) => remote::sync_all().map(|_| 0),
             // Pipes, sockets, eventfds and the like have nothing to make durable: EINVAL, as
             // on Linux (it answered 0).
-            FdKind::Pipe(..) | FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::EventFd(_) | FdKind::Epoll(_) | FdKind::TimerFd(_) => Err(EINVAL),
+            FdKind::Pipe(..) | FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::EventFd(_) | FdKind::Epoll(_) | FdKind::TimerFd(_) | FdKind::Netlink(_) | FdKind::Inotify(_) => Err(EINVAL),
             _ => Ok(0),
         })),
         // sync(2) and syncfs(2): everything written to the store durable.
@@ -332,6 +332,13 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         | SYS_RECVMSG | SYS_SHUTDOWN | SYS_GETSOCKNAME | SYS_GETPEERNAME | SYS_SETSOCKOPT | SYS_GETSOCKOPT | SYS_SOCKETPAIR
         | SYS_EPOLL_CREATE | SYS_EPOLL_CREATE1 | SYS_EPOLL_CTL | SYS_EPOLL_WAIT | SYS_EPOLL_PWAIT | SYS_POLL | SYS_PPOLL
         | SYS_SELECT | SYS_PSELECT6 | SYS_SENDMMSG | SYS_RECVMMSG => crate::net::syscall(t, ti, nr, a, regs),
+        SYS_INOTIFY_INIT => ret(crate::inotify::init(t, 0)),
+        SYS_INOTIFY_INIT1 => ret(crate::inotify::init(t, a[0])),
+        SYS_INOTIFY_ADD_WATCH => ret(crate::inotify::add_watch(t, a[0], a[1], a[2] as u32)),
+        SYS_INOTIFY_RM_WATCH => ret(crate::inotify::rm_watch(t, a[0], a[1] as i32)),
+        SYS_CAPGET => ret(capget(t, ti, a[0], a[1])),
+        // Capabilities cannot be changed (there is nothing to drop them from).
+        SYS_CAPSET => ret(Err(EPERM)),
         SYS_EVENTFD2 | SYS_EVENTFD => ret(eventfd(t, a[0], if nr == SYS_EVENTFD2 { a[1] as u32 } else { 0 })),
 
         // --- timers (clone/fork/execve/wait4/kill live in process.rs)
@@ -379,6 +386,44 @@ pub fn dispatch(t: &mut Task, ti: usize, regs: &mut Regs) -> Action {
         prism_rt::dprintln!("linuxd: {} {}[{}] {}({:#x}, {:#x}, {:#x}) = {v}", now_us(), t.name, t.threads[ti].tid, name(nr), a[0], a[1], a[2]);
     }
     act
+}
+
+/// capget(2), for the caller itself. A program here is root in a world of its own, as in a
+/// container, and holds what that lets it do: change owners and modes of its files, signal
+/// its own processes, bind ports below 1024, change its ids. Nothing of a machine's
+/// administration (no CAP_SYS_ADMIN, CAP_NET_ADMIN, CAP_NET_RAW, CAP_SYS_PTRACE ...).
+fn capget(t: &mut Task, ti: usize, header: u64, data: u64) -> R {
+    const V1: u32 = 0x1998_0330;
+    const V3: u32 = 0x2008_0522;
+    // CAP_CHOWN 0, DAC_OVERRIDE 1, FOWNER 3, KILL 5, SETGID 6, SETUID 7, NET_BIND_SERVICE 10.
+    const HELD: u32 = 1 | 1 << 1 | 1 << 3 | 1 << 5 | 1 << 6 | 1 << 7 | 1 << 10;
+    let h = t.mm.slice(header, 8)?;
+    let (version, pid) = (u32::from_le_bytes([h[0], h[1], h[2], h[3]]), i32::from_le_bytes([h[4], h[5], h[6], h[7]]));
+    // _LINUX_CAPABILITY_VERSION_2 (deprecated) has version 3's layout.
+    let sets = match version {
+        V1 => 1,
+        0x2007_1026 | V3 => 2,
+        _ => {
+            // An unknown version: the one to use is written back (how libcap asks).
+            t.mm.write_u32(header, V3)?;
+            return if data == 0 { Ok(0) } else { Err(EINVAL) };
+        }
+    };
+    if pid < 0 {
+        return Err(EINVAL);
+    }
+    if pid != 0 && pid as u32 != t.pid && pid as u32 != t.threads[ti].tid {
+        return Err(ESRCH);
+    }
+    if data == 0 {
+        return Ok(0);
+    }
+    // Per set of 32: effective, permitted, inheritable.
+    let out = t.mm.output_slice(data, 12 * sets)?;
+    out.fill(0);
+    out[0..4].copy_from_slice(&HELD.to_le_bytes());
+    out[4..8].copy_from_slice(&HELD.to_le_bytes());
+    Ok(0)
 }
 
 fn eventfd(t: &mut Task, initial: u64, flags: u32) -> R {
@@ -965,6 +1010,8 @@ fn read(t: &mut Task, _ti: usize, fd: u64, buf: u64, len: u64) -> Action {
             }
         }
         FdKind::Socket(_) | FdKind::Unix(_) => crate::net::read(t, _ti, fd, buf, len),
+        FdKind::Netlink(s) => crate::netlink::read(t, &s, fd, buf, len),
+        FdKind::Inotify(i) => crate::inotify::read(t, &i, fd, buf, len),
         FdKind::Local(p, e) => {
             let out = match t.mm.output_slice(buf, len) {
                 Ok(s) => s,
@@ -1213,6 +1260,8 @@ fn write_action(t: &mut Task, ti: usize, fd: u64, data: &[u8]) -> Action {
                 Err(e) => Err(e),
             }
         }
+        FdKind::Netlink(s) => crate::netlink::write(t, &s, data),
+        FdKind::Inotify(_) => Err(EBADF),
         _ => node_write(t, fd, data, None),
     };
     socket_result(t, ti, r, 0)
@@ -1322,7 +1371,7 @@ fn symlink(t: &mut Task, target: u64, dirfd: u64, linkpath: u64) -> R {
     Ok(0)
 }
 
-fn dir_of(t: &Task, dirfd: u64, path: &str) -> Result<usize, i64> {
+pub(crate) fn dir_of(t: &Task, dirfd: u64, path: &str) -> Result<usize, i64> {
     if path.starts_with('/') {
         return Ok(crate::vfs::ROOT);
     }
@@ -1336,7 +1385,7 @@ fn dir_of(t: &Task, dirfd: u64, path: &str) -> Result<usize, i64> {
     }
 }
 
-fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+pub(crate) fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     if !path.starts_with('/') && t.fd(dirfd).is_ok_and(|f| matches!(f.kind, FdKind::RemoteDir(_))) { return Ok(None); }
     // Relative to a memory mount's directory (shutil.rmtree works through its descriptors).
     if !path.starts_with('/')
@@ -1359,7 +1408,7 @@ fn local_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
 /// Opens of a /dev/shm name that was not there.
 static SHM_MISSES: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
-fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+pub(crate) fn shm_name(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     let Some(path) = local_path(t, dirfd, path)? else { return Ok(None) };
     // A file of a memory mount (`memory:<ns>`) is a shared-memory object of its own namespace.
     if let Some(name) = t.vfs.memory_name(&path) {
@@ -1375,7 +1424,7 @@ fn unix_inode(t: &Task, dirfd: u64, path: &str) -> Result<Option<(u64, u32)>, i6
 }
 
 /// A path on the shared file system, when `path` relative to `dirfd` is under the mount.
-fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
+pub(crate) fn remote_path(t: &Task, dirfd: u64, path: &str) -> Result<Option<String>, i64> {
     // Absolute *at paths ignore dirfd, including invalid descriptors.
     if path.starts_with('/') {
         return Ok(t.vfs.mount_rel(crate::vfs::ROOT, path));
@@ -2446,6 +2495,10 @@ fn ioctl(t: &mut Task, fd: u64, req: u64, arg: u64) -> R {
             Ok(0)
         }
         (FdKind::Socket(_) | FdKind::Unix(_) | FdKind::Local(..) | FdKind::Pipe(..), FIOASYNC) => Ok(0),
+        (FdKind::Inotify(i), FIONREAD) => {
+            t.mm.write_u32(arg, crate::inotify::readable(&i) as u32)?;
+            Ok(0)
+        }
         (FdKind::Pipe(p, _), FIONREAD) => {
             t.mm.write_u32(arg, crate::pipe::readable(p) as u32)?;
             Ok(0)

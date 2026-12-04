@@ -17,12 +17,14 @@ mod file_locks;
 mod filemap;
 mod detect;
 mod gpu;
+mod inotify;
 mod linux;
 mod loader;
 mod local;
 mod migrate;
 mod mm;
 mod net;
+mod netlink;
 mod netsel;
 mod pipe;
 mod process;
@@ -364,10 +366,10 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         }
     }
 
-    let elf = take_frame(elf_cap, elf_len).ok_or_else(|| {
+    let elf: Arc<bytes::Bytes> = Arc::new(take_frame(elf_cap, elf_len).ok_or_else(|| {
         let kinds: Vec<String> = caps.iter().map(|&c| alloc::format!("{:?}", cap::identify(c).map(|(k, _)| k))).collect();
         alloc::format!("cannot map the ELF frame ({} bytes; caps {})", elf_len, kinds.join(", "))
-    })?;
+    })?.into());
     let rootfs = match rootfs_cap {
         Some(c) => Some(bytes::ArchiveBytes::take_at(c, (flags >> prism_abi::linux::EXEC_ROOTFS_SHIFT) as usize * 512, rootfs_len).ok_or("cannot map rootfs frame")?),
         None if rootfs_len != 0 && !stored_rootfs => return Err(String::from("missing rootfs frame")),
@@ -391,7 +393,13 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
             dprintln!("linuxd: {name}: rootfs with {files} files");
         }
     }
-    vfs.set_exe_path(&if name.starts_with('/') { name.clone() } else { alloc::format!("/bin/{name}") });
+    let exe_path = if name.starts_with('/') { name.clone() } else { alloc::format!("/bin/{name}") };
+    vfs.set_exe_path(&exe_path);
+    // The program is a file at the path /proc/self/exe names, as on Linux: a program that
+    // starts itself again finds it there (Node's child_process.spawn(process.execPath)
+    // got ENOENT). The node shares the image's bytes; a root file system that has a file
+    // at that path keeps its own.
+    vfs.expose_exe(&exe_path, &elf);
     let mut random = [0u8; 16];
     sys::fill_random(&mut random);
     let parsed = prism_elf::linux::Image::parse(&elf).map_err(|e| alloc::format!("ELF: {e:?}"))?;
@@ -437,6 +445,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         no_network: flags & proto::EXEC_NO_NET != 0,
         nets: netsel::take_pending(kpid).or_else(|| if state::instance() { netsel::take_pending(0) } else { None }),
         route_hint: 0,
+        watching: Default::default(),
         gpu,
         detect,
         mm: m,
@@ -469,7 +478,7 @@ fn exec(msg: &ipc::Reply) -> Result<u32, String> {
         priority,
         children: Vec::new(),
         zombies: Vec::new(),
-        exe: Arc::new(elf.into()),
+        exe: elf,
         owner,
         vfork: None,
         borrowed: false,
@@ -955,6 +964,8 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
             storeop::disallow();
         }
         let mut memory = ParentMemory::borrow(parent.as_ref(), &mut t);
+        // What the call will have changed for the program's inotify watches, if it has any.
+        let note = if parent.is_none() { inotify::before(&mut t, nr, regs.args()) } else { None };
         let act = if parent.is_some() && nr == linux::SYS_EXECVE {
             let args = process::exec_args(&mut t, regs.args());
             drop(memory);
@@ -993,6 +1004,18 @@ fn handle_syscall_in(msg: &ipc::Reply) -> ipc::Message<'static> {
                 act
             }
         };
+        if let Some(note) = note {
+            match &act {
+                Action::Ret(v) => inotify::after(&t, note, *v),
+                // A store worker completes the call: `resume_thread` queues the events then.
+                Action::Park(Wait::Store) => {
+                    if let Some(ti) = t.thread_by_index(index) {
+                        t.threads[ti].watch_note = Some(note);
+                    }
+                }
+                _ => {}
+            }
+        }
         let (act, ended) = settle(&mut t, index, &mut regs, act);
         after_settle(&cell, &mut t);
         drop(memory);
@@ -1490,6 +1513,9 @@ pub fn resume_regs(capslot: CapSlot, regs: &Regs) {
 /// A parked syscall of thread `ti` finished with `v`: resume the thread, through a signal
 /// handler first when one is due. The caller has cleared `wait`.
 pub fn resume_thread(t: &mut Task, ti: usize, v: i64) {
+    if let Some(note) = t.threads[ti].watch_note.take() {
+        inotify::after(t, note, v);
+    }
     sys::futex_cancel(t.threads[ti].tid);
     let mut regs = t.threads[ti].regs;
     regs.0[R_RAX] = v as u64;

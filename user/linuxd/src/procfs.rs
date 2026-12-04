@@ -183,7 +183,8 @@ pub fn refresh(cells: &[Arc<TaskCell>], vcell: &Arc<TaskCell>, want_fds: bool, s
     for (process, comm, exe, stat, status, statm, mounts, fds, cmdline, maps) in snapshots {
         for base in [alloc::format!("/proc/{process}"), String::from("/proc/self")] {
             if base == "/proc/self" && process != pid { continue; }
-            for (name, bytes) in [("stat", stat.as_bytes()), ("status", status.as_bytes()), ("statm", statm.as_bytes()), ("comm", comm.as_bytes()), ("mounts", mounts.as_bytes()), ("cmdline", cmdline.as_bytes())] {
+            for (name, bytes) in [("stat", stat.as_bytes()), ("status", status.as_bytes()), ("statm", statm.as_bytes()), ("comm", comm.as_bytes()), ("mounts", mounts.as_bytes()), ("cmdline", cmdline.as_bytes()), ("cgroup", b"0::/
+".as_slice())] {
                 vfs.put_file(&alloc::format!("{base}/{name}"), bytes);
             }
             if process == pid {

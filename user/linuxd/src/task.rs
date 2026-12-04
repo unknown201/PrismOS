@@ -105,11 +105,14 @@ pub struct LThread {
     /// The last eight syscall numbers (newest last), for the two-minute summary.
     pub recent: [u16; 8],
     pub recent_n: u32,
+    /// What the file call it waits in (a store call a worker completes) will have changed
+    /// for the program's inotify watches (`inotify::before`).
+    pub watch_note: Option<crate::inotify::Note>,
 }
 
 impl LThread {
     pub fn new(index: u32, tid: u32, cap: CapSlot, sigmask: u64) -> LThread {
-        LThread { index, tid, cap, clear_child_tid: 0, wait: None, regs: Regs::default(), in_syscall: false, sigmask, pending: Vec::new(), altstack: (0, 0, true), parked_at: 0, reported_at: 0, on_net: false, recent: [0; 8], recent_n: 0 }
+        LThread { index, tid, cap, clear_child_tid: 0, wait: None, regs: Regs::default(), in_syscall: false, sigmask, pending: Vec::new(), altstack: (0, 0, true), parked_at: 0, reported_at: 0, on_net: false, recent: [0; 8], recent_n: 0, watch_note: None }
     }
 }
 
@@ -237,6 +240,10 @@ pub enum FdKind {
     Pipe(usize, usize),
     /// timerfd(2) (index into `Task::timerfds`).
     TimerFd(usize),
+    /// An AF_NETLINK route socket (`netlink.rs`); dup and fork share it.
+    Netlink(Arc<crate::netlink::Socket>),
+    /// An inotify instance (`inotify.rs`); dup and fork share it.
+    Inotify(Arc<crate::inotify::Instance>),
 }
 
 /// An interval timer: when it next fires (uptime, microseconds) and its period (0 = once).
@@ -275,6 +282,9 @@ pub struct Task {
     /// All its networks when it has more than one (VLAN proposal V4, netsel.rs): shared by
     /// the program's processes, children inherit it.
     pub nets: crate::netsel::Shared,
+    /// The program's inotify instances (`inotify.rs`): shared by its processes, children
+    /// inherit it.
+    pub watching: Arc<crate::inotify::Registry>,
     /// The destination a UDP socket about to be opened sends to first (netsel::pick_udp).
     pub route_hint: u32,
     /// A manifest-authorized GPU permit, bound lazily per process. Never a guest cap.

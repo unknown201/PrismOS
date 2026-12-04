@@ -157,6 +157,7 @@ fn fd_kind(w: &mut W, k: &FdKind) {
     match k {
         FdKind::Shm(_) => unreachable!("shared-memory descriptors are refused before export"),
         FdKind::Unix(_) => unreachable!("named Unix sockets are refused before export"),
+        FdKind::Netlink(_) | FdKind::Inotify(_) => unreachable!("netlink sockets and inotify instances are refused before export"),
         FdKind::Console => w.u64(0),
         FdKind::Node(i) => {
             w.u64(1);
@@ -318,6 +319,9 @@ pub fn export(st: &mut State, kpid: u64) -> Result<Vec<u8>, String> {
         }
         if t.fds.iter().flatten().any(|f| matches!(f.kind, FdKind::Unix(_))) || crate::unix::has_names(prism_abi::auth::principal_of(t.owner)) {
             return Err(String::from("named Unix sockets cannot move between nodes yet"));
+        }
+        if t.fds.iter().flatten().any(|f| matches!(f.kind, FdKind::Netlink(_) | FdKind::Inotify(_))) {
+            return Err(String::from("netlink sockets and inotify instances cannot move between nodes yet"));
         }
         if t.mm.has_reservations() {
             return Err(String::from("unbacked memory reservations cannot move between nodes yet"));
@@ -796,6 +800,7 @@ pub fn import(st: &mut State, blob: &[u8], console: CapSlot, net_ep: CapSlot, ex
                 // Several networks never move (procd restarts such a program instead).
                 nets: None,
                 route_hint: 0,
+                watching: Default::default(),
                 gpu: None,
                 detect: None,
                 mm: m,

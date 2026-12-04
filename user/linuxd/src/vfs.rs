@@ -325,6 +325,23 @@ impl Vfs {
         }
     }
 
+    /// The program's own image as a file at `path` (where /proc/self/exe points), unless
+    /// something is there already or the path is under a mount. The bytes are shared with
+    /// the image, not copied.
+    pub fn expose_exe(&mut self, path: &str, image: &Arc<Bytes>) {
+        if self.mounts.iter().any(|(l, _)| path == l || path.strip_prefix(l.trim_end_matches('/')).is_some_and(|r| r.starts_with('/'))) {
+            return;
+        }
+        let Some((dir, name)) = path.rsplit_once('/') else { return };
+        if matches!(self.resolve(ROOT, path, false), Ok((_, _, Some(_)))) {
+            return;
+        }
+        let Ok(dir) = self.mkdir_p(if dir.is_empty() { "/" } else { dir }) else { return };
+        if let Ok(node) = self.create(dir, name, Kind::File, 0o755) {
+            self.nodes[node].data = image.clone();
+        }
+    }
+
     pub fn new() -> Vfs {
         Vfs::with_mounts(&[])
     }
@@ -412,6 +429,10 @@ impl Vfs {
             v.nodes[node].kind = Kind::Symlink(String::from("/usr/share/zoneinfo/UTC"));
         }
         v.put_file("/proc/self/exe", b"");
+        // One hierarchy, the program at its root: what a container sees of cgroup v2 (libuv
+        // reads it to look for a memory limit; none is set there, so it asks sysinfo).
+        v.put_file("/proc/self/cgroup", b"0::/
+");
         v.put_file("/proc/cpuinfo", b"processor\t: 0\nvendor_id\t: PrismOS\nmodel name\t: virtual\n");
         v.put_file("/proc/meminfo", b"MemTotal:        1048576 kB\nMemFree:          524288 kB\n");
         v.put_file("/proc/sys/kernel/ngroups_max", b"65536\n");
