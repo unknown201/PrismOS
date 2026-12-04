@@ -203,14 +203,16 @@ fn owner_of(first: &[u8]) -> Owner {
     if &hdr[0..8] != b"EFI PART" {
         return Owner::Foreign;
     }
-    let entries = u64::from_le_bytes(hdr[72..80].try_into().unwrap()) as usize * SECTOR;
+    // The header's numbers are the disk's: checked, never wrapped (review 3, M9).
+    let Some(entries) = usize::try_from(u64::from_le_bytes(hdr[72..80].try_into().unwrap())).ok().and_then(|lba| lba.checked_mul(SECTOR)) else { return Owner::Foreign };
     let n = u32::from_le_bytes(hdr[80..84].try_into().unwrap()) as usize;
     let size = u32::from_le_bytes(hdr[84..88].try_into().unwrap()) as usize;
     if size < 128 {
         return Owner::Foreign;
     }
     for i in 0..n.min(128) {
-        let Some(e) = first.get(entries + i * size..entries + i * size + 128) else { break };
+        let Some(at) = i.checked_mul(size).and_then(|o| entries.checked_add(o)) else { break };
+        let Some(e) = first.get(at..at.saturating_add(128)) else { break };
         let name: String = e[56..128].chunks(2).map(|c| u16::from_le_bytes([c[0], c[1]])).take_while(|&u| u != 0).filter_map(|u| char::from_u32(u as u32)).collect();
         if name == META_NAME || name == META_OLD_NAME {
             return Owner::Prism;
@@ -660,7 +662,8 @@ impl Disk {
                 .filter_map(|u| char::from_u32(u as u32))
                 .collect();
             if name == wanted {
-                return Ok((first, last + 1 - first));
+                let len = last.checked_add(1).and_then(|end| end.checked_sub(first)).ok_or_else(|| alloc::format!("{wanted}: a partition that ends before it starts"))?;
+                return Ok((first, len));
             }
         }
         Err(alloc::format!("no {wanted} partition"))
