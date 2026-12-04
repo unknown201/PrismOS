@@ -50,6 +50,9 @@ pub const STACK_SIZE: u64 = 8 << 20;
 pub const STACK_LIMIT: u64 = 2 << 20;
 /// Anonymous mappings grow down from here.
 pub const MMAP_TOP: u64 = 0x00FF_0000_0000;
+/// Where mappings placed by linuxd stop going down (see `find_free`): the loader keeps
+/// the program, its heap and its interpreter below this.
+pub const MMAP_FLOOR: u64 = MMAP_TOP / 2;
 
 /// A frame capability linuxd owns: (slot, id, physical address it named when made).
 #[derive(Debug)]
@@ -383,13 +386,29 @@ impl Mm {
         if hint != 0 && hint.is_multiple_of(PAGE_SIZE) && hint + len <= USER_LIMIT && !self.overlaps(hint, hint + len) {
             return Some(hint);
         }
-        let mut cand = self.mmap_cursor.checked_sub(len)?;
+        // Downward from the cursor; when that runs out, once more from the top. The cursor
+        // only ever went down, so a process that maps and unmaps without end used the
+        // whole range up and then got ENOMEM with nearly all of it free: Frigate maps a
+        // shared-memory frame for every picture, some 12 MiB of addresses a second, and
+        // after about a day its mmap failed, the thread that asked died and no recording
+        // was kept (VM 136, 2026-11-17 to 2026-12-03, every 24 to 34 hours).
+        let from = self.mmap_cursor;
+        let found = self.free_below(from, len).or_else(|| if from < MMAP_TOP { self.free_below(MMAP_TOP, len) } else { None })?;
+        self.mmap_cursor = found;
+        Some(found)
+    }
+
+    /// The highest free range of `len` bytes that ends at or below `top` and starts at or
+    /// above MMAP_FLOOR (below that are the program, its heap and what it asked for by
+    /// address).
+    fn free_below(&self, top: u64, len: u64) -> Option<u64> {
+        let mut cand = top.checked_sub(len)?;
         loop {
+            if cand < MMAP_FLOOR {
+                return None;
+            }
             match self.vmas.iter().filter(|v| v.start < cand + len && cand < v.end).map(|v| v.start).min() {
-                None => {
-                    self.mmap_cursor = cand;
-                    return Some(cand);
-                }
+                None => return Some(cand),
                 Some(s) => cand = s.checked_sub(len)?,
             }
         }

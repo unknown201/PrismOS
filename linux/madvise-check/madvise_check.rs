@@ -189,6 +189,21 @@ extern "C" fn main() -> ! {
     // A hole: unmap a page in the middle of `big`, then DONTNEED across it.
     call(SYS_MUNMAP, big + (2 << 20), 4096, 0);
     expect(b"DONTNEED across a hole", madvise(big + (2 << 20) - 4096, 3 * 4096, 4), &[ENOMEM], &mut failed);
+    // 6. Mapping and unmapping without end does not use the address range up: 1200 times
+    // 1 GiB (never touched), more than the whole range linuxd places mappings in. (The
+    // place for the next mapping only went down: Frigate's mmap of a shared-memory frame
+    // failed with ENOMEM after about a day.)
+    let mut refused = 0;
+    for _ in 0..1200 {
+        // SAFETY: an anonymous mapping of our own, unmapped at once.
+        let r = unsafe { sys6(SYS_MMAP, 0, 1 << 30, PROT_RW, MAP_PRIVATE_ANON, u64::MAX, 0) };
+        if r < 0 {
+            refused += 1;
+        } else {
+            call(SYS_MUNMAP, r as u64, 1 << 30, 0);
+        }
+    }
+    expect(b"1200 x map and unmap 1 GiB (mappings refused)", refused, &[0], &mut failed);
     print(if failed { b"madvise-check: FAILED\n" } else { b"madvise-check: OK\n" });
     exit(failed as u64);
 }
