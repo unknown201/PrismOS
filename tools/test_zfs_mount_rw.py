@@ -1,7 +1,7 @@
 """A ZFS dataset mounted writable as a share, in local snapshot QEMU, and real OpenZFS's
 opinion of what PrismOS wrote.
 
-    python tools/test_zfs_mount_rw.py [cut] [off] [load]     (cut and off unless said)
+    python tools/test_zfs_mount_rw.py [cut] [off] [load] [metal]     (cut and off unless said)
 
 Copies of the base test pool (out/zfs-vm/base0.img, base1.img: made by real OpenZFS,
 tools/fixtures/zfs-base.sh) are attached as USB disks beside the virtio system disk. The
@@ -15,10 +15,22 @@ them with crates/prism-zfs. The VM is then stopped dead, and OpenZFS in its own 
 them when forced, finds every file as PrismOS left it, scrubs clean, writes on top, and
 zdb finds no leak.
 
+`metal` is the same on a machine shaped like the one the pool lives in, with nothing a
+hypervisor gives: the system on a SATA disk, an Intel network card, one pool disk on a
+USB root port and the other behind a hub, and the write list not passed in from outside
+but set by the owner at the console (`svc host set zfs-writable`, kept in the host record
+on the boot partition) and in force after a restart. It then goes through what such a
+machine lives through: a reset with the pool in use (PrismOS takes its own pool again,
+writable), a pool disk that drops off the bus in the middle of a write and comes back, a
+restart (the pool is handed back and taken again), and being turned off, after which
+OpenZFS imports the pool unforced. It runs without an accelerator (under WHPX a guest
+reset does not come back).
+
 Never touches a real disk: the pool is two image files. Needs `cargo xtask build` (with
 out/linux/busybox present) and the OpenZFS VM image (`python tools/zfs_vm.py --install`).
 """
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -35,6 +47,7 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
 ACCEL = os.environ.get('PRISM_TEST_ACCEL', 'tcg')
 SERIAL = 14975 + PORTS
+QMP = 14976 + PORTS
 POOL = str(ROOT / 'target' / 'debug' / 'examples' / 'pool.exe')
 
 
@@ -44,8 +57,9 @@ def reader(disks, *command):
 
 
 def main(mode):
-    clean = mode == 'off'
-    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write'}[mode]
+    metal = mode == 'metal'
+    clean = mode in ('off', 'metal')
+    how = {'off': 'turned off', 'cut': 'power cut', 'load': 'load, then a power cut in the middle of a write', 'metal': 'as on the metal'}[mode]
     extra = []
     disks = [OUT / 'zfs-mount-rw0.img', OUT / 'zfs-mount-rw1.img']
     for n, disk in enumerate(disks):
@@ -60,18 +74,29 @@ def main(mode):
     assert put.returncode == 0, put.stdout + put.stderr
     varsfile = OUT / 'ovmf-vars-zfsmountrw.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
-    args = [str(QEMU), '-machine', 'q35', '-m', '2048', '-smp', '2', *(['-accel', 'whpx'] if ACCEL == 'whpx' else ['-cpu', 'Nehalem']),
+    args = [str(QEMU), '-machine', 'q35', '-m', '2048', '-smp', '2', *(['-accel', 'whpx'] if ACCEL == 'whpx' and not metal else ['-cpu', 'Nehalem']),
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on',
-            '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
-            # The owner's word: this pool, and no other disk, may be written.
-            '-fw_cfg', f'name=opt/prism/zfs-writable,string={guid}',
-            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot',
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none',
             '-device', 'qemu-xhci,id=xhci']
-    for i, d in enumerate(disks):
-        args += ['-drive', f'if=none,id=pool{i},format=raw,file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
+    if metal:
+        # No virtio device, and no word from a hypervisor about the pool. (The key of
+        # PrismOS's own store still comes from outside here: the machine unlocking itself
+        # is another piece of work.)
+        args += ['-device', 'ide-hd,drive=disk0,bus=ide.2,bootindex=0', '-netdev', 'user,id=net0', '-device', 'e1000e,netdev=net0',
+                 '-qmp', f'tcp:127.0.0.1:{QMP},server=on,wait=off', '-device', 'usb-hub,bus=xhci.0,port=2']
+        for i, d in enumerate(disks):
+            # (A -blockdev stays when its USB disk is unplugged.)
+            args += ['-blockdev', f'driver=raw,node-name=pool{i},file.driver=file,file.filename={d}',
+                     '-device', f'usb-storage,drive=pool{i},bus=xhci.0,id=pooldisk{i},port={["1", "2.3"][i]}']
+    else:
+        args += ['-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0', '-no-reboot',
+                 # The owner's word: this pool, and no other disk, may be written.
+                 '-fw_cfg', f'name=opt/prism/zfs-writable,string={guid}']
+        for i, d in enumerate(disks):
+            args += ['-drive', f'if=none,id=pool{i},format=raw,file={d}', '-device', f'usb-storage,drive=pool{i},bus=xhci.0']
     sums = {}
     with open(OUT / 'zfs-mount-rw-serial.log', 'wb') as log:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
@@ -115,14 +140,45 @@ def main(mode):
                 assert got, path
                 return got[1]
 
-            boot = until(rb'prism> ', 120)
-            assert 'is on the write list' in boot, 'the block service did not list the pool for writing:\n' + boot[-1500:]
-            shell('share define zpool //zfs/tank:skydrive folder code folder many folder photos rw', rb'zpool: //')
-            shell('policy allow use share:zpool to svc:zfs-write', rb'rule added')
-            shell('policy allow write share:zpool to svc:zfs-write', rb'rule added|prism> ')
-            # The pool's other dataset, for reading only.
-            shell('share define zback //zfs/tank:backup folder docs', rb'zback: //')
-            shell('policy allow use share:zback to svc:zfs-write', rb'rule added')
+            def monitor(command, **arguments):
+                qmp.write(json.dumps({'execute': command, 'arguments': arguments}) + '\n')
+                qmp.flush()
+                while True:
+                    answer = json.loads(qmp.readline())
+                    if 'return' in answer or 'error' in answer:
+                        assert 'return' in answer, answer
+                        return answer
+
+            def declare():
+                said = shell('share define zpool //zfs/tank:skydrive folder code folder many folder photos rw')
+                said += shell('policy allow use share:zpool to svc:zfs-write')
+                said += shell('policy allow write share:zpool to svc:zfs-write')
+                # The pool's other dataset, for reading only.
+                said += shell('share define zback //zfs/tank:backup folder docs')
+                said += shell('policy allow use share:zback to svc:zfs-write')
+                # (The pool is mounted when its share is declared or first used.)
+                said += shell('run zfs-write ls /pool/photos', rb'procd: [^ ]+ zfs-write exited', 180)
+                assert 'dataset "skydrive" mounted for reading and writing' in said, 'the pool is not mounted writable:\n' + said[-2500:]
+
+            def booted(listed=True):
+                boot = until(rb'prism> ', 400 if metal else 120)
+                # The node's own workloads start after the prompt; let their lines pass.
+                until(rb'no such marker', 8, need=False)
+                assert ('is on the write list' in boot) == listed, 'the block service ' + ('did not list the pool' if listed else 'listed a pool nobody named') + ' for writing:\n' + boot[-1500:]
+                return boot
+
+            if metal:
+                qmp = socket.create_connection(('127.0.0.1', QMP), 5).makefile('rw')
+                qmp.readline()
+                monitor('qmp_capabilities')
+                boot = booted(listed=False)
+                assert 'blkd: ahci port' in boot and re.search('usb port [0-9]+[.]3 ', boot) and 'a PrismOS disk' in boot, 'not the machine asked for:\n' + boot[-2500:]
+                written = shell(f'svc host set zfs-writable {guid}')
+                assert 'in the host record' in written, written[-600:]
+                serial.sendall(b'svc reboot' + bytes([13]))
+                print('zfs-mount-rw (as on the metal): the owner named the pool at the console; restarting', flush=True)
+            boot = booted()
+            declare()
             original = {p: checksum(p) for p in ['code/text.log', 'photos/2024/random.bin', 'many/file-with-a-long-enough-name-5.txt']}
             # Copies (a read and a write of the same pool), a folder, a rename, a cut, removals.
             run('cp /pool/code/text.log /pool/code/ours-copy.log')
@@ -183,15 +239,60 @@ def main(mode):
                 time.sleep(8)
                 extra = ['cd /tank/skydrive && [ $(ls photos/many-copy | wc -l) -eq 3000 ] && diff -r many photos/many-copy',
                          'cd /tank/skydrive && { [ ! -e photos/cut.bin ] || { [ $(stat -c %s photos/cut.bin) -le 125829120 ] && cat photos/cut.bin > /dev/null; }; }; ls -la photos | grep -c cut.bin; true']
+            if metal:
+                def same(when):
+                    for path, digest in sums.items():
+                        assert checksum(path) == digest, f'{when}, {path} reads differently'
+
+                # A reset with the pool in use: nothing handed it back. It is still marked
+                # as PrismOS's, and PrismOS takes its own pool again.
+                time.sleep(8)
+                monitor('system_reset')
+                booted()
+                declare()
+                same('after a reset')
+                run('cp /pool/code/text.log /pool/code/ours-after-reset.log')
+                sums['code/ours-after-reset.log'] = checksum('code/ours-after-reset.log')
+                assert sums['code/ours-after-reset.log'] == original['code/text.log']
+                print('zfs-mount-rw (as on the metal): after a reset with the pool in use, PrismOS takes its pool again, finds what it wrote and writes on', flush=True)
+                # A pool disk drops off the bus while a file is being written, and is back
+                # some seconds later: the write that met the gap waits and completes.
+                serial.sendall(b'run zfs-write dd if=/dev/urandom of=/pool/photos/ours-dropout.bin bs=1048576 count=24' + bytes([13]))
+                until(rb'started zfs-write', 60)
+                time.sleep(1)
+                monitor('device_del', id='pooldisk0')
+                time.sleep(9)
+                monitor('device_add', driver='usb-storage', drive='pool0', bus='xhci.0', id='pooldisk0', port='1')
+                text = until(rb'procd: \S+ zfs-write exited', 900)
+                # (The program may be done before its bytes are committed: the commit is
+                # what meets the gap.)
+                if 'is back' not in text:
+                    text += until(rb'is back; the command is given again', 120)
+                assert 'stopped answering' in text, 'no write met the missing disk:\n' + text[-2000:]
+                time.sleep(8)
+                assert not re.search(r'rror|cannot', text.split('started zfs-write', 1)[-1].rsplit('procd:', 1)[0]), text[-2000:]
+                shell('')
+                assert int(run('stat -c %s /pool/photos/ours-dropout.bin').split('prism> ')[-1].split()[0]) == 24 << 20
+                sums['photos/ours-dropout.bin'] = checksum('photos/ours-dropout.bin')
+                print('zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed', flush=True)
+                # A restart: the pool is handed back first, and taken again.
+                serial.sendall(b'svc reboot' + bytes([13]))
+                until(rb'ZFS pool\(s\) handed back', 120)
+                booted()
+                declare()
+                same('after a restart')
+                run('cp /pool/code/text.log /pool/code/ours-after-restart.log')
+                sums['code/ours-after-restart.log'] = checksum('code/ours-after-restart.log')
+                print('zfs-mount-rw (as on the metal): a restart hands the pool back and takes it again', flush=True)
             if mode == 'cut':
                 # The power goes once the last change has had its commit: what is younger than
                 # the commit interval may be lost to a power cut, as on OpenZFS without fsync.
                 time.sleep(8)
             if clean:
                 # Turned off as its owner would: the pool is committed and handed back first.
-                text = shell('svc poweroff', rb'ZFS pool\(s\) handed back', 60)
+                text = shell('svc poweroff', rb'ZFS pool\(s\) handed back', 120)
                 assert 'committed and handed back' in text, text[-800:]
-                process.wait(60)
+                process.wait(120)
         except BaseException:
             try: until(rb'no such marker', 4, need=False)
             except Exception: pass

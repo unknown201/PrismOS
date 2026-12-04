@@ -515,7 +515,7 @@ impl Fs {
 
     /// One more than the highest object number the dataset can have.
     pub fn object_count(&self) -> u64 {
-        (self.os.meta.max_block + 1) * (self.os.meta.block_size / dmu::DNODE_BYTES) as u64
+        self.os.meta.max_block.saturating_add(1).saturating_mul((self.os.meta.block_size / dmu::DNODE_BYTES) as u64)
     }
 
     /// The dataset's accounting object `which` (0: space and objects per user, 1: per

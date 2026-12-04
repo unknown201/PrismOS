@@ -70,9 +70,21 @@ struct Xdr<'a> {
     at: usize,
 }
 
+/// More pairs than any list of a label has (a list of a wide pool's children is the
+/// longest): a label that claims more is not read further.
+const MAX_PAIRS: usize = 4096;
+
 impl Xdr<'_> {
+    /// A pair that began at `start` and says it is `encoded` bytes long ends there: not
+    /// before what was already read of it (a pair of length zero would be read forever),
+    /// and not beyond the region.
+    fn end_pair(&mut self, start: usize, encoded: usize) -> Result<()> {
+        let end = start.checked_add(encoded).filter(|end| *end >= self.at && *end <= self.b.len());
+        self.at = end.ok_or(Error::Corrupt("label: a name/value pair of an impossible length"))?;
+        Ok(())
+    }
     fn u32(&mut self) -> Result<u32> {
-        let v = self.b.get(self.at..self.at + 4).ok_or(Error::Corrupt("label: name/value list cut short"))?;
+        let v = self.b.get(self.at..).and_then(|b| b.get(..4)).ok_or(Error::Corrupt("label: name/value list cut short"))?;
         self.at += 4;
         Ok(u32::from_be_bytes(v.try_into().unwrap()))
     }
@@ -81,7 +93,7 @@ impl Xdr<'_> {
     }
     fn string(&mut self) -> Result<String> {
         let len = self.u32()? as usize;
-        let v = self.b.get(self.at..self.at + len).ok_or(Error::Corrupt("label: name/value list cut short"))?;
+        let v = self.b.get(self.at..).and_then(|b| b.get(..len)).ok_or(Error::Corrupt("label: name/value list cut short"))?;
         self.at += len.next_multiple_of(4);
         Ok(String::from_utf8_lossy(v).into_owned())
     }
@@ -116,7 +128,10 @@ impl Xdr<'_> {
             };
             // Nested lists carry their own length; everything else ends where its pair does.
             if !matches!(kind, 19 | 20) {
-                self.at = start + encoded;
+                self.end_pair(start, encoded)?;
+            }
+            if pairs.len() >= MAX_PAIRS {
+                return Err(Error::Corrupt("label: a name/value list with too many pairs"));
             }
             pairs.push((name, value));
         }
@@ -176,6 +191,7 @@ pub fn edit_config(region: &[u8], edits: &[(&str, NewValue)]) -> Result<Vec<u8>>
     let mut x = Xdr { b: region, at: 12 };
     let mut out = region[..12].to_vec();
     let mut done = alloc::vec![false; edits.len()];
+    let mut pairs = 0;
     loop {
         let start = x.at;
         let (encoded, decoded) = (x.u32()? as usize, x.u32()?);
@@ -191,7 +207,11 @@ pub fn edit_config(region: &[u8], edits: &[(&str, NewValue)]) -> Result<Vec<u8>>
                     x.list(1)?;
                 }
             }
-            _ => x.at = start + encoded,
+            _ => x.end_pair(start, encoded)?,
+        }
+        pairs += 1;
+        if pairs > MAX_PAIRS {
+            return Err(Error::Corrupt("label: a name/value list with too many pairs"));
         }
         match edits.iter().position(|e| e.0 == name) {
             Some(i) => {
@@ -307,6 +327,16 @@ pub fn label_offsets(disk_bytes: u64) -> [u64; 4] {
 impl Label {
     /// Decode a label (its 256 KiB). A disk that is one side of a mirror or part of a raidz
     /// is refused: this reader handles single-disk top-level vdevs.
+    /// `parse`, for a label read from a disk nobody has vouched for: only when its
+    /// configuration carries its own checksum (`disk_offset`: where the label lies).
+    pub fn parse_checked(label: &[u8], disk_offset: u64) -> Result<Label> {
+        let config = label.get(CONFIG_AT..CONFIG_AT + CONFIG_BYTES).ok_or(Error::Corrupt("label: short"))?;
+        if !tail_verifies(config, disk_offset + CONFIG_AT as u64) {
+            return Err(Error::Corrupt("label: its checksum does not hold"));
+        }
+        Label::parse(label)
+    }
+
     pub fn parse(label: &[u8]) -> Result<Label> {
         if label.len() < LABEL_BYTES {
             return Err(Error::Corrupt("label: short"));
@@ -422,6 +452,32 @@ mod tests {
         o.extend_from_slice(pairs);
         o.extend_from_slice(&[0; 8]);
         o
+    }
+
+    /// A label whose list holds a pair that claims a length it cannot have: refused, not
+    /// read forever (a pair of length zero used to be read again and again).
+    #[test]
+    fn a_pair_of_an_impossible_length_is_refused() {
+        for encoded in [0u32, 4, 8, 1 << 30, u32::MAX] {
+            let mut top = Vec::new();
+            pair(&mut top, "version", 8, 1, &u64v(5000));
+            let at = top.len();
+            pair(&mut top, "name", 9, 1, &strv("tank"));
+            top[at..at + 4].copy_from_slice(&encoded.to_be_bytes());
+            let mut packed = vec![1, 1, 0, 0];
+            packed.extend_from_slice(&list(&top));
+            let mut l = vec![0u8; LABEL_BYTES];
+            l[NVLIST_AT..NVLIST_AT + packed.len()].copy_from_slice(&packed);
+            assert!(matches!(Label::parse(&l), Err(Error::Corrupt(_))), "a pair said to be {encoded} bytes");
+            assert!(edit_config(&l[CONFIG_AT..CONFIG_AT + CONFIG_BYTES], &[("txg", NewValue::Number(1))]).is_err());
+        }
+        // A label is taken from an unknown disk only with its checksum.
+        let mut l = label("disk");
+        assert!(Label::parse_checked(&l, 0).is_err());
+        let region = &mut l[CONFIG_AT..CONFIG_AT + CONFIG_BYTES];
+        tail_seal(region, CONFIG_AT as u64);
+        assert!(Label::parse_checked(&l, 0).is_ok());
+        assert!(Label::parse_checked(&l, LABEL_BYTES as u64).is_err());
     }
 
     fn label(kind: &str) -> Vec<u8> {

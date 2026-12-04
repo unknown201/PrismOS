@@ -250,7 +250,7 @@ impl Mount {
                 Ok(r) if r.label() == 0 => r.word(0) * 512,
                 _ => break,
             };
-            match read_foreign(frame, va, index, 0, &mut label).and_then(|_| Label::parse(&label)) {
+            match read_foreign(frame, va, index, 0, &mut label).and_then(|_| Label::parse_checked(&label, 0)) {
                 Ok(l) if l.pool == pool_name => members.push((l.vdev_id, index, l.vdev_children, bytes)),
                 Ok(_) => {}
                 // Not a ZFS disk, or one this reader does not handle: said once per mount.

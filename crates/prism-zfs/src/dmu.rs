@@ -62,10 +62,14 @@ impl Dnode {
         if b[12] != 0 {
             return Err(Error::Unsupported("a dnode larger than 512 bytes (large_dnode)".into()));
         }
-        if count == 0 || count > 3 || levels == 0 || !(10..=17).contains(&indirect_shift) {
+        if count == 0 || count > 3 || levels == 0 || levels > MAX_LEVELS || !(10..=17).contains(&indirect_shift) {
             return Err(Error::Corrupt("dnode: impossible shape"));
         }
         let block_size = u16::from_le_bytes([b[8], b[9]]) as usize * 512;
+        // (Sizes are divided by; the largest record OpenZFS writes is 16 MiB.)
+        if block_size == 0 || block_size > 16 << 20 {
+            return Err(Error::Corrupt("dnode: impossible block size"));
+        }
         let bonus_len = u16::from_le_bytes([b[10], b[11]]) as usize;
         let bonus_at = DNODE_HEADER + count * blkptr::SIZE;
         let bonus = b.get(bonus_at..bonus_at + bonus_len).ok_or(Error::Corrupt("dnode: bonus beyond the dnode"))?.to_vec();
@@ -184,7 +188,7 @@ impl Dnode {
                 return Ok(hole());
             }
             let indirect = bp.read(disks)?;
-            let slot = ((id >> ((at - level) as u32 * shift)) & ((1u64 << shift) - 1)) as usize * blkptr::SIZE;
+            let slot = (id.checked_shr((at - level) as u32 * shift).unwrap_or(0) & ((1u64 << shift) - 1)) as usize * blkptr::SIZE;
             bp = BlkPtr::parse(indirect.get(slot..slot + blkptr::SIZE).ok_or(Error::Corrupt("indirect block: short"))?)?;
         }
         Ok(bp)
@@ -220,6 +224,10 @@ impl Dnode {
     }
 }
 
+/// More levels of indirect blocks than an object of 2^64 bytes needs with the smallest
+/// blocks (OpenZFS's own limit is of this order).
+const MAX_LEVELS: u8 = 9;
+
 /// An object set: the pool's meta object set, or a dataset's.
 #[derive(Debug, Clone)]
 pub struct ObjSet {
@@ -246,7 +254,8 @@ impl ObjSet {
 
     /// Object `id` of the set.
     pub fn object(&self, disks: &mut dyn Disks, id: u64) -> Result<Dnode> {
-        let raw = self.meta.read(disks, id * DNODE_BYTES as u64, DNODE_BYTES)?;
+        let at = id.checked_mul(DNODE_BYTES as u64).ok_or(Error::Corrupt("an object number beyond any object set"))?;
+        let raw = self.meta.read(disks, at, DNODE_BYTES)?;
         Dnode::parse(&raw)?.ok_or(Error::Io(format!("object {id} does not exist")))
     }
 
@@ -284,5 +293,32 @@ mod tests {
         assert!(Dnode::new(OT_SPACE_MAP, 4096, OT_SPACE_MAP_HEADER, vec![0; 320], 3).is_err());
         // An empty slot is no object.
         assert!(Dnode::parse(&[0u8; 512]).unwrap().is_none());
+    }
+
+    /// Shapes no object has are refused where the dnode is read (a block size of zero
+    /// would be divided by; levels beyond any tree would be shifted by).
+    #[test]
+    fn a_dnode_of_an_impossible_shape_is_refused() {
+        let raw = Dnode::new(OT_PLAIN_FILE, 4096, OT_SA, vec![7u8; 168], 1).unwrap().encode().unwrap();
+        let with = |at: usize, bytes: &[u8]| {
+            let mut b = raw.to_vec();
+            b[at..at + bytes.len()].copy_from_slice(bytes);
+            Dnode::parse(&b)
+        };
+        assert!(with(8, &[0, 0]).is_err(), "block size 0");
+        assert!(with(8, &[0x01, 0x80]).is_err(), "block size beyond 16 MiB");
+        assert!(with(2, &[10]).is_err(), "ten levels");
+        assert!(with(2, &[0]).is_err(), "no level");
+        assert!(with(2, &[9]).is_ok());
+        // The deepest tree there is: reading any block of it shifts by no more than 63.
+        let deep = with(2, &[9]).unwrap().unwrap();
+        struct None;
+        impl crate::Disks for None {
+            fn read(&mut self, _: u64, _: u64, _: &mut [u8]) -> Result<()> {
+                Err(Error::Io("no disk".into()))
+            }
+        }
+        assert!(deep.pointer(&mut None, 0, u64::MAX).unwrap().is_hole());
+        assert_eq!(deep.read(&mut None, 1 << 40, 16).unwrap(), vec![0u8; 16]);
     }
 }

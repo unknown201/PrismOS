@@ -184,6 +184,39 @@ pub fn entries(disks: &mut dyn Disks, dnode: &Dnode) -> Result<Vec<Entry>> {
 }
 
 /// Every entry of a ZAP object given its highest block number and a way to get a block.
+/// The most blocks a table is walked through: at 16 KiB a block, a table of 16 GiB, more
+/// than a folder of a hundred million names. An object that claims more blocks (the
+/// number is the disk's word) is refused, not walked.
+pub const MAX_BLOCKS: u64 = 1 << 20;
+
+#[cfg(test)]
+mod bound_tests {
+    use super::*;
+
+    /// A table object that claims every block there could be is refused before any is
+    /// read (it used to be walked block by block).
+    #[test]
+    fn a_table_of_too_many_blocks_is_not_walked() {
+        let mut header = alloc::vec![0u8; 16384];
+        header[..8].copy_from_slice(&BLOCK_HEADER.to_le_bytes());
+        let mut read = 0u64;
+        let got = entries_from(u64::MAX, &mut |id| {
+            read += 1;
+            assert!(id == 0, "block {id} was read");
+            Ok(header.clone())
+        });
+        assert!(matches!(got, Err(Error::Unsupported(_))) && read == 1);
+        assert!(crate::fatzap::number_keys(u64::MAX, &mut |_| Err(Error::Io("read".into()))).is_err());
+    }
+}
+
+pub(crate) fn bounded(max_block: u64) -> Result<u64> {
+    if max_block > MAX_BLOCKS {
+        return Err(Error::Unsupported("a table of more blocks than are walked".into()));
+    }
+    Ok(max_block)
+}
+
 pub fn entries_from(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<Vec<Entry>> {
     let first = block(0)?;
     let mut out = Vec::new();
@@ -199,7 +232,7 @@ pub fn entries_from(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>
         }
         BLOCK_HEADER => {
             // Every other block is a leaf or part of the pointer table; leaves say so.
-            for id in 1..=max_block {
+            for id in 1..=bounded(max_block)? {
                 let block = block(id)?;
                 if le64(&block, 0) == BLOCK_LEAF && u32::from_le_bytes(block[24..28].try_into().unwrap()) == LEAF_MAGIC {
                     leaf_entries(&block, &mut out)?;
