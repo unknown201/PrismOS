@@ -64,8 +64,10 @@ fn find_interface(config: &[u8]) -> Option<(u8, u8, (u8, u16, u8), (u8, u16, u8)
                 interface = d[2];
                 (inp, out) = (None, None);
             }
-            // Endpoint: a bulk one of the wanted interface.
-            5 if len >= 7 && wanted && d[3] & 3 == 2 => {
+            // Endpoint: a bulk one of the wanted interface. Endpoint 0 is the control
+            // endpoint (its context would be overwritten) and a packet size of 0 moves
+            // nothing: a device that says either is not used (review 3, L2).
+            5 if len >= 7 && wanted && d[3] & 3 == 2 && d[2] & 0x0F != 0 && u16::from_le_bytes([d[4], d[5]]) & 0x7FF != 0 => {
                 let e = (d[2], u16::from_le_bytes([d[4], d[5]]) & 0x7FF, 0);
                 if d[2] & 0x80 != 0 { inp = Some(e) } else { out = Some(e) }
             }
@@ -299,7 +301,9 @@ impl UsbDisk {
             return Err(alloc::format!("{block}-byte logical blocks"));
         }
         self.block = block;
-        self.sectors = last + 1;
+        // A device's own number: one that wraps is a disk not to use (review 3, M9: the
+        // add aborted blkd at every start while the device was plugged in).
+        self.sectors = last.checked_add(1).ok_or("a capacity past the end of the address space")?;
         Ok(())
     }
 
