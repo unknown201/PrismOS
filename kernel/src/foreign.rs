@@ -257,14 +257,39 @@ fn user_address(a: u64) -> bool {
 
 /// The supervisor replied to `t`'s message: load the result and let it run. `spread`: the
 /// one that finished it runs on, so the thread may go to an idle CPU.
+/// What `on_reply` uses of a reply, read once from the thread's IPC page.
+struct Reply {
+    label: u64,
+    len: u32,
+    data: [u64; R_RFLAGS + 1],
+}
+
+impl Reply {
+    fn read(page: &prism_abi::IpcBuffer) -> Reply {
+        // SAFETY: plain reads of words of a mapped page; volatile, so each is read exactly
+        // once here and never again from the page.
+        unsafe {
+            let mut data = [0u64; R_RFLAGS + 1];
+            for (i, w) in data.iter_mut().enumerate() {
+                *w = core::ptr::read_volatile(&page.data[i]);
+            }
+            Reply { label: core::ptr::read_volatile(&page.label), len: core::ptr::read_volatile(&page.len), data }
+        }
+    }
+}
+
 pub fn on_reply(t: &Arc<Thread>, spread: bool) {
     let ready = |t: &Arc<Thread>| if spread { sched::make_ready_spread(t) } else { sched::make_ready(t) };
     // Whatever was pending, the supervisor has just decided what the thread does next.
     t.interrupt_pending.store(false, Ordering::Relaxed);
-    let Some(buf) = t.ipc_buffer() else {
+    let Some(page) = t.ipc_buffer() else {
         sched::kill_thread(t);
         return;
     };
+    // The page is mapped writable into the thread's own process, so a sibling thread can
+    // change it while this runs (review 3, H1): read what is used once, check and apply that
+    // copy, never the page again.
+    let buf = Reply::read(page);
     match buf.label {
         REPLY_PARK => {
             // Stays BlockedReply with no one to reply; `ForeignResume` finishes it.
