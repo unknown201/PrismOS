@@ -132,6 +132,16 @@ const SHARED_FLAGS: &[&str] = &["-shared", "-z", "now", "-z", "max-page-size=0x1
 /// `-L` folder (or the sysroot) has only as a shared library? Then the program is linked
 /// dynamically; `PRISM_CC_DYNAMIC=1` and `-rdynamic` ask for it outright.
 fn wants_dynamic(sdk: &Sdk, text: &[String]) -> bool {
+    // What a response file names counts too (CMake and Ninja put a long link's inputs in
+    // `@file`; clang reads it later, this decision is made here).
+    let mut all: Vec<String> = Vec::new();
+    for a in text {
+        match a.strip_prefix('@').and_then(|f| std::fs::read_to_string(f).ok()) {
+            Some(listed) => all.extend(listed.split_whitespace().map(|w| w.trim_matches('"').to_string())),
+            None => all.push(a.clone()),
+        }
+    }
+    let text = &all[..];
     let shared_name = |a: &str| a.ends_with(".so") || a.contains(".so.");
     if env::var_os("PRISM_CC_DYNAMIC").is_some() || text.iter().any(|a| a == "-rdynamic" || (!a.starts_with('-') && shared_name(a))) {
         return true;

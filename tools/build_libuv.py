@@ -46,10 +46,10 @@ def tool(name):
     return found
 
 
-def run(args, cwd=ROOT, ok=(0,)):
+def run(args, cwd=ROOT, env=None):
     print('build_libuv:', ' '.join(str(a) for a in args)[:300], flush=True)
-    r = subprocess.run([str(a) for a in args], cwd=cwd, capture_output=True, text=True, errors='replace')
-    if r.returncode not in ok:
+    r = subprocess.run([str(a) for a in args], cwd=cwd, env=env, capture_output=True, text=True, errors='replace')
+    if r.returncode:
         sys.exit(f'build_libuv: failed ({r.returncode}):\n{r.stdout[-6000:]}\n{r.stderr[-6000:]}')
     return r.stdout
 
@@ -84,7 +84,10 @@ def build():
     src = BUILD / 'src'
     shutil.rmtree(BUILD, ignore_errors=True)
     shutil.copytree(PRISTINE, src)
-    run(['git', 'apply', '-p1', '--whitespace=nowarn', PORT / 'prismos.patch'], cwd=src)
+    # git must not find this repository above the copy: inside one it skips, without a
+    # word, every file the repository ignores, and out/ is ignored.
+    run(['git', 'apply', '-p1', '--whitespace=nowarn', PORT / 'prismos.patch'], cwd=src, env=dict(os.environ, GIT_CEILING_DIRECTORIES=str(BUILD)))
+    assert 'PrismOS' in (src / 'CMakeLists.txt').read_text(encoding='utf-8'), 'the patch was not applied'
     shutil.copy(PORT / 'prismos.c', src / 'src/unix/prismos.c')
     stage = BUILD / 'stage'
     run([cmake, '-G', 'Ninja', f'-DCMAKE_MAKE_PROGRAM={ninja}', f'-DCMAKE_TOOLCHAIN_FILE={SDK / "share/cmake/prismos.cmake"}', '-DCMAKE_BUILD_TYPE=Release',
