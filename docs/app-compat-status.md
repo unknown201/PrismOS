@@ -46,8 +46,8 @@ copied; each workload gets a fresh test configuration.
 | ose-server | CT 120 | ran, after fix 1 | `test_app_compat.py ose` (new) | `index.html` and the 5.3 MB client wasm byte for byte, client route fallback, 404 for a missing asset, WebSocket upgrade on `/ws` answers 101. No game session was played; the 5.5 GB asset folder was not copied |
 | bricktag | CT 131 | ran, after fix 1 | `test_app_compat.py bricktag` (new) | server on 127.0.0.1:9090 behind PrismOS's nginx: client files, 10 MB wasm byte for byte, `/healthz`, `/api/status`, WebSocket upgrade on `/ws` through nginx answers 101. No game was played |
 | cloudreve 4.10.1 (static Go) | CT 130 | ran, after fix 5 | `test_app_compat.py cloudreve` (new) | Unchanged binary starts, makes its SQLite database in the store, answers `/` and `/api/v4/site/ping`, and a restart finds its settings and database. Before fix 5, about one first start in five died (below); after it 96 of 96 were clean. No login, upload or download was tried |
-| Node.js 26.13.1 | probe | partly, after fixes 2 and 3 | `test_app_compat.py node node-serve` (new) | runs scripts; HTTP server answers from the build PC; 9 of 12 feature steps pass (list below) |
-| bun 1.4.5 (baseline build) | probe | partly, after fix 3 | `test_app_compat.py bun bun-serve` (new) | runs scripts; `Bun.serve` answers from the build PC; one-connection stalls (below) |
+| Node.js 26.13.1 | probe | partly, after fixes 2 and 3 | `test_app_compat.py node node-serve` (new) | runs scripts; HTTP server answers from the build PC; 20 of 20 feature steps pass since 2026-12-04 (9 of 12 before; list below) |
+| bun 1.4.5 (baseline build) | probe | partly, after fix 3 | `test_app_compat.py bun bun-serve` (new) | runs scripts; `Bun.serve` answers from the build PC; the one-connection stall is fixed (2026-12-04, below) |
 
 Regression on the final build (after fixes 5 and 6): `python tools/test_linux_loader.py
 --python` passed (exit 0, 92 cases, `signal-async` among them); the network stress cases
@@ -135,16 +135,49 @@ Gaps, in the order met:
 | # | Gap | Effect | Size |
 |---|---|---|---|
 | 1 | Console `F_GETFL` said read-only | no output at all | fixed |
-| 2 | `capget` (125) is ENOSYS | none seen; Node carries on | small |
+| 2 | `capget` (125) is ENOSYS | none seen; Node carries on | fixed 2026-12-04 |
 | 3 | `io_uring_setup` (425) is ENOSYS | none: libuv falls back to epoll and its thread pool | large, not needed |
 | 4 | `/proc/self/maps` missing | none for Node | fixed |
-| 5 | `/proc/self/cgroup`, `/proc/version_signature` missing | none seen (memory limit detection finds no cgroup) | small |
+| 5 | `/proc/self/cgroup`, `/proc/version_signature` missing | none seen (memory limit detection finds no cgroup) | cgroup fixed 2026-12-04; `version_signature` still absent |
 | 6 | A program started at the console cannot listen (no network of its own) | by design; a server must be a workload with `network =` (node-serve) | none |
-| 7 | `getifaddrs` needs `AF_NETLINK`, refused | `os.networkInterfaces()` throws error 97. Many servers call it to print their URLs | medium (a route-netlink dump of links and addresses) |
-| 8 | `child_process.spawn(process.execPath)` is ENOENT | linuxd runs the program as `/bin/<name>` but no such file exists in its root unless the rootfs also holds a copy | small (linuxd should show the binary at that path) |
-| 9 | `inotify_init1` (294) is ENOSYS | `fs.watch` fails. Dev servers, code-server and config reloaders use it | medium |
+| 7 | `getifaddrs` needs `AF_NETLINK`, refused | `os.networkInterfaces()` throws error 97. Many servers call it to print their URLs | fixed 2026-12-04 |
+| 8 | `child_process.spawn(process.execPath)` is ENOENT | linuxd runs the program as `/bin/<name>` but no such file exists in its root unless the rootfs also holds a copy | fixed 2026-12-04 |
+| 9 | `inotify_init1` (294) is ENOSYS | `fs.watch` fails. Dev servers, code-server and config reloaders use it | fixed 2026-12-04, within one program |
 | 10 | `madvise` advice 10 (`MADV_DONTFORK`) is EINVAL | none seen | small |
 | 11 | `getrusage` max RSS is 0 | cosmetic | small |
+
+### Gaps closed on 2026-12-04 (branch `linux-node-gaps`)
+
+Run: `python tools/test_app_compat.py node node-serve bun-serve --load` (ports 7500, WHPX,
+`-cpu max`). The feature script (`tools/fixtures/app-compat/node/features.js`) passes 20 of
+20 steps; node-serve reports `lo 127.0.0.1/8` and `eth0` with the address its request came
+to and its MAC.
+
+- **Route netlink** (`user/linuxd/src/netlink.rs`): `AF_NETLINK`, `NETLINK_ROUTE` only,
+  the two dumps `getifaddrs` makes (links and IPv4 addresses). `lo` always; `eth<i>` with
+  its MAC for each network of the program's own; a program on the node's address gets one
+  interface with that address and no MAC (the card is not its own); a program without a
+  network gets `lo` only. Any other request answers `EOPNOTSUPP`, as does a bind to a
+  group (no change notifications).
+- **inotify** (`user/linuxd/src/inotify.rs`): per program (shared by its processes, kept
+  across fork). It sees what the program's own processes do through linuxd: create,
+  delete, modify, attribute change, close after write, both halves of a rename, and the
+  watched object's own removal or move, on the private tree, on store and share mounts
+  and on memory mounts. It does not see changes another program or another node makes to
+  a shared folder (there is no change feed from the store), and `/dev/shm` is refused
+  (`EOPNOTSUPP`). A program with an inotify or netlink descriptor is not moved to
+  another node.
+- **`capget`**: versions 1 to 3; the set is what linuxd in fact lets a program do (chown,
+  DAC override, fowner, kill, setgid, setuid, bind to low ports). `capset` is `EPERM`.
+- **`/proc/self/cgroup`** and `/proc/<pid>/cgroup`: `0::/`.
+- **The program's binary** is a file at the path linuxd runs it as (`process.execPath`
+  can be stat'ed, opened and executed).
+- **Socket pairs answered `O_RDONLY` to `F_GETFL`** (found on the way): libuv then
+  refused to write to a child's piped stdout, so a spawned Node's output was empty. Socket
+  pairs, passed descriptors and sockets now answer `O_RDWR`.
+
+Seen once and not explained: one `ConnectionResetError` in a node-serve load run (1 of 3
+runs then; the two load runs after the stall fix passed). Not known whether it predates the branch.
 
 Not tried: HTTPS and outbound connections, IPv6 (`listen()` with no host asks for `::`),
 native addons, `npm`, and any real application (BarBuddy, n8n, code-server, openclaw,
@@ -161,9 +194,27 @@ What works: start-up, running a script, `Bun.serve` answering clients.
 | 1 | `/proc/self/maps` missing | abort at start (JavaScriptCore asserts on the main thread's stack bounds) | fixed |
 | 2 | No AVX: the kernel saves x87 and SSE state only | only bun's baseline build can run; the default build needs AVX2 | medium to large (XSAVE state in the kernel) |
 | 3 | `epoll_pwait2` (441) is ENOSYS | none: falls back to `epoll_pwait` | small |
-| 4 | `/proc/self/cgroup` missing | none seen | small |
-| 5 | One keep-alive connection stalls | median 0.5 ms but p99 93 to 250 ms; 135 to 233 requests/s on one connection where Node does about 1,980. With 16 connections it is fine | unknown; needs a trace of bun's epoll use |
+| 4 | `/proc/self/cgroup` missing | none seen | fixed 2026-12-04 |
+| 5 | One keep-alive connection stalls | median 0.5 ms but p99 93 to 250 ms; 135 to 233 requests/s on one connection where Node does about 1,980. With 16 connections it is fine | fixed 2026-12-04 (below) |
 | 6 | `process_vm_readv` (310), `/proc/<pid>/mem` | only bun's crash reporter asked | not needed |
+
+The stall (gap 5) was linuxd's, not bun's use of epoll. A call that found no socket ready
+put its task on linuxd's list of network waiters only when it parked. A signal from netd
+taken between the look and the registration named nobody, and the wait slept until the
+next full pass (100 ms and more). bun's loop reaches `epoll_pwait` about when the next
+request arrives, so it hit the gap in most rounds; Node hit it rarely. Now a wait that
+registers after a network signal has passed is looked at again at once
+(`wake::net_wait_new`). Measured, 4 s runs from the build PC, same boot:
+
+| | Before | After |
+|---|---|---|
+| bun, 1 connection | 198 to 378 requests/s, p99 14 to 99 ms | 2,178 requests/s, median 0.43 ms, p99 0.71 ms |
+| bun, 16 connections | 6,816 to 6,872 requests/s | 9,146 requests/s, p99 4.69 ms |
+| Node, 1 connection | 2,094 to 2,117 requests/s | 2,089 requests/s, p99 0.74 ms |
+| Node, 16 connections | 7,240 to 7,518 requests/s | 6,857 requests/s (one run) |
+
+linuxd counted 241 such late registrations for bun and 14 for Node in the 30 s around a
+run.
 
 Not tried: `bun install`, `bun:sqlite`, `fetch` to the outside, TLS, spawning, file watching,
 and the real services (cardorama, jchat, alias-web).
@@ -341,10 +392,10 @@ Milestones for (b), kept because native Node uses netd too:
 1. Done: the corruption that killed Go programs (lost flags across a signal).
 2. Done in part: the send path under WHPX (a send 132 to 73 us). Still to do: the same
    profile on KVM, and the stack's lock.
-3. Find bun's one-connection stall (trace its `epoll_pwait` and `recvfrom`).
-4. Small linuxd gaps: the program's own binary at `/proc/self/exe`'s path, `/proc/self/cgroup`,
-   `epoll_pwait2`, `capget`.
-5. `getifaddrs` over route netlink, then inotify.
+3. Done 2026-12-04: bun's one-connection stall (a lost wake-up in linuxd).
+4. Done 2026-12-04 except `epoll_pwait2`: the program's own binary at its path,
+   `/proc/self/cgroup`, `capget`.
+5. Done 2026-12-04: `getifaddrs` over route netlink, inotify (within one program).
 6. First real applications, smallest first: cardorama (bun + SQLite, CT 116), BarBuddy
    (Node, CT 107), then n8n and code-server.
 7. AVX state in the kernel, when a workload needs the non-baseline bun or AVX2 code.
