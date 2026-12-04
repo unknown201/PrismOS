@@ -137,6 +137,11 @@ pub enum Action {
 pub struct OpenFile {
     pos: core::sync::atomic::AtomicU64,
     flags: core::sync::atomic::AtomicU32,
+    /// A folder of the store or of a share, as it was listed when reading it began: the
+    /// position is a place in this listing. (Listed anew at every getdents, a folder
+    /// whose entries were being removed lost entries: `rm -r` of a folder longer than one
+    /// buffer removed some files, skipped as many, and then could not remove the folder.)
+    listing: spin::Mutex<Option<Arc<Vec<(alloc::string::String, u8, u64)>>>>,
 }
 
 /// A descriptor: the open file description it names, and its own close-on-exec flag.
@@ -153,13 +158,22 @@ impl Fd {
     /// the descriptor).
     pub fn new(kind: FdKind, flags: u32, pos: u64) -> Fd {
         use core::sync::atomic::{AtomicU32, AtomicU64};
-        Fd { kind, cloexec: flags & crate::linux::O_CLOEXEC != 0, desc: Arc::new(OpenFile { pos: AtomicU64::new(pos), flags: AtomicU32::new(flags & !crate::linux::O_CLOEXEC) }) }
+        Fd { kind, cloexec: flags & crate::linux::O_CLOEXEC != 0, desc: Arc::new(OpenFile { pos: AtomicU64::new(pos), flags: AtomicU32::new(flags & !crate::linux::O_CLOEXEC), listing: spin::Mutex::new(None) }) }
     }
 
     /// Another descriptor of the same open file description (dup, F_DUPFD): close-on-exec
     /// its own.
     pub fn dup(&self, cloexec: bool) -> Fd {
         Fd { kind: self.kind.clone(), cloexec, desc: self.desc.clone() }
+    }
+
+    /// The folder's listing as taken when reading it began (see `OpenFile`).
+    pub fn listing(&self) -> Option<Arc<Vec<(alloc::string::String, u8, u64)>>> {
+        self.desc.listing.lock().clone()
+    }
+
+    pub fn set_listing(&self, listing: Arc<Vec<(alloc::string::String, u8, u64)>>) {
+        *self.desc.listing.lock() = Some(listing);
     }
 
     pub fn pos(&self) -> u64 {

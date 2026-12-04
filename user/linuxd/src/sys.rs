@@ -2137,6 +2137,17 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
     // list recording folders; each call held the process 220 ms on average with casd
     // busy, soak 90). The position moves only if the descriptor still names that folder
     // and nothing moved it meanwhile.
+    // A folder of the store or a share is listed once, when reading it begins (position
+    // 0: a new open, or rewinddir), and read on from that listing: entries removed or
+    // made meanwhile do not move the ones still to come.
+    if let FdKind::RemoteDir(_) = &f.kind
+        && f.pos() != 0
+        && let Some(listing) = f.listing()
+    {
+        let (written, pos) = write_dirents(t, buf, len, &listing, f.pos() as usize)?;
+        t.fd_mut(fd)?.set_pos(pos as u64);
+        return Ok(written as i64);
+    }
     if let FdKind::RemoteDir(p) = &f.kind
         && crate::storeop::may_defer()
     {
@@ -2151,6 +2162,7 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
                 && matches!(&f.kind, FdKind::RemoteDir(q) if *q == path)
                 && f.pos() == before
             {
+                f.set_listing(alloc::sync::Arc::new(v));
                 f.set_pos(pos as u64);
             }
             Ok(written as i64)
@@ -2200,7 +2212,11 @@ fn getdents64(t: &mut Task, fd: u64, buf: u64, len: u64) -> R {
         _ => return Err(ENOTDIR),
     };
     let (written, pos) = write_dirents(t, buf, len, &entries, pos)?;
-    t.fd_mut(fd)?.set_pos(pos as u64);
+    let f = t.fd_mut(fd)?;
+    if matches!(f.kind, FdKind::RemoteDir(_)) {
+        f.set_listing(alloc::sync::Arc::new(entries));
+    }
+    f.set_pos(pos as u64);
     Ok(written as i64)
 }
 

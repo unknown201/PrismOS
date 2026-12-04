@@ -1145,7 +1145,7 @@ impl Writer {
     pub(crate) fn reopen_filesystems(&mut self, disks: &mut dyn DisksMut) -> Result<()> {
         for fs in self.filesystems.iter_mut() {
             fs.info = self.pool.filesystem(&mut *disks, &fs.path)?;
-            fs.set = Set::open(&fs.info.os);
+            fs.set = fs.set.reopened(&fs.info.os);
             fs.usage = Usage::default();
             fs.before.clear();
             fs.gone.clear();
