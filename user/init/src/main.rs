@@ -118,13 +118,49 @@ fn quiesce_shares() {
     if !ZFS_WRITTEN.load(core::sync::atomic::Ordering::Relaxed) {
         return;
     }
+    if *SHARE.lock() == 0 {
+        return;
+    }
+    // The call goes from a thread of its own and is waited for at most QUIESCE_MS: a share
+    // service that never answers must not keep the machine from restarting or turning off,
+    // nor init from serving (review 3, M6).
+    let Ok(ntf) = ipc::notification_create() else { return };
+    if thread::spawn(quiesce_thread, ntf as u64).is_err() {
+        return;
+    }
+    let _ = ipc::timer_set(ntf, QUIESCE_MS, QUIESCE_LATE);
+    match ipc::wait(ntf) {
+        Ok(bits) if bits & QUIESCE_DONE != 0 => {
+            let n = QUIESCED.load(core::sync::atomic::Ordering::Relaxed);
+            if n != 0 {
+                dprintln!("init: {n} ZFS pool(s) handed back");
+            }
+        }
+        _ => dprintln!("init: the share service did not hand its ZFS pools back in {} s: going on", QUIESCE_MS / 1000),
+    }
+}
+
+/// How long a restart or power-off waits for the share service to hand ZFS pools back.
+const QUIESCE_MS: u64 = 30_000;
+const QUIESCE_DONE: u64 = 1;
+const QUIESCE_LATE: u64 = 2;
+/// Pools the share service said it handed back.
+static QUIESCED: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+extern "C" fn quiesce_thread(ntf: u64) -> ! {
     let share_ep = *SHARE.lock();
-    if share_ep != 0
-        && let Ok(r) = ipc::Message::new(prism_abi::share::QUIESCE).call(share_ep)
+    if let Ok(r) = ipc::Message::new(prism_abi::share::QUIESCE).call(share_ep)
         && r.label() == 0
-        && r.word(0) != 0
     {
-        dprintln!("init: {} ZFS pool(s) handed back", r.word(0));
+        QUIESCED.store(r.word(0), core::sync::atomic::Ordering::Relaxed);
+    }
+    let _ = ipc::signal(ntf as CapSlot, QUIESCE_DONE);
+    // Done: it waits on a notification of its own, which nothing signals.
+    let idle = ipc::notification_create().unwrap_or(0);
+    loop {
+        if idle == 0 || ipc::wait(idle).is_err() {
+            prism_rt::sys::yield_now();
+        }
     }
 }
 
@@ -935,7 +971,9 @@ fn serve(ep: CapSlot) -> ! {
                 dprintln!("init: rebooting");
                 quiesce_shares();
                 last_words();
-                let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
+                // 0: a restart (1 would turn it off, 2 only read the power button; the word
+                // was left unset, so whatever was in the register chose: review 3, L1).
+                let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 0);
                 ipc::Message::new(1).bytes(b"reboot failed")
             }
             svc::HOST => {
