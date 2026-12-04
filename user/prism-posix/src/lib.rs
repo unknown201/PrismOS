@@ -282,8 +282,14 @@ fn clock(id: i64) -> Result<(i64, i64), i64> {
             let us = sys::uptime_us();
             Ok(((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000))
         }
-        // The process's CPU time is not something a program can ask the kernel for yet.
-        CLOCK_PROCESS_CPUTIME_ID => Err(EINVAL),
+        // The process's CPU time as the kernel accounts it (what `ps` shows): all its
+        // threads, the ended ones too. A thread's own share is added when it leaves its
+        // CPU, so a reading inside one uninterrupted run can lag by up to a time slice.
+        // One thread's CPU time (clock 3) is not something the kernel tells: EINVAL.
+        CLOCK_PROCESS_CPUTIME_ID => {
+            let (us, _) = prism_rt::thread::process_stats(0).map_err(|_| EINVAL)?;
+            Ok(((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000))
+        }
         _ => Err(EINVAL),
     }
 }
