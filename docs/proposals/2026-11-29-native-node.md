@@ -1201,6 +1201,115 @@ A running thread's share is added when it leaves its CPU, so a reading can lag b
 time slice. A single thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) is still EINVAL:
 the kernel has no call for it, and V8's profiler and `uv_thread_getcpuusage` will ask.
 
+## The Node build plan (written 2026-12-04, from reading the source; nothing of it built yet)
+
+Node 26.13.1 (V8 14.6.202, libuv 1.52.1) unpacked in `out/src/node-v26.13.1` (727 MiB).
+What was read: `configure.py`, the list of `deps`, `tools/gyp`, `tools/v8_gypfiles`,
+`deps/v8/src/base/platform`, `deps/v8/src/snapshot/embedded`. What follows is a plan
+with its unknowns named, not a result.
+
+### What the build is
+
+Node's own build is `configure.py` writing `config.gypi`, GYP turning `node.gyp` and
+the `deps/*.gyp` files into ninja or make files, and those building about 25 bundled
+libraries, V8, and Node's C++ with its JavaScript compiled in. The build runs programs it
+has just built, on the build PC:
+
+| Tool built and run during the build | What it makes | Depends on the target? |
+|---|---|---|
+| `torque` | V8's builtins as C++ (`torque-generated/`) | by flags only (64-bit, no pointer compression): any 64-bit host gives the same text |
+| `bytecode_builtins_list_generator`, `gen-regexp-special-case` (needs ICU) | two generated headers | no |
+| `mksnapshot` | V8's start-up heap and the embedded builtins as assembly (`embedded.S`, `snapshot.cc`) | yes: it is the target's V8 that runs, generating code for the target |
+| `node_js2c` | `lib/*.js` as a C++ array | no |
+| `node_mksnapshot` | Node's own start-up snapshot (Node itself, run once) | yes; optional (`--without-node-snapshot`) |
+| ICU's `genccode`, `icupkg`, `genrb` | ICU data | optional (`--with-intl=none`, later small-icu) |
+
+### The two hard parts
+
+1. **GYP knows one flavour a generation** (`tools/gyp/pylib/gyp/common.py`, `GetFlavor`):
+   on Windows it writes MSVC-style rules for host and target alike, and it has no notion
+   of a target that is neither Windows, Linux, macOS nor a BSD. Forcing `flavor=linux`
+   gives GCC-style rules for both, and then the host tools would have to be built by a
+   GCC-style compiler into Windows programs.
+2. **`mksnapshot` is the target's V8.** Run on the build PC it would be a V8 with a
+   Windows host and a foreign target OS, a combination V8's own builds do not exercise
+   (Windows has 32-bit `long`; V8 builds cross only from Linux hosts).
+
+### The plan
+
+Keep GYP for what it is good at, the source lists and defines of the target, and take
+the host side out of it:
+
+1. **Target OS in GYP:** `--dest-os=linux`-like settings are wrong for us in places
+   (epoll, `/proc`, glibc). Add `prismos` to `configure.py`'s `valid_os` and give the
+   gyp files a `OS=="prismos"` branch where they have `OS=="linux"` ones: in
+   `deps/uv/uv.gyp` (our platform file), `tools/v8_gypfiles/v8.gyp` (the platform layer
+   below), `node.gyp`/`node.gypi` (no `-ldl -lrt`, static), `deps/cares`, `deps/openssl`
+   (its Linux x86_64 configuration without assembly first: `--openssl-no-asm`). All of it a patch
+   under `ports/node`, applied to a fresh copy as `ports/libuv` is.
+2. **Generate ninja with `flavor=linux`** and the SDK's compilers as `CC_target`,
+   `CXX_target`, `AR_target`, `LINK_target`. Only target-toolset objects are built from it.
+3. **Host tools built apart, as Windows programs**, by small CMake lists of our own
+   (source lists read out of the gyp files by a script): `torque`,
+   `bytecode_builtins_list_generator`, `node_js2c`, with Visual Studio's clang-cl or MSVC.
+   They are plain C++17/20 text tools. Their outputs are put where the ninja files expect them. `gen-regexp-special-case`
+   needs ICU and is not needed without it (`v8_enable_i18n_support=0`).
+4. **`mksnapshot` built for PrismOS and run in QEMU**, not on the build PC: it is linked
+   like any other target program, started in the test VM, and writes `embedded.S` and
+   `snapshot.cc` into the store, from where the build fetches them (webd serves a
+   person's store folder to the build PC; to be tried). This also makes the first V8 milestone
+   a real one: `mksnapshot` running to its end is V8 compiling and running its builtins
+   on PrismOS. Fallback if fetching is awkward: a build with
+   `v8_use_external_startup_data` and the files left in the store, where Node reads them.
+5. **First configuration, as small as it goes:** `--without-intl --without-node-snapshot
+   --without-node-code-cache --without-inspector --without-npm --without-amaro
+   --without-lief --without-ffi --without-sqlite --openssl-no-asm --v8-disable-temporal-support --fully-static`
+   (Temporal pulls in Rust crates; LIEF, FFI and SQLite are whole libraries nothing in
+   the first milestones needs). Each is switched back on as its own step, ICU first.
+
+### V8's platform layer
+
+`deps/v8/src/base/platform/platform-posix.cc` carries most of it (mmap, mprotect,
+madvise, threads, time); each system adds a short file (`platform-linux.cc`,
+`platform-freebsd.cc`, ...). A `platform-prismos.cc` beside them needs:
+
+| V8 asks for | PrismOS today |
+|---|---|
+| Reserve address space without committing (`PROT_NONE`, `MAP_NORESERVE`), commit and decommit ranges inside it (`mprotect`, `madvise(DONTNEED)`) | anonymous `mmap`, `mprotect`, `madvise` exist; reserving tens of GiB without backing has not been tried natively (V8's code range is 128 MiB to 2 GiB, the heap cage 4 GiB with pointer compression, which Node leaves off) |
+| Code pages: written, then executable (never both at once is fine: V8 flips with `mprotect`, or keeps two mappings) | K4 (W^X) and `posix-jit` cover both ways |
+| Hints for where to map (`OS::GetRandomMmapAddr`) | to be checked against our address layout |
+| Thread stacks, TLS, mutexes, condition variables, semaphores | there (`c-libc-check threads`, libc-test) |
+| A signal to a running thread for the CPU profiler and for stack scanning at safepoints (`SIGPROF`, `pthread_kill`) | K7; the profiler is not needed at first |
+| A fault handler for WebAssembly bounds checks (`SIGSEGV` trap handler) | K3 gives faults to a handler; first build with the trap handler off (`v8_enable_webassembly` kept, explicit bounds checks) |
+| `/proc/self/maps` for the profiler's library list | none; returns an empty list as other small ports do |
+| A thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) | EINVAL today; a small kernel addition when the profiler or `process.threadCpuUsage` needs it |
+| Time zone data (`localtime_r`, `tzname`) | UTC only, as the C library has it |
+
+### Stages, each ending in something run in QEMU
+
+1. libuv: done as far as its first stage (below); epoll backend and the gaps its suite shows.
+2. V8's `libbase` and `libplatform` with `platform-prismos.cc`, and V8's own `cctest`-free
+   smoke program for them (allocate, protect, threads): a few hundred lines of our own.
+3. Host tools on Windows; V8's generated sources; all of V8 compiled for PrismOS.
+4. `mksnapshot` in QEMU; then `d8 -e "print(1+1)"`, then a script with a loop hot
+   enough for the optimising compilers, and `--jitless` as the comparison.
+5. Node without the optional parts: `node -e "console.log(1+1)"`, then `fs`, timers, a
+   TCP echo, the HTTP hello server measured against the linuxd one.
+6. Feature steps in the order of `tools/fixtures/app-compat/node/features.js`, then
+   ICU, the snapshot, the inspector.
+
+### Unknowns that could change the plan
+
+- Whether torque's and js2c's outputs are really host-independent in this version (read,
+  not tried).
+- How long `mksnapshot` takes in QEMU and how its 2 files come back.
+- Memory: V8 reserves large ranges; whether our kernel charges a budget for reserved,
+  untouched pages decides if the cage sizes need turning down.
+- Size and time: V8 is about 2,500 translation units; a full build on this PC is
+  estimated at 30 to 60 minutes with ninja, not measured.
+- No further download is foreseen for the first configuration. ICU's data and tools are
+  in the Node archive (`deps/icu-small`).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
