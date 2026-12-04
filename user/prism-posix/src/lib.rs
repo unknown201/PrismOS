@@ -153,6 +153,10 @@ pub mod nr {
     pub const FDATASYNC: i64 = 75;
     pub const FTRUNCATE: i64 = 77;
     pub const GETCWD: i64 = 79;
+    pub const UNAME: i64 = 63;
+    pub const GETRUSAGE: i64 = 98;
+    pub const SYSINFO: i64 = 99;
+    pub const SCHED_GETAFFINITY: i64 = 204;
     pub const CHDIR: i64 = 80;
     pub const RENAME: i64 = 82;
     pub const MKDIR: i64 = 83;
@@ -292,6 +296,67 @@ fn clock(id: i64) -> Result<(i64, i64), i64> {
         }
         _ => Err(EINVAL),
     }
+}
+
+/// `uname`: six fields of 65 bytes. There is no host name a program can ask for; the
+/// node name field says "prismos".
+fn uname(at: i64) -> R {
+    // SAFETY: the C library's `struct utsname`.
+    let out = unsafe { bytes_mut(at, 6 * 65)? };
+    out.fill(0);
+    for (i, text) in ["PrismOS", "prismos", env!("CARGO_PKG_VERSION"), "PrismOS", "x86_64", ""].iter().enumerate() {
+        out[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
+    }
+    Ok(0)
+}
+
+/// `sysinfo`: uptime and the node's physical memory, total and free, as the kernel counts
+/// its frames. Load averages, swap and the process count stay 0: nothing keeps them.
+fn sysinfo(at: i64) -> R {
+    // SAFETY: the C library's `struct sysinfo` (its named fields end at byte 108).
+    let out = unsafe { bytes_mut(at, 112)? };
+    out.fill(0);
+    let (free, total, _) = sys::mem_stats();
+    out[..8].copy_from_slice(&(sys::uptime_us() / 1_000_000).to_le_bytes());
+    out[32..40].copy_from_slice(&total.to_le_bytes());
+    out[40..48].copy_from_slice(&free.to_le_bytes());
+    out[104..108].copy_from_slice(&4096u32.to_le_bytes());
+    Ok(0)
+}
+
+/// `getrusage` for the process itself: its CPU time (all of it as user time; the kernel
+/// does not split it). The other fields are 0: nothing counts them. A thread's or the
+/// children's usage is not something the kernel tells: EINVAL.
+fn getrusage(who: i64, at: i64) -> R {
+    if who != 0 {
+        return Err(EINVAL);
+    }
+    let (sec, nsec) = clock(CLOCK_PROCESS_CPUTIME_ID)?;
+    // SAFETY: the C library's `struct rusage` (two timevals and fourteen words).
+    let out = unsafe { bytes_mut(at, 144)? };
+    out.fill(0);
+    out[..8].copy_from_slice(&sec.to_le_bytes());
+    out[8..16].copy_from_slice(&(nsec / 1000).to_le_bytes());
+    Ok(0)
+}
+
+/// `sched_getaffinity` of the caller: one bit for each of the node's CPUs (a thread may
+/// run on any). Returns the bytes written, as the Linux call the C library expects does.
+fn cpu_set(pid: i64, size: i64, at: i64) -> R {
+    if pid != 0 && pid as u64 != proc::pid() && pid != thread::tid() as i64 {
+        return Err(EINVAL);
+    }
+    let len = (size.max(0) as usize).min(32) & !7;
+    if len == 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: the C library's CPU set of `size` bytes.
+    let out = unsafe { bytes_mut(at, len as i64)? };
+    out.fill(0);
+    for cpu in 0..(sys::cpu_count() as usize).min(len * 8) {
+        out[cpu / 8] |= 1 << (cpu % 8);
+    }
+    Ok(len as i64)
 }
 
 fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
@@ -462,6 +527,10 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
             }
             Ok(s)
         }),
+        nr::UNAME => uname(a),
+        nr::SYSINFO => sysinfo(a),
+        nr::GETRUSAGE => getrusage(a, b),
+        nr::SCHED_GETAFFINITY => cpu_set(a, b, c),
         nr::GETPID => Ok(proc::pid() as i64),
         nr::GETPPID => Ok(proc::ppid() as i64),
         // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
