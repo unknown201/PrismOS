@@ -945,8 +945,9 @@ def main():
                     steps, at = [], 0
                     for window in os.environ['PRISM_TEST_PROF'].split(','):
                         warm, length = (int(x) for x in window.split(':'))
-                        steps += [(b'', warm - at), (b'top prof start', length), (b'top prof stop', 6)]
-                        at = warm + length + 6
+                        # (`top` after each: its `frames:` line counts the frames holding page tables.)
+                        steps += [(b'', warm - at), (b'top prof start', length), (b'top prof stop', 6), (b'top', 3)]
+                        at = warm + length + 9
                     for line, wait in steps:
                         if line:
                             serial.sendall(line + bytes([13]))
@@ -986,7 +987,8 @@ def main():
                     if name == 'declared-none' and not declared_off:
                         assert b'outbound refused: its manifest declares no network (add "net" to its services)' in data, data.decode(errors='replace')[-3000:]
                         assert b'no network declared (no `net`, no [[network]]): it gets no outbound network' in data, data.decode(errors='replace')[-3000:]
-                if '/stress.py' in command:
+                # (camlike and drift are measurements, not in STRESS_CASES: no latency limits.)
+                if '/stress.py' in command and any(c == command.split()[-2] for c, _, _ in STRESS_CASES):
                     case = command.split()[-2]
                     try:
                         check_latency(case, data, next(limits for c, _, limits in STRESS_CASES if c == case))

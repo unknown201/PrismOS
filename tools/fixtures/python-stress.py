@@ -260,7 +260,7 @@ def reap(pids):
 
 
 # `drift` sets it: the steady load's working processes map and unmap as they go.
-MAPPING = [False]
+MAPPING = [0]
 
 
 def camlike(seconds):
@@ -287,21 +287,26 @@ def camlike(seconds):
         if work == 0:
             os.close(w)
             threading.Thread(target=ticker, daemon=True).start()
-            crc, h, n = 0, hashlib.sha256(), 0
+            crc, h, n, refused = 0, hashlib.sha256(), 0, 0
             while True:
                 d = os.read(r, 65536)
                 if not d:
                     os._exit(0)
                 crc = zlib.crc32(d, crc)
                 h.update(d)
-                # A buffer mapped and unmapped for every piece, 1 to 8 MiB, its first page
+                # A buffer mapped and unmapped for every piece, 1 to 8 times MAPPING[0] MiB, its first page
                 # touched: what a long-lived process does all day, and what moves the
                 # place linuxd gives the next mapping (docs/uptime-drift.md).
                 if MAPPING[0]:
                     n += 1
-                    m = mmap.mmap(-1, (1 + n % 8) << 20)
-                    m[0] = 1
-                    m.close()
+                    try:
+                        m = mmap.mmap(-1, (1 + n % 8) * MAPPING[0] << 20)
+                        m[0] = 1
+                        m.close()
+                    except OSError as e:
+                        if not refused:
+                            print('python-probe: camera %d: a mapping was refused %d s in (%s)' % (cam, time.monotonic() - end + seconds, e), flush=True)
+                        refused += 1
         os.close(r)
         take = os.fork()
         if take == 0:
@@ -353,7 +358,10 @@ def drift(seconds):
     import threading
     steady = os.fork()
     if steady == 0:
-        MAPPING[0] = True
+        # (16 MiB steps, 72 MiB a piece on average and some 125 pieces a second: about 9 GiB
+        # of addresses a second in each working process, so the whole range linuxd places
+        # mappings in, about 1 TiB, is walked twice within a 240 s run.)
+        MAPPING[0] = 16
         ok, _ = camlike(seconds)
         os._exit(0 if ok else 1)
     begin, stop = time.monotonic() + 40, time.monotonic() + seconds - 45
