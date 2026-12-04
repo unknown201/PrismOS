@@ -1176,13 +1176,20 @@ across spawn, K8): 21 native checks pass on 2 and on 4 CPUs, Ctrl-C at the conso
 `c-sock-check`, posix-serve and redis pass, libc-test 110 of 119; the Linux-side set
 (`sh tools/regress_linux.sh` and the stress cases after exitbusy) gave what it gave
 before these changes (item 0 below). In the run before that one:
-**Open: `c-signal-check stress 8 2000` hung once on 4 CPUs** (every CPU busy
-in the program, ended by the 120 s limit); 36 further runs on 4 CPUs passed in 20 to 30
-ms each. Not found, and not known whether it is older than this session's changes (the
-cancellation check in `__prism_call` is the one that touches that path).
-After a change to the Rust half the SDK's copy must be made again before programs built
-with the SDK are (`cargo xtask sdk`, then `build_sdk_check.py` and `build_libc_test.py`):
-libc-test once ran against the copy of an hour before.
+**The `c-signal-check stress` hang on 4 CPUs: found and fixed (2026-12-04).** Run many
+times in one process (`run c-signal-check stress 8 2000 3000`) it stuck within 3 to 14
+rounds. Cause: handlers run with the thread outside the library, at a call's edge or
+from an interrupt (K7), and `action_for` took the signal layer's action lock there. A
+thread interrupted for another signal while it held that lock ran its handlers on top of
+itself, came back to `action_for` and spun on the lock it held; every other thread then
+spun behind it at its next signal (all CPUs busy, signals taken but never handled). Fix:
+the lock is held as inside a call (`enter`), so an interrupt that arrives meanwhile is
+put off. It dates from K7 (ff9af27), not from the later work. After the fix 4,000 stress
+runs passed on each of 2, 4 and 8 CPUs (3,000 with 8 threads, 1,000 with 16). What was
+ruled out on the way, each by a counter in the test or the library: a handler running
+on another thread or without its thread-local storage, a sender's registers changing
+under it, a pending bit set and lost. `syscall(0x1002)` prints every thread's signal
+state to the kernel log; the stress prints it when it is stuck for three seconds.
 
 Result of that run at the process commit: all 12 native checks pass on 2 and on 4 CPUs
 (100 children in 271 ms and 203 ms), posix-serve starts and answers, redis passes (basics,

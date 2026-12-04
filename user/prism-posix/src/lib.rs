@@ -120,6 +120,8 @@ pub mod nr {
     /// Not musl's, for tests: try to map the frame of the installed library open on a
     /// descriptor writable. 0: no writable page came of it (as it must be); 1: one did.
     pub const PRISM_LIB_PROBE: i64 = 0x1001;
+    /// Not musl's, for diagnosis: the signal state of every thread, to the kernel log.
+    pub const PRISM_SIGNAL_DUMP: i64 = 0x1002;
     pub const ARCH_PRCTL: i64 = 158;
     pub const SOCKET: i64 = 41;
     pub const CONNECT: i64 = 42;
@@ -459,6 +461,10 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
         nr::PRISM_SPAWN => unsafe { proc::spawn(a, b, c, d, e, f) },
         nr::PRISM_LIB_PROBE => with(|st| st.files.library_writable(a)),
+        nr::PRISM_SIGNAL_DUMP => {
+            signal::dump();
+            Ok(0)
+        }
         nr::WAIT4 => proc::wait4(a, b, c, d),
         nr::KILL if !(0..=64).contains(&b) => Err(EINVAL),
         // The program itself (its process group is itself), or a child.
