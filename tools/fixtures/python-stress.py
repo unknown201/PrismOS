@@ -259,6 +259,10 @@ def reap(pids):
             pass
 
 
+# `drift` sets it: the steady load's working processes map and unmap as they go.
+MAPPING = [False]
+
+
 def camlike(seconds):
     """A steady load shaped like Frigate's, for comparing CPU between builds (not a
     pass/fail case): four cameras, each a process that takes a TCP stream from the PC at
@@ -266,6 +270,7 @@ def camlike(seconds):
     works on it (zlib's CRC and a SHA-256, compiled code with SSE); each process also has
     a thread in 10 ms sleeps, and the parent polls a timer. Nothing saturates a CPU."""
     import hashlib
+    import mmap
     import socket
     import threading
     import zlib
@@ -282,13 +287,21 @@ def camlike(seconds):
         if work == 0:
             os.close(w)
             threading.Thread(target=ticker, daemon=True).start()
-            crc, h = 0, hashlib.sha256()
+            crc, h, n = 0, hashlib.sha256(), 0
             while True:
                 d = os.read(r, 65536)
                 if not d:
                     os._exit(0)
                 crc = zlib.crc32(d, crc)
                 h.update(d)
+                # A buffer mapped and unmapped for every piece, 1 to 8 MiB, its first page
+                # touched: what a long-lived process does all day, and what moves the
+                # place linuxd gives the next mapping (docs/uptime-drift.md).
+                if MAPPING[0]:
+                    n += 1
+                    m = mmap.mmap(-1, (1 + n % 8) << 20)
+                    m[0] = 1
+                    m.close()
         os.close(r)
         take = os.fork()
         if take == 0:
@@ -296,13 +309,22 @@ def camlike(seconds):
             sock = socket.create_connection(('10.0.2.2', 15999), 10)
             sock.sendall(struct.pack('<Q', 1 << 62 | 500 << 10))
             total = 0
+            # What arrived in the two stretches the harness profiles in `drift` (12 to 37 s
+            # in, and 35 to 10 s before the end): bytes and receive calls.
+            began, early, late = time.monotonic(), [0, 0], [0, 0]
             while time.monotonic() < end:
                 d = sock.recv(65536)
                 if not d:
                     break
                 total += len(d)
+                now = time.monotonic()
+                if 12 <= now - began < 37:
+                    early[0] += len(d); early[1] += 1
+                elif end - 35 <= now < end - 10:
+                    late[0] += len(d); late[1] += 1
                 os.write(w, d)
             sock.close()
+            print('python-probe: camera %d: %d KiB/s in %d receives early, %d KiB/s in %d receives late' % (cam, early[0] // 25 >> 10, early[1], late[0] // 25 >> 10, late[1]), flush=True)
             os._exit(0 if total > (seconds - 10) * (400 << 10) else 1)
         os.close(w)
         pids += [work, take]
@@ -314,6 +336,86 @@ def camlike(seconds):
         _, status = os.waitpid(pid, 0)
         failed += status != 0
     return failed == 0, '4 cameras at 500 KiB/s for %d s; %d of 8 processes failed (a camera that took under 400 KiB/s fails)' % (seconds, failed)
+
+
+def drift(seconds):
+    """For docs/uptime-drift.md: the steady load of `camlike` for the whole run, and in the
+    middle of it (from 40 s in until 45 s before the end) four processes doing over and
+    over what a day of Frigate does now and then: a TCP connection opened and closed, a
+    child forked and reaped, a file in the store created, appended to, renamed and
+    deleted, pipes, socket pairs and an epoll instance made and closed, memory mapped and
+    unmapped in varying sizes, a thread started and joined, a short timed wait. The
+    profiler is run before and after the churn (the harness's PRISM_TEST_PROF): what the
+    steady load costs must be the same in both."""
+    import mmap
+    import select
+    import socket
+    import threading
+    steady = os.fork()
+    if steady == 0:
+        MAPPING[0] = True
+        ok, _ = camlike(seconds)
+        os._exit(0 if ok else 1)
+    begin, stop = time.monotonic() + 40, time.monotonic() + seconds - 45
+    workers = []
+    for me in range(4):
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:
+            os.close(r)
+            while time.monotonic() < begin:
+                time.sleep(0.1)
+            rounds = errors = 0
+            while time.monotonic() < stop:
+                rounds += 1
+                try:
+                    s = socket.create_connection(('10.0.2.2', 15999), 5)
+                    s.sendall(struct.pack('<Q', 8192))
+                    s.recv(4096)
+                    s.close()
+                except OSError:
+                    errors += 1
+                child = os.fork()
+                if child == 0:
+                    os._exit(0)
+                os.waitpid(child, 0)
+                try:
+                    path = '/bench/drift-%d-%d' % (me, rounds)
+                    with open(path, 'wb') as f:
+                        f.write(b'x' * 4096)
+                    with open(path, 'ab') as f:
+                        f.write(b'y' * 100)
+                    os.rename(path, path + '.r')
+                    os.unlink(path + '.r')
+                except OSError:
+                    errors += 1
+                a, b = os.pipe()
+                os.close(a)
+                os.close(b)
+                a, b = socket.socketpair()
+                a.close()
+                b.close()
+                select.epoll().close()
+                m = mmap.mmap(-1, 4096 * (1 + rounds % 61))
+                m[0] = 1
+                m.close()
+                t = threading.Thread(target=lambda: None)
+                t.start()
+                t.join()
+                select.select([], [], [], 0.001)
+            os.write(w, struct.pack('<QQ', rounds, errors))
+            os._exit(0)
+        os.close(w)
+        workers.append((pid, r))
+    rounds = errors = 0
+    for pid, r in workers:
+        data = os.read(r, 16)
+        os.waitpid(pid, 0)
+        if len(data) == 16:
+            a, b = struct.unpack('<QQ', data)
+            rounds, errors = rounds + a, errors + b
+    _, status = os.waitpid(steady, 0)
+    return status == 0 and rounds > 0, '%d rounds of churn (%d with an error) in %d s beside the steady load, which %s' % (rounds, errors, seconds - 85, 'held its rate' if status == 0 else 'did not hold its rate')
 
 
 def sockpipe(seconds):
@@ -1502,7 +1604,7 @@ def wssource(seconds):
     return ok, f'{sent} B taken by nginx in {took:.1f} s ({sent / took / 1e6:.2f} MB/s), longest stall {worst_gap:.1f} s, {pending} B never taken'
 
 
-CASES = {'wssource': wssource, 'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'camlike': camlike, 'epollchurn': epollchurn, 'sigparked': sigparked}
+CASES = {'wssource': wssource, 'relay': relay, 'sendrate': sendrate, 'notify': notify, 'loopsend': loopsend, 'gilwait': gilwait, 'memlife': memlife, 'shmframes': shmframes, 'memcache': memcache, 'images': images, 'exitbusy': exitbusy, 'steal': steal, 'futexstorm': futexstorm, 'framepipe': framepipe, 'mixed': mixed, 'busytimers': busytimers, 'timers': timers, 'netready': netready, 'sockpipe': sockpipe, 'camlike': camlike, 'drift': drift, 'epollchurn': epollchurn, 'sigparked': sigparked}
 
 if __name__ == '__main__':
     if sys.argv[1] == 'writer':

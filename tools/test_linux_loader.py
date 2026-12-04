@@ -125,6 +125,10 @@ def serve_stream(port):
                         ahead = sent / rate - (time.monotonic() - start)
                         if ahead > 0:
                             time.sleep(ahead)
+                        elif ahead < -0.1:
+                            # Held up (this PC was busy): what was not sent in time is
+                            # dropped, not sent in a burst afterwards.
+                            start -= ahead
                 except OSError:
                     pass
                 return
@@ -629,6 +633,10 @@ def main():
                          for case, seconds, _ in STRESS_CASES if not chosen or case in chosen]
                 # camlike (a steady camera-like load, for CPU comparisons with
                 # PRISM_TEST_PROF): only when asked for by name.
+                # drift (docs/uptime-drift.md): camlike all along, a stretch of churn in the
+                # middle; profile it before and after (PRISM_TEST_PROF=12:25,<late>:25).
+                if 'drift' in chosen:
+                    cases.append((f'run python-probe -S -B /stress.py drift {os.environ.get("PRISM_DRIFT_SECONDS", "240")}', b'python-probe: stress drift OK'))
                 if 'camlike' in chosen:
                     cases.append((f'run python-probe -S -B /stress.py camlike {os.environ.get("PRISM_CAMLIKE_SECONDS", "45")}', b'python-probe: stress camlike OK'))
                 # ws-proxy-check (nginx and the source) keeps nginx running: stop it after.
@@ -933,8 +941,13 @@ def main():
                 # PRISM_TEST_PROF=warm:seconds: the kernel's profiler over a stretch of a
                 # stress case (its report is in the serial log: `prof: ...`).
                 if os.environ.get('PRISM_TEST_PROF') and '/stress.py' in command:
-                    warm, length = (int(x) for x in os.environ['PRISM_TEST_PROF'].split(':'))
-                    for line, wait in ((b'', warm), (b'top prof start', length), (b'top prof stop', 6)):
+                    # (Several windows, `start:seconds,start:seconds`, counted from the command.)
+                    steps, at = [], 0
+                    for window in os.environ['PRISM_TEST_PROF'].split(','):
+                        warm, length = (int(x) for x in window.split(':'))
+                        steps += [(b'', warm - at), (b'top prof start', length), (b'top prof stop', 6)]
+                        at = warm + length + 6
+                    for line, wait in steps:
                         if line:
                             serial.sendall(line + bytes([13]))
                         end = time.monotonic() + wait
