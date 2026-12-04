@@ -1140,6 +1140,67 @@ symbol below an address, so `trace_stage` and `poll_thread` stand for whatever i
 after them.) netd still takes nine tenths of the CPU with 1,000 sockets: the per-socket
 walk is not gone, and finding what is left of it is step 7 of the list below.
 
+## Third-party sources fetched on 2026-12-04
+
+Allowed by the owner on 2026-12-04 ("Allow all the downloads": the five asked for).
+Fetched with curl into `out/dl/<name>/`, unpacked into `out/src/`; nothing of it is in
+the repository. Signatures were checked with gpg in a keyring of its own
+(`out/dl/keys/gnupg`); the four signing keys were fetched for that (the first, second
+and fourth from keyserver.ubuntu.com by full fingerprint, the third from
+github.com/nodejs/release-keys) and are in `out/dl/keys`.
+
+| What | From | SHA-256 | Checked by |
+|---|---|---|---|
+| GNU make 4.4.1 (source) | https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz | dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3 | detached signature `.sig`: good, Paul D. Smith, key 6D4E EB02 AD83 4703 510B 1176 80CB 727A 20C7 9BB2 (subkey B250 8A90 ... DB78 137A) |
+| zlib 1.3.1 | https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz | 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 | detached signature `.asc`: good, Mark Adler, key 5ED4 6A67 21D3 6558 7791 E2AA 783F CD8E 58BC AFBA |
+| Lua 5.4.7 | https://www.lua.org/ftp/lua-5.4.7.tar.gz | 9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30 | the digest lua.org/ftp lists for the file (Lua publishes no signature) |
+| Node.js 26.13.1 (source) | https://nodejs.org/dist/v26.13.1/node-v26.13.1.tar.xz | a7f6204ff63b6a2cd274d48903285abb86ed53a99070e532d4c2fd787457d9e6 | the digest in `SHASUMS256.txt.asc`, whose signature is good: Antoine du Hamel, key 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356 (a Node release key) |
+| libuv 1.52.1 | https://dist.libuv.org/dist/v1.52.1/libuv-v1.52.1.tar.gz | 66d511b9e6e334c0e62279eb234fbfb2b3110b1479c09b95b44c7afca8cff9e7 | detached signature `.sign`: good, Santiago Gimeno, key 612F 0EAD 9401 6223 79DF 4402 F28C 3C8D A33C 03BE |
+
+Choices made: Node 26.13.1 because it is the version of the linuxd probe (same
+JavaScript, so the two can be compared); libuv 1.52.1 because that is the version Node
+26.13.1 carries in `deps/uv`. GNU make "for Windows" is the GNU source built on this PC
+with its own `build_w32.bat` and Visual Studio's compiler (`out/src/make-4.4.1/WinRel/gnumake.exe`,
+copied to `out/tools/make.exe`), not somebody's binary. The Node archive is not unpacked yet.
+
+## The SDK's proof with other people's build systems (done 2026-12-04)
+
+`python tools/build_sdk_proof.py` builds, each from a fresh copy of the unchanged source
+and through the SDK's wrappers only:
+
+| Program | Its build system, as run | Result |
+|---|---|---|
+| zlib 1.3.1 | `CC=x86_64-prismos-cc AR=... RANLIB=... CHOST=x86_64-elf ./configure --static --prefix=/usr`, `make static`, `make install DESTDIR=...` (Git's sh, GNU make 4.4.1) | `libz.a`, headers and `zlib.pc` installed; `example` and `minigzip` linked |
+| zlib 1.3.1 | CMake and Ninja with `share/cmake/prismos.cmake`, build, install | `libz.a`, `libz.so.1.3.1` with its two links, headers, `zlib.pc`; its example programs linked (against the shared library) |
+| Lua 5.4.7 | `make posix CC="x86_64-prismos-cc -std=gnu99" AR="x86_64-prismos-ar rcu" RANLIB=x86_64-prismos-ranlib` | `lua`, `luac`, `liblua.a` |
+
+No source file, Makefile or CMake file was changed, and the SDK needed no change to build
+them. Run in QEMU (`python tools/build_sdk_proof.py --test`, ports 5500, WHPX, 2 CPUs):
+
+- `run zlib-example` (from the configure build) and `run zlib-cm-example` (zlib's
+  `test/example.c` against the static library the CMake build installed): zlib's own
+  test program, which compresses and expands in memory and through a `.gz` file in the
+  store, with and without a dictionary. Both print every line through `inflate with
+  dictionary: hello, hello!`.
+- `run lua check.lua one two`: `tools/sdk/proof/check.lua`, written into the store by
+  Lua itself in 25 console commands (a console word has no spaces and a long command
+  line is cut, which is the console's limit, not Lua's). It checks sorting, number and
+  string formatting, integer and float arithmetic, `string.pack`, UTF-8, coroutines,
+  errors through `pcall` (longjmp), files (write, read by line, append, seek, rename,
+  remove), `os.time`, `os.date`, `os.clock`, metatables, `load` and the collector. Passes.
+
+Not run: zlib's `minigzip` (it wants a pipe on its input), `luac`, the example programs
+the CMake build linked against `libz.so` (a library named `libz.so.1` cannot be staged
+with `sdk-add`, which takes `<name>.so` only), and Lua's own test suite (a separate
+download, not asked for).
+
+**Found by it:** `clock()` returned -1 (Lua's `os.clock`): `CLOCK_PROCESS_CPUTIME_ID`
+was EINVAL. It is now the kernel's own accounting for the calling process
+(`ProcGetStats` with slot 0, the figure `ps` shows; an existing call, no kernel change).
+A running thread's share is added when it leaves its CPU, so a reading can lag by a
+time slice. A single thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) is still EINVAL:
+the kernel has no call for it, and V8's profiler and `uv_thread_getcpuusage` will ask.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
@@ -1150,7 +1211,8 @@ native comes before the Node-specific work. The list, with its state:
    SHA-256 d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da, the digest
    the release llvmorg-23.1.6 publishes, and `gh attestation verify --repo
    llvm/llvm-project` names the release workflow at that tag. Not unpacked yet.
-2. **SDK: done, but for the proof with third-party programs.** `cargo xtask sdk`,
+2. **SDK: done, the proof with third-party programs too (2026-12-04, section above).**
+   As it stood on 2026-11-30: `cargo xtask sdk`,
    `docs/native-sdk.md`, `tools/prism-cc`, `tools/sdk`. Tested with the SDK's own CMake
    project and a pkg-config consumer in QEMU. Open: building zlib and lua with their own
    build systems. Neither source is on the build PC, and the PC has no GNU make (CMake
@@ -1196,7 +1258,7 @@ What comes next, in the order given on 2026-11-30:
    dyn-cxx-check`, `run sdk-dyn-cmake-check`. Open: a `libc++.so`.
 10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
     subset of libuv's tests. libuv's source (and Node's) are new downloads: ask first.
-11. Step 2b whenever the owner allows the downloads (GNU make, zlib 1.3.1, lua 5.4.7).
+11. Done 2026-12-04: step 2b, the SDK's proof with zlib and Lua.
 
 
 Quick regression set after a kernel, netd or procd change (about ten minutes; ports
