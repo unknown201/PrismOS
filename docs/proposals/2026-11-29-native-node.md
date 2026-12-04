@@ -1305,8 +1305,9 @@ madvise, threads, time); each system adds a short file (`platform-linux.cc`,
 - How long `mksnapshot` takes in QEMU and how its 2 files come back.
 - Memory: V8 reserves large ranges; whether our kernel charges a budget for reserved,
   untouched pages decides if the cage sizes need turning down.
-- Size and time: V8 is about 2,500 translation units; a full build on this PC is
-  estimated at 30 to 60 minutes with ninja, not measured.
+- Size and time: `deps/v8/src` holds 1,252 `.cc` files, about 1,070 of them not for
+  another CPU, plus the torque-generated ones and abseil; how long a full build takes on
+  this PC is not measured.
 - No further download is foreseen for the first configuration. ICU's data and tools are
   in the Node archive (`deps/icu-small`).
 

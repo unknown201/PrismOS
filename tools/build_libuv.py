@@ -104,7 +104,7 @@ def build():
 def test():
     """The whole suite in one boot; out/libuv/report.txt lists what did not pass."""
     log = OUT / 'app-compat-serial.log'
-    r = subprocess.run([sys.executable, str(ROOT / 'tools/test_app_compat.py'), '--run', f'run {RUNNER}', '--expect', ' - metrics_idle_time_zero', '--timeout', '2700'],
+    r = subprocess.run([sys.executable, str(ROOT / 'tools/test_app_compat.py'), '--run', f'run {RUNNER}', '--expect', ' 450 - ', '--timeout', '3000'],
                        cwd=ROOT, capture_output=True, text=True, errors='replace')
     text = log.read_text(encoding='utf-8', errors='replace') if log.is_file() else ''
     lines = re.findall(r'^(?:prism> )?((?:not )?ok) (\d+) - (\S+)(.*)$', text, flags=re.M)
