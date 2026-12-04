@@ -12,7 +12,10 @@ compiler wrappers (out/sdk). Output, installed into out/sysroot: include/c++/v1,
 lib/libc++.a, lib/libc++abi.a, lib/libunwind.a. CMake and Ninja: on the path, else the
 ones Visual Studio 2022 brings.
 
-What is off, and why: shared libraries (there are none), the tests and benchmarks, the
+LLVM's own shared-library builds are off; the script links `lib/libc++.so` itself from
+the three archives (position-independent code), when the sysroot has `libc.so`.
+
+What is off, and why: LLVM's shared-library targets, the tests and benchmarks, the
 time-zone database (no tzdata on the system), and the experimental library.
 """
 import argparse
@@ -128,6 +131,17 @@ def main():
         r = subprocess.run(step, env=env, cwd=ROOT)
         if r.returncode:
             sys.exit(f'build_cxx: failed ({r.returncode})')
+    # The same three libraries as one shared object, for dynamically linked C++ programs
+    # and C++ shared libraries (the proposal's "Dynamic linking"): the archives hold
+    # position-independent code (CMAKE_POSITION_INDEPENDENT_CODE), so they are linked whole.
+    if (SYSROOT / 'lib/libc.so').is_file() and (SDK / 'sysroot/lib/libc.so').is_file():
+        lib = SYSROOT / 'lib'
+        step = [SDK / f'bin/x86_64-prismos-c++{EXE}', '-shared', '-o', lib / 'libc++.so', '-Wl,-soname,libc++.so', '-Wl,--whole-archive',
+                lib / 'libc++.a', lib / 'libc++abi.a', lib / 'libunwind.a', '-Wl,--no-whole-archive']
+        print('build_cxx: linking libc++.so', flush=True)
+        r = subprocess.run([str(a) for a in step], env=env, cwd=ROOT)
+        if r.returncode:
+            sys.exit(f'build_cxx: libc++.so did not link ({r.returncode})')
     print(f'build_cxx: installed into {SYSROOT} (cargo xtask sdk copies it to out/sdk)')
 
 

@@ -667,7 +667,9 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     for &prog in native_c::C_PROGRAMS {
         let packed = out.join("native").join(format!("{prog}.packed"));
         let _ = fs::remove_file(&packed);
-        if sel.has(prism_install::packages::of_program(prog).expect("a C program's package"))
+        // (Built whatever the install manifest selects: they are for the test volumes.)
+        let package = prism_install::packages::of_program(prog).expect("a C program's package");
+        if (package.name == prism_install::packages::VOLUME_TESTS || sel.has(package))
             && let Some(bin) = native_c::build(root, out, prog, opts)
         {
             fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program"))).expect("write C program");
@@ -677,7 +679,7 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     for &prog in ramdisk::VOLUME_PROGRAMS {
         let packed = out.join("native").join(format!("{prog}.packed"));
         let _ = fs::remove_file(&packed);
-        if sel.has(prism_install::packages::of_program(prog).expect("a test program's package")) {
+        {
             let bin = build_target_pkg(root, prog, opts);
             fs::create_dir_all(packed.parent().unwrap()).unwrap();
             fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read test program"))).expect("write test program");

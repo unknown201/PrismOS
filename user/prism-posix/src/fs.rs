@@ -711,12 +711,30 @@ impl Files {
     }
 }
 
+/// An installed shared object by its path under `/lib` (procd knows them, the store does
+/// not): its id and length, for `stat` and `access`.
+fn library_length(path: &str) -> Option<(u64, u64)> {
+    let name = path.strip_prefix("/lib/").filter(|n| !n.contains('/') && crate::proc::linked())?;
+    let (id, len, at, frame) = crate::proc::lib_open(name).ok()?;
+    let _ = prism_rt::mem::unmap_from(0, at, len.div_ceil(4096).max(1));
+    let _ = prism_rt::cap::delete(frame);
+    Some((id, len))
+}
+
 fn stat_path(path: &str, at: i64) -> R {
     match path {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
         _ => {}
     }
-    let r = store().resolve(path).map_err(errno)?;
+    let r = match store().resolve(path) {
+        Ok(r) => r,
+        Err(e) => {
+            return match library_length(path) {
+                Some((id, len)) => put_stat(at, 0x4c49_4200_0000_0000 | id, S_IFREG | 0o555, len, 0),
+                None => Err(errno(e)),
+            };
+        }
+    };
     match r.entry {
         Entry::Folder(id) => put_stat(at, id.max(1), S_IFDIR | 0o755, 0, r.modified),
         Entry::Node(id) => put_stat(at, id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
@@ -784,7 +802,14 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 }
                 stat_path(&f.path_at(a[0], path)?, a[2])
             }
-            nr::ACCESS => store().resolve(&absolute(&f.cwd, cstr(a[0])?)).map(|_| 0).map_err(errno),
+            nr::ACCESS => {
+                let path = absolute(&f.cwd, cstr(a[0])?);
+                match store().resolve(&path) {
+                    Ok(_) => Ok(0),
+                    Err(_) if library_length(&path).is_some() => Ok(0),
+                    Err(e) => Err(errno(e)),
+                }
+            }
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),

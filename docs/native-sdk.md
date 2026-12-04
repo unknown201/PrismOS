@@ -133,10 +133,10 @@ cargo xtask sdk-add libpart.so && cargo xtask sdk-add mytool
   installed `libpart.so` (to the program it is `/lib/libpart.so`). Run paths are not
   used. A file a program wrote itself can be opened and read but never loaded as code.
 - A library whose text needs relocating does not load (build with `-fPIC`).
-- C++: a dynamically linked C++ program carries the whole C++ runtime and exports it; a
-  C++ shared library links none and takes the program's, so exceptions and
-  `dynamic_cast` work across the boundary. A C++ shared library therefore needs a C++
-  program to load it (there is no `libc++.so` yet).
+- C++: dynamically linked C++ programs and C++ shared libraries link the shared C++
+  runtime, `libc++.so` (libc++, libc++abi and libunwind in one; install it beside them),
+  so exceptions and `dynamic_cast` work across the boundary and a C program can load a
+  C++ library.
 - CMake: `add_library(part SHARED ...)` works with the toolchain file.
 - `tools/build_dyn_check.py` builds the examples in `tools/sdk/dyn` and
   `tools/sdk/dyncmake`: `run dyn-check`, `run dyn-cxx-check`, `run sdk-dyn-cmake-check`.

@@ -53,6 +53,11 @@ def main():
         run(cxx, '-std=c++20', *flags, '-fPIC', '-shared', '-o', BUILD / 'libdyncxx.so', SRC / 'cxxpart.cpp')
         run(cxx, '-std=c++20', *flags, '-o', BUILD / 'dyn-cxx-check', SRC / 'cxxmain.cpp', f'-L{BUILD}', '-ldyncxx')
         staged += ['libdyncxx.so', 'dyn-cxx-check']
+        # With a shared C++ runtime: a C++ library a C program loads, and the runtime.
+        if (SDK / 'sysroot/lib/libc++.so').is_file():
+            run(cxx, '-std=c++20', *flags, '-fPIC', '-shared', '-o', BUILD / 'dyn-cxxplug.so', SRC / 'cxxplug.cpp')
+            shutil.copyfile(SDK / 'sysroot/lib/libc++.so', BUILD / 'libc++.so')
+            staged += ['dyn-cxxplug.so', 'libc++.so']
     cmake, ninja = tool('cmake'), tool('ninja')
     cm = BUILD / 'cmake'
     run(cmake, '-G', 'Ninja', f'-DCMAKE_MAKE_PROGRAM={ninja}', f'-DCMAKE_TOOLCHAIN_FILE={SDK / "share/cmake/prismos.cmake"}', '-DCMAKE_BUILD_TYPE=Release', '-S', ROOT / 'tools/sdk/dyncmake', '-B', cm)

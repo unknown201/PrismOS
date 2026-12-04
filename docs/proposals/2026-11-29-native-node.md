@@ -938,7 +938,16 @@ on 2 and on 4 CPUs with the regression set. No kernel change.
 
 What turned out differently from the design above, or was learned on the way:
 
-- **The C++ runtime is in the program, not in a shared library of its own.** The
+- **`libc++.so` (2026-12-04).** The C++ runtime is now also one shared object, libc++,
+  libc++abi and libunwind together (1.7 MiB), linked by `tools/build_cxx.py` from the
+  same archives, which hold position-independent code now that the compiler wrapper
+  passes `-fPIC` on (it used to turn it into `-fPIE`, which is what the next paragraph
+  ran into). A dynamically linked C++ program and a C++ shared library both link it, so a
+  C program can load a C++ library: `dyn-check` loads `dyn-cxxplug.so` (a static
+  constructor, `std::string`, an exception thrown and caught inside). `dyn-cxx-check`
+  went from 1.5 MiB to 15 KiB. Static C++ programs are as before. `stat` and `access`
+  find installed libraries under `/lib` (procd's, as `open` does).
+- **Before that, the C++ runtime was in the program, not in a shared library.** The
   runtime's archives are built for executables (their thread-local storage is of the
   kind a shared object may not have), so a `libc++.so` needs them built again as
   position-independent code. Until then a dynamically linked C++ program links the whole
@@ -1233,7 +1242,9 @@ manifest's ramdisk had outgrown its 112 MiB slot once this branch met others. `p
 (0.9 MiB), the twelve manifests of the native test programs and workloads, and
 `fsbench-linux` are now left out of every ramdisk (`ramdisk::VOLUME_PROGRAMS`,
 `VOLUME_MANIFESTS`, `VOLUME_LINUX` in `tools/xtask`) and put on the test volumes by
-`cargo xtask probe-boot`, as the C programs already were. Ramdisk sizes on this branch,
+`cargo xtask probe-boot`, as the C programs already were. They are a package of their
+own, `native-tests`, which no install manifest names (left in `dev-probes` they made pkgd
+report that package as failed, for want of files that are no longer there). Ramdisk sizes on this branch,
 before and after: full 116,966,400 and 116,009,984 bytes; base 21,504,512 both; frigate-vm136
 50,413,056 both. `libc.so` is on test volumes only as well: a ramdisk gets it when a
 package of dynamically linked programs asks for it, which none does yet.
