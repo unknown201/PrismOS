@@ -392,7 +392,7 @@ pub fn wait_keys(t: &Task, ti: usize) -> Option<Vec<u64>> {
     let a = th.regs.args();
     match th.regs.nr() {
         SYS_READ | SYS_WRITE | SYS_READV | SYS_WRITEV | SYS_RECVFROM | SYS_SENDTO | SYS_RECVMSG | SYS_SENDMSG
-        | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT => fd_key(t, a[0]).map(|k| alloc::vec![k]),
+        | SYS_ACCEPT | SYS_ACCEPT4 | SYS_CONNECT | SYS_SENDFILE => fd_key(t, a[0]).map(|k| alloc::vec![k]),
         SYS_POLL | SYS_PPOLL => {
             let n = a[1].min(256);
             let s = t.mm.peek(a[0], n * 8).ok()?;
