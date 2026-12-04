@@ -60,6 +60,15 @@ fn file_name(p: &Path) -> String {
     p.file_name().unwrap().to_string_lossy().into_owned()
 }
 
+/// Test content of the native C library work (docs/proposals/2026-11-29-native-node.md)
+/// that is never in a ramdisk, whatever the install manifest selects: the ramdisk's slot
+/// on the boot partition has no room for it. `cargo xtask probe-boot` puts it on the test
+/// volumes (`posix-check` as it does the C programs, from out/native/<name>.packed).
+pub const VOLUME_PROGRAMS: &[&str] = &["posix-check"];
+pub const VOLUME_MANIFESTS: &[&str] = &["posix-check", "posix-jit", "posix-serve", "c-libc-check", "c-spawn-check", "c-spawn-net", "c-spawn-nospawn", "c-signal-check", "c-posix-check", "c-posix-solo", "c-sock-check", "c-sock-child"];
+/// And `linux/<name>` test programs of the same work (on a volume with `--service <name>`).
+pub const VOLUME_LINUX: &[&str] = &["fsbench-linux"];
+
 /// The ramdisk's entries in packing order, except the installer template (`install/*`, made
 /// from the built kernel; build_all appends it). Expects `cert_ensure`, `build_ui` and
 /// `pack_rootfs` to have run.
@@ -69,7 +78,7 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
         p.unwrap_or_else(|| panic!("xtask: {what} belongs to no package: add it to crates/prism-install/src/packages.rs"))
     };
     for &prog in programs {
-        if sel.has(owner(&format!("program {prog}"), packages::of_program(prog))) {
+        if sel.has(owner(&format!("program {prog}"), packages::of_program(prog))) && !VOLUME_PROGRAMS.contains(&prog) {
             v.push((prog.to_string(), Src::Program(prog)));
         }
     }
@@ -109,7 +118,7 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
     let optional = optional::names(root);
     for path in sorted_files(&out.join("linux")) {
         let name = file_name(&path);
-        if optional::artifact(&name, &optional) {
+        if optional::artifact(&name, &optional) || VOLUME_LINUX.contains(&name.as_str()) {
             continue;
         }
         // A file in out/linux that the table does not know (fetched by hand) is a probe.
@@ -125,7 +134,7 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
         for entry in dir.flatten() {
             let prog = entry.file_name().to_string_lossy().into_owned();
             let manifest = entry.path().join(format!("{prog}.manifest.toml"));
-            if manifest.is_file() && !optional.contains(&prog) && sel.has(owner(&format!("linux/{prog}"), packages::of_linux(&prog))) {
+            if manifest.is_file() && !optional.contains(&prog) && !VOLUME_LINUX.contains(&prog.as_str()) && sel.has(owner(&format!("linux/{prog}"), packages::of_linux(&prog))) {
                 v.push((file_name(&manifest), Src::File(manifest)));
             }
         }
@@ -134,6 +143,7 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
         let name = file_name(&path);
         if let Some(stem) = name.strip_suffix(".manifest.toml")
             && sel.has(owner(&format!("user/manifests/{name}"), packages::of_manifest(stem)))
+            && !VOLUME_MANIFESTS.contains(&stem)
         {
             v.push((name, Src::File(path)));
         } else if !name.ends_with(".manifest.toml") && name.ends_with(".toml") {
@@ -246,10 +256,14 @@ mod tests {
     #[test]
     fn full_is_everything() {
         let have = names(DEFAULT_INSTALL, "full");
-        for p in crate::USER_PROGRAMS {
+        // (But for the native C library's test content, which goes on test volumes only.)
+        for p in crate::USER_PROGRAMS.iter().filter(|p| !VOLUME_PROGRAMS.contains(p)) {
             assert!(have.iter().any(|n| n == p), "full lacks {p}");
         }
-        let all = fs::read_dir(root().join("user/manifests")).unwrap().count();
+        for name in VOLUME_PROGRAMS.iter().copied().chain(VOLUME_LINUX.iter().copied()).map(String::from).chain(VOLUME_MANIFESTS.iter().map(|m| format!("{m}.manifest.toml"))) {
+            assert!(!have.iter().any(|n| *n == name), "full has {name}, which belongs on test volumes only");
+        }
+        let all = fs::read_dir(root().join("user/manifests")).unwrap().count() - VOLUME_MANIFESTS.len();
         assert_eq!(have.iter().filter(|n| n.ends_with(".toml") && !n.starts_with("etc/")).count() >= all, true);
         assert!(have.iter().any(|n| n == "python-probe-rootfs.tar"));
         assert!(have.iter().any(|n| n == "fw/gsp-535.113.01.bin"));

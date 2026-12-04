@@ -360,10 +360,15 @@ fn main() {
             }
             // The native C programs the last build made (test programs: never production).
             if !production {
-                for &prog in native_c::C_PROGRAMS {
+                for &prog in native_c::C_PROGRAMS.iter().chain(ramdisk::VOLUME_PROGRAMS) {
                     if let Ok(binary) = fs::read(out.join("native").join(format!("{prog}.packed"))) {
                         tar.add_file(prog, &binary);
                     }
+                }
+                // Their manifests, and the test workloads' that run them.
+                for name in ramdisk::VOLUME_MANIFESTS {
+                    let file = format!("{name}.manifest.toml");
+                    tar.add_file(&file, &fs::read(root.join("user").join("manifests").join(&file)).unwrap_or_else(|e| panic!("{file}: {e}")));
                 }
                 // The shared C library, for dynamically linked programs.
                 if let Ok(libc) = fs::read(out.join("sysroot").join("lib").join("libc.so.stripped")) {
@@ -666,6 +671,16 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
             && let Some(bin) = native_c::build(root, out, prog, opts)
         {
             fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read C program"))).expect("write C program");
+        }
+    }
+    // And the test programs in Rust that are kept out of the ramdisk the same way.
+    for &prog in ramdisk::VOLUME_PROGRAMS {
+        let packed = out.join("native").join(format!("{prog}.packed"));
+        let _ = fs::remove_file(&packed);
+        if sel.has(prism_install::packages::of_program(prog).expect("a test program's package")) {
+            let bin = build_target_pkg(root, prog, opts);
+            fs::create_dir_all(packed.parent().unwrap()).unwrap();
+            fs::write(&packed, publish::stripped(&bin).unwrap_or_else(|| fs::read(&bin).expect("read test program"))).expect("write test program");
         }
     }
     // The installer (setup proposal S6): the ESP template a live boot writes to a disk.

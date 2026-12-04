@@ -1191,6 +1191,16 @@ on another thread or without its thread-local storage, a sender's registers chan
 under it, a pending bit set and lost. `syscall(0x1002)` prints every thread's signal
 state to the kernel log; the stress prints it when it is stuck for three seconds.
 
+**Nothing of this work's test content is in a ramdisk (2026-12-04).** The full install
+manifest's ramdisk had outgrown its 112 MiB slot once this branch met others. `posix-check`
+(0.9 MiB), the twelve manifests of the native test programs and workloads, and
+`fsbench-linux` are now left out of every ramdisk (`ramdisk::VOLUME_PROGRAMS`,
+`VOLUME_MANIFESTS`, `VOLUME_LINUX` in `tools/xtask`) and put on the test volumes by
+`cargo xtask probe-boot`, as the C programs already were. Ramdisk sizes on this branch,
+before and after: full 116,966,400 and 116,009,984 bytes; base 21,504,512 both; frigate-vm136
+50,413,056 both. `libc.so` is on test volumes only as well: a ramdisk gets it when a
+package of dynamically linked programs asks for it, which none does yet.
+
 Result of that run at the process commit: all 12 native checks pass on 2 and on 4 CPUs
 (100 children in 271 ms and 203 ms), posix-serve starts and answers, redis passes (basics,
 165,860 pipelined SETs a second, 50 connections, SAVE and BGSAVE, restart on its data).
