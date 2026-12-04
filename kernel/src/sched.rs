@@ -190,6 +190,7 @@ fn make_idle() {
         in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
+        ready_at: core::sync::atomic::AtomicU64::new(0),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -355,6 +356,7 @@ pub fn queue_here(t: &Arc<Thread>) {
             return;
         }
         t.set_state(ThreadState::Ready);
+        t.ready_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
         s.slice_left = SLICE_TICKS;
         s.priority as usize
     };
@@ -659,6 +661,7 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
         s.saved_frame = frame;
         if c.state() == ThreadState::Running {
             c.set_state(ThreadState::Ready);
+            c.ready_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
             s.slice_left = SLICE_TICKS;
             let p = s.priority as usize;
             drop(s);
@@ -705,7 +708,38 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
     switch_to(&mut sched, next)
 }
 
+/// A ready thread that waited this long for a CPU is reported (one line, at most one a
+/// second): who it was, and what waited beside it on this CPU, by priority.
+const LONG_READY_US: u64 = 300_000;
+static LONG_READY_SAID: AtomicU64 = AtomicU64::new(0);
+
+fn report_long_ready(sched: &Scheduler, next: &Arc<Thread>) {
+    let at = next.ready_at.swap(0, Ordering::Relaxed);
+    if at == 0 || next.process.is_none() {
+        return;
+    }
+    let now = crate::arch::x86_64::tsc::uptime_us();
+    let waited = now.saturating_sub(at);
+    if waited < LONG_READY_US || now.saturating_sub(LONG_READY_SAID.load(Ordering::Relaxed)) < 1_000_000 {
+        return;
+    }
+    LONG_READY_SAID.store(now, Ordering::Relaxed);
+    let mut line = alloc::format!("sched: {} (priority {}) was ready {} ms before it ran on cpu{}; before it:", next.name(), next.sched.borrow().priority, waited / 1000, crate::cpu::current());
+    if let Some(c) = &sched.current {
+        line.push_str(&alloc::format!(" {} (priority {});", c.name(), c.sched.borrow().priority));
+    }
+    line.push_str(" still queued here:");
+    for (p, q) in sched.queues.iter().enumerate().rev() {
+        let ready: Vec<String> = q.iter().filter(|t| t.state() == ThreadState::Ready).take(6).map(|t| t.name()).collect();
+        if !ready.is_empty() {
+            line.push_str(&alloc::format!(" priority {p}: {} ({} in all);", ready.join(" "), q.len()));
+        }
+    }
+    crate::kprintln!("{line}");
+}
+
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
+    report_long_ready(sched, &next);
     let frame_ptr = {
         let mut s = next.sched.borrow();
         next.set_state(ThreadState::Running);
