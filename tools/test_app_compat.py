@@ -262,7 +262,7 @@ def find_port(name, index, wait, t):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('names', nargs='*', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
-    parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect')
+    parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect (or, written `COMMAND => TEXT`, that text)')
     parser.add_argument('--expect', default='done', help='the text a --run command prints when it has finished')
     parser.add_argument('--type', default='', help="keys for a --run command that reads the console: pieces separated by |, each typed when the command prints 'type ' (Python escapes: \r, \x7f, \x04)")
     parser.add_argument('--timeout', type=int, default=300, help='seconds a --run command may take')
@@ -276,7 +276,8 @@ def main():
     parser.add_argument('--before', action='append', default=[], metavar='COMMAND', help='a console command typed before the --run commands, its outcome not judged (a policy grant a test needs)')
     options = parser.parse_args()
     if options.run:
-        PROBES['run'] = [(command, options.expect.encode(), options.timeout) for command in options.run]
+        # `command => text`: this command has finished when it prints that text instead.
+        PROBES['run'] = [(c.partition(' => ')[0], (c.partition(' => ')[2] or options.expect).encode(), options.timeout) for c in options.run]
         options.names.append('run')
     varsfile = OUT / 'ovmf-vars-appcompat.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
@@ -401,7 +402,7 @@ def main():
                 for command, marker, timeout in PROBES.get(name, ()):
                     if options.only and options.only not in command: continue
                     def probe(command=command, marker=marker, timeout=timeout, name=name):
-                        program = command.split()[1]
+                        program = (command.split() + [command])[1]
                         # The program's end (procd's line), a fault or the marker, whichever is first.
                         # (`: fault `, as linuxd and the kernel word one: linuxd's 30 s summary counts
                         # `faults`, and a probe that ran into a summary was taken for failed.)
@@ -425,10 +426,10 @@ def main():
                         text = data.decode(errors='replace').replace(chr(13), '')
                         lines = [l for l in text.splitlines() if l.strip() and 'unsupported syscall' not in l]
                         assert marker in data, 'no `' + marker.decode() + '`; last lines:\n' + '\n'.join(lines[-25:])
-                        if name == 'run': print(chr(10).join(l for l in lines if command.split()[1] + ':' in l and 'linuxd' not in l), flush=True)
+                        if name == 'run': print(chr(10).join(l for l in lines if program + ':' in l and 'linuxd' not in l), flush=True)
                         return next(l for l in lines if marker.decode() in l).strip()
                     case(name, command, probe)
-                    t.shell(f'stop {command.split()[1]}', timeout=15, need=False)
+                    if len(command.split()) > 1: t.shell(f'stop {command.split()[1]}', timeout=15, need=False)
                     t.shell('', timeout=5, need=False)
             print(t.shell('ps', timeout=10, need=False).decode(errors='replace'), flush=True)
         finally:

@@ -1710,10 +1710,15 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 && threads == 0
             {
                 p.state = procd::STATE_EXITED;
-                // A linuxd instance that ended: destroying it takes whatever its program
-                // left with it (the kernel's creator rule) and releases its capabilities.
+                // Its last thread has ended: destroying it gives back its memory, page
+                // tables and capabilities now. The kernel keeps those for as long as the
+                // process object lives, and this record holds it for `ps` and for the
+                // parent's wait. (Without this every program that ended kept its memory
+                // until the node restarted: 1.7 MiB a `ps`, 20 MiB a libuv test; 183 of
+                // those used up a 4 GiB test VM.) For a linuxd instance it also takes
+                // whatever its program left with it (the kernel's creator rule).
+                let _ = thread::process_destroy(p.cap);
                 if p.linuxd != 0 {
-                    let _ = thread::process_destroy(p.cap);
                     let _ = cap::delete(p.linuxd);
                     p.linuxd = 0;
                 }
