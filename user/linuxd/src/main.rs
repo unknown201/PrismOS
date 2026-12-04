@@ -1060,7 +1060,7 @@ fn note_wait(t: &mut Task, ti: usize, regs: &Regs, w: &Wait, now: u64) {
     };
     t.threads[ti].on_net = on_net;
     if on_net {
-        wake::net_wait(t.kpid);
+        wake::net_wait_new(t.kpid);
     }
 }
 
@@ -2135,9 +2135,9 @@ extern "C" fn event_thread(ntf: u64) -> ! {
             let p: Vec<u64> = PASSES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
             let attend_max = ATTEND_MAX.swap(0, Ordering::Relaxed);
             let l: Vec<u64> = PASS_LOCK.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();
-            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}; kicks waited for the event thread up to {} ms",
+            dprintln!("linuxd: targeted re-checks in 30 s: {} parked threads left alone, {} looked at; {} woken only by a full pass; waiters registered for a task checked from another's call {}, with no task {}; kicks waited for the event thread up to {} ms; waits registered after a network signal and looked at again {}",
                 TARGETED[0].swap(0, Ordering::Relaxed), TARGETED[1].swap(0, Ordering::Relaxed), FULL_PASS_WAKES.swap(0, Ordering::Relaxed),
-                wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed), wake::KICK_WAIT_MAX.swap(0, Ordering::Relaxed) / 1000);
+                wake::REGISTER_ODD[0].swap(0, Ordering::Relaxed), wake::REGISTER_ODD[1].swap(0, Ordering::Relaxed), wake::KICK_WAIT_MAX.swap(0, Ordering::Relaxed) / 1000, wake::NET_LATE.swap(0, Ordering::Relaxed));
             let lat: Vec<u64> = wake::WAKE_LATENCY.iter().map(|c| c.swap(0, Ordering::Relaxed) / 1000).collect();
             dprintln!("linuxd: wake-up latency in 30 s: run by the waker up to {} ms, from a busy task's mailbox up to {} ms, through the event thread up to {} ms; deadlines late up to {} ms", lat[0], lat[1], lat[2], lat[3]);
             let f: Vec<u64> = net::FETCHES.iter().map(|c| c.swap(0, Ordering::Relaxed)).collect();

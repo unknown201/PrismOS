@@ -75,6 +75,12 @@ static DEADLINES: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 static ARMED: AtomicU64 = AtomicU64::new(u64::MAX);
 /// Tasks with a thread parked on the network.
 static NET: Mutex<Vec<u64>> = Mutex::new(Vec::new());
+/// Network signals taken so far, and the count each thread of ours saw when it began to
+/// handle its task (`net_wait_new`).
+static NET_SIGNALS: AtomicU64 = AtomicU64::new(0);
+static NET_SEEN: [AtomicU64; MAX_THREADS] = [const { AtomicU64::new(0) }; MAX_THREADS];
+/// Waits that registered after a network signal had passed them by, re-checked at once.
+pub static NET_LATE: AtomicU64 = AtomicU64::new(0);
 
 /// Counts for the periodic summary: self kicks, named kicks, kicks of every task, full
 /// passes, network passes.
@@ -91,6 +97,7 @@ pub fn enter(kpid: u64) {
     SINCE[i].store(prism_rt::sys::uptime_us(), Ordering::Relaxed);
     DOING[i].store(u64::MAX, Ordering::Relaxed);
     PHASE[i].store(0, Ordering::Relaxed);
+    NET_SEEN[i].store(NET_SIGNALS.load(Ordering::Acquire), Ordering::Relaxed);
     SELF_KICK[i].lock().clear();
 }
 
@@ -364,6 +371,19 @@ pub fn net_wait(kpid: u64) {
     }
 }
 
+/// `net_wait` for a call that just found nothing ready and parks. A signal of netd's that
+/// came between that look and this registration named nobody (the task was not on the
+/// list yet): the wait is then looked at again by its own thread, now. (bun's server on one
+/// keep-alive connection: the next request often arrived in that gap, and the wait slept
+/// until the full pass, 100 ms and more.)
+pub fn net_wait_new(kpid: u64) {
+    net_wait(kpid);
+    if kpid == current() && NET_SIGNALS.load(Ordering::Acquire) != NET_SEEN[me()].load(Ordering::Relaxed) {
+        NET_LATE.fetch_add(1, Ordering::Relaxed);
+        kick_task_key(kpid, KEY_NET);
+    }
+}
+
 /// Is task `kpid` on the object named by `key` (its waiter list, or the network's)?
 /// None: no such object (diagnostics for a wake-up only the full pass made).
 pub fn registered(key: u64, kpid: u64) -> Option<alloc::string::String> {
@@ -401,6 +421,8 @@ pub fn take(bits: u64) -> Due {
     }
     if bits & crate::BIT_NET != 0 {
         STATS[4].fetch_add(1, Ordering::Relaxed);
+        // Counted before the list is read: a wait registered after this read sees the count.
+        NET_SIGNALS.fetch_add(1, Ordering::AcqRel);
         for &k in NET.lock().iter() {
             pending.push((k, KEY_NET));
         }
