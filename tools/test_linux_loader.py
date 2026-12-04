@@ -516,7 +516,11 @@ def main():
                          (f'run python-probe -S -B /sqlite-bench.py /bench {seconds} {which} normal', b'sqlite-bench: done'),
                          (f'run sqlite-bench /var/sqlite-bench {seconds} {which} nosync', b'sqlite-bench: done')]
             elif options.reply_race:
-                cases = [('run python-probe -S -B /reply-race.py 15', b'reply-race: survived')]
+                # The program may die (its own registers made wrong); the node must answer
+                # after it.
+                cases = [('run python-probe -S -B /reply-race.py 15', b'reply-race: a sibling thread'),
+                         ('sleep 18', b'prism> '),
+                         ('ps', b'PROGRAM')]
             elif options.declared:
                 # N12 (docs/proposals/2026-11-28-linux-declared-access.md), the host's
                 # linux-declared = 1: no `net`, no connecting out; `net`, it connects; a store
