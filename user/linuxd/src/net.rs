@@ -646,7 +646,7 @@ fn new_socket(t: &mut Task, sock: Socket, flags: u32) -> Result<i64, i64> {
             t.sockets.len() - 1
         }
     };
-    Ok(t.alloc_fd(FdKind::Socket(si), flags)? as i64)
+    Ok(t.alloc_fd(FdKind::Socket(si), flags | O_RDWR)? as i64)
 }
 
 fn write_sockaddr(t: &mut Task, addr: u64, lenp: u64, ip: u32, port: u16) -> Result<(), i64> {

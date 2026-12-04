@@ -154,7 +154,23 @@ def check_hello(port, t):
     return f'GET /probe 200 {data!r}'
 
 
-CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_hello, 'bun-serve': check_hello, 'posix-serve': check_hello}
+def check_node_serve(port, t):
+    """node-serve: the hello answer, and its interfaces (getifaddrs over route netlink): loopback
+    and one interface of its own that carries the address the request arrived on, with a MAC."""
+    said = check_hello(port, t)
+    r, data = request(port, 'GET', '/interfaces')
+    assert r.status == 200, (r.status, data[:200])
+    got = json.loads(data)
+    names = sorted(got['interfaces'])
+    assert names == ['eth0', 'lo'], names
+    lo, eth = got['interfaces']['lo'][0], got['interfaces']['eth0'][0]
+    assert (lo['address'], lo['netmask'], lo['internal']) == ('127.0.0.1', '255.0.0.0', True), lo
+    assert eth['address'] == got['local'] and eth['family'] == 'IPv4' and not eth['internal'], (eth, got['local'])
+    assert eth['mac'] != '00:00:00:00:00:00' and eth['netmask'].startswith('255.'), eth
+    return f"{said}; interfaces lo 127.0.0.1/8, eth0 {eth['cidr']} {eth['mac']}"
+
+
+CHECKS = {'nginx': check_nginx, 'ose': check_ose, 'bricktag': check_bricktag, 'cloudreve': check_cloudreve, 'node-serve': check_node_serve, 'bun-serve': check_hello, 'posix-serve': check_hello}
 # Runtime probes: (console command, the line that says it worked, seconds to wait).
 PROBES = {
     'node': [('run node-probe /probe/hello.js', b'node-probe: 1+1 = 2', 120),
@@ -324,7 +340,7 @@ def main():
                     assert not died, f'it answered, but only after dying and being started again ({", ".join(died)}); {said}'
                     return said
                 case(name, 'start and answer', serve)
-                if results[-1][2] and options.load and CHECKS[name] is check_hello:
+                if results[-1][2] and options.load and CHECKS[name] in (check_hello, check_node_serve):
                     def loaded(name=name, index=index):
                         port, said = find_port(name, index, options.wait, t), []
                         # PRISM_TEST_PROF=1 (a kernel built with PRISM_KERNEL_PROF=1): where the
@@ -387,7 +403,9 @@ def main():
                     def probe(command=command, marker=marker, timeout=timeout, name=name):
                         program = command.split()[1]
                         # The program's end (procd's line), a fault or the marker, whichever is first.
-                        ends = (f'{program} exited'.encode(), f'{program} killed'.encode()) + (() if name == 'run' else (b'fault', b'terminated'))
+                        # (`: fault `, as linuxd and the kernel word one: linuxd's 30 s summary counts
+                        # `faults`, and a probe that ran into a summary was taken for failed.)
+                        ends = (f'{program} exited'.encode(), f'{program} killed'.encode()) + (() if name == 'run' else (b': fault ', b'terminated'))
                         if options.type and not command.startswith('run '):
                             # A command that reads the console: each piece is typed when the
                             # command has asked for it (`... type ...`).

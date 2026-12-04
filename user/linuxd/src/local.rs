@@ -82,11 +82,11 @@ pub fn socketpair(t: &mut Task, a: [u64; 6]) -> Result<i64, i64> {
     if ty & SOCK_CLOEXEC != 0 {
         flags |= O_CLOEXEC;
     }
-    let fd0 = match t.alloc_fd(FdKind::Local(p, 0), flags) {
+    let fd0 = match t.alloc_fd(FdKind::Local(p, 0), flags | O_RDWR) {
         Ok(fd) => fd,
         Err(e) => { release(p, 0); release(p, 1); return Err(e); }
     };
-    let fd1 = match t.alloc_fd(FdKind::Local(p, 1), flags) {
+    let fd1 = match t.alloc_fd(FdKind::Local(p, 1), flags | O_RDWR) {
         Ok(fd) => fd,
         Err(e) => {
             t.fds[fd0] = None;
@@ -328,7 +328,7 @@ pub fn fds_to_cmsg(t: &mut Task, fds: Vec<EndRef>, control: u64, controllen: u64
     buf.extend_from_slice(&SOL_SOCKET.to_le_bytes());
     buf.extend_from_slice(&SCM_RIGHTS.to_le_bytes());
     for (p, e) in fds {
-        match t.alloc_fd(FdKind::Local(p, e), 0) {
+        match t.alloc_fd(FdKind::Local(p, e), O_RDWR) {
             Ok(fd) => buf.extend_from_slice(&(fd as i32).to_le_bytes()),
             Err(_) => {
                 release(p, e);

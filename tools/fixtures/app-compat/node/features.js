@@ -13,7 +13,7 @@ step('fs write/read/rename/unlink in /tmp', async () => {
   if (s !== 'abc') throw new Error('read back ' + s);
 });
 step('fs.promises (thread pool)', async () => { await withTimeout(fs.promises.readFile('/probe/hello.js'), 5000); });
-step('os.cpus/totalmem/networkInterfaces', async () => `${os.cpus().length} cpus, ${os.totalmem() >> 20} MiB, interfaces ${Object.keys(os.networkInterfaces())}`);
+step('os.cpus/totalmem/networkInterfaces', async () => `${os.cpus().length} cpus, ${Math.round(os.totalmem() / 2 ** 20)} MiB, interfaces ${Object.keys(os.networkInterfaces())}`);
 // getifaddrs over a netlink route socket: loopback as Linux shows it, and the address the
 // program's connections leave from on an interface of its own (none without a network).
 step('os.networkInterfaces: loopback and the address the program sends from', () => withTimeout(new Promise((ok, bad) => {
