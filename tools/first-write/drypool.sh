@@ -1,9 +1,20 @@
 #!/bin/bash
 # A throwaway pool on two sparse 3 TiB files (larger than 2 TiB: sector numbers past 32
 # bits at the far labels), made and exported by this machine's OpenZFS.
-# drypool.sh make | judge <sha256> | remove
+# drypool.sh make | judge <sha256|file of sha256sum lines> | remove
 set -eu
 cd /root/prism-zfs-first
+# The files PrismOS wrote, against what it read back: one checksum (of random.bin, the
+# first write) or a file of `sha256sum` lines with paths from the dataset's root (a
+# sustained write, tools/zfs_real_write.py), in which case the folder must also hold
+# exactly those files.
+check() {
+  if [ -f "$1" ]; then
+    sha256sum -c --quiet "$1" && [ "$(find prismos-write-test -type f | wc -l)" -eq "$(wc -l < "$1")" ] && echo "$(wc -l < "$1") files as PrismOS read them, and no other" && du -sh prismos-write-test
+  else
+    echo "$1  prismos-write-test/random.bin" | sha256sum -c && stat -c '%n %a %u %g %s' prismos-write-test prismos-write-test/random.bin
+  fi
+}
 case "$1" in
 make)
   truncate -s 3T dry0.img dry1.img
@@ -22,8 +33,7 @@ judge)
   read a b < dry.loops; sync
   zpool import -d "$a" -d "$b" -o cachefile=none -R /root/prism-zfs-first/mnt prismdry
   cd /root/prism-zfs-first/mnt/prismdry/skydrive
-  echo "$2  prismos-write-test/random.bin" | sha256sum -c
-  stat -c '%n %a %u %g %s' prismos-write-test prismos-write-test/random.bin
+  check "$2"
   [ "$(find . -type f -not -path './prismos-write-test/*' | LC_ALL=C sort | xargs sha256sum | sha256sum)" = "$(cat /root/prism-zfs-first/dry.before)" ] && echo "every other file as before"
   cd /root/prism-zfs-first
   zpool scrub -w prismdry; zpool status prismdry | grep -E 'scan:|errors:'
