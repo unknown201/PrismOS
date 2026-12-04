@@ -82,6 +82,16 @@ pub mod nr {
     pub const MSYNC: i64 = 26;
     pub const FLOCK: i64 = 73;
     pub const LINK: i64 = 86;
+    pub const READLINK: i64 = 89;
+    pub const CHMOD: i64 = 90;
+    pub const FCHMOD: i64 = 91;
+    pub const CHOWN: i64 = 92;
+    pub const FCHOWN: i64 = 93;
+    pub const LCHOWN: i64 = 94;
+    pub const FCHOWNAT: i64 = 260;
+    pub const READLINKAT: i64 = 267;
+    pub const FCHMODAT: i64 = 268;
+    pub const FACCESSAT: i64 = 269;
     pub const STATFS: i64 = 137;
     pub const FSTATFS: i64 = 138;
     pub const UTIMENSAT: i64 = 280;
@@ -477,7 +487,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
-        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK => {
+        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
+        | nr::READLINK | nr::READLINKAT | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
             with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
         }
         // MAP_ANONYMOUS (0x20), or a file's contents.

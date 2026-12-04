@@ -12,7 +12,7 @@ use prism_rt::{dprintln, ipc};
 use prism_store::{Entry, ListEntry, Store};
 use spin::Mutex;
 
-use crate::{EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ERANGE, ESPIPE, R, bytes, bytes_mut, cstr, nr};
+use crate::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, ESPIPE, R, bytes, bytes_mut, cstr, nr};
 
 const O_ACCMODE: i64 = 3;
 const O_WRONLY: i64 = 1;
@@ -304,7 +304,7 @@ impl Files {
 
     pub(crate) fn open_from_cwd(&mut self, path: &str, flags: i64) -> R {
         let path = absolute(&self.cwd, path);
-        self.open(&path, flags)
+        self.open(&path, flags, 0o644)
     }
 
     /// `dup2`: `to` becomes another descriptor of what `from` is open on (and is not
@@ -353,7 +353,8 @@ impl Files {
         }
     }
 
-    fn open(&mut self, path: &str, flags: i64) -> R {
+    /// `mode`: the permission bits of a file this creates (`O_CREAT`).
+    fn open(&mut self, path: &str, flags: i64, mode: i64) -> R {
         let writing = flags & O_ACCMODE != 0;
         let kind = match path {
             "/dev/null" => Kind::Null,
@@ -370,11 +371,20 @@ impl Files {
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
                         Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
+                        // A file whose owner may not write it (`chmod`): every file is the caller's.
+                        Entry::Node(_) if writing && r.mode != 0 && r.mode & 0o200 == 0 => return Err(EACCES),
                         Entry::Node(id) => Kind::File { handle: 0, id, pos: 0 },
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
-                        Kind::File { handle: 0, id: st.create(&[], Some(path), false).map_err(errno)?, pos: 0 }
+                        let id = st.create(&[], Some(path), false).map_err(errno)?;
+                        // (0644 is what a file without the attribute shows.)
+                        // The file creation mask is 022, fixed (there is no `umask` call).
+                        let mode = mode & 0o755;
+                        if mode != 0o644 {
+                            let _ = set_mode(id, mode);
+                        }
+                        Kind::File { handle: 0, id, pos: 0 }
                     }
                     // `/lib/<name>`: an installed shared object, which procd knows.
                     Err(e) if !writing && e.not_found() && path.starts_with("/lib/") && !path[5..].contains('/') && crate::proc::linked() => {
@@ -721,6 +731,60 @@ fn library_length(path: &str) -> Option<(u64, u64)> {
     Some((id, len))
 }
 
+/// `chmod`: a store file's permission bits, kept as its `posix.mode` attribute (octal, as
+/// linuxd and casd read it). A folder keeps none, and a device file's are not a program's
+/// to change.
+fn set_mode(id: u64, mode: i64) -> R {
+    store().set_attr(id, "posix.mode", alloc::format!("{:o}", mode & 0o7777).as_bytes()).map(|_| 0).map_err(errno)
+}
+
+fn chmod_path(path: &str, mode: i64) -> R {
+    if path.starts_with("/dev/") {
+        return Err(EPERM);
+    }
+    match store().resolve(path).map_err(errno)?.entry {
+        Entry::Node(id) => set_mode(id, mode),
+        Entry::Folder(_) => Err(EPERM),
+    }
+}
+
+/// `chown`: every file is its program's principal's, shown as user and group 1000. Giving
+/// a file to that same owner changes nothing and succeeds; to any other it is refused.
+fn chown(exists: bool, uid: i64, gid: i64) -> R {
+    let same = |id: i64| id as u32 == u32::MAX || id as u32 == 1000;
+    match (exists, same(uid) && same(gid)) {
+        (false, _) => Err(ENOENT),
+        (true, true) => Ok(0),
+        (true, false) => Err(EPERM),
+    }
+}
+
+fn exists(path: &str) -> Result<(), i64> {
+    if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") || library_length(path).is_some() {
+        return Ok(());
+    }
+    store().resolve(path).map(|_| ()).map_err(errno)
+}
+
+/// `access`: is the path there, and do its owner's permission bits allow what is asked
+/// (R_OK 4, W_OK 2, X_OK 1)? Every file is the caller's own.
+fn access(path: &str, want: i64) -> R {
+    if !(0..=7).contains(&want) {
+        return Err(EINVAL);
+    }
+    let mode = match store().resolve(path) {
+        Ok(r) => match r.entry {
+            Entry::Folder(_) => 0o755,
+            Entry::Node(_) if r.mode != 0 => r.mode & 0o777,
+            Entry::Node(_) => 0o644,
+        },
+        Err(_) if library_length(path).is_some() => 0o555,
+        Err(_) if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") => 0o620,
+        Err(e) => return Err(errno(e)),
+    };
+    if (mode >> 6) as i64 & want == want { Ok(0) } else { Err(EACCES) }
+}
+
 fn stat_path(path: &str, at: i64) -> R {
     match path {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
@@ -758,11 +822,11 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
         match n {
             nr::OPEN => {
                 let path = absolute(&f.cwd, cstr(a[0])?);
-                f.open(&path, a[1])
+                f.open(&path, a[1], a[2])
             }
             nr::OPENAT => {
                 let path = f.path_at(a[0], cstr(a[1])?)?;
-                f.open(&path, a[2])
+                f.open(&path, a[2], a[3])
             }
             nr::CLOSE => f.close(a[0]),
             nr::READ => f.read(a[0], bytes_mut(a[1], a[2])?, None),
@@ -802,14 +866,24 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 }
                 stat_path(&f.path_at(a[0], path)?, a[2])
             }
-            nr::ACCESS => {
-                let path = absolute(&f.cwd, cstr(a[0])?);
-                match store().resolve(&path) {
-                    Ok(_) => Ok(0),
-                    Err(_) if library_length(&path).is_some() => Ok(0),
-                    Err(e) => Err(errno(e)),
-                }
+            nr::ACCESS => access(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::FACCESSAT => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            nr::CHMOD => chmod_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::FCHMODAT => chmod_path(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            nr::FCHMOD => match &f.get(a[0])?.lock().kind {
+                Kind::File { id, .. } => set_mode(*id, a[1]),
+                _ => Err(EPERM),
+            },
+            nr::CHOWN | nr::LCHOWN => chown(exists(&absolute(&f.cwd, cstr(a[0])?)).is_ok(), a[1], a[2]),
+            nr::FCHOWNAT => chown(exists(&f.path_at(a[0], cstr(a[1])?)?).is_ok(), a[2], a[3]),
+            nr::FCHOWN => {
+                f.get(a[0])?;
+                chown(true, a[1], a[2])
             }
+            // There are no symbolic links (`symlink` is not implemented), so no path names
+            // one: EINVAL for what is there, as for any file that is not a link.
+            nr::READLINK => exists(&absolute(&f.cwd, cstr(a[0])?)).and(Err(EINVAL)),
+            nr::READLINKAT => exists(&f.path_at(a[0], cstr(a[1])?)?).and(Err(EINVAL)),
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),
