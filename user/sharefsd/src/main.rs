@@ -1356,7 +1356,7 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
                 svc.zopens.push(None);
                 svc.zopens.len() - 1
             });
-            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs, wrote: flags & share::OPEN_TRUNC != 0 });
+            svc.zopens[slot] = Some(zfs::ZOpen { badge, mount, object, attrs, wrote: flags & share::OPEN_TRUNC != 0, write: writing });
             Ok(ipc::Message::new(0).word(zfs::HANDLE | (slot as u64 + 1)).word(attrs[1]).word(attrs[0]))
         }
         share::READDIR => {
@@ -1390,7 +1390,7 @@ fn zfs_by_path(svc: &mut Service, mount: usize, msg: &ipc::Reply, badge: u64) ->
 fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Message<'static>> {
     let w = |i: usize| msg.word(i);
     let slot = (w(0) & !zfs::HANDLE) as usize - 1;
-    let (mount, object, attrs) = svc.zopens[slot].as_ref().map(|o| (o.mount, o.object, o.attrs)).ok_or(EBADF)?;
+    let (mount, object, attrs, write) = svc.zopens[slot].as_ref().map(|o| (o.mount, o.object, o.attrs, o.write)).ok_or(EBADF)?;
     if svc.zfs[mount].released {
         svc.zopens[slot] = None;
         return Err(EIO);
@@ -1406,6 +1406,8 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
         share::FSTAT => Ok(ipc::Message::new(0).word(attrs[0]).word(attrs[1]).word(attrs[2]).word(attrs[3])),
         share::FLUSH => svc.zfs[mount].commit().map(|_| ipc::Message::new(0)),
         share::WRITE | share::WRITE_FRAME | share::TRUNCATE if !svc.zfs[mount].writable() => Err(EROFS),
+        // A handle opened for reading writes nothing, whatever the mount allows (H3).
+        share::WRITE | share::WRITE_FRAME | share::TRUNCATE if !write => Err(EBADF),
         share::WRITE => {
             let mut buf = [0u8; prism_abi::IPC_DATA_BYTES];
             let n = msg.bytes_at(2, &mut buf);
