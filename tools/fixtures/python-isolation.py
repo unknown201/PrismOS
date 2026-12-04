@@ -20,19 +20,26 @@ if mode == 'beat':
     with open(path, 'w') as f:
         f.write('beat')
     print('python-probe: isolation beat started', flush=True)
-    end = time.monotonic() + seconds
-    last = time.monotonic()
-    worst = 0.0
+    start = time.monotonic()
+    end = start + seconds
+    last = start
+    worst = worst_at = 0.0
     ticks = 0
     while time.monotonic() < end:
         time.sleep(0.1)
+        slept = time.monotonic()
         os.stat(path)
         now = time.monotonic()
-        worst = max(worst, now - last)
+        gap = now - last
+        if gap > worst:
+            worst, worst_at = gap, last - start
+        # A long gap is said when it happens, so the log around it shows what else ran.
+        if gap >= 0.4:
+            print(f'python-probe: isolation beat gap {gap:.2f} s at {last - start:.1f} s (sleep {slept - last:.2f} s, stat {now - slept:.2f} s)', flush=True)
         last = now
         ticks += 1
     verdict = 'OK' if worst < 1.0 else 'FAILED'
-    print(f'python-probe: isolation beat {verdict} ({ticks} ticks, worst gap {worst:.2f} s)', flush=True)
+    print(f'python-probe: isolation beat {verdict} ({ticks} ticks, worst gap {worst:.2f} s at {worst_at:.1f} s)', flush=True)
 elif mode == 'load':
     print(f'python-probe: isolation load up (pid {os.getpid()})', flush=True)
     while True:
