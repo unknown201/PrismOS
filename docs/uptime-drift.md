@@ -34,8 +34,10 @@ Findings:
   called from `kernel/src/syscall.rs` after the shootdown): level-1 tables that map
   nothing and level-2 tables they leave empty are detached and freed; level-3 tables are
   kept. With placements confined to 510 GiB that is at most two level-3 tables per
-  process, so no fix is needed. A count from a run (`top`'s `frames:` line, early and
-  late) was started and is not recorded here yet.
+  process, so no fix is needed. Measured on the fixed build (`top`'s `frames:` line after each
+  window): page tables 6 MiB at 40 s and 5 MiB at 233 s, with linuxd at 44.5 % and
+  44.3 %. Free memory in the same lines fell from 405 to 345 MiB of 897 MiB; where those
+  60 MiB went was not looked into (not page tables).
 
 Not done: a run on the real VM, and a load that imitates what Frigate does after a
 refused mmap.
