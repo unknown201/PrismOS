@@ -144,10 +144,12 @@ fn wants_dynamic(sdk: &Sdk, text: &[String]) -> bool {
     })
 }
 
-/// What a dynamic link is given besides its own objects. A program carries the whole C++
-/// runtime and exports it, so that the C++ shared libraries it loads use the same one
-/// (exceptions and `dynamic_cast` across the boundary need one runtime in the process); a
-/// C++ shared library links none of it and takes it from the program.
+/// What a dynamic link is given besides its own objects. C++: the shared C++ runtime,
+/// `libc++.so` (libc++, libc++abi and libunwind in one; `python tools/build_cxx.py`), for
+/// programs and shared libraries alike, so that there is one runtime in a process
+/// (exceptions and `dynamic_cast` across a boundary need that) and a C program can load a
+/// C++ library. Where the sysroot has no `libc++.so`, a program carries the whole runtime
+/// and exports it, and a C++ shared library takes it from the program.
 fn dynamic_tail(sdk: &Sdk, cxx: bool, start: Option<&Path>, driver: bool) -> Vec<OsString> {
     let lib = sdk.sysroot.join("lib");
     let mut v: Vec<OsString> = Vec::new();
@@ -155,7 +157,7 @@ fn dynamic_tail(sdk: &Sdk, cxx: bool, start: Option<&Path>, driver: bool) -> Vec
     if let Some(start) = start {
         v.push(start.into());
         v.push(lib.join("Scrt1.o").into());
-        if cxx {
+        if cxx && !lib.join("libc++.so").is_file() {
             v.push(wl("--export-dynamic"));
             v.push(wl("--whole-archive"));
             for name in ["c++", "c++abi", "unwind"] {
@@ -163,6 +165,10 @@ fn dynamic_tail(sdk: &Sdk, cxx: bool, start: Option<&Path>, driver: bool) -> Vec
             }
             v.push(wl("--no-whole-archive"));
         }
+    }
+    // (PRISM_CC_BOOTSTRAP: the C++ runtime itself is being linked.)
+    if cxx && lib.join("libc++.so").is_file() && env::var_os("PRISM_CC_BOOTSTRAP").is_none() {
+        v.push(lib.join("libc++.so").into());
     }
     v.push(lib.join("libc.so").into());
     if lib.join("libclang_rt.builtins.a").is_file() {

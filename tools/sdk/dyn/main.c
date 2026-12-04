@@ -88,6 +88,15 @@ int main(int argc, char **argv)
 	step("the kernel gives no writable page of the library's frame", raw == 0, "%ld", raw);
 	close(in);
 
+	/* A C++ library in this C program: it brings the shared C++ runtime with it. Left out
+	 * where the SDK has none (the library is then not built). */
+	void *cxx = dlopen("dyn-cxxplug.so", RTLD_NOW);
+	if (cxx || access("/lib/dyn-cxxplug.so", F_OK) == 0) {
+		int (*plug)(int) = cxx ? (int (*)(int))dlsym(cxx, "cxxplug_run") : NULL;
+		int fine = plug ? plug(1234) : 0, thrown = plug ? plug(-1) : 0;
+		step("a C program loads a C++ library: its constructor, std::string, an exception caught inside", plug && fine == 3 + 4 + 31 && thrown == -8, "%s, %d and %d", cxx ? "loaded" : dlerror(), fine, thrown);
+	}
+
 	void *bad = dlopen("dyn-textrel.so", RTLD_NOW);
 	step("a library with text relocations is refused", bad == NULL, "%s", bad ? "loaded!" : dlerror());
 	if (failed) {
