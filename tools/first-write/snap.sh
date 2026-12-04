@@ -10,7 +10,7 @@ make)
   zpool list cloud-store >/dev/null 2>&1 && { echo "cloud-store is imported: not now"; exit 1; }
   n=0
   for d in $D0 $D1; do
-    truncate -s 4G cow$n.img; l=$(losetup -f --show cow$n.img); echo $l > cow$n.loop
+    truncate -s 8G cow$n.img; l=$(losetup -f --show cow$n.img); echo $l > cow$n.loop
     dmsetup create prismsnap$n --table "0 $(blockdev --getsz $d) snapshot $(readlink -f $d) $l N 16"
     n=$((n+1))
   done
