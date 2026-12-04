@@ -60,6 +60,9 @@ pub struct BlkPtr {
 
 /// A gang header: three block pointers, padding, and a checksum tail.
 const GANG_HEADER: usize = 512;
+/// How deep gang headers are followed (OpenZFS's pieces halve at least: a 16 MiB block
+/// is in single sectors long before this).
+const GANG_DEPTH: u32 = 16;
 const GANG_MAGIC: u64 = 0x0210_DA7A_B10C_7A11;
 
 impl BlkPtr {
@@ -212,7 +215,12 @@ impl BlkPtr {
     /// block again), and the copy's address is that of a 512-byte header holding the
     /// pieces' pointers. The header carries its own checksum (SHA-256, as labels do); the
     /// pieces theirs.
-    fn gang(&self, disks: &mut dyn Disks, dva: &Dva) -> Result<Vec<u8>> {
+    fn gang(&self, disks: &mut dyn Disks, dva: &Dva, depth: u32) -> Result<Vec<u8>> {
+        // A piece is smaller than what it is a piece of, so the nesting ends by itself on
+        // any pool OpenZFS wrote; a header that names itself, or a chain of them, does not.
+        if depth >= GANG_DEPTH {
+            return Err(Error::Corrupt("gang blocks nested too deep"));
+        }
         let mut header = vec![0u8; GANG_HEADER];
         disks.read(dva.vdev, DATA_START + dva.offset, &mut header)?;
         // The last 40 bytes: a magic number and the checksum, which was computed with the
@@ -235,7 +243,10 @@ impl BlkPtr {
         for i in 0..3 {
             let piece = BlkPtr::parse(&header[i * SIZE..(i + 1) * SIZE])?;
             if !piece.is_hole() {
-                physical.extend_from_slice(&piece.read(disks)?);
+                if piece.lsize > self.psize.saturating_sub(physical.len()) {
+                    return Err(Error::Corrupt("a gang block's pieces do not add up to the block"));
+                }
+                physical.extend_from_slice(&piece.read_within(disks, depth + 1)?);
             }
         }
         if physical.len() != self.psize {
@@ -247,6 +258,11 @@ impl BlkPtr {
     /// The block's logical bytes (`lsize` of them): read from the first copy that passes
     /// its checksum, decompressed. A hole is zeros.
     pub fn read(&self, disks: &mut dyn Disks) -> Result<Vec<u8>> {
+        self.read_within(disks, 0)
+    }
+
+    /// `read`, as a piece `depth` gang headers down.
+    fn read_within(&self, disks: &mut dyn Disks, depth: u32) -> Result<Vec<u8>> {
         match &self.kind {
             Kind::Hole => Ok(vec![0; self.lsize]),
             Kind::Embedded(payload) => self.inflate(payload),
@@ -254,7 +270,7 @@ impl BlkPtr {
                 let mut last = Error::Corrupt("block pointer: no copies");
                 for dva in dvas {
                     let mut physical = vec![0u8; self.psize];
-                    let got = if dva.gang { self.gang(disks, dva).map(|pieces| physical = pieces) } else { disks.read(dva.vdev, DATA_START + dva.offset, &mut physical) };
+                    let got = if dva.gang { self.gang(disks, dva, depth).map(|pieces| physical = pieces) } else { disks.read(dva.vdev, DATA_START + dva.offset, &mut physical) };
                     if let Err(e) = got {
                         last = e;
                         continue;

@@ -548,3 +548,96 @@ Until Josh decides, nothing in blkd changes and sharefsd gains no write path.
 Creating pools, datasets, snapshots or clones; send/receive; scrub and repair; mirror,
 raidz and dRAID; encryption; dedup; zvols (the `photos` volume is empty and is not
 written); special/log/cache devices; TRIM. Each is refused, not approximated.
+
+## 13. The first write to `cloud-store` (2026-11-29)
+
+Asked for and approved by Josh in the thread that day ("Write to cloud-store"; "Yes
+now." to the plan below; "Yes" to stopping VM 150 as well). The record:
+
+1. **No-write rehearsal** (`crates/prism-zfs/examples/rehearse.rs`): the writer read the
+   live pool's disks over ssh and kept its writes in memory. It opened the pool (two
+   26 TB disks, ashift 12, 1513 metaslabs of 16 GiB a disk), found no obstacle but
+   "not exported", replayed no intent log record, and wrote 1.9 MiB in 49 runs.
+2. **Dry run on the host**: a throwaway pool on two sparse 3 TiB files (sector numbers
+   past 32 bits), written by PrismOS in a plain kvm process (`tools/first-write/vm.sh`:
+   system disk a snapshot, the pool's devices as uncached USB storage, the pool's GUID
+   as `opt/prism/zfs-writable`), driven by `tools/zfs_first_write.py`. The host's
+   OpenZFS 2.3.4 imported it unforced, found the file right and every other file as
+   before, scrubbed clean, and `zdb -b` found no leak.
+3. **The outage**, 17:45:39 to 18:12:45 UTC (`down.sh`, `up.sh`; log in
+   `/root/prism-zfs-first/outage.log` on the host): storage `skydrive` disabled (Proxmox
+   imports the pool of an enabled zfspool storage by itself), containers 105, 108, 109,
+   125, smbd, nmbd, nfs-server and VM 150 (virtiofs of skydrive/nvr and
+   skydrive/config) stopped, `zpool export cloud-store` (never forced; the first attempt
+   at 15:50 was refused because of VM 150 and everything was put back within a minute).
+4. **Dress rehearsal on the real pool's own blocks**: device-mapper snapshots of the two
+   partitions with the copy-on-write store in files (`snap.sh`); PrismOS wrote
+   `skydrive/prismos-write-test/random.bin` (64 KiB) to the snapshots and handed the pool
+   back. The host imported the snapshots read-only and unforced, the file's checksum
+   was the one PrismOS read back, and `zdb -e -b` walked the whole pool (30,072,680
+   block pointers, 43,195 of them cloned, 25 minutes): "No leaks (block sum matches
+   space maps exactly)". The snapshots were removed; the disks still carried the
+   host's export (label txg 5516564).
+5. **The real write**: the same VM on the two partitions. Mounted at txg 5516564, the
+   folder and the file written, `svc poweroff`: committed and handed back (18 seconds
+   from start to off). `zpool import cloud-store` on the host, unforced; the file's
+   checksum matches; `zpool status`: no known data errors. Everything was started again
+   and a scrub was started at 18:13 UTC.
+
+Before the write, the first and last 4 MiB of each partition (the labels and uberblock
+rings) were saved on the host (`/root/prism-zfs-first/labels`) and on the development
+PC. What this does not show: sustained writing to the real pool, or PrismOS as the
+pool's only system; both wait for the second copy of the remaining 2.2 TB.
+
+
+The scrub ended on 2026-11-30 at 05:12 UTC, after 10 h 59 min: nothing repaired, 0 errors.
+
+## 14. On a machine shaped like the metal (2026-12-04, test pools only)
+
+`python tools/test_zfs_mount_rw.py metal` runs the writable mount on a machine with
+nothing a hypervisor gives: the system on a SATA disk (AHCI), an Intel network card, one
+pool disk on a USB root port and the other behind a hub (as the pool's two enclosures sit
+today), and no word from outside about the pool. It passes, and OpenZFS 2.4.4 judges the
+result as it does the other modes'. What it goes through:
+
+1. **The owner's word at the console.** Nothing is on the write list at first start.
+   `svc host set zfs-writable <pool GUID>` puts it in the host record on the boot
+   partition; after `svc reboot` the block service lists the pool and the share mounts
+   writable. (The key of PrismOS's own store still comes from outside in this test: the
+   machine unlocking itself is the roadmap thread's work.)
+2. **A reset with the pool in use.** Nothing hands the pool back. Its labels still say
+   "in use by prismos", and PrismOS takes its own pool again (as OpenZFS takes a pool
+   that carries its own host id), finds every file it had committed and writes on.
+3. **A pool disk that drops off the bus.** The disk on the root port is unplugged while
+   24 MiB are being written and plugged in again nine seconds later. The block service
+   waits for it, takes it only as the same disk, gives the interrupted command again;
+   the file is whole. While it waits the block service serves nothing else (it has one
+   thread): on the metal a pool enclosure that resets stalls the system disk for as
+   long. That is the block service's to change, not the mount's.
+4. **A restart.** `svc reboot` commits and hands the pool back (exported); the machine
+   comes up and takes it again. (init now leaves its last lines a moment to go out by
+   the serial port before a restart, as it did before a power-off.)
+5. **Turned off.** `svc poweroff`: handed back; OpenZFS imports the pool unforced, finds
+   every file as PrismOS read it back, scrubs clean, writes on top, and `zdb -bcc`
+   finds no leak.
+
+Not covered, and open: a pool left in use by another system that is gone (the host
+formatted without `zpool export`) stays read-only here, since nothing on disk says the
+other system is gone; taking it over would be the owner's explicit word, and replays that
+system's intent logs (`Writer::open_crashed`, `replay_logs`: built and tested in the
+crate, not offered by the mount service). UAS; two enclosures on real hardware.
+
+### Pools nobody vouches for (security review 3, M1 to M4, L6, L8)
+
+A pool on a USB disk is input from outside. Closed in the crate, with unit tests for
+the first three: a label pair of an impossible length (length zero was read forever) is
+refused, lists are capped at 4096 pairs, and the mount service parses a label only when
+its checksum holds (`Label::parse_checked`); gang headers are followed at most 16 deep
+and a piece cannot be larger than what is left of its block; a dnode with block size 0
+or above 16 MiB, or more than 9 levels, is refused where it is read, and block and
+object arithmetic cannot overflow; a table object claiming more than 2^20 blocks is
+refused, not walked; the fat ZAP's chains are bounded and their chunk numbers checked
+when a leaf is changed. The gang fixture (403 files) still reads equal to OpenZFS's
+sums. Left to the security thread: H3 and L7 (the share service's handles). Still open
+here: L10 (every PrismOS machine writes the same host id) and L11 (membership by pool
+GUID; the same-disk check after a USB disk returns).

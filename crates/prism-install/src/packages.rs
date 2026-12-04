@@ -98,7 +98,7 @@ pub const PACKAGES: &[Package] = &[
             "share-check", "share-list-lan", "share-local-check", "share-media-check", "share-media-lan",
             "share-media-nocreds", "share-media-outage", "share-media-write", "shm-owner-a", "shm-owner-b",
             "signal-isolation", "signal-target", "rec-decode-check", "detect-thief-linux", "trace-thief", "net-start-check", "share-media-declared", "sqlite-check", "vlan-mix", "vlan-py", "ws-proxy-check",
-            "zfs-check", "zfs-write",
+            "zfs-check", "zfs-write", "zfs-first",
             "madvise-check", "signal-async", "pin-check", "isolation-budget", "isolation-toobig",
         ],
         libs: &["gpu-buffer", "musl-compat"],

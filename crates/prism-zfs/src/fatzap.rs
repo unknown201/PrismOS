@@ -185,21 +185,22 @@ impl Leaf {
         }
         let next = le16(&self.b, at + 22);
         put16(&mut self.b, 34, next);
-        let n = le16(&self.b, 28) - 1;
+        let n = le16(&self.b, 28).checked_sub(1).ok_or(Error::Corrupt("zap: a leaf's count of free chunks is wrong"))?;
         put16(&mut self.b, 28, n);
         self.b[at..at + CHUNK].fill(0);
         Ok(i)
     }
 
-    fn give(&mut self, i: u16) {
-        let at = self.chunk(i);
+    fn give(&mut self, i: u16) -> Result<()> {
+        let at = self.checked(i)?;
         self.b[at..at + CHUNK].fill(0);
         self.b[at] = CHUNK_FREE;
         let head = le16(&self.b, 34);
         put16(&mut self.b, at + 22, head);
         put16(&mut self.b, 34, i);
-        let n = le16(&self.b, 28) + 1;
+        let n = le16(&self.b, 28).wrapping_add(1);
         put16(&mut self.b, 28, n);
+        Ok(())
     }
 
     fn array_create(&mut self, bytes: &[u8]) -> Result<u16> {
@@ -220,13 +221,18 @@ impl Leaf {
         Ok(first)
     }
 
-    fn array_free(&mut self, first: u16, len: usize) {
+    fn array_free(&mut self, first: u16, len: usize) -> Result<()> {
         let mut next = first;
         for _ in 0..len.div_ceil(ARRAY_BYTES) {
-            let after = le16(&self.b, self.chunk(next) + 22);
-            self.give(next);
+            let at = self.checked(next)?;
+            if self.b[at] != CHUNK_ARRAY {
+                return Err(Error::Corrupt("zap: a chunk chain leaves its arrays"));
+            }
+            let after = le16(&self.b, at + 22);
+            self.give(next)?;
             next = after;
         }
+        Ok(())
     }
 
     fn needs(e: &Raw) -> usize {
@@ -253,26 +259,34 @@ impl Leaf {
         // Into its chain, which OpenZFS keeps ordered by the entries' distinguishing
         // numbers.
         let mut link = self.bucket(e.hash);
+        let mut steps = 0;
         loop {
             let next = le16(&self.b, link);
-            if next == END || u32::from_le_bytes(self.b[self.chunk(next) + 12..self.chunk(next) + 16].try_into().unwrap()) > e.cd {
+            let there = if next == END { 0 } else { self.checked(next)? };
+            if next == END || u32::from_le_bytes(self.b[there + 12..there + 16].try_into().unwrap()) > e.cd {
                 put16(&mut self.b, at + 2, next);
                 put16(&mut self.b, link, i);
                 break;
             }
-            link = self.chunk(next) + 2;
+            steps += 1;
+            if steps > self.chunks() {
+                return Err(Error::Corrupt("zap: a hash chain that does not end"));
+            }
+            link = there + 2;
         }
-        let n = le16(&self.b, 30) + 1;
+        let n = le16(&self.b, 30).wrapping_add(1);
         put16(&mut self.b, 30, n);
         Ok(true)
     }
 
     fn remove(&mut self, i: u16) -> Result<()> {
-        let at = self.chunk(i);
+        let at = self.checked(i)?;
         let mut link = self.bucket(le64(&self.b, at + 16));
+        let mut steps = 0;
         loop {
             let next = le16(&self.b, link);
-            if next == END {
+            steps += 1;
+            if next == END || steps > self.chunks() {
                 return Err(Error::Corrupt("zap: an entry that is not in its chain"));
             }
             if next == i {
@@ -280,14 +294,14 @@ impl Leaf {
                 put16(&mut self.b, link, after);
                 break;
             }
-            link = self.chunk(next) + 2;
+            link = self.checked(next)? + 2;
         }
         let (name, name_len) = (le16(&self.b, at + 4), le16(&self.b, at + 6) as usize);
         let (value, value_len) = (le16(&self.b, at + 8), le16(&self.b, at + 10) as usize * self.b[at + 1] as usize);
-        self.array_free(name, name_len);
-        self.array_free(value, value_len);
-        self.give(i);
-        let n = le16(&self.b, 30) - 1;
+        self.array_free(name, name_len)?;
+        self.array_free(value, value_len)?;
+        self.give(i)?;
+        let n = le16(&self.b, 30).checked_sub(1).ok_or(Error::Corrupt("zap: a leaf's count of entries is wrong"))?;
         put16(&mut self.b, 30, n);
         Ok(())
     }
@@ -387,7 +401,7 @@ pub fn number_keys(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>
         return Err(Error::Corrupt("zap: its keys are names, not numbers"));
     }
     let mut out = Vec::new();
-    for id in 1..=max_block {
+    for id in 1..=crate::zap::bounded(max_block)? {
         let b = block(id)?;
         if b.len() < 1024 || le64(&b, 0) != BLOCK_LEAF || u32::from_le_bytes(b[24..28].try_into().unwrap()) != LEAF_MAGIC {
             continue; // part of the pointer table, or never used
@@ -422,7 +436,7 @@ pub fn number_key_set(blocks: &mut dyn Blocks, max_block: u64, key: u64, value: 
     if header.len() < 1024 || le64(&header, 0) != BLOCK_HEADER || le64(&header, 8) != HEADER_MAGIC || le64(&header, 96) & 2 == 0 {
         return Err(Error::Corrupt("zap: not a fat ZAP with number keys"));
     }
-    for id in 1..=max_block {
+    for id in 1..=crate::zap::bounded(max_block)? {
         let b = blocks.get(id)?;
         if b.len() < 1024 || le64(&b, 0) != BLOCK_LEAF || u32::from_le_bytes(b[24..28].try_into().unwrap()) != LEAF_MAGIC {
             continue;

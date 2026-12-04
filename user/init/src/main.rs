@@ -128,14 +128,19 @@ fn quiesce_shares() {
     }
 }
 
-/// Turn the machine off (returns only where it cannot be), once the last lines said have
-/// had a moment to leave by the serial port.
-fn power_off() {
-    quiesce_shares();
+/// A moment for the last lines said to leave by the serial port.
+fn last_words() {
     let until = prism_rt::sys::uptime_ms() + 300;
     while prism_rt::sys::uptime_ms() < until {
         prism_rt::sys::yield_now();
     }
+}
+
+/// Turn the machine off (returns only where it cannot be), once the last lines said have
+/// had a moment to leave by the serial port.
+fn power_off() {
+    quiesce_shares();
+    last_words();
     let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 1);
 }
 
@@ -929,6 +934,7 @@ fn serve(ep: CapSlot) -> ! {
             svc::REBOOT => {
                 dprintln!("init: rebooting");
                 quiesce_shares();
+                last_words();
                 let _ = prism_rt::sys::syscall1(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64);
                 ipc::Message::new(1).bytes(b"reboot failed")
             }
