@@ -858,7 +858,20 @@ static void stress(int count, int rounds)
 		pthread_create(&w[i].thread, NULL, work, &w[i]);
 	}
 	long want = (long)count * rounds;
-	for (int i = 0; i < 60000 && crossed < want; i++) nap(1);
+	/* (Stuck for three seconds: say where, with the library's view of every thread, and
+	 * give up.) */
+	long last = -1, since = 0;
+	for (int i = 0; i < 60000 && crossed < want; i++) {
+		nap(1);
+		since = crossed == last ? since + 1 : 0;
+		last = crossed;
+		if (since == 3000) {
+			printf("c-signal-check: stuck at %ld of %ld sent across (%ld raised, %ld handled)\n", (long)crossed, want, (long)raised, (long)handled);
+			fflush(stdout);
+			syscall(0x1002);
+			break;
+		}
+	}
 	stop = 1;
 	for (int i = 0; i < count; i++) pthread_join(w[i].thread, NULL);
 	clock_gettime(CLOCK_MONOTONIC, &b);
@@ -872,7 +885,8 @@ int main(int argc, char **argv)
 {
 	if (argc >= 2 && strcmp(argv[1], "stress")) return child(argc, argv);
 	if (argc >= 2) {
-		stress(argc > 2 ? atoi(argv[2]) : 8, argc > 3 ? atoi(argv[3]) : 2000);
+		/* (A fourth word: so many times over, new threads each time.) */
+		for (int times = argc > 4 ? atoi(argv[4]) : 1; times > 0 && !failed; times--) stress(argc > 2 ? atoi(argv[2]) : 8, argc > 3 ? atoi(argv[3]) : 2000);
 	} else {
 		basics();
 		alternate();

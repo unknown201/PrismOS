@@ -207,6 +207,24 @@ pub(crate) fn thread_ended() {
     me().live.store(false, Ordering::Release);
 }
 
+/// Every live thread's signal state, to the kernel log (a stuck test asks for it).
+pub(crate) fn dump() {
+    prism_rt::dprintln!("prism-posix: signals: process pending {:#x}; asked by thread {}", PROCESS.load(Ordering::Acquire), prism_rt::thread_block().thread_index + 1);
+    for (i, t) in THREADS.iter().enumerate().filter(|(_, t)| t.live.load(Ordering::Acquire)) {
+        prism_rt::dprintln!(
+            "prism-posix: signals: thread {}: mask {:#x} pending {:#x} depth {} asleep on {} ({:#x}) resume {:#x} cancel point {:#x}",
+            i + 1,
+            t.mask.load(Ordering::Acquire),
+            t.pending.load(Ordering::Acquire),
+            t.depth.load(Ordering::Acquire),
+            t.sleep_kind.load(Ordering::Acquire),
+            t.sleep_on.load(Ordering::Acquire),
+            t.resume.load(Ordering::Acquire),
+            t.cancel.load(Ordering::Acquire)
+        );
+    }
+}
+
 /// The calling thread enters (`flag`: the address of its cancellation flag) or leaves (0)
 /// a call that is a cancellation point.
 pub(crate) fn cancel_point(flag: u64) {
@@ -571,12 +589,25 @@ fn call_handler(t: &Thread, sig: u32, action: Action, old: u64, info: &mut [u8; 
 }
 
 /// The action for `sig`, taken as a delivery takes it (SA_RESETHAND).
+///
+/// Handlers are run with the thread outside the library (at a call's edge, or from an
+/// interrupt), so an interrupt for another signal may arrive at any instruction here,
+/// and its handlers would come back to this function on the same thread. The lock is
+/// therefore held as inside a call (`enter`): an interrupt that arrives meanwhile is put
+/// off (`fault_entry` asks for it again and returns). Without that, a thread interrupted
+/// while it held the lock spun on it for ever in its own handler, and every other thread
+/// behind it at its next signal (found with `c-signal-check stress`, 4 CPUs).
 fn action_for(sig: u32) -> Action {
-    let mut actions = ACTIONS.lock();
-    let action = actions[sig as usize];
-    if action.flags & SA_RESETHAND != 0 && action.handler > SIG_IGN {
-        actions[sig as usize] = Action { handler: SIG_DFL, flags: 0, mask: 0 };
-    }
+    enter();
+    let action = {
+        let mut actions = ACTIONS.lock();
+        let action = actions[sig as usize];
+        if action.flags & SA_RESETHAND != 0 && action.handler > SIG_IGN {
+            actions[sig as usize] = Action { handler: SIG_DFL, flags: 0, mask: 0 };
+        }
+        action
+    };
+    leave();
     action
 }
 
