@@ -199,6 +199,9 @@ pub fn entries_from(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>
         }
         BLOCK_HEADER => {
             // Every other block is a leaf or part of the pointer table; leaves say so.
+            if max_block > crate::fatzap::MAX_ZAP_BLOCKS {
+                return Err(Error::Corrupt("zap: more blocks than a ZAP holds"));
+            }
             for id in 1..=max_block {
                 let block = block(id)?;
                 if le64(&block, 0) == BLOCK_LEAF && u32::from_le_bytes(block[24..28].try_into().unwrap()) == LEAF_MAGIC {

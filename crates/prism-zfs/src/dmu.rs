@@ -66,6 +66,10 @@ impl Dnode {
             return Err(Error::Corrupt("dnode: impossible shape"));
         }
         let block_size = u16::from_le_bytes([b[8], b[9]]) as usize * 512;
+        // 0 divided every read by zero; more than 9 levels shifts past 64 bits (review 3, M3).
+        if block_size == 0 || block_size > 16 << 20 || levels > 9 {
+            return Err(Error::Corrupt("dnode: impossible block size or levels"));
+        }
         let bonus_len = u16::from_le_bytes([b[10], b[11]]) as usize;
         let bonus_at = DNODE_HEADER + count * blkptr::SIZE;
         let bonus = b.get(bonus_at..bonus_at + bonus_len).ok_or(Error::Corrupt("dnode: bonus beyond the dnode"))?.to_vec();
@@ -284,5 +288,21 @@ mod tests {
         assert!(Dnode::new(OT_SPACE_MAP, 4096, OT_SPACE_MAP_HEADER, vec![0; 320], 3).is_err());
         // An empty slot is no object.
         assert!(Dnode::parse(&[0u8; 512]).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_dnode_with_an_impossible_block_size_or_depth_is_corrupt() {
+        // Review 3, M3: block size 0 divided every read by zero; levels past 9 shifted
+        // past 64 bits.
+        let d = Dnode::new(OT_PLAIN_FILE, 4096, OT_SA, vec![0u8; 168], 1).unwrap();
+        let good = d.encode().unwrap();
+        let mut zero = good.clone();
+        zero[8] = 0;
+        zero[9] = 0;
+        assert!(Dnode::parse(&zero).is_err());
+        let mut deep = good.clone();
+        deep[2] = 10;
+        assert!(Dnode::parse(&deep).is_err());
+        assert!(Dnode::parse(&good).is_ok());
     }
 }

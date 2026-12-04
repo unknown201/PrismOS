@@ -377,6 +377,11 @@ impl Table {
 
 /// Every entry of a fat ZAP whose keys are 64-bit numbers (not names), as (key, first
 /// number of the value). `block` gives a block of the object by number.
+/// The most blocks a fat ZAP walk reads: a last block id from disk past it (u64::MAX, say)
+/// spun the share service for ever (review 3, M4). 2^20 leaf blocks is a folder of tens
+/// of millions of names.
+pub const MAX_ZAP_BLOCKS: u64 = 1 << 20;
+
 pub fn number_keys(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>) -> Result<Vec<(u64, u64)>> {
     let header = block(0)?;
     if header.len() < 1024 || le64(&header, 0) != BLOCK_HEADER || le64(&header, 8) != HEADER_MAGIC {
@@ -387,6 +392,9 @@ pub fn number_keys(max_block: u64, block: &mut dyn FnMut(u64) -> Result<Vec<u8>>
         return Err(Error::Corrupt("zap: its keys are names, not numbers"));
     }
     let mut out = Vec::new();
+    if max_block > crate::fatzap::MAX_ZAP_BLOCKS {
+        return Err(Error::Corrupt("zap: more blocks than a ZAP holds"));
+    }
     for id in 1..=max_block {
         let b = block(id)?;
         if b.len() < 1024 || le64(&b, 0) != BLOCK_LEAF || u32::from_le_bytes(b[24..28].try_into().unwrap()) != LEAF_MAGIC {
@@ -421,6 +429,9 @@ pub fn number_key_set(blocks: &mut dyn Blocks, max_block: u64, key: u64, value: 
     let mut header = blocks.get(0)?;
     if header.len() < 1024 || le64(&header, 0) != BLOCK_HEADER || le64(&header, 8) != HEADER_MAGIC || le64(&header, 96) & 2 == 0 {
         return Err(Error::Corrupt("zap: not a fat ZAP with number keys"));
+    }
+    if max_block > crate::fatzap::MAX_ZAP_BLOCKS {
+        return Err(Error::Corrupt("zap: more blocks than a ZAP holds"));
     }
     for id in 1..=max_block {
         let b = blocks.get(id)?;

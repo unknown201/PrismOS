@@ -70,6 +70,9 @@ struct Xdr<'a> {
     at: usize,
 }
 
+/// The most name/value pairs one list may hold (a pool's have tens; review 3, M1).
+const MAX_PAIRS: usize = 4096;
+
 impl Xdr<'_> {
     fn u32(&mut self) -> Result<u32> {
         let v = self.b.get(self.at..self.at + 4).ok_or(Error::Corrupt("label: name/value list cut short"))?;
@@ -99,6 +102,11 @@ impl Xdr<'_> {
             if encoded == 0 && decoded == 0 {
                 return Ok(pairs);
             }
+            // A pool's lists hold tens of pairs; a disk that claims thousands is not read
+            // (review 3, M1).
+            if pairs.len() >= MAX_PAIRS {
+                return Err(Error::Corrupt("label: too many name/value pairs"));
+            }
             let name = self.string()?;
             let (kind, count) = (self.u32()?, self.u32()?);
             let value = match kind {
@@ -114,9 +122,15 @@ impl Xdr<'_> {
                 }
                 _ => Value::Other,
             };
-            // Nested lists carry their own length; everything else ends where its pair does.
+            // Nested lists carry their own length; everything else ends where its pair does,
+            // which is past what was read of it: a pair whose length points back (0, say)
+            // went round the same bytes for ever (review 3, M1).
             if !matches!(kind, 19 | 20) {
-                self.at = start + encoded;
+                let end = start.checked_add(encoded).ok_or(Error::Corrupt("label: a pair past the end"))?;
+                if end < self.at {
+                    return Err(Error::Corrupt("label: a pair shorter than what it holds"));
+                }
+                self.at = end;
             }
             pairs.push((name, value));
         }
@@ -191,7 +205,13 @@ pub fn edit_config(region: &[u8], edits: &[(&str, NewValue)]) -> Result<Vec<u8>>
                     x.list(1)?;
                 }
             }
-            _ => x.at = start + encoded,
+            _ => {
+                let end = start.checked_add(encoded).ok_or(Error::Corrupt("label: a pair past the end"))?;
+                if end < x.at {
+                    return Err(Error::Corrupt("label: a pair shorter than what it holds"));
+                }
+                x.at = end;
+            }
         }
         match edits.iter().position(|e| e.0 == name) {
             Some(i) => {
@@ -405,6 +425,34 @@ mod tests {
         out.extend_from_slice(&(p.len() as u32 + 8).to_be_bytes());
         out.extend_from_slice(&1u32.to_be_bytes());
         out.extend_from_slice(&p);
+    }
+
+    #[test]
+    fn a_pair_that_does_not_move_on_is_corrupt() {
+        // Review 3, M1: a pair whose encoded size is 0 (or less than what it holds) sent
+        // the decoder back to its start for ever; it is refused, and the decoder ends.
+        let mut b = Vec::new();
+        b.extend_from_slice(&0u32.to_be_bytes()); // version
+        b.extend_from_slice(&1u32.to_be_bytes()); // flags
+        b.extend_from_slice(&0u32.to_be_bytes()); // encoded: 0
+        b.extend_from_slice(&1u32.to_be_bytes()); // decoded
+        string(&mut b, "txg");
+        b.extend_from_slice(&8u32.to_be_bytes());
+        b.extend_from_slice(&1u32.to_be_bytes());
+        b.extend_from_slice(&u64v(5));
+        b.extend_from_slice(&[0u8; 8]);
+        let mut x = Xdr { b: &b, at: 0 };
+        assert!(x.list(0).is_err());
+        // Too many pairs: refused, not grown without end.
+        let mut many = Vec::new();
+        many.extend_from_slice(&0u32.to_be_bytes());
+        many.extend_from_slice(&1u32.to_be_bytes());
+        for _ in 0..=MAX_PAIRS {
+            pair(&mut many, "a", 8, 1, &u64v(1));
+        }
+        many.extend_from_slice(&[0u8; 8]);
+        let mut x = Xdr { b: &many, at: 0 };
+        assert!(x.list(0).is_err());
     }
 
     fn u64v(v: u64) -> Vec<u8> {
