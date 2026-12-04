@@ -1,0 +1,190 @@
+"""Build Node.js for PrismOS with the SDK (work in progress: see the stages below).
+
+    cargo xtask sdk
+    python tools/build_node.py configure         # out/node-work/out/Release: ninja files
+    python tools/build_node.py host              # torque, bytecode list, js2c: their outputs
+    python tools/build_node.py ninja <target>... # build targets of them (v8_libbase, libuv, d8, node)
+    python tools/build_node.py diff              # rewrite ports/node/node.patch from out/node-work
+
+Input: Node 26.13.1 unpacked in out/src/node-v26.13.1 (not in the repository; the proposal
+lists where it came from and its digest). out/node-work is the edited copy the build runs
+in; ports/node holds the port: node.patch (the changes to Node's own files),
+platform-prismos.cc (V8's platform file), and libuv's port is ports/libuv.
+
+How it goes (docs/proposals/2026-11-29-native-node.md, "The Node build plan"): Node's
+configure.py writes GCC-style ninja files for the target `prismos` (GYP, flavour by
+--dest-os); the SDK's compilers build everything of the target toolset. The ninja files
+are then changed where they assume a Unix shell on the build PC, and the steps that run
+programs of the host toolset (torque, the bytecode list generator, js2c, mksnapshot) are
+taken out: their outputs are made apart and must be there before ninja runs.
+"""
+import glob
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+OUT = ROOT / 'out'
+SDK = OUT / 'sdk'
+PRISTINE = OUT / 'src/node-v26.13.1'
+PORT = ROOT / 'ports/node'
+WORK = OUT / 'node-work'
+HOST = OUT / 'node-host'
+RELEASE = WORK / 'out/Release'
+
+# The first configuration: as small as it goes; each part is switched back on as its own step.
+CONFIGURE = ['--dest-os=prismos', '--dest-cpu=x64', '--cross-compiling', '--ninja', '--without-intl', '--without-node-snapshot', '--without-node-code-cache',
+             '--without-inspector', '--without-npm', '--without-amaro', '--without-lief', '--without-ffi', '--without-sqlite', '--openssl-no-asm',
+             '--v8-disable-temporal-support', '--fully-static', '--enable-d8']
+
+# Rules of the top ninja file as GYP writes them for a Unix build machine, and what a
+# Windows one can run (ninja starts programs directly there, without a shell; a response
+# file keeps long lists of objects off the command line).
+RULES = {
+    'alink': 'command = $ar rcs $arflags $out @$out.rsp\n  description = AR $out\n  rspfile = $out.rsp\n  rspfile_content = $in',
+    'alink_thin': 'command = $ar rcsT $arflags $out @$out.rsp\n  description = AR $out\n  rspfile = $out.rsp\n  rspfile_content = $in',
+    'link': 'command = $ld $ldflags -o $out @$out.rsp\n  description = LINK $out\n  rspfile = $out.rsp\n  rspfile_content = -Wl,--start-group $in $solibs $libs -Wl,--end-group',
+    'stamp': 'command = cmd /c type nul > $out\n  description = STAMP $out',
+    'copy': 'command = cmd /c copy /y $in $out > nul\n  description = COPY $in $out',
+}
+# Actions that run a program of the host toolset: taken out (see the module text).
+HOST_ACTIONS = ('torque', 'mksnapshot', 'node_js2c', 'bytecode_builtins_list_generator', 'gen-regexp-special-case')
+
+
+def tool(name):
+    found = shutil.which(name)
+    if not found:
+        pattern = rf'C:\Program Files\Microsoft Visual Studio\2022\*\Common7\IDE\CommonExtensions\Microsoft\CMake\{"CMake" + os.sep + "bin" if name == "cmake" else "Ninja"}\{name}.exe'
+        found = next(iter(glob.glob(pattern)), None)
+    if not found:
+        sys.exit(f'build_node: no {name}')
+    return found
+
+
+def statements(text):
+    """A ninja file as its statements: each a first line and its indented lines."""
+    out, lines, i = [], text.split('\n'), 0
+    while i < len(lines):
+        j = i + 1
+        while lines[j - 1].endswith('$') or (j < len(lines) and lines[j].startswith(' ') and lines[j].strip()):
+            j += 1
+        out.append('\n'.join(lines[i:j]))
+        i = j
+    return out
+
+
+def fix_ninja():
+    """Make the generated ninja files runnable by ninja on Windows; take the host actions out."""
+    top = RELEASE / 'build.ninja'
+    out = []
+    for st in statements(top.read_text(encoding='utf-8')):
+        m = re.match(r'rule (\w+)\n', st)
+        if m and m.group(1) in RULES:
+            st = f'rule {m.group(1)}\n  {RULES[m.group(1)]}'
+        # Nothing of the host toolset is built from these files.
+        if st.startswith('subninja obj.host') or re.match(r'build (?:.|\$\n)*?: \w+_host\b', st):
+            continue
+        out.append(st)
+    top.write_text('\n'.join(out), encoding='utf-8', newline='\n')
+    removed, actions = [], {}
+    def windows_quoting(m):
+        # '-DNAME="text"' as a Unix shell reads it, for a program started without one.
+        inner = m.group(1).replace('"', '\\"')
+        return f'"{inner}"' if ' ' in inner else inner
+
+    for path in sorted((RELEASE / 'obj').rglob('*.ninja')):
+        out, gone, changed = [], set(), False
+        text = path.read_text(encoding='utf-8')
+        quoted = re.sub(r"'([^'\n]*)'", windows_quoting, text)
+        text, changed = quoted, quoted != text
+        for st in statements(text):
+            m = re.match(r'rule \$?\s*(\S+)\n', st)
+            if m and '\n  command = cd ' in st:
+                flat = st.replace('$\n', '')
+                command = re.search(r'\n\s*command = (.*)', flat).group(1)
+                # (The program run, or the one deps/v8/tools/run.py is given to run.)
+                words = [w.replace('\\', '/').rsplit('/', 1)[-1] for w in command.split(';', 1)[1].split()[:3]]
+                if any(w in HOST_ACTIONS for w in words):
+                    gone.add(m.group(1))
+                    actions[next(w for w in words if w in HOST_ACTIONS)] = slashes(command)
+                    changed = True
+                    continue
+                # `cd dir; program args` with a Unix shell's quoting: through sh, paths with `/`.
+                command = slashes(command).replace('"', '\\"')
+                rest = '\n'.join(l for l in flat.split('\n')[1:] if not l.strip().startswith('command ='))
+                st = f'rule {m.group(1)}\n  command = sh -c "{command}"\n{rest}'
+                changed = True
+            m = re.match(r'build (?:.|\$\n)*?: \$?\s*(\S+)', st)
+            if m and m.group(1) in gone:
+                removed.append(f'{path.name}: {m.group(1)[:60]}')
+                continue
+            if st.startswith('build ') and 'obj.host' in st:
+                st, changed = re.sub(r'(?:\$\n)?\s+obj\.host\S+', '', st), True
+            out.append(st)
+        if changed:
+            path.write_text('\n'.join(out), encoding='utf-8', newline='\n')
+    (RELEASE / 'host-actions.json').write_text(json.dumps(actions, indent=1), encoding='utf-8')
+    print(f'build_node: ninja files fixed; host actions taken out: {len(removed)}')
+    for r in removed:
+        print('   ', r)
+
+
+def slashes(command):
+    return re.sub(r'\\+', '/', re.sub(r' {2,}', ' ', command))
+
+
+def host():
+    """Run the host tools' steps for the target tree: V8's torque and bytecode list
+    generator and Node's js2c, built as Windows programs in out/node-host (a plain
+    Windows configuration of the same source; their outputs depend on the flags they
+    are given here, not on the system they run on)."""
+    actions = json.loads((RELEASE / 'host-actions.json').read_text(encoding='utf-8'))
+    for name in ('torque', 'bytecode_builtins_list_generator', 'node_js2c'):
+        exe = HOST / 'out/Release' / f'{name}.exe'
+        if not exe.is_file():
+            sys.exit(f'build_node: no {exe} (see the module text)')
+        command = re.sub(rf'(?<=[ ;])(\S*out/Release/{name})(?= )', exe.as_posix(), actions[name], count=1)
+        assert exe.as_posix() in command, command[:300]
+        # (ninja makes the folders of a step's outputs; so must this.)
+        for word in command.split():
+            if 'out/Release/gen/' in word:
+                made = RELEASE / 'gen' / word.split('out/Release/gen/', 1)[1]
+                (made if name == 'torque' else made.parent).mkdir(parents=True, exist_ok=True)
+        print(f'build_node: {name}: {command[:150]}...', flush=True)
+        r = subprocess.run(['sh', '-c', command], cwd=RELEASE, capture_output=True, text=True, errors='replace')
+        if r.returncode:
+            sys.exit(f'build_node: {name} failed ({r.returncode}):\n{(r.stdout + r.stderr)[-3000:]}')
+
+
+def configure():
+    if not WORK.is_dir():
+        sys.exit('build_node: no out/node-work')
+    shutil.copy(PORT / 'platform-prismos.cc', WORK / 'deps/v8/src/base/platform/platform-prismos.cc')
+    shutil.copy(ROOT / 'ports/libuv/prismos.c', WORK / 'deps/uv/src/unix/prismos.c')
+    b = SDK / 'bin'
+    env = dict(os.environ, CC=str(b / 'x86_64-prismos-cc.exe'), CXX=str(b / 'x86_64-prismos-c++.exe'), AR=str(b / 'x86_64-prismos-ar.exe'))
+    r = subprocess.run([sys.executable, 'configure.py'] + CONFIGURE, cwd=WORK, env=env, capture_output=True, text=True, errors='replace')
+    if r.returncode or 'configure completed successfully' not in r.stdout + r.stderr:
+        sys.exit(f'build_node: configure failed:\n{(r.stdout + r.stderr)[-4000:]}')
+    fix_ninja()
+
+
+def ninja(targets):
+    r = subprocess.run([tool('ninja'), '-C', str(RELEASE)] + targets)
+    sys.exit(r.returncode)
+
+
+if __name__ == '__main__':
+    arg = sys.argv[1:]
+    if arg[:1] == ['configure']:
+        configure()
+    elif arg[:1] == ['host']:
+        host()
+    elif arg[:1] == ['ninja']:
+        ninja(arg[1:])
+    else:
+        sys.exit(__doc__)

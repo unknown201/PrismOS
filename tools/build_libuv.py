@@ -36,6 +36,21 @@ MANIFEST = ('# libuv test runner (tools/build_libuv.py): it starts each test as 
             f'[program]\nname = "{RUNNER}"\nservices = ["store", "spawn", "net"]\n')
 
 
+SERVICE = 'uv-tests'
+SERVICE_MANIFEST = f'''# libuv test runner as a service (tools/build_libuv.py): the whole suite, on a network.
+[program]
+name = "{SERVICE}"
+kind = "service"
+singleton = true
+network = "dhcp"
+
+[[component]]
+name = "{SERVICE}"
+binary = "{RUNNER}"
+services = ["store", "spawn", "net"]
+'''
+
+
 def tool(name):
     found = shutil.which(name)
     if not found:
@@ -70,7 +85,7 @@ def diff():
         text = r.stdout
         # Paths as `git apply -p1` wants them, whatever the two folders are called.
         text = re.sub(r'^diff --git .*$', f'diff --git a/{rel} b/{rel}', text, count=1, flags=re.M)
-        text = re.sub(r'^--- .*$', f'--- a/{rel}', text, count=1, flags=re.M)
+        text = re.sub(r'^--- .*$', f'--- a/{rel}' if old.is_file() else '--- /dev/null', text, count=1, flags=re.M)
         text = re.sub(r'^\+\+\+ .*$', f'+++ b/{rel}', text, count=1, flags=re.M)
         parts.append(text)
     (PORT / 'prismos.patch').write_text(''.join(parts), encoding='utf-8', newline='\n')
@@ -98,6 +113,9 @@ def build():
     manifest = BUILD / 'runner.manifest.toml'
     manifest.write_text(MANIFEST, newline='\n')
     run(['cargo', 'xtask', 'sdk-add', BUILD / 'build' / RUNNER, manifest])
+    # The same program as a service with an address of its own: the tests that listen and
+    # connect need a network, which a program started at the console has not.
+    (OUT / 'sdk-programs' / f'{SERVICE}.manifest.toml').write_text(SERVICE_MANIFEST, newline=chr(10))
     print(f'build_libuv: libuv.a and headers in out/libuv/stage; {RUNNER} staged in out/sdk-programs')
 
 

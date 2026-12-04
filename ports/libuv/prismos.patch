@@ -1,8 +1,8 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index 9b38b55..57cf561 100644
+index 9b38b55..97dd444 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -410,6 +410,16 @@ if(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+@@ -410,6 +410,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
         src/unix/sunos.c)
  endif()
  
@@ -11,26 +11,40 @@ index 9b38b55..57cf561 100644
 +  list(APPEND uv_sources
 +       src/unix/prismos.c
 +       src/unix/no-fsevents.c
-+       src/unix/no-proctitle.c
-+       src/unix/posix-hrtime.c
-+       src/unix/posix-poll.c)
++       src/unix/no-proctitle.c)
 +endif()
 +
  if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
    list(APPEND uv_defines _BSD_SOURCE)
    list(APPEND uv_libraries bsd network)
+diff --git a/include/uv/prismos.h b/include/uv/prismos.h
+new file mode 100644
+index 0000000..a9304ca
+--- /dev/null
++++ b/include/uv/prismos.h
+@@ -0,0 +1,9 @@
++/* libuv on PrismOS: the loop's own fields (src/unix/prismos.c). */
++
++#ifndef UV_PRISMOS_H
++#define UV_PRISMOS_H
++
++#define UV_PLATFORM_LOOP_FIELDS                                               \
++  void* prismos_inv;  /* used by uv__platform_invalidate_fd() */              \
++
++#endif /* UV_PRISMOS_H */
 diff --git a/include/uv/unix.h b/include/uv/unix.h
-index c6ba419..cc89c7d 100644
+index c6ba419..4aef0f0 100644
 --- a/include/uv/unix.h
 +++ b/include/uv/unix.h
-@@ -66,6 +66,7 @@
-       defined(__MSYS__)   || \
-       defined(__HAIKU__)  || \
+@@ -68,6 +68,8 @@
        defined(__QNX__)    || \
-+      defined(__prismos__) || \
        defined(__GNU__)
  # include "uv/posix.h"
++#elif defined(__prismos__)
++# include "uv/prismos.h"
  #endif
+ 
+ #ifndef NI_MAXHOST
 diff --git a/src/unix/process.c b/src/unix/process.c
 index 539e7d9..eff1054 100644
 --- a/src/unix/process.c
