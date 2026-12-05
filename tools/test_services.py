@@ -114,7 +114,9 @@ def redis_cases(port, seconds, report):
     # Pipelined load on one connection, then many connections at once.
     done, start = 0, time.monotonic()
     while time.monotonic() - start < seconds:
-        r.send(*[('SET', f'k{done + i}', 'v' * 64) for i in range(1000)])
+        # (A million keys at most: as many keys as ten seconds allow is about 350 MiB at
+        # 220,000 a second, which is redis's whole memory budget here, and it ended there.)
+        r.send(*[('SET', f'k{(done + i) % 1000000}', 'v' * 64) for i in range(1000)])
         assert all(r.reply() == b'OK' for _ in range(1000))
         done += 1000
     rate = done / (time.monotonic() - start)
@@ -129,7 +131,7 @@ def redis_cases(port, seconds, report):
     assert r.call('GET', 'shared') == str(rounds * 50).encode()
     report(f'50 connections: {rounds * 100} commands in {seconds} s, {rounds * 100 / (time.monotonic() - start):.0f}/s')
     for c in clients: c.s.close()
-    assert r.call('DBSIZE') >= done
+    assert r.call('DBSIZE') >= min(done, 1000000)
     # A snapshot in the foreground and one from a forked child (copy-on-write under load).
     assert r.call('SAVE') == b'OK'
     assert r.call('BGSAVE').startswith(b'Background saving')
@@ -141,7 +143,7 @@ def redis_cases(port, seconds, report):
         time.sleep(.2)
     assert 'rdb_bgsave_in_progress:0' in persistence and 'rdb_last_bgsave_status:ok' in persistence, persistence
     report('SAVE and BGSAVE OK')
-    return done
+    return min(done, 1000000)
 
 
 def request(port, method, path, body=None, headers=None, timeout=60):
