@@ -27,6 +27,7 @@ extern crate alloc;
 
 mod access;
 mod blkdev;
+mod watch;
 
 use alloc::boxed::Box;
 use alloc::string::{String, ToString};
@@ -644,6 +645,7 @@ fn parse(msg: &ipc::Reply) -> Req {
             _ => 1,
         }),
         s::RESOLVE | s::LIST | s::ALIAS_DEL | s::MKDIR | s::RMDIR | s::INSTALLED | s::UNLOCK => Some(0),
+        s::WATCH => Some(1),
         s::SNAPSHOT => Some(1),
         s::FIND => Some(4),
         s::SYNC_NEED => Some(0),
@@ -759,6 +761,20 @@ struct Server<'a> {
     pool: &'a mut Pool,
     acc: &'a mut Access,
     c: Caller,
+    badge: u64,
+}
+
+/// A watch a change concerns, as found before the change (`Server::watched`).
+struct Hit {
+    watch: u64,
+    badge: u64,
+    /// The entry of the watched folder (empty: the watched path itself).
+    name: String,
+    /// The change is further below that entry, which is a folder at `child`: it was
+    /// there before the change, or not.
+    deep: bool,
+    child: String,
+    was: bool,
 }
 
 impl Server<'_> {
@@ -984,6 +1000,63 @@ impl Server<'_> {
         self.pool.size(n).map_err(errno)
     }
 
+    /// The watches a change at `path` concerns (`watch.rs`); asked before the change.
+    fn watched(&mut self, path: &str) -> Vec<Hit> {
+        if watch::none() {
+            return Vec::new();
+        }
+        let mut hits = Vec::new();
+        for (id, badge, at) in watch::matching(path) {
+            let rest = if path.len() == at.len() { "" } else { &path[if at == "/" { 1 } else { at.len() + 1 }..] };
+            let (name, deep) = match rest.split_once('/') {
+                Some((first, _)) => (first, true),
+                None => (rest, false),
+            };
+            let child = join(&at, name);
+            let was = deep && self.pool.resolve(&child).is_ok();
+            hits.push(Hit { watch: id, badge, name: String::from(name), deep, child, was });
+        }
+        hits
+    }
+
+    /// After the change: queues `kind` for those of `hits` whose watcher may know. A
+    /// watcher is told of what its own principal did, of a change to a node it may read
+    /// (`who`: the node's owner and tags), and of everything when it may do everything.
+    fn changed(&mut self, hits: Vec<Hit>, kind: u64, who: Option<&(u32, Vec<String>)>) {
+        for h in hits {
+            let wc = self.acc.caller(h.badge);
+            let own = wc.class != Class::Guest && wc.principal == self.c.principal;
+            if !(wc.full() || own || who.is_some_and(|(owner, tags)| self.acc.can_read(wc, *owner, tags))) {
+                continue;
+            }
+            let kind = if h.deep {
+                // Below an entry folder: only that the folder came or went is the
+                // watched folder's change.
+                match (h.was, self.pool.resolve(&h.child).is_ok()) {
+                    (false, true) => s::CHANGE_CREATED | s::CHANGE_FOLDER,
+                    (true, false) => s::CHANGE_REMOVED | s::CHANGE_FOLDER,
+                    _ => continue,
+                }
+            } else {
+                kind
+            };
+            watch::push(h.watch, kind, &h.name);
+        }
+    }
+
+    /// A change to a node's content or attributes: told under each of its names.
+    fn node_changed(&mut self, node: u64, kind: u64) {
+        if watch::none() {
+            return;
+        }
+        let Ok(st) = self.pool.stat(node) else { return };
+        let who = self.pool.owner_tags(node).ok();
+        for alias in st.aliases {
+            let hits = self.watched(&alias);
+            self.changed(hits, kind, who.as_ref());
+        }
+    }
+
     fn handle(&mut self, q: Req) -> R<Out> {
         self.check(&q)?;
         let w = q.w;
@@ -1039,6 +1112,7 @@ impl Server<'_> {
                     self.area(&alias)?;
                 }
                 self.acc.fits(owner, 0, 1).map_err(|e| (EDQUOT, e))?;
+                let hits = if alias.is_empty() { Vec::new() } else { self.watched(&alias) };
                 let id = self.pool.create(owner, &tags, None).map_err(errno)?;
                 if !alias.is_empty()
                     && let Err(e) = self.pool.alias_set(id, &alias, w[0] & s::CREATE_REPLACE != 0)
@@ -1047,6 +1121,8 @@ impl Server<'_> {
                     return Err(errno(e));
                 }
                 self.acc.charge(owner, 0, 1);
+                let who = self.pool.owner_tags(id).ok();
+                self.changed(hits, s::CHANGE_CREATED, who.as_ref());
                 Ok(words(&[id]))
             }
             s::OPEN => {
@@ -1078,6 +1154,7 @@ impl Server<'_> {
                 let (owner, old) = self.quota_room(id, w[1], q.data.len() as u64)?;
                 let size = self.write(w[0], w[1], &q.data)?;
                 self.acc.charge(owner, size as i64 - old as i64, 0);
+                self.node_changed(id, s::CHANGE_MODIFIED);
                 Ok(words(&[q.data.len() as u64, size]))
             }
             s::READ_FRAME => {
@@ -1097,6 +1174,7 @@ impl Server<'_> {
                 let (owner, old) = self.quota_room(id, 0, w[1])?;
                 if w[0] & s::NODE != 0 { self.pool.truncate_at(w[0] & !s::NODE, w[1]) } else { self.pool.truncate(Handle(w[0]), w[1]) }.map_err(errno)?;
                 self.settle(id, owner, old);
+                self.node_changed(id, s::CHANGE_MODIFIED);
                 Ok(Out::default())
             }
             s::DURABLE => self.pool.durable(prism_casfs::Trigger::Explicit).map(|_| Out::default()).map_err(errno),
@@ -1123,6 +1201,7 @@ impl Server<'_> {
                 let (size, digest) = match self.pool.close(Handle(w[0])).map_err(errno)? {
                     Some(r) => {
                         stamp(self.pool, node);
+                        self.node_changed(node, s::CHANGE_CLOSED);
                         r
                     }
                     None => match self.pool.stat(node) {
@@ -1167,13 +1246,19 @@ impl Server<'_> {
                 let i = q.data.iter().position(|&b| b == 0).unwrap_or(q.data.len());
                 let key = String::from_utf8_lossy(&q.data[..i]).into_owned();
                 let value = q.data.get(i + 1..).unwrap_or(&[]);
-                self.pool.set_attr(w[0], &key, value).map(|_| Out::default()).map_err(errno)
+                self.pool.set_attr(w[0], &key, value).map_err(errno)?;
+                self.node_changed(w[0], s::CHANGE_ATTR);
+                Ok(Out::default())
             }
             s::GETATTR => match self.pool.get_attr(w[0], &q.text).map_err(errno)? {
                 Some(v) => Ok(with_bytes(&[], v)),
                 None => fail(ENOENT, "no such attribute"),
             },
-            s::DELATTR => self.pool.del_attr(w[0], &q.text).map(|_| Out::default()).map_err(errno),
+            s::DELATTR => {
+                self.pool.del_attr(w[0], &q.text).map_err(errno)?;
+                self.node_changed(w[0], s::CHANGE_ATTR);
+                Ok(Out::default())
+            }
             s::ATTRS => {
                 let mut b = Vec::new();
                 for (k, v) in self.pool.attrs(w[0]).map_err(errno)? {
@@ -1262,14 +1347,20 @@ impl Server<'_> {
                     Ok(Entry::Node(o)) if o != w[0] => o,
                     _ => 0,
                 };
+                let hits = self.watched(&path);
                 self.pool.alias_set(w[0], &path, w[1] == 1).map_err(errno)?;
+                let who = self.pool.owner_tags(w[0]).ok();
+                self.changed(hits, s::CHANGE_CREATED, who.as_ref());
                 Ok(words(&[before]))
             }
             s::ALIAS_DEL => {
                 let path = self.path(&q.text);
                 self.area(&path)?;
                 let Entry::Node(n) = self.pool.resolve(&path).map_err(errno)? else { return fail(EISDIR, "is a folder") };
+                let hits = self.watched(&path);
                 self.pool.alias_del(&path).map_err(errno)?;
+                let who = self.pool.owner_tags(n).ok();
+                self.changed(hits, s::CHANGE_REMOVED, who.as_ref());
                 Ok(words(&[n]))
             }
             s::ALIAS_MOVE => {
@@ -1282,19 +1373,56 @@ impl Server<'_> {
                     Ok(Entry::Node(o)) if Entry::Node(o) != src => o,
                     _ => 0,
                 };
+                let (left, arrived) = (self.watched(&from), self.watched(&to));
                 self.pool.alias_move(&from, &to, w[0] == 1).map_err(errno)?;
+                let (who, folder) = match src {
+                    Entry::Node(n) => (self.pool.owner_tags(n).ok(), 0),
+                    Entry::Folder(_) => (None, s::CHANGE_FOLDER),
+                };
+                self.changed(left, s::CHANGE_MOVED_FROM | folder, who.as_ref());
+                self.changed(arrived, s::CHANGE_MOVED_TO | folder, who.as_ref());
                 Ok(words(&[replaced]))
             }
             s::MKDIR | s::RMDIR => {
                 let path = self.path(&q.text);
                 self.area(&path)?;
-                if q.label == s::MKDIR { self.pool.mkdir(&path) } else { self.pool.rmdir(&path) }.map(|_| Out::default()).map_err(errno)
+                let hits = self.watched(&path);
+                if q.label == s::MKDIR { self.pool.mkdir(&path) } else { self.pool.rmdir(&path) }.map_err(errno)?;
+                self.changed(hits, if q.label == s::MKDIR { s::CHANGE_CREATED } else { s::CHANGE_REMOVED } | s::CHANGE_FOLDER, None);
+                Ok(Out::default())
             }
             s::DELETE => {
                 let (owner, size) = (self.pool.owner(w[0]).map_err(errno)?, self.pool.size(w[0]).map_err(errno)?);
+                let mut hits = Vec::new();
+                let mut who = None;
+                if !watch::none() {
+                    who = self.pool.owner_tags(w[0]).ok();
+                    for alias in self.pool.stat(w[0]).map(|st| st.aliases).unwrap_or_default() {
+                        hits.extend(self.watched(&alias));
+                    }
+                }
                 self.pool.delete(w[0]).map_err(errno)?;
                 self.acc.charge(owner, -(size as i64), -1);
+                self.changed(hits, s::CHANGE_REMOVED, who.as_ref());
                 Ok(Out::default())
+            }
+            s::WATCH => {
+                let ntf = q.frame.ok_or((EINVAL, String::from("no notification")))?;
+                // Only what the caller may look up; a guest has nothing of its own to watch.
+                let r = if self.c.class == Class::Guest { fail(EACCES, "guests cannot watch") } else { self.resolve(&q.text).map(|_| ()) };
+                if let Err(e) = r {
+                    let _ = cap::delete(ntf);
+                    return Err(e);
+                }
+                let path = self.path(q.text.trim());
+                Ok(words(&[watch::add(self.badge, path, ntf, w[0])]))
+            }
+            s::WATCH_READ => match watch::read(self.badge, w[0], room(3)) {
+                Some((n, lost, more, b)) => Ok(with_bytes(&[n, lost as u64, more as u64], b)),
+                None => fail(ENOENT, "no such watch"),
+            },
+            s::UNWATCH => {
+                if watch::remove(self.badge, w[0]) { Ok(Out::default()) } else { fail(ENOENT, "no such watch") }
             }
             s::HISTORY => {
                 let mut b = String::new();
@@ -1529,6 +1657,7 @@ impl Server<'_> {
         let (owner, old) = self.quota_room(id, off, len)?;
         let size = self.write_frame(h, off, len as usize, frame)?;
         self.acc.charge(owner, size as i64 - old as i64, 0);
+        self.node_changed(id, s::CHANGE_MODIFIED);
         Ok(size)
     }
 
@@ -1649,7 +1778,7 @@ fn serve(pool: &mut Pool, ep: CapSlot, msg: ipc::Reply) -> ! {
         *pool.io_meta.borrow_mut() = Default::default();
         *pool.io_data.borrow_mut() = Default::default();
         let started = prism_rt::sys::uptime_us();
-        let r = Server { pool: &mut *pool, acc: &mut acc, c }.handle(req);
+        let r = Server { pool: &mut *pool, acc: &mut acc, c, badge }.handle(req);
         let took = prism_rt::sys::uptime_us().saturating_sub(started);
         if work_done(label, took) {
             // Where the bytes went (docs/proposals/2026-11-13-linuxd-waiting-core.md 5.5):

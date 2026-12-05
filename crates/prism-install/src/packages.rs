@@ -114,7 +114,7 @@ pub const PACKAGES: &[Package] = &[
     Package {
         programs: &["posix-check"],
         c_programs: &["c-hello", "c-libc-check", "c-spawn-check", "c-signal-check", "c-posix-check"],
-        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-sock-check", "c-sock-child"],
+        manifests: &["posix-jit", "posix-jit-wx", "posix-serve", "c-spawn-net", "c-spawn-nospawn", "c-spawn-wx", "c-spawn-wx-child", "c-posix-solo", "c-app-check", "c-links-check", "c-watch-check", "c-sock-check", "c-sock-child"],
         linux: &["fsbench-linux"],
         ..pkg(VOLUME_TESTS, &[])
     },

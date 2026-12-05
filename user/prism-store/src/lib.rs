@@ -533,6 +533,34 @@ impl Store {
         Ok(self.call(ipc::Message::new(s::ALIAS_MOVE).word(replace as u64).bytes(body.as_bytes()))?.word(0))
     }
 
+    /// Change notices for `path` (a folder: its entries too): `ntf` is signalled with `bits`
+    /// when some are queued. Returns the watch.
+    pub fn watch(&self, path: &str, ntf: CapSlot, bits: u64) -> R<u64> {
+        Ok(self.call(ipc::Message::new(s::WATCH).word(bits).bytes(path.as_bytes()).cap(ntf))?.word(0))
+    }
+
+    /// The notices queued for a watch, (CHANGE_* bits, entry name) each, and whether some
+    /// were dropped.
+    pub fn watch_read(&self, watch: u64) -> R<(Vec<(u64, String)>, bool)> {
+        let (mut out, mut lost) = (Vec::new(), false);
+        loop {
+            let r = self.call(ipc::Message::new(s::WATCH_READ).word(watch))?;
+            lost |= r.word(1) == 1;
+            for e in bytes(&r, 3).split(|&c| c == 0).filter(|e| !e.is_empty()) {
+                let line = String::from_utf8_lossy(e);
+                let (kind, name) = line.split_once(' ').unwrap_or((&line, ""));
+                out.push((kind.parse().unwrap_or(0), name.to_string()));
+            }
+            if r.word(2) != 1 || r.word(0) == 0 {
+                return Ok((out, lost));
+            }
+        }
+    }
+
+    pub fn unwatch(&self, watch: u64) -> R<()> {
+        self.call(ipc::Message::new(s::UNWATCH).word(watch)).map(|_| ())
+    }
+
     pub fn mkdir(&self, path: &str) -> R<()> {
         self.call(ipc::Message::new(s::MKDIR).bytes(path.as_bytes())).map(|_| ())
     }

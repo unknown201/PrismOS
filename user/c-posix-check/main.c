@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/file.h>
+#include <sys/inotify.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -866,8 +867,139 @@ static void links(const char *base)
 	step("everything removed again", rmdir("L") == 0, "%d", errno);
 }
 
+/* inotify (`run c-posix-check watch`): the C library's, on the store's change notices. */
+static char seen_name[256];
+static unsigned seen_mask, seen_cookie;
+static int seen_wd;
+static char pending[4096];
+static size_t pending_at, pending_len;
+
+/* The next event of `fd` within a second: 1, or 0 when none came. */
+static int event(int fd)
+{
+	if (pending_at >= pending_len) {
+		struct pollfd p = { .fd = fd, .events = POLLIN };
+		if (poll(&p, 1, 1000) <= 0) return 0;
+		ssize_t n = read(fd, pending, sizeof pending);
+		if (n <= 0) return 0;
+		pending_at = 0, pending_len = (size_t)n;
+	}
+	const struct inotify_event *e = (const void *)(pending + pending_at);
+	seen_wd = e->wd, seen_mask = e->mask, seen_cookie = e->cookie;
+	snprintf(seen_name, sizeof seen_name, "%s", e->len ? e->name : "");
+	pending_at += sizeof *e + e->len;
+	return 1;
+}
+
+/* The next event is `mask` for `name` on `wd`. */
+static int is_event(int fd, int wd, unsigned mask, const char *name)
+{
+	return event(fd) && seen_wd == wd && seen_mask == mask && !strcmp(seen_name, name);
+}
+
+static void watch(const char *base)
+{
+	char buf[64];
+	mkdir("/var", 0755);
+	mkdir(base, 0755);
+	chdir(base);
+	const char *old[] = { "W/a", "W/b", "W/d/x", "W/f", "W/link", NULL };
+	for (int i = 0; old[i]; i++) unlink(old[i]);
+	rmdir("W/d"); rmdir("W");
+	int ok = mkdir("W", 0755) == 0;
+	int fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+	int wd = inotify_add_watch(fd, "W", IN_ALL_EVENTS);
+	ssize_t n = read(fd, buf, sizeof buf);
+	step("an instance, a watch on a folder, and nothing to read yet (EAGAIN)", ok && fd >= 0 && wd > 0 && n == -1 && errno == EAGAIN, "%d %d %d", fd, wd, errno);
+
+	int f = open("W/a", O_WRONLY | O_CREAT, 0644);
+	ok = is_event(fd, wd, IN_CREATE, "a");
+	write(f, "one", 3);
+	ok = ok && is_event(fd, wd, IN_MODIFY, "a");
+	close(f);
+	ok = ok && is_event(fd, wd, IN_CLOSE_WRITE, "a");
+	step("a file made, written and closed: IN_CREATE, IN_MODIFY, IN_CLOSE_WRITE with its name", ok, "%x %s", seen_mask, seen_name);
+
+	chmod("W/a", 0600);
+	step("chmod: IN_ATTRIB", is_event(fd, wd, IN_ATTRIB, "a"), "%x %s", seen_mask, seen_name);
+
+	rename("W/a", "W/b");
+	ok = is_event(fd, wd, IN_MOVED_FROM, "a");
+	unsigned cookie = seen_cookie;
+	ok = ok && is_event(fd, wd, IN_MOVED_TO, "b") && cookie != 0 && seen_cookie == cookie;
+	step("rename: IN_MOVED_FROM and IN_MOVED_TO with one cookie", ok, "%x %s %u %u", seen_mask, seen_name, cookie, seen_cookie);
+
+	mkdir("W/d", 0755);
+	ok = is_event(fd, wd, IN_CREATE | IN_ISDIR, "d");
+	put_file("W/d/x", "below");
+	unlink("W/d/x");
+	rmdir("W/d");
+	ok = ok && is_event(fd, wd, IN_DELETE | IN_ISDIR, "d");
+	step("a folder made and removed: IN_CREATE and IN_DELETE with IN_ISDIR; what happens inside it is not this folder's", ok, "%x %s", seen_mask, seen_name);
+
+	symlink("b", "W/link");
+	ok = is_event(fd, wd, IN_CREATE, "link");
+	/* (A link is a file with a mode: its making is also a write and an attribute.) */
+	while (event(fd) && !strcmp(seen_name, "link")) ;
+	pending_at = pending_len;
+	unlink("W/link");
+	ok = ok && is_event(fd, wd, IN_DELETE, "link");
+	unlink("W/b");
+	ok = ok && is_event(fd, wd, IN_DELETE, "b");
+	step("a link made and removed, a file removed: IN_CREATE, IN_DELETE", ok, "%x %s", seen_mask, seen_name);
+
+	put_file("W/f", "file");
+	while (event(fd)) ;
+	int wf = inotify_add_watch(fd, "W/f", IN_MODIFY | IN_DELETE_SELF);
+	int again = inotify_add_watch(fd, "W/f", IN_MODIFY | IN_DELETE_SELF);
+	f = open("W/f", O_WRONLY | O_APPEND);
+	write(f, "more", 4);
+	close(f);
+	ok = wf > 0 && wf != wd && again == wf;
+	int both = 0;
+	/* The file's own watch and the folder's both tell of the write. */
+	for (int i = 0; i < 2 && event(fd); i++)
+		both |= (seen_wd == wf && seen_mask == IN_MODIFY && !seen_name[0]) ? 1 : (seen_wd == wd && seen_mask == IN_MODIFY && !strcmp(seen_name, "f")) ? 2 : 4;
+	step("a watch on a file: IN_MODIFY without a name, beside the folder's with it; the same path again is the same watch", ok && both == 3, "%d %d %d", wf, again, both);
+	while (event(fd)) ;
+	unlink("W/f");
+	int self = 0, ignored = 0, in_folder = 0;
+	while (event(fd)) {
+		if (seen_wd == wf && seen_mask == IN_DELETE_SELF) self++;
+		if (seen_wd == wf && seen_mask == IN_IGNORED) ignored++;
+		if (seen_wd == wd && seen_mask == IN_DELETE) in_folder++;
+	}
+	step("the watched file removed: IN_DELETE_SELF, then IN_IGNORED; the folder's IN_DELETE", self == 1 && ignored == 1 && in_folder == 1, "%d %d %d", self, ignored, in_folder);
+
+	int e1 = inotify_add_watch(fd, "W", IN_ACCESS | IN_OPEN) == -1 ? errno : 0;
+	int e2 = inotify_add_watch(fd, "W/missing", IN_CREATE) == -1 ? errno : 0;
+	put_file("W/f", "file");
+	int e3 = inotify_add_watch(fd, "W/f", IN_CREATE | IN_ONLYDIR) == -1 ? errno : 0;
+	int e4 = inotify_add_watch(0, "W", IN_CREATE) == -1 ? errno : 0;
+	step("refused: only the reading events (ENOSYS, not built), a path that is not there (ENOENT), IN_ONLYDIR on a file (ENOTDIR), not an instance (EINVAL)",
+	     e1 == ENOSYS && e2 == ENOENT && e3 == ENOTDIR && e4 == EINVAL, "%d %d %d %d", e1, e2, e3, e4);
+	int out = inotify_add_watch(fd, "/var/c-links-check", IN_CREATE);
+	int oe = errno, direct = access("/var/c-links-check", F_OK), de = errno;
+	step("a folder this program may not see is not watched either (as its lookup)", (out == -1) == (direct == -1), "%d %d, %d %d", out, oe, direct, de);
+	if (out > 0) inotify_rm_watch(fd, out);
+
+	while (event(fd)) ;
+	int r = inotify_rm_watch(fd, wd);
+	ok = r == 0 && is_event(fd, wd, IN_IGNORED, "");
+	unlink("W/f");
+	ok = ok && !event(fd) && inotify_rm_watch(fd, wd) == -1 && errno == EINVAL;
+	step("a watch removed: IN_IGNORED, no more events, and removing it again is EINVAL", ok, "%d %x", r, seen_mask);
+	close(fd);
+	rmdir("W");
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "watch")) {
+		watch(argc > 2 ? argv[2] : DIR);
+		puts(failed ? "c-posix-check: watch FAILED" : "c-posix-check: watch OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "links")) {
 		links(argc > 2 ? argv[2] : DIR);
 		puts(failed ? "c-posix-check: links FAILED" : "c-posix-check: links OK");

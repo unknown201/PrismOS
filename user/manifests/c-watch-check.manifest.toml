@@ -1,0 +1,12 @@
+# Test (`run c-watch-check` prints `c-posix-check: watch OK`): inotify as a service sees
+# it, in its own home (docs/proposals/2026-11-29-native-node.md, "Watching files").
+[program]
+name = "c-watch-check"
+kind = "service"
+singleton = true
+
+[[component]]
+name = "c-watch-check"
+binary = "c-posix-check"
+args = "watch /var/c-watch-check"
+services = ["store"]

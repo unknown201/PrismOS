@@ -228,6 +228,8 @@ pub enum Obj {
     Console(Arc<crate::tty::Tty>),
     /// A listening stream socket with a name (`unix.rs`).
     Listener(Arc<crate::unix::Listener>),
+    /// An inotify instance (`watch.rs`).
+    Watch(Arc<crate::watch::Instance>),
 }
 
 impl Pipe {
@@ -502,6 +504,7 @@ impl Obj {
             Obj::Pair { rx, tx } => [Some(&rx.wake), Some(&tx.wake)],
             Obj::Console(t) => [Some(&t.wake), None],
             Obj::Listener(l) => [Some(&l.wake), None],
+            Obj::Watch(i) => [Some(&i.wake), None],
         }
     }
 
@@ -541,6 +544,13 @@ impl Obj {
             Obj::Console(t) => EPOLLOUT | (if t.readable() { EPOLLIN } else { 0 }) | (if t.closed() { EPOLLHUP } else { 0 }),
             Obj::Listener(l) => {
                 if l.pending() {
+                    EPOLLIN
+                } else {
+                    0
+                }
+            }
+            Obj::Watch(i) => {
+                if i.readable() {
                     EPOLLIN
                 } else {
                     0
@@ -604,6 +614,7 @@ impl Obj {
             Obj::Console(t) => t.read(nonblock, out),
             Obj::PipeWrite(_) => Err(crate::EBADF),
             Obj::Listener(_) => Err(EINVAL),
+            Obj::Watch(i) => i.read(nonblock, out),
         }
     }
 
@@ -636,7 +647,7 @@ impl Obj {
                     }
                 }
             }
-            Obj::Timer(_) | Obj::PipeRead(_) | Obj::Console(_) => Err(crate::EBADF),
+            Obj::Timer(_) | Obj::PipeRead(_) | Obj::Console(_) | Obj::Watch(_) => Err(crate::EBADF),
             Obj::Listener(_) => Err(EINVAL),
             Obj::PipeWrite(p) | Obj::Pair { tx: p, .. } => p.write(nonblock, data),
         }
@@ -662,6 +673,7 @@ impl Obj {
         match self {
             // (A listener's name goes when the last holder of it does: `unix.rs`.)
             Obj::Event(_) | Obj::Timer(_) | Obj::Console(_) | Obj::Listener(_) => {}
+            Obj::Watch(i) => i.close(),
             Obj::PipeRead(p) => p.close_ends(link::END_READ),
             Obj::PipeWrite(p) => p.close_ends(link::END_WRITE),
             Obj::Pair { .. } => {

@@ -1923,6 +1923,65 @@ own budget. The file is not read again.
 
 What is left of a child's start is Node's own bootstrap (the next section).
 
+## Watching files (built 2026-12-05)
+
+`fs.watch` works natively. Three layers, no kernel change, nothing through linuxd:
+
+1. **The store tells of changes** (casd, `user/casd/src/watch.rs`; three new store
+   requests, `WATCH`, `WATCH_READ`, `UNWATCH` in `prism_abi::store`). A program names a
+   folder or a file it may look up and hands over one of its notifications. Every change
+   at that path or to an entry of that folder is queued for it: created, removed,
+   content written, attribute set, renamed from, renamed to, closed after writing, and
+   whether the entry is a folder. The notification is signalled when the queue stops
+   being empty; the program reads the queue. What happens deeper below is not told,
+   except that an entry folder appears or goes.
+2. **inotify in the C library** (`user/prism-posix/src/watch.rs`): an instance is one of
+   the program's own waitable things, so `read`, `poll` and `epoll` work on it as on a
+   pipe. One thread of the library sleeps on the notification and turns notices into
+   `struct inotify_event`s.
+3. **libuv's watcher** (`ports/libuv/prismos.c`, in place of `no-fsevents.c`): libuv's
+   Linux code for inotify, with its bookkeeping kept in the platform file.
+
+Why the store and not a watcher inside the program (as linuxd's inotify is): a program
+that only sees its own changes cannot watch what a person, another program or another
+process of its own writes, which is what watchers are for. `node-watch` checks that a
+child process's change is seen.
+
+Isolation. A watch is taken only on a path the caller's own lookup finds (a guest has
+none). A watcher is told of a change only when its own principal made it, when it may
+read the node that changed, or when it may do everything; the check is made at each
+change, with the access table as it is then. So a program learns nothing of files it
+cannot read, also not their names or that something happened. A program that ends
+without removing its watches leaves them in casd (casd is not told when a process ends);
+they are bounded: a principal holds 2,048 at most and one more ends its oldest, whose
+holder, if it still runs, takes the watch again and reports an overflow. A watch keeps
+64 unread notices, then drops and says so (IN_Q_OVERFLOW).
+
+What is not built, and what a program gets:
+
+| Asked | Answer |
+|---|---|
+| IN_ACCESS, IN_OPEN, IN_CLOSE_NOWRITE alone | ENOSYS (reads are not told) |
+| `uv_fs_event_start` with UV_FS_EVENT_RECURSIVE | UV_ENOSYS (as on Linux, Node walks the tree itself: `fs.watch(dir, { recursive: true })` works) |
+| a watch in /app or on a device file | taken; never an event (nothing changes there) |
+| more than 1,024 watches in a program | ENOSPC |
+| writes through a shared mapping | not seen |
+| fanotify | ENOSYS, as before |
+
+A watch follows the name, not the file: after the watched path is renamed, the watch is
+on whatever has the old name. A symbolic link shows as the file it is in the store, so
+making one gives IN_CREATE, IN_MODIFY and IN_ATTRIB.
+
+Cost with no watch anywhere: one atomic load a change in casd. With watches: a lookup of
+the changed node's names for every write, and a queue entry for each watcher concerned.
+
+Checked (QEMU/WHPX, this head): `run c-posix-check watch` at the console and
+`run c-watch-check` as a service, 11 steps each, pass; `run node-watch`, 8 checks, pass;
+Node's own tests named `test-fs-watch*` and `test-fs-promises-watch*`: 50 tests, 46 pass,
+3 skip themselves, 1 fails (`sequential/test-fs-watch`: an assertion; the test expects a
+file name with the event only on the platforms it lists, and by reading it, this port
+giving the name is the difference; the two values were not printed in the run).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

@@ -1,0 +1,15 @@
+# The native Node with fs.watch (the store's change notices through inotify and libuv)
+# (ports/node/apps/watch/main.js; packed by `python tools/build_node_app.py`). `run
+# node-watch` prints `node-watch: OK`.
+[program]
+name = "node-watch"
+kind = "service"
+singleton = true
+jit = "write-execute"
+
+[[component]]
+name = "node-watch"
+binary = "node"
+args = "/app/main.js"
+app = "node-watch-app.tar"
+services = ["store", "spawn"]
