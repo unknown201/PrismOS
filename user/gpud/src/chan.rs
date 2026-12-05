@@ -596,6 +596,16 @@ impl Rm {
     /// A client's frame mapped into the channel's VA space; the cap is kept.
     pub fn map_frame(&mut self, g: &mut Gsp, cap: prism_abi::CapSlot) -> Result<(u64, u64), String> {
         self.reap_dma(g)?;
+        // The GPU reads and writes what is mapped for it: only ordinary memory the sender
+        // may itself write and map goes in (review 3: a read-only view of a frame was
+        // mapped writable for the GPU; device memory was taken as well).
+        let writable = prism_rt::cap::identify(cap).is_ok_and(|(kind, rights)| {
+            kind == prism_abi::ObjectKind::Frame && rights.contains(prism_abi::Rights::RW | prism_abi::Rights::MAP)
+        });
+        if !writable {
+            let _ = prism_rt::cap::delete(cap);
+            return Err(String::from("not a frame the sender may write and map"));
+        }
         let (pa, pages) = prism_rt::mem::frame_info(cap).map_err(|e| alloc::format!("not a frame: {e:?}"))?;
         let len = pages * 4096;
         let va = self.chan.vmm.alloc_va(len, 4096)?;
