@@ -88,7 +88,8 @@ def main():
             assert 'in effect at the next start' in written, written[-600:]
             serial.sendall(b'svc reboot' + bytes([13]))
             boot = until(rb'prism> ', 240)
-            settled()
+            # (The node's own workloads start after the prompt; their lines count too.)
+            boot += until(rb'no such marker', 8, need=False)
             for name, value in weakening:
                 assert f"init: the host record's {name} = {value} turns a security default off: ignored" in boot, (name, boot[-3000:])
             # Their defaults stand: legacy shares off, instances, declared-only access,
