@@ -630,6 +630,11 @@ struct Stack {
     node_rx: VecDeque<Vec<u8>>,
     vifs: Vec<Vif>,
     next_vif: u64,
+    /// The first id this netd hands out. Capabilities for an interface carry its id in
+    /// their badge and outlive a netd that crashes (the endpoint is init's): a restarted
+    /// netd starts at its generation's base, so an id the old one gave out never names a
+    /// new interface, and procd brings the old ones up again under their ids (VIF_RESTORE).
+    vif_base: u64,
     udp: Option<SocketHandle>,
     inbound: VecDeque<Datagram>,
     subscribers: Vec<(CapSlot, u64)>,
@@ -645,6 +650,7 @@ static STACK: Mutex<Stack> = Mutex::new(Stack {
     node_rx: VecDeque::new(),
     vifs: Vec::new(),
     next_vif: 1,
+    vif_base: 1,
     udp: None,
     inbound: VecDeque::new(),
     subscribers: Vec::new(),
@@ -1385,6 +1391,17 @@ fn main(_arg: u64) {
     // without networking and init none the wiser. A fault or a panic in any of them ends
     // netd, and init restarts it (and gives it the cluster key again).
     prism_rt::thread::end_process_with_any_thread();
+    // `generation=N` from init when it restarts netd (the first one has none): ids from
+    // N << 24, below 2^32 with the badge's VIF offset (BADGE_VIF + id is the badge's low half).
+    let generation = prism_abi::ProgramInfo::current().args().split_whitespace().find_map(|a| a.strip_prefix("generation=")?.parse::<u64>().ok()).unwrap_or(1);
+    if generation > 1 {
+        let base = (generation & 0xff).max(1) << 24;
+        let mut st = STACK.lock();
+        st.vif_base = base;
+        st.next_vif = base;
+        drop(st);
+        dprintln!("netd: generation {generation}: interface ids from {base:#x}");
+    }
     let poll_ntf = ipc::notification_create().expect("poll notification");
     *POLL_NTF.lock() = poll_ntf;
 
@@ -1615,6 +1632,12 @@ fn map_caller_frame(frame: Option<CapSlot>, rights: Rights) -> Option<(u64, u64)
 /// Whether `frame` is a frame of memory (not a device's) whose capability carries `need`
 /// and MAP: what the kernel would map for it, with no rights quietly dropped.
 fn cap_allows(frame: CapSlot, need: Rights) -> bool {
+    // A build for tools/test_vlan.py --netd-fault only (PRISM_NETD_FAULT_TEST=1 at build
+    // time): the check is skipped, so the test's read-only frame faults netd as it once did,
+    // and the test sees netd restarted and the workloads' networks back.
+    if option_env!("PRISM_NETD_FAULT_TEST") == Some("1") {
+        return true;
+    }
     cap::identify(frame).is_ok_and(|(kind, rights)| kind == prism_abi::ObjectKind::Frame && rights.contains(need | Rights::MAP))
 }
 
@@ -1836,7 +1859,15 @@ fn import_tcp(net: &mut Net, blob: &[u8]) -> Result<usize, &'static str> {
 }
 
 /// `VIF_UP`: bring up (or share) the interface with this MAC. Returns its id.
-fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32, name: &str) -> Result<u64, &'static str> {
+///
+/// `restore`: the id it had in a netd that ended (VIF_RESTORE): only an id below this
+/// netd's base, not in use; a shared MAC only when it is up under that id.
+fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32, name: &str, restore: Option<u64>) -> Result<u64, &'static str> {
+    if let Some(id) = restore
+        && (id == 0 || id >= st.vif_base)
+    {
+        return Err("not an id of a netd that ended");
+    }
     let (mode, vid) = vlan::split_mode(mode)?;
     let paused = mode & net::VIF_PAUSED != 0;
     let mode = mode & !net::VIF_PAUSED;
@@ -1870,6 +1901,9 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
         if v.vlan != vid {
             return Err("the MAC is up on another VLAN");
         }
+        if restore.is_some_and(|id| id != v.id) {
+            return Err("the MAC is up under another id");
+        }
         v.users += 1;
         return Ok(v.id);
     }
@@ -1893,8 +1927,14 @@ fn vif_up(st: &mut Stack, mac: [u8; 6], mode: u64, ip: u32, prefix: u8, gw: u32,
         let gateway = (gw != 0).then(|| Ipv4Address::from_bits(gw));
         net.set_address(Ipv4Cidr::new(Ipv4Address::from_bits(ip), prefix), gateway);
     }
-    let id = st.next_vif;
-    st.next_vif += 1;
+    let id = match restore {
+        Some(id) if st.vifs.iter().any(|v| v.id == id) => return Err("the id is in use"),
+        Some(id) => id,
+        None => {
+            st.next_vif += 1;
+            st.next_vif - 1
+        }
+    };
     let kind = if internal.is_some() { String::from(" (internal)") } else if vid != 0 { alloc::format!(" (vlan {vid})") } else { String::new() };
     st.vifs.push(Vif { id, name: String::from(name), users: 1, paused, net, rx: VecDeque::new(), rx_scanned: 0, internal, vlan: vid });
     dprintln!("netd: {name}: interface {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} up{kind}", mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
@@ -2799,13 +2839,23 @@ fn serve(ep: CapSlot) -> ! {
             net::VIF_UP if substrate => {
                 let n = msg.bytes_at(5, &mut scratch);
                 let name = core::str::from_utf8(&scratch[..n]).unwrap_or("workload");
-                let r = vif_up(&mut STACK.lock(), mac_bytes(msg.word(0)), msg.word(1), msg.word(2) as u32, msg.word(3) as u8, msg.word(4) as u32, name);
+                let r = vif_up(&mut STACK.lock(), mac_bytes(msg.word(0)), msg.word(1), msg.word(2) as u32, msg.word(3) as u8, msg.word(4) as u32, name, None);
                 kick();
                 match r.and_then(|id| cap::mint(0, ep, 0, Rights::SEND | Rights::GRANT, net::BADGE_VIF + id).map(|c| (id, c)).map_err(|_| "cannot mint")) {
                     Ok((id, c)) => {
                         minted = Some(c);
                         ipc::Message::new(0).word(id).cap(c)
                     }
+                    Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
+                }
+            }
+            net::VIF_RESTORE if substrate => {
+                let n = msg.bytes_at(6, &mut scratch);
+                let name = core::str::from_utf8(&scratch[..n]).unwrap_or("workload");
+                let r = vif_up(&mut STACK.lock(), mac_bytes(msg.word(0)), msg.word(1), msg.word(2) as u32, msg.word(3) as u8, msg.word(4) as u32, name, Some(msg.word(5)));
+                kick();
+                match r {
+                    Ok(_) => ipc::Message::new(0),
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }

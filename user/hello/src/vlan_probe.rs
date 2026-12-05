@@ -2,7 +2,10 @@
 //!
 //! `<tag> [second] [listen] [connect <ip>...]`:
 //! - `second`: use the program's second network (`slots::NETWORK2`) instead of its first.
-//! - `listen`: accept TCP on port 7 on its network and answer `pong`.
+//! - `listen`: accept TCP on port 7 on its network and answer `pong`. A listener netd no
+//!   longer has (netd restarted: its sockets went with it, the interface came back) is
+//!   opened again, and the first few it serves after that are said (`served <ip> after
+//!   listening again`, tools/test_vlan.py --netd-fault).
 //! - `connect`: every two seconds try each address's port 7 and report on the serial
 //!   console when what happens changes: `answered` (pong), `refused` (reset: the address is
 //!   reachable, nothing listens) or `unreachable` (no answer in 3 s).
@@ -60,13 +63,37 @@ fn open_listener(tag: &str, ntf: u32) -> u64 {
     l
 }
 
+/// The listener's handle (NONE: it does not listen).
+static LISTENER: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(NONE);
+const NONE: u64 = u64::MAX;
+/// Connections still to be said after listening again.
+static TO_SAY: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 /// Answer whoever connected (does not wait for anyone).
-fn serve(l: Option<u64>, ntf: u32) {
-    let Some(l) = l else { return };
-    while let Some(r) = call(ipc::Message::new(net::TCP_ACCEPT).word(l))
-        && r.label() == 0
-    {
+fn serve(tag: &str, ntf: u32) {
+    use core::sync::atomic::Ordering::Relaxed;
+    let l = LISTENER.load(Relaxed);
+    if l == NONE {
+        return;
+    }
+    loop {
+        let Some(r) = call(ipc::Message::new(net::TCP_ACCEPT).word(l)) else { return };
+        match r.label() {
+            0 => {}
+            2 => return,
+            _ => {
+                dprintln!("vlan-probe {tag}: its listener is gone (netd restarted?): listening again");
+                LISTENER.store(open_listener(tag, ntf), Relaxed);
+                TO_SAY.store(8, Relaxed);
+                return;
+            }
+        }
         let h = r.word(0);
+        if TO_SAY.load(Relaxed) > 0 {
+            TO_SAY.fetch_sub(1, Relaxed);
+            let ip = (r.word(1) as u32).to_be_bytes();
+            dprintln!("vlan-probe {tag}: served {}.{}.{}.{} after listening again", ip[0], ip[1], ip[2], ip[3]);
+        }
         let _ = call(ipc::Message::new(net::TCP_SEND).word(h).bytes(b"pong"));
         pause(ntf, 200);
         let _ = call(ipc::Message::new(net::TCP_SHUTDOWN).word(h));
@@ -76,7 +103,7 @@ fn serve(l: Option<u64>, ntf: u32) {
 }
 
 /// One attempt: "answered", "refused" or "unreachable".
-fn try_once(ip: u64, l: Option<u64>, ntf: u32) -> &'static str {
+fn try_once(tag: &str, ip: u64, ntf: u32) -> &'static str {
     let Some(r) = call(ipc::Message::new(net::TCP_CONNECT).word(ip).word(PORT)) else { return "unreachable" };
     if r.label() != 0 {
         return "unreachable";
@@ -108,7 +135,7 @@ fn try_once(ip: u64, l: Option<u64>, ntf: u32) -> &'static str {
         if bits & net::READY_ERROR != 0 {
             break "refused";
         }
-        serve(l, ntf);
+        serve(tag, ntf);
         pause(ntf, 50);
     };
     let _ = call(ipc::Message::new(net::TCP_CLOSE).word(h));
@@ -155,7 +182,9 @@ fn main(_: u64) {
         NETWORK.store(slots::NETWORK2, core::sync::atomic::Ordering::Relaxed);
     }
     FRAMES.store(rest.contains(&"frames"), core::sync::atomic::Ordering::Relaxed);
-    let l = rest.contains(&"listen").then(|| open_listener(tag, ntf));
+    if rest.contains(&"listen") {
+        LISTENER.store(open_listener(tag, ntf), core::sync::atomic::Ordering::Relaxed);
+    }
     let targets: Vec<(&str, u64)> = rest
         .iter()
         .skip_while(|w| **w != "connect")
@@ -165,14 +194,14 @@ fn main(_: u64) {
     let mut last: Vec<&str> = alloc::vec![""; targets.len()];
     loop {
         for (i, (name, ip)) in targets.iter().enumerate() {
-            let r = try_once(*ip, l, ntf);
+            let r = try_once(tag, *ip, ntf);
             if r != last[i] {
                 dprintln!("vlan-probe {tag}: {name} {r}");
                 last[i] = r;
             }
         }
         for _ in 0..40 {
-            serve(l, ntf);
+            serve(tag, ntf);
             pause(ntf, 50);
         }
     }

@@ -1026,6 +1026,12 @@ pub mod net {
     /// Its table replaces the interface's: the same handles, the connections carried on.
     /// Reply label 0: data[0] = connections restored.
     pub const VIF_IMPORT: u64 = 36;
+    /// Request (badge 0, from procd after netd restarted): VIF_UP's words and bytes, the
+    /// bytes from data[6], with data[5] = the id the interface had in the netd that ended.
+    /// The interface comes up under that id again, so the capabilities its workload holds
+    /// (badged with the id) reach it again. Refused for an id this netd could have handed
+    /// out itself, one in use, or a shared MAC up under another id. Reply label 0, no cap.
+    pub const VIF_RESTORE: u64 = 56;
     /// Who is at the other end of a connection: data[0] = handle. Reply label 0: data[0] =
     /// the peer's principal on the internal network (0: not an internal peer, or unknown),
     /// data[1] = its IPv4 address, data[2] = its port.
@@ -2060,6 +2066,10 @@ pub mod procd {
     /// `share define|undefine|shares` (the shares proposal, D2): bytes = the line; admins
     /// only. Reply label 0 bytes = text, label 1 bytes = error.
     pub const SHARES: u64 = 18;
+    /// From init (badge 0) after netd restarted: procd brings up again, under the ids they
+    /// had, the interfaces of the processes it runs (net::VIF_RESTORE). Reply label 0:
+    /// data[0] = interfaces restored, data[1] = refused.
+    pub const NET_RESTARTED: u64 = 19;
     pub const STATE_MOVED: u64 = 3;
     pub const STATE_RUNNING: u64 = 0;
     pub const STATE_EXITED: u64 = 1;

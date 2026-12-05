@@ -544,6 +544,7 @@ extern "C" fn fabric_thread(ntf: u64) -> ! {
     let ntf = ntf as CapSlot;
     let mut buf = [0u8; net::MAX_BYTES];
     let _ = ipc::timer_set(ntf, HELLO_MS, BIT_TIMER);
+    let mut ticks = 0u64;
     loop {
         let bits = ipc::wait(ntf).unwrap_or(0);
         if bits & BIT_DATAGRAM != 0 {
@@ -564,8 +565,26 @@ extern "C" fn fabric_thread(ntf: u64) -> ! {
                 on_tick(&mut st);
             }
             let _ = ipc::timer_set(ntf, HELLO_MS, BIT_TIMER);
+            // netd keeps one subscriber, and a netd that crashed and was restarted keeps
+            // none: subscribed again every few seconds (it replaces the one it has), so the
+            // fabric hears datagrams again within that after a restart.
+            ticks += 1;
+            if ticks % RESUBSCRIBE_TICKS == 0 {
+                subscribe(ntf);
+            }
         }
     }
+}
+
+const RESUBSCRIBE_TICKS: u64 = 5000 / HELLO_MS;
+
+/// Ask netd to signal BIT_DATAGRAM on `ntf` when a datagram for the fabric is queued.
+fn subscribe(ntf: CapSlot) -> bool {
+    let Ok(for_netd) = cap::copy(0, ntf, 0, Rights::SEND) else { return false };
+    // The kernel gives netd a copy: this one is done with either way.
+    let ok = matches!(ipc::Message::new(net::SUBSCRIBE).word(BIT_DATAGRAM).cap(for_netd).call(NET), Ok(r) if r.label() == 0);
+    let _ = cap::delete(for_netd);
+    ok
 }
 
 // --- workers: execute inbound requests against local services ----------------------------------
@@ -762,9 +781,7 @@ fn main(_arg: u64) {
 
     CRYPTO_INFO.lock().0 = sys::uptime_ms();
     let ntf = ipc::notification_create().expect("fabric notification");
-    let for_netd = cap::copy(0, ntf, 0, Rights::SEND).expect("copy");
-    let r = ipc::Message::new(net::SUBSCRIBE).word(BIT_DATAGRAM).cap(for_netd).call(NET);
-    if !matches!(r, Ok(ref x) if x.label() == 0) {
+    if !subscribe(ntf) {
         dprintln!("fabric: subscribe to netd failed");
     }
     thread::spawn(fabric_thread, ntf as u64).expect("fabric thread");
