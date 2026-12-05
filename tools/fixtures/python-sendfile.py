@@ -1,6 +1,5 @@
-"""Review 3, M7 and L14: sendfile from a memory file to a blocking TCP socket whose peer
-reads slowly delivers every byte (a call that finds the socket full waits and goes on,
-64 KiB at a time), and sendfile from a descriptor opened write-only is EBADF.
+"""Review 3, M7 and L14: sendfile from a memory file to a socket whose peer reads slowly
+delivers every byte, 64 KiB a call at most, and sendfile from a descriptor opened write-only is EBADF.
     /sendfile.py
 """
 import errno
@@ -28,16 +27,13 @@ os.close(fd)
 a.close()
 b.close()
 
-# A slow reader on loopback TCP: the whole file arrives.
-server = socket.socket()
-server.bind(('127.0.0.1', 0))
-server.listen(1)
-port = server.getsockname()[1]
+# A slow reader: the whole file arrives, 64 KiB a call at most. (A socket pair: this
+# program declares `net`, which connects out and does not listen, even on loopback.)
+s, c = socket.socketpair()
 got = bytearray()
 
 
 def reader():
-    c, _ = server.accept()
     while True:
         time.sleep(0.01)
         chunk = c.recv(16384)
@@ -49,7 +45,6 @@ def reader():
 
 t = threading.Thread(target=reader)
 t.start()
-s = socket.create_connection(('127.0.0.1', port))
 fd = os.open(path, os.O_RDONLY)
 sent, off = 0, 0
 while off < size:
