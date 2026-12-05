@@ -647,6 +647,35 @@ fn build_ui(root: &Path, out: &Path) -> bool {
     true
 }
 
+/// The test volume `linux-probe` (out/linux-probe/boot.fat): the ramdisk just built plus
+/// the Python probe of the Linux layer (`ramdisk::VOLUME_FILES`), which no ramdisk holds.
+/// The tests that run `python-probe` boot from it (tools/dev_volume.py). Nothing is
+/// written when the probe is not built or the ramdisk does not have its manifest.
+fn linux_probe_volume(out: &Path) {
+    let dir = out.join("linux-probe");
+    let base = fs::read(out.join("initrd.tar")).expect("read initrd");
+    let files: Vec<(&str, Vec<u8>)> = ramdisk::VOLUME_FILES.iter().filter_map(|name| fs::read(out.join("linux").join(name)).ok().map(|d| (*name, d))).collect();
+    if files.len() != ramdisk::VOLUME_FILES.len() || !prism_tar::Archive::new(&base).entries().any(|e| e.name == "python-probe.manifest.toml") {
+        let _ = fs::remove_dir_all(&dir);
+        return;
+    }
+    fs::create_dir_all(&dir).unwrap();
+    let mut tar = prism_tar::write::Builder::new();
+    for e in prism_tar::Archive::new(&base).entries() {
+        tar.add_file(e.name, e.data);
+    }
+    for (name, data) in &files {
+        tar.add_file(name, data);
+    }
+    let ramdisk = dir.join("initrd.tar");
+    fs::write(&ramdisk, tar.finish()).unwrap();
+    let (efi, kernel) = (image::ensure_uefi_bootloader(out), out.join("prism-core"));
+    let needed = fs::metadata(&ramdisk).unwrap().len() + fs::metadata(&kernel).unwrap().len() + (16 << 20);
+    let size = needed.next_multiple_of(64 << 20).max(128 << 20);
+    image::create_fat(&[("efi/boot/bootx64.efi", &efi), ("kernel-x86_64", &kernel), ("ramdisk", &ramdisk)], &dir.join("boot.fat"), size);
+    println!("xtask: linux-probe boot volume ready ({} MiB): the image and the Python probe", size >> 20);
+}
+
 fn build_all(root: &Path, out: &Path, opts: &Opts) {
     let kernel = build_target_pkg(root, "prism-core", opts);
     fs::copy(&kernel, out.join("prism-core")).expect("copy kernel");
@@ -708,6 +737,7 @@ fn build_all(root: &Path, out: &Path, opts: &Opts) {
     let initrd = out.join("initrd.tar");
     fs::write(&initrd, tar.finish()).expect("write initrd");
     assert!(fs::metadata(&initrd).unwrap().len() <= media::RAMDISK_SLOT, "the ramdisk outgrew the installer's slot");
+    linux_probe_volume(out);
 
     let img = out.join("prismos.img");
     println!("xtask: building UEFI disk image {}", img.display());
