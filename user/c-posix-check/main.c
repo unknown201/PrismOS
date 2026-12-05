@@ -744,7 +744,7 @@ static void app_folder(void)
 	int fd = open("/app/hello.txt", O_RDONLY);
 	ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
 	int stated = fd >= 0 && fstat(fd, &st) == 0;
-	step("a file of the archive is opened and read at /app; fstat tells its size, read-only", n == 19 && !strcmp(buf, "hello from the app\n") && stated && st.st_size == 19 && S_ISREG(st.st_mode) && !(st.st_mode & 0222), "%zd %s", n, buf);
+	step("a file of the archive is opened and read at /app; fstat tells its size; it cannot be written", n == 19 && !strcmp(buf, "hello from the app\n") && stated && st.st_size == 19 && S_ISREG(st.st_mode) && access("/app/hello.txt", W_OK) == -1 && open("/app/hello.txt", O_WRONLY) == -1, "%zd %s", n, buf);
 	char two[3] = {0};
 	off_t end = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
 	step("pread at a position; lseek to the end", fd >= 0 && pread(fd, two, 2, 6) == 2 && !strcmp(two, "fr") && end == 19 && read(fd, buf, 1) == 0, "%s %ld", two, (long)end);
@@ -957,9 +957,10 @@ static void watch(const char *base)
 	close(f);
 	ok = wf > 0 && wf != wd && again == wf;
 	int both = 0;
-	/* The file's own watch and the folder's both tell of the write. */
-	for (int i = 0; i < 2 && event(fd); i++)
-		both |= (seen_wd == wf && seen_mask == IN_MODIFY && !seen_name[0]) ? 1 : (seen_wd == wd && seen_mask == IN_MODIFY && !strcmp(seen_name, "f")) ? 2 : 4;
+	/* The file's own watch and the folder's both tell of the write (in either order:
+	 * each watch has its own queue; the folder's also tells of the close). */
+	for (int i = 0; i < 4 && both != 3 && event(fd); i++)
+		both |= (seen_wd == wd && seen_mask == IN_CLOSE_WRITE) ? 0 : (seen_wd == wf && seen_mask == IN_MODIFY && !seen_name[0]) ? 1 : (seen_wd == wd && seen_mask == IN_MODIFY && !strcmp(seen_name, "f")) ? 2 : 4;
 	step("a watch on a file: IN_MODIFY without a name, beside the folder's with it; the same path again is the same watch", ok && both == 3, "%d %d %d", wf, again, both);
 	while (event(fd)) ;
 	unlink("W/f");

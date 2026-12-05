@@ -79,6 +79,11 @@ fn shm_folder(path: &str) {
         let _ = store().mkdir("/dev");
         let _ = store().mkdir("/dev/shm");
     }
+    // /tmp likewise, for a program that may write there (`tmpfile`, `mkstemp`): files are
+    // made only in folders that are there, and nothing else makes this one.
+    if path.starts_with("/tmp/") {
+        let _ = store().mkdir("/tmp");
+    }
 }
 
 /// `utimensat`'s time for the file: None to leave it (UTIME_OMIT), else milliseconds.

@@ -2042,6 +2042,48 @@ child's program then (the service and its child are two installed programs of on
 `node-links` and `node-watch` pass on the snapshot build. The snapshot was made with the
 JIT on; `--jitless` with it was not tried.
 
+## Results on the third round's head (2026-12-05)
+
+Node's own tests (the same 1,959, four at a time, 60 s each; run at ee17f9e, one commit
+before the head, which differs by one line for an empty path given to
+`inotify_add_watch`):
+
+| Module | Tests | Pass | Fail | Time out | Skip |
+|---|---|---|---|---|---|
+| child-process | 121 | 57 | 47 | 12 | 5 |
+| event-emitter, events, timers | 96 | 96 | 0 | 0 | 0 |
+| fs | 389 | 322 | 44 | 3 | 20 |
+| net | 174 | 145 | 18 | 5 | 6 |
+| http | 429 | 420 | 6 | 3 | 0 |
+| stream | 232 | 227 | 5 | 0 | 0 |
+| buffer | 75 | 70 | 3 | 0 | 2 |
+| crypto | 169 | 158 | 3 | 0 | 8 |
+| zlib | 90 | 89 | 1 | 0 | 0 |
+| worker | 152 | 140 | 9 | 0 | 3 |
+| dns | 32 | 31 | 1 | 0 | 0 |
+| all, as run | 1,959 | 1,755 | 137 | 23 | 44 |
+
+At 68c3eb6 the same run gave 1,601. The tests that ran out of memory with four at a time
+(SIGSEGV or ENOMEM) were 52 then and are 11 now: a Node process is charged 46 MiB less
+since procd shares the program's image. Those 11 alone, one at a time: 9 pass, 1 fails
+(`test-buffer-tostring-rangeerror`, SIGSEGV also alone), 1 times out
+(`sequential/test-net-GH-5504`). Together: **1,764 pass, 127 fail, 24 time out, 44 skip**
+(was 1,640, 254, 23, 42).
+
+What still fails, by the line that says why: 57 assertions (25 in child-process, 17 in
+fs), 23 time-outs (12 in child-process), 15 EPERM (a folder's mode or time, which the
+store does not keep), 18 that start `/bin/sh`, `/usr/bin/env` or `pwd`, 7 ENOENT, 6
+ENOSYS, 3 ENOPROTOOPT, and ones and twos. The child-process group was not gone through
+in this round.
+
+libuv's suite (`uv-tests`, at ee17f9e): 337 pass, 31 skip, 82 fail of 450 (was 323, 30,
+97). Of the areas touched: `fs_event_*` 14 pass, 1 skips (recursive), 3 fail
+(`watch_invalid_path`: an empty path was taken as the working folder, fixed in the head
+and not run again; `watch_dir` and `watch_file_twice`: ENOENT, not looked into);
+`fs_utime`, `fs_futime`, `fs_lutime` fail on the access time, which the store does not
+keep; `fs_symlink` and `fs_readlink` pass, `fs_symlink_dir` fails (a listing through a
+link to a folder counts 3 entries for 2); `fs_copyfile` fails with ENOENT.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
