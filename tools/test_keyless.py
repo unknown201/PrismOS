@@ -25,6 +25,12 @@ QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.ex
 PORTS = int(os.environ.get('PRISM_TEST_PORTS', '0'))
 SERIAL, FABRIC = 14930 + PORTS, 14931 + PORTS
 MARK = b'FORGED-BY-THE-HOST'
+# The node's own MAC, so its fabric id (the MAC as a number) tells its datagrams from
+# those of any other QEMU on this PC: every guest's broadcast HELLO and every PING to a
+# peer at 10.0.2.2:7700 lands on this PC's 127.0.0.1:7700, and QEMU's default MAC, hence
+# the id, is the same in all of them.
+MAC = '52:54:00:4b:59:4c'
+NODE_ID = int(MAC.replace(':', ''), 16)
 # (On master, in the clear, the forged HELLO made this PC a peer: the node sent it PINGs.)
 
 
@@ -61,7 +67,7 @@ def main():
             '-drive', f'if=pflash,format=raw,readonly=on,file={QEMU.parent / "share/edk2-x86_64-code.fd"}',
             '-drive', f'if=pflash,format=raw,file={varsfile}',
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
-            '-netdev', f'user,id=net0,hostfwd=udp:127.0.0.1:{FABRIC}-:7700', '-device', 'virtio-net-pci,netdev=net0',
+            '-netdev', f'user,id=net0,hostfwd=udp:127.0.0.1:{FABRIC}-:7700', '-device', f'virtio-net-pci,netdev=net0,mac={MAC}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
     log_path = OUT / 'keyless-serial.log'
     with open(log_path, 'wb') as log:
@@ -113,7 +119,17 @@ def main():
             back = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
             back.bind(('127.0.0.1', 7700))
             back.settimeout(0.05)
-            answers = []
+            answers, others = [], 0
+
+            def sender(d):
+                # PRSM + type + sender:u64 in the clear; PRSE + sender:u64 sealed.
+                if d[:4] == b'PRSM' and len(d) >= 13:
+                    return int.from_bytes(d[5:13], 'little')
+                if d[:4] == b'PRSE' and len(d) >= 12:
+                    return int.from_bytes(d[4:12], 'little')
+                return None
+
+            udp.settimeout(0.05)
             forged = [hello()]
             forged += [request(1, 'console', 1, text_words(MARK + b'\r\n'), 0)]
             forged += [request(2 + i, svc, label, [0, 0, 0], 0) for i, (svc, label) in enumerate([('procd', 1), ('store', 1), ('auth', 1), ('procd', 2)])]
@@ -121,13 +137,27 @@ def main():
                 for d in forged:
                     udp.sendto(d, ('127.0.0.1', FABRIC))
                 read_for(0.25)
+                # Replies to the forger come back through the forwarded port to `udp`:
+                # only this node can send those.
                 try:
                     while True:
-                        answers.append(back.recv(4096))
+                        answers.append(udp.recvfrom(4096))
+                except OSError:
+                    pass
+                try:
+                    while True:
+                        d, a = back.recvfrom(4096)
+                        if sender(d) in (NODE_ID, None):
+                            answers.append((d, a))
+                        else:
+                            others += 1
                 except OSError:
                     pass
             sent = 20 * len(forged)
             print(f'keyless: {sent} forged datagrams sent (HELLO, console WRITE, procd, store, auth requests with badge 0)', flush=True)
+            if others:
+                print(f'keyless: {others} datagram(s) from other QEMU guests on this PC (other node ids) not counted', flush=True)
+            assert not answers, f'the node sent {len(answers)} datagram(s) to the forger (a peer, or replies): ' + ', '.join(f'{a[1]} {a[0][:24].hex()}' for a in answers[:6])
             # The report comes at most every 30 s.
             m = until(rb'fabric: (\d+) datagram\(s\) from other nodes ignored so far: this node is not set up', 45)
             dropped = int(m.group(1))
@@ -135,7 +165,6 @@ def main():
             text = data.decode(errors='replace')
             assert MARK.decode() not in text, 'a forged console WRITE was run'
             assert 'forger' not in text, 'the forged HELLO made a peer'
-            assert not answers, f'the node sent {len(answers)} datagram(s) to the forger (a peer, or replies)'
             print(f'keyless: {dropped} datagrams ignored and counted; nothing run, no peer OK', flush=True)
             print('keyless: a node without a cluster key takes part in no cluster OK', flush=True)
         finally:
