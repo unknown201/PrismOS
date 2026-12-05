@@ -1,9 +1,9 @@
 #!/bin/sh
 # Linux-side regression after kernel, netd or procd changes: the loader with the CPython
 # probe, its network stress cases, the isolation cases, the Linux services and the Node and bun probes. QEMU,
-# ports 5500, WHPX. Needs out/linux and out/native-python (neither is built here).
+# ports 5500 (or PRISM_TEST_PORTS), WHPX. Needs out/linux and out/native-python (neither is built here).
 cd "$(dirname "$0")/.."
-export PRISM_TEST_PORTS=5500 PRISM_TEST_ACCEL=whpx
+export PRISM_TEST_PORTS=${PRISM_TEST_PORTS:-5500} PRISM_TEST_ACCEL=whpx
 R=out/regress-linux
 mkdir -p $R
 : > $R/summary.txt
