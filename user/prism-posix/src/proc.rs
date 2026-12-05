@@ -521,6 +521,12 @@ pub(crate) fn initial_files() -> Files {
     parsed(|p| core::mem::replace(&mut p.files, Files::empty())).unwrap_or_else(Files::new)
 }
 
+/// Whether a parent started this program (`posix_spawn`): its descriptors, arguments,
+/// environment and working directory are what the parent gave.
+pub(crate) fn spawned() -> bool {
+    block().is_some()
+}
+
 /// A child's arguments and environment as its parent gave them.
 pub(crate) fn args() -> Option<(Vec<&'static [u8]>, Vec<&'static [u8]>)> {
     parsed(|p| (p.argv.clone(), p.envp.clone()))

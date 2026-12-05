@@ -173,6 +173,39 @@ def configure():
     fix_ninja()
 
 
+# Files of out/node-work that are not the port's changes to Node: what configure and the
+# build write, and the port's own files (copied in by `configure`).
+NOT_PATCH = ('out/', 'config.gypi', 'config.mk', 'config.status', 'icu_config.gypi', '.ninja_log', 'deps/v8/src/base/platform/platform-prismos.cc',
+             'deps/uv/src/unix/prismos.c', 'deps/uv/include/uv/prismos.h')
+
+
+def diff():
+    """ports/node/node.patch: out/node-work against the unpacked source, Node's own files only."""
+    if not WORK.is_dir() or not PRISTINE.is_dir():
+        sys.exit('build_node: no out/node-work or no out/src/node-v26.13.1')
+    parts = []
+    for folder, folders, files in os.walk(WORK):
+        base = Path(folder).relative_to(WORK).as_posix()
+        folders[:] = sorted(d for d in folders if d != '__pycache__' and not (base == '.' and d == 'out'))
+        for name in sorted(files):
+            rel = name if base == '.' else f'{base}/{name}'
+            if rel.startswith(NOT_PATCH) or name.endswith(('.pyc', '.orig', '.rej')):
+                continue
+            new, old = WORK / rel, PRISTINE / rel
+            if old.is_file() and old.stat().st_size == new.stat().st_size and old.read_bytes() == new.read_bytes():
+                continue
+            r = subprocess.run(['git', 'diff', '--no-index', '--no-color', '--', str(old) if old.is_file() else os.devnull, str(new)], capture_output=True, text=True, errors='replace', cwd=ROOT)
+            text = r.stdout
+            # Paths as `git apply -p1` wants them, whatever the two folders are called.
+            text = re.sub(r'^diff --git .*$', f'diff --git a/{rel} b/{rel}', text, count=1, flags=re.M)
+            text = re.sub(r'^--- .*$', f'--- a/{rel}' if old.is_file() else '--- /dev/null', text, count=1, flags=re.M)
+            text = re.sub(r'^\+\+\+ .*$', f'+++ b/{rel}', text, count=1, flags=re.M)
+            parts.append(text)
+            print('   ', rel)
+    (PORT / 'node.patch').write_text(''.join(parts), encoding='utf-8', newline=chr(10))
+    print(f'build_node: ports/node/node.patch: {len(parts)} files')
+
+
 def ninja(targets):
     r = subprocess.run([tool('ninja'), '-C', str(RELEASE)] + targets)
     sys.exit(r.returncode)
@@ -184,6 +217,8 @@ if __name__ == '__main__':
         configure()
     elif arg[:1] == ['host']:
         host()
+    elif arg[:1] == ['diff']:
+        diff()
     elif arg[:1] == ['ninja']:
         ninja(arg[1:])
     else:

@@ -633,13 +633,22 @@ pub fn argv(name: &str) -> (i32, *const *const u8) {
 }
 
 /// The environment as C wants it: `NAME=value` strings that live for the program's life.
-/// A spawned program's is what its parent passed; any other program's is empty.
+/// A spawned program's is what its parent passed. A service's first process has `HOME`,
+/// its home in the store, and `TMPDIR`, the `tmp` folder in it; any other program's is
+/// empty.
 pub fn environ() -> alloc::vec::Vec<*const u8> {
-    let strings = proc::args().map(|(_, envp)| envp).unwrap_or_default();
+    use alloc::vec::Vec;
+    let strings: Vec<Vec<u8>> = match proc::args() {
+        Some((_, envp)) => envp.into_iter().map(Vec::from).collect(),
+        None => match fs::service_home() {
+            Some(home) => alloc::vec![alloc::format!("HOME={home}").into_bytes(), alloc::format!("TMPDIR={home}/tmp").into_bytes()],
+            None => Vec::new(),
+        },
+    };
     strings
         .into_iter()
         .map(|s| {
-            let mut owned = alloc::vec::Vec::from(s);
+            let mut owned = s;
             owned.push(0);
             alloc::boxed::Box::leak(owned.into_boxed_slice()).as_ptr()
         })

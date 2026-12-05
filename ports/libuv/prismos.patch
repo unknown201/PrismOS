@@ -207,7 +207,7 @@ index 0a41391..4cb9ef4 100644
      return UV__ERR(errno);
  #else
 diff --git a/test/runner-unix.c b/test/runner-unix.c
-index 3d14cb6..400d3c8 100644
+index 3d14cb6..be7afcf 100644
 --- a/test/runner-unix.c
 +++ b/test/runner-unix.c
 @@ -36,6 +36,10 @@
@@ -221,29 +221,14 @@ index 3d14cb6..400d3c8 100644
  #include <sys/select.h>
  #include <sys/time.h>
  #include <pthread.h>
-@@ -77,7 +81,44 @@ void platform_init(int argc, char **argv) {
-   setvbuf(stderr, NULL, _IONBF, 0);
-   signal(SIGPIPE, SIG_IGN);
+@@ -79,6 +83,30 @@ void platform_init(int argc, char **argv) {
    snprintf(executable_path, sizeof(executable_path), "%s", argv[0]);
+ }
+ 
 +#if defined(__prismos__)
-+  /* The runner as the service uv-tests (tools/build_libuv.py: a service has a network
-+   * of its own) may write only under its home, /var/uv-tests; like every program it
-+   * starts in /, and there is no /tmp for it. The tests write where they are run. */
-+  {
-+    FILE* f = tmpfile();
-+    if (f != NULL) {
-+      fclose(f);
-+    } else {
-+      mkdir("/var/uv-tests", 0755);
-+      if (chdir("/var/uv-tests"))
-+        perror("chdir /var/uv-tests");
-+    }
-+  }
-+#endif
-+}
-+
-+#if defined(__prismos__)
-+/* tmpfile(), or where there is no /tmp a file of the working directory. */
++/* tmpfile(), or where there is no /tmp a file of the working directory: the runner as
++ * the service uv-tests (tools/build_libuv.py: a service has a network of its own) may
++ * write only under its home, where it starts. */
 +static FILE* prismos_tmpfile(void) {
 +  char name[] = "uv-test-out-XXXXXX";
 +  FILE* f;
@@ -260,13 +245,14 @@ index 3d14cb6..400d3c8 100644
 +  if (f == NULL)
 +    close(fd);
 +  return f;
- }
++}
 +#define tmpfile prismos_tmpfile
 +#endif
- 
++
  
  /* Invoke "argv[0] test-name [test-part]". Store process info in *p. Make sure
-@@ -113,11 +154,11 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+  * that all stdio output of the processes is buffered up. */
+@@ -113,11 +141,11 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
    args[n++] = NULL;
  
    stdout_file = tmpfile();
@@ -279,7 +265,7 @@ index 3d14cb6..400d3c8 100644
  
    if (is_helper) {
      if (pipe(pipefd)) {
-@@ -137,6 +178,24 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+@@ -137,6 +165,24 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
  
  #if defined(__APPLE__) && (TARGET_OS_TV || TARGET_OS_WATCH)
    pid = -1;

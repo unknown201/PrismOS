@@ -112,6 +112,47 @@ fn written(id: u64) {
 }
 
 /// A file whose name went is deleted, unless another name (a link) still has it.
+/// Where a service's first process starts: its home in the store (`/var/<name>`, the
+/// only place a service may write), made if it is not there, with a `tmp` folder in it
+/// that is emptied now. None for any other program: a person's starts in `/`, a spawned
+/// one where its parent says. (docs/proposals/2026-11-29-native-node.md, "A native
+/// service's home".)
+pub(crate) fn service_home() -> Option<&'static str> {
+    static HOME: spin::Once<Option<String>> = spin::Once::new();
+    HOME.call_once(|| {
+        if crate::proc::spawned() || !matches!(prism_rt::cap::identify(slots::ARG6), Ok((prism_abi::ObjectKind::Endpoint, _))) {
+            return None;
+        }
+        let st = store();
+        let (service, home) = st.home().ok()?;
+        if !service {
+            return None;
+        }
+        let _ = st.mkdir(&home);
+        let tmp = alloc::format!("{home}/tmp");
+        empty(&st, &tmp, 0);
+        let _ = st.mkdir(&tmp);
+        Some(home)
+    })
+    .as_deref()
+}
+
+/// Remove what a folder holds (what an earlier run left in the temporary folder).
+fn empty(st: &Store, path: &str, depth: usize) {
+    let Ok(entries) = st.list(path) else { return };
+    for e in entries {
+        let at = alloc::format!("{path}/{}", e.name);
+        if e.folder {
+            if depth < 16 {
+                empty(st, &at, depth + 1);
+            }
+            let _ = st.rmdir(&at);
+        } else if st.alias_del(&at).is_ok() {
+            let _ = delete_unnamed(e.id);
+        }
+    }
+}
+
 fn delete_unnamed(id: u64) -> Result<(), i64> {
     let st = store();
     match st.stat(id) {
@@ -261,7 +302,7 @@ impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
         let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2] })), false));
-        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/"), doomed: Vec::new() }
+        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from(service_home().unwrap_or("/")), doomed: Vec::new() }
     }
 
     /// No descriptors at all (a spawned program's table before its start block fills it).
