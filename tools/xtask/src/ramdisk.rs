@@ -69,6 +69,14 @@ pub const VOLUME_MANIFESTS: &[&str] = &["posix-check", "posix-jit", "posix-jit-w
 /// And `linux/<name>` test programs of the same work (on a volume with `--service <name>`).
 pub const VOLUME_LINUX: &[&str] = &["fsbench-linux"];
 
+/// Test content of the Linux layer that is in no ramdisk either: the Python probe and its
+/// root file system (60 MiB, more than half of the full ramdisk, which had 0.4 MiB of its
+/// slot left). Only tests run it. Its manifest stays (dev-probes counts as installed by
+/// it); the two files are on the test volumes: `linux-probe`, which every full build
+/// writes beside the image (`linux_probe_volume`), and `native-probe` with the natively
+/// built interpreter.
+pub const VOLUME_FILES: &[&str] = &["python-probe", "python-probe-rootfs.tar"];
+
 /// The ramdisk's entries in packing order, except the installer template (`install/*`, made
 /// from the built kernel; build_all appends it). Expects `cert_ensure`, `build_ui` and
 /// `pack_rootfs` to have run.
@@ -118,7 +126,7 @@ pub fn plan(root: &Path, out: &Path, programs: &[&'static str], build: &str, sel
     let optional = optional::names(root);
     for path in sorted_files(&out.join("linux")) {
         let name = file_name(&path);
-        if optional::artifact(&name, &optional) || VOLUME_LINUX.contains(&name.as_str()) {
+        if optional::artifact(&name, &optional) || VOLUME_LINUX.contains(&name.as_str()) || VOLUME_FILES.contains(&name.as_str()) {
             continue;
         }
         // A file in out/linux that the table does not know (fetched by hand) is a probe.
@@ -265,7 +273,10 @@ mod tests {
         }
         let all = fs::read_dir(root().join("user/manifests")).unwrap().count() - VOLUME_MANIFESTS.len();
         assert_eq!(have.iter().filter(|n| n.ends_with(".toml") && !n.starts_with("etc/")).count() >= all, true);
-        assert!(have.iter().any(|n| n == "python-probe-rootfs.tar"));
+        for name in VOLUME_FILES {
+            assert!(!have.iter().any(|n| n == name), "full has {name}, which belongs on test volumes only");
+        }
+        assert!(have.iter().any(|n| n == "python-probe.manifest.toml"));
         assert!(have.iter().any(|n| n == "fw/gsp-535.113.01.bin"));
     }
 

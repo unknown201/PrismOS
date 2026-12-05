@@ -16,6 +16,8 @@ import subprocess
 import time
 from pathlib import Path
 
+import dev_volume
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
@@ -33,7 +35,7 @@ class Guest:
                 '-drive', f'format=raw,file={image},if=none,id=disk0,snapshot=on',
                 '-device', 'virtio-blk-pci,drive=disk0', '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
                 '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
-                '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+                '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot', *(dev_volume.args(OUT) if Path(image) == OUT / 'prismos.img' else [])]
         # BENCH_MONITOR=port exposes the QEMU monitor (CPU registers of a stalled guest).
         if os.environ.get('BENCH_MONITOR'):
             args += ['-monitor', f"tcp:127.0.0.1:{os.environ['BENCH_MONITOR']},server=on,wait=off"]
