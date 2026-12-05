@@ -3,10 +3,11 @@
     python tools/build_node.py ninja mksnapshot && python tools/build_node.py stage mksnapshot
     cargo xtask build && cargo xtask probe-boot --service redis
     python tools/node_snapshot.py            # out/node-work/out/Release/obj/tools/v8_gypfiles/v8_snapshot.gen/
+    python tools/node_snapshot.py --jitless  # the same, mksnapshot itself run with --jitless
 
 mksnapshot is a PrismOS program (the build PC cannot run it): it is started at the test
-VM's console with the flags Node's build gives it and `--jitless`
-(docs/proposals/2026-11-29-native-node.md, "V8 on PrismOS: first run"), and writes
+VM's console with the flags Node's build gives it (its manifest has the write-execute
+grant; docs/proposals/2026-11-29-native-node.md, "V8 on PrismOS: first run"), and writes
 `snapshot.cc` and `embedded.S` into the store. They come back through the admin interface
 behind the gate, read as an admin signed in with a software passkey, the way
 tools/test_gate_upload.py reads back what it stored. QEMU only; nothing is deployed.
@@ -31,8 +32,8 @@ ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 GEN = OUT / 'node-work/out/Release/obj/tools/v8_gypfiles/v8_snapshot.gen'
 # Node's own flags for the step (out/node-work/out/Release/host-actions.json), the two
-# paths in the store, and --jitless.
-FLAGS = ('--jitless --turbo_instruction_scheduling --turbo-always-optimize-spills --target_os=prismos --target_arch=x64 --startup_src /var/snapshot.cc '
+# paths in the store.
+FLAGS = ('--turbo_instruction_scheduling --turbo-always-optimize-spills --target_os=prismos --target_arch=x64 --startup_src /var/snapshot.cc '
          '--embedded_variant Default --embedded_src /var/embedded.S --concurrent-builtin-generation --concurrent-turbofan-max-threads=0 --no-native-code-counters')
 
 
@@ -81,7 +82,7 @@ def main():
         boot += pump(5)
         assert 'prism>' in boot, boot[-3000:]
         started = time.monotonic()
-        ran = command('run mksnapshot ' + FLAGS, 1500, b'mksnapshot exited')
+        ran = command('run mksnapshot ' + ('--jitless ' if '--jitless' in sys.argv[1:] else '') + FLAGS, 1500, b'mksnapshot exited')
         if 'mksnapshot exited' not in ran or 'ends by' in ran or 'Fatal error' in ran or 'page fault' in ran:
             sys.exit('node_snapshot: mksnapshot did not run to its end:\n' + ran[-3000:])
         print(f'node_snapshot: mksnapshot ran to its end in {time.monotonic() - started:.0f} s', flush=True)

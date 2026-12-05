@@ -221,8 +221,9 @@ def stage(names):
             sys.exit(f'build_node: no {exe}')
         manifest = OUT / 'node-logs' / f'{name}.manifest.toml'
         manifest.parent.mkdir(parents=True, exist_ok=True)
-        # V8 makes code at run time (W^X: `jit`), reads and writes files, starts threads.
-        manifest.write_text(f'# {name} of Node 26.13.1 for PrismOS (tools/build_node.py stage).' + chr(10) + '[program]' + chr(10) + f'name = "{name}"' + chr(10) + 'jit = true' + chr(10)
+        # V8 makes code at run time in pages it keeps writable (the write-execute grant, K9),
+        # reads and writes files, starts threads.
+        manifest.write_text(f'# {name} of Node 26.13.1 for PrismOS (tools/build_node.py stage).' + chr(10) + '[program]' + chr(10) + f'name = "{name}"' + chr(10) + 'jit = "write-execute"' + chr(10)
                             + 'services = ["store", "spawn", "net"]' + chr(10), newline=chr(10))
         r = subprocess.run(['cargo', 'xtask', 'sdk-add', str(exe), str(manifest)], cwd=ROOT)
         if r.returncode:
