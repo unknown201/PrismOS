@@ -2084,6 +2084,25 @@ and not run again; `watch_dir` and `watch_file_twice`: ENOENT, not looked into);
 keep; `fs_symlink` and `fs_readlink` pass, `fs_symlink_dir` fails (a listing through a
 link to a folder counts 3 entries for 2); `fs_copyfile` fails with ENOENT.
 
+The two regression sets, in full (base: master 54ed0e4):
+
+- `sh tools/regress_linux.sh` at e007b77: everything passes except `stress`, which stops
+  at `exitbusy`, and `node-bun` (bun without `-cpu max`): the two known ones, nothing new.
+  The stress cases after `exitbusy` were then run at 5700f0a (`PRISM_TEST_STRESS=...`):
+  all pass, `wssource` when run alone as its note in the test asks (in the list it got
+  the address .18 and failed for that). bun with `-cpu max` was not run. Between the two
+  heads only the native C library and a C check changed, nothing linuxd uses.
+- `sh tools/regress_native.sh` at e007b77 failed three checks, all from this round, now
+  fixed (5700f0a): `tmpfile` (files are made only in folders that are there, and nothing
+  made /tmp: it is now made at its first file, as /dev/shm is); `c-app-check` (it asked
+  for a mode without write bits where it meant "cannot be written"); the new watch check
+  on 2 CPUs (it took the order of two watches' events for granted). At 5700f0a the set
+  passes in full, redis included.
+
+An inotify reader gets the events of one watch in order; events of two watches (a file's
+own and its folder's, for one write) can come in either order, since each watch has its
+own queue in the store. Linux orders them all.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
