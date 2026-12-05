@@ -35,6 +35,10 @@ const ENOEXEC: u64 = 8;
 const EADDRINUSE: u64 = 98;
 const ECONNREFUSED: u64 = 111;
 const SIGKILL: u64 = 9;
+const SIGTERM: u64 = 15;
+/// How long the processes of a tree have to leave after SIGTERM, once the tree's first
+/// process has ended; what is left then is ended.
+const TREE_MS: u64 = 2000;
 
 struct Linked {
     pid: u64,
@@ -49,6 +53,12 @@ struct Linked {
     signals: u64,
     /// procd made it a holder of the sockets its parent offered (`link::NET_HELD`).
     sockets: bool,
+    /// The first process of its tree: the one procd started for a workload or a command,
+    /// from which it descends by `spawn` (0: it is that process). It stays when a parent
+    /// in between ends: a tree ends with its first process, whoever is left in it.
+    root: u64,
+    /// A first process's label (`program/component`).
+    label: String,
 }
 
 struct Pipe {
@@ -154,9 +164,14 @@ struct Links {
     maps: Vec<Mapping>,
     listeners: Vec<Listener>,
     next_id: u64,
+    /// Processes whose tree's first process has ended and that were sent SIGTERM: (pid,
+    /// the first process's label, when it is ended if it is still there: uptime ms).
+    ending: Vec<(u64, String, u64)>,
+    /// Wakes the thread that ends them.
+    tree_ntf: CapSlot,
 }
 
-static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1 });
+static LINKS: Mutex<Links> = Mutex::new(Links { libraries: Vec::new(), offers: Vec::new(), net_pids: Vec::new(), endpoint: 0, procs: Vec::new(), pipes: Vec::new(), next_pipe: 1, locks: Table::new(), lock_waiters: Vec::new(), maps: Vec::new(), listeners: Vec::new(), next_id: 1, ending: Vec::new(), tree_ntf: 0 });
 
 impl Links {
     /// A lock went: whoever waited for one looks again.
@@ -217,7 +232,7 @@ pub struct Start {
 /// A process is about to start with a link: its record, and the capabilities it gets
 /// (the link badged with `pid`, its notification, a child's start block and pipes).
 /// Copies made for it are listed in `made` for the caller to drop after the spawn.
-pub fn start(pid: u64, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result<Vec<Grant>, String> {
+pub fn start(pid: u64, label: &str, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result<Vec<Grant>, String> {
     let mut l = LINKS.lock();
     let ntf = ipc::notification_create().map_err(|e| alloc::format!("link notification: {e:?}"))?;
     let badged = match cap::mint(0, l.endpoint, 0, Rights::SEND | Rights::GRANT, pid) {
@@ -258,7 +273,11 @@ pub fn start(pid: u64, child: Option<&Start>, made: &mut Vec<CapSlot>) -> Result
             }
         }
     }
-    l.procs.push(Linked { pid, parent: child.map_or(0, |s| s.parent), ntf, running: true, status: None, signals: 0, sockets });
+    let parent = child.map_or(0, |s| s.parent);
+    // (A parent that is not known any more cannot be: it asked for this child just now.)
+    let root = l.procs.iter().find(|p| p.pid == parent && parent != 0).map_or(parent, |p| if p.root != 0 { p.root } else { p.pid });
+    let label = if root == 0 { String::from(label) } else { String::new() };
+    l.procs.push(Linked { pid, parent, ntf, running: true, status: None, signals: 0, sockets, root, label });
     Ok(grants)
 }
 
@@ -271,6 +290,24 @@ pub fn gone(pid: u64) {
     l.procs[at].running = false;
     let _ = cap::delete(core::mem::take(&mut l.procs[at].ntf));
     let parent = l.procs[at].parent;
+    // A tree ends with its first process: whatever it started, and what those started, is
+    // asked to leave (SIGTERM, which a C program takes at its next call or is interrupted
+    // for) and ended after TREE_MS if it has not (`tree_thread`).
+    l.ending.retain(|e| e.0 != pid);
+    if l.procs[at].root == 0 {
+        let label = core::mem::take(&mut l.procs[at].label);
+        let until = prism_rt::sys::uptime_us() / 1000 + TREE_MS;
+        let Links { procs, ending, tree_ntf, .. } = &mut *l;
+        let idle = ending.is_empty();
+        for p in procs.iter_mut().filter(|p| p.root == pid && p.running) {
+            p.signals |= 1 << (SIGTERM - 1);
+            let _ = ipc::signal(p.ntf, link::NTF_SIGNAL);
+            ending.push((p.pid, label.clone(), until));
+        }
+        if idle && !ending.is_empty() {
+            let _ = ipc::timer_set(*tree_ntf, TREE_MS, 1);
+        }
+    }
     l.offers.retain(|(p, _)| *p != pid);
     if let Some(n) = l.net_pids.iter().position(|p| *p == pid) {
         l.net_pids.swap_remove(n);
@@ -801,9 +838,44 @@ pub extern "C" fn serve(_arg: u64) -> ! {
     }
 }
 
+/// The processes still leaving from an earlier run of `label` (a workload started again
+/// within TREE_MS of its stop): the caller ends them now, so that nothing of the old run
+/// is beside the new one.
+pub fn left_of(label: &str) -> Vec<u64> {
+    let mut l = LINKS.lock();
+    let pids = l.ending.iter().filter(|e| e.1 == label).map(|e| e.0).collect();
+    l.ending.retain(|e| e.1 != label);
+    pids
+}
+
+/// Ends what did not leave on SIGTERM within TREE_MS of its tree's first process.
+extern "C" fn tree_thread(ntf: u64) -> ! {
+    loop {
+        let _ = ipc::wait(ntf as CapSlot);
+        let now = prism_rt::sys::uptime_us() / 1000;
+        let due: Vec<u64> = {
+            let mut l = LINKS.lock();
+            let due = l.ending.iter().filter(|e| e.2 <= now).map(|e| e.0).collect();
+            l.ending.retain(|e| e.2 > now);
+            if let Some(next) = l.ending.iter().map(|e| e.2).min() {
+                let _ = ipc::timer_set(ntf as CapSlot, next - now, 1);
+            }
+            due
+        };
+        for pid in due {
+            if crate::kill_local(pid) {
+                dprintln!("procd: {pid} had not left {TREE_MS} ms after the process that started its tree: ended");
+            }
+        }
+    }
+}
+
 /// The link endpoint and its thread.
 pub fn init() {
     let ep = ipc::endpoint_create().expect("link endpoint");
     LINKS.lock().endpoint = ep;
+    let ntf = ipc::notification_create().expect("tree notification");
+    LINKS.lock().tree_ntf = ntf;
+    prism_rt::thread::spawn(tree_thread, ntf as u64).expect("tree thread");
     prism_rt::thread::spawn(serve, 0).expect("link thread");
 }

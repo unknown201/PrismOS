@@ -370,6 +370,42 @@ before. What is new is a second endpoint at procd, the **link** (`prism_abi::lin
 - A linked process is not moved to another node (its link, children and pipes are this
   node's).
 
+### A tree ends with its first process (2026-12-05)
+
+The process procd starts for a workload's component or for a command is the first of a
+tree: what it starts with `link::SPAWN`, and what those start, belongs to it, and still
+does when a process in between has ended (`Linked::root` in `user/procd/src/links.rs`).
+Nothing of a tree outlives its first process, however that ended (it left, it was
+stopped or ended, its workload ended it with another component):
+
+1. every process of the tree still running is sent SIGTERM through the link (the C
+   library's signal layer takes it: a handler runs, or the default action ends the
+   program), so a program can leave in order;
+2. what has not left 2 seconds later is ended (`procd: N had not left 2000 ms after the
+   process that started its tree: ended`). Ending it is what any end of a process is to
+   procd: its pipes, sockets, locks, mappings and library holds are released;
+3. a first process started under the same label before those 2 seconds are over (a
+   restart, `stop` and `run`) ends at once what is left of the earlier run (`procd: N of
+   the earlier run of L ended before the new one starts`): old and new are never side by
+   side.
+
+The first process itself is ended as before (at once on `stop`; it gets no SIGTERM).
+Before this rule a child stayed, with no parent, until the node restarted: a stopped
+service left its workers running, and a restarted one ran beside them. There is no way
+for a child to leave its tree (no sessions, no `setsid`): libuv's `UV_PROCESS_DETACHED`
+is refused, ENOTSUP, since a detached child could not do what the word promises, to
+stay when the program that started it is gone. A workload whose components are a group
+ends each component's tree (`end_group` told the links nothing before; it does now).
+
+Check: `python tools/test_process_tree.py` (QEMU). A service with a child that leaves on
+SIGTERM and one that ignores it, which has a grandchild that ignores it too; started,
+stopped, started again at once, stopped, and `ps` four seconds later. Run on 2026-12-05:
+the first child said it left on SIGTERM both times, the two stubborn processes of the
+first run were ended before the second run's started, those of the second run were
+ended after 2,000 ms, and no process of the test was left. Because of the rule,
+`tools/test_app_compat.py` has `--keep`: it stops a workload once it has said its line,
+and a test that needs the workload's children to stay must ask for that.
+
 ### What a child inherits
 
 The parent's C library writes a **start block**: arguments, environment, the working
