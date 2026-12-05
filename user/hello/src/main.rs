@@ -50,6 +50,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--zfs-ro") {
+        say(&match zfs_ro_probe() {
+            Ok(s) => alloc::format!("\r\nzfs-ro: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nzfs-ro: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if let Some(i) = words.iter().position(|a| *a == "--share-probe") {
         let mode = words.get(i + 1).copied().unwrap_or("");
         say(&match share_probe(mode) {
@@ -273,6 +280,32 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
         return Err(alloc::format!("got the same tree id {tree} as the other principal"));
     }
     out.push_str("own tree works");
+    Ok(out)
+}
+
+// Review 3, H3 (`--zfs-ro`, tools/test_zfs_ro_handle.py): a read-only grantee of a ZFS
+// share that another program holds writable opens a file for reading and must be refused
+// WRITE, WRITE_FRAME and TRUNCATE through that handle (EBADF), and still read it.
+fn zfs_ro_probe() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::share;
+    let tree = share_call(ipc::Message::new(share::CONNECT).bytes(b"@zpool")).map_err(|e| alloc::format!("CONNECT: errno {e}"))?[0];
+    let h = share_call(ipc::Message::new(share::OPEN).word(tree).word(0).bytes(b"code/text.log")).map_err(|e| alloc::format!("OPEN to read: errno {e}"))?[0];
+    share_call(ipc::Message::new(share::READ).word(h).word(0).word(16)).map_err(|e| alloc::format!("READ: errno {e}"))?;
+    let (frame, _) = prism_rt::mem::alloc_mapped(1).map_err(|e| alloc::format!("frame: {e:?}"))?;
+    let mut out = alloc::string::String::new();
+    for (what, r) in [
+        ("WRITE", share_call(ipc::Message::new(share::WRITE).word(h).word(0).bytes(b"overwritten"))),
+        ("WRITE_FRAME", share_call(ipc::Message::new(share::WRITE_FRAME).word(h).word(0).word(16).word(0).cap(frame))),
+        ("TRUNCATE", share_call(ipc::Message::new(share::TRUNCATE).word(h).word(0))),
+    ] {
+        if r != Err(EBADF) {
+            return Err(alloc::format!("{what} through a handle opened for reading: {r:?}, want EBADF"));
+        }
+        out.push_str(what);
+        out.push_str(" EBADF; ");
+    }
+    let _ = share_call(ipc::Message::new(share::CLOSE).word(h));
+    out.push_str("the file read");
     Ok(out)
 }
 

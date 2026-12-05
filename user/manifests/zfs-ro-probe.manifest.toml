@@ -1,0 +1,19 @@
+# Test (tools/test_zfs_ro_handle.py, review 3 H3): a native program granted the ZFS share
+# `zpool` read-only, while zfs-write holds it writable: a handle it opens for reading
+# must not write, write a frame or truncate.
+[program]
+name = "zfs-ro-probe"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "zfs-ro-probe"
+binary = "hello"
+args = "--zfs-ro"
+services = ["share"]
+movable = false
+
+[[component.share]]
+name = "zpool"
+mode = "ro"
