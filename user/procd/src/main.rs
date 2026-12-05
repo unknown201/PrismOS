@@ -304,6 +304,15 @@ fn gate(badge: u64, program: &str, services: &[String]) -> Result<Vec<String>, S
 /// A file by its name in a package or the boot image (`gpu`, `gpu.manifest.toml`,
 /// `nginx-rootfs.tar`): the store's installed node with that identity
 /// (`program:gpu installed`), else the ramdisk's copy (before the store is seeded).
+/// The installed file of the program `name` as it is now: its node and content digest
+/// (casd keeps the digest with the node). None: not installed (the ramdisk has it).
+fn installed_source(name: &str) -> Option<(u64, [u8; 32])> {
+    let (prefix, rest, _) = prism_store::identity(name);
+    let store = prism_store::Store(STORE);
+    let id = store.installed(&alloc::format!("{prefix}{rest}")).ok()??;
+    Some((id, store.digest(id).ok()?))
+}
+
 pub(crate) fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
     let (prefix, rest, _) = prism_store::identity(name);
     if let Ok(Some(data)) = prism_store::Store(STORE).installed_bytes(&alloc::format!("{prefix}{rest}")) {
@@ -639,8 +648,16 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             return Err(e);
         }
     };
-    let (elf_bytes, origin) = file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?;
     let is_linux = services.iter().any(|s| s == "linux");
+    // A native program's image is kept for its further processes (a program that starts
+    // itself over and over, as Node's child_process does): then the file is not read.
+    // The key is the installed file as it is now, so a newer install gets a new image.
+    let source = (!is_linux).then(|| installed_source(binary)).flatten();
+    let kept = source.and_then(|s| loader::kept(binary, s));
+    let (elf_bytes, origin) = match &kept {
+        Some(_) => (Vec::new(), "its kept image"),
+        None => file_bytes(binary).ok_or_else(|| alloc::format!("{binary}: not installed and not in the ramdisk"))?,
+    };
     // Its network: its workload's own interface (`vif=` from the leader), else the node's
     // address for connecting out only.
     let vif = match services.iter().find_map(|s| s.strip_prefix("vif=")) {
@@ -709,7 +726,10 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     // A linked process's id is in its link's badge: taken before it starts.
     // A dynamically linked program (it names an interpreter): the shared C library is
     // loaded beside it, and it is linked, because its libraries come through the link.
-    let dynamic = !is_linux && prism_elf::Elf::parse(&elf_bytes).is_ok_and(|e| e.interp);
+    let dynamic = !is_linux && match &kept {
+        Some(image) => image.interp,
+        None => prism_elf::Elf::parse(&elf_bytes).is_ok_and(|e| e.interp),
+    };
     let libc = match dynamic.then(|| file_bytes(prism_abi::LIBC_NAME)) {
         Some(None) => {
             if owned { let _ = cap::delete(con); }
@@ -767,8 +787,16 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
                 return Err(e);
             }
         }
-        loader::spawn(
-        &elf_bytes,
+        let image = match kept {
+            Some(image) => Ok(image),
+            None => loader::Image::build(&elf_bytes, binary, pool, source.is_some() && origin == "store").map(alloc::sync::Arc::new).inspect(|image| {
+                if let Some(s) = source {
+                    loader::keep(binary, s, image);
+                }
+            }),
+        };
+        image.and_then(|image| loader::spawn_image(
+        &image,
         &loader::SpawnSpec {
             binary,
             args,
@@ -785,7 +813,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             jit_wx: services.iter().any(|s| s == "jit-wx"),
             interp: libc.as_deref(),
         },
-    ).map(LinuxSpawn::Native)
+    )).map(LinuxSpawn::Native)
     };
     for c in made {
         let _ = cap::delete(c);
