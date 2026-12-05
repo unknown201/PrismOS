@@ -10,7 +10,8 @@ use prism_abi::{
     CapSlot, FramebufferInfo, INIT_STACK_SIZE, INIT_STACK_TOP, PAGE_SIZE, PROGRAM_INFO_ADDR,
     PROGRAM_INFO_MAGIC, ProcFlags, ProgramInfo, Rights, slots,
 };
-use prism_rt::{cap, mem, thread};
+use core::sync::atomic::{AtomicU64, Ordering};
+use prism_rt::{cap, dprintln, ipc, mem, thread};
 
 pub struct Grant(pub CapSlot, pub CapSlot, pub Rights);
 
@@ -116,6 +117,10 @@ pub struct Image {
     /// Where procd has it mapped.
     va: u64,
     pages: u64,
+    /// The pages `frame` holds: all of them, or for a shared image the first ones, which
+    /// hold what came from the file. The rest (`.bss`) is zero in every process and is
+    /// never kept: each process gets fresh pages of its own for it.
+    held: u64,
     load_base: u64,
     entry: u64,
     /// It names an interpreter (it is dynamically linked).
@@ -128,18 +133,23 @@ pub struct Image {
 }
 
 impl Image {
-    /// From the program file. `share`: charged to procd and fit to keep, if it is large
-    /// enough to be worth it; otherwise charged to `pool` and its process's alone.
-    pub fn build(elf_bytes: &[u8], name: &str, pool: CapSlot, share: bool) -> Result<Image, String> {
+    /// From the program file. `share`: it may be a shared image, charged to procd and
+    /// fit to keep, beside the shared images now in use (`share`'s list); it is one if it
+    /// is large enough to be worth it, no larger than `KEEP_MAX_PAGES`, there is room for
+    /// it under `kept_limit` and the node's memory is not low. Otherwise it is charged to
+    /// `pool` and its process's alone.
+    pub fn build(elf_bytes: &[u8], name: &str, pool: CapSlot, share: Option<&[Arc<Image>]>) -> Result<Image, String> {
         let elf = prism_elf::Elf::parse(elf_bytes).map_err(|e| alloc::format!("{name}: {e:?}"))?;
         let pages = elf.page_count();
-        let shared = share && elf.pie && pages >= KEEP_FROM_PAGES;
-        let (frame, va) = mem::alloc_mapped_from(if shared { slots::MEMORY_POOL } else { pool }, pages).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
-        // SAFETY: `pages` writable pages were just mapped at va.
-        let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, (pages * PAGE_SIZE) as usize) };
+        let file_pages = elf.file_pages().min(pages);
+        let shared = elf.pie && pages >= KEEP_FROM_PAGES && file_pages <= KEEP_MAX_PAGES && !low() && share.is_some_and(|in_use| make_room(file_pages, in_use));
+        let held = if shared { file_pages } else { pages };
+        let (frame, va) = mem::alloc_mapped_from(if shared { slots::MEMORY_POOL } else { pool }, held).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
+        // SAFETY: `held` writable pages were just mapped at va.
+        let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, (held * PAGE_SIZE) as usize) };
         let load_base = if elf.pie { prism_abi::PROGRAM_BASE } else { elf.image_start };
-        let mut image = Image { frame, va, pages, load_base, entry: 0, interp: elf.interp, perms: Vec::new(), shared };
-        image.entry = elf.populate(bytes, load_base).map_err(|e| alloc::format!("relocate: {e:?}"))?;
+        let mut image = Image { frame, va, pages, held, load_base, entry: 0, interp: elf.interp, perms: Vec::new(), shared };
+        image.entry = if shared { elf.populate_file(bytes, load_base) } else { elf.populate(bytes, load_base) }.map_err(|e| alloc::format!("relocate: {e:?}"))?;
         image.perms = (0..pages)
             .map(|page| {
                 let (r, w, x) = elf.page_perms(page);
@@ -149,23 +159,34 @@ impl Image {
         Ok(image)
     }
 
+    /// A shared image (one procd may keep, and that a process holds while it runs).
+    pub fn shared(&self) -> bool {
+        self.shared
+    }
+
     /// Into `process`, runs of pages with the same rights at a time.
     fn map(&self, process: CapSlot, pool: CapSlot) -> Result<(), String> {
         let mut page = 0;
         while page < self.pages {
             let bits = self.perms[page as usize];
+            let in_frame = page < self.held;
             let mut count = 1;
-            while page + count < self.pages && self.perms[(page + count) as usize] == bits {
+            while page + count < self.pages && self.perms[(page + count) as usize] == bits && (page + count < self.held) == in_frame {
                 count += 1;
             }
             let rights = Rights::from_bits_truncate(bits);
             let at = self.load_base + page * PAGE_SIZE;
-            if self.shared && rights.contains(Rights::WRITE) {
-                // Its own copy of what it may write, charged to it.
+            if !in_frame && rights.is_empty() {
+                // (Past the kept pages and in no segment: nothing to map.)
+            } else if self.shared && (rights.contains(Rights::WRITE) || !in_frame) {
+                // Its own pages, charged to it: a copy of what it may write, and fresh
+                // zeroed pages for what the image does not hold (`.bss`).
                 let (own, own_va) = mem::alloc_mapped_from(pool, count).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
-                // SAFETY: `count` pages of the image at va + page, mapped for as long as
-                // `self` lives, and `count` fresh writable pages at own_va.
-                unsafe { core::ptr::copy_nonoverlapping((self.va + page * PAGE_SIZE) as *const u8, own_va as *mut u8, (count * PAGE_SIZE) as usize) };
+                if in_frame {
+                    // SAFETY: `count` pages of the image at va + page, mapped for as long
+                    // as `self` lives, and `count` fresh writable pages at own_va.
+                    unsafe { core::ptr::copy_nonoverlapping((self.va + page * PAGE_SIZE) as *const u8, own_va as *mut u8, (count * PAGE_SIZE) as usize) };
+                }
                 let _ = mem::unmap_from(0, own_va, count);
                 let mapped = mem::map_into(process, own, at, rights, 0, count);
                 let _ = cap::delete(own);
@@ -186,15 +207,56 @@ impl Drop for Image {
     fn drop(&mut self) {
         // The processes' mappings keep the frames they use; this capability would keep
         // them past their end (and a slot of procd's table for ever).
-        let _ = mem::unmap_from(0, self.va, self.pages);
+        let _ = mem::unmap_from(0, self.va, self.held);
         let _ = cap::delete(self.frame);
     }
 }
 
 /// Images smaller than this (1 MiB) are not kept: loading one is quick.
 const KEEP_FROM_PAGES: u64 = 256;
+/// Nor is one whose kept pages are more than this (128 MiB): it would be most of what
+/// may be kept at all.
+const KEEP_MAX_PAGES: u64 = 128 * 256;
 /// How many images are kept, the most recently used ones.
 const KEPT_IMAGES: usize = 3;
+/// What shared images may hold together (`kept_limit`): 192 MiB, or a sixteenth of the
+/// node's memory where that is less. It counts the kept images and the ones no longer
+/// kept that a running process still has mapped (their pages stay until it ends).
+const KEPT_TOTAL_PAGES: u64 = 192 * 256;
+
+fn kept_limit() -> u64 {
+    KEPT_TOTAL_PAGES.min(LOW_FRAMES.load(Ordering::Relaxed) / 2)
+}
+
+/// The pages of `kept` and of the shared images in use that are not among them.
+fn shared_pages(kept: &[Kept], in_use: &[Arc<Image>]) -> u64 {
+    let mut total: u64 = kept.iter().map(|k| k.image.held).sum();
+    for (i, u) in in_use.iter().enumerate() {
+        if !kept.iter().any(|k| Arc::ptr_eq(&k.image, u)) && !in_use[..i].iter().any(|v| Arc::ptr_eq(v, u)) {
+            total += u.held;
+        }
+    }
+    total
+}
+
+/// Room for a shared image of `pages` more, letting kept images no process uses go,
+/// longest unused first (one in use would free nothing). False: there is none.
+fn make_room(pages: u64, in_use: &[Arc<Image>]) -> bool {
+    let mut kept = KEPT.lock();
+    loop {
+        if shared_pages(&kept, in_use) + pages <= kept_limit() {
+            return true;
+        }
+        let Some(at) = (0..kept.len()).filter(|&i| !in_use.iter().any(|u| Arc::ptr_eq(u, &kept[i].image))).min_by_key(|&i| kept[i].used) else { return false };
+        kept.swap_remove(at);
+    }
+}
+
+/// (Kept images, pages of all shared images alive): for the console and the tests.
+pub fn shared_state(in_use: &[Arc<Image>]) -> (usize, u64) {
+    let kept = KEPT.lock();
+    (kept.len(), shared_pages(&kept, in_use))
+}
 
 struct Kept {
     name: String,
@@ -205,6 +267,53 @@ struct Kept {
 }
 
 static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+
+/// Kept images are memory the node could use for something else, so they are held only
+/// while it has plenty: with less than an eighth of its memory free (`LOW_FRAMES`) every
+/// kept image is let go and none is made. A process running from one keeps the pages it
+/// has mapped until it ends; the next start reads the file again, into pages of the new
+/// process's own budget, as before images were kept. procd looks at each program start
+/// and every two seconds while it keeps any (`keeper_thread`): the kernel does not tell
+/// anyone that memory is short.
+static LOW_FRAMES: AtomicU64 = AtomicU64::new(0);
+static KEEPER_NTF: AtomicU64 = AtomicU64::new(0);
+const KEEPER_MS: u64 = 2000;
+
+fn low() -> bool {
+    mem::pool_remaining().is_ok_and(|free| free < LOW_FRAMES.load(Ordering::Relaxed))
+}
+
+/// `node_frames`: the node's memory, as procd found it at its start.
+pub fn init(node_frames: u64) {
+    LOW_FRAMES.store(node_frames / 8, Ordering::Relaxed);
+    if let Ok(ntf) = ipc::notification_create() {
+        KEEPER_NTF.store(ntf as u64, Ordering::Relaxed);
+        let _ = thread::spawn(keeper_thread, ntf as u64);
+    }
+}
+
+/// Let the kept images go if the node's memory is low. True if it is low.
+pub fn release_if_low() -> bool {
+    if !low() {
+        return false;
+    }
+    let mut kept = KEPT.lock();
+    for k in kept.drain(..) {
+        dprintln!("procd: memory is low ({} MiB free): the kept image of {} is let go ({} MiB)", mem::pool_remaining().unwrap_or(0) / 256, k.name, k.image.pages / 256);
+    }
+    true
+}
+
+extern "C" fn keeper_thread(ntf: u64) -> ! {
+    loop {
+        // (Woken by `keep`, and by its own timer while something is kept.)
+        let _ = ipc::wait(ntf as CapSlot);
+        release_if_low();
+        if !KEPT.lock().is_empty() {
+            let _ = ipc::timer_set(ntf as CapSlot, KEEPER_MS, 1);
+        }
+    }
+}
 
 /// The kept image of the installed program `name`, if it was made from the file that is
 /// installed now (`source`: its node and digest).
@@ -229,10 +338,11 @@ pub fn keep(name: &str, source: (u64, [u8; 32]), image: &Arc<Image>) {
         kept.swap_remove(oldest);
     }
     kept.push(Kept { name: String::from(name), source, image: image.clone(), used: prism_rt::sys::uptime_us() });
+    let _ = ipc::signal(KEEPER_NTF.load(Ordering::Relaxed) as CapSlot, 1);
 }
 
 pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
-    spawn_image(&Image::build(elf_bytes, spec.binary, spec.pool, false)?, spec)
+    spawn_image(&Image::build(elf_bytes, spec.binary, spec.pool, None)?, spec)
 }
 
 /// A new process of `image`.

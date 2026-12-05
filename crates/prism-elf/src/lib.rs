@@ -243,6 +243,25 @@ impl<'a> Elf<'a> {
     /// equal `image_start`. Returns the entry point address.
     pub fn populate(&self, image: &mut [u8], load_base: u64) -> Result<u64, ElfError> {
         assert_eq!(image.len() as u64, self.image_size());
+        self.fill(image, load_base)
+    }
+
+    /// The image's first pages that hold anything from the file: its segments' bytes and
+    /// every relocated word. The pages after them are zero in every process (`.bss`).
+    pub fn file_pages(&self) -> u64 {
+        let segments = self.segments.iter().filter(|s| s.filesz > 0).map(|s| s.vaddr + s.filesz);
+        let relocs = self.relocs.iter().map(|r| r.offset.saturating_add(8));
+        let end = segments.chain(relocs).max().unwrap_or(self.image_start).min(self.image_start + self.image_size());
+        (end.saturating_sub(self.image_start)).div_ceil(PAGE).max(1)
+    }
+
+    /// As `populate`, for the first `file_pages()` pages only (`image` is that long).
+    pub fn populate_file(&self, image: &mut [u8], load_base: u64) -> Result<u64, ElfError> {
+        assert_eq!(image.len() as u64, self.file_pages() * PAGE);
+        self.fill(image, load_base)
+    }
+
+    fn fill(&self, image: &mut [u8], load_base: u64) -> Result<u64, ElfError> {
         if !self.pie && load_base != self.image_start {
             return Err(ElfError::UnsupportedType);
         }
@@ -250,6 +269,10 @@ impl<'a> Elf<'a> {
         for s in &self.segments {
             let dst = (s.vaddr - self.image_start) as usize;
             let src = &self.bytes[s.offset as usize..(s.offset + s.filesz) as usize];
+            // (A segment with nothing from the file may lie past a `populate_file` image.)
+            if src.is_empty() {
+                continue;
+            }
             image[dst..dst + src.len()].copy_from_slice(src);
         }
         // Relocation delta: where `image_start` ended up minus where the file put it.

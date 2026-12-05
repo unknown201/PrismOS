@@ -321,6 +321,21 @@ pub(crate) fn file_bytes(name: &str) -> Option<(Vec<u8>, &'static str)> {
     archive().find(name).map(|e| (e.data.to_vec(), "ramdisk"))
 }
 
+/// The shared images running processes hold, each as often as it is held. A process that
+/// has ended lets go of its image here (whichever way it ended).
+fn shared_images_in_use() -> Vec<alloc::sync::Arc<loader::Image>> {
+    let mut t = TABLE.lock();
+    let mut v = Vec::new();
+    for p in t.procs.iter_mut() {
+        if p.state != procd::STATE_RUNNING {
+            p.image = None;
+        } else if let Some(i) = &p.image {
+            v.push(i.clone());
+        }
+    }
+    v
+}
+
 struct Proc {
     pid: u64,
     cap: CapSlot,
@@ -333,6 +348,9 @@ struct Proc {
     label: String, // program/component
     reason: String,
     state: u64,
+    /// The shared image it runs from (`loader::Image::shared`), held while it runs: its
+    /// pages count against what shared images may hold until this process has ended.
+    image: Option<alloc::sync::Arc<loader::Image>>,
     /// Notifications to signal on state changes (`placement.subscribe`).
     watchers: Vec<(CapSlot, u64)>,
     movable: bool,
@@ -653,6 +671,9 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     // itself over and over, as Node's child_process does): then the file is not read.
     // The key is the installed file as it is now, so a newer install gets a new image.
     let source = (!is_linux).then(|| installed_source(binary)).flatten();
+    loader::release_if_low();
+    let in_use = shared_images_in_use();
+    let mut used_image = None;
     let kept = source.and_then(|s| loader::kept(binary, s));
     let (elf_bytes, origin) = match &kept {
         Some(_) => (Vec::new(), "its kept image"),
@@ -789,13 +810,21 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
         }
         let image = match kept {
             Some(image) => Ok(image),
-            None => loader::Image::build(&elf_bytes, binary, pool, source.is_some() && origin == "store").map(alloc::sync::Arc::new).inspect(|image| {
+            None => loader::Image::build(&elf_bytes, binary, pool, (source.is_some() && origin == "store").then_some(in_use.as_slice())).map(alloc::sync::Arc::new).inspect(|image| {
                 if let Some(s) = source {
                     loader::keep(binary, s, image);
+                    if image.shared() {
+                        let (kept, pages) = loader::shared_state(&in_use);
+                        dprintln!("procd: shared images: {kept} kept, {} MiB in all (with the ones still in use), after {binary}", pages / 256);
+                    }
                 }
             }),
         };
-        image.and_then(|image| loader::spawn_image(
+        image.and_then(|image| {
+            if image.shared() {
+                used_image = Some(image.clone());
+            }
+            loader::spawn_image(
         &image,
         &loader::SpawnSpec {
             binary,
@@ -813,7 +842,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             jit_wx: services.iter().any(|s| s == "jit-wx"),
             interp: libc.as_deref(),
         },
-    )).map(LinuxSpawn::Native)
+    )}).map(LinuxSpawn::Native)
     };
     for c in made {
         let _ = cap::delete(c);
@@ -852,6 +881,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
         label: String::from(label),
         reason: String::from(reason),
         state: procd::STATE_RUNNING,
+        image: used_image,
         watchers: Vec::new(),
         // (A linked process stays: its link, its children and its pipes are this node's.)
         movable: movable && internal_vif.is_none() && extra_vifs.is_empty() && link_pid.is_none(),
@@ -1827,6 +1857,7 @@ extern "C" fn reaper_thread(ntf: u64) -> ! {
                 && threads == 0
             {
                 p.state = procd::STATE_EXITED;
+                p.image = None;
                 // Its last thread has ended: destroying it gives back its memory, page
                 // tables and capabilities now. The kernel keeps those for as long as the
                 // process object lives, and this record holds it for `ps` and for the
@@ -1940,6 +1971,7 @@ fn main(_arg: u64) {
     *FB.lock() = info.framebuffer;
     // The node's memory: default budgets are shares of it.
     *NODE_FRAMES.lock() = mem::pool_remaining().unwrap_or(0);
+    loader::init(*NODE_FRAMES.lock());
 
     // Ramdisk: frames come from the RAMDISK cap; its size from MemInfo.
     let (_, frames) = prism_rt::mem::frame_info(slots::RAMDISK).expect("ramdisk info");
@@ -2516,6 +2548,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
             label: tr.label.clone(),
             reason: tr.reason.clone(),
             state: procd::STATE_RUNNING,
+            image: None,
             watchers: Vec::new(),
             movable: tr.movable,
             priority: tr.priority,
