@@ -1,7 +1,7 @@
 //! Descriptors and files for a native program: the console it was started on, `/dev/null`,
 //! `/dev/urandom`, and the store as the program's principal sees it. A path is a store
-//! alias path; there are no mount points, no symbolic links, no owners or modes beyond
-//! what the store keeps.
+//! alias path; there are no mount points, no owners and no modes beyond what the store
+//! keeps. Symbolic links are this library's own (see `real` below): the store has none.
 
 use alloc::string::String;
 use alloc::sync::Arc;
@@ -12,7 +12,7 @@ use prism_rt::{dprintln, ipc};
 use prism_store::{Entry, ListEntry, Store};
 use spin::Mutex;
 
-use crate::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, EROFS, ESPIPE, R, bytes, bytes_mut, cstr, nr};
+use crate::{EACCES, EBADF, EEXIST, ELOOP, ENAMETOOLONG, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, EROFS, ESPIPE, R, bytes, bytes_mut, cstr, nr};
 
 const O_ACCMODE: i64 = 3;
 const O_WRONLY: i64 = 1;
@@ -22,13 +22,17 @@ const O_EXCL: i64 = 0x80;
 const O_TRUNC: i64 = 0x200;
 const O_APPEND: i64 = 0x400;
 const O_DIRECTORY: i64 = 0x1_0000;
+const O_NOFOLLOW: i64 = 0x2_0000;
 const O_CLOEXEC: i64 = 0x8_0000;
 const AT_FDCWD: i64 = -100;
 const AT_REMOVEDIR: i64 = 0x200;
+const AT_SYMLINK_NOFOLLOW: i64 = 0x100;
 const AT_EMPTY_PATH: i64 = 0x1000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 const S_IFREG: u32 = 0o100000;
+const S_IFLNK: u32 = 0o120000;
+const S_IFMT: u32 = 0o170000;
 const MAX_FDS: usize = 1024;
 
 fn store() -> Store {
@@ -267,6 +271,163 @@ pub struct Files {
     doomed: Vec<u64>,
 }
 
+// --- Symbolic links ---------------------------------------------------------------------------
+//
+// The store has no links: a path is looked up as it is written. A link is this library's:
+// a store file whose `posix.mode` attribute has the file type of a link (0120777) and
+// whose content is the target. The store returns that attribute with every lookup, so a
+// path without links costs what it did; a lookup that fails costs one more (its folder is
+// looked up: if that is a real folder no link was in the way). A followed link is a new
+// path looked up in the store as the same principal, so a link reaches nothing its
+// program could not name itself. See "Symbolic links" in
+// docs/proposals/2026-11-29-native-node.md.
+
+/// How many links one path may pass through (Linux's limit).
+const MAX_LINKS: usize = 40;
+const PATH_MAX: usize = 4096;
+
+/// The last lookup `real` made, for the call that asked: it would make the same one next.
+static LOOKED_UP: Mutex<Option<(String, Result<prism_store::Resolved, prism_store::Error>)>> = Mutex::new(None);
+
+/// The store's lookup of `path`, taken from `real`'s if that was the same path just now.
+fn resolve(path: &str) -> Result<prism_store::Resolved, prism_store::Error> {
+    if let Some((p, r)) = LOOKED_UP.lock().take()
+        && p == path
+    {
+        return r;
+    }
+    store().resolve(path)
+}
+
+fn is_link(r: &prism_store::Resolved) -> bool {
+    matches!(r.entry, Entry::Node(_)) && r.mode & S_IFMT == S_IFLNK
+}
+
+/// A file's permission bits as `stat` shows them, with its type.
+fn file_mode(r: &prism_store::Resolved) -> u32 {
+    if is_link(r) { S_IFLNK | 0o777 } else { S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 } }
+}
+
+/// A link's target.
+fn link_target(id: u64, size: u64) -> Result<String, i64> {
+    if size as usize > PATH_MAX {
+        return Err(EIO);
+    }
+    let mut out = alloc::vec![0u8; size as usize];
+    let n = read_at(s::NODE | id, 0, &mut out)?;
+    out.truncate(n);
+    String::from_utf8(out).map_err(|_| EIO)
+}
+
+fn parent(path: &str) -> &str {
+    match path.rfind('/') {
+        Some(0) | None => "/",
+        Some(at) => &path[..at],
+    }
+}
+
+/// `path` (absolute, normalised) with the links in it followed: those among its folders
+/// always, one that is its last name only if `last`. A path that names nothing comes back
+/// as far as it could be followed, for the call to report in its own way.
+fn real(path: &str, last: bool) -> Result<String, i64> {
+    let mut path = String::from(path);
+    for _ in 0..=MAX_LINKS {
+        // The program's archive and the device files hold no links.
+        if crate::app::lookup(&path).is_some() || path.starts_with("/dev/") {
+            return Ok(path);
+        }
+        let found = store().resolve(&path);
+        match &found {
+            Ok(r) if last && is_link(r) => {
+                let Entry::Node(id) = r.entry else { unreachable!() };
+                path = absolute(parent(&path), &link_target(id, r.size)?);
+                continue;
+            }
+            Err(e) if e.errno as i64 == ENOENT || e.errno as i64 == ENOTDIR => {
+                // A link among its folders? The nearest one that is there says: a real
+                // folder means none (the store looked the names up as written).
+                let mut at = parent(&path);
+                let mut through = None;
+                while at != "/" {
+                    match store().resolve(at) {
+                        Ok(r) if is_link(&r) => {
+                            let Entry::Node(id) = r.entry else { unreachable!() };
+                            through = Some((at.len(), link_target(id, r.size)?));
+                            break;
+                        }
+                        Ok(_) => break,
+                        Err(_) => at = parent(at),
+                    }
+                }
+                if let Some((len, target)) = through {
+                    let rest = String::from(&path[len..]);
+                    path = absolute(parent(&path[..len]), &alloc::format!("{target}{rest}"));
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        *LOOKED_UP.lock() = Some((path.clone(), found));
+        return Ok(path);
+    }
+    Err(ELOOP)
+}
+
+/// `symlink`: a link at `path` (its folders followed, itself not) to `target`, which is
+/// kept as written and looked up only when the link is used.
+fn symlink(target: &str, path: &str) -> R {
+    if target.is_empty() {
+        return Err(ENOENT);
+    }
+    if target.len() > PATH_MAX {
+        return Err(ENAMETOOLONG);
+    }
+    if crate::app::lookup(path).is_some() {
+        return Err(EROFS);
+    }
+    if path.starts_with("/dev/") {
+        return Err(EPERM);
+    }
+    let path = real(path, false)?;
+    if resolve(&path).is_ok() {
+        return Err(EEXIST);
+    }
+    let st = store();
+    let (id, _) = st.put(&[], Some(&path), false, target.as_bytes()).map_err(errno)?;
+    if let Err(e) = st.set_attr(id, "posix.mode", b"120777") {
+        // Not a link without the attribute: nothing is left behind.
+        let _ = st.alias_del(&path);
+        let _ = st.delete(id);
+        return Err(errno(e));
+    }
+    Ok(0)
+}
+
+/// `readlink`: the target into the caller's buffer, as much as fits, without an end mark.
+///
+/// # Safety
+/// `out` and `len` are the C library's buffer.
+unsafe fn readlink(path: &str, out: i64, len: i64) -> R {
+    let path = real(path, false)?;
+    if crate::app::lookup(&path).is_some() || path.starts_with("/dev/") {
+        return exists(&path).and(Err(EINVAL));
+    }
+    let r = resolve(&path).map_err(errno)?;
+    let Entry::Node(id) = r.entry else { return Err(EINVAL) };
+    if !is_link(&r) {
+        return Err(EINVAL);
+    }
+    let target = link_target(id, r.size)?;
+    let n = target.len().min(usize::try_from(len).map_err(|_| EINVAL)?);
+    if n == 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: the caller's contract.
+    unsafe { bytes_mut(out, n as i64)? }.copy_from_slice(&target.as_bytes()[..n]);
+    Ok(n as i64)
+}
+
+
 /// An absolute, normalised path of `path` seen from `base`.
 pub(crate) fn absolute(base: &str, path: &str) -> String {
     let mut parts: Vec<&str> = Vec::new();
@@ -369,8 +530,8 @@ impl Files {
     }
 
     pub(crate) fn chdir(&mut self, path: &str) -> Result<(), i64> {
-        let path = absolute(&self.cwd, path);
-        match store().resolve(&path).map_err(errno)?.entry {
+        let path = real(&absolute(&self.cwd, path), true)?;
+        match resolve(&path).map_err(errno)?.entry {
             Entry::Folder(_) => {
                 self.cwd = path;
                 Ok(())
@@ -433,6 +594,10 @@ impl Files {
     /// `mode`: the permission bits of a file this creates (`O_CREAT`).
     fn open(&mut self, path: &str, flags: i64, mode: i64) -> R {
         let writing = flags & O_ACCMODE != 0;
+        // A link as the last name is followed, unless the file must be new (then a link
+        // there is "exists") or the caller said not to (then it is ELOOP, below).
+        let path = real(path, flags & O_NOFOLLOW == 0 && flags & (O_CREAT | O_EXCL) != O_CREAT | O_EXCL)?;
+        let path = path.as_str();
         // The program's own archive: read-only, answered here.
         if let Some(found) = crate::app::lookup(path) {
             let kind = match found {
@@ -450,8 +615,9 @@ impl Files {
             "/dev/tty" | "/dev/console" => Kind::Console,
             _ => {
                 let st = store();
-                let id = match st.resolve(path) {
+                let id = match resolve(path) {
                     Ok(r) => match r.entry {
+                        Entry::Node(_) if is_link(&r) => return Err(if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL { EEXIST } else { ELOOP }),
                         Entry::Folder(_) if writing || flags & O_CREAT != 0 => return Err(EISDIR),
                         Entry::Folder(_) => {
                             let desc = Desc { kind: Kind::Dir { path: String::from(path), entries: None, next: 0 }, flags, epoll: None, timeouts: [0; 2] };
@@ -522,10 +688,16 @@ impl Files {
     /// its last descriptor closes.
     fn unlink(&mut self, path: &str, dir: bool) -> R {
         let st = store();
+        let path = real(path, false)?;
+        let path = path.as_str();
         if dir {
-            return st.rmdir(path).map(|_| 0).map_err(errno);
+            // (A link is not a folder, whatever it points at.)
+            return match resolve(path) {
+                Ok(r) if is_link(&r) => Err(ENOTDIR),
+                _ => st.rmdir(path).map(|_| 0).map_err(errno),
+            };
         }
-        let id = match st.resolve(path).map_err(errno)?.entry {
+        let id = match resolve(path).map_err(errno)?.entry {
             Entry::Folder(_) => return Err(EISDIR),
             Entry::Node(id) => id,
         };
@@ -772,13 +944,13 @@ impl Files {
             Kind::App { len, ino, modified_ms, .. } => put_stat(at, *ino, S_IFREG | 0o444, *len, *modified_ms),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
             Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
-                Ok(r) => put_stat(at, *id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
+                Ok(r) => put_stat(at, *id, file_mode(&r), r.size, r.modified),
                 Err(_) => {
                     let st = store().stat(*id).map_err(errno)?;
                     put_stat(at, *id, S_IFREG | 0o644, st.size, st.modified)
                 }
             },
-            Kind::Dir { path, .. } => stat_path(path, at),
+            Kind::Dir { path, .. } => stat_path(path, at, true),
         }
     }
 
@@ -811,7 +983,9 @@ impl Files {
             r[0..8].copy_from_slice(&e.id.max(1).to_le_bytes());
             r[8..16].copy_from_slice(&(*next as u64 + 1).to_le_bytes());
             r[16..18].copy_from_slice(&(reclen as u16).to_le_bytes());
-            r[18] = if e.folder { 4 } else { 8 }; // DT_DIR, DT_REG
+            // DT_DIR, DT_REG; DT_UNKNOWN for a file small enough to be a link (the store's
+            // listing does not say which it is: the caller asks `lstat`).
+            r[18] = if e.folder { 4 } else if e.id > 1 && e.size as usize <= PATH_MAX && path.as_str() != "/app" && !path.starts_with("/app/") { 0 } else { 8 };
             r[19..19 + e.name.len()].copy_from_slice(e.name.as_bytes());
             used += reclen;
             *next += 1;
@@ -841,7 +1015,7 @@ fn chmod_path(path: &str, mode: i64) -> R {
     if path.starts_with("/dev/") {
         return Err(EPERM);
     }
-    match store().resolve(path).map_err(errno)?.entry {
+    match resolve(&real(path, true)?).map_err(errno)?.entry {
         Entry::Node(id) => set_mode(id, mode),
         Entry::Folder(_) => Err(EPERM),
     }
@@ -859,13 +1033,14 @@ fn chown(exists: bool, uid: i64, gid: i64) -> R {
 }
 
 fn exists(path: &str) -> Result<(), i64> {
+    let path = path;
     if let Some(found) = crate::app::lookup(path) {
         return found.map(|_| ()).ok_or(ENOENT);
     }
     if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") || library_length(path).is_some() {
         return Ok(());
     }
-    store().resolve(path).map(|_| ()).map_err(errno)
+    resolve(path).map(|_| ()).map_err(errno)
 }
 
 /// `access`: is the path there, and do its owner's permission bits allow what is asked
@@ -879,7 +1054,9 @@ fn access(path: &str, want: i64) -> R {
         let mode = if found.ok_or(ENOENT)?.dir { 5 } else { 4 };
         return if mode & want == want { Ok(0) } else { Err(EACCES) };
     }
-    let mode = match store().resolve(path) {
+    let path = real(path, true)?;
+        let path = path.as_str();
+    let mode = match resolve(path) {
         Ok(r) => match r.entry {
             Entry::Folder(_) => 0o755,
             Entry::Node(_) if r.mode != 0 => r.mode & 0o777,
@@ -892,7 +1069,10 @@ fn access(path: &str, want: i64) -> R {
     if (mode >> 6) as i64 & want == want { Ok(0) } else { Err(EACCES) }
 }
 
-fn stat_path(path: &str, at: i64) -> R {
+/// `follow`: `stat`; not: `lstat`, which shows a link itself.
+fn stat_path(path: &str, at: i64, follow: bool) -> R {
+    let path = real(path, follow)?;
+        let path = path.as_str();
     if let Some(found) = crate::app::lookup(path) {
         let e = found.ok_or(ENOENT)?;
         return if e.dir { put_stat(at, e.ino, S_IFDIR | 0o555, 0, 0) } else { put_stat(at, e.ino, S_IFREG | 0o444, e.len, e.modified_ms) };
@@ -901,7 +1081,7 @@ fn stat_path(path: &str, at: i64) -> R {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
         _ => {}
     }
-    let r = match store().resolve(path) {
+    let r = match resolve(path) {
         Ok(r) => r,
         Err(e) => {
             return match library_length(path) {
@@ -912,7 +1092,7 @@ fn stat_path(path: &str, at: i64) -> R {
     };
     match r.entry {
         Entry::Folder(id) => put_stat(at, id.max(1), S_IFDIR | 0o755, 0, r.modified),
-        Entry::Node(id) => put_stat(at, id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
+        Entry::Node(id) => put_stat(at, id, file_mode(&r), r.size, r.modified),
     }
 }
 
@@ -927,6 +1107,8 @@ pub(crate) fn iovecs(at: i64, count: i64) -> Result<Vec<(i64, i64)>, i64> {
 }
 
 pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
+    // (No lookup of an earlier call is taken for this one's.)
+    LOOKED_UP.lock().take();
     // SAFETY (for every `cstr`, `bytes` and `bytes_mut` below): the arguments are the C
     // library's own strings and buffers for the call `n`.
     unsafe {
@@ -966,7 +1148,7 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             }
             nr::LSEEK => f.seek(a[0], a[1], a[2]),
             nr::FSTAT => f.fstat(a[0], a[1]),
-            nr::STAT | nr::LSTAT => stat_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::STAT | nr::LSTAT => stat_path(&absolute(&f.cwd, cstr(a[0])?), a[1], n == nr::STAT),
             nr::NEWFSTATAT => {
                 let path = cstr(a[1])?;
                 if path.is_empty() {
@@ -975,7 +1157,7 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                     }
                     return f.fstat(a[0], a[2]);
                 }
-                stat_path(&f.path_at(a[0], path)?, a[2])
+                stat_path(&f.path_at(a[0], path)?, a[2], a[3] & AT_SYMLINK_NOFOLLOW == 0)
             }
             nr::ACCESS => access(&absolute(&f.cwd, cstr(a[0])?), a[1]),
             nr::FACCESSAT => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
@@ -985,16 +1167,16 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 Kind::File { id, .. } => set_mode(*id, a[1]),
                 _ => Err(EPERM),
             },
-            nr::CHOWN | nr::LCHOWN => chown(exists(&absolute(&f.cwd, cstr(a[0])?)).is_ok(), a[1], a[2]),
-            nr::FCHOWNAT => chown(exists(&f.path_at(a[0], cstr(a[1])?)?).is_ok(), a[2], a[3]),
+            nr::CHOWN | nr::LCHOWN => chown(exists(&real(&absolute(&f.cwd, cstr(a[0])?), n == nr::CHOWN)?).is_ok(), a[1], a[2]),
+            nr::FCHOWNAT => chown(exists(&real(&f.path_at(a[0], cstr(a[1])?)?, a[4] & AT_SYMLINK_NOFOLLOW == 0)?).is_ok(), a[2], a[3]),
             nr::FCHOWN => {
                 f.get(a[0])?;
                 chown(true, a[1], a[2])
             }
-            // There are no symbolic links (`symlink` is not implemented), so no path names
-            // one: EINVAL for what is there, as for any file that is not a link.
-            nr::READLINK => exists(&absolute(&f.cwd, cstr(a[0])?)).and(Err(EINVAL)),
-            nr::READLINKAT => exists(&f.path_at(a[0], cstr(a[1])?)?).and(Err(EINVAL)),
+            nr::READLINK => readlink(&absolute(&f.cwd, cstr(a[0])?), a[1], a[2]),
+            nr::READLINKAT => readlink(&f.path_at(a[0], cstr(a[1])?)?, a[2], a[3]),
+            nr::SYMLINK => symlink(cstr(a[0])?, &absolute(&f.cwd, cstr(a[1])?)),
+            nr::SYMLINKAT => symlink(cstr(a[0])?, &f.path_at(a[1], cstr(a[2])?)?),
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),
@@ -1022,7 +1204,8 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                     if ["/dev/null/", "/dev/urandom/", "/dev/random/", "/dev/tty/", "/dev/console/"].iter().any(|d| path.starts_with(d)) {
                         return Err(ENOTDIR);
                     }
-                    match store().resolve(&path).map_err(errno)?.entry {
+                    let path = real(&path, a[3] & AT_SYMLINK_NOFOLLOW == 0)?;
+                    match resolve(&path).map_err(errno)?.entry {
                         Entry::Node(id) => Some(id),
                         // A folder keeps no time a program can set.
                         Entry::Folder(_) => None,
@@ -1036,7 +1219,7 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::STATFS => {
                 let path = absolute(&f.cwd, cstr(a[0])?);
                 if !path.starts_with("/dev/") {
-                    store().resolve(&path).map_err(errno)?;
+                    resolve(&real(&path, true)?).map_err(errno)?;
                 }
                 put_statfs(a[1])
             }
@@ -1046,7 +1229,8 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             }
             // A second name for a file (the store's aliases): never for a folder.
             nr::LINK => {
-                let (from, to) = (absolute(&f.cwd, cstr(a[0])?), absolute(&f.cwd, cstr(a[1])?));
+                // (A link named as `from` is not followed: the new name is the link's.)
+                let (from, to) = (real(&absolute(&f.cwd, cstr(a[0])?), false)?, real(&absolute(&f.cwd, cstr(a[1])?), false)?);
                 match store().resolve(&from).map_err(errno)?.entry {
                     Entry::Node(id) => {
                         if store().resolve(&to).is_ok() {
@@ -1061,13 +1245,14 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::UNLINK => f.unlink(&absolute(&f.cwd, cstr(a[0])?), false),
             nr::RMDIR => f.unlink(&absolute(&f.cwd, cstr(a[0])?), true),
             nr::UNLINKAT => f.unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),
-            nr::MKDIR => store().mkdir(&absolute(&f.cwd, cstr(a[0])?)).map(|_| 0).map_err(errno),
-            nr::MKDIRAT => store().mkdir(&f.path_at(a[0], cstr(a[1])?)?).map(|_| 0).map_err(errno),
-            nr::RENAME => store().alias_move(&absolute(&f.cwd, cstr(a[0])?), &absolute(&f.cwd, cstr(a[1])?), true).map(|_| 0).map_err(errno),
+            nr::MKDIR => store().mkdir(&real(&absolute(&f.cwd, cstr(a[0])?), false)?).map(|_| 0).map_err(errno),
+            nr::MKDIRAT => store().mkdir(&real(&f.path_at(a[0], cstr(a[1])?)?, false)?).map(|_| 0).map_err(errno),
+            // (A link is renamed itself, and replaced itself: neither name's last part is followed.)
+            nr::RENAME => store().alias_move(&real(&absolute(&f.cwd, cstr(a[0])?), false)?, &real(&absolute(&f.cwd, cstr(a[1])?), false)?, true).map(|_| 0).map_err(errno),
             // renameat2's flags (no-replace, exchange) are not done: only the plain form.
             nr::RENAMEAT2 if a[4] != 0 => Err(EINVAL),
             nr::RENAMEAT | nr::RENAMEAT2 => {
-                let (from, to) = (f.path_at(a[0], cstr(a[1])?)?, f.path_at(a[2], cstr(a[3])?)?);
+                let (from, to) = (real(&f.path_at(a[0], cstr(a[1])?)?, false)?, real(&f.path_at(a[2], cstr(a[3])?)?, false)?);
                 store().alias_move(&from, &to, true).map(|_| 0).map_err(errno)
             }
             nr::GETCWD => {

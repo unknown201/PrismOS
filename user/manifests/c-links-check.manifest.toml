@@ -1,0 +1,13 @@
+# Test (`run c-links-check` prints `c-posix-check: links OK`): symbolic links as a service
+# sees them, in its own home; a link out of it reaches nothing the path itself would not
+# (docs/proposals/2026-11-29-native-node.md, "Symbolic links").
+[program]
+name = "c-links-check"
+kind = "service"
+singleton = true
+
+[[component]]
+name = "c-links-check"
+binary = "c-posix-check"
+args = "links /var/c-links-check"
+services = ["store"]
