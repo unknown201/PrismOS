@@ -6,6 +6,8 @@ import os
 import argparse
 import re
 from pathlib import Path
+
+import dev_volume
 import secrets
 import shutil
 import socket
@@ -268,7 +270,7 @@ def main():
         smb_server.serve_baseline('127.0.0.1', 14451)
     options.native |= options.production
     probe_directory = 'frigate-production' if options.production else 'frigate-probe' if options.frigate else 'native-probe'
-    with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'initrd.tar')) as archive:
+    with tarfile.open(OUT / (probe_directory + '/initrd.tar' if options.native else 'linux-probe/initrd.tar' if dev_volume.args(OUT) else 'initrd.tar')) as archive:
         names = set(archive.getnames())
     if options.production:
         # Audit F5: nothing that tests or probes, and Frigate through its launcher.
@@ -336,6 +338,10 @@ def main():
     if options.native:
         args += ['-drive', f'if=none,id=probe-boot,format=raw,snapshot=on,file={OUT / probe_directory / "boot.fat"}',
                  '-device', 'ide-hd,drive=probe-boot,bootindex=0']
+    else:
+        # The Python probe is in no ramdisk: the plain image boots from the volume that
+        # holds it beside the ramdisk (dev_volume.py).
+        args += dev_volume.args(OUT)
     with open(OUT / 'linux-loader-serial.log', 'wb') as log, open(OUT / 'linux-loader-qemu.log', 'wb') as errors:
         process = subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=errors, stderr=errors,
                                    creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))

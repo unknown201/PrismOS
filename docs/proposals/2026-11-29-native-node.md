@@ -2246,6 +2246,29 @@ moment. Not explained further: what QEMU's user network does there has not been 
 at, and the same run has not been made over a tap or a real network, where a client would
 show whether it ever happens outside this test path.
 
+## The Python probe leaves the ramdisk (2026-12-05)
+
+The full ramdisk was within 0.4 MiB of its slot on the boot partition (112 MiB). More
+than half of it was one piece of test content: the Linux layer's Python probe and its
+root file system (`python-probe`, 6.5 MiB, and `python-probe-rootfs.tar`, 52.7 MiB), which
+only tests run. They are now in no ramdisk (`ramdisk::VOLUME_FILES`); the probe's
+manifest stays, so `dev-probes` still counts as installed. The full ramdisk on this tree
+went from 116,172,800 to 54,065,664 bytes.
+
+Every full build writes a test volume beside the image, `out/linux-probe/boot.fat`: the
+ramdisk it just built plus the two files. The tools that run `python-probe` on the plain
+image boot from it (`tools/dev_volume.py`: `test_linux_loader.py` in its modes without
+another volume, `test_vlan.py`, `test_net_start.py`, `test_recorder.py`'s second boot,
+`bench_smp.py`). The volumes `probe-boot` makes were already built without the two files
+(`native-probe` adds the natively built interpreter instead).
+
+What this changes outside the tests: a node deployed from the full ramdisk no longer has
+`python-probe` unless its store has it installed (procd looks in the store first), so a
+bench or soak that types `run python-probe ...` on a deployed node needs the probe
+installed there as a package. Run after the change: `python tools/test_linux_loader.py`
+(35 cases, all OK, the probe started from the volume) and xtask's ramdisk plan tests.
+Not run: `test_vlan.py`, `test_net_start.py`, `test_recorder.py`, `bench_smp.py`.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
