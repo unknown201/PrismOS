@@ -99,6 +99,15 @@ def frames(path):
             yield f[:6], f[6:12], et, None, et, f[14:]
 
 
+# --netd-fault: with a netd built with PRISM_NETD_FAULT_TEST=1 (`PRISM_NETD_FAULT_TEST=1
+# cargo xtask build`; it skips its frame check, so a read-only frame faults it as it once
+# did). While vlan-mix runs (two networks: the VLAN and the LAN) a probe makes netd fault
+# once: netd ends as a whole, init restarts it, procd brings every workload's interfaces
+# up again under their ids, and vlan-mix reaches both networks again without restarting.
+# Connections and listeners go with the netd that ended: the listening probes listen again.
+FAULT = '--netd-fault' in sys.argv[1:]
+
+
 def main():
     varsfile = OUT / 'ovmf-vars-vlan.fd'
     shutil.copyfile(QEMU.parent / 'share/edk2-i386-vars.fd', varsfile)
@@ -213,11 +222,12 @@ def main():
         command('run vlan-c')
         # `frames`: its first answer is read through a read-only view of a frame, which netd
         # must refuse rather than write into (a fault took netd down), then read-write.
-        command('run vlan-probe n frames connect 10.0.2.50 10.0.2.51')
+        command('run vlan-probe n connect 10.0.2.50 10.0.2.51' if FAULT else 'run vlan-probe n frames connect 10.0.2.50 10.0.2.51')
         check('vlan-b reaches vlan-a on the VLAN', wait_for('vlan-probe b: 10.0.2.50 answered', 60), seen)
         check('the node reaches vlan-c (untagged)', wait_for('vlan-probe n: 10.0.2.51 answered', 60), seen)
-        check('netd refuses a read-only frame for a receive, and reads into a writable one',
-              'vlan-probe: frames: a read-only view refused; the frame read 4 bytes' in seen, seen[-3000:])
+        if not FAULT:
+            check('netd refuses a read-only frame for a receive, and reads into a writable one',
+                  'vlan-probe: frames: a read-only view refused; the frame read 4 bytes' in seen, seen[-3000:])
         pump(10)
         check('vlan-c (untagged) cannot reach vlan-a',
               'vlan-probe c: 10.0.2.50 unreachable' in seen and 'vlan-probe c: 10.0.2.50 answered' not in seen, seen)
@@ -245,6 +255,24 @@ def main():
             check('vlan-mix: and vlan-c on the LAN', wait_for('vlan-probe mix-lan: 10.0.2.51 answered', 60), seen)
             listing = command_whole('net')
             check('vlan-mix: one interface per network for all its components', listing.count('10.9.125.21') == 1 and listing.count('10.0.2.61') == 1, listing)
+            if FAULT:
+                mark = len(seen)
+                command('run vlan-probe f frames connect 10.0.2.51')
+                check('netd faults: the whole process ends', wait_for_after(mark, 'the whole process ends', 30), seen[mark:])
+                check('init restarts netd', wait_for_after(mark, 'init: netd restarted', 20), seen[mark:])
+                check('procd brings the interfaces up again under their ids',
+                      wait_for_after(mark, 'init: procd restored', 20) and ', 0 refused' in seen[mark:] and 'not restored' not in seen[mark:], seen[mark:])
+                restart = time.monotonic()
+                # vlan-mix's components connect every few seconds: vlan-d hears its VLAN
+                # address, vlan-c its LAN address (each listening again first).
+                check('after the restart vlan-mix reaches vlan-d on the VLAN', wait_for_after(mark, 'vlan-probe d: served 10.9.125.21 after listening again', 90), seen[mark:])
+                check('and vlan-c on the LAN', wait_for_after(mark, 'vlan-probe c: served 10.0.2.61 after listening again', 60), seen[mark:])
+                print(f'vlan: both networks reached again {time.monotonic() - restart:.1f} s after the interfaces were restored', flush=True)
+                check('vlan-b reaches vlan-a on the VLAN again', wait_for_after(mark, 'vlan-probe a: served 10.0.2.52 after listening again', 60), seen[mark:])
+                listing = command_whole('net')
+                # Its interface lines only: the probes' `served <ip>` lines may be among them.
+                interfaces = ' | '.join(l for l in listing.splitlines() if l.lstrip().startswith('workload '))
+                check('after the restart: one interface per network for vlan-mix', interfaces.count('10.9.125.21') == 1 and interfaces.count('10.0.2.61') == 1, listing)
             # Stopped, the interfaces go when the last component does; started again, they
             # come back for all of them.
             mark = len(seen)
@@ -288,7 +316,7 @@ def main():
 
 
 if __name__ == '__main__':
-    if sys.argv[1:] == ['prepare']:
+    if sys.argv[1:2] == ['prepare']:
         prepare()
     else:
         main()

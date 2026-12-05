@@ -100,6 +100,8 @@ struct Supervisor {
     /// netd's endpoint and the same secret: the internal network's frames between nodes
     /// are sealed with it (gateway proposal G2).
     net: Option<(CapSlot, Vec<u8>)>,
+    /// procd's endpoint: after netd restarts, procd brings its interfaces up again.
+    procd: Option<CapSlot>,
 }
 
 static SUP: Mutex<Option<Supervisor>> = Mutex::new(None);
@@ -251,6 +253,7 @@ fn main(_arg: u64) {
         casd: None,
         fabric: None,
         net: None,
+        procd: None,
     });
     // Exits are watched from the start: a service that dies during boot is restarted.
     thread::spawn(watch_thread, exit_ntf as u64).expect("watch thread");
@@ -263,6 +266,7 @@ fn main(_arg: u64) {
     *BLOCK.lock() = blk_ep;
     let pkgd_ep = ipc::endpoint_create().expect("pkgd endpoint");
     let procd_ep = ipc::endpoint_create().expect("procd endpoint");
+    SUP.lock().as_mut().unwrap().procd = Some(procd_ep);
     let svc_ep = ipc::endpoint_create().expect("svc endpoint");
     let linux_ep = ipc::endpoint_create().expect("linux endpoint");
     let share_ep = ipc::endpoint_create().expect("share endpoint");
@@ -767,12 +771,17 @@ fn send_share_credentials(share_ep: CapSlot) {
 /// Replace a running service with `bytes`. The old binary is kept for rollback until the
 /// trial window passes; `trial` false means this is itself a rollback or crash restart.
 fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Result<String, String> {
-    let (old_process, grants, args, fb, exit_ntf) = {
+    let (old_process, grants, mut args, fb, exit_ntf, next_generation) = {
         let g = SUP.lock();
         let s = g.as_ref().unwrap();
         let svc = s.services.iter().find(|x| x.name == name).ok_or_else(|| alloc::format!("{name}: not a supervised service"))?;
-        (svc.process, svc.grants.clone(), svc.args.clone(), s.framebuffer, s.exit_ntf)
+        (svc.process, svc.grants.clone(), svc.args.clone(), s.framebuffer, s.exit_ntf, svc.generation + 1)
     };
+    // A new netd hands out interface ids its predecessors never did (the workloads'
+    // capabilities carry theirs): it is told which instance it is.
+    if name == "netd" {
+        args = alloc::format!("{args} generation={next_generation}").trim().into();
+    }
     let process = spawn(&bytes, name, &args, &fb, &grants)?;
     let _ = thread::process_set_exit_notification(process, exit_ntf, BIT_EXIT);
     let _ = thread::process_destroy(old_process);
@@ -796,7 +805,7 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
     dprintln!("init: {name} restarted ({reason}), generation {generation}{}", if trial { ", on trial" } else { "" });
     // A new casd waits for the pool secret before it serves; a new fabricd stays silent
     // until it has the cluster key.
-    let (casd, fabric, netd) = (s.casd.clone(), s.fabric.clone(), s.net.clone());
+    let (casd, fabric, netd, procd) = (s.casd.clone(), s.fabric.clone(), s.net.clone(), s.procd);
     drop(g);
     if name == "casd"
         && let Some((ep, key)) = casd
@@ -813,6 +822,16 @@ fn restart_service(name: &str, bytes: Vec<u8>, reason: &str, trial: bool) -> Res
         && let Some((ep, key)) = netd
     {
         send_net_key(ep, &key);
+    }
+    // The workloads' interfaces, under the ids their capabilities carry (procd keeps what
+    // it asked of netd): their networks come back without the workloads restarting.
+    if name == "netd"
+        && let Some(ep) = procd
+    {
+        match ipc::Message::new(prism_abi::procd::NET_RESTARTED).call(ep) {
+            Ok(r) if r.label() == 0 => dprintln!("init: procd restored {} workload interface(s) on the new netd ({} refused)", r.word(0), r.word(1)),
+            other => dprintln!("init: procd did not restore the workload interfaces: {:?}", other.map(|r| r.label())),
+        }
     }
     Ok(alloc::format!("{name} restarted, generation {generation}{}", if trial { alloc::format!(", on trial for {ROLLBACK_MS} ms") } else { String::new() }))
 }

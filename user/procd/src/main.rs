@@ -1540,7 +1540,10 @@ fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64, principal: u32) -> R
     };
     let r = ipc::Message::new(net::VIF_UP).word(mac).word(kind | flags).word(ip).word(prefix).word(gw).bytes(label.as_bytes()).call(NET).map_err(|e| alloc::format!("netd: {e:?}"))?;
     match (r.label(), r.caps().first()) {
-        (0, Some(&c)) => Ok((r.word(0), c)),
+        (0, Some(&c)) => {
+            UPS.lock().push(Up { id: r.word(0), words: [mac, kind | flags, ip, prefix, gw], label });
+            Ok((r.word(0), c))
+        }
         _ => {
             let mut b = [0u8; 120];
             let n = r.bytes_at(0, &mut b);
@@ -1552,6 +1555,58 @@ fn vif_up_with(spec: &str, at: (u64, u64, u64), flags: u64, principal: u32) -> R
 fn vif_down((id, c): (u64, CapSlot)) {
     let _ = ipc::Message::new(net::VIF_DOWN).word(id).call(NET);
     let _ = cap::delete(c);
+    let mut ups = UPS.lock();
+    if let Some(i) = ups.iter().position(|u| u.id == id) {
+        ups.remove(i);
+    }
+}
+
+/// Pause (a move under way) or resume an interface; a netd restarted meanwhile gets it
+/// back in the same state.
+fn vif_pause(id: u64, pause: bool) {
+    let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(pause as u64).call(NET);
+    for u in UPS.lock().iter_mut().filter(|u| u.id == id) {
+        u.words[1] = if pause { u.words[1] | net::VIF_PAUSED } else { u.words[1] & !net::VIF_PAUSED };
+    }
+}
+
+/// One VIF_UP netd answered (one per user of a shared MAC), until its VIF_DOWN: what a
+/// restarted netd is given again (net::VIF_RESTORE), with the id the workload's
+/// capabilities carry.
+struct Up {
+    id: u64,
+    words: [u64; 5],
+    label: String,
+}
+static UPS: Mutex<Vec<Up>> = Mutex::new(Vec::new());
+
+/// procd::NET_RESTARTED: every interface up again under its id. Its address: a static one
+/// at once, a DHCP one when the lease is had again (the same MAC asks); its connections and
+/// listeners went with the netd that ended.
+fn restore_vifs() -> (u64, u64) {
+    let ups = UPS.lock();
+    let (mut ok, mut refused) = (0, 0);
+    for u in ups.iter() {
+        let [mac, mode, ip, prefix, gw] = u.words;
+        let r = ipc::Message::new(net::VIF_RESTORE).word(mac).word(mode).word(ip).word(prefix).word(gw).word(u.id).bytes(u.label.as_bytes()).call(NET);
+        match r {
+            Ok(r) if r.label() == 0 => ok += 1,
+            other => {
+                refused += 1;
+                let mut b = [0u8; 120];
+                let why = match &other {
+                    Ok(r) => {
+                        let n = r.bytes_at(0, &mut b);
+                        core::str::from_utf8(&b[..n]).unwrap_or("refused")
+                    }
+                    Err(_) => "netd did not answer",
+                };
+                dprintln!("procd: interface {} (id {:#x}) not restored: {why}", u.label.split('\0').next().unwrap_or(""), u.id);
+            }
+        }
+    }
+    dprintln!("procd: netd restarted: {ok} interface(s) up again under their ids, {refused} refused");
+    (ok, refused)
 }
 
 /// A process ended or left: its interface goes (netd keeps it while others share it).
@@ -1974,6 +2029,13 @@ fn serve(ep: CapSlot) -> ! {
                     Err(e) => ipc::Message::new(1).bytes(e.as_bytes()),
                 }
             }
+            procd::NET_RESTARTED => match machine_only(caller) {
+                Some(refused) => refused,
+                None => {
+                    let (ok, refused) = restore_vifs();
+                    ipc::Message::new(0).word(ok).word(refused)
+                }
+            },
             procd::SHARES => {
                 let n = msg.bytes_at(0, &mut scratch);
                 let line = core::str::from_utf8(&scratch[..n]).unwrap_or("").trim().to_string();
@@ -2255,7 +2317,7 @@ fn end_transfer(id: u64) -> Result<u64, String> {
                         vif_down(v);
                         return Err(e);
                     }
-                    let _ = ipc::Message::new(net::VIF_PAUSE).word(v.0).word(0).call(NET);
+                    vif_pause(v.0, false);
                 }
                 Some(v)
             }
@@ -2505,7 +2567,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
     }
     // While it is in flight nothing here answers for its MAC (the LAN learns the new port).
     if let Some((id, _)) = vif {
-        let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(1).call(NET);
+        vif_pause(id, true);
     }
     let mut exported = false;
     let attempt = (|| {
@@ -2654,7 +2716,7 @@ fn migrate(pid: u64, node: &str, gain: i64) -> Result<u64, String> {
         }
         Err(e) => {
             if let Some((id, _)) = vif {
-                let _ = ipc::Message::new(net::VIF_PAUSE).word(id).word(0).call(NET);
+                vif_pause(id, false);
             }
             match linux_kpid {
                 Some(kpid) if exported => {
