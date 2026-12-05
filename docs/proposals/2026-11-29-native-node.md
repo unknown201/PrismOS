@@ -1823,9 +1823,8 @@ each of which failed many tests at once:
 The first pass, before the second and third of these: 1,568 pass, 331 fail, 23 time out,
 37 skip.
 
-Also seen: a child Node takes about a second from spawn to exit even for a trivial test
-(the service's own start to its first line is 69 ms); where that second goes (procd
-loading the 68 MiB program for each child, most likely) has not been measured.
+Also seen: a child Node took about a second from spawn to exit in these runs; measured
+and fixed in "Starting a child process" below.
 
 ## Symbolic links (built 2026-12-05; C library only, no kernel or store change)
 
@@ -1884,6 +1883,45 @@ unlink, rmdir, the link out of a service's home, folders made and emptied), and
 `run node-links` (ports/node/apps/links: a pnpm-style tree of three packages whose
 dependencies are links; `require` through them, each package loaded once under its real
 path, `realpath`, a `.bin` link, a listing with types, a loop, `rmSync` of the tree).
+
+## Starting a child process: where the time went (measured and fixed 2026-12-05)
+
+A Node that starts itself (`spawnSync(process.execPath, ...)`, five in a row, QEMU/WHPX
+with 2 CPUs) took 237 to 260 ms from the spawn to the child's exit. Timed inside procd
+and by the child itself:
+
+| Part | Before | After |
+|---|---|---|
+| procd reads the program file from the store (68 MiB) | 148 to 162 ms | none |
+| laying the image out and relocating it (12,546 pages) | 4.4 to 5.4 ms | none |
+| mapping it into the new process, a page a call | 5.5 to 14 ms | under 1 ms (a run of pages a call) |
+| the child: process start to the script's first line | 65 to 76 ms | 65 to 79 ms |
+| the rest (the spawn's messages, pipes, exit and wait) | about 15 ms | about 10 ms |
+| spawn to exit | 237 to 260 ms | 72 to 90 ms |
+
+(The "about a second" seen in the test runs was this with four children at once on four
+CPUs, the tests' own work, and five ENOSYS lines to the serial console a child.)
+
+The fix (user/procd/src/loader.rs, no kernel change): procd keeps the image of an
+installed native program once it has built it: laid out and relocated, which is the same
+for every process because a position-independent program always loads at the same
+address. A further process maps the pages it cannot write straight from the kept image
+and gets its own copies of the ones it can (data and relocated tables), charged to its
+own budget. The file is not read again.
+
+- The key is the installed file as it is now (its store node and content digest, which
+  casd keeps: two short calls a spawn), so a newly installed version gets a new image.
+- Sharing is safe: a process holds no capability to the kept frames, its pages are
+  mapped without WRITE, and the kernel's `protect` only takes rights away. One process
+  cannot change what another runs, whatever their principals.
+- Three images are kept, the most recently used; images under 1 MiB are not kept (they
+  load in a few milliseconds). A kept image is charged to procd, not to the program:
+  a Node process is charged about 46 MiB less than before, and procd holds up to three
+  images (49 MiB for Node) while nothing runs from them. That memory is not given back
+  under pressure yet.
+- Programs from the ramdisk and Linux programs are loaded as before.
+
+What is left of a child's start is Node's own bootstrap (the next section).
 
 ## Where the work stands (2026-11-30, third session)
 
