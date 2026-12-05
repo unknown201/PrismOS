@@ -1594,6 +1594,17 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     put_sockaddr(a[1], a[2], addr, port)?;
                     return Ok(0);
                 }
+                // A socket pair's end, or a local socket: of the local family and without
+                // a name, as Linux answers for an unnamed one (libuv asks to tell a pipe
+                // to a child from a TCP connection; a bound local socket's path is not
+                // given back yet).
+                Kind::Net(Sock::Local(Obj::Pair { .. } | Obj::Listener(_)) | Sock::Unix(_)) => {
+                    // SAFETY: the C library's socklen_t, then that much of its sockaddr.
+                    let room = u32::from_le_bytes(unsafe { bytes(a[2], 4)? }.try_into().unwrap()).min(2);
+                    unsafe { bytes_mut(a[1], room as i64)? }.copy_from_slice(&1u16.to_le_bytes()[..room as usize]);
+                    unsafe { bytes_mut(a[2], 4)? }.copy_from_slice(&2u32.to_le_bytes());
+                    return Ok(0);
+                }
                 Kind::Net(Sock::Local(_)) => return Err(EOPNOTSUPP),
                 _ => return Err(ENOTCONN),
             };

@@ -234,6 +234,27 @@ int main(int argc, char **argv)
 		step("a child with arguments and an environment; getpid and getppid on both sides", pid > 0 && pid != getpid() && n > 0 && !strcmp(line, expect) && WIFEXITED(status) && WEXITSTATUS(status) == 0, "%s (errno %d)", line, pid < 0 ? errno : 0);
 	}
 
+	/* Many close-on-exec pipes held (to other children, as libuv holds them): none is the
+	 * child's, so none counts against what one spawn carries; the one a file action
+	 * copies is, close-on-exec or not. */
+	{
+		int held[24][2], out[2], made = 0;
+		char line[200] = "";
+		for (int i = 0; i < 24; i++) made += pipe2(held[i], O_CLOEXEC) == 0;
+		pipe2(out, O_CLOEXEC);
+		posix_spawn_file_actions_t fa;
+		posix_spawn_file_actions_init(&fa);
+		posix_spawn_file_actions_adddup2(&fa, out[1], 3);
+		pid_t pid = start(&fa, "c-spawn-check", (char *[]){ "c-spawn-check", "report", "x", NULL }, environ);
+		posix_spawn_file_actions_destroy(&fa);
+		close(out[1]);
+		ssize_t n = pid < 0 ? -1 : read_all(out[0], line, sizeof line - 1);
+		close(out[0]);
+		int status = finish(pid);
+		for (int i = 0; i < made; i++) close(held[i][0]), close(held[i][1]);
+		step("a child beside 24 close-on-exec pipes it is not given", made == 24 && pid > 0 && n > 0 && WIFEXITED(status) && WEXITSTATUS(status) == 0, "%d pipes, %zd bytes, errno %d", made, n, pid < 0 ? errno : 0);
+	}
+
 	/* Exit codes. */
 	{
 		int ok = 1, codes[] = { 0, 1, 7, 255 };

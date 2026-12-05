@@ -1,0 +1,11 @@
+# Node as a child of a Node program (child_process, worker scripts started as processes,
+# Node's own tests): it has what its parent holds of these and no more, and its /app is
+# its parent's. Not a workload: `run node` from the console starts a plain program.
+[program]
+name = "node"
+jit = "write-execute"
+
+[[component]]
+name = "node"
+binary = "node"
+services = ["net", "store", "spawn"]

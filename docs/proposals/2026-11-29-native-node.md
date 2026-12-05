@@ -1744,7 +1744,7 @@ Read plainly:
 - The static server was slower natively at sixteen connections before the 64 KiB frame
   (2,696 against 4,342, one run): nine calls to netd for an answer.
 
-One load run in twelve of the native server and one in five of the linuxd one ended with
+One load run in twelve of the native server and one in six of the linuxd one ended with
 a connection reset seen by the client (the 10 s run then counts as failed and is left out
 above). It happened on both, so it is not the native path alone; not found yet.
 

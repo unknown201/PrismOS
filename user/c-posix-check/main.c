@@ -289,6 +289,16 @@ static void timeouts(void)
 	step("SO_RCVTIMEO ends a blocked read with EAGAIN", ok && n == -1 && errno == EAGAIN && took >= 140 && took < 1000, "after %ld ms (errno %d)", took, errno);
 	ok = write(sv[1], "x", 1) == 1 && read(sv[0], &c, 1) == 1 && c == 'x';
 	step("and not one that has data", ok, "");
+	/* What libuv asks of a descriptor it was handed, to tell a pipe from a TCP connection. */
+	struct sockaddr_storage name;
+	socklen_t name_len = sizeof name;
+	int type = 0;
+	len = sizeof type;
+	memset(&name, 0xff, sizeof name);
+	ok = getsockname(sv[0], (struct sockaddr *)&name, &name_len) == 0 && name.ss_family == AF_UNIX && name_len == sizeof(sa_family_t);
+	ok = ok && getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM;
+	step("a socket pair's end is an unnamed local stream socket", ok, "family %d, length %d, type %d", (int)name.ss_family, (int)name_len, type);
+	len = sizeof got;
 	/* A full pipe and a send timeout. */
 	tv.tv_usec = 100000;
 	ok = setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0;

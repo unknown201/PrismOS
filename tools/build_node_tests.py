@@ -91,7 +91,8 @@ for (let slot = 0; slot < jobs; slot++) {
 """
 
 SERVICE = """# Node's own tests for the core modules, natively (tools/build_node_tests.py): the runner
-# starts each test as a child Node (the program `node` below it), which sees the same /app.
+# starts each test as a child Node (ports/node/manifests/node.manifest.toml), which sees
+# the same /app.
 [program]
 name = "node-tests"
 kind = "service"
@@ -106,19 +107,6 @@ args = "/app/run-tests.js %ARGS%"
 app = "node-tests-app.tar"
 services = ["net", "store", "spawn"]
 """
-
-CHILD = """# Node as a child of a Node program (child_process, and Node's own tests): what it may
-# have is what its parent holds; its /app is its parent's.
-[program]
-name = "node"
-jit = "write-execute"
-
-[[component]]
-name = "node"
-binary = "node"
-services = ["net", "store", "spawn"]
-"""
-
 
 def source():
     found = sorted((OUT / 'src').glob('node-v*/test'))
@@ -156,7 +144,6 @@ def main():
                     add(archive, f'test/{folder}/{rel}', p.read_bytes(), 0o755 if rel.endswith('.sh') else 0o644)
         add(archive, 'tests.txt', ('\n'.join(chosen) + '\n').encode())
     (OUT / 'sdk-programs' / 'node-tests.manifest.toml').write_text(SERVICE.replace(' %ARGS%', ' ' + runner_args if runner_args else ''), newline='\n')
-    (OUT / 'sdk-programs' / 'node.manifest.toml').write_text(CHILD, newline='\n')
     per = {g: sum(1 for c in chosen if re.match(rf'^\w+/test-{re.escape(g)}(-|\.)', c)) for g in groups}
     print(f'build_node_tests: {target} ({target.stat().st_size >> 20} MiB), {len(chosen)} tests: ' + ', '.join(f'{g} {n}' for g, n in per.items()))
 

@@ -1,0 +1,16 @@
+# The native Node's child_process check: it starts itself (`process.execPath`, the program
+# `node` of node.manifest.toml) and reads the child's output from a pipe. `run
+# node-native-spawn` prints `node-native: spawn 0 42 undefined`. The script has no
+# spaces: procd splits `args` at white space.
+[program]
+name = "node-native-spawn"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-native-spawn"
+binary = "node"
+args = "-e r=require('child_process').spawnSync(process.execPath,['-p','6*7']);console.log('node-native:\x20spawn\x20'+r.status+'\x20'+String(r.stdout).trim()+'\x20'+(r.error&&r.error.message)+'\x20'+process.execPath)"
+services = ["net", "store", "spawn"]
