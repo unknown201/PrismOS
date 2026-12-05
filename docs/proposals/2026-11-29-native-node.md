@@ -2103,6 +2103,37 @@ An inotify reader gets the events of one watch in order; events of two watches (
 own and its folder's, for one write) can come in either order, since each watch has its
 own queue in the store. Linux orders them all.
 
+## Fourth round (2026-12-05): the two tests that ended a run badly
+
+**`parallel/test-buffer-tostring-rangeerror` ending by SIGSEGV.** The test makes buffers of
+half a gibibyte and fills them, about 2 GiB in all, and first asks `os.totalmem()` whether
+the machine has room (Node's `common.enoughTestMem`, 1.75 GiB). `sysinfo` in the C library
+answered with the node's physical memory (4 GiB in the test VM), but the test's Node runs
+inside its principal's budget (a quarter of the node: 1 GiB). Anonymous memory is given a
+page at a touch, so the fill ran to the end of the budget and the next touch had no page:
+SIGSEGV, as the kernel says for a write no page can back. Nothing was wrong in V8 or libuv.
+Changed: `sysinfo` reports the program's budget and what is left of it when that is less
+than the node's memory (linuxd already answers this way, so Node under linuxd skipped the
+test); and an anonymous writable mapping larger than the whole budget is refused with
+ENOMEM instead of failing later at a touch (`MAP_NORESERVE` mappings are left alone: V8
+reserves address space that way). A program that maps less than its budget and then
+touches more than is left still ends by SIGSEGV: memory is not reserved at `mmap`, as on
+Linux with overcommit, where the same program would be killed for memory. Run: the test is
+now skipped ("skipped due to memory requirements"); the ten other tests that had needed a
+run alone pass. The mapping refusal has no check of its own.
+
+**`sequential/test-net-GH-5504` timing out.** A server writes 64 MiB to a client that
+closes at once. The client's close found unread bytes, so netd reset the connection, as it
+should. The server's `write` then never failed: netd answered a send on a connection that
+can no longer send with "0 bytes taken", which the C library (and linuxd) read as a full
+buffer, EAGAIN, and no readiness for writing ever followed. The server sat with its 64 MiB
+until the test's time ran out. Changed in netd (`send_some`): a send on a connection that
+is reset, timed out or shut down for writing answers "gone", which both libraries already
+turn into EPIPE; one still connecting answers 0 as before. Run: the test passes in 0.4 s,
+and a copy of it printing the socket's events shows `write` failing with EPIPE and the
+server leaving 110 to 134 ms after its start. Linux reports the first such failure as
+ECONNRESET and later ones as EPIPE; here both are EPIPE.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

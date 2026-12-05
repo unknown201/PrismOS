@@ -424,6 +424,19 @@ fn peer_finished(s: &tcp::Socket<'_>) -> bool {
     !s.may_recv() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived)
 }
 
+/// Queue `data` on a connection: how much was taken (0: its buffer is full, or it is still
+/// connecting), or None for a connection that will never send again (reset by its peer,
+/// timed out, or shut down for writing). The caller's write then fails; answered with
+/// "0 taken", a program writing to a connection its peer had reset waited for room for
+/// ever (Node's sequential/test-net-GH-5504: a 64 MiB write to a client that had left).
+fn send_some(s: &mut tcp::Socket<'_>, data: &[u8]) -> Option<usize> {
+    match s.send_slice(data) {
+        Ok(n) => Some(n),
+        Err(_) if matches!(s.state(), tcp::State::Listen | tcp::State::SynSent | tcp::State::SynReceived) => Some(0),
+        Err(_) => None,
+    }
+}
+
 /// Readiness bits (`net::READY_*`) of a connection or listener.
 fn readiness(sockets: &mut SocketSet<'static>, tcp: &[Option<TcpConn>], idx: usize) -> u64 {
     let Some(c) = tcp.get(idx).and_then(|c| c.as_ref()) else { return net::READY_ERROR };
@@ -2276,7 +2289,7 @@ fn serve(ep: CapSlot) -> ! {
                 let h = msg.word(0) as usize;
                 trace_stage(my_net, h, 4, "first send");
                 let n = msg.bytes_at(1, &mut scratch);
-                let queued = with_conn_mut(my_net, h, |s| s.send_slice(&scratch[..n]).unwrap_or(0));
+                let queued = with_conn_mut(my_net, h, |s| send_some(s, &scratch[..n])).flatten();
                 poll_here();
                 match queued {
                     Some(q) => ipc::Message::new(0).word(q as u64),
@@ -2388,7 +2401,7 @@ fn serve(ep: CapSlot) -> ! {
                     Some((va, pages)) if off.checked_add(len).is_some_and(|end| end <= (pages * 4096) as usize) => {
                         // SAFETY: pages read-only pages mapped at va until `frame_out` below.
                         let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
-                        let queued = with_conn_mut(my_net, h, |s| s.send_slice(data).unwrap_or(0));
+                        let queued = with_conn_mut(my_net, h, |s| send_some(s, data)).flatten();
                         frame_out(va);
                         poll_here();
                         match queued {
