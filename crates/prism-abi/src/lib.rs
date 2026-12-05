@@ -1356,6 +1356,19 @@ pub mod blk {
     pub const FOREIGN_ALLOW: u64 = 15;
     /// 1 MiB per request.
     pub const MAX_FRAME_SECTORS: usize = 2048;
+
+    /// `sectors` sectors from `lba` lie inside a partition (or disk) of `len` sectors, with
+    /// no sum that wraps (review 3, H2: `lba + sectors` wrapped and passed).
+    pub fn lba_fits(lba: u64, sectors: usize, len: u64) -> bool {
+        sectors != 0 && sectors <= MAX_FRAME_SECTORS && lba.checked_add(sectors as u64).is_some_and(|end| end <= len)
+    }
+
+    /// `sectors` sectors from byte `off` lie inside a frame of `frame_bytes`, with no sum
+    /// that wraps (review 3, H2: `off + bytes` wrapped and the transfer went below the
+    /// frame, into the service's own memory).
+    pub fn frame_fits(off: usize, sectors: usize, frame_bytes: usize) -> bool {
+        sectors.checked_mul(512).and_then(|bytes| off.checked_add(bytes)).is_some_and(|end| end <= frame_bytes)
+    }
     pub const SECTOR: usize = 512;
     /// The CasFS metadata partition (`prism-meta`, `casd`).
     pub const PART_META: u64 = 0;
@@ -2398,6 +2411,24 @@ pub mod media {
 #[cfg(test)]
 mod tests {
     use super::media::{self, Kind};
+
+    #[test]
+    fn blk_ranges_do_not_wrap() {
+        use super::blk::{frame_fits, lba_fits};
+        // In range.
+        assert!(lba_fits(0, 8, 8) && lba_fits(100, 2048, 2148));
+        assert!(frame_fits(0, 8, 4096) && frame_fits(512, 7, 4096));
+        // Past the end.
+        assert!(!lba_fits(1, 8, 8) && !frame_fits(512, 8, 4096));
+        // Wrapping sums (what the old `lba + sectors > len` and `off + bytes > frame`
+        // let through): refused.
+        assert!(!lba_fits(u64::MAX - 2046, 2048, 10));
+        assert!(!lba_fits(u64::MAX, 1, u64::MAX));
+        assert!(!frame_fits(usize::MAX - 4095, 8, 4096));
+        assert!(!frame_fits(usize::MAX, 1, usize::MAX));
+        // Zero and oversized transfers.
+        assert!(!lba_fits(0, 0, 8) && !lba_fits(0, 2049, 1 << 20));
+    }
     use super::store::*;
 
     #[test]
