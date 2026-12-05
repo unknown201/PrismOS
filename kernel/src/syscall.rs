@@ -841,11 +841,14 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             // b = 1: off (ACPI S5) instead of a reset; an error when the machine cannot.
             if b == 1 {
                 crate::kprintln!("kernel: power off requested by {}", cur.name());
+                x86_64::instructions::interrupts::without_interrupts(crate::arch::x86_64::serial::flush_sync);
                 crate::arch::x86_64::acpi::power_off();
                 crate::kprintln!("kernel: this machine did not turn off (no ACPI S5 here)");
                 return Err(Error::Unsupported);
             }
             crate::kprintln!("kernel: reboot requested by {}", cur.name());
+            // The serial line is queued; the reset would take this last line with it.
+            x86_64::instructions::interrupts::without_interrupts(crate::arch::x86_64::serial::flush_sync);
             crate::arch::x86_64::reboot();
         }
         Syscall::PoolInfo => {
