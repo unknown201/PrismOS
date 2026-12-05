@@ -78,7 +78,7 @@ pub const PACKAGES: &[Package] = &[
     Package { repo: &["skycopy"], ..pkg("skycopy", &["linux", "shares"]) },
     // The app-compatibility trials (docs/app-compat-status.md): servers copied from their
     // Proxmox guests and the Node.js and bun runtime probes (tools/build_app_compat.py).
-    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe", "node-serve", "bun-serve", "cloudreve-loop"], ..pkg("app-compat", &["linux"]) },
+    Package { repo: &["ose", "bricktag", "cloudreve", "node-probe", "bun-probe", "node-serve", "node-files-linux", "bun-serve", "cloudreve-loop"], ..pkg("app-compat", &["linux"]) },
     Package {
         repo: &["frigate"],
         linux: &[
