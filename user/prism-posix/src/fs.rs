@@ -1238,7 +1238,13 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                     Kind::Net(crate::net::Sock::Local(crate::local::Obj::Watch(i))) => i.clone(),
                     _ => return Err(EINVAL),
                 };
-                if n == nr::INOTIFY_RM_WATCH { instance.remove(a[1] as i32) } else { instance.add(&absolute(&f.cwd, cstr(a[1])?), a[2] as u32) }
+                if n == nr::INOTIFY_RM_WATCH {
+                    instance.remove(a[1] as i32)
+                } else {
+                    // (An empty path names nothing.)
+                    let path = cstr(a[1])?;
+                    if path.is_empty() { Err(ENOENT) } else { instance.add(&absolute(&f.cwd, path), a[2] as u32) }
+                }
             }
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
