@@ -333,13 +333,22 @@ fn uname(at: i64) -> R {
     Ok(0)
 }
 
-/// `sysinfo`: uptime and the node's physical memory, total and free, as the kernel counts
-/// its frames. Load averages, swap and the process count stay 0: nothing keeps them.
+/// `sysinfo`: uptime, and the memory this program may use: its budget and what is left of
+/// it (the budget of its principal's programs together, where they share one), or the
+/// node's physical memory where that is less. linuxd answers the same way. With the node's
+/// memory here, a program sized itself by 4 GiB inside a 1 GiB budget and ended by SIGSEGV
+/// at the page past it (Node's test-buffer-tostring-rangeerror, which asks `os.totalmem`
+/// whether it may fill 2 GiB). Load averages, swap and the process count stay 0.
 fn sysinfo(at: i64) -> R {
     // SAFETY: the C library's `struct sysinfo` (its named fields end at byte 108).
     let out = unsafe { bytes_mut(at, 112)? };
     out.fill(0);
-    let (free, total, _) = sys::mem_stats();
+    let (mut free, mut total, _) = sys::mem_stats();
+    if let Ok((left, limit)) = prism_rt::mem::pool_info()
+        && limit != 0
+    {
+        (free, total) = (free.min(left), total.min(limit));
+    }
     out[..8].copy_from_slice(&(sys::uptime_us() / 1_000_000).to_le_bytes());
     out[32..40].copy_from_slice(&total.to_le_bytes());
     out[40..48].copy_from_slice(&free.to_le_bytes());
