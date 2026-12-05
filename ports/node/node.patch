@@ -94,6 +94,42 @@ index c6ba419..4aef0f0 100644
  #endif
  
  #ifndef NI_MAXHOST
+diff --git a/deps/uv/src/unix/fs.c b/deps/uv/src/unix/fs.c
+index 90cb40d..a405937 100644
+--- a/deps/uv/src/unix/fs.c
++++ b/deps/uv/src/unix/fs.c
+@@ -211,6 +211,7 @@ static ssize_t uv__fs_fdatasync(uv_fs_t* req) {
+     || defined(__NetBSD__)                                                    \
+     || defined(__OpenBSD__)                                                   \
+     || defined(__linux__)                                                     \
++    || defined(__prismos__)                                                   \
+     || defined(__sun)                                                         \
+     || defined(__QNX__)
+ static struct timespec uv__fs_to_timespec(double time) {
+@@ -242,6 +243,7 @@ static ssize_t uv__fs_futime(uv_fs_t* req) {
+     || defined(__NetBSD__)                                                    \
+     || defined(__OpenBSD__)                                                   \
+     || defined(__linux__)                                                     \
++    || defined(__prismos__)                                                   \
+     || defined(__sun)                                                         \
+     || defined(__QNX__)
+   struct timespec ts[2];
+@@ -1148,6 +1150,7 @@ static ssize_t uv__fs_utime(uv_fs_t* req) {
+     || defined(__NetBSD__)                                                    \
+     || defined(__OpenBSD__)                                                   \
+     || defined(__linux__)                                                     \
++    || defined(__prismos__)                                                   \
+     || defined(__sun)                                                         \
+     || defined(__QNX__)
+   struct timespec ts[2];
+@@ -1183,6 +1186,7 @@ static ssize_t uv__fs_lutime(uv_fs_t* req) {
+     || defined(__NetBSD__)                                                    \
+     || defined(__OpenBSD__)                                                   \
+     || defined(__linux__)                                                     \
++    || defined(__prismos__)                                                   \
+     || defined(__sun)                                                         \
+     || defined(__QNX__)
+   struct timespec ts[2];
 diff --git a/deps/uv/src/unix/internal.h b/deps/uv/src/unix/internal.h
 index 80fe41f..e70e259 100644
 --- a/deps/uv/src/unix/internal.h

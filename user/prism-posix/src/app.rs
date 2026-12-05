@@ -26,6 +26,8 @@ pub(crate) struct Found {
     pub len: u64,
     pub ino: u64,
     pub modified_ms: u64,
+    /// The permission bits the archive gives it (it cannot be written whatever they say).
+    pub mode: u32,
 }
 
 struct File {
@@ -33,6 +35,7 @@ struct File {
     len: u64,
     ino: u64,
     modified_ms: u64,
+    mode: u32,
 }
 
 #[derive(Default)]
@@ -108,7 +111,7 @@ impl Index {
                             let (parent, leaf) = name.rsplit_once('/').unwrap_or(("", name));
                             index.folder(parent);
                             index.dirs.entry(String::from(parent)).or_default().insert(String::from(leaf), false);
-                            let file = File { at: base + body as u64, len: size as u64, ino: 0x4150_5000_0000_0000 | (off as u64 / 512 + 2), modified_ms: octal(&h[136..148]) * 1000 };
+                            let file = File { at: base + body as u64, len: size as u64, ino: 0x4150_5000_0000_0000 | (off as u64 / 512 + 2), modified_ms: octal(&h[136..148]) * 1000, mode: octal(&h[100..108]) as u32 & 0o777 };
                             index.files.insert(String::from(name), file);
                         }
                     }
@@ -157,9 +160,9 @@ pub(crate) fn lookup(path: &str) -> Option<Option<Found>> {
     let rest = inside(path)?;
     let index = index()?;
     if index.dirs.contains_key(rest) {
-        return Some(Some(Found { dir: true, at: 0, len: 0, ino: 0x4150_5000_0000_0001, modified_ms: 0 }));
+        return Some(Some(Found { dir: true, at: 0, len: 0, ino: 0x4150_5000_0000_0001, modified_ms: 0, mode: 0o555 }));
     }
-    Some(index.files.get(rest).map(|f| Found { dir: false, at: f.at, len: f.len, ino: f.ino, modified_ms: f.modified_ms }))
+    Some(index.files.get(rest).map(|f| Found { dir: false, at: f.at, len: f.len, ino: f.ino, modified_ms: f.modified_ms, mode: f.mode }))
 }
 
 /// A folder's entries, with "." and ".." first, as `getdents` wants them.

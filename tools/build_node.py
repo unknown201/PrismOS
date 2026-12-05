@@ -6,6 +6,7 @@
     python tools/build_node.py ninja <target>... # build targets of them (v8_libbase, libuv, d8, node)
     python tools/build_node.py diff              # rewrite ports/node/node.patch from out/node-work
     python tools/build_node.py stage <program>.. # put built programs (mksnapshot, d8, node) on the test volume
+    python tools/build_node.py snapshot on|off   # link node with Node's own start-up snapshot (see `snapshot` below), or without
 
 Input: Node 26.13.1 unpacked in out/src/node-v26.13.1 (not in the repository; the proposal
 lists where it came from and its digest). out/node-work is the edited copy the build runs
@@ -234,6 +235,40 @@ def stage(names):
                 shutil.copyfile(extra, OUT / 'sdk-programs' / extra.name)
 
 
+def snapshot(how):
+    """Node's own start-up snapshot and code cache. configure cannot ask for them (the
+    build PC cannot run the program that makes them), so the ninja files say so here:
+
+        python tools/build_node.py snapshot on       # the ninja files; then:
+        python tools/build_node.py ninja node_mksnapshot && python tools/build_node.py stage node_mksnapshot
+        cargo xtask probe-boot --service redis
+        python tools/node_snapshot.py --node         # node_mksnapshot in QEMU; gen/node_snapshot.cc
+        python tools/build_node.py ninja node && python tools/build_node.py stage node
+
+    `on`: node_mksnapshot is built with the code cache (NODE_USE_NODE_CODE_CACHE), and
+    libnode takes gen/node_snapshot.cc in place of src/node_snapshot_stub.cc. `off` puts
+    the stub back."""
+    lib, maker = RELEASE / 'obj/libnode.ninja', RELEASE / 'obj/node_mksnapshot.ninja'
+    stub = (r'obj\src\libnode.node_snapshot_stub.o', r'..\..\src\node_snapshot_stub.cc')
+    made = (r'obj\gen\libnode.node_snapshot.o', r'gen\node_snapshot.cc')
+    old, new = (stub, made) if how == 'on' else (made, stub)
+    text = lib.read_text(encoding='utf-8')
+    if old[0] in text:
+        lib.write_text(text.replace(old[0], new[0]).replace(old[1], new[1]), encoding='utf-8', newline=chr(10))
+    assert new[0] in lib.read_text(encoding='utf-8'), 'libnode.ninja has neither the stub nor the snapshot'
+    text = maker.read_text(encoding='utf-8')
+    flag = ' -DNODE_USE_NODE_CODE_CACHE=1'
+    if how == 'on' and flag not in text:
+        text = text.replace('defines =', 'defines =' + flag, 1)
+    elif how != 'on':
+        text = text.replace(flag, '')
+    maker.write_text(text, encoding='utf-8', newline=chr(10))
+    # The archive is made again (a thin archive keeps no stale member, but its list is ninja's).
+    (RELEASE / 'obj/libnode.a').unlink(missing_ok=True)
+    (RELEASE / 'node').unlink(missing_ok=True)
+    print(f'build_node: snapshot {how}: {lib.name}, {maker.name}')
+
+
 def ninja(targets):
     r = subprocess.run([tool('ninja'), '-C', str(RELEASE)] + targets)
     sys.exit(r.returncode)
@@ -249,6 +284,8 @@ if __name__ == '__main__':
         diff()
     elif arg[:1] == ['stage']:
         stage(arg[1:])
+    elif arg[:1] == ['snapshot'] and arg[1:] in (['on'], ['off']):
+        snapshot(arg[1])
     elif arg[:1] == ['ninja']:
         ninja(arg[1:])
     else:

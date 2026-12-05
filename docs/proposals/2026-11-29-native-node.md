@@ -1982,6 +1982,66 @@ Node's own tests named `test-fs-watch*` and `test-fs-promises-watch*`: 50 tests,
 file name with the event only on the platforms it lists, and by reading it, this port
 giving the name is the difference; the two values were not printed in the run).
 
+## The cheap file gaps from Node's tests (2026-12-05)
+
+Node's 389 fs tests on the rebased head before these (58cd581, four at a time): 286 pass,
+81 fail, 2 time out, 20 skip themselves. What the failures asked for, and what was done:
+
+| What a test met | Tests | Done |
+|---|---|---|
+| `utime` is ENOSYS (also inside `cp`) | 28 | libuv's own lists of systems with `utimensat` and `futimens` did not name PrismOS (`src/unix/fs.c`, four places): added. The C library had the calls. |
+| `chmod` of a folder is EPERM | 15 | The store keeps no mode for a folder; every folder is and shows 0755. `chmod` to 0755 changes nothing and now succeeds (`cp` copies a folder's mode this way); any other mode is still EPERM, since it could not be kept. |
+| copying a file out of /app a second time is EACCES | 4 | A file of the program's archive showed 0444 whatever the archive said, and a copy took that mode. It now shows the archive's own permission bits (it still cannot be written: `access` and `open` refuse as before). |
+| `cp` of a folder is ENOSYS (`cpSyncCopyDir`) | 24 | Not `utime`: the C++ library's `copy_file` tries `copy_file_range`, then `sendfile`, and gives up on ENOSYS from the second. `sendfile` from a file into a file is now there (copied in the C library, 256 KiB a piece); into a socket or pipe it is EINVAL, which callers take as "read and write yourself". `copy_file_range` stays ENOSYS. |
+| `chmod` of a copy of a folder from /app is EPERM | (among the 15) | A folder of the archive showed 0555; it shows 0755 as every folder does (still not writable). |
+| ENOTDIR removing the test folder | 21 (earlier run) | "Symbolic links" above: folders are made, not implied. |
+
+Made honest on the way: a time set on a folder (or on a descriptor that is no store file)
+was dropped and answered with success. The store keeps no time for a folder, so it is now
+EPERM. `touch` of a folder and `cp -p` of a tree report that instead of pretending.
+
+The 97 tests these touch (`fs-cp*`, `fs-utimes*`, `fs-copyfile*` and three more), run again
+after: 75 pass, 21 fail, 1 skips. Of the 21, 10 are EPERM for a folder's mode or time, as
+meant; 11 are assertions (times of folders, sockets and special files in a tree, a
+too-long file name), not looked into one by one.
+
+Not done (no cheap answer): a folder's mode and times kept at all (the store's folder
+record has no room: a format change of its own); `realpath` of a relative path inside
+/app (2 tests, ENOENT, not looked into); `statfs` (1); tests that start `/bin/sh` (4).
+
+## Node's start-up snapshot and code cache (2026-12-05)
+
+The native build had neither (`--without-node-snapshot --without-node-code-cache`: Node's
+build makes them by running `node_mksnapshot`, a program of the target, which the build PC
+cannot run). They are now made the way V8's own snapshot is: `node_mksnapshot` is built
+for PrismOS, run once in QEMU, and its output comes back for the link.
+
+```
+python tools/build_node.py snapshot on          # the ninja files: code cache on, libnode takes gen/node_snapshot.cc
+python tools/build_node.py ninja node_mksnapshot && python tools/build_node.py stage node_mksnapshot
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/node_snapshot.py --node            # `run node_mksnapshot /var/node_snapshot.cc`: 1 s; 18.7 MiB of C++ back
+python tools/build_node.py ninja node && python tools/build_node.py stage node
+```
+
+`configure` still says "without": it would otherwise make the build run the program on
+the build PC. `snapshot on` edits the two ninja files instead (`snapshot off` puts the
+stub back). The snapshot holds Node's bootstrap heap and the code cache of 442 built-in
+modules; `node` grows from 68.8 to 75.2 MiB.
+
+Measured (QEMU/WHPX, 2 CPUs; a Node that starts itself five times, three runs before and
+two after, same head otherwise):
+
+| | Before | After |
+|---|---|---|
+| process start to the script's first line | 53 to 67 ms (median 57) | 18 to 23 ms (median 21) |
+| spawn to exit of a child Node | 60 to 103 ms (median 66) | 25 to 43 ms (median 31), the first of a run 64 to 66 |
+
+The first child of a run is slower after as before: procd builds the kept image of the
+child's program then (the service and its child are two installed programs of one file).
+`node-links` and `node-watch` pass on the snapshot build. The snapshot was made with the
+JIT on; `--jitless` with it was not tried.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

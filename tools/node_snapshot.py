@@ -4,6 +4,7 @@
     cargo xtask build && cargo xtask probe-boot --service redis
     python tools/node_snapshot.py            # out/node-work/out/Release/obj/tools/v8_gypfiles/v8_snapshot.gen/
     python tools/node_snapshot.py --jitless  # the same, mksnapshot itself run with --jitless
+    python tools/node_snapshot.py --node     # Node's own snapshot: `node_mksnapshot` (tools/build_node.py snapshot)
 
 mksnapshot is a PrismOS program (the build PC cannot run it): it is started at the test
 VM's console with the flags Node's build gives it (its manifest has the write-execute
@@ -82,7 +83,9 @@ def main():
         boot += pump(5)
         assert 'prism>' in boot, boot[-3000:]
         started = time.monotonic()
-        ran = command('run mksnapshot ' + ('--jitless ' if '--jitless' in sys.argv[1:] else '') + FLAGS, 1500, b'mksnapshot exited')
+        node = '--node' in sys.argv[1:]
+        line = 'run node_mksnapshot /var/node_snapshot.cc' if node else 'run mksnapshot ' + ('--jitless ' if '--jitless' in sys.argv[1:] else '') + FLAGS
+        ran = command(line, 1500, b'mksnapshot exited')
         if 'mksnapshot exited' not in ran or 'ends by' in ran or 'Fatal error' in ran or 'page fault' in ran:
             sys.exit('node_snapshot: mksnapshot did not run to its end:\n' + ran[-3000:])
         print(f'node_snapshot: mksnapshot ran to its end in {time.monotonic() - started:.0f} s', flush=True)
@@ -122,13 +125,14 @@ def main():
         assert status == 200, (status, ca)
         context = ssl.create_default_context(cadata=ca.decode())
         cookie = gate.sign_in(request, invite)
-        GEN.mkdir(parents=True, exist_ok=True)
-        for name in ('snapshot.cc', 'embedded.S'):
+        gen = OUT / 'node-work/out/Release/gen' if node else GEN
+        gen.mkdir(parents=True, exist_ok=True)
+        for name in (('node_snapshot.cc',) if node else ('snapshot.cc', 'embedded.S')):
             status, _, data = request(gate.ADMIN, '/file?path=' + quote(f'/var/{name}'), 'GET', b'', cookie)
             if status != 200 or len(data) < 100_000:
                 sys.exit(f'node_snapshot: GET /var/{name}: status {status}, {len(data)} bytes: {data[:200]!r}')
-            (GEN / name).write_bytes(data)
-            print(f'node_snapshot: {name}: {len(data)} bytes in {GEN}', flush=True)
+            (gen / name).write_bytes(data)
+            print(f'node_snapshot: {name}: {len(data)} bytes in {gen}', flush=True)
     finally:
         if serial:
             serial.close()

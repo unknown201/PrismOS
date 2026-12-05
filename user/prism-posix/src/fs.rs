@@ -245,7 +245,7 @@ pub(crate) enum Kind {
     Lib { id: u64, at: u64, len: u64, pos: u64, frame: prism_abi::CapSlot },
     /// A file of the program's own archive (`/app`, `app.rs`): its bytes, mapped read-only
     /// for the life of the process.
-    App { at: u64, len: u64, pos: u64, ino: u64, modified_ms: u64 },
+    App { at: u64, len: u64, pos: u64, ino: u64, modified_ms: u64, mode: u32 },
     /// A folder; its listing is taken when it is first read.
     Dir { path: String, entries: Option<Vec<ListEntry>>, next: usize },
 }
@@ -627,7 +627,7 @@ impl Files {
                 Some(_) if writing || flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EROFS),
                 Some(e) if e.dir => Kind::Dir { path: String::from(path), entries: crate::app::list(path), next: 0 },
                 Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
-                Some(e) => Kind::App { at: e.at, len: e.len, pos: 0, ino: e.ino, modified_ms: e.modified_ms },
+                Some(e) => Kind::App { at: e.at, len: e.len, pos: 0, ino: e.ino, modified_ms: e.modified_ms, mode: e.mode },
             };
             return self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
         }
@@ -964,7 +964,7 @@ impl Files {
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
             // (An inode of its own kind: the dynamic linker tells libraries apart by it.)
             Kind::Lib { id, len, .. } => put_stat(at, 0x4c49_4200_0000_0000 | *id, S_IFREG | 0o555, *len, 0),
-            Kind::App { len, ino, modified_ms, .. } => put_stat(at, *ino, S_IFREG | 0o444, *len, *modified_ms),
+            Kind::App { len, ino, modified_ms, mode, .. } => put_stat(at, *ino, S_IFREG | *mode, *len, *modified_ms),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
             Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
                 Ok(r) => put_stat(at, *id, file_mode(&r), r.size, r.modified),
@@ -1040,6 +1040,9 @@ fn chmod_path(path: &str, mode: i64) -> R {
     }
     match resolve(&real(path, true)?).map_err(errno)?.entry {
         Entry::Node(id) => set_mode(id, mode),
+        // The store keeps no mode for a folder: every folder is 0755. Asking for that
+        // changes nothing and is done; any other mode cannot be kept and is refused.
+        Entry::Folder(_) if mode & 0o7777 == 0o755 => Ok(0),
         Entry::Folder(_) => Err(EPERM),
     }
 }
@@ -1098,7 +1101,7 @@ fn stat_path(path: &str, at: i64, follow: bool) -> R {
         let path = path.as_str();
     if let Some(found) = crate::app::lookup(path) {
         let e = found.ok_or(ENOENT)?;
-        return if e.dir { put_stat(at, e.ino, S_IFDIR | 0o555, 0, 0) } else { put_stat(at, e.ino, S_IFREG | 0o444, e.len, e.modified_ms) };
+        return if e.dir { put_stat(at, e.ino, S_IFDIR | 0o755, 0, 0) } else { put_stat(at, e.ino, S_IFREG | e.mode, e.len, e.modified_ms) };
     }
     match path {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
@@ -1149,6 +1152,36 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::PREAD64 => f.read(a[0], bytes_mut(a[1], a[2])?, Some(u64::try_from(a[3]).map_err(|_| EINVAL)?)),
             nr::WRITE => f.write(a[0], bytes(a[1], a[2])?, None),
             nr::PWRITE64 => f.write(a[0], bytes(a[1], a[2])?, Some(u64::try_from(a[3]).map_err(|_| EINVAL)?)),
+            // `sendfile(out, in, offset, count)`: from a file into a file, copied here in
+            // pieces (there is nothing in the store that would move the bytes itself). Into
+            // a socket or a pipe it is EINVAL, which tells the caller to read and write.
+            nr::SENDFILE => {
+                if !matches!(f.get(a[0])?.lock().kind, Kind::File { .. } | Kind::Null) || !matches!(f.get(a[1])?.lock().kind, Kind::File { .. } | Kind::App { .. }) {
+                    return Err(EINVAL);
+                }
+                let mut at = if a[2] == 0 { None } else { Some(u64::from_le_bytes(bytes(a[2], 8)?.try_into().unwrap())) };
+                let mut left = usize::try_from(a[3]).map_err(|_| EINVAL)?;
+                let mut buf = alloc::vec![0u8; left.min(256 << 10)];
+                let mut done = 0usize;
+                while left != 0 {
+                    let want = left.min(buf.len());
+                    let n = f.read(a[1], &mut buf[..want], at)? as usize;
+                    if n == 0 {
+                        break;
+                    }
+                    let mut put = 0;
+                    while put < n {
+                        put += f.write(a[0], &buf[put..n], None)? as usize;
+                    }
+                    at = at.map(|o| o + n as u64);
+                    done += n;
+                    left -= n;
+                }
+                if let Some(o) = at {
+                    bytes_mut(a[2], 8)?.copy_from_slice(&o.to_le_bytes());
+                }
+                Ok(done as i64)
+            }
             nr::READV => {
                 let mut total = 0;
                 for (base, len) in iovecs(a[1], a[2])? {
@@ -1243,7 +1276,10 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 };
                 match (id, set) {
                     (Some(id), Some(ms)) => set_mtime(id, ms).map(|_| 0),
-                    _ => Ok(0),
+                    // A folder (or what is no store file) keeps no time: a time for it
+                    // is refused, not dropped.
+                    (None, Some(_)) => Err(EPERM),
+                    (_, None) => Ok(0),
                 }
             }
             nr::STATFS => {
