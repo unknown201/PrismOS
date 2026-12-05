@@ -121,6 +121,12 @@ def main():
     if '--' in args:
         at = args.index('--')
         args, runner_args = args[:at], ' '.join(args[at + 1:])
+    # --only FILE: of the chosen tests, just those the file names (folder/test-name a line).
+    only = set()
+    if '--only' in args:
+        at = args.index('--only')
+        only = set(Path(args[at + 1]).read_text().split())
+        del args[at:at + 2]
     groups = args or GROUPS
     test = source()
     wanted = re.compile(r'^test-(' + '|'.join(re.escape(g) for g in groups) + r')(-.*)?\.m?js$')
@@ -142,7 +148,9 @@ def main():
                 rel = p.relative_to(test / folder).as_posix()
                 if p.is_file() and not p.is_symlink() and not (folder == 'fixtures' and rel.startswith(LEFT_OUT)):
                     add(archive, f'test/{folder}/{rel}', p.read_bytes(), 0o755 if rel.endswith('.sh') else 0o644)
-        add(archive, 'tests.txt', ('\n'.join(chosen) + '\n').encode())
+        if only:
+            chosen = [c for c in chosen if c.rsplit('.', 1)[0] in only]
+        add(archive, 'tests.txt',('\n'.join(chosen) + '\n').encode())
     (OUT / 'sdk-programs' / 'node-tests.manifest.toml').write_text(SERVICE.replace(' %ARGS%', ' ' + runner_args if runner_args else ''), newline='\n')
     per = {g: sum(1 for c in chosen if re.match(rf'^\w+/test-{re.escape(g)}(-|\.)', c)) for g in groups}
     print(f'build_node_tests: {target} ({target.stat().st_size >> 20} MiB), {len(chosen)} tests: ' + ', '.join(f'{g} {n}' for g, n in per.items()))
