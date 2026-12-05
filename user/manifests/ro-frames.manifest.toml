@@ -1,0 +1,15 @@
+# Test (tools/test_linux_loader.py --python): read-only views of a frame given where a
+# service writes into the caller's frame (casd READ_FRAME, procd PIPE_SHARE): refused with
+# an error, and each service keeps serving (MemMap refuses rights a capability lacks).
+[program]
+name = "ro-frames"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "ro-frames"
+binary = "hello"
+args = "--ro-frames"
+services = ["store", "spawn"]
+movable = false

@@ -1131,12 +1131,14 @@ fn text(msg: &ipc::Reply, at: usize) -> R<String> {
 }
 
 /// Map a caller's frame for `len` bytes at `offset` inside it.
-fn map_caller_frame(frame: CapSlot, offset: usize, len: usize) -> R<(u64, u64)> {
+/// `rights`: what this call does with it (READ to send its bytes, RW to fill it); the kernel
+/// refuses a capability without them, and the caller gets EIO.
+fn map_caller_frame(frame: CapSlot, offset: usize, len: usize, rights: Rights) -> R<(u64, u64)> {
     let (_, pages) = mem::frame_info(frame).map_err(|_| EINVAL)?;
     if offset.checked_add(len).is_none_or(|end| end > (pages * 4096) as usize) {
         return Err(EINVAL);
     }
-    let va = mem::map_frame(frame, pages, Rights::RW).map_err(|_| EIO)?;
+    let va = mem::map_frame(frame, pages, rights).map_err(|_| EIO)?;
     Ok((va, pages))
 }
 
@@ -1229,7 +1231,7 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         }
         share::READ_FRAME => {
             let frame = caps.first().copied().ok_or(EINVAL)?;
-            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize, Rights::RW)?;
             // SAFETY: the range was checked against the frame and is mapped read-write at va.
             let out = unsafe { core::slice::from_raw_parts_mut((va as usize + w(3) as usize) as *mut u8, w(2) as usize) };
             let r = svc.read(w(0), w(1), w(2) as usize, out);
@@ -1243,7 +1245,7 @@ fn serve(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc::Messag
         }
         share::WRITE_FRAME => {
             let frame = caps.first().copied().ok_or(EINVAL)?;
-            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize, Rights::READ)?;
             // SAFETY: as for READ_FRAME.
             let data = unsafe { core::slice::from_raw_parts((va as usize + w(3) as usize) as *const u8, w(2) as usize) };
             let r = svc.write(w(0), w(1), data);
@@ -1419,7 +1421,7 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
         }
         share::WRITE_FRAME => {
             let frame = caps.first().copied().ok_or(EINVAL)?;
-            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize, Rights::READ)?;
             // SAFETY: the range was checked against the frame and is mapped at va.
             let data = unsafe { core::slice::from_raw_parts((va as usize + w(3) as usize) as *const u8, w(2) as usize) };
             let r = svc.zfs[mount].write(object, w(1), data);
@@ -1441,7 +1443,7 @@ fn zfs_by_handle(svc: &mut Service, msg: &ipc::Reply, caps: &[CapSlot]) -> R<ipc
         }
         share::READ_FRAME => {
             let frame = caps.first().copied().ok_or(EINVAL)?;
-            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize)?;
+            let (va, pages) = map_caller_frame(frame, w(3) as usize, w(2) as usize, Rights::RW)?;
             // SAFETY: the range was checked against the frame and is mapped read-write at va.
             let out = unsafe { core::slice::from_raw_parts_mut((va as usize + w(3) as usize) as *mut u8, w(2) as usize) };
             let r = svc.zfs[mount].read(object, w(1), out);

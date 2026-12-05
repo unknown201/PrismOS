@@ -489,7 +489,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 }
             };
             if let Some((obj, cap_rights)) = anon {
-                let rights = Rights::from_bits_truncate(d as u32) & cap_rights & Rights::RWX;
+                let rights = Rights::from_bits_truncate(d as u32) & Rights::RWX;
+                // Rights the capability lacks are refused, never quietly dropped: a service
+                // that asked to write a client's memory would fault writing it.
+                if !cap_rights.contains(rights) {
+                    return Err(Error::NoRights);
+                }
                 exec_allowed(cur, &target, rights)?;
                 let stale = {
                     let mut space = target.space.lock();
@@ -520,7 +525,13 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 let (fr, cap) = caps.frame(b as u32, Rights::MAP)?;
                 (fr, cap.clone())
             };
-            let rights = Rights::from_bits_truncate(d as u32) & cap.rights & Rights::RWX;
+            let rights = Rights::from_bits_truncate(d as u32) & Rights::RWX;
+            // As above: what the capability does not carry is refused (a read-only frame
+            // sent where a writable one is needed was mapped read-only and the service that
+            // wrote it died of the fault).
+            if !cap.rights.contains(rights) {
+                return Err(Error::NoRights);
+            }
             exec_allowed(cur, &target, rights)?;
             // Addresses unmapped lazily are flushed everywhere before they mean something
             // new.

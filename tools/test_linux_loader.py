@@ -424,6 +424,7 @@ def main():
                 # KiB a call; a write-only descriptor is EBADF.
                 ('run python-probe -S -B /sendfile.py', b'sendfile: 4194304 bytes to a slow reader, 4194304 arrived OK'),
                 ('run spawn-thief', b'spawn: refused (NoRights)'),
+                ('run ro-frames', b'ro-frames: OK'),
                 ('stop spawn-thief', b'prism> '),
                 ('run exhaust-thief', b'then OutOfMemory'),
                 ('stop exhaust-thief', b'prism> '),
