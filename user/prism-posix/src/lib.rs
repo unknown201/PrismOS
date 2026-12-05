@@ -59,6 +59,8 @@ pub const EDOM: i64 = 33;
 pub const ERANGE: i64 = 34;
 pub const ENOSYS: i64 = 38;
 pub const ENOTEMPTY: i64 = 39;
+pub const ELOOP: i64 = 40;
+pub const ENAMETOOLONG: i64 = 36;
 pub const ETIMEDOUT: i64 = 110;
 
 pub type R = Result<i64, i64>;
@@ -85,6 +87,8 @@ pub mod nr {
     pub const MSYNC: i64 = 26;
     pub const FLOCK: i64 = 73;
     pub const LINK: i64 = 86;
+    pub const SYMLINK: i64 = 88;
+    pub const SYMLINKAT: i64 = 266;
     pub const READLINK: i64 = 89;
     pub const CHMOD: i64 = 90;
     pub const FCHMOD: i64 = 91;
@@ -495,7 +499,7 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
         | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
-        | nr::READLINK | nr::READLINKAT | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
+        | nr::READLINK | nr::READLINKAT | nr::SYMLINK | nr::SYMLINKAT | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
             with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
         }
         // MAP_ANONYMOUS (0x20), or a file's contents.

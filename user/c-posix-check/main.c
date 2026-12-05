@@ -767,8 +767,107 @@ static void app_folder(void)
 	step("nothing in it can be written or made (EROFS); a name it lacks is ENOENT; access says read, not write", w == -1 && we == EROFS && cr == -1 && ce == EROFS && miss == -1 && me == ENOENT && access("/app/hello.txt", R_OK) == 0 && access("/app/hello.txt", W_OK) == -1 && unlink("/app/hello.txt") == -1, "%d %d %d", we, ce, me);
 }
 
+/* Symbolic links (`run c-posix-check links`): the C library's own, over store files. */
+static void put_file(const char *path, const char *text)
+{
+	int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+	if (fd >= 0) {
+		write(fd, text, strlen(text));
+		close(fd);
+	}
+}
+
+static int file_is(const char *path, const char *text)
+{
+	char buf[64] = "";
+	int fd = open(path, O_RDONLY);
+	ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+	if (fd >= 0) close(fd);
+	return n >= 0 && !strcmp(buf, text);
+}
+
+static void links(const char *base)
+{
+	char buf[256];
+	struct stat st, lst;
+	mkdir("/var", 0755);
+	mkdir(base, 0755);
+	/* (What an earlier run left.) */
+	const char *old[] = { "L/loop1", "L/loop2", "L/dangling", "L/made-through", "L/moved", "L/to-file", "L/to-dir", "L/abs", "L/up", "L/real/inner/up", "L/real/inner/deep.txt", "L/real/file.txt", "L/real/new.txt", "L/hard", "L/chain1", "L/chain2", "L/out", NULL };
+	chdir(base);
+	for (int i = 0; old[i]; i++) unlink(old[i]);
+	rmdir("L/real/inner"); rmdir("L/real"); rmdir("L");
+	int ok = mkdir("L", 0755) == 0 && mkdir("L/real", 0755) == 0 && mkdir("L/real/inner", 0755) == 0;
+	put_file("L/real/file.txt", "the file");
+	put_file("L/real/inner/deep.txt", "deep");
+	step("folders and files to point at", ok && file_is("L/real/file.txt", "the file"), "%d", errno);
+
+	/* A link to a file, relative to the link's own folder. */
+	ok = symlink("real/file.txt", "L/to-file") == 0;
+	ssize_t n = readlink("L/to-file", buf, sizeof buf);
+	ok = ok && n == 13 && !memcmp(buf, "real/file.txt", 13);
+	ok = ok && lstat("L/to-file", &lst) == 0 && S_ISLNK(lst.st_mode) && lst.st_size == 13 && stat("L/to-file", &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 8;
+	step("symlink, readlink, lstat (the link) and stat (the file) of a link to a file", ok && file_is("L/to-file", "the file"), "n %zd, errno %d", n, errno);
+	step("symlink where a name is: EEXIST; readlink of a file that is no link: EINVAL", symlink("x", "L/to-file") == -1 && errno == EEXIST && readlink("L/real/file.txt", buf, sizeof buf) == -1 && errno == EINVAL, "%d", errno);
+
+	/* A link to a folder, used in the middle of paths. */
+	ok = symlink("real", "L/to-dir") == 0 && file_is("L/to-dir/file.txt", "the file") && file_is("L/to-dir/inner/deep.txt", "deep");
+	ok = ok && stat("L/to-dir", &st) == 0 && S_ISDIR(st.st_mode) && lstat("L/to-dir", &lst) == 0 && S_ISLNK(lst.st_mode) && access("L/to-dir/inner/deep.txt", R_OK) == 0;
+	step("a link to a folder: files below it open, stat and access through it", ok, "%d", errno);
+	put_file("L/to-dir/new.txt", "made through");
+	int names = 0;
+	__auto_type d = opendir("L/to-dir");
+	for (struct dirent *e; d && (e = readdir(d));) names += !strcmp(e->d_name, "new.txt") || !strcmp(e->d_name, "file.txt") || !strcmp(e->d_name, "inner");
+	if (d) closedir(d);
+	step("a file made through the link is in the real folder; the link lists as the folder", file_is("L/real/new.txt", "made through") && names == 3, "%d names", names);
+	ok = chdir("L/to-dir/inner") == 0 && getcwd(buf, sizeof buf) && strstr(buf, "/L/real/inner") && !strstr(buf, "to-dir") && file_is("../file.txt", "the file");
+	chdir(base);
+	step("chdir through a link: the working directory is the real path, and .. is its parent", ok, "%s", buf);
+
+	/* `..` in a target, an absolute target, a chain. */
+	char abs[300];
+	snprintf(abs, sizeof abs, "%s/L/real/inner", base);
+	ok = symlink("../file.txt", "L/real/inner/up") == 0 && file_is("L/real/inner/up", "the file") && file_is("L/to-dir/inner/up", "the file");
+	ok = ok && symlink(abs, "L/abs") == 0 && file_is("L/abs/deep.txt", "deep");
+	ok = ok && symlink("to-dir", "L/chain1") == 0 && symlink("chain1/inner/up", "L/chain2") == 0 && file_is("L/chain2", "the file");
+	step("a target with .., an absolute target, and a link to a link to a link", ok, "%d", errno);
+
+	/* Loops and dangling links. */
+	ok = symlink("loop2", "L/loop1") == 0 && symlink("loop1", "L/loop2") == 0;
+	int o = open("L/loop1", O_RDONLY), oe = errno, s = stat("L/loop1/x", &st), se = errno;
+	step("a loop of links: ELOOP, for the link and for a path through it; lstat still shows it", ok && o == -1 && oe == ELOOP && s == -1 && se == ELOOP && lstat("L/loop1", &lst) == 0 && S_ISLNK(lst.st_mode), "%d %d", oe, se);
+	ok = symlink("real/none.txt", "L/dangling") == 0 && stat("L/dangling", &st) == -1 && errno == ENOENT && lstat("L/dangling", &lst) == 0 && S_ISLNK(lst.st_mode);
+	put_file("L/dangling", "now there");
+	step("a dangling link: stat is ENOENT, lstat is not; creating through it makes the target", ok && file_is("L/real/none.txt", "now there"), "%d", errno);
+	unlink("L/real/none.txt");
+	step("O_NOFOLLOW on a link: ELOOP; O_CREAT|O_EXCL on a link: EEXIST", open("L/to-file", O_RDONLY | O_NOFOLLOW) == -1 && errno == ELOOP && open("L/to-file", O_WRONLY | O_CREAT | O_EXCL, 0644) == -1 && errno == EEXIST, "%d", errno);
+
+	/* Rename and unlink act on the link. */
+	ok = rename("L/to-file", "L/moved") == 0 && lstat("L/moved", &lst) == 0 && S_ISLNK(lst.st_mode) && file_is("L/moved", "the file") && lstat("L/to-file", &lst) == -1;
+	ok = ok && unlink("L/moved") == 0 && lstat("L/moved", &lst) == -1 && file_is("L/real/file.txt", "the file");
+	step("rename moves the link, unlink removes it; the file stays", ok, "%d", errno);
+	ok = rmdir("L/to-dir") == -1 && errno == ENOTDIR && unlink("L/to-dir") == 0 && stat("L/real/inner/deep.txt", &st) == 0;
+	step("rmdir of a link to a folder: ENOTDIR; unlink removes the link, the folder stays", ok, "%d", errno);
+
+	/* A link cannot reach what the program cannot name: another service's folder. */
+	ok = symlink("/var/another-service", "L/out") == 0;
+	int reach = open("L/out/secret.txt", O_WRONLY | O_CREAT, 0600), re = errno, direct = open("/var/another-service/secret.txt", O_WRONLY | O_CREAT, 0600), de = errno;
+	step("a link out of the program's own folders gives what the path itself gives, no more", ok && (reach < 0) == (direct < 0) && (reach >= 0 || re == de), "through the link %s (errno %d), directly %s (errno %d)", reach < 0 ? "refused" : "allowed", re, direct < 0 ? "refused" : "allowed", de);
+	if (reach >= 0) unlink("/var/another-service/secret.txt");
+	if (reach >= 0) close(reach);
+	if (direct >= 0) close(direct);
+	for (int i = 0; old[i]; i++) unlink(old[i]);
+	rmdir("L/real/inner"); rmdir("L/real");
+	step("everything removed again", rmdir("L") == 0, "%d", errno);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "links")) {
+		links(argc > 2 ? argv[2] : DIR);
+		puts(failed ? "c-posix-check: links FAILED" : "c-posix-check: links OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "app")) {
 		app_folder();
 		puts(failed ? "c-posix-check: app FAILED" : "c-posix-check: app OK");
