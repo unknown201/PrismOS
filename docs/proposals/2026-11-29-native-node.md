@@ -1601,7 +1601,7 @@ code runs at the same speed either way, as it should. `--jitless` costs about ni
 on a hot loop and about 40% of the requests on sixteen connections. Where the sixteen-
 connection difference came from is in the next section.
 
-Not done yet: Node's own test suite; `child_process`, `worker_threads`, `dns`, `https`
+Not done yet (Node's own tests are in a section below): `https`
 and `fetch` have not been tried; the libuv suite was last run whole at 417cb63; a script
 file beside a program; ICU.
 
@@ -1747,6 +1747,84 @@ Read plainly:
 One load run in twelve of the native server and one in six of the linuxd one ended with
 a connection reset seen by the client (the 10 s run then counts as failed and is left out
 above). It happened on both, so it is not the native path alone; not found yet.
+
+## Node's own tests, natively (run 2026-12-05, at 68c3eb6)
+
+The tests of Node 26.13.1's `test/parallel` and `test/sequential` for the core modules
+(names `test-<module>-*`: fs, net, http, stream, timers, events and event-emitter,
+buffer, crypto, zlib, child-process, worker, dns): 1,959 tests. They are an app archive
+(`python tools/build_node_tests.py`: the two test folders, `test/common`, `test/fixtures`
+without its web-platform and snapshot trees, and a runner); the runner starts each test
+as a child Node with the flags its `// Flags:` line names, four at a time, 30 s each, as
+Node's `tools/test.py` does. QEMU/WHPX, 4 CPUs, 4 GiB; a whole pass takes about 20
+minutes.
+
+```
+python tools/build_node_tests.py -- 4 30
+cargo xtask probe-boot --service redis --service node-probe --service node-files-linux
+python tools/test_app_compat.py --smp 4 --run "run node-tests => node-tests: done" --timeout 6600
+python tools/node_tests.py --failures          # counts by module, failures by cause
+```
+
+| Module | Tests | Pass | Fail | Timed out | Skipped by the test |
+|---|---|---|---|---|---|
+| buffer | 75 | 70 | 3 | 0 | 2 |
+| child-process | 121 | 47 | 57 | 12 | 5 |
+| crypto | 169 | 156 | 5 | 0 | 8 |
+| dns | 32 | 31 | 1 | 0 | 0 |
+| events, event-emitter | 35 | 35 | 0 | 0 | 0 |
+| fs | 389 | 206 | 163 | 1 | 19 |
+| http | 429 | 417 | 9 | 3 | 0 |
+| net | 174 | 141 | 26 | 5 | 2 |
+| stream | 232 | 227 | 5 | 0 | 0 |
+| timers | 61 | 59 | 2 | 0 | 0 |
+| worker | 152 | 137 | 12 | 0 | 3 |
+| zlib | 90 | 75 | 15 | 0 | 0 |
+| all, second pass as run | 1,959 | 1,601 | 298 | 21 | 39 |
+| all, with the 52 out-of-memory failures rerun one at a time | 1,959 | 1,640 | 267 | 10 | 42 |
+
+(The rows by module are the second pass as it ran, four at a time.)
+
+52 of the second pass's failures were the machine running out of memory with four tests
+at once (a child Node not started, `EAGAIN`, or a page that could not be backed,
+SIGSEGV; procd logged "memory budget" 34 times). Run one at a time, 39 of the 52 pass, 3
+skip themselves and 10 fail for a reason of their own. So: **1,640 of 1,959 pass (84%),
+42 skip themselves, 277 fail or time out.**
+
+The failures by cause (second pass; a test is counted once, under the first error it
+printed, so the counts are approximate where a test has several reasons):
+
+| Cause | About | Where | What it is |
+|---|---|---|---|
+| `symlink` is ENOSYS | 42 | fs | the store has no symbolic links; most of these tests make one in their set-up |
+| `fs.watch` is ENOSYS | 32 | fs | no inotify natively |
+| no shell and no Unix tools | 60 or so | child-process, a few fs, http, stream | `exec` and `execSync` start `/bin/sh`; other tests start `pwd`, `env`, `sed`, `cat`, `python3`. procd refused `sh` 64 times. Not a fault of the port: there is no shell on PrismOS |
+| a test's folder could not be removed (ENOTDIR from `rmSync`) | 21 | fs | follows an earlier failed test in the same runner slot; the first cause is not found |
+| `chmod` of a folder is EPERM | 10 | fs | |
+| assertions of other kinds | 60 or so | fs 27, net 8, child-process (mostly the shell again), http 3 | not sorted further |
+| timed out at 30 s | 10 to 20 | child-process 12, net 5, http 3 | not sorted further; cluster and handle-passing tests are among them |
+| `utime`, an option of `setsockopt` (ENOPROTOOPT), `uv` calls that are ENOSYS | 13 | fs, net | small C-library gaps |
+| no IPv6 | 3 skips, a few failures | net | |
+
+What the first pass found and is fixed (C library and the libuv port; no kernel change),
+each of which failed many tests at once:
+
+- `listen(0)` did not learn the port netd chose, so `server.address().port` was 0.
+- `os.networkInterfaces()` threw (the port answered ENOSYS, which Node turns into an
+  exception): 138 tests. The port now lists the loopback interface; the program's own
+  interface is still not listed (nothing asks netd for its prefix).
+- `getsockopt(SO_ERROR)` on a local socket failed, and libuv read an unset value.
+- `getsockname` on a socket pair's end failed, so a child Node took its standard output
+  for something unknown and wrote nothing.
+- A spawn sent the child every pipe the parent held, close-on-exec ones too, and four
+  children at once were more than one spawn carries.
+
+The first pass, before the second and third of these: 1,568 pass, 331 fail, 23 time out,
+37 skip.
+
+Also seen: a child Node takes about a second from spawn to exit even for a trivial test
+(the service's own start to its first line is 69 ms); where that second goes (procd
+loading the 68 MiB program for each child, most likely) has not been measured.
 
 ## Where the work stands (2026-11-30, third session)
 
