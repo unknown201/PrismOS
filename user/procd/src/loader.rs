@@ -31,6 +31,8 @@ pub struct SpawnSpec<'a> {
     pub spawn: bool,
     /// May make memory executable in itself (ProcFlags::JIT): `jit = true` in its manifest.
     pub jit: bool,
+    /// `jit = "write-execute"`: ProcFlags::JIT_WX.
+    pub jit_wx: bool,
     /// The shared C library, for a dynamically linked program: loaded at
     /// `prism_abi::LIBC_BASE`, and the program starts at its entry point.
     pub interp: Option<&'a [u8]>,
@@ -126,6 +128,9 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     }
     if spec.jit {
         flags |= ProcFlags::JIT;
+    }
+    if spec.jit && spec.jit_wx {
+        flags |= ProcFlags::JIT_WX;
     }
     // Its kernel memory is its own budget's (D4), not procd's.
     let process = thread::process_create_charged(flags, spec.cap_slots, spec.pool).map_err(|e| alloc::format!("process: {e:?}"))?;

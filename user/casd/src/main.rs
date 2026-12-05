@@ -1140,6 +1140,10 @@ impl Server<'_> {
                 }
                 if q.label == s::TAG { self.pool.tag(w[0], tag) } else { self.pool.untag(w[0], tag) }.map(|_| Out::default()).map_err(errno)
             }
+            s::HOME => match self.acc.home(self.c) {
+                Some(h) => Ok(with_bytes(&[self.acc.is_service(self.c) as u64], h.into_bytes())),
+                None => fail(ENOENT, "no home folder"),
+            },
             s::USAGE if w[0] == 1 => {
                 self.admin_only()?;
                 let mut t = self.acc.usage_text();

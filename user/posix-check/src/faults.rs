@@ -211,6 +211,35 @@ pub fn jit(k: &mut Check) {
     let _ = String::new();
 }
 
+/// With `jit = "write-execute"` (`run posix-jit-wx`): memory writable and executable at
+/// once, the one exception to W^X (docs/proposals/2026-11-29-native-node.md, K9).
+pub fn jit_wx(k: &mut Check) {
+    install(k);
+    let m = call(nr::MMAP, [0, PAGE, 7, ANON, -1, 0]);
+    k.step("with jit = \"write-execute\": memory can be mapped writable and executable at once", m > 0, format!("{m:#x}"));
+    if m <= 0 {
+        return;
+    }
+    // SAFETY: our fresh page, writable.
+    unsafe { core::ptr::copy_nonoverlapping(code(42).as_ptr(), m as *mut u8, 6) };
+    let first = run(m);
+    // SAFETY: still writable while executable.
+    unsafe { core::ptr::copy_nonoverlapping(code(43).as_ptr(), m as *mut u8, 6) };
+    let second = run(m);
+    k.step("code written there runs, and runs again after it is patched in place", first == 42 && second == 43, format!("{first} {second}"));
+    let n = call(nr::MMAP, [0, PAGE, PROT_RW, ANON, -1, 0]);
+    // SAFETY: our fresh read-write page.
+    unsafe { core::ptr::copy_nonoverlapping(code(44).as_ptr(), n as *mut u8, 6) };
+    let flip = call(nr::MPROTECT, [n, PAGE, 7, 0, 0, 0]);
+    k.step("read-write memory can be made read-write-execute", flip == 0 && run(n) == 44, format!("{flip}"));
+    let back = call(nr::MPROTECT, [n, PAGE, PROT_RX, 0, 0, 0]);
+    let before = seen().0;
+    store(n + 1, 99);
+    k.step("made read-execute again, a write to it faults as for any program", back == 0 && seen().0 == before + 1 && run(n) == 44, format!("{back}"));
+    let kernel = kernel_wx();
+    k.step("and the kernel itself allows the mapping", kernel == Ok(()), format!("{kernel:?}"));
+}
+
 /// W^X across two mappings of the same pages, asked of the kernel directly (the libc maps
 /// each page once, so it cannot ask): refused whichever comes first, allowed for different
 /// pages, for read-only beside executable, and once the other mapping is gone.

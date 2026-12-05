@@ -186,7 +186,8 @@ fn prepare_user(ptr: u64, len: u64, write: bool) -> Result<(), Error> {
 
 /// The W^X rule for native programs (docs/proposals/2026-11-29-native-node.md, K4), where
 /// mappings are made. A native process's memory is never writable and executable at once,
-/// whoever maps it. And a native process that maps into itself (code it made while
+/// whoever maps it, unless it has `ProcFlags::JIT_WX` (`jit = "write-execute"` in its
+/// manifest). And a native process that maps into itself (code it made while
 /// running) gets no executable mapping unless it has `ProcFlags::JIT`, which procd gives
 /// from `jit = true` in its manifest; a creator mapping a new program's image (procd's
 /// loader) is not that. Linux processes are their supervisor's business and not judged here.
@@ -194,7 +195,7 @@ fn exec_allowed(cur: &Arc<Thread>, target: &Arc<Process>, rights: Rights) -> Res
     if !rights.contains(Rights::EXEC) || target.flags.contains(ProcFlags::FOREIGN_ABI) {
         return Ok(());
     }
-    if rights.contains(Rights::WRITE) {
+    if rights.contains(Rights::WRITE) && !target.flags.contains(ProcFlags::JIT_WX) {
         return Err(Error::NoRights);
     }
     let itself = cur.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, target));
@@ -514,7 +515,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
                 // And never the same pages writable here and executable there in one
                 // native process (the check and the map under one lock).
                 let mut space = target.space.lock();
-                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && obj.alias(&space.owner, e, g, rights) {
+                if !target.flags.intersects(ProcFlags::FOREIGN_ABI | ProcFlags::JIT_WX) && obj.alias(&space.owner, e, g, rights) {
                     return Err(Error::NoRights);
                 }
                 space.map_anon(c, &obj, e, g, rights)?;
@@ -553,7 +554,7 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             let mapped = {
                 let mut space = target.space.lock();
                 // As for anonymous memory: W^X holds across two mappings of the same frames.
-                if !target.flags.contains(ProcFlags::FOREIGN_ABI) && e.checked_add(g).is_some_and(|end| end <= frame.count as u64) && space.frame_alias(&frame, e, g, rights) {
+                if !target.flags.intersects(ProcFlags::FOREIGN_ABI | ProcFlags::JIT_WX) && e.checked_add(g).is_some_and(|end| end <= frame.count as u64) && space.frame_alias(&frame, e, g, rights) {
                     return Err(Error::NoRights);
                 }
                 space.map(c, &frame, e, g, rights)

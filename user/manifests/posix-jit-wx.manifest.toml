@@ -1,0 +1,11 @@
+# posix-check with `jit = "write-execute"` (`run posix-jit-wx` prints `posix-check: jit-wx
+# OK`): the one grant under which a native program's memory may be writable and executable
+# at once (docs/proposals/2026-11-29-native-node.md, K9).
+[program]
+name = "posix-jit-wx"
+jit = "write-execute"
+
+[[component]]
+name = "posix-jit-wx"
+binary = "posix-check"
+args = "jit-wx"

@@ -12,7 +12,7 @@ use prism_rt::{dprintln, ipc};
 use prism_store::{Entry, ListEntry, Store};
 use spin::Mutex;
 
-use crate::{EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, ERANGE, ESPIPE, R, bytes, bytes_mut, cstr, nr};
+use crate::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, EROFS, ESPIPE, R, bytes, bytes_mut, cstr, nr};
 
 const O_ACCMODE: i64 = 3;
 const O_WRONLY: i64 = 1;
@@ -112,6 +112,67 @@ fn written(id: u64) {
 }
 
 /// A file whose name went is deleted, unless another name (a link) still has it.
+/// Where a service's first process starts: its home in the store (`/var/<name>`, the
+/// only place a service may write), made if it is not there, with a `tmp` folder in it
+/// that is emptied now. None for any other program: a person's starts in `/`, a spawned
+/// one where its parent says. (docs/proposals/2026-11-29-native-node.md, "A native
+/// service's home".)
+pub(crate) fn service_home() -> Option<&'static str> {
+    static HOME: spin::Once<Option<String>> = spin::Once::new();
+    HOME.call_once(|| {
+        if crate::proc::spawned() || !matches!(prism_rt::cap::identify(slots::ARG6), Ok((prism_abi::ObjectKind::Endpoint, _))) {
+            return None;
+        }
+        let st = store();
+        let (service, home) = st.home().ok()?;
+        if !service {
+            return None;
+        }
+        let _ = st.mkdir(&home);
+        let tmp = alloc::format!("{home}/tmp");
+        empty(&st, &tmp, 0);
+        let _ = st.mkdir(&tmp);
+        Some(home)
+    })
+    .as_deref()
+}
+
+/// The home of the service this program belongs to, whose `tmp` folder is its `/tmp`
+/// (asked of the store when a path first names `/tmp`; a service's first process knows
+/// it from its start). None for a person's program.
+fn service_tmp() -> Option<&'static str> {
+    static HOME: spin::Once<Option<String>> = spin::Once::new();
+    HOME.call_once(|| {
+        if let Some(home) = service_home() {
+            return Some(String::from(home));
+        }
+        if !matches!(prism_rt::cap::identify(slots::ARG6), Ok((prism_abi::ObjectKind::Endpoint, _))) {
+            return None;
+        }
+        match store().home() {
+            Ok((true, home)) => Some(home),
+            _ => None,
+        }
+    })
+    .as_deref()
+}
+
+/// Remove what a folder holds (what an earlier run left in the temporary folder).
+fn empty(st: &Store, path: &str, depth: usize) {
+    let Ok(entries) = st.list(path) else { return };
+    for e in entries {
+        let at = alloc::format!("{path}/{}", e.name);
+        if e.folder {
+            if depth < 16 {
+                empty(st, &at, depth + 1);
+            }
+            let _ = st.rmdir(&at);
+        } else if st.alias_del(&at).is_ok() {
+            let _ = delete_unnamed(e.id);
+        }
+    }
+}
+
 fn delete_unnamed(id: u64) -> Result<(), i64> {
     let st = store();
     match st.stat(id) {
@@ -178,6 +239,9 @@ pub(crate) enum Kind {
     /// An installed shared object, opened by name through procd (`/lib/<name>`;
     /// "Dynamic linking" in the proposal): its bytes mapped read-only at `at`.
     Lib { id: u64, at: u64, len: u64, pos: u64, frame: prism_abi::CapSlot },
+    /// A file of the program's own archive (`/app`, `app.rs`): its bytes, mapped read-only
+    /// for the life of the process.
+    App { at: u64, len: u64, pos: u64, ino: u64, modified_ms: u64 },
     /// A folder; its listing is taken when it is first read.
     Dir { path: String, entries: Option<Vec<ListEntry>>, next: usize },
 }
@@ -215,6 +279,19 @@ pub(crate) fn absolute(base: &str, path: &str) -> String {
             }
             p => parts.push(p),
         }
+    }
+    // A service's `/tmp` is the `tmp` folder of its home: programs that name `/tmp`
+    // themselves (`tmpfile`, `mkstemp("/tmp/...")`) work, and what they keep there is the
+    // service's own. (A person's program: `/tmp` is the store's folder of that name.)
+    if parts.first() == Some(&"tmp")
+        && let Some(home) = service_tmp()
+    {
+        let mut out = alloc::format!("{home}/tmp");
+        for p in &parts[1..] {
+            out.push('/');
+            out.push_str(p);
+        }
+        return out;
     }
     let mut out = String::from("/");
     out.push_str(&parts.join("/"));
@@ -261,7 +338,7 @@ impl Files {
     pub fn new() -> Files {
         // 0, 1 and 2: the console.
         let console = || Some((Arc::new(Mutex::new(Desc { kind: Kind::Console, flags: O_RDWR, epoll: None, timeouts: [0; 2] })), false));
-        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from("/"), doomed: Vec::new() }
+        Files { fds: alloc::vec![console(), console(), console()], cwd: String::from(service_home().unwrap_or("/")), doomed: Vec::new() }
     }
 
     /// No descriptors at all (a spawned program's table before its start block fills it).
@@ -304,7 +381,7 @@ impl Files {
 
     pub(crate) fn open_from_cwd(&mut self, path: &str, flags: i64) -> R {
         let path = absolute(&self.cwd, path);
-        self.open(&path, flags)
+        self.open(&path, flags, 0o644)
     }
 
     /// `dup2`: `to` becomes another descriptor of what `from` is open on (and is not
@@ -353,8 +430,20 @@ impl Files {
         }
     }
 
-    fn open(&mut self, path: &str, flags: i64) -> R {
+    /// `mode`: the permission bits of a file this creates (`O_CREAT`).
+    fn open(&mut self, path: &str, flags: i64, mode: i64) -> R {
         let writing = flags & O_ACCMODE != 0;
+        // The program's own archive: read-only, answered here.
+        if let Some(found) = crate::app::lookup(path) {
+            let kind = match found {
+                None => return Err(if flags & O_CREAT != 0 { EROFS } else { ENOENT }),
+                Some(_) if writing || flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EROFS),
+                Some(e) if e.dir => Kind::Dir { path: String::from(path), entries: crate::app::list(path), next: 0 },
+                Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+                Some(e) => Kind::App { at: e.at, len: e.len, pos: 0, ino: e.ino, modified_ms: e.modified_ms },
+            };
+            return self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
+        }
         let kind = match path {
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
@@ -370,11 +459,20 @@ impl Files {
                         }
                         Entry::Node(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
                         Entry::Node(_) if flags & (O_CREAT | O_EXCL) == O_CREAT | O_EXCL => return Err(EEXIST),
+                        // A file whose owner may not write it (`chmod`): every file is the caller's.
+                        Entry::Node(_) if writing && r.mode != 0 && r.mode & 0o200 == 0 => return Err(EACCES),
                         Entry::Node(id) => Kind::File { handle: 0, id, pos: 0 },
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
-                        Kind::File { handle: 0, id: st.create(&[], Some(path), false).map_err(errno)?, pos: 0 }
+                        let id = st.create(&[], Some(path), false).map_err(errno)?;
+                        // (0644 is what a file without the attribute shows.)
+                        // The file creation mask is 022, fixed (there is no `umask` call).
+                        let mode = mode & 0o755;
+                        if mode != 0o644 {
+                            let _ = set_mode(id, mode);
+                        }
+                        Kind::File { handle: 0, id, pos: 0 }
                     }
                     // `/lib/<name>`: an installed shared object, which procd knows.
                     Err(e) if !writing && e.not_found() && path.starts_with("/lib/") && !path[5..].contains('/') && crate::proc::linked() => {
@@ -527,8 +625,16 @@ impl Files {
 
     /// Every file closed (at exit: what was written reaches the store).
     pub fn close_all(&mut self) {
-        for fd in 0..self.fds.len() {
-            let _ = self.close(fd as i64);
+        // Epoll instances last: a descriptor leaves them as it closes (`close`), and one
+        // that an instance still held would never be closed at netd (a listener's port
+        // stayed taken after its program was ended while it waited).
+        for epolls in [false, true] {
+            for fd in 0..self.fds.len() {
+                let epoll = self.fds[fd].as_ref().is_some_and(|f| f.0.try_lock().is_some_and(|d| matches!(d.kind, Kind::Net(crate::net::Sock::Epoll(_)))));
+                if epoll == epolls {
+                    let _ = self.close(fd as i64);
+                }
+            }
         }
     }
 
@@ -555,7 +661,7 @@ impl Files {
                 }
                 Ok(n as i64)
             }
-            Kind::Lib { at: base, len, pos, .. } => {
+            Kind::Lib { at: base, len, pos, .. } | Kind::App { at: base, len, pos, .. } => {
                 let off = at.unwrap_or(*pos).min(*len);
                 let n = (*len - off).min(out.len() as u64) as usize;
                 // SAFETY: `len` bytes mapped readable while the descriptor is open.
@@ -588,7 +694,7 @@ impl Files {
             Kind::Null => Ok(data.len() as i64),
             Kind::Net(_) => Err(EINVAL),
             Kind::Console => console_write(data),
-            Kind::Random | Kind::Text { .. } | Kind::Lib { .. } => Err(EBADF),
+            Kind::Random | Kind::Text { .. } | Kind::Lib { .. } | Kind::App { .. } => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
             Kind::File { handle, id, pos } => {
                 let st = store();
@@ -633,7 +739,7 @@ impl Files {
                 *pos = to as usize;
                 Ok(to)
             }
-            Kind::Lib { len, pos, .. } => {
+            Kind::Lib { len, pos, .. } | Kind::App { len, pos, .. } => {
                 let base = match whence {
                     0 => 0,
                     1 => *pos as i64,
@@ -657,10 +763,13 @@ impl Files {
         let d = desc.lock();
         match &d.kind {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
+            // A pipe's end is a FIFO; every other kind here shows as a socket.
+            Kind::Net(crate::net::Sock::Local(crate::local::Obj::PipeRead(_) | crate::local::Obj::PipeWrite(_))) => put_stat(at, 1, 0o010000 | 0o600, 0, 0),
             Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
             // (An inode of its own kind: the dynamic linker tells libraries apart by it.)
             Kind::Lib { id, len, .. } => put_stat(at, 0x4c49_4200_0000_0000 | *id, S_IFREG | 0o555, *len, 0),
+            Kind::App { len, ino, modified_ms, .. } => put_stat(at, *ino, S_IFREG | 0o444, *len, *modified_ms),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
             Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
                 Ok(r) => put_stat(at, *id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
@@ -721,7 +830,73 @@ fn library_length(path: &str) -> Option<(u64, u64)> {
     Some((id, len))
 }
 
+/// `chmod`: a store file's permission bits, kept as its `posix.mode` attribute (octal, as
+/// linuxd and casd read it). A folder keeps none, and a device file's are not a program's
+/// to change.
+fn set_mode(id: u64, mode: i64) -> R {
+    store().set_attr(id, "posix.mode", alloc::format!("{:o}", mode & 0o7777).as_bytes()).map(|_| 0).map_err(errno)
+}
+
+fn chmod_path(path: &str, mode: i64) -> R {
+    if path.starts_with("/dev/") {
+        return Err(EPERM);
+    }
+    match store().resolve(path).map_err(errno)?.entry {
+        Entry::Node(id) => set_mode(id, mode),
+        Entry::Folder(_) => Err(EPERM),
+    }
+}
+
+/// `chown`: every file is its program's principal's, shown as user and group 1000. Giving
+/// a file to that same owner changes nothing and succeeds; to any other it is refused.
+fn chown(exists: bool, uid: i64, gid: i64) -> R {
+    let same = |id: i64| id as u32 == u32::MAX || id as u32 == 1000;
+    match (exists, same(uid) && same(gid)) {
+        (false, _) => Err(ENOENT),
+        (true, true) => Ok(0),
+        (true, false) => Err(EPERM),
+    }
+}
+
+fn exists(path: &str) -> Result<(), i64> {
+    if let Some(found) = crate::app::lookup(path) {
+        return found.map(|_| ()).ok_or(ENOENT);
+    }
+    if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") || library_length(path).is_some() {
+        return Ok(());
+    }
+    store().resolve(path).map(|_| ()).map_err(errno)
+}
+
+/// `access`: is the path there, and do its owner's permission bits allow what is asked
+/// (R_OK 4, W_OK 2, X_OK 1)? Every file is the caller's own.
+fn access(path: &str, want: i64) -> R {
+    if !(0..=7).contains(&want) {
+        return Err(EINVAL);
+    }
+    // The program's own archive: there to read (and a folder to enter), never to write.
+    if let Some(found) = crate::app::lookup(path) {
+        let mode = if found.ok_or(ENOENT)?.dir { 5 } else { 4 };
+        return if mode & want == want { Ok(0) } else { Err(EACCES) };
+    }
+    let mode = match store().resolve(path) {
+        Ok(r) => match r.entry {
+            Entry::Folder(_) => 0o755,
+            Entry::Node(_) if r.mode != 0 => r.mode & 0o777,
+            Entry::Node(_) => 0o644,
+        },
+        Err(_) if library_length(path).is_some() => 0o555,
+        Err(_) if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") => 0o620,
+        Err(e) => return Err(errno(e)),
+    };
+    if (mode >> 6) as i64 & want == want { Ok(0) } else { Err(EACCES) }
+}
+
 fn stat_path(path: &str, at: i64) -> R {
+    if let Some(found) = crate::app::lookup(path) {
+        let e = found.ok_or(ENOENT)?;
+        return if e.dir { put_stat(at, e.ino, S_IFDIR | 0o555, 0, 0) } else { put_stat(at, e.ino, S_IFREG | 0o444, e.len, e.modified_ms) };
+    }
     match path {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
         _ => {}
@@ -758,11 +933,11 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
         match n {
             nr::OPEN => {
                 let path = absolute(&f.cwd, cstr(a[0])?);
-                f.open(&path, a[1])
+                f.open(&path, a[1], a[2])
             }
             nr::OPENAT => {
                 let path = f.path_at(a[0], cstr(a[1])?)?;
-                f.open(&path, a[2])
+                f.open(&path, a[2], a[3])
             }
             nr::CLOSE => f.close(a[0]),
             nr::READ => f.read(a[0], bytes_mut(a[1], a[2])?, None),
@@ -802,14 +977,24 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
                 }
                 stat_path(&f.path_at(a[0], path)?, a[2])
             }
-            nr::ACCESS => {
-                let path = absolute(&f.cwd, cstr(a[0])?);
-                match store().resolve(&path) {
-                    Ok(_) => Ok(0),
-                    Err(_) if library_length(&path).is_some() => Ok(0),
-                    Err(e) => Err(errno(e)),
-                }
+            nr::ACCESS => access(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::FACCESSAT => access(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            nr::CHMOD => chmod_path(&absolute(&f.cwd, cstr(a[0])?), a[1]),
+            nr::FCHMODAT => chmod_path(&f.path_at(a[0], cstr(a[1])?)?, a[2]),
+            nr::FCHMOD => match &f.get(a[0])?.lock().kind {
+                Kind::File { id, .. } => set_mode(*id, a[1]),
+                _ => Err(EPERM),
+            },
+            nr::CHOWN | nr::LCHOWN => chown(exists(&absolute(&f.cwd, cstr(a[0])?)).is_ok(), a[1], a[2]),
+            nr::FCHOWNAT => chown(exists(&f.path_at(a[0], cstr(a[1])?)?).is_ok(), a[2], a[3]),
+            nr::FCHOWN => {
+                f.get(a[0])?;
+                chown(true, a[1], a[2])
             }
+            // There are no symbolic links (`symlink` is not implemented), so no path names
+            // one: EINVAL for what is there, as for any file that is not a link.
+            nr::READLINK => exists(&absolute(&f.cwd, cstr(a[0])?)).and(Err(EINVAL)),
+            nr::READLINKAT => exists(&f.path_at(a[0], cstr(a[1])?)?).and(Err(EINVAL)),
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),

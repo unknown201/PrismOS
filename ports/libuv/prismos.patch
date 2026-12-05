@@ -1,0 +1,282 @@
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 9b38b55..97dd444 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -410,6 +410,14 @@ if(CMAKE_SYSTEM_NAME STREQUAL "SunOS")
+        src/unix/sunos.c)
+ endif()
+ 
++if(CMAKE_SYSTEM_NAME STREQUAL "PrismOS")
++  list(APPEND uv_defines _GNU_SOURCE)
++  list(APPEND uv_sources
++       src/unix/prismos.c
++       src/unix/no-fsevents.c
++       src/unix/no-proctitle.c)
++endif()
++
+ if(CMAKE_SYSTEM_NAME STREQUAL "Haiku")
+   list(APPEND uv_defines _BSD_SOURCE)
+   list(APPEND uv_libraries bsd network)
+diff --git a/include/uv/prismos.h b/include/uv/prismos.h
+new file mode 100644
+index 0000000..a9304ca
+--- /dev/null
++++ b/include/uv/prismos.h
+@@ -0,0 +1,9 @@
++/* libuv on PrismOS: the loop's own fields (src/unix/prismos.c). */
++
++#ifndef UV_PRISMOS_H
++#define UV_PRISMOS_H
++
++#define UV_PLATFORM_LOOP_FIELDS                                               \
++  void* prismos_inv;  /* used by uv__platform_invalidate_fd() */              \
++
++#endif /* UV_PRISMOS_H */
+diff --git a/include/uv/unix.h b/include/uv/unix.h
+index c6ba419..4aef0f0 100644
+--- a/include/uv/unix.h
++++ b/include/uv/unix.h
+@@ -68,6 +68,8 @@
+       defined(__QNX__)    || \
+       defined(__GNU__)
+ # include "uv/posix.h"
++#elif defined(__prismos__)
++# include "uv/prismos.h"
+ #endif
+ 
+ #ifndef NI_MAXHOST
+diff --git a/src/unix/process.c b/src/unix/process.c
+index 539e7d9..eff1054 100644
+--- a/src/unix/process.c
++++ b/src/unix/process.c
+@@ -55,6 +55,10 @@
+ extern char **environ;
+ #endif
+ 
++#if defined(__prismos__)
++# include <spawn.h>
++#endif
++
+ #if defined(__linux__) || \
+     defined(__GNU__)
+ # include <grp.h>
+@@ -816,6 +820,118 @@ error:
+ }
+ #endif
+ 
++#if defined(__prismos__)
++/* PrismOS starts a program with posix_spawn; there is no fork. The child's C library
++ * carries the file actions out before main and then closes what is close-on-exec, so
++ * the parent needs no pipe to learn that the program has started: posix_spawn returns
++ * when it has, or with the reason it could not. No users, groups or sessions exist to
++ * switch to: those options are refused. */
++static int uv__spawn_prismos(const uv_process_options_t* options,
++                             int stdio_count,
++                             int (*pipes)[2],
++                             pid_t* pid) {
++  posix_spawn_file_actions_t actions;
++  posix_spawnattr_t attrs;
++  sigset_t set;
++  char** env;
++  int use_fd;
++  int fd2;
++  int err;
++  int fd;
++
++  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
++    return UV_ENOTSUP;
++
++  err = posix_spawnattr_init(&attrs);
++  if (err != 0)
++    return UV__ERR(err);
++  err = posix_spawn_file_actions_init(&actions);
++  if (err != 0) {
++    posix_spawnattr_destroy(&attrs);
++    return UV__ERR(err);
++  }
++
++  /* The child starts with no signal blocked and every action the default. */
++  sigemptyset(&set);
++  err = posix_spawnattr_setsigmask(&attrs, &set);
++  if (err == 0) {
++    sigfillset(&set);
++    err = posix_spawnattr_setsigdefault(&attrs, &set);
++  }
++  if (err == 0)
++    err = posix_spawnattr_setflags(&attrs,
++                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++  if (err == 0 && options->cwd != NULL)
++    err = posix_spawn_file_actions_addchdir_np(&actions, options->cwd);
++  if (err != 0)
++    goto out;
++
++  /* As in the fork path: first move what would be overwritten out of the way... */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < 0 || use_fd >= fd)
++      continue;
++    use_fd = stdio_count;
++    for (fd2 = 0; fd2 < stdio_count; fd2++) {
++      if (pipes[fd2][1] == use_fd) {
++        use_fd++;
++        fd2 = 0;
++      }
++    }
++    err = posix_spawn_file_actions_adddup2(&actions, pipes[fd][1], use_fd);
++    if (err != 0)
++      goto out;
++    pipes[fd][1] = use_fd;
++  }
++
++  /* ...then put each descriptor in its place... */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < 0) {
++      if (fd >= 3)
++        continue;
++      err = posix_spawn_file_actions_addopen(&actions,
++                                             fd,
++                                             "/dev/null",
++                                             fd == 0 ? O_RDONLY : O_RDWR,
++                                             0);
++      if (err != 0)
++        goto out;
++      continue;
++    }
++    /* A dup2 onto itself keeps the descriptor across the spawn. */
++    err = posix_spawn_file_actions_adddup2(&actions, use_fd, fd);
++    if (err != 0)
++      goto out;
++    uv__nonblock_fcntl(use_fd, 0);
++  }
++
++  /* ...and close the copies. */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < stdio_count)
++      continue;
++    for (fd2 = 0; fd2 < fd; fd2++) {
++      if (pipes[fd2][1] == use_fd)
++        break;
++    }
++    if (fd2 < fd)
++      continue;
++    err = posix_spawn_file_actions_addclose(&actions, use_fd);
++    if (err != 0)
++      goto out;
++  }
++
++  env = options->env != NULL ? options->env : environ;
++  err = posix_spawnp(pid, options->file, &actions, &attrs, options->args, env);
++
++out:
++  posix_spawn_file_actions_destroy(&actions);
++  posix_spawnattr_destroy(&attrs);
++  return UV__ERR(err);
++}
++#endif  /* __prismos__ */
++
+ static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
+                                          int stdio_count,
+                                          int (*pipes)[2],
+@@ -869,6 +985,12 @@ static int uv__spawn_and_init_child(
+   int exec_errorno;
+   ssize_t r;
+ 
++#if defined(__prismos__)
++  (void) loop;
++  if (1)
++    return uv__spawn_prismos(options, stdio_count, pipes, pid);
++#endif
++
+ #if defined(__APPLE__)
+   uv_once(&posix_spawn_init_once, uv__spawn_init_posix_spawn);
+ 
+diff --git a/src/unix/udp.c b/src/unix/udp.c
+index 0a41391..4cb9ef4 100644
+--- a/src/unix/udp.c
++++ b/src/unix/udp.c
+@@ -407,7 +407,8 @@ static int uv__sock_reuseaddr(int fd) {
+   }
+ #elif defined(SO_REUSEPORT) && \
+   !defined(__linux__) && !defined(__GNU__) && \
+-  !defined(__illumos__) && !defined(__DragonFly__) && !defined(_AIX73)
++  !defined(__illumos__) && !defined(__DragonFly__) && !defined(_AIX73) && \
++  !defined(__prismos__)  /* PrismOS: SO_REUSEADDR, as Linux (two sockets on one port: not there) */
+   if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)))
+     return UV__ERR(errno);
+ #else
+diff --git a/test/runner-unix.c b/test/runner-unix.c
+index 3d14cb6..e6f6ec1 100644
+--- a/test/runner-unix.c
++++ b/test/runner-unix.c
+@@ -36,6 +36,10 @@
+ #include <sys/stat.h>
+ #include <assert.h>
+ 
++#if defined(__prismos__)
++#include <spawn.h>
++#endif
++
+ #include <sys/select.h>
+ #include <sys/time.h>
+ #include <pthread.h>
+@@ -79,7 +83,6 @@ void platform_init(int argc, char **argv) {
+   snprintf(executable_path, sizeof(executable_path), "%s", argv[0]);
+ }
+ 
+-
+ /* Invoke "argv[0] test-name [test-part]". Store process info in *p. Make sure
+  * that all stdio output of the processes is buffered up. */
+ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+@@ -113,11 +116,11 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+   args[n++] = NULL;
+ 
+   stdout_file = tmpfile();
+-  stdout_fd = fileno(stdout_file);
+   if (!stdout_file) {
+     perror("tmpfile");
+     return -1;
+   }
++  stdout_fd = fileno(stdout_file);
+ 
+   if (is_helper) {
+     if (pipe(pipefd)) {
+@@ -137,6 +140,24 @@ int process_start(char* name, char* part, process_info_t* p, int is_helper) {
+ 
+ #if defined(__APPLE__) && (TARGET_OS_TV || TARGET_OS_WATCH)
+   pid = -1;
++#elif defined(__prismos__)
++  /* No fork on PrismOS: the same child, started with posix_spawn. */
++  {
++    posix_spawn_file_actions_t actions;
++    int err;
++
++    posix_spawn_file_actions_init(&actions);
++    if (is_helper)
++      posix_spawn_file_actions_addclose(&actions, pipefd[0]);
++    posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDOUT_FILENO);
++    posix_spawn_file_actions_adddup2(&actions, stdout_fd, STDERR_FILENO);
++    err = posix_spawn(&pid, args[0], &actions, NULL, args, environ);
++    posix_spawn_file_actions_destroy(&actions);
++    if (err != 0) {
++      errno = err;
++      pid = -1;
++    }
++  }
+ #else
+   pid = fork();
+ #endif
+diff --git a/test/test-tty.c b/test/test-tty.c
+index 9ecb3ae..87a5d05 100644
+--- a/test/test-tty.c
++++ b/test/test-tty.c
+@@ -28,7 +28,7 @@
+ #else /*  Unix */
+ # include <fcntl.h>
+ # include <unistd.h>
+-# if defined(__linux__) && !defined(__ANDROID__)
++# if (defined(__linux__) && !defined(__ANDROID__)) || defined(__prismos__)
+ #  include <pty.h>
+ # elif defined(__OpenBSD__) || defined(__NetBSD__) || defined(__APPLE__)
+ #  include <util.h>

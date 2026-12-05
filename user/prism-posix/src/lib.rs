@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod app;
 mod fs;
 mod local;
 mod lock;
@@ -23,6 +24,7 @@ mod net;
 pub mod proc;
 pub mod signal;
 mod random;
+mod stats;
 pub mod thread;
 mod tty;
 mod unix;
@@ -47,6 +49,7 @@ pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
 pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
+pub const EROFS: i64 = 30;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;
@@ -82,6 +85,16 @@ pub mod nr {
     pub const MSYNC: i64 = 26;
     pub const FLOCK: i64 = 73;
     pub const LINK: i64 = 86;
+    pub const READLINK: i64 = 89;
+    pub const CHMOD: i64 = 90;
+    pub const FCHMOD: i64 = 91;
+    pub const CHOWN: i64 = 92;
+    pub const FCHOWN: i64 = 93;
+    pub const LCHOWN: i64 = 94;
+    pub const FCHOWNAT: i64 = 260;
+    pub const READLINKAT: i64 = 267;
+    pub const FCHMODAT: i64 = 268;
+    pub const FACCESSAT: i64 = 269;
     pub const STATFS: i64 = 137;
     pub const FSTATFS: i64 = 138;
     pub const UTIMENSAT: i64 = 280;
@@ -153,6 +166,10 @@ pub mod nr {
     pub const FDATASYNC: i64 = 75;
     pub const FTRUNCATE: i64 = 77;
     pub const GETCWD: i64 = 79;
+    pub const UNAME: i64 = 63;
+    pub const GETRUSAGE: i64 = 98;
+    pub const SYSINFO: i64 = 99;
+    pub const SCHED_GETAFFINITY: i64 = 204;
     pub const CHDIR: i64 = 80;
     pub const RENAME: i64 = 82;
     pub const MKDIR: i64 = 83;
@@ -282,10 +299,77 @@ fn clock(id: i64) -> Result<(i64, i64), i64> {
             let us = sys::uptime_us();
             Ok(((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000))
         }
-        // The process's CPU time is not something a program can ask the kernel for yet.
-        CLOCK_PROCESS_CPUTIME_ID => Err(EINVAL),
+        // The process's CPU time as the kernel accounts it (what `ps` shows): all its
+        // threads, the ended ones too. A thread's own share is added when it leaves its
+        // CPU, so a reading inside one uninterrupted run can lag by up to a time slice.
+        // One thread's CPU time (clock 3) is not something the kernel tells: EINVAL.
+        CLOCK_PROCESS_CPUTIME_ID => {
+            let (us, _) = prism_rt::thread::process_stats(0).map_err(|_| EINVAL)?;
+            Ok(((us / 1_000_000) as i64, (us % 1_000_000) as i64 * 1000))
+        }
         _ => Err(EINVAL),
     }
+}
+
+/// `uname`: six fields of 65 bytes. There is no host name a program can ask for; the
+/// node name field says "prismos".
+fn uname(at: i64) -> R {
+    // SAFETY: the C library's `struct utsname`.
+    let out = unsafe { bytes_mut(at, 6 * 65)? };
+    out.fill(0);
+    for (i, text) in ["PrismOS", "prismos", env!("CARGO_PKG_VERSION"), "PrismOS", "x86_64", ""].iter().enumerate() {
+        out[i * 65..i * 65 + text.len()].copy_from_slice(text.as_bytes());
+    }
+    Ok(0)
+}
+
+/// `sysinfo`: uptime and the node's physical memory, total and free, as the kernel counts
+/// its frames. Load averages, swap and the process count stay 0: nothing keeps them.
+fn sysinfo(at: i64) -> R {
+    // SAFETY: the C library's `struct sysinfo` (its named fields end at byte 108).
+    let out = unsafe { bytes_mut(at, 112)? };
+    out.fill(0);
+    let (free, total, _) = sys::mem_stats();
+    out[..8].copy_from_slice(&(sys::uptime_us() / 1_000_000).to_le_bytes());
+    out[32..40].copy_from_slice(&total.to_le_bytes());
+    out[40..48].copy_from_slice(&free.to_le_bytes());
+    out[104..108].copy_from_slice(&4096u32.to_le_bytes());
+    Ok(0)
+}
+
+/// `getrusage` for the process itself: its CPU time (all of it as user time; the kernel
+/// does not split it). The other fields are 0: nothing counts them. A thread's or the
+/// children's usage is not something the kernel tells: EINVAL.
+fn getrusage(who: i64, at: i64) -> R {
+    if who != 0 {
+        return Err(EINVAL);
+    }
+    let (sec, nsec) = clock(CLOCK_PROCESS_CPUTIME_ID)?;
+    // SAFETY: the C library's `struct rusage` (two timevals and fourteen words).
+    let out = unsafe { bytes_mut(at, 144)? };
+    out.fill(0);
+    out[..8].copy_from_slice(&sec.to_le_bytes());
+    out[8..16].copy_from_slice(&(nsec / 1000).to_le_bytes());
+    Ok(0)
+}
+
+/// `sched_getaffinity` of the caller: one bit for each of the node's CPUs (a thread may
+/// run on any). Returns the bytes written, as the Linux call the C library expects does.
+fn cpu_set(pid: i64, size: i64, at: i64) -> R {
+    if pid != 0 && pid as u64 != proc::pid() && pid != thread::tid() as i64 {
+        return Err(EINVAL);
+    }
+    let len = (size.max(0) as usize).min(32) & !7;
+    if len == 0 {
+        return Err(EINVAL);
+    }
+    // SAFETY: the C library's CPU set of `size` bytes.
+    let out = unsafe { bytes_mut(at, len as i64)? };
+    out.fill(0);
+    for cpu in 0..(sys::cpu_count() as usize).min(len * 8) {
+        out[cpu / 8] |= 1 << (cpu % 8);
+    }
+    Ok(len as i64)
 }
 
 fn put_timespec(at: i64, (sec, nsec): (i64, i64)) -> R {
@@ -394,6 +478,10 @@ const RESTARTS: [i64; 13] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::REC
 
 /// One call, without the signal handling at its edge.
 unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
+    stats::call(n);
+    if cfg!(feature = "stats") && n == 141 {
+        stats::dump();
+    }
     // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
     // under the lock the file layer takes.
     if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {
@@ -406,7 +494,8 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
         nr::READ | nr::WRITE | nr::OPEN | nr::CLOSE | nr::STAT | nr::FSTAT | nr::LSTAT | nr::LSEEK | nr::IOCTL | nr::PREAD64
         | nr::PWRITE64 | nr::READV | nr::WRITEV | nr::ACCESS | nr::FCNTL | nr::FSYNC | nr::FDATASYNC | nr::FTRUNCATE | nr::GETCWD
         | nr::CHDIR | nr::RENAME | nr::MKDIR | nr::RMDIR | nr::UNLINK | nr::GETDENTS64 | nr::OPENAT | nr::MKDIRAT | nr::NEWFSTATAT
-        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK => {
+        | nr::UNLINKAT | nr::RENAMEAT | nr::RENAMEAT2 | nr::DUP | nr::DUP2 | nr::DUP3 | nr::UTIMENSAT | nr::STATFS | nr::FSTATFS | nr::LINK
+        | nr::READLINK | nr::READLINKAT | nr::CHMOD | nr::FCHMOD | nr::FCHMODAT | nr::CHOWN | nr::FCHOWN | nr::LCHOWN | nr::FCHOWNAT | nr::FACCESSAT => {
             with(|st| fs::call(&mut st.files, n, [a, b, c, d, e, f]))
         }
         // MAP_ANONYMOUS (0x20), or a file's contents.
@@ -456,6 +545,10 @@ unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
             }
             Ok(s)
         }),
+        nr::UNAME => uname(a),
+        nr::SYSINFO => sysinfo(a),
+        nr::GETRUSAGE => getrusage(a, b),
+        nr::SCHED_GETAFFINITY => cpu_set(a, b, c),
         nr::GETPID => Ok(proc::pid() as i64),
         nr::GETPPID => Ok(proc::ppid() as i64),
         // SAFETY: the C library's own arguments (libc/musl/src/process/posix_spawn.c).
@@ -547,13 +640,22 @@ pub fn argv(name: &str) -> (i32, *const *const u8) {
 }
 
 /// The environment as C wants it: `NAME=value` strings that live for the program's life.
-/// A spawned program's is what its parent passed; any other program's is empty.
+/// A spawned program's is what its parent passed. A service's first process has `HOME`,
+/// its home in the store, and `TMPDIR`, the `tmp` folder in it; any other program's is
+/// empty.
 pub fn environ() -> alloc::vec::Vec<*const u8> {
-    let strings = proc::args().map(|(_, envp)| envp).unwrap_or_default();
+    use alloc::vec::Vec;
+    let strings: Vec<Vec<u8>> = match proc::args() {
+        Some((_, envp)) => envp.into_iter().map(Vec::from).collect(),
+        None => match fs::service_home() {
+            Some(home) => alloc::vec![alloc::format!("HOME={home}").into_bytes(), alloc::format!("TMPDIR={home}/tmp").into_bytes()],
+            None => Vec::new(),
+        },
+    };
     strings
         .into_iter()
         .map(|s| {
-            let mut owned = alloc::vec::Vec::from(s);
+            let mut owned = s;
             owned.push(0);
             alloc::boxed::Box::leak(owned.into_boxed_slice()).as_ptr()
         })

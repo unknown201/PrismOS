@@ -198,9 +198,17 @@ impl Manifest {
                     "machine" => m.machine = value == "true",
                     // It may make memory executable in itself (a language runtime that
                     // compiles as it runs): ProcFlags::JIT for its native components.
+                    // `jit = "write-execute"` also lets that memory be writable at the
+                    // same time (ProcFlags::JIT_WX: V8 patches its code pages in place).
                     "jit" => {
-                        if value == "true" && !program_services.iter().any(|s| s == "jit") {
-                            program_services.push(String::from("jit"));
+                        let wx = parse_string(value).as_deref() == Some("write-execute");
+                        if value != "true" && value != "false" && !wx {
+                            return Err(alloc::format!("line {}: jit is true or \"write-execute\"", lineno + 1));
+                        }
+                        for s in ["jit", "jit-wx"] {
+                            if (value == "true" || wx) && (s == "jit" || wx) && !program_services.iter().any(|p| p == s) {
+                                program_services.push(String::from(s));
+                            }
                         }
                     }
                     "reads" => m.reads = parse_array(value),
@@ -256,6 +264,21 @@ impl Manifest {
                             if let Some(f) = parse_string(value) {
                                 c.services.push(alloc::format!("rootfs={f}"));
                             }
+                        }
+                        // A native component's own files (a tar archive installed beside
+                        // it), shown to it read-only at /app; `app_digest` pins it as
+                        // `rootfs_digest` pins a root file system.
+                        "app" => {
+                            if let Some(f) = parse_string(value) {
+                                c.services.push(alloc::format!("app={f}"));
+                            }
+                        }
+                        "app_digest" => {
+                            let d = parse_string(value).unwrap_or_default();
+                            if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(alloc::format!("line {}: app_digest is a 64-hex-digit BLAKE3 digest", lineno + 1));
+                            }
+                            c.services.push(alloc::format!("app-digest={}", d.to_ascii_lowercase()));
                         }
                         "rootfs_digest" => {
                             // The root file system's BLAKE3 (hex): procd refuses another.

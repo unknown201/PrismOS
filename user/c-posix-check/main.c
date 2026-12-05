@@ -7,6 +7,7 @@
  * Under the manifest c-posix-solo (no `spawn`: procd does not link the program) the steps
  * that need a second process are left out and the rest runs on the library's own tables. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -143,6 +144,17 @@ static int socket_child(const char *what, const char *arg)
 		snprintf(reply, sizeof reply, "ac:%s", buf);
 		return write(c, reply, 5) == 5 ? 0 : 32;
 	}
+	if (!strcmp(what, "sockhome")) {
+		/* A child is where its parent is and has its parent's HOME and TMPDIR. */
+		const char *home = getenv("HOME"), *tmp = getenv("TMPDIR");
+		if (!home || !tmp) return 50;
+		if (!getcwd(buf, sizeof buf) || strcmp(buf, home)) return 51;
+		snprintf(reply, sizeof reply, "%s/tmp", home);
+		if (strcmp(tmp, reply)) return 52;
+		/* And its /tmp is its parent's: the file the parent left there. */
+		snprintf(reply, sizeof reply, "%s/left-by-a-run", tmp);
+		return access("/tmp/left-by-a-run", F_OK) == 0 && access(reply, F_OK) == 0 ? 0 : 53;
+	}
 	if (!strcmp(what, "sockhold")) {
 		/* Holds the connection it was handed and does nothing with it. */
 		sleep(60);
@@ -277,6 +289,16 @@ static void timeouts(void)
 	step("SO_RCVTIMEO ends a blocked read with EAGAIN", ok && n == -1 && errno == EAGAIN && took >= 140 && took < 1000, "after %ld ms (errno %d)", took, errno);
 	ok = write(sv[1], "x", 1) == 1 && read(sv[0], &c, 1) == 1 && c == 'x';
 	step("and not one that has data", ok, "");
+	/* What libuv asks of a descriptor it was handed, to tell a pipe from a TCP connection. */
+	struct sockaddr_storage name;
+	socklen_t name_len = sizeof name;
+	int type = 0;
+	len = sizeof type;
+	memset(&name, 0xff, sizeof name);
+	ok = getsockname(sv[0], (struct sockaddr *)&name, &name_len) == 0 && name.ss_family == AF_UNIX && name_len == sizeof(sa_family_t);
+	ok = ok && getsockopt(sv[0], SOL_SOCKET, SO_TYPE, &type, &len) == 0 && type == SOCK_STREAM;
+	step("a socket pair's end is an unnamed local stream socket", ok, "family %d, length %d, type %d", (int)name.ss_family, (int)name_len, type);
+	len = sizeof got;
 	/* A full pipe and a send timeout. */
 	tv.tv_usec = 100000;
 	ok = setsockopt(sv[1], SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv) == 0;
@@ -581,6 +603,57 @@ static void cancellation(void)
 
 /* --- TCP sockets across posix_spawn (as the workload c-sock-check) ------------------------ */
 
+/* A service's first process starts in its home, the only folder the store lets it write
+ * (/var/<name>), with HOME naming it and TMPDIR a tmp folder in it that is empty at start. */
+static void service_home(void)
+{
+	char cwd[128] = "", path[200];
+	const char *home = getenv("HOME"), *tmp = getenv("TMPDIR");
+	int ok = getcwd(cwd, sizeof cwd) && home && !strcmp(cwd, home) && !strcmp(home, "/var/c-sock-check");
+	step("a service starts in its home", ok, "cwd %s, HOME %s", cwd, home ? home : "(none)");
+	ok = tmp && !strncmp(tmp, cwd, strlen(cwd)) && !strcmp(tmp + strlen(cwd), "/tmp");
+	step("TMPDIR is the tmp folder in it", ok, "%s", tmp ? tmp : "(none)");
+	if (!home || !tmp) return;
+	/* What an earlier run left is gone; a file is left for the next run to miss. */
+	snprintf(path, sizeof path, "%s/left-by-a-run", tmp);
+	int gone = access(path, F_OK) == -1 && errno == ENOENT;
+	int fd = open(path, O_WRONLY | O_CREAT, 0600);
+	ok = fd >= 0 && write(fd, "x", 1) == 1;
+	if (fd >= 0) close(fd);
+	step("the tmp folder is empty at start and can be written", gone && ok, "left over: %s, errno %d", gone ? "no" : "yes", errno);
+	/* A path without a folder is in the home. */
+	fd = open("home-check", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	snprintf(path, sizeof path, "%s/home-check", home);
+	ok = fd >= 0 && access(path, F_OK) == 0;
+	if (fd >= 0) close(fd);
+	unlink("home-check");
+	step("a file named without a folder is made in the home", ok, "errno %d", errno);
+	/* Outside the home the store refuses, as before. */
+	fd = open("/outside-the-home", O_WRONLY | O_CREAT, 0600);
+	step("outside its home a service may not write", fd == -1 && errno == EACCES, "fd %d errno %d", fd, errno);
+	if (fd >= 0) close(fd);
+	/* /tmp is that folder: what names /tmp itself works and stays the service's own. */
+	FILE *f = tmpfile();
+	ok = f && fputs("t", f) >= 0 && fflush(f) == 0;
+	if (f) fclose(f);
+	step("tmpfile() works", ok, "errno %d", errno);
+	char name[] = "/tmp/c-posix-XXXXXX";
+	fd = mkstemp(name);
+	snprintf(path, sizeof path, "%s/%s", tmp, name + 5);
+	ok = fd >= 0 && write(fd, "m", 1) == 1 && access(path, F_OK) == 0;
+	if (fd >= 0) close(fd);
+	step("mkstemp under /tmp makes the file in the service's tmp folder", ok, "%s is %s (errno %d)", name, path, errno);
+	ok = unlink(name) == 0 && access(path, F_OK) == -1;
+	step("and it is removed by its /tmp name", ok, "errno %d", errno);
+	/* Another service's folders are not this one's, by any name. */
+	int made = mkdir("/var/another-service", 0755), other = open("/var/another-service/tmp/x", O_WRONLY | O_CREAT, 0600);
+	step("another service's tmp folder cannot be made or written", made == -1 && other == -1, "mkdir %d, open %d, errno %d", made, other, errno);
+	if (other >= 0) close(other);
+	self = "c-sock-child";
+	int rc = finish(start("sockhome", "", -1, -1));
+	step("a child has its parent's folder, HOME and TMPDIR", rc == 0, "exit %d", rc);
+}
+
 static void sockets(void)
 {
 	self = "c-sock-child";
@@ -661,9 +734,48 @@ static void sockets(void)
 	close(l);
 }
 
+/* `run c-app-check`: the archive the manifest carries, read-only at /app
+ * (docs/proposals/2026-11-29-native-node.md, "An app folder beside a native program"). */
+static void app_folder(void)
+{
+	char buf[64] = {0};
+	struct stat st = {0};
+	int fd = open("/app/hello.txt", O_RDONLY);
+	ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+	int stated = fd >= 0 && fstat(fd, &st) == 0;
+	step("a file of the archive is opened and read at /app; fstat tells its size, read-only", n == 19 && !strcmp(buf, "hello from the app\n") && stated && st.st_size == 19 && S_ISREG(st.st_mode) && !(st.st_mode & 0222), "%zd %s", n, buf);
+	char two[3] = {0};
+	off_t end = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+	step("pread at a position; lseek to the end", fd >= 0 && pread(fd, two, 2, 6) == 2 && !strcmp(two, "fr") && end == 19 && read(fd, buf, 1) == 0, "%s %ld", two, (long)end);
+	if (fd >= 0) close(fd);
+	struct stat dir = {0}, deep = {0};
+	int a = stat("/app", &dir), b = stat("/app/dir/deeper/last.bin", &deep), c = stat("/app/dir/", &st);
+	step("stat: /app and its folders are folders, a file three levels down has its size", a == 0 && S_ISDIR(dir.st_mode) && b == 0 && deep.st_size == 5000 && c == 0 && S_ISDIR(st.st_mode), "%d %d %d", a, b, c);
+	int names = 0, wrong = 0;
+	__auto_type d = opendir("/app"); /* (DIR is this file's folder name) */
+	for (struct dirent *e; d && (e = readdir(d));) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		if (!strcmp(e->d_name, "hello.txt") && e->d_type == DT_REG) names |= 1;
+		else if (!strcmp(e->d_name, "dir") && e->d_type == DT_DIR) names |= 2;
+		else wrong++;
+	}
+	if (d) closedir(d);
+	step("its listing: hello.txt and dir, nothing else", names == 3 && wrong == 0, "%d %d", names, wrong);
+	int w = open("/app/hello.txt", O_WRONLY), we = errno;
+	int cr = open("/app/new.txt", O_WRONLY | O_CREAT, 0644), ce = errno;
+	int miss = open("/app/none.txt", O_RDONLY), me = errno;
+	step("nothing in it can be written or made (EROFS); a name it lacks is ENOENT; access says read, not write", w == -1 && we == EROFS && cr == -1 && ce == EROFS && miss == -1 && me == ENOENT && access("/app/hello.txt", R_OK) == 0 && access("/app/hello.txt", W_OK) == -1 && unlink("/app/hello.txt") == -1, "%d %d %d", we, ce, me);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "app")) {
+		app_folder();
+		puts(failed ? "c-posix-check: app FAILED" : "c-posix-check: app OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {
+		service_home();
 		sockets();
 		if (failed) {
 			printf("c-posix-check: %d step(s) FAILED\n", failed);
@@ -684,6 +796,7 @@ int main(int argc, char **argv)
 	semaphores(linked);
 	named_sockets(linked);
 	cancellation();
+	step("a program whose manifest carries no archive has no /app", open("/app/hello.txt", O_RDONLY) == -1 && errno == ENOENT, "%d", errno);
 	if (failed) {
 		printf("c-posix-check: %d step(s) FAILED\n", failed);
 		return 1;

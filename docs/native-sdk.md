@@ -141,6 +141,14 @@ cargo xtask sdk-add libpart.so && cargo xtask sdk-add mytool
 - `tools/build_dyn_check.py` builds the examples in `tools/sdk/dyn` and
   `tools/sdk/dyncmake`: `run dyn-check`, `run dyn-cxx-check`, `run sdk-dyn-cmake-check`.
 
+## Proof
+
+`python tools/build_sdk_proof.py` builds unchanged zlib 1.3.1 (its configure script and
+make, and its CMake project) and Lua 5.4.7 (its Makefile) with the lines above, and
+`python tools/build_sdk_proof.py --test` runs zlib's example program and a Lua check
+script in QEMU. It needs the two sources in `out/src`, GNU make (`out/tools/make.exe` or
+on the path) and a POSIX shell; the proposal lists where the sources came from.
+
 ## What a program can expect
 
 See the proposal's "State" table for what the C library does. In short: stdio, malloc,

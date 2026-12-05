@@ -4,7 +4,8 @@
 //! `epoll` and `poll`.
 //!
 //! A TCP call is one IPC to netd, with the bytes in the message: a receive is `TCP_RECV`,
-//! a send `TCP_SEND` (up to about 950 bytes each; more goes in more calls). A datagram
+//! a send `TCP_SEND` (up to about 950 bytes each); more than that crosses in a 64 KiB
+//! frame both share for the call (`TCP_RECV_FRAME`, `TCP_SEND_FRAME`), as linuxd's do. A datagram
 //! goes through a page this program shares with netd for the call. Under linuxd the same
 //! call is a trap to linuxd and linuxd's IPC to netd.
 //!
@@ -120,6 +121,9 @@ enum Source {
     Local(Obj),
     /// A file, a folder, the console: never waits.
     Always,
+    /// A stream socket that neither listens nor is connected yet: writable and hung up,
+    /// as Linux shows one, until `listen` or `connect` makes it what it will be (`rebind`).
+    Unbound,
 }
 
 struct Item {
@@ -169,6 +173,12 @@ pub struct Epoll {
 type Waited = (Arc<Mutex<Desc>>, Source, u32, u32);
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
+    if cfg!(feature = "stats") {
+        let (label, start) = (m.label(), crate::stats::now());
+        let r = m.call(NET).map_err(|_| EIO);
+        crate::stats::sent(label, crate::stats::now() - start);
+        return r;
+    }
     m.call(NET).map_err(|_| EIO)
 }
 
@@ -209,6 +219,7 @@ fn source_state(source: &Source) -> u32 {
         Source::Udp(h) => udp_state(*h),
         Source::Local(o) => o.state(),
         Source::Always => EPOLLIN | EPOLLOUT,
+        Source::Unbound => EPOLLOUT | EPOLLHUP,
     }
 }
 
@@ -219,8 +230,9 @@ fn source_of(desc: &Arc<Mutex<Desc>>) -> Result<Source, i64> {
         Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Source::Tcp(*handle),
         Kind::Net(Sock::Udp(u)) => Source::Udp(udp_open(u)?),
         Kind::Net(Sock::Local(o)) => Source::Local(o.clone()),
-        // A socket that is neither connected nor listening, an epoll instance in another.
-        Kind::Net(_) => return Err(EINVAL),
+        Kind::Net(Sock::Fresh { .. }) | Kind::Net(Sock::Unix(_)) => Source::Unbound,
+        // An epoll instance in another.
+        Kind::Net(Sock::Epoll(_)) => return Err(EINVAL),
         // The console: readable when something was typed (a line, in canonical mode).
         Kind::Console => Source::Local(Obj::Console(crate::tty::tty())),
         _ => Source::Always,
@@ -254,7 +266,7 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
             Source::Tcp(h) => drop(call(ipc::Message::new(n::TCP_SUBSCRIBE).word(*h).word(BIT_SOCKET).cap(ntf))),
             Source::Udp(h) => drop(call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ntf))),
             Source::Local(o) => o.watch(ntf),
-            Source::Always => {}
+            Source::Always | Source::Unbound => {}
         }
     }
     let deadline = timeout_us.map(|t| sys::uptime_us().saturating_add(t));
@@ -300,7 +312,7 @@ fn wait_ready(items: &mut [Waited], timeout_us: Option<u64>) -> Result<usize, i6
                 }
             }
             Source::Local(o) => o.unwatch(ntf),
-            Source::Always => {}
+            Source::Always | Source::Unbound => {}
         }
     }
     let _ = prism_rt::cap::delete(ntf);
@@ -471,12 +483,35 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
         return Ok(0);
     }
     loop {
-        let r = call(ipc::Message::new(n::TCP_RECV).word(handle).word(out.len().min(n::MAX_BYTES) as u64))?;
-        if r.label() != 0 {
-            return Err(ECONNRESET);
-        }
-        let got = r.bytes_at(1, out);
-        if got > 0 || r.word(0) == n::TCP_FINISHED {
+        // Room for more than one message carries: everything netd holds, up to 64 KiB, in
+        // one call through the bulk frame (a small amount still comes in the reply).
+        let bulk = if out.len() > n::MAX_BYTES { tcp_bulk(|frame, bytes| {
+            let want = out.len().min(TCP_BULK_BYTES);
+            let r = call(ipc::Message::new(n::TCP_RECV_FRAME).word(handle).word(want as u64).word(0).word(0).word(1).cap(frame))?;
+            if r.label() != 0 {
+                return Err(ECONNRESET);
+            }
+            let got = (r.word(1) as usize).min(want);
+            if r.len() > 2 {
+                if r.bytes_at(2, &mut out[..got]) != got {
+                    return Err(EIO);
+                }
+            } else {
+                out[..got].copy_from_slice(&bytes[..got]);
+            }
+            Ok((got, r.word(0) & 0xff))
+        }) } else { None };
+        let (got, state) = match bulk {
+            Some(r) => r?,
+            None => {
+                let r = call(ipc::Message::new(n::TCP_RECV).word(handle).word(out.len().min(n::MAX_BYTES) as u64))?;
+                if r.label() != 0 {
+                    return Err(ECONNRESET);
+                }
+                (r.bytes_at(1, out), r.word(0))
+            }
+        };
+        if got > 0 || state == n::TCP_FINISHED {
             return Ok(got as i64);
         }
         if nonblocking(desc) {
@@ -489,14 +524,30 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
 fn tcp_send(desc: &Arc<Mutex<Desc>>, handle: u64, data: &[u8]) -> R {
     let mut sent = 0;
     while sent < data.len() {
-        let piece = &data[sent..(sent + n::MAX_BYTES).min(data.len())];
-        let r = call(ipc::Message::new(n::TCP_SEND).word(handle).bytes(piece))?;
-        if r.label() != 0 {
+        // More than a few messages' worth goes through the bulk frame, 64 KiB a call (one
+        // message carries about 950 bytes: an 8 KiB answer took nine calls to netd, each
+        // with a pass of its stack).
+        let left = data.len() - sent;
+        let bulk = if left > 4 * n::MAX_BYTES { tcp_bulk(|frame, bytes| {
+            let piece = left.min(TCP_BULK_BYTES);
+            bytes[..piece].copy_from_slice(&data[sent..sent + piece]);
+            let r = call(ipc::Message::new(n::TCP_SEND_FRAME).word(handle).word(piece as u64).word(0).cap(frame))?;
+            Ok((r.label(), r.word(0) as usize, piece))
+        }) } else { None };
+        let (label, queued, piece) = match bulk {
+            Some(r) => r?,
+            None => {
+                let piece = &data[sent..(sent + n::MAX_BYTES).min(data.len())];
+                let r = call(ipc::Message::new(n::TCP_SEND).word(handle).bytes(piece))?;
+                (r.label(), r.word(0) as usize, piece.len())
+            }
+        };
+        if label != 0 {
             return if sent > 0 { Ok(sent as i64) } else { Err(EPIPE) };
         }
-        let queued = r.word(0) as usize;
+        let queued = queued.min(piece);
         sent += queued;
-        if queued == piece.len() {
+        if queued == piece {
             continue;
         }
         // The send buffer is full.
@@ -509,6 +560,23 @@ fn tcp_send(desc: &Arc<Mutex<Desc>>, handle: u64, data: &[u8]) -> R {
 }
 
 // --- UDP --------------------------------------------------------------------------------------
+
+/// The frame large TCP reads and writes cross to netd in (`TCP_RECV_FRAME`,
+/// `TCP_SEND_FRAME`): one for the program. A thread that finds it taken by another sends
+/// or receives in messages instead (None), so no call waits for it.
+const TCP_BULK_BYTES: usize = 64 << 10;
+static TCP_BULK: Mutex<Option<(CapSlot, u64)>> = Mutex::new(None);
+
+fn tcp_bulk<T>(f: impl FnOnce(CapSlot, &mut [u8]) -> Result<T, i64>) -> Option<Result<T, i64>> {
+    let mut bulk = TCP_BULK.try_lock()?;
+    let (frame, at) = match *bulk {
+        Some(b) => b,
+        None => *bulk.insert(mem::alloc_mapped((TCP_BULK_BYTES / 4096) as u64).ok()?),
+    };
+    // SAFETY: 64 KiB of ours, mapped readable and writable for the program's life; the
+    // lock makes this the only reference.
+    Some(f(frame, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, TCP_BULK_BYTES) }))
+}
 
 /// The page datagrams cross to netd in: one for the program, taken for each call.
 static BULK: Mutex<Option<(CapSlot, u64)>> = Mutex::new(None);
@@ -708,7 +776,7 @@ impl Inner {
             Source::Tcp(h) => drop(self.by_handle.remove(h)),
             Source::Udp(_) => self.udp.retain(|&e| e != fd),
             Source::Local(_) => self.locals.retain(|&e| e != fd),
-            Source::Always => {}
+            Source::Always | Source::Unbound => {}
         }
         Some(item)
     }
@@ -770,6 +838,64 @@ impl Epoll {
     }
 }
 
+/// Make `fd` (open on `desc`) an item of the instance: what `EPOLL_CTL_ADD` does, and
+/// `rebind` again when a socket has become a listener or a connection.
+fn attach(ep: &Arc<Epoll>, fd: i64, desc: &Arc<Mutex<Desc>>, events: u32, data: u64) -> Result<(), i64> {
+    let source = match source_of(desc)? {
+        // Files are always ready on Linux too and may not be added (EPERM).
+        Source::Always => return Err(crate::EPERM),
+        s => s,
+    };
+    let set = if matches!(source, Source::Tcp(_)) { Some(ep.set()?) } else { None };
+    {
+        let mut g = ep.inner.lock();
+        g.items.insert(fd, Item { desc: desc.clone(), source: source.clone(), events, data, state: 0, last: 0, seen: 0, disabled: false });
+        match &source {
+            Source::Tcp(h) => drop(g.by_handle.insert(*h, fd)),
+            Source::Udp(_) => {
+                g.udp.push(fd);
+                g.udp_dirty = true;
+            }
+            Source::Local(_) => g.locals.push(fd),
+            Source::Always => {}
+            Source::Unbound => g.update(fd, source_state(&source)),
+        }
+    }
+    // The item is known before anything can be said about it: what it is now
+    // comes with the next wait, and a wait that is asleep is woken for it.
+    let added = match &source {
+        Source::Tcp(h) => call(ipc::Message::new(n::TCP_WATCH_ADD).word(set.unwrap_or(0)).word(*h)).is_ok_and(|r| r.label() == 0),
+        Source::Udp(h) => call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ep.ntf)).is_ok_and(|r| r.label() == 0),
+        Source::Local(o) => {
+            o.watch(ep.ntf);
+            true
+        }
+        Source::Always | Source::Unbound => true,
+    };
+    if !added {
+        ep.inner.lock().forget(fd);
+        return Err(EBADF);
+    }
+    Ok(())
+}
+
+/// `listen` or `connect` was called on a socket: an epoll instance that watches it waits
+/// from now on for what it has become.
+fn rebind(desc: &Arc<Mutex<Desc>>) {
+    let Some(ep) = desc.lock().epoll.as_ref().and_then(|w| w.upgrade()) else { return };
+    let fds: Vec<i64> = ep.inner.lock().items.iter().filter(|(_, i)| Arc::ptr_eq(&i.desc, desc) && matches!(i.source, Source::Unbound)).map(|(fd, _)| *fd).collect();
+    for fd in fds {
+        let Some(item) = ep.inner.lock().forget(fd) else { continue };
+        if matches!(source_of(desc), Ok(Source::Unbound)) || attach(&ep, fd, desc, item.events, item.data).is_err() {
+            // Still neither (the call failed), or it cannot be watched: as it was.
+            let mut g = ep.inner.lock();
+            g.items.insert(fd, item);
+            g.update(fd, source_state(&Source::Unbound));
+        }
+    }
+    let _ = ipc::signal(ep.ntf, BIT_WAKE);
+}
+
 fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
     let desc = with(|st| st.files.get(fd))?;
     let (events, data) = if op == 2 {
@@ -783,40 +909,7 @@ fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
     match (op, known) {
         // EPOLL_CTL_ADD
         (1, false) => {
-            let source = match source_of(&desc)? {
-                // Files are always ready on Linux too and may not be added (EPERM).
-                Source::Always => return Err(crate::EPERM),
-                s => s,
-            };
-            let set = if matches!(source, Source::Tcp(_)) { Some(ep.set()?) } else { None };
-            {
-                let mut g = ep.inner.lock();
-                g.items.insert(fd, Item { desc: desc.clone(), source: source.clone(), events, data, state: 0, last: 0, seen: 0, disabled: false });
-                match &source {
-                    Source::Tcp(h) => drop(g.by_handle.insert(*h, fd)),
-                    Source::Udp(_) => {
-                        g.udp.push(fd);
-                        g.udp_dirty = true;
-                    }
-                    Source::Local(_) => g.locals.push(fd),
-                    Source::Always => {}
-                }
-            }
-            // The item is known before anything can be said about it: what it is now
-            // comes with the next wait, and a wait that is asleep is woken for it.
-            let added = match &source {
-                Source::Tcp(h) => call(ipc::Message::new(n::TCP_WATCH_ADD).word(set.unwrap_or(0)).word(*h)).is_ok_and(|r| r.label() == 0),
-                Source::Udp(h) => call(ipc::Message::new(n::UDP_SUBSCRIBE).word(*h).word(BIT_UDP).cap(ep.ntf)).is_ok_and(|r| r.label() == 0),
-                Source::Local(o) => {
-                    o.watch(ep.ntf);
-                    true
-                }
-                Source::Always => true,
-            };
-            if !added {
-                ep.inner.lock().forget(fd);
-                return Err(EBADF);
-            }
+            attach(ep, fd, &desc, events, data)?;
             desc.lock().epoll = Some(Arc::downgrade(ep));
             let _ = ipc::signal(ep.ntf, BIT_WAKE);
             Ok(0)
@@ -853,7 +946,7 @@ fn epoll_ctl(ep: &Arc<Epoll>, op: i64, fd: i64, event: i64) -> R {
                 Some(Source::Local(o)) => o.unwatch(ep.ntf),
                 // A datagram socket's subscription stays at netd until the next one
                 // replaces it; a signal for it finds nothing to report.
-                Some(Source::Udp(_)) | Some(Source::Always) | None => {}
+                Some(Source::Udp(_)) | Some(Source::Always) | Some(Source::Unbound) | None => {}
             }
             Ok(0)
         }
@@ -1028,8 +1121,12 @@ fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
                 if crate::signal::waiting() {
                     return Err(crate::signal::EINTR);
                 }
+                let asleep = crate::stats::now();
                 if ipc::wait(ep.ntf).is_ok_and(|bits| bits & BIT_UDP != 0) {
                     ep.inner.lock().udp_dirty = true;
+                }
+                if cfg!(feature = "stats") {
+                    crate::stats::slept(crate::stats::now() - asleep);
                 }
             }
         })();
@@ -1314,6 +1411,17 @@ fn target(desc: &Arc<Mutex<Desc>>) -> Result<Target, i64> {
 }
 
 fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
+    if matches!(num, nr::LISTEN | nr::CONNECT) {
+        let r = on_socket(num, a, desc);
+        if desc.lock().epoll.is_some() {
+            rebind(desc);
+        }
+        return r;
+    }
+    on_socket(num, a, desc)
+}
+
+fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
     match num {
         // SAFETY (here and below): the C library's buffers for the call.
         nr::READ | nr::RECVFROM => {
@@ -1387,7 +1495,15 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog))?;
             match r.label() {
                 0 => {
-                    d.kind = Kind::Net(Sock::Listener { handle: r.word(0), port, addr });
+                    let handle = r.word(0);
+                    // Port 0 asked for any free port: netd chose one, and `getsockname`
+                    // must name it (a server on `listen(0)` tells its clients that way).
+                    let port = if port != 0 {
+                        port
+                    } else {
+                        call(ipc::Message::new(n::TCP_INFO).word(handle)).ok().filter(|r| r.label() == 0).map_or(0, |r| r.word(2) as u16)
+                    };
+                    d.kind = Kind::Net(Sock::Listener { handle, port, addr });
                     Ok(0)
                 }
                 // A program without a network of its own may connect out but not listen.
@@ -1486,6 +1602,17 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     put_sockaddr(a[1], a[2], addr, port)?;
                     return Ok(0);
                 }
+                // A socket pair's end, or a local socket: of the local family and without
+                // a name, as Linux answers for an unnamed one (libuv asks to tell a pipe
+                // to a child from a TCP connection; a bound local socket's path is not
+                // given back yet).
+                Kind::Net(Sock::Local(Obj::Pair { .. } | Obj::Listener(_)) | Sock::Unix(_)) => {
+                    // SAFETY: the C library's socklen_t, then that much of its sockaddr.
+                    let room = u32::from_le_bytes(unsafe { bytes(a[2], 4)? }.try_into().unwrap()).min(2);
+                    unsafe { bytes_mut(a[1], room as i64)? }.copy_from_slice(&1u16.to_le_bytes()[..room as usize]);
+                    unsafe { bytes_mut(a[2], 4)? }.copy_from_slice(&2u32.to_le_bytes());
+                    return Ok(0);
+                }
                 Kind::Net(Sock::Local(_)) => return Err(EOPNOTSUPP),
                 _ => return Err(ENOTCONN),
             };
@@ -1549,6 +1676,18 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&16u32.to_le_bytes());
                 return Ok(0);
             }
+            const SO_TYPE: i64 = 3;
+            if a[1] == SOL_SOCKET && a[2] == SO_TYPE {
+                let kind: i32 = match &desc.lock().kind {
+                    Kind::Net(Sock::Udp(_)) => 2,
+                    Kind::Net(Sock::Fresh { .. } | Sock::Listener { .. } | Sock::Stream { .. } | Sock::Unix(_)) | Kind::Net(Sock::Local(Obj::Pair { .. } | Obj::Listener(_))) => 1,
+                    _ => return Err(ENOTSOCK),
+                };
+                // SAFETY: the C library's int and socklen_t.
+                unsafe { bytes_mut(a[3], 4)? }.copy_from_slice(&kind.to_le_bytes());
+                unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
+                return Ok(0);
+            }
             let tcp = match &desc.lock().kind {
                 Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Some(*handle),
                 _ => None,
@@ -1559,6 +1698,15 @@ fn on(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     let err = if ready_one(h) & n::READY_ERROR != 0 { ECONNREFUSED as i32 } else { 0 };
                     // SAFETY: the C library's int and socklen_t.
                     unsafe { bytes_mut(a[3], 4)? }.copy_from_slice(&err.to_le_bytes());
+                    unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
+                    Ok(0)
+                }
+                // Any other socket has no error kept for later: a local connect fails at
+                // the call or not at all (libuv asks after every connect, and reads the
+                // answer without looking at what the call returned).
+                (SOL_SOCKET, SO_ERROR, None) => {
+                    // SAFETY: the C library's int and socklen_t.
+                    unsafe { bytes_mut(a[3], 4)? }.copy_from_slice(&0i32.to_le_bytes());
                     unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
                     Ok(0)
                 }

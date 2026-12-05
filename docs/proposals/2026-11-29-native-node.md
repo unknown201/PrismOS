@@ -88,6 +88,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
 | K7 | signals | `ThreadInterrupt(index)`: interrupt a native thread of the caller's own process, named by its index (no other process's thread can be named). One interrupt is remembered a thread (`Thread::interrupt_pending`, the flag linuxd's threads already had). It is taken in one of three places: a `FutexWait` the thread sleeps in ends with `Interrupted` (`futex::interrupt`); a `FutexWait` it is about to make returns `Interrupted` instead of sleeping (checked under the bucket lock the sender takes, so one of the two sees it); or, when the thread next returns to its own code from an interrupt (the timer's at the latest), it enters the process's fault handler as for a fault, with the vector `fault::INTERRUPT` and its registers and flags in the frame (`fault::check_interrupt`, called where linuxd's threads are checked). `FaultReturn` continues it, exactly as after a fault. Not taken while the thread is inside its fault handler; dropped if the process has none | only the kernel can stop a thread that is running its own code, and only the kernel can end, or refuse, a futex wait without a lost wake-up |
 | K8 | named semaphores | `FutexWait` takes a fourth argument, `shared`: the wait is keyed by the word's physical address instead of (process, address), the key Linux threads' shared futexes already had (`futex::key_for`). `FutexWake` already woke a word's waiters under both keys. A process can name such a word only if it maps the page, and native processes come to map the same page only where procd handed both the frame (a shared file mapping of one principal's file) | a wake from another process has to find the sleeper; before this a waiter on a semaphore shared between processes looked again every 2 ms |
+| K9 | Node (V8) | `ProcFlags::JIT_WX`: the one exception to K4. `MemMap` allows a mapping that is writable and executable at once, and skips the across-mappings check, only in a process with this flag; procd gives it (with `JIT`) from `jit = "write-execute"` in the manifest. Every other native process, `jit = true` ones included, is refused as before. A child has it only if its own manifest asks and its parent holds it (`link::INHERIT`, service word `jit-wx`). Decided by Josh on 2026-12-05 | V8 14 maps its code space read-write-execute and has no mode that flips protection; only the kernel can make an exception to a rule the kernel enforces |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
@@ -107,6 +108,8 @@ that is writable and executable at once. Proposed here, to be confirmed before M
 - Only a program whose manifest says `jit = true` (a `ProcFlags::JIT` given by procd) may
   make anonymous memory executable at all, by changing it from read-write to read-execute.
 - V8 and JavaScriptCore both run this way (they flip protection around code writes).
+  (Not true of V8 14: see "V8 on PrismOS: first run". Since 2026-12-05 a manifest may say
+  `jit = "write-execute"` instead, the one exception to the first rule: K9.)
 
 linuxd's Linux programs are out of scope for this rule in this proposal; they keep what
 they have.
@@ -1140,6 +1143,690 @@ symbol below an address, so `trace_stage` and `poll_thread` stand for whatever i
 after them.) netd still takes nine tenths of the CPU with 1,000 sockets: the per-socket
 walk is not gone, and finding what is left of it is step 7 of the list below.
 
+## Third-party sources fetched on 2026-12-04
+
+Allowed by the owner on 2026-12-04 ("Allow all the downloads": the five asked for).
+Fetched with curl into `out/dl/<name>/`, unpacked into `out/src/`; nothing of it is in
+the repository. Signatures were checked with gpg in a keyring of its own
+(`out/dl/keys/gnupg`); the four signing keys were fetched for that (the first, second
+and fourth from keyserver.ubuntu.com by full fingerprint, the third from
+github.com/nodejs/release-keys) and are in `out/dl/keys`.
+
+| What | From | SHA-256 | Checked by |
+|---|---|---|---|
+| GNU make 4.4.1 (source) | https://ftp.gnu.org/gnu/make/make-4.4.1.tar.gz | dd16fb1d67bfab79a72f5e8390735c49e3e8e70b4945a15ab1f81ddb78658fb3 | detached signature `.sig`: good, Paul D. Smith, key 6D4E EB02 AD83 4703 510B 1176 80CB 727A 20C7 9BB2 (subkey B250 8A90 ... DB78 137A) |
+| zlib 1.3.1 | https://github.com/madler/zlib/releases/download/v1.3.1/zlib-1.3.1.tar.gz | 9a93b2b7dfdac77ceba5a558a580e74667dd6fede4585b91eefb60f03b72df23 | detached signature `.asc`: good, Mark Adler, key 5ED4 6A67 21D3 6558 7791 E2AA 783F CD8E 58BC AFBA |
+| Lua 5.4.7 | https://www.lua.org/ftp/lua-5.4.7.tar.gz | 9fbf5e28ef86c69858f6d3d34eccc32e911c1a28b4120ff3e84aaa70cfbf1e30 | the digest lua.org/ftp lists for the file (Lua publishes no signature) |
+| Node.js 26.13.1 (source) | https://nodejs.org/dist/v26.13.1/node-v26.13.1.tar.xz | a7f6204ff63b6a2cd274d48903285abb86ed53a99070e532d4c2fd787457d9e6 | the digest in `SHASUMS256.txt.asc`, whose signature is good: Antoine du Hamel, key 5BE8 A3F6 C8A5 C01D 106C 0AD8 20B1 A390 B168 D356 (a Node release key) |
+| libuv 1.52.1 | https://dist.libuv.org/dist/v1.52.1/libuv-v1.52.1.tar.gz | 66d511b9e6e334c0e62279eb234fbfb2b3110b1479c09b95b44c7afca8cff9e7 | detached signature `.sign`: good, Santiago Gimeno, key 612F 0EAD 9401 6223 79DF 4402 F28C 3C8D A33C 03BE |
+
+Choices made: Node 26.13.1 because it is the version of the linuxd probe (same
+JavaScript, so the two can be compared); libuv 1.52.1 because that is the version Node
+26.13.1 carries in `deps/uv`. GNU make "for Windows" is the GNU source built on this PC
+with its own `build_w32.bat` and Visual Studio's compiler (`out/src/make-4.4.1/WinRel/gnumake.exe`,
+copied to `out/tools/make.exe`), not somebody's binary. The Node archive is not unpacked yet.
+
+## The SDK's proof with other people's build systems (done 2026-12-04)
+
+`python tools/build_sdk_proof.py` builds, each from a fresh copy of the unchanged source
+and through the SDK's wrappers only:
+
+| Program | Its build system, as run | Result |
+|---|---|---|
+| zlib 1.3.1 | `CC=x86_64-prismos-cc AR=... RANLIB=... CHOST=x86_64-elf ./configure --static --prefix=/usr`, `make static`, `make install DESTDIR=...` (Git's sh, GNU make 4.4.1) | `libz.a`, headers and `zlib.pc` installed; `example` and `minigzip` linked |
+| zlib 1.3.1 | CMake and Ninja with `share/cmake/prismos.cmake`, build, install | `libz.a`, `libz.so.1.3.1` with its two links, headers, `zlib.pc`; its example programs linked (against the shared library) |
+| Lua 5.4.7 | `make posix CC="x86_64-prismos-cc -std=gnu99" AR="x86_64-prismos-ar rcu" RANLIB=x86_64-prismos-ranlib` | `lua`, `luac`, `liblua.a` |
+
+No source file, Makefile or CMake file was changed, and the SDK needed no change to build
+them. Run in QEMU (`python tools/build_sdk_proof.py --test`, ports 5500, WHPX, 2 CPUs):
+
+- `run zlib-example` (from the configure build) and `run zlib-cm-example` (zlib's
+  `test/example.c` against the static library the CMake build installed): zlib's own
+  test program, which compresses and expands in memory and through a `.gz` file in the
+  store, with and without a dictionary. Both print every line through `inflate with
+  dictionary: hello, hello!`.
+- `run lua check.lua one two`: `tools/sdk/proof/check.lua`, written into the store by
+  Lua itself in 25 console commands (a console word has no spaces and a long command
+  line is cut, which is the console's limit, not Lua's). It checks sorting, number and
+  string formatting, integer and float arithmetic, `string.pack`, UTF-8, coroutines,
+  errors through `pcall` (longjmp), files (write, read by line, append, seek, rename,
+  remove), `os.time`, `os.date`, `os.clock`, metatables, `load` and the collector. Passes.
+
+Not run: zlib's `minigzip` (it wants a pipe on its input), `luac`, the example programs
+the CMake build linked against `libz.so` (a library named `libz.so.1` cannot be staged
+with `sdk-add`, which takes `<name>.so` only), and Lua's own test suite (a separate
+download, not asked for).
+
+**Found by it:** `clock()` returned -1 (Lua's `os.clock`): `CLOCK_PROCESS_CPUTIME_ID`
+was EINVAL. It is now the kernel's own accounting for the calling process
+(`ProcGetStats` with slot 0, the figure `ps` shows; an existing call, no kernel change).
+A running thread's share is added when it leaves its CPU, so a reading can lag by a
+time slice. A single thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) is still EINVAL:
+the kernel has no call for it, and V8's profiler and `uv_thread_getcpuusage` will ask.
+
+## The Node build plan (written 2026-12-04, from reading the source; nothing of it built yet)
+
+Node 26.13.1 (V8 14.6.202, libuv 1.52.1) unpacked in `out/src/node-v26.13.1` (727 MiB).
+What was read: `configure.py`, the list of `deps`, `tools/gyp`, `tools/v8_gypfiles`,
+`deps/v8/src/base/platform`, `deps/v8/src/snapshot/embedded`. What follows is a plan
+with its unknowns named, not a result.
+
+### What the build is
+
+Node's own build is `configure.py` writing `config.gypi`, GYP turning `node.gyp` and
+the `deps/*.gyp` files into ninja or make files, and those building about 25 bundled
+libraries, V8, and Node's C++ with its JavaScript compiled in. The build runs programs it
+has just built, on the build PC:
+
+| Tool built and run during the build | What it makes | Depends on the target? |
+|---|---|---|
+| `torque` | V8's builtins as C++ (`torque-generated/`) | by flags only (64-bit, no pointer compression): any 64-bit host gives the same text |
+| `bytecode_builtins_list_generator`, `gen-regexp-special-case` (needs ICU) | two generated headers | no |
+| `mksnapshot` | V8's start-up heap and the embedded builtins as assembly (`embedded.S`, `snapshot.cc`) | yes: it is the target's V8 that runs, generating code for the target |
+| `node_js2c` | `lib/*.js` as a C++ array | no |
+| `node_mksnapshot` | Node's own start-up snapshot (Node itself, run once) | yes; optional (`--without-node-snapshot`) |
+| ICU's `genccode`, `icupkg`, `genrb` | ICU data | optional (`--with-intl=none`, later small-icu) |
+
+### The two hard parts
+
+1. **GYP knows one flavour a generation** (`tools/gyp/pylib/gyp/common.py`, `GetFlavor`):
+   on Windows it writes MSVC-style rules for host and target alike, and it has no notion
+   of a target that is neither Windows, Linux, macOS nor a BSD. Forcing `flavor=linux`
+   gives GCC-style rules for both, and then the host tools would have to be built by a
+   GCC-style compiler into Windows programs.
+2. **`mksnapshot` is the target's V8.** Run on the build PC it would be a V8 with a
+   Windows host and a foreign target OS, a combination V8's own builds do not exercise
+   (Windows has 32-bit `long`; V8 builds cross only from Linux hosts).
+
+### The plan
+
+Keep GYP for what it is good at, the source lists and defines of the target, and take
+the host side out of it:
+
+1. **Target OS in GYP:** `--dest-os=linux`-like settings are wrong for us in places
+   (epoll, `/proc`, glibc). Add `prismos` to `configure.py`'s `valid_os` and give the
+   gyp files a `OS=="prismos"` branch where they have `OS=="linux"` ones: in
+   `deps/uv/uv.gyp` (our platform file), `tools/v8_gypfiles/v8.gyp` (the platform layer
+   below), `node.gyp`/`node.gypi` (no `-ldl -lrt`, static), `deps/cares`, `deps/openssl`
+   (its Linux x86_64 configuration without assembly first: `--openssl-no-asm`). All of it a patch
+   under `ports/node`, applied to a fresh copy as `ports/libuv` is.
+2. **Generate ninja with `flavor=linux`** and the SDK's compilers as `CC_target`,
+   `CXX_target`, `AR_target`, `LINK_target`. Only target-toolset objects are built from it.
+3. **Host tools built apart, as Windows programs**, by small CMake lists of our own
+   (source lists read out of the gyp files by a script): `torque`,
+   `bytecode_builtins_list_generator`, `node_js2c`, with Visual Studio's clang-cl or MSVC.
+   They are plain C++17/20 text tools. Their outputs are put where the ninja files expect them. `gen-regexp-special-case`
+   needs ICU and is not needed without it (`v8_enable_i18n_support=0`).
+4. **`mksnapshot` built for PrismOS and run in QEMU**, not on the build PC: it is linked
+   like any other target program, started in the test VM, and writes `embedded.S` and
+   `snapshot.cc` into the store, from where the build fetches them (webd serves a
+   person's store folder to the build PC; to be tried). This also makes the first V8 milestone
+   a real one: `mksnapshot` running to its end is V8 compiling and running its builtins
+   on PrismOS. Fallback if fetching is awkward: a build with
+   `v8_use_external_startup_data` and the files left in the store, where Node reads them.
+5. **First configuration, as small as it goes:** `--without-intl --without-node-snapshot
+   --without-node-code-cache --without-inspector --without-npm --without-amaro
+   --without-lief --without-ffi --without-sqlite --openssl-no-asm --v8-disable-temporal-support --fully-static`
+   (Temporal pulls in Rust crates; LIEF, FFI and SQLite are whole libraries nothing in
+   the first milestones needs). Each is switched back on as its own step, ICU first.
+
+### V8's platform layer
+
+`deps/v8/src/base/platform/platform-posix.cc` carries most of it (mmap, mprotect,
+madvise, threads, time); each system adds a short file (`platform-linux.cc`,
+`platform-freebsd.cc`, ...). A `platform-prismos.cc` beside them needs:
+
+| V8 asks for | PrismOS today |
+|---|---|
+| Reserve address space without committing (`PROT_NONE`, `MAP_NORESERVE`), commit and decommit ranges inside it (`mprotect`, `madvise(DONTNEED)`) | anonymous `mmap`, `mprotect`, `madvise` exist; reserving tens of GiB without backing has not been tried natively (V8's code range is 128 MiB to 2 GiB, the heap cage 4 GiB with pointer compression, which Node leaves off) |
+| Code pages: written, then executable (never both at once is fine: V8 flips with `mprotect`, or keeps two mappings) | K4 (W^X) and `posix-jit` cover both ways |
+| Hints for where to map (`OS::GetRandomMmapAddr`) | to be checked against our address layout |
+| Thread stacks, TLS, mutexes, condition variables, semaphores | there (`c-libc-check threads`, libc-test) |
+| A signal to a running thread for the CPU profiler and for stack scanning at safepoints (`SIGPROF`, `pthread_kill`) | K7; the profiler is not needed at first |
+| A fault handler for WebAssembly bounds checks (`SIGSEGV` trap handler) | K3 gives faults to a handler; first build with the trap handler off (`v8_enable_webassembly` kept, explicit bounds checks) |
+| `/proc/self/maps` for the profiler's library list | none; returns an empty list as other small ports do |
+| A thread's CPU time (`CLOCK_THREAD_CPUTIME_ID`) | EINVAL today; a small kernel addition when the profiler or `process.threadCpuUsage` needs it |
+| Time zone data (`localtime_r`, `tzname`) | UTC only, as the C library has it |
+
+### Stages, each ending in something run in QEMU
+
+1. libuv: done as far as its first stage (below); epoll backend and the gaps its suite shows.
+2. V8's `libbase` and `libplatform` with `platform-prismos.cc`, and V8's own `cctest`-free
+   smoke program for them (allocate, protect, threads): a few hundred lines of our own.
+3. Host tools on Windows; V8's generated sources; all of V8 compiled for PrismOS.
+4. `mksnapshot` in QEMU; then `d8 -e "print(1+1)"`, then a script with a loop hot
+   enough for the optimising compilers, and `--jitless` as the comparison.
+5. Node without the optional parts: `node -e "console.log(1+1)"`, then `fs`, timers, a
+   TCP echo, the HTTP hello server measured against the linuxd one.
+6. Feature steps in the order of `tools/fixtures/app-compat/node/features.js`, then
+   ICU, the snapshot, the inspector.
+
+### Unknowns that could change the plan
+
+- Whether torque's and js2c's outputs are really host-independent in this version (read,
+  not tried).
+- How long `mksnapshot` takes in QEMU and how its 2 files come back.
+- Memory: V8 reserves large ranges; whether our kernel charges a budget for reserved,
+  untouched pages decides if the cage sizes need turning down.
+- Size and time: `deps/v8/src` holds 1,252 `.cc` files, about 1,070 of them not for
+  another CPU, plus the torque-generated ones and abseil; how long a full build takes on
+  this PC is not measured.
+- No further download is foreseen for the first configuration. ICU's data and tools are
+  in the Node archive (`deps/icu-small`).
+
+## libuv's suite on the epoll backend (run 2026-12-04, at 417cb63)
+
+`ports/libuv/prismos.c` is libuv's Linux loop without io_uring: one epoll instance a
+loop, level-triggered. `python tools/build_libuv.py` builds libuv 1.52.1 and its test
+runner with the SDK and stages the runner twice: as the program `uv_run_tests_a` and as
+the service `uv-tests` (a service has a network of its own; a plain program may connect
+out but not listen, so every test that listens fails with EACCES there). The whole suite
+with a network, about 35 minutes under QEMU/WHPX:
+
+```
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --before "policy allow run program:uv_run_tests_a to svc:uv-tests" --run "run uv-tests" --expect " 450 - " --timeout 2400
+```
+
+| Run | Passed | Skipped by the test | Failed |
+| --- | --- | --- | --- |
+| poll backend, plain program (no network) | 252 | 29 | 169 |
+| epoll backend, service, first run | 272 | 30 | 148 |
+| epoll backend, service, at 417cb63 | 306 | 30 | 114 |
+| the same, at 68c3eb6 (2026-12-05, about 15 minutes) | 323 | 30 | 97 |
+
+What the first service run found, fixed in `user/prism-posix` (no kernel change):
+
+- **A port stayed taken after its program was ended.** A program ended by a signal while
+  it waited in `epoll_wait` closed its epoll descriptor first; the wait still held the
+  instance, so the instance kept its items and each item its socket: the listener was
+  never closed at netd, and the next 28 tests that listen on the same port got
+  EADDRINUSE. `Files::close_all` now closes epoll instances last (a descriptor leaves
+  the instances it is in as it closes).
+- **`EPOLL_CTL_ADD` of a socket that neither listens nor is connected** was EINVAL
+  (`uv_poll_init_socket` adds one to try it). It is now an item that reads writable and
+  hung up, as Linux shows it, and `listen`/`connect` make the instance wait on what the
+  socket has become (`rebind` in `net.rs`).
+- libuv's runner used `tmpfile()`'s result before checking it (a crash at address 0x8c
+  where the call fails): fixed in the port's patch.
+
+Found by the suite earlier and not specific to this line (1efc1c1, worth taking to
+master on its own): procd never gave an ended program's memory back; 1,021 MiB went
+where 2 MiB go now, and the suite ran the VM out of memory after 183 tests.
+
+**A native service started in `/`, which it may not write** (the store lets a service
+write only under its home, `/var/<name>`; there is no `/tmp` for it, and `tmpfile()` got
+EACCES). Closed by the rule of the section "A native service's home"; the runner's
+patch keeps only the check of `tmpfile()`'s result.
+
+The 114 that fail, by what they met (each group read from the run's log, not each test
+studied):
+
+| Count | What | Kind |
+| --- | --- | --- |
+| 30 | ENOSYS: file events (`inotify`), `utime` family, symlinks, thread names and priorities, interface addresses | not there; answered honestly |
+| 18 | ENOPROTOOPT from `setsockopt`/`getsockopt`: buffer sizes, `SO_LINGER` (reset on close), `SO_REUSEADDR`/`SO_REUSEPORT` on UDP, multicast | gaps to close in prism-posix and netd |
+| 7 | `fork` | no fork (by design) |
+| 8 | the seven `ipc_*` tests and `stdio_over_pipes` (abort or timeout) | descriptor passing between processes is not built; not confirmed as the cause of each |
+| 4 | `uv_guess_handle` of a pipe or socket pair is not `UV_NAMED_PIPE` (`fstat`'s file type) | gap, small |
+| 5 | no user database, no home (`getpwuid`, `uv_os_homedir`), `fs_copyfile` | to decide with the working-directory rule |
+| 42 | one to three each: error codes that differ (ENOENT for ENOTDIR, ECONNREFUSED for ENOENT on a pipe name), bind checks netd does not make, out-of-band data, process title, `setuid`, fixtures the test expects in `test/fixtures`, three timeouts | to go through one by one |
+
+After that run (the commit after 417cb63; the whole suite not run again): a pipe's end
+shows as a FIFO to `fstat`, `getsockopt(SO_TYPE)` answers, and libuv asks for
+`SO_REUSEADDR` on a UDP socket as it does on Linux (two live sockets on one port are
+still refused at `bind`). `pipe_ping_pong`, `udp_open` and `poll_duplex` pass run alone
+(`run uv-tests <test>`). `tools/regress_native.sh` at 417cb63: all six steps pass.
+
+## A native service's home (built 2026-12-04; no kernel change)
+
+A native service's first process starts **in its home**, `/var/<name>`, with `HOME` set
+to it and `TMPDIR` to `<home>/tmp`, a folder that is made if missing and **emptied at
+every start**. Children inherit all three as they inherit everything else (`posix_spawn`
+passes the working directory and the environment; a spawn that sets its own wins).
+A person's program still starts in `/` with an empty environment, and Linux workloads
+are untouched (linuxd has its own file tree and environment).
+
+How: the store, which owns the rule of where a home is (`casd/src/access.rs`, `home`),
+answers a new call, `store::HOME` (49): the caller's home and whether the caller is a
+service. prism-posix asks once, in a program no parent started that has the store
+(`fs.rs`, `service_home`), makes the folders, empties `tmp`, and starts there
+(`Files::new`, `environ`). A program without the `store` service has no files and gets
+none of this. The coordinator's brief had procd tell the program its home; the store
+does instead, because procd would have to repeat the store's rule, and the program
+info page (shared with the kernel's root process) stays as it is.
+
+Limits, as built:
+
+- **Emptying is by the first process of each start.** Two instances of one service
+  running at once (a service that is not `singleton`) would empty each other's `tmp`;
+  no native service does that today. If one comes, the folder wants to be per instance.
+- **`/tmp` is the service's `tmp` folder.** musl's `tmpfile()` and `tmpnam()` name
+  `/tmp` themselves (as glibc's do), and so do many ported programs. For a service's
+  processes prism-posix reads the path `/tmp`, and every path under it, as
+  `<home>/tmp` (`fs.rs`, `absolute` and `service_tmp`; a process a parent started asks
+  the store for its home when a path first names `/tmp`). So `getcwd` after
+  `chdir("/tmp")` says `/var/<name>/tmp`. A person's program is unchanged: its `/tmp` is
+  the store's folder of that name.
+- `/var/<name>` must be creatable by the service: the store allows it (its own home).
+
+Test: `run c-sock-check` (the service of `tools/regress_native.sh`) begins with ten
+steps: the working directory and `HOME` are `/var/c-sock-check`; `TMPDIR` is its `tmp`;
+a file left there by the last start is gone and a new one can be written; a file named
+without a folder lands in the home; a file outside the home is refused (EACCES);
+`tmpfile()` works; `mkstemp("/tmp/...")` makes its file in the service's `tmp` folder
+and `unlink` by the `/tmp` name removes it; another service's folder
+(`/var/another-service`, and a file in its `tmp`) can be neither made nor written; a
+child has the same folder, `HOME` and `TMPDIR`, and sees its parent's file under
+`/tmp`. Run 2026-12-04: all pass, on a first start and on a restart of the service.
+(That one service cannot read another's `tmp` rests on the store's rule for homes; the
+step tries a folder name no service has, not a second running service.) libuv's runner
+uses plain `tmpfile()` again; `fs_file_sync` and `pipe_ping_pong` pass as the service.
+libc-test, a plain program, is unchanged at 110 of 119.
+
+## V8 on PrismOS: first run (2026-12-04)
+
+All of V8 14.6.202 (Node 26.13.1's) compiles for PrismOS with the SDK: 1,539 ninja
+steps, about 25 minutes on 16 of this PC's 32 threads. `mksnapshot`, built **for
+PrismOS**, runs to its end in QEMU and writes its two files into the store:
+
+```
+python tools/build_node.py configure && python tools/build_node.py host
+python tools/build_node.py ninja mksnapshot
+python tools/build_node.py stage mksnapshot
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --run "run mksnapshot --jitless --turbo_instruction_scheduling --turbo-always-optimize-spills --target_os=prismos --target_arch=x64 --startup_src /var/snapshot.cc --embedded_variant Default --embedded_src /var/embedded.S --concurrent-builtin-generation --concurrent-turbofan-max-threads=0 --no-native-code-counters => mksnapshot exited" --run "store ls /var => webd/" --timeout 1500
+```
+
+Result: `embedded.S` 5.5 MiB and `snapshot.cc` 929 KiB in `/var`, 29 seconds for the
+boot and the run together. That is V8 making its heap, compiling its builtins with its
+optimising compiler and writing them out, on PrismOS.
+
+`python tools/node_snapshot.py` does the step for the build: it starts `mksnapshot` in
+the test VM (2 seconds after the boot), signs in to the admin interface behind the gate
+as tools/test_gate_upload.py does, and fetches `snapshot.cc` (952,312 bytes) and
+`embedded.S` (5,749,855 bytes) into `obj/tools/v8_gypfiles/v8_snapshot.gen`, where the
+ninja files expect them. With them `d8` links (`python tools/build_node.py ninja d8`,
+`stage d8`) and **runs JavaScript on PrismOS**:
+
+```
+run d8 --jitless -e print(1+1)                                   -> 2
+run d8 --jitless -e print([1,2,3].map(x=>x*x).join('-'),JSON.stringify({a:Math.sqrt(2)}))
+                                                                 -> 1-4-9 {"a":1.4142135623730951}
+```
+
+d8 asks for its stack limit (`getrlimit`, `prlimit64`: ENOSYS, said once each on the
+console) and goes on with its default.
+
+What it took, beyond `ports/node/node.patch` as it was:
+
+- **A C program's first thread has an 8 MiB stack** (`user/prism-crt`: `main_stack`),
+  anonymous memory that costs a page when touched, with a page below it that faults.
+  procd's 256 KiB stack is what a Rust program of the system needs; V8 takes 984 KiB as
+  given and ran off its end (a page fault just below the stack, the thread killed).
+- abseil's `config.h` says PrismOS has `mmap`, `sched_yield` and `<semaphore.h>` (its
+  lists name systems one by one); `v8_libsampler` depends on abseil in `v8.gyp`;
+  `mksnapshot` is built for the target as well as the host.
+- `tools/build_node.py`: torque's output folders are made before it runs (it writes
+  nothing and says nothing otherwise); the link step's response file is read with
+  Windows quoting (`--rsp-quoting=windows`); a `stage` command.
+
+**V8 14 wants pages that are writable and executable at once.** This proposal's W^X rule
+rests on "V8 and JavaScriptCore both run this way (they flip protection around code
+writes)". That was true of older V8 (`--write-protect-code-memory`); V8 14.6 no longer
+has the flip: its code space is mapped read-write-execute
+(`MutablePage::GetCodeModificationPermission`, `src/heap/mutable-page.h`), and what
+protects it on other systems is per-thread (Apple's `pthread_jit_write_protect_np`,
+Intel protection keys), never `mprotect`. Without `--jitless`, `mksnapshot` ended at its
+first code page: `mprotect(RWX)` is EACCES here, and V8 checks that such a failure is
+ENOMEM. With `--jitless` V8 maps code pages read-write only, runs the interpreter and
+the builtins compiled into the program, and needs nothing our rule refuses.
+
+So there were three ways on, put to Josh. He chose the second on 2026-12-05, as a grant
+of its own in the manifest ("The write-execute grant" below); `--jitless` stays a choice
+per workload:
+
+| Way | What it means |
+|---|---|
+| **`--jitless` Node** (in progress) | W^X as it is, no kernel change. JavaScript is interpreted: correct, slower on hot code (how much is to be measured here), and no WebAssembly. The snapshot is made with `--jitless` and Node must always run with it. |
+| Allow write+execute to `jit` programs | V8 as on Linux, full speed and WebAssembly; the W^X rule for native programs becomes "only `jit` programs, and they may have RWX pages" (linuxd's Linux programs are outside the rule already, by this proposal). A kernel-rule change (K4) and a security decision. |
+| Protection keys | V8's `V8_HAS_PKU_JIT_WRITE_PROTECT`: pages stay RWX in the page tables and a per-thread key takes write away. Needs `pkey_alloc`/`pkey_mprotect` in the kernel and a CPU (and hypervisor) with PKU; not looked at further. |
+
+### The write-execute grant (K9; built 2026-12-05)
+
+A manifest says `jit = "write-execute"` where it would say `jit = true`. procd turns it
+into two service words, `jit` and `jit-wx`, and a process started with both gets
+`ProcFlags::JIT` and `ProcFlags::JIT_WX`. In such a process the kernel allows a mapping
+that is writable and executable at once, and does not apply the across-mappings check.
+The libc no longer refuses `mmap` or `mprotect` with all three protections for anonymous
+memory itself: it asks, and the kernel's NoRights becomes EACCES. File mappings, a
+library's code and the program's own image are as before (never both).
+
+What it costs: W^X no longer holds inside such a process. A wrong write there (a bug in
+the runtime, or in a native add-on it loads) can become running code without any further
+step, which the strict rule made impossible. It is confined to that process: what the
+process may reach is still only what its capabilities and its principal give it, and no
+other native program is affected, `jit = true` ones included.
+
+Who has it: nobody by default. The grant is a line of the program's manifest, so it is
+part of what is installed and reviewed, not something a program can ask for at run time.
+A child gets it only if its own manifest asks for it and its parent holds it, the rule of
+every inherited service.
+
+Tests (all pass in QEMU, 2026-12-05): `run posix-jit-wx` (five steps: map
+read-write-execute, write and run and patch in place, read-write made
+read-write-execute, a write to read-execute memory still faults, the kernel asked
+directly); `run posix-jit` unchanged ("even with jit, writable and executable at once is
+refused", by the libc and by the kernel); `run c-spawn-wx` (the granted program, a child
+without the grant in its manifest refused with EACCES, a child whose manifest asks gets
+it); `run c-spawn-check` (a child whose manifest asks is refused under a parent without
+the grant). Both are in `tools/regress_native.sh`.
+
+`mremap` (call 25) is asked once by musl's `pthread_getattr_np` on the first thread, to
+measure its stack; ENOSYS ends the probe at once and V8 gets the stack's top, which is
+what it uses. Left as it is.
+
+## Node on PrismOS (2026-12-05; native, no linuxd)
+
+`node` 26.13.1 is built for PrismOS with the SDK, linked statically against the native C
+library, and runs in QEMU as a native program: V8 with its compilers on (the
+write-execute grant, K9) or with `--jitless`, libuv on the epoll backend, OpenSSL
+(no assembly), zlib, c-ares, llhttp, nghttp2.
+
+```
+python tools/build_node.py configure && python tools/build_node.py host
+python tools/build_node.py ninja mksnapshot && python tools/build_node.py stage mksnapshot
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/node_snapshot.py                      # V8's snapshot, made in QEMU
+python tools/build_node.py ninja node && python tools/build_node.py stage node
+cargo xtask probe-boot --service redis --service node-probe --service node-serve
+```
+
+The build: 1,580 ninja steps, none failing. Configured without ICU, the inspector, npm,
+Node's own start-up snapshot and code cache, SQLite, FFI, amaro and Temporal
+(`CONFIGURE` in tools/build_node.py); each is a later item, not a known obstacle. The
+program is 81 MiB with symbols. Two fixes beyond the V8 stage: `src/debug_utils.cc` (no
+`execinfo.h` here), and `configure.py` reading the OpenSSL version with the SDK compiler
+on a Windows build machine (it split the compiler's path as a Unix shell would, got
+version 0, and built the wrong half of `ncrypto`). `ports/node/node.patch` is now 12
+files. ninja does not know the SDK's libraries: after `cargo xtask sdk` delete
+`out/node-work/out/Release/{node,d8,mksnapshot}` so they are linked again (a
+`mksnapshot` linked before K9 kept the old libc and failed as before).
+
+What was run (QEMU, WHPX, 2 CPUs; every line's output read in the serial log):
+
+| Case | Command at the console | Result |
+|---|---|---|
+| first run | `run node -e console.log(1+1)`; the same with `--jitless`; `run node -p process.version+process.platform+process.arch` | `2`; `4` (2+2); `v26.13.1prismosx64` |
+| files | `writeFileSync`, `appendFileSync`, `readFileSync`, `statSync`, `fs.promises.readFile` (the thread pool), `unlinkSync`, `existsSync` on `/tmp/n.txt` | `fs-sync abcdef 6`, `fs-async abcdef`, `fs-gone true` |
+| timers | `setTimeout` 100 ms, `setInterval` three times, `setImmediate`, a promise | `micro`, `immediate`, `interval 3`, `timer true` |
+| the rest of a first look | a loop; `typeof WebAssembly`; `os.cpus().length`; SHA-256 of `a`; `zlib.gzipSync` | `loop 89999995`; `object`; `2`; `ca978112`; `24` |
+| TCP | `run node-native-echo`: a `net` server on 127.0.0.1:9000 that echoes and its client, in one service | `node-native: echo ping-over-tcp` |
+| HTTP | `python tools/test_app_compat.py node-native-serve node-jitless-serve node-serve posix-serve --load` | all four answer `GET /probe` with 200 |
+
+The service manifests are in `ports/node/manifests` (`stage node` puts them on the
+volume): `jit = "write-execute"`, `kind = "service"`, `network = "dhcp"`, and the script
+in `args` after `-e` (written without spaces: procd splits `args` at white space, and
+there is not yet a way to install a script file beside a native program).
+
+Notices that remain at each start: calls 302 (`prlimit64`), 97 (`getrlimit`), 157
+(`prctl`) and 25 (`mremap`) answer ENOSYS, and Node goes on without them.
+
+### Measured against Node under linuxd
+
+The same Node version (26.13.1; the Linux one is nodejs.org's build, with ICU and its
+start-up snapshot, which this build does not have), the same QEMU (WHPX, 2 CPUs), one
+run each on 2026-12-05, so differences of a few percent mean nothing.
+
+HTTP hello (`--load`: keep-alive GETs from this PC for 10 s):
+
+| Server | 1 connection | 16 connections |
+|---|---|---|
+| native Node, compilers on | 2,406 requests/s, median 0.39 ms, p99 0.68 ms | 6,746 requests/s, median 2.07 ms, p99 4.53 ms |
+| native Node, `--jitless` | 2,258 requests/s, median 0.41 ms, p99 0.74 ms | 4,120 requests/s, median 3.58 ms, p99 7.49 ms |
+| Node under linuxd | 1,975 requests/s, median 0.49 ms, p99 0.84 ms | 7,261 requests/s, median 1.89 ms, p99 4.64 ms |
+| posix-serve (native, Rust, for scale) | 2,651 requests/s, median 0.34 ms, p99 0.61 ms | 8,879 requests/s, median 1.53 ms, p99 4.40 ms |
+
+A loop of 100 million additions in a function, timed by the script itself, and the time
+from the start of the process to the script's first line:
+
+| Runtime | loop | start to script |
+|---|---|---|
+| native Node, compilers on (two runs) | 98 ms, 100 ms | 64 ms, 62 ms |
+| native Node, `--jitless` | 889 ms | 52 ms |
+| Node under linuxd (two runs) | 128 ms, 109 ms | 67 ms, 61 ms |
+
+Read plainly: the native Node is level with Node under linuxd on this small server (ahead
+on one connection, behind on sixteen, both within what one run can show), and compiled
+code runs at the same speed either way, as it should. `--jitless` costs about nine times
+on a hot loop and about 40% of the requests on sixteen connections. Where the sixteen-
+connection difference came from is in the next section.
+
+Not done yet (Node's own tests are in a section below): `https`
+and `fetch` have not been tried; the libuv suite was last run whole at 417cb63; a script
+file beside a program; ICU.
+
+### Why sixteen connections were slower (found and fixed 2026-12-05)
+
+Measured with a counting build of the C library (feature `stats` of prism-posix, built
+with `PRISM_POSIX_STATS=1 cargo xtask sdk`; no normal build has it): it counts every
+C-library call by number and every request to netd by label with its time, and prints
+them when the program calls `setpriority` (`os.setPriority` in Node; the manifest
+`node-stats-serve` does so every 5 s). At sixteen connections, per request:
+
+| What | Count per request | Time |
+|---|---|---|
+| `read` | 1 | |
+| `writev` | 1 | |
+| `epoll_pwait` | 0.07 (one wake serves about 14 requests) | |
+| `clock_gettime` | about 2 | |
+| netd `TCP_SEND` | 1 | about 62 us |
+| netd `TCP_RECV` | 1 | about 34 us |
+| whole request (1 / throughput) | | about 149 us |
+
+So libuv was on its fast path: no `poll` fallback, no extra `fcntl` or `getsockopt`, no
+thread pool, one read and one write a request, and almost no sleeping. Two thirds of a
+request was the two calls to netd. `TCP_SEND` runs netd's stack in the caller's request
+(`poll_here`), which is the work of sending. `TCP_RECV` woke netd's own poll thread
+(`kick`) after every read, to announce the window it had opened; linuxd's reads come
+through `TCP_RECV_FRAME`, whose small-read path wakes it only when the receive buffer was
+at least half full. With a request of a hundred bytes in a 64 KiB buffer the wake
+announces nothing, and it costs a thread switch on netd's side that competes with the
+next request. `TCP_RECV` now follows the same rule (user/netd/src/main.rs).
+
+Medians of 5 runs of 10 s each, before and after, same QEMU (WHPX, 2 CPUs), requests/s:
+
+| Server | 1 connection, before | after | 16 connections, before | after |
+|---|---|---|---|---|
+| native Node | 2,428 | 2,614 | 6,678 | 8,994 |
+| Node under linuxd | (not rerun) | | 7,150 | 7,084 |
+| posix-serve (native, Rust) | | | 8,860 | 8,273 |
+
+Native Node went from 7% behind Node under linuxd to 27% ahead at sixteen connections.
+posix-serve's median is lower after than before; its runs spread from 8,199 to 10,914
+over the ten, so that is not shown to be a change, and it has not been looked into.
+
+A second cost showed with larger answers: one message to netd carries about 950 bytes,
+so an 8 KiB answer took nine `TCP_SEND` calls, each with a pass of the stack. Reads into
+more than one message's room and writes of more than four messages' worth now cross in a
+64 KiB frame the program shares with netd for the call (`TCP_RECV_FRAME`,
+`TCP_SEND_FRAME`, the calls linuxd uses; one frame a program, and a thread that finds it
+taken uses messages, so nothing waits). Check: `run node-native-bulk` (1 MiB echoed and
+compared), `run c-sock-check`.
+
+Not done: every wake of `epoll_pwait` asks netd for its ready sockets (`TCP_WATCH_TAKE`)
+even when the wake was a thread-pool completion (an eventfd), which a file server does
+once a request.
+
+## An app folder beside a native program (built 2026-12-05; no kernel change)
+
+A Node app is a folder plus a manifest. The manifest's component names an archive:
+
+```toml
+[[component]]
+name = "node-files"
+binary = "node"
+args = "/app/main.js work"
+app = "node-files-app.tar"      # and optionally app_digest = "<blake3>"
+services = ["net", "store", "spawn"]
+```
+
+`python tools/build_node_app.py pack DIR NAME` makes `out/sdk-programs/NAME-app.tar` from
+a folder (regular files, sorted, times zeroed: the same folder gives the same bytes). It
+is installed beside the program like any of its files.
+
+- procd keeps the archive's name (and digest, if pinned) with the process's services, from
+  the manifest only. A program asks for its archive with `link::APP_OPEN` and names
+  nothing: procd looks the name up in its own table by the caller's badge, finds the file
+  among the installed ones as it finds a binary, checks the digest if one is pinned, and answers with a
+  read-only frame. A program whose manifest names no archive gets ENOENT.
+- The C library maps the frame once, the first time a path under `/app` is named, indexes
+  the tar (ustar, GNU long names, pax `path`), and answers `open`, `read`, `pread`,
+  `lseek`, `stat`, `access` and directory listings from memory. No call leaves the process
+  after the first. Writes fail with EROFS. Names with `.` or `..` parts in the archive are
+  not shown.
+- A child (`posix_spawn`) sees its own manifest's archive, or else its parent's: it runs
+  as the parent's principal and the archive is read-only.
+
+Isolation is as before: the archive is named by the manifest, never by the program; the
+frame cannot be written; another program's archive cannot be asked for. Kernel: nothing.
+
+Limits: the whole archive is read into memory at first use (an app of a few megabytes is
+fine, a media library is not what this is for); regular files and folders only (no
+symbolic links); the installed-archive path (`prism install`) has only been run from a
+probe volume, not from a package install; no `mmap` of a file under `/app` yet.
+
+Tests: `run c-app-check` (open, read, seek, stat, list, EROFS, a missing name, and a
+program without an archive having no `/app`), in tools/regress_native.sh.
+
+### A file-heavy Node app, natively and under linuxd (measured 2026-12-05)
+
+`python tools/build_node_app.py` makes one app both ways: `main.js`, a tree of 300 small
+modules three folders deep (each requires a neighbour), and 20 public files of 8 KiB.
+Natively it is `/app` from the archive and a work folder in the service's home; under
+linuxd it is the same folder in node-probe's root file system and a work folder on a
+store mount. The script times itself, then serves `/app/public` (one `fs.readFile` a
+request). Same Node version both ways, QEMU/WHPX with 2 CPUs, 5 runs each, medians with
+the range:
+
+```
+cargo xtask probe-boot --service redis --service node-probe --service node-files-linux
+python tools/test_app_compat.py node-files node-files-linux node-native-serve posix-serve --load   (five times)
+```
+
+| Step | Native | Under linuxd | Native is |
+|---|---|---|---|
+| process start to the script's first line | 69 ms (60 to 90) | 28 ms (26 to 33) | 2.5 times slower |
+| require the tree of 300 modules | 37 ms (29 to 46) | 213 ms (201 to 244) | 5.8 times faster |
+| write 500 files of 1 KiB | 587 ms (308 to 1,300) | 490 ms (475 to 516) | level, and uneven |
+| list the folder of 500 | 2.9 ms | 2.2 ms | level |
+| stat 500 files | 7.4 ms (6.9 to 12) | 32 ms (11 to 56) | about 4 times faster |
+| read 500 files | 34 ms (28 to 37) | 262 ms (250 to 285) | 7.8 times faster |
+| remove 500 files | 224 ms (214 to 252) | 333 ms (328 to 357) | 1.5 times faster |
+| read the 20 public files ten times | 1.9 ms | 11.5 ms | 6 times faster |
+| static file server, 1 connection | 1,811 requests/s (1,790 to 2,482) | 1,077 (1,017 to 1,095; 4 runs) | 1.7 times faster |
+| static file server, 16 connections | 5,499 requests/s (5,109 to 5,578) | 4,290 (4,060 to 4,480; 4 runs) | 1.3 times faster |
+
+In the same five rounds the hello servers gave 2,614 and 8,799 requests/s for native Node
+(1 and 16 connections) and 3,341 and 9,836 for posix-serve.
+
+Read plainly:
+
+- Reading is where the port pays: modules and files come 4 to 8 times faster, because a
+  read is one call to the store (or none, under `/app`) instead of linuxd's path walk,
+  open, read and close through its own file layer. This is smaller than the 10 to 50
+  times of the C benchmark, since Node spends time of its own on each file (compiling a
+  module, making a Buffer).
+- Writing and removing are the store's commit cost either way, so they are level; the
+  native write time varied four-fold between runs and has not been looked into.
+- Start-up is slower natively: this build has no start-up snapshot of Node's own
+  bootstrap and no code cache (the Linux build from nodejs.org has both). 40 ms a
+  process; it matters for short scripts and for tests that start many processes.
+- The static server was slower natively at sixteen connections before the 64 KiB frame
+  (2,696 against 4,342, one run): nine calls to netd for an answer.
+
+One load run in twelve of the native server and one in six of the linuxd one ended with
+a connection reset seen by the client (the 10 s run then counts as failed and is left out
+above). It happened on both, so it is not the native path alone; not found yet.
+
+## Node's own tests, natively (run 2026-12-05, at 68c3eb6)
+
+The tests of Node 26.13.1's `test/parallel` and `test/sequential` for the core modules
+(names `test-<module>-*`: fs, net, http, stream, timers, events and event-emitter,
+buffer, crypto, zlib, child-process, worker, dns): 1,959 tests. They are an app archive
+(`python tools/build_node_tests.py`: the two test folders, `test/common`, `test/fixtures`
+without its web-platform and snapshot trees, and a runner); the runner starts each test
+as a child Node with the flags its `// Flags:` line names, four at a time, 30 s each, as
+Node's `tools/test.py` does. QEMU/WHPX, 4 CPUs, 4 GiB; a whole pass takes about 20
+minutes.
+
+```
+python tools/build_node_tests.py -- 4 30
+cargo xtask probe-boot --service redis --service node-probe --service node-files-linux
+python tools/test_app_compat.py --smp 4 --run "run node-tests => node-tests: done" --timeout 6600
+python tools/node_tests.py --failures          # counts by module, failures by cause
+```
+
+| Module | Tests | Pass | Fail | Timed out | Skipped by the test |
+|---|---|---|---|---|---|
+| buffer | 75 | 70 | 3 | 0 | 2 |
+| child-process | 121 | 47 | 57 | 12 | 5 |
+| crypto | 169 | 156 | 5 | 0 | 8 |
+| dns | 32 | 31 | 1 | 0 | 0 |
+| events, event-emitter | 35 | 35 | 0 | 0 | 0 |
+| fs | 389 | 206 | 163 | 1 | 19 |
+| http | 429 | 417 | 9 | 3 | 0 |
+| net | 174 | 141 | 26 | 5 | 2 |
+| stream | 232 | 227 | 5 | 0 | 0 |
+| timers | 61 | 59 | 2 | 0 | 0 |
+| worker | 152 | 137 | 12 | 0 | 3 |
+| zlib | 90 | 75 | 15 | 0 | 0 |
+| all, second pass as run | 1,959 | 1,601 | 298 | 21 | 39 |
+| all, with the 52 out-of-memory failures rerun one at a time | 1,959 | 1,640 | 254 | 23 | 42 |
+
+(The rows by module are the second pass as it ran, four at a time.)
+
+52 of the second pass's failures were the machine running out of memory with four tests
+at once (a child Node not started, `EAGAIN`, or a page that could not be backed,
+SIGSEGV; procd logged "memory budget" 34 times). Run one at a time, 39 of the 52 pass, 3
+skip themselves and 10 fail for a reason of their own. So: **1,640 of 1,959 pass (84%),
+42 skip themselves, 277 fail or time out.**
+
+The failures by cause (second pass; a test is counted once, under the first error it
+printed, so the counts are approximate where a test has several reasons):
+
+| Cause | About | Where | What it is |
+|---|---|---|---|
+| `symlink` is ENOSYS | 42 | fs | the store has no symbolic links; most of these tests make one in their set-up |
+| `fs.watch` is ENOSYS | 32 | fs | no inotify natively |
+| no shell and no Unix tools | 60 or so | child-process, a few fs, http, stream | `exec` and `execSync` start `/bin/sh`; other tests start `pwd`, `env`, `sed`, `cat`, `python3`. procd refused `sh` 64 times. Not a fault of the port: there is no shell on PrismOS |
+| a test's folder could not be removed (ENOTDIR from `rmSync`) | 21 | fs | follows an earlier failed test in the same runner slot; the first cause is not found |
+| `chmod` of a folder is EPERM | 10 | fs | |
+| assertions of other kinds | 60 or so | fs 27, net 8, child-process (mostly the shell again), http 3 | not sorted further |
+| timed out at 30 s | 10 to 20 | child-process 12, net 5, http 3 | not sorted further; cluster and handle-passing tests are among them |
+| `utime`, an option of `setsockopt` (ENOPROTOOPT), `uv` calls that are ENOSYS | 13 | fs, net | small C-library gaps |
+| no IPv6 | 3 skips, a few failures | net | |
+
+What the first pass found and is fixed (C library and the libuv port; no kernel change),
+each of which failed many tests at once:
+
+- `listen(0)` did not learn the port netd chose, so `server.address().port` was 0.
+- `os.networkInterfaces()` threw (the port answered ENOSYS, which Node turns into an
+  exception): 138 tests. The port now lists the loopback interface; the program's own
+  interface is still not listed (nothing asks netd for its prefix).
+- `getsockopt(SO_ERROR)` on a local socket failed, and libuv read an unset value.
+- `getsockname` on a socket pair's end failed, so a child Node took its standard output
+  for something unknown and wrote nothing.
+- A spawn sent the child every pipe the parent held, close-on-exec ones too, and four
+  children at once were more than one spawn carries.
+
+The first pass, before the second and third of these: 1,568 pass, 331 fail, 23 time out,
+37 skip.
+
+Also seen: a child Node takes about a second from spawn to exit even for a trivial test
+(the service's own start to its first line is 69 ms); where that second goes (procd
+loading the 68 MiB program for each child, most likely) has not been measured.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
@@ -1150,7 +1837,8 @@ native comes before the Node-specific work. The list, with its state:
    SHA-256 d3b86ab29cfb4445a6652e5c2642ccc75e04e38084dde3701d323320f35a31da, the digest
    the release llvmorg-23.1.6 publishes, and `gh attestation verify --repo
    llvm/llvm-project` names the release workflow at that tag. Not unpacked yet.
-2. **SDK: done, but for the proof with third-party programs.** `cargo xtask sdk`,
+2. **SDK: done, the proof with third-party programs too (2026-12-04, section above).**
+   As it stood on 2026-11-30: `cargo xtask sdk`,
    `docs/native-sdk.md`, `tools/prism-cc`, `tools/sdk`. Tested with the SDK's own CMake
    project and a pkg-config consumer in QEMU. Open: building zlib and lua with their own
    build systems. Neither source is on the build PC, and the PC has no GNU make (CMake
@@ -1196,7 +1884,7 @@ What comes next, in the order given on 2026-11-30:
    dyn-cxx-check`, `run sdk-dyn-cmake-check`. Open: a `libc++.so`.
 10. **libuv backend** for the PrismOS target, built with the SDK, against a chosen
     subset of libuv's tests. libuv's source (and Node's) are new downloads: ask first.
-11. Step 2b whenever the owner allows the downloads (GNU make, zlib 1.3.1, lua 5.4.7).
+11. Done 2026-12-04: step 2b, the SDK's proof with zlib and Lua.
 
 
 Quick regression set after a kernel, netd or procd change (about ten minutes; ports

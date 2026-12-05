@@ -673,6 +673,12 @@ impl Store {
         Ok(String::from_utf8_lossy(&bytes(&r, 0)).into_owned())
     }
 
+    /// The caller's home folder, and whether the caller is a service.
+    pub fn home(&self) -> R<(bool, String)> {
+        let r = self.call(ipc::Message::new(s::HOME))?;
+        Ok((r.word(0) != 0, String::from_utf8_lossy(&bytes(&r, 1)).into_owned()))
+    }
+
     /// What the caller keeps in this store and may keep: (bytes, byte quota, nodes, node
     /// quota, open handles); quotas are u64::MAX when there is none.
     pub fn usage(&self) -> R<[u64; 5]> {

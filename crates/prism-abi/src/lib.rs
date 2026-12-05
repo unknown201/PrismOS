@@ -491,10 +491,17 @@ bitflags! {
         const SPAWN = 1 << 2;
         /// May make memory executable in itself (a program whose manifest says `jit =
         /// true`: a language runtime that compiles code as it runs). Without it a native
-        /// process's own `MemMap` with EXEC is refused. No process, with or without it,
-        /// gets a mapping that is writable and executable at once. Given by a creator
-        /// with SPAWN (procd, from the manifest).
+        /// process's own `MemMap` with EXEC is refused. With it alone, no mapping is
+        /// writable and executable at once (see JIT_WX). Given by a creator with SPAWN
+        /// (procd, from the manifest).
         const JIT = 1 << 3;
+        /// May have memory that is writable and executable at once (a program whose
+        /// manifest says `jit = "write-execute"`: a runtime such as V8, which patches
+        /// its code pages in place). The W^X rule does not hold in such a process: a
+        /// wrong write in it can become running code. Every other native process,
+        /// `jit = true` ones included, keeps the rule. Given with JIT, by a creator
+        /// with SPAWN (procd, from the manifest).
+        const JIT_WX = 1 << 4;
     }
 }
 
@@ -801,6 +808,12 @@ pub mod link {
     /// are procd's frame, mapped readable and executable, never writable.
     pub const LIB_EXEC: u64 = 21;
 
+    /// The archive the caller's manifest carries (`app = "<name>.tar"` in its component):
+    /// reply data[0] = where the archive starts in the frame, data[1] = its length in
+    /// bytes, cap[0] = a frame holding it, readable only. A program gets its own
+    /// archive and no other's: procd reads the name from the caller's manifest, never
+    /// from the request. Label 1 with ENOENT: its manifest carries none.
+    pub const APP_OPEN: u64 = 25;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
     pub const LOCK_EXCLUSIVE: u64 = 2;
@@ -826,7 +839,7 @@ pub mod link {
     pub const PIPE_PAGES: u64 = 17;
     pub const PIPE_BYTES: u32 = 64 << 10;
     /// The services a child may have from its parent.
-    pub const INHERIT: [&str; 4] = ["store", "net", "spawn", "jit"];
+    pub const INHERIT: [&str; 5] = ["store", "net", "spawn", "jit", "jit-wx"];
 
     /// The first page of a shared pipe. `lock` is the process id of whoever is moving
     /// bytes (0: nobody); procd clears it if that process dies. `head` and `tail` count
@@ -1600,6 +1613,10 @@ pub mod store {
     /// Where bytes went since casd started, as `key value` lines (diagnostics: linuxd's
     /// /proc/prism-io, tools/bench_io.py reads it at each case's start and end).
     pub const IO_STATS: u64 = 48;
+    /// The caller's home folder: reply data[0] = 1 for a service (`/var/<name>`), 0 for a
+    /// person (`/home/<name>`), then the path. ENOENT for a caller that has none (the
+    /// machine, a guest). A native program asks at its start (prism-posix).
+    pub const HOME: u64 = 49;
     pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).

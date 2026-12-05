@@ -1,0 +1,18 @@
+# The native Node's check of large TCP transfers: 1 MiB sent to an echoing server on
+# 127.0.0.1:9000 and compared with what comes back (the C library's bulk frame both
+# ways). `run node-native-bulk` prints `node-native: bulk same 1048576`.
+# (docs/proposals/2026-11-29-native-node.md, "Node on PrismOS"). Staged by
+# `python tools/build_node.py stage node`. The script has no spaces: procd splits `args`
+# at white space.
+[program]
+name = "node-native-bulk"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-native-bulk"
+binary = "node"
+args = "-e n=require('net');b=Buffer.alloc(1<<20);for(i=0;i<b.length;i++)b[i]=i*7%251;g=[];s=n.createServer(c=>c.pipe(c)).listen(9000,'127.0.0.1',()=>{c=n.connect(9000,'127.0.0.1',()=>c.end(b));c.on('data',d=>g.push(d));c.on('end',()=>{console.log('node-native:\x20bulk\x20'+(Buffer.concat(g).equals(b)?'same':'DIFFERENT')+'\x20'+Buffer.concat(g).length);s.close()})})"
+services = ["net", "store", "spawn"]

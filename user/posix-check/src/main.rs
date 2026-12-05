@@ -261,11 +261,13 @@ fn main(_arg: u64) {
     // `run posix-check threads [threads [rounds]]`: the thread and futex cases only.
     let mut words = prism_abi::ProgramInfo::current().args().split_whitespace();
     let first = words.next();
-    if first == Some("faults") || first == Some("jit") {
+    if first == Some("faults") || first == Some("jit") || first == Some("jit-wx") {
         let what = first.unwrap();
         if what == "faults" {
             faults::no_jit(&mut k);
             faults::faults(&mut k);
+        } else if what == "jit-wx" {
+            faults::jit_wx(&mut k);
         } else {
             faults::jit(&mut k);
         }

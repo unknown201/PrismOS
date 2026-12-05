@@ -353,6 +353,12 @@ fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
         }
     }
     out.extend(parent.iter().filter(|p| p.starts_with("principal=")).cloned());
+    // Its archive (`/app`): the one its own manifest carries, or else its parent's (it is
+    // the parent's principal, and the archive is read-only: nothing the parent could not
+    // hand it byte by byte). Node starting itself for a script of the same folder is the case.
+    let own = listed.iter().any(|s| s.starts_with("app="));
+    let from = if own { listed } else { parent };
+    out.extend(from.iter().filter(|s| s.starts_with("app=") || s.starts_with("app-digest=")).cloned());
     out
 }
 
@@ -739,6 +745,24 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                         ipc::Message::new(0).word(id).word(len).cap(ro)
                     }
                     Err(errno) => error(errno),
+                }
+            }
+            link::APP_OPEN => {
+                // Which archive is the caller's manifest's to say, not the request's.
+                let app = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).and_then(|p| {
+                    let name = p.services.iter().find_map(|s| s.strip_prefix("app="))?;
+                    Some((String::from(name), p.services.iter().find_map(|s| s.strip_prefix("app-digest=")).map(String::from), p.badge))
+                });
+                match app.map(|(name, pin, badge)| crate::app_frame(&name, pin.as_deref(), badge)) {
+                    None => error(ENOENT),
+                    Some(Err(e)) => {
+                        dprintln!("procd: the archive of process {caller}: {e}");
+                        error(5)
+                    }
+                    Some(Ok((frame, offset, len))) => {
+                        minted = Some(frame);
+                        ipc::Message::new(0).word(offset as u64).word(len as u64).cap(frame)
+                    }
                 }
             }
             link::LIB_EXEC => {

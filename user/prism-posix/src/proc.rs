@@ -271,8 +271,20 @@ pub unsafe fn spawn(pid_out: i64, path: i64, actions: i64, count: i64, argv: i64
     let mut fds = Writer(Vec::new());
     let mut nfd = 0u32;
     let mut sockets: Vec<u64> = Vec::new();
+    // The descriptors the file actions copy from: a close-on-exec one that none of them
+    // names can never be the child's, and is not sent (a program with several children
+    // holds pipes to each; all of them together are more than one spawn carries).
+    // SAFETY: `count` records of 32 bytes, the C side's.
+    let named: Vec<i64> = unsafe { bytes(actions, count.checked_mul(32).ok_or(EINVAL)?)? }
+        .chunks_exact(32)
+        .filter(|r| u32::from_le_bytes(r[0..4].try_into().unwrap()) == FDOP_DUP2)
+        .map(|r| i32::from_le_bytes(r[8..12].try_into().unwrap()) as i64)
+        .collect();
     let cwd = with(|st| -> Result<String, i64> {
         for (fd, desc, cloexec) in st.files.all() {
+            if cloexec && !named.contains(&(fd as i64)) {
+                continue;
+            }
             let d = desc.lock();
             let mut hand = |pipe: &Arc<Pipe>, ends: u64| -> Result<u32, i64> {
                 let id = pipe.share(make_shared)?;
@@ -519,6 +531,12 @@ fn parsed<T>(f: impl FnOnce(&mut Parsed) -> T) -> Option<T> {
 /// handed it.
 pub(crate) fn initial_files() -> Files {
     parsed(|p| core::mem::replace(&mut p.files, Files::empty())).unwrap_or_else(Files::new)
+}
+
+/// Whether a parent started this program (`posix_spawn`): its descriptors, arguments,
+/// environment and working directory are what the parent gave.
+pub(crate) fn spawned() -> bool {
+    block().is_some()
 }
 
 /// A child's arguments and environment as its parent gave them.

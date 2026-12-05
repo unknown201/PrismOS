@@ -152,7 +152,8 @@ fn rights(prot: u32) -> Rights {
     r
 }
 
-/// Writable and executable at once: never.
+/// Writable and executable at once: never for a file's pages. For anonymous memory the
+/// kernel decides (`jit = "write-execute"` in the manifest, or NoRights: EACCES).
 fn wx(prot: u32) -> bool {
     prot & (PROT_WRITE | PROT_EXEC) == PROT_WRITE | PROT_EXEC
 }
@@ -252,9 +253,6 @@ impl Map {
             // A file's contents as memory: `map_file`.
             let _ = fd;
             return Err(ENODEV);
-        }
-        if wx(prot) {
-            return Err(EACCES);
         }
         // Nothing is EINVAL; more than there are addresses is ENOMEM, as for any size
         // that cannot be had.
@@ -555,9 +553,6 @@ impl Map {
         }
         if len == 0 {
             return Ok(0);
-        }
-        if wx(prot) {
-            return Err(EACCES);
         }
         // Outside the arena are the images procd loaded (the program, the shared C
         // library): the dynamic linker makes their relocated data read-only. Access can

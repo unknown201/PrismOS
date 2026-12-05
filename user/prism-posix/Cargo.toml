@@ -10,6 +10,10 @@ path = "src/lib.rs"
 test = false
 bench = false
 
+[features]
+# Call counts for measurements (src/stats.rs); in no normal build.
+stats = []
+
 [dependencies]
 prism-abi.workspace = true
 # `tls`: FS is the C library's thread pointer; the runtime reads its thread block through GS.

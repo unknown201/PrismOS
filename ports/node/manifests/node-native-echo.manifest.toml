@@ -1,0 +1,17 @@
+# The native Node's TCP check: a server on 127.0.0.1:9000 that echoes, and a client of it
+# in the same program. `run node-native-echo` prints `node-native: echo ping-over-tcp`.
+# (docs/proposals/2026-11-29-native-node.md, "Node on PrismOS"). Staged by
+# `python tools/build_node.py stage node`. The script has no spaces: procd splits `args`
+# at white space.
+[program]
+name = "node-native-echo"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-native-echo"
+binary = "node"
+args = "-e n=require('net');s=n.createServer(c=>c.pipe(c)).listen(9000,'127.0.0.1',()=>{c=n.connect(9000,'127.0.0.1',()=>c.write('ping-over-tcp'));c.on('data',d=>{console.log('node-native:\x20echo\x20'+d);c.end();s.close()})})"
+services = ["net", "store", "spawn"]
