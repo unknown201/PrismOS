@@ -5,6 +5,7 @@
     python tools/build_node.py host              # torque, bytecode list, js2c: their outputs
     python tools/build_node.py ninja <target>... # build targets of them (v8_libbase, libuv, d8, node)
     python tools/build_node.py diff              # rewrite ports/node/node.patch from out/node-work
+    python tools/build_node.py stage <program>.. # put built programs (mksnapshot, d8, node) on the test volume
 
 Input: Node 26.13.1 unpacked in out/src/node-v26.13.1 (not in the repository; the proposal
 lists where it came from and its digest). out/node-work is the edited copy the build runs
@@ -211,6 +212,23 @@ def diff():
     print(f'build_node: ports/node/node.patch: {len(parts)} files')
 
 
+def stage(names):
+    """Put built programs (mksnapshot, d8, node) on the test volume: `run <name> ...` in QEMU
+    after `cargo xtask build` and `cargo xtask probe-boot --service redis`."""
+    for name in names:
+        exe = RELEASE / name
+        if not exe.is_file():
+            sys.exit(f'build_node: no {exe}')
+        manifest = OUT / 'node-logs' / f'{name}.manifest.toml'
+        manifest.parent.mkdir(parents=True, exist_ok=True)
+        # V8 makes code at run time (W^X: `jit`), reads and writes files, starts threads.
+        manifest.write_text(f'# {name} of Node 26.13.1 for PrismOS (tools/build_node.py stage).' + chr(10) + '[program]' + chr(10) + f'name = "{name}"' + chr(10) + 'jit = true' + chr(10)
+                            + 'services = ["store", "spawn", "net"]' + chr(10), newline=chr(10))
+        r = subprocess.run(['cargo', 'xtask', 'sdk-add', str(exe), str(manifest)], cwd=ROOT)
+        if r.returncode:
+            sys.exit(f'build_node: sdk-add {name} failed')
+
+
 def ninja(targets):
     r = subprocess.run([tool('ninja'), '-C', str(RELEASE)] + targets)
     sys.exit(r.returncode)
@@ -224,6 +242,8 @@ if __name__ == '__main__':
         host()
     elif arg[:1] == ['diff']:
         diff()
+    elif arg[:1] == ['stage']:
+        stage(arg[1:])
     elif arg[:1] == ['ninja']:
         ninja(arg[1:])
     else:
