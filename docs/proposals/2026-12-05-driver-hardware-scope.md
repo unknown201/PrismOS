@@ -26,7 +26,12 @@ local APIC and IOAPIC, the HPET, firmware areas, page 0, every device's BARs.
 Every driver reaches PCI configuration space through `crates/prism-virtio/src/pci.rs`
 (0xCF8/0xCFC, bridges walked from bus 0) and maps registers through
 `prism_virtio::transport::map_region` or its own copy of it (netd's virtio, gpud's `map_bar`),
-both `DevMemCreate` of part of one BAR. None maps anything that is not inside a BAR.
+both `DevMemCreate` of part of one BAR. One mapped past its BAR, found by step 1's test:
+blkd mapped the AHCI registers for 32 ports (0x1100 bytes, two pages) whatever the
+controller had. QEMU's ICH9 AHCI has 6 ports in a BAR5 of one page, and the page after it
+was virtio-net's MSI-X BAR: blkd had virtio-net's interrupt table mapped read-write. Fixed
+on the branch (blkd maps the ports the controller implements); with that, no driver maps
+outside a BAR on QEMU (virtio-blk, virtio-net or e1000e, AHCI present).
 
 | Service | Holds | Uses (devices, BARs) | Ports | Interrupts | Target (step 3) |
 |---|---|---|---|---|---|
@@ -129,6 +134,14 @@ touches gpud.
 
 Closes: one driver reaching another's device (registers, BARs, MSI), reprogramming BARs and
 bridges, binding interrupts that are not its own, resetting the machine through ports.
+
+Also a correctness fix: configuration mechanism #1 is one address register (0xCF8) shared
+by every holder of the ports, and netd, blkd, gpud and init's probes use it from separate
+processes without a common lock. A write of 0xCF8 by one between another's 0xCF8 write and
+its 0xCFC access gives that one another device's register. Step 1's test hit it (its probe
+sized the AHCI BAR while blkd scanned: blkd found no virtio disk); the probe now starts
+after the drivers. Today the drivers mostly start one after another, so it is rare, not
+impossible. Kernel calls on a device capability serialise configuration access.
 
 ### Step 4: DMA remapping (VT-d / AMD-Vi) (proposed)
 

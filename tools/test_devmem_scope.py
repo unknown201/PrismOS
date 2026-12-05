@@ -14,7 +14,7 @@ then for a page of that BAR (the control: device memory).
 - Both: the drivers work (blkd finds the disk and casd opens its pool, netd gets a lease,
   the shell answers) and no driver's request is logged outside a device.
 
-PRISM_TEST_NIC=e1000 tries the other network driver.
+PRISM_TEST_NIC=e1000e tries the other network driver (QEMU's e1000, 82540EM, is not one netd takes).
 """
 import os
 from pathlib import Path
