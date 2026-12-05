@@ -1599,11 +1599,154 @@ Read plainly: the native Node is level with Node under linuxd on this small serv
 on one connection, behind on sixteen, both within what one run can show), and compiled
 code runs at the same speed either way, as it should. `--jitless` costs about nine times
 on a hot loop and about 40% of the requests on sixteen connections. Where the sixteen-
-connection difference comes from has not been looked at.
+connection difference came from is in the next section.
 
 Not done yet: Node's own test suite; `child_process`, `worker_threads`, `dns`, `https`
 and `fetch` have not been tried; the libuv suite was last run whole at 417cb63; a script
 file beside a program; ICU.
+
+### Why sixteen connections were slower (found and fixed 2026-12-05)
+
+Measured with a counting build of the C library (feature `stats` of prism-posix, built
+with `PRISM_POSIX_STATS=1 cargo xtask sdk`; no normal build has it): it counts every
+C-library call by number and every request to netd by label with its time, and prints
+them when the program calls `setpriority` (`os.setPriority` in Node; the manifest
+`node-stats-serve` does so every 5 s). At sixteen connections, per request:
+
+| What | Count per request | Time |
+|---|---|---|
+| `read` | 1 | |
+| `writev` | 1 | |
+| `epoll_pwait` | 0.07 (one wake serves about 14 requests) | |
+| `clock_gettime` | about 2 | |
+| netd `TCP_SEND` | 1 | about 62 us |
+| netd `TCP_RECV` | 1 | about 34 us |
+| whole request (1 / throughput) | | about 149 us |
+
+So libuv was on its fast path: no `poll` fallback, no extra `fcntl` or `getsockopt`, no
+thread pool, one read and one write a request, and almost no sleeping. Two thirds of a
+request was the two calls to netd. `TCP_SEND` runs netd's stack in the caller's request
+(`poll_here`), which is the work of sending. `TCP_RECV` woke netd's own poll thread
+(`kick`) after every read, to announce the window it had opened; linuxd's reads come
+through `TCP_RECV_FRAME`, whose small-read path wakes it only when the receive buffer was
+at least half full. With a request of a hundred bytes in a 64 KiB buffer the wake
+announces nothing, and it costs a thread switch on netd's side that competes with the
+next request. `TCP_RECV` now follows the same rule (user/netd/src/main.rs).
+
+Medians of 5 runs of 10 s each, before and after, same QEMU (WHPX, 2 CPUs), requests/s:
+
+| Server | 1 connection, before | after | 16 connections, before | after |
+|---|---|---|---|---|
+| native Node | 2,428 | 2,614 | 6,678 | 8,994 |
+| Node under linuxd | (not rerun) | | 7,150 | 7,084 |
+| posix-serve (native, Rust) | | | 8,860 | 8,273 |
+
+Native Node went from 7% behind Node under linuxd to 27% ahead at sixteen connections.
+posix-serve's median is lower after than before; its runs spread from 8,199 to 10,914
+over the ten, so that is not shown to be a change, and it has not been looked into.
+
+A second cost showed with larger answers: one message to netd carries about 950 bytes,
+so an 8 KiB answer took nine `TCP_SEND` calls, each with a pass of the stack. Reads into
+more than one message's room and writes of more than four messages' worth now cross in a
+64 KiB frame the program shares with netd for the call (`TCP_RECV_FRAME`,
+`TCP_SEND_FRAME`, the calls linuxd uses; one frame a program, and a thread that finds it
+taken uses messages, so nothing waits). Check: `run node-native-bulk` (1 MiB echoed and
+compared), `run c-sock-check`.
+
+Not done: every wake of `epoll_pwait` asks netd for its ready sockets (`TCP_WATCH_TAKE`)
+even when the wake was a thread-pool completion (an eventfd), which a file server does
+once a request.
+
+## An app folder beside a native program (built 2026-12-05; no kernel change)
+
+A Node app is a folder plus a manifest. The manifest's component names an archive:
+
+```toml
+[[component]]
+name = "node-files"
+binary = "node"
+args = "/app/main.js work"
+app = "node-files-app.tar"      # and optionally app_digest = "<blake3>"
+services = ["net", "store", "spawn"]
+```
+
+`python tools/build_node_app.py pack DIR NAME` makes `out/sdk-programs/NAME-app.tar` from
+a folder (regular files, sorted, times zeroed: the same folder gives the same bytes). It
+is installed beside the program like any of its files.
+
+- procd keeps the archive's name (and digest, if pinned) with the process's services, from
+  the manifest only. A program asks for its archive with `link::APP_OPEN` and names
+  nothing: procd looks the name up in its own table by the caller's badge, finds the file
+  among the installed ones as it finds a binary, checks the digest if one is pinned, and answers with a
+  read-only frame. A program whose manifest names no archive gets ENOENT.
+- The C library maps the frame once, the first time a path under `/app` is named, indexes
+  the tar (ustar, GNU long names, pax `path`), and answers `open`, `read`, `pread`,
+  `lseek`, `stat`, `access` and directory listings from memory. No call leaves the process
+  after the first. Writes fail with EROFS. Names with `.` or `..` parts in the archive are
+  not shown.
+- A child (`posix_spawn`) sees its own manifest's archive, or else its parent's: it runs
+  as the parent's principal and the archive is read-only.
+
+Isolation is as before: the archive is named by the manifest, never by the program; the
+frame cannot be written; another program's archive cannot be asked for. Kernel: nothing.
+
+Limits: the whole archive is read into memory at first use (an app of a few megabytes is
+fine, a media library is not what this is for); regular files and folders only (no
+symbolic links); the installed-archive path (`prism install`) has only been run from a
+probe volume, not from a package install; no `mmap` of a file under `/app` yet.
+
+Tests: `run c-app-check` (open, read, seek, stat, list, EROFS, a missing name, and a
+program without an archive having no `/app`), in tools/regress_native.sh.
+
+### A file-heavy Node app, natively and under linuxd (measured 2026-12-05)
+
+`python tools/build_node_app.py` makes one app both ways: `main.js`, a tree of 300 small
+modules three folders deep (each requires a neighbour), and 20 public files of 8 KiB.
+Natively it is `/app` from the archive and a work folder in the service's home; under
+linuxd it is the same folder in node-probe's root file system and a work folder on a
+store mount. The script times itself, then serves `/app/public` (one `fs.readFile` a
+request). Same Node version both ways, QEMU/WHPX with 2 CPUs, 5 runs each, medians with
+the range:
+
+```
+cargo xtask probe-boot --service redis --service node-probe --service node-files-linux
+python tools/test_app_compat.py node-files node-files-linux node-native-serve posix-serve --load   (five times)
+```
+
+| Step | Native | Under linuxd | Native is |
+|---|---|---|---|
+| process start to the script's first line | 69 ms (60 to 90) | 28 ms (26 to 33) | 2.5 times slower |
+| require the tree of 300 modules | 37 ms (29 to 46) | 213 ms (201 to 244) | 5.8 times faster |
+| write 500 files of 1 KiB | 587 ms (308 to 1,300) | 490 ms (475 to 516) | level, and uneven |
+| list the folder of 500 | 2.9 ms | 2.2 ms | level |
+| stat 500 files | 7.4 ms (6.9 to 12) | 32 ms (11 to 56) | about 4 times faster |
+| read 500 files | 34 ms (28 to 37) | 262 ms (250 to 285) | 7.8 times faster |
+| remove 500 files | 224 ms (214 to 252) | 333 ms (328 to 357) | 1.5 times faster |
+| read the 20 public files ten times | 1.9 ms | 11.5 ms | 6 times faster |
+| static file server, 1 connection | 1,811 requests/s (1,790 to 2,482) | 1,077 (1,017 to 1,095; 4 runs) | 1.7 times faster |
+| static file server, 16 connections | 5,499 requests/s (5,109 to 5,578) | 4,290 (4,060 to 4,480; 4 runs) | 1.3 times faster |
+
+In the same five rounds the hello servers gave 2,614 and 8,799 requests/s for native Node
+(1 and 16 connections) and 3,341 and 9,836 for posix-serve.
+
+Read plainly:
+
+- Reading is where the port pays: modules and files come 4 to 8 times faster, because a
+  read is one call to the store (or none, under `/app`) instead of linuxd's path walk,
+  open, read and close through its own file layer. This is smaller than the 10 to 50
+  times of the C benchmark, since Node spends time of its own on each file (compiling a
+  module, making a Buffer).
+- Writing and removing are the store's commit cost either way, so they are level; the
+  native write time varied four-fold between runs and has not been looked into.
+- Start-up is slower natively: this build has no start-up snapshot of Node's own
+  bootstrap and no code cache (the Linux build from nodejs.org has both). 40 ms a
+  process; it matters for short scripts and for tests that start many processes.
+- The static server was slower natively at sixteen connections before the 64 KiB frame
+  (2,696 against 4,342, one run): nine calls to netd for an answer.
+
+One load run in twelve of the native server and one in five of the linuxd one ended with
+a connection reset seen by the client (the 10 s run then counts as failed and is left out
+above). It happened on both, so it is not the native path alone; not found yet.
 
 ## Where the work stands (2026-11-30, third session)
 

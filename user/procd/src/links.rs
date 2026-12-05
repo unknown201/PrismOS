@@ -353,6 +353,12 @@ fn child_services(listed: &[String], parent: &[String]) -> Vec<String> {
         }
     }
     out.extend(parent.iter().filter(|p| p.starts_with("principal=")).cloned());
+    // Its archive (`/app`): the one its own manifest carries, or else its parent's (it is
+    // the parent's principal, and the archive is read-only: nothing the parent could not
+    // hand it byte by byte). Node starting itself for a script of the same folder is the case.
+    let own = listed.iter().any(|s| s.starts_with("app="));
+    let from = if own { listed } else { parent };
+    out.extend(from.iter().filter(|s| s.starts_with("app=") || s.starts_with("app-digest=")).cloned());
     out
 }
 
