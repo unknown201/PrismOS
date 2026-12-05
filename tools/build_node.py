@@ -154,6 +154,10 @@ def host():
             if 'out/Release/gen/' in word:
                 made = RELEASE / 'gen' / word.split('out/Release/gen/', 1)[1]
                 (made if name == 'torque' else made.parent).mkdir(parents=True, exist_ok=True)
+            # torque writes one set of files a source, in the source's folder under its
+            # output folder, and does not say when it cannot (the folder must be there).
+            if name == 'torque' and word.endswith('.tq'):
+                (RELEASE / 'gen/torque-generated' / word).parent.mkdir(parents=True, exist_ok=True)
         print(f'build_node: {name}: {command[:150]}...', flush=True)
         r = subprocess.run(['sh', '-c', command], cwd=RELEASE, capture_output=True, text=True, errors='replace')
         if r.returncode:
