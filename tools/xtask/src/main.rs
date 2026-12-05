@@ -244,6 +244,12 @@ fn main() {
     let out = root.join("out");
     fs::create_dir_all(&out).expect("create out/");
 
+    // What leaves this PC (a node flashed, packages published, install media) is never
+    // built with a test-only switch: PRISM_NETD_FAULT_TEST makes netd fault on purpose.
+    if matches!(cmd.as_str(), "deploy" | "publish" | "media") && env::var_os("PRISM_NETD_FAULT_TEST").is_some() {
+        eprintln!("xtask: {cmd}: PRISM_NETD_FAULT_TEST is set (a test-only build that faults netd on purpose); unset it first");
+        std::process::exit(2);
+    }
     match cmd.as_str() {
         "probe-boot" => {
             // Boot volumes beside the system image (not its installer/deploy ESP):
