@@ -23,6 +23,7 @@ mod net;
 pub mod proc;
 pub mod signal;
 mod random;
+mod stats;
 pub mod thread;
 mod tty;
 mod unix;
@@ -475,6 +476,10 @@ const RESTARTS: [i64; 13] = [nr::READ, nr::WRITE, nr::READV, nr::WRITEV, nr::REC
 
 /// One call, without the signal handling at its edge.
 unsafe fn call(n: i64, a: i64, b: i64, c: i64, d: i64, e: i64, f: i64) -> R {
+    stats::call(n);
+    if cfg!(feature = "stats") && n == 141 {
+        stats::dump();
+    }
     // Sockets, eventfds and epoll instances first: they may sleep, and must not do so
     // under the lock the file layer takes.
     if let Some(r) = net::try_call(n, [a, b, c, d, e, f]) {

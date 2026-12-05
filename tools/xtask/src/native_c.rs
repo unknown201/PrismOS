@@ -66,6 +66,10 @@ fn sysroot(root: &Path, out: &Path, opts: &Opts) -> PathBuf {
     copy_tree(&root.join("libc").join("include"), &sysroot.join("include"));
     let mut c = cargo();
     c.current_dir(root).args(["build", "--package", "prism-crt", "--target", TARGET]);
+    // A measuring build of the libc (user/prism-posix/src/stats.rs); never the default.
+    if std::env::var_os("PRISM_POSIX_STATS").is_some() {
+        c.args(["--features", "stats"]);
+    }
     if opts.release {
         c.arg("--release");
     }

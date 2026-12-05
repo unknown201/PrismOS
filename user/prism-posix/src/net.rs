@@ -172,6 +172,12 @@ pub struct Epoll {
 type Waited = (Arc<Mutex<Desc>>, Source, u32, u32);
 
 fn call(m: ipc::Message) -> Result<ipc::Reply, i64> {
+    if cfg!(feature = "stats") {
+        let (label, start) = (m.label(), crate::stats::now());
+        let r = m.call(NET).map_err(|_| EIO);
+        crate::stats::sent(label, crate::stats::now() - start);
+        return r;
+    }
     m.call(NET).map_err(|_| EIO)
 }
 
@@ -1058,8 +1064,12 @@ fn epoll_wait(ep: &Arc<Epoll>, out: i64, max: i64, timeout_ms: i64) -> R {
                 if crate::signal::waiting() {
                     return Err(crate::signal::EINTR);
                 }
+                let asleep = crate::stats::now();
                 if ipc::wait(ep.ntf).is_ok_and(|bits| bits & BIT_UDP != 0) {
                     ep.inner.lock().udp_dirty = true;
+                }
+                if cfg!(feature = "stats") {
+                    crate::stats::slept(crate::stats::now() - asleep);
                 }
             }
         })();

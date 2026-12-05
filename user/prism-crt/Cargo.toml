@@ -11,6 +11,11 @@ crate-type = ["staticlib"]
 test = false
 bench = false
 
+[features]
+# Call counts in the libc for measurements (user/prism-posix/src/stats.rs): built only
+# when PRISM_POSIX_STATS is set for `cargo xtask sdk`.
+stats = ["prism-posix/stats"]
+
 [dependencies]
 prism-rt = { workspace = true, features = ["tls"] }
 prism-posix.workspace = true

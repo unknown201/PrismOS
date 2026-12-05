@@ -1,0 +1,15 @@
+# node-native-serve for measurements: every 5 s the libc prints its call counts
+# (user/prism-posix/src/stats.rs; an SDK built with PRISM_POSIX_STATS set), through
+# `os.setPriority`. docs/proposals/2026-11-29-native-node.md, "Node on PrismOS".
+[program]
+name = "node-stats-serve"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-stats-serve"
+binary = "node"
+args = "-e o=require('os');setInterval(()=>{try{o.setPriority(1)}catch(e){}},5000);require('http').createServer((q,r)=>{r.writeHead(200,{'Content-Type':'text/plain'});r.end('hello\x20from\x20node\x0a')}).listen(8080,'0.0.0.0',()=>console.log('node-native:\x20serving\x20on\x208080'))"
+services = ["net", "store", "spawn"]
