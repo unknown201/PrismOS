@@ -1292,6 +1292,11 @@ fn card_summary(last: &mut u64) {
     }
     *last = now;
     let take = |c: &core::sync::atomic::AtomicU64| c.swap(0, Relaxed);
+    frames_sweep();
+    let (kept_hits, kept_maps) = (take(&KEPT_HITS[0]), take(&KEPT_HITS[1]));
+    if kept_hits + kept_maps >= 1000 {
+        dprintln!("netd: bulk transfers in 30 s: {kept_hits} through a frame kept mapped, {kept_maps} mapped theirs");
+    }
     let (sent, tx_kicks, returned, rx_kicks) = (take(&virtio::TX_FRAMES), take(&virtio::TX_KICKS), take(&virtio::RX_RETURNED), take(&virtio::RX_KICKS));
     let (by_thread, here, interrupts) = (take(&POLLS_THREAD), take(&POLLS_HERE), take(&INTERRUPTS));
     let (passes, listed, timers) = (take(&smoltcp::iface::EGRESS_PASSES), take(&smoltcp::iface::EGRESS_LISTED), take(&smoltcp::iface::EGRESS_TIMERS));
@@ -1485,6 +1490,116 @@ fn with_udp<R>(net: u64, h: usize, f: impl FnOnce(&mut udp::Socket<'static>) -> 
     let Net { udp, sockets, .. } = net_of(node, vifs, net)?;
     let c = udp.get(h)?.as_ref()?;
     Some(f(sockets.get_mut::<udp::Socket>(c.handle)))
+}
+
+/// A caller's transfer frame, mapped here. A client sends the same frame with every bulk
+/// TCP call, and mapping and unmapping it each time was a fifth of this service's CPU time
+/// under Frigate (the unmap waits for every CPU to drop the pages): a frame of up to
+/// `KEPT_PAGES` stays mapped, with its capability, until `KEPT_IDLE_MS` pass without a
+/// call that uses it.
+struct KeptFrame {
+    /// What the kernel says the frame is; the capability held here keeps that memory from
+    /// becoming another frame meanwhile.
+    phys: u64,
+    pages: u64,
+    write: bool,
+    va: u64,
+    cap: CapSlot,
+    /// Calls copying through the mapping now.
+    busy: u32,
+    /// false: unmapped when its one call ends (a large frame, or the table is full).
+    keep: bool,
+    used: u64,
+}
+
+static KEPT: Mutex<Vec<KeptFrame>> = Mutex::new(Vec::new());
+const KEPT_MAX: usize = 32;
+const KEPT_PAGES: u64 = 256;
+const KEPT_IDLE_MS: u64 = 5000;
+/// (calls served by a kept mapping, calls that mapped), for the 30 s summary.
+static KEPT_HITS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// The caller's frame mapped for a bulk TCP transfer: (va, pages), given back with
+/// `frame_out`. The capability is taken either way. A kept mapping is used only when the
+/// capability sent with this call carries the rights the mapping has: another holder of
+/// the same memory with fewer rights gets no more through here than the kernel would map
+/// for it.
+fn frame_in(frame: CapSlot, write: bool) -> Option<(u64, u64)> {
+    use core::sync::atomic::Ordering::Relaxed;
+    let need = if write { Rights::RW } else { Rights::READ };
+    let Ok((phys, pages)) = mem::frame_info(frame) else {
+        let _ = cap::delete(frame);
+        return None;
+    };
+    let now = sys::uptime_ms();
+    {
+        let mut kept = KEPT.lock();
+        if let Some(k) = kept.iter_mut().find(|k| k.keep && k.phys == phys && k.pages == pages && k.write == write) {
+            let allowed = cap::identify(frame).is_ok_and(|(_, rights)| rights.contains(need));
+            let _ = cap::delete(frame);
+            if !allowed {
+                return None;
+            }
+            k.busy += 1;
+            k.used = now;
+            KEPT_HITS[0].fetch_add(1, Relaxed);
+            return Some((k.va, pages));
+        }
+    }
+    let Ok(va) = mem::map_frame(frame, pages, need) else {
+        let _ = cap::delete(frame);
+        return None;
+    };
+    KEPT_HITS[1].fetch_add(1, Relaxed);
+    let mut gone = Vec::new();
+    {
+        let mut kept = KEPT.lock();
+        kept.retain(|k| {
+            let idle = k.busy == 0 && now.saturating_sub(k.used) >= KEPT_IDLE_MS;
+            if idle {
+                gone.push((k.va, k.pages, k.cap));
+            }
+            !idle
+        });
+        let keep = pages <= KEPT_PAGES && kept.iter().filter(|k| k.keep).count() < KEPT_MAX;
+        kept.push(KeptFrame { phys, pages, write, va, cap: frame, busy: 1, keep, used: now });
+    }
+    for (va, pages, cap) in gone {
+        let _ = mem::unmap_from(0, va, pages);
+        let _ = cap::delete(cap);
+    }
+    Some((va, pages))
+}
+
+/// The end of a call's use of a `frame_in` mapping.
+fn frame_out(va: u64) {
+    let mut kept = KEPT.lock();
+    let Some(i) = kept.iter().position(|k| k.va == va) else { return };
+    kept[i].busy -= 1;
+    if !kept[i].keep && kept[i].busy == 0 {
+        let k = kept.swap_remove(i);
+        drop(kept);
+        let _ = mem::unmap_from(0, k.va, k.pages);
+        let _ = cap::delete(k.cap);
+    }
+}
+
+/// Kept frames no call used for a while are let go (from the 30 s summary: a client that
+/// ended would otherwise leave its frame here until the next mapping).
+fn frames_sweep() {
+    let now = sys::uptime_ms();
+    let mut gone = Vec::new();
+    KEPT.lock().retain(|k| {
+        let idle = k.busy == 0 && now.saturating_sub(k.used) >= KEPT_IDLE_MS;
+        if idle {
+            gone.push((k.va, k.pages, k.cap));
+        }
+        !idle
+    });
+    for (va, pages, cap) in gone {
+        let _ = mem::unmap_from(0, va, pages);
+        let _ = cap::delete(cap);
+    }
 }
 
 /// Map a caller's frame for a UDP transfer: (va, pages), unmapped by the caller.
@@ -2177,61 +2292,53 @@ fn serve(ep: CapSlot) -> ! {
                         break 'reply ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(n as u64).bytes(&scratch[..n]);
                     }
                 }
-                let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::RW).ok().map(|va| (va, pages))));
-                let reply = match mapped {
+                // (`frame_in` takes the capability.)
+                match frame.and_then(|f| frame_in(f, true)) {
                     Some((va, pages)) if off < (pages * 4096) as usize => {
                         let len = ((pages * 4096) as usize - off).min(max);
-                        // SAFETY: pages writable pages mapped at va until unmapped below.
+                        // SAFETY: pages writable pages mapped at va until `frame_out` below.
                         let buf = unsafe { core::slice::from_raw_parts_mut((va as usize + off) as *mut u8, len) };
                         let r = with_conn_recv(my_net, h, |s| {
                             let n = if s.can_recv() { s.recv_slice(buf).unwrap_or(0) } else { 0 };
                             let bits = if with_bits { ready_bits(s) } else { 0 };
                             ((n == 0 && peer_finished(s), n, bits), n)
                         });
-                        let _ = mem::unmap_from(0, va, pages);
+                        frame_out(va);
                         kick();
                         match r {
                             Some((finished, n, bits)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN } | bits << 8).word(n as u64),
                             None => ipc::Message::new(1),
                         }
                     }
-                    Some((va, pages)) => {
-                        let _ = mem::unmap_from(0, va, pages);
+                    Some((va, _)) => {
+                        frame_out(va);
                         ipc::Message::new(1)
                     }
                     None => ipc::Message::new(1),
-                };
-                if let Some(f) = frame {
-                    let _ = cap::delete(f);
                 }
-                reply
             }
             net::TCP_SEND_FRAME => {
                 let (h, len, off) = (msg.word(0) as usize, msg.word(1) as usize, msg.word(2) as usize);
                 let frame = msg.caps().first().copied();
-                let mapped = frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, Rights::READ).ok().map(|va| (va, pages))));
-                let reply = match mapped {
-                    Some((va, pages)) if off + len <= (pages * 4096) as usize => {
-                        // SAFETY: pages read-only pages mapped at va until unmapped below.
+                // (`frame_in` takes the capability.)
+                match frame.and_then(|f| frame_in(f, false)) {
+                    Some((va, pages)) if off.checked_add(len).is_some_and(|end| end <= (pages * 4096) as usize) => {
+                        // SAFETY: pages read-only pages mapped at va until `frame_out` below.
                         let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, len) };
                         let queued = with_conn_mut(my_net, h, |s| s.send_slice(data).unwrap_or(0));
-                        let _ = mem::unmap_from(0, va, pages);
+                        frame_out(va);
                         poll_here();
                         match queued {
                             Some(n) => ipc::Message::new(0).word(n as u64),
                             None => ipc::Message::new(1),
                         }
                     }
-                    Some((va, pages)) => {
-                        let _ = mem::unmap_from(0, va, pages);
+                    Some((va, _)) => {
+                        frame_out(va);
                         ipc::Message::new(1)
                     }
                     None => ipc::Message::new(1),
-                };
-                if let Some(f) = frame {
-                    let _ = cap::delete(f);
                 }
-                reply
             }
             net::TCP_CLOSE => {
                 let h = msg.word(0) as usize;
