@@ -1350,13 +1350,11 @@ Found by the suite earlier and not specific to this line (1efc1c1, worth taking 
 master on its own): procd never gave an ended program's memory back; 1,021 MiB went
 where 2 MiB go now, and the suite ran the VM out of memory after 183 tests.
 
-**A native service starts in `/`, which it may not write.** The store lets a service
-write only under its home, `/var/<name>`; a native program's working directory is `/`
-unless its parent gave it one, and there is no `/tmp` for it (`tmpfile()`: EACCES). The
-runner's patch works around it for itself (`mkdir` and `chdir` to `/var/uv-tests`). For
-Node as a workload this wants a rule, not a patch: proposed, not built — a service's
-first process starts in its home, and `TMPDIR`/`HOME` say so. It needs the program to
-learn its principal's home (procd knows the name; prism-posix does not ask yet).
+**A native service started in `/`, which it may not write** (the store lets a service
+write only under its home, `/var/<name>`; there is no `/tmp` for it, and `tmpfile()` got
+EACCES). Closed by the rule of the next section; the runner's patch keeps only a
+`tmpfile()` that falls back to a file of the working directory (musl's is fixed to
+`/tmp`, as glibc's is).
 
 The 114 that fail, by what they met (each group read from the run's log, not each test
 studied):
@@ -1376,6 +1374,41 @@ shows as a FIFO to `fstat`, `getsockopt(SO_TYPE)` answers, and libuv asks for
 `SO_REUSEADDR` on a UDP socket as it does on Linux (two live sockets on one port are
 still refused at `bind`). `pipe_ping_pong`, `udp_open` and `poll_duplex` pass run alone
 (`run uv-tests <test>`). `tools/regress_native.sh` at 417cb63: all six steps pass.
+
+## A native service's home (built 2026-12-04; no kernel change)
+
+A native service's first process starts **in its home**, `/var/<name>`, with `HOME` set
+to it and `TMPDIR` to `<home>/tmp`, a folder that is made if missing and **emptied at
+every start**. Children inherit all three as they inherit everything else (`posix_spawn`
+passes the working directory and the environment; a spawn that sets its own wins).
+A person's program still starts in `/` with an empty environment, and Linux workloads
+are untouched (linuxd has its own file tree and environment).
+
+How: the store, which owns the rule of where a home is (`casd/src/access.rs`, `home`),
+answers a new call, `store::HOME` (49): the caller's home and whether the caller is a
+service. prism-posix asks once, in a program no parent started that has the store
+(`fs.rs`, `service_home`), makes the folders, empties `tmp`, and starts there
+(`Files::new`, `environ`). A program without the `store` service has no files and gets
+none of this. The coordinator's brief had procd tell the program its home; the store
+does instead, because procd would have to repeat the store's rule, and the program
+info page (shared with the kernel's root process) stays as it is.
+
+Limits, as built:
+
+- **Emptying is by the first process of each start.** Two instances of one service
+  running at once (a service that is not `singleton`) would empty each other's `tmp`;
+  no native service does that today. If one comes, the folder wants to be per instance.
+- `tmpfile()` and `tmpnam()` of musl do not read `TMPDIR` (nor do glibc's): programs
+  that want a temporary file there ask for the folder, as Node and libuv do
+  (`uv_os_tmpdir`).
+- `/var/<name>` must be creatable by the service: the store allows it (its own home).
+
+Test: `run c-sock-check` (the service of `tools/regress_native.sh`) begins with six
+steps: the working directory and `HOME` are `/var/c-sock-check`; `TMPDIR` is its `tmp`;
+a file left there by the last start is gone and a new one can be written; a file named
+without a folder lands in the home; a file outside the home is refused (EACCES); a
+child has the same folder, `HOME` and `TMPDIR`. Run 2026-12-04: all pass, on a first
+start and on a restart of the service (which found the first start's file gone).
 
 ## Where the work stands (2026-11-30, third session)
 

@@ -1587,6 +1587,10 @@ pub mod store {
     /// Where bytes went since casd started, as `key value` lines (diagnostics: linuxd's
     /// /proc/prism-io, tools/bench_io.py reads it at each case's start and end).
     pub const IO_STATS: u64 = 48;
+    /// The caller's home folder: reply data[0] = 1 for a service (`/var/<name>`), 0 for a
+    /// person (`/home/<name>`), then the path. ENOENT for a caller that has none (the
+    /// machine, a guest). A native program asks at its start (prism-posix).
+    pub const HOME: u64 = 49;
     pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).

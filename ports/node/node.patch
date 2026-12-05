@@ -1,0 +1,308 @@
+diff --git a/common.gypi b/common.gypi
+index 2967d1e..527eca6 100644
+--- a/common.gypi
++++ b/common.gypi
+@@ -588,11 +588,11 @@
+           'NOMINMAX',
+         ],
+       }],
+-      [ 'OS in "linux freebsd openbsd solaris aix os400 openharmony zos"', {
++      [ 'OS in "linux freebsd openbsd solaris aix os400 openharmony zos prismos"', {
+         'cflags': [ '-pthread' ],
+         'ldflags': [ '-pthread' ],
+       }],
+-      [ 'OS in "linux freebsd openbsd solaris android aix os400 cloudabi openharmony zos"', {
++      [ 'OS in "linux freebsd openbsd solaris android aix os400 cloudabi openharmony zos prismos"', {
+         'cflags': [ '-Wall', '-Wextra', '-Wno-unused-parameter', ],
+         'cflags_cc': [
+           '-fno-rtti',
+@@ -611,7 +611,8 @@
+             'cflags': [ '-I/usr/local/include' ],
+             'ldflags': [ '-Wl,-z,wxneeded' ],
+           }],
+-          [ 'OS=="zos"', {
++          # PrismOS: programs are linked statically; nothing loads into them by name.
++          [ 'OS=="zos" or OS=="prismos"', {
+             'ldflags!': [ '-rdynamic' ],
+           }],
+           ['_toolset=="host"', {
+diff --git a/configure.py b/configure.py
+index a3769ff..7d93e60 100644
+--- a/configure.py
++++ b/configure.py
+@@ -45,7 +45,7 @@ from utils import SearchFiles
+ parser = argparse.ArgumentParser()
+ 
+ valid_os = ('win', 'mac', 'solaris', 'freebsd', 'openbsd', 'linux',
+-            'android', 'aix', 'cloudabi', 'os400', 'ios', 'openharmony')
++            'android', 'aix', 'cloudabi', 'os400', 'ios', 'openharmony', 'prismos')
+ valid_arch = ('arm', 'arm64', 'ia32', 'mips', 'mipsel', 'mips64el',
+               'ppc64', 'x64', 'x86', 'x86_64', 's390x', 'riscv64', 'loong64')
+ valid_arm_float_abi = ('soft', 'softfp', 'hard')
+diff --git a/deps/cares/cares.gyp b/deps/cares/cares.gyp
+index fee055c..f2eaf0f 100644
+--- a/deps/cares/cares.gyp
++++ b/deps/cares/cares.gyp
+@@ -217,7 +217,7 @@
+             '--std=gnu11'
+           ],
+         }],
+-        [ 'OS=="linux"', {
++        [ 'OS=="linux" or OS=="prismos"', {
+           'include_dirs': [ 'config/linux' ],
+           'sources': [ 'config/linux/ares_config.h' ]
+         }],
+diff --git a/deps/uv/uv.gyp b/deps/uv/uv.gyp
+index 760a3cd..6e5364d 100644
+--- a/deps/uv/uv.gyp
++++ b/deps/uv/uv.gyp
+@@ -278,6 +278,16 @@
+             '_DARWIN_UNLIMITED_SELECT=1',
+           ]
+         }],
++        # PrismOS (ports/libuv in the PrismOS repository): its own platform file, an
++        # epoll loop without io_uring.
++        [ 'OS=="prismos"', {
++          'defines': [ '_GNU_SOURCE' ],
++          'sources': [
++            'src/unix/prismos.c',
++            'src/unix/no-fsevents.c',
++            'src/unix/no-proctitle.c',
++          ],
++        }],
+         [ 'OS=="linux" or OS=="openharmony"', {
+           'defines': [ '_GNU_SOURCE' ],
+           'sources': [
+diff --git a/deps/uv/include/uv/unix.h b/deps/uv/include/uv/unix.h
+index c6ba419..4aef0f0 100644
+--- a/deps/uv/include/uv/unix.h
++++ b/deps/uv/include/uv/unix.h
+@@ -68,6 +68,8 @@
+       defined(__QNX__)    || \
+       defined(__GNU__)
+ # include "uv/posix.h"
++#elif defined(__prismos__)
++# include "uv/prismos.h"
+ #endif
+ 
+ #ifndef NI_MAXHOST
+diff --git a/deps/uv/src/unix/process.c b/deps/uv/src/unix/process.c
+index 539e7d9..eff1054 100644
+--- a/deps/uv/src/unix/process.c
++++ b/deps/uv/src/unix/process.c
+@@ -55,6 +55,10 @@
+ extern char **environ;
+ #endif
+ 
++#if defined(__prismos__)
++# include <spawn.h>
++#endif
++
+ #if defined(__linux__) || \
+     defined(__GNU__)
+ # include <grp.h>
+@@ -816,6 +820,118 @@ error:
+ }
+ #endif
+ 
++#if defined(__prismos__)
++/* PrismOS starts a program with posix_spawn; there is no fork. The child's C library
++ * carries the file actions out before main and then closes what is close-on-exec, so
++ * the parent needs no pipe to learn that the program has started: posix_spawn returns
++ * when it has, or with the reason it could not. No users, groups or sessions exist to
++ * switch to: those options are refused. */
++static int uv__spawn_prismos(const uv_process_options_t* options,
++                             int stdio_count,
++                             int (*pipes)[2],
++                             pid_t* pid) {
++  posix_spawn_file_actions_t actions;
++  posix_spawnattr_t attrs;
++  sigset_t set;
++  char** env;
++  int use_fd;
++  int fd2;
++  int err;
++  int fd;
++
++  if (options->flags & (UV_PROCESS_SETUID | UV_PROCESS_SETGID | UV_PROCESS_DETACHED))
++    return UV_ENOTSUP;
++
++  err = posix_spawnattr_init(&attrs);
++  if (err != 0)
++    return UV__ERR(err);
++  err = posix_spawn_file_actions_init(&actions);
++  if (err != 0) {
++    posix_spawnattr_destroy(&attrs);
++    return UV__ERR(err);
++  }
++
++  /* The child starts with no signal blocked and every action the default. */
++  sigemptyset(&set);
++  err = posix_spawnattr_setsigmask(&attrs, &set);
++  if (err == 0) {
++    sigfillset(&set);
++    err = posix_spawnattr_setsigdefault(&attrs, &set);
++  }
++  if (err == 0)
++    err = posix_spawnattr_setflags(&attrs,
++                                   POSIX_SPAWN_SETSIGMASK | POSIX_SPAWN_SETSIGDEF);
++  if (err == 0 && options->cwd != NULL)
++    err = posix_spawn_file_actions_addchdir_np(&actions, options->cwd);
++  if (err != 0)
++    goto out;
++
++  /* As in the fork path: first move what would be overwritten out of the way... */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < 0 || use_fd >= fd)
++      continue;
++    use_fd = stdio_count;
++    for (fd2 = 0; fd2 < stdio_count; fd2++) {
++      if (pipes[fd2][1] == use_fd) {
++        use_fd++;
++        fd2 = 0;
++      }
++    }
++    err = posix_spawn_file_actions_adddup2(&actions, pipes[fd][1], use_fd);
++    if (err != 0)
++      goto out;
++    pipes[fd][1] = use_fd;
++  }
++
++  /* ...then put each descriptor in its place... */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < 0) {
++      if (fd >= 3)
++        continue;
++      err = posix_spawn_file_actions_addopen(&actions,
++                                             fd,
++                                             "/dev/null",
++                                             fd == 0 ? O_RDONLY : O_RDWR,
++                                             0);
++      if (err != 0)
++        goto out;
++      continue;
++    }
++    /* A dup2 onto itself keeps the descriptor across the spawn. */
++    err = posix_spawn_file_actions_adddup2(&actions, use_fd, fd);
++    if (err != 0)
++      goto out;
++    uv__nonblock_fcntl(use_fd, 0);
++  }
++
++  /* ...and close the copies. */
++  for (fd = 0; fd < stdio_count; fd++) {
++    use_fd = pipes[fd][1];
++    if (use_fd < stdio_count)
++      continue;
++    for (fd2 = 0; fd2 < fd; fd2++) {
++      if (pipes[fd2][1] == use_fd)
++        break;
++    }
++    if (fd2 < fd)
++      continue;
++    err = posix_spawn_file_actions_addclose(&actions, use_fd);
++    if (err != 0)
++      goto out;
++  }
++
++  env = options->env != NULL ? options->env : environ;
++  err = posix_spawnp(pid, options->file, &actions, &attrs, options->args, env);
++
++out:
++  posix_spawn_file_actions_destroy(&actions);
++  posix_spawnattr_destroy(&attrs);
++  return UV__ERR(err);
++}
++#endif  /* __prismos__ */
++
+ static int uv__spawn_and_init_child_fork(const uv_process_options_t* options,
+                                          int stdio_count,
+                                          int (*pipes)[2],
+@@ -869,6 +985,12 @@ static int uv__spawn_and_init_child(
+   int exec_errorno;
+   ssize_t r;
+ 
++#if defined(__prismos__)
++  (void) loop;
++  if (1)
++    return uv__spawn_prismos(options, stdio_count, pipes, pid);
++#endif
++
+ #if defined(__APPLE__)
+   uv_once(&posix_spawn_init_once, uv__spawn_init_posix_spawn);
+ 
+diff --git a/deps/v8/include/v8config.h b/deps/v8/include/v8config.h
+index d8978c2..7b4aa62 100644
+--- a/deps/v8/include/v8config.h
++++ b/deps/v8/include/v8config.h
+@@ -89,6 +89,7 @@ path. Add it with -I<path> to the command line
+ //  V8_OS_NETBSD        - NetBSD
+ //  V8_OS_OPENBSD       - OpenBSD
+ //  V8_OS_POSIX         - POSIX compatible (mostly everything except Windows)
++//  V8_OS_PRISMOS       - PrismOS (native programs: musl on prism-posix)
+ //  V8_OS_QNX           - QNX Neutrino
+ //  V8_OS_SOLARIS       - Sun Solaris and OpenSolaris
+ //  V8_OS_STARBOARD     - Starboard (platform abstraction for Cobalt)
+@@ -175,6 +176,11 @@ path. Add it with -I<path> to the command line
+ # define V8_OS_QNX 1
+ # define V8_OS_STRING "qnx"
+ 
++#elif defined(__prismos__)
++# define V8_OS_POSIX 1
++# define V8_OS_PRISMOS 1
++# define V8_OS_STRING "prismos"
++
+ #elif defined(_WIN32)
+ # define V8_OS_WIN 1
+ # define V8_OS_STRING "windows"
+diff --git a/deps/v8/src/base/platform/platform-posix.cc b/deps/v8/src/base/platform/platform-posix.cc
+index 9363910..fcacaeb 100644
+--- a/deps/v8/src/base/platform/platform-posix.cc
++++ b/deps/v8/src/base/platform/platform-posix.cc
+@@ -941,7 +941,7 @@ int OS::GetCurrentThreadIdInternal() {
+   return static_cast<int>(zx_thread_self());
+ #elif V8_OS_SOLARIS
+   return static_cast<int>(pthread_self());
+-#elif V8_OS_ZOS
++#elif V8_OS_ZOS || V8_OS_PRISMOS
+   return gettid();
+ #else
+   return static_cast<int>(reinterpret_cast<intptr_t>(pthread_self()));
+diff --git a/tools/v8_gypfiles/d8.gyp b/tools/v8_gypfiles/d8.gyp
+index f59a155..bc80b36 100644
+--- a/tools/v8_gypfiles/d8.gyp
++++ b/tools/v8_gypfiles/d8.gyp
+@@ -34,13 +34,10 @@
+       'conditions': [
+         [ 'want_separate_host_toolset==1', {
+           'toolsets': [ 'target', ],
+-          'dependencies': [
+-            'd8_js2c#host',
+-          ],
+         }],
+         ['(OS=="linux" or OS=="mac" or OS=="freebsd" or OS=="netbsd" \
+            or OS=="openbsd" or OS=="solaris" or OS=="android" \
+-           or OS=="qnx" or OS=="aix" or OS=="os400" or OS=="openharmony")', {
++           or OS=="qnx" or OS=="aix" or OS=="os400" or OS=="openharmony"            or OS=="prismos")', {
+              'sources': [ '<(V8_ROOT)/src/d8/d8-posix.cc', ]
+            }],
+         [ 'OS=="win"', {
+diff --git a/tools/v8_gypfiles/v8.gyp b/tools/v8_gypfiles/v8.gyp
+index fd8394b..08f9230 100644
+--- a/tools/v8_gypfiles/v8.gyp
++++ b/tools/v8_gypfiles/v8.gyp
+@@ -1527,6 +1527,12 @@
+             }],
+           ],
+         }],
++        ['OS=="prismos"', {
++          'sources': [
++            '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',
++            '<(V8_ROOT)/src/base/platform/platform-prismos.cc',
++          ],
++        }],
+         ['OS=="linux" or OS=="openharmony"', {
+           'sources': [
+             '<(V8_ROOT)/src/base/debug/stack_trace_posix.cc',

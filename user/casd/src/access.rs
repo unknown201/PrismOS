@@ -173,6 +173,11 @@ impl Access {
         self.person(c).map(|p| if p.service { alloc::format!("/var/{}", p.name) } else { alloc::format!("/home/{}", p.name) })
     }
 
+    /// Whether the caller is a service.
+    pub fn is_service(&self, c: Caller) -> bool {
+        self.person(c).is_some_and(|p| p.service)
+    }
+
     /// `~` at the start of a path is the caller's home (the root for the machine and guests).
     pub fn expand(&self, c: Caller, path: &str) -> String {
         let t = path.trim();

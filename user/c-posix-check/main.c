@@ -143,6 +143,14 @@ static int socket_child(const char *what, const char *arg)
 		snprintf(reply, sizeof reply, "ac:%s", buf);
 		return write(c, reply, 5) == 5 ? 0 : 32;
 	}
+	if (!strcmp(what, "sockhome")) {
+		/* A child is where its parent is and has its parent's HOME and TMPDIR. */
+		const char *home = getenv("HOME"), *tmp = getenv("TMPDIR");
+		if (!home || !tmp) return 50;
+		if (!getcwd(buf, sizeof buf) || strcmp(buf, home)) return 51;
+		snprintf(reply, sizeof reply, "%s/tmp", home);
+		return strcmp(tmp, reply) ? 52 : 0;
+	}
 	if (!strcmp(what, "sockhold")) {
 		/* Holds the connection it was handed and does nothing with it. */
 		sleep(60);
@@ -581,6 +589,40 @@ static void cancellation(void)
 
 /* --- TCP sockets across posix_spawn (as the workload c-sock-check) ------------------------ */
 
+/* A service's first process starts in its home, the only folder the store lets it write
+ * (/var/<name>), with HOME naming it and TMPDIR a tmp folder in it that is empty at start. */
+static void service_home(void)
+{
+	char cwd[128] = "", path[200];
+	const char *home = getenv("HOME"), *tmp = getenv("TMPDIR");
+	int ok = getcwd(cwd, sizeof cwd) && home && !strcmp(cwd, home) && !strcmp(home, "/var/c-sock-check");
+	step("a service starts in its home", ok, "cwd %s, HOME %s", cwd, home ? home : "(none)");
+	ok = tmp && !strncmp(tmp, cwd, strlen(cwd)) && !strcmp(tmp + strlen(cwd), "/tmp");
+	step("TMPDIR is the tmp folder in it", ok, "%s", tmp ? tmp : "(none)");
+	if (!home || !tmp) return;
+	/* What an earlier run left is gone; a file is left for the next run to miss. */
+	snprintf(path, sizeof path, "%s/left-by-a-run", tmp);
+	int gone = access(path, F_OK) == -1 && errno == ENOENT;
+	int fd = open(path, O_WRONLY | O_CREAT, 0600);
+	ok = fd >= 0 && write(fd, "x", 1) == 1;
+	if (fd >= 0) close(fd);
+	step("the tmp folder is empty at start and can be written", gone && ok, "left over: %s, errno %d", gone ? "no" : "yes", errno);
+	/* A path without a folder is in the home. */
+	fd = open("home-check", O_WRONLY | O_CREAT | O_TRUNC, 0600);
+	snprintf(path, sizeof path, "%s/home-check", home);
+	ok = fd >= 0 && access(path, F_OK) == 0;
+	if (fd >= 0) close(fd);
+	unlink("home-check");
+	step("a file named without a folder is made in the home", ok, "errno %d", errno);
+	/* Outside the home the store refuses, as before. */
+	fd = open("/outside-the-home", O_WRONLY | O_CREAT, 0600);
+	step("outside its home a service may not write", fd == -1 && errno == EACCES, "fd %d errno %d", fd, errno);
+	if (fd >= 0) close(fd);
+	self = "c-sock-child";
+	int rc = finish(start("sockhome", "", -1, -1));
+	step("a child has its parent's folder, HOME and TMPDIR", rc == 0, "exit %d", rc);
+}
+
 static void sockets(void)
 {
 	self = "c-sock-child";
@@ -664,6 +706,7 @@ static void sockets(void)
 int main(int argc, char **argv)
 {
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {
+		service_home();
 		sockets();
 		if (failed) {
 			printf("c-posix-check: %d step(s) FAILED\n", failed);
