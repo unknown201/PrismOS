@@ -228,6 +228,10 @@ def stage(names):
         r = subprocess.run(['cargo', 'xtask', 'sdk-add', str(exe), str(manifest)], cwd=ROOT)
         if r.returncode:
             sys.exit(f'build_node: sdk-add {name} failed')
+        if name == 'node':
+            # Its service manifests (the HTTP server of the measurements, the TCP check).
+            for extra in sorted((ROOT / 'ports/node/manifests').glob('*.manifest.toml')):
+                shutil.copyfile(extra, OUT / 'sdk-programs' / extra.name)
 
 
 def ninja(targets):

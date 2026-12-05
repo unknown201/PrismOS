@@ -1525,6 +1525,86 @@ the grant). Both are in `tools/regress_native.sh`.
 measure its stack; ENOSYS ends the probe at once and V8 gets the stack's top, which is
 what it uses. Left as it is.
 
+## Node on PrismOS (2026-12-05; native, no linuxd)
+
+`node` 26.13.1 is built for PrismOS with the SDK, linked statically against the native C
+library, and runs in QEMU as a native program: V8 with its compilers on (the
+write-execute grant, K9) or with `--jitless`, libuv on the epoll backend, OpenSSL
+(no assembly), zlib, c-ares, llhttp, nghttp2.
+
+```
+python tools/build_node.py configure && python tools/build_node.py host
+python tools/build_node.py ninja mksnapshot && python tools/build_node.py stage mksnapshot
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/node_snapshot.py                      # V8's snapshot, made in QEMU
+python tools/build_node.py ninja node && python tools/build_node.py stage node
+cargo xtask probe-boot --service redis --service node-probe --service node-serve
+```
+
+The build: 1,580 ninja steps, none failing. Configured without ICU, the inspector, npm,
+Node's own start-up snapshot and code cache, SQLite, FFI, amaro and Temporal
+(`CONFIGURE` in tools/build_node.py); each is a later item, not a known obstacle. The
+program is 81 MiB with symbols. Two fixes beyond the V8 stage: `src/debug_utils.cc` (no
+`execinfo.h` here), and `configure.py` reading the OpenSSL version with the SDK compiler
+on a Windows build machine (it split the compiler's path as a Unix shell would, got
+version 0, and built the wrong half of `ncrypto`). `ports/node/node.patch` is now 12
+files. ninja does not know the SDK's libraries: after `cargo xtask sdk` delete
+`out/node-work/out/Release/{node,d8,mksnapshot}` so they are linked again (a
+`mksnapshot` linked before K9 kept the old libc and failed as before).
+
+What was run (QEMU, WHPX, 2 CPUs; every line's output read in the serial log):
+
+| Case | Command at the console | Result |
+|---|---|---|
+| first run | `run node -e console.log(1+1)`; the same with `--jitless`; `run node -p process.version+process.platform+process.arch` | `2`; `4` (2+2); `v26.13.1prismosx64` |
+| files | `writeFileSync`, `appendFileSync`, `readFileSync`, `statSync`, `fs.promises.readFile` (the thread pool), `unlinkSync`, `existsSync` on `/tmp/n.txt` | `fs-sync abcdef 6`, `fs-async abcdef`, `fs-gone true` |
+| timers | `setTimeout` 100 ms, `setInterval` three times, `setImmediate`, a promise | `micro`, `immediate`, `interval 3`, `timer true` |
+| the rest of a first look | a loop; `typeof WebAssembly`; `os.cpus().length`; SHA-256 of `a`; `zlib.gzipSync` | `loop 89999995`; `object`; `2`; `ca978112`; `24` |
+| TCP | `run node-native-echo`: a `net` server on 127.0.0.1:9000 that echoes and its client, in one service | `node-native: echo ping-over-tcp` |
+| HTTP | `python tools/test_app_compat.py node-native-serve node-jitless-serve node-serve posix-serve --load` | all four answer `GET /probe` with 200 |
+
+The service manifests are in `ports/node/manifests` (`stage node` puts them on the
+volume): `jit = "write-execute"`, `kind = "service"`, `network = "dhcp"`, and the script
+in `args` after `-e` (written without spaces: procd splits `args` at white space, and
+there is not yet a way to install a script file beside a native program).
+
+Notices that remain at each start: calls 302 (`prlimit64`), 97 (`getrlimit`), 157
+(`prctl`) and 25 (`mremap`) answer ENOSYS, and Node goes on without them.
+
+### Measured against Node under linuxd
+
+The same Node version (26.13.1; the Linux one is nodejs.org's build, with ICU and its
+start-up snapshot, which this build does not have), the same QEMU (WHPX, 2 CPUs), one
+run each on 2026-12-05, so differences of a few percent mean nothing.
+
+HTTP hello (`--load`: keep-alive GETs from this PC for 10 s):
+
+| Server | 1 connection | 16 connections |
+|---|---|---|
+| native Node, compilers on | 2,406 requests/s, median 0.39 ms, p99 0.68 ms | 6,746 requests/s, median 2.07 ms, p99 4.53 ms |
+| native Node, `--jitless` | 2,258 requests/s, median 0.41 ms, p99 0.74 ms | 4,120 requests/s, median 3.58 ms, p99 7.49 ms |
+| Node under linuxd | 1,975 requests/s, median 0.49 ms, p99 0.84 ms | 7,261 requests/s, median 1.89 ms, p99 4.64 ms |
+| posix-serve (native, Rust, for scale) | 2,651 requests/s, median 0.34 ms, p99 0.61 ms | 8,879 requests/s, median 1.53 ms, p99 4.40 ms |
+
+A loop of 100 million additions in a function, timed by the script itself, and the time
+from the start of the process to the script's first line:
+
+| Runtime | loop | start to script |
+|---|---|---|
+| native Node, compilers on (two runs) | 98 ms, 100 ms | 64 ms, 62 ms |
+| native Node, `--jitless` | 889 ms | 52 ms |
+| Node under linuxd (two runs) | 128 ms, 109 ms | 67 ms, 61 ms |
+
+Read plainly: the native Node is level with Node under linuxd on this small server (ahead
+on one connection, behind on sixteen, both within what one run can show), and compiled
+code runs at the same speed either way, as it should. `--jitless` costs about nine times
+on a hot loop and about 40% of the requests on sixteen connections. Where the sixteen-
+connection difference comes from has not been looked at.
+
+Not done yet: Node's own test suite; `child_process`, `worker_threads`, `dns`, `https`
+and `fetch` have not been tried; the libuv suite was last run whole at 417cb63; a script
+file beside a program; ICU.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

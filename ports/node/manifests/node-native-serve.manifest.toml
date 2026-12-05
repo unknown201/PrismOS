@@ -1,0 +1,17 @@
+# The native Node as the tiny HTTP server of the measurements, the twin of node-serve
+# (Node under linuxd) and posix-serve: port 8080 of an address of its own.
+# (docs/proposals/2026-11-29-native-node.md, "Node on PrismOS"). Staged by
+# `python tools/build_node.py stage node`. The script has no spaces: procd splits `args`
+# at white space.
+[program]
+name = "node-native-serve"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-native-serve"
+binary = "node"
+args = "-e require('http').createServer((q,r)=>{r.writeHead(200,{'Content-Type':'text/plain'});r.end('hello\x20from\x20node\x0a')}).listen(8080,'0.0.0.0',()=>console.log('node-native:\x20serving\x20on\x208080'))"
+services = ["net", "store", "spawn"]
