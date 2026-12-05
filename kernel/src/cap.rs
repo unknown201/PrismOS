@@ -21,6 +21,9 @@ pub enum Object {
     Notification(Arc<Notification>),
     Interrupt(Arc<Interrupt>),
     IrqControl,
+    /// Restart and power off (`Reboot`), apart from IRQ_CONTROL: the drivers hold that
+    /// one, init alone this (review 3 H4 step 2).
+    PowerControl,
 }
 
 impl Object {
@@ -37,6 +40,7 @@ impl Object {
             Object::Notification(_) => ObjectKind::Notification,
             Object::Interrupt(_) => ObjectKind::Interrupt,
             Object::IrqControl => ObjectKind::IrqControl,
+            Object::PowerControl => ObjectKind::PowerControl,
         }
     }
 }
@@ -215,6 +219,13 @@ impl CapTable {
     pub fn irq_control(&self, slot: CapSlot) -> Result<(), Error> {
         match &self.get(slot)?.object {
             Object::IrqControl => Ok(()),
+            _ => Err(Error::WrongObjectType),
+        }
+    }
+
+    pub fn power_control(&self, slot: CapSlot) -> Result<(), Error> {
+        match &self.get(slot)?.object {
+            Object::PowerControl => Ok(()),
             _ => Err(Error::WrongObjectType),
         }
     }

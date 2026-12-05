@@ -135,6 +135,8 @@ pub fn create(info: &BootInfo) -> Arc<Process> {
             .unwrap();
         caps.insert(slots::IRQ_CONTROL, Capability::new(Object::IrqControl, Rights::ALL))
             .unwrap();
+        caps.insert(slots::POWER, Capability::new(Object::PowerControl, Rights::ALL))
+            .unwrap();
         caps.insert(
             slots::IO_PORTS,
             Capability::new(

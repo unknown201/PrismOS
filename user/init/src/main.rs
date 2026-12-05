@@ -179,7 +179,7 @@ fn last_words() {
 fn power_off() {
     quiesce_shares();
     last_words();
-    let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 1);
+    let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::POWER as u64, 1);
 }
 
 /// The power button: pressed, the node turns off (as `svc poweroff`). The button is ACPI's
@@ -195,7 +195,7 @@ extern "C" fn power_button_thread(_arg: u64) -> ! {
             let _ = ipc::wait(ntf);
         }
     };
-    let info = syscall2(Syscall::Reboot, slots::IRQ_CONTROL as u64, 2);
+    let info = syscall2(Syscall::Reboot, slots::POWER as u64, 2);
     if info <= 0 {
         park();
     }
@@ -1010,7 +1010,7 @@ fn serve(ep: CapSlot) -> ! {
                 last_words();
                 // 0: a restart (1 would turn it off, 2 only read the power button; the word
                 // was left unset, so whatever was in the register chose: review 3, L1).
-                let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, 0);
+                let _ = prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::POWER as u64, 0);
                 ipc::Message::new(1).bytes(b"reboot failed")
             }
             svc::HOST => {

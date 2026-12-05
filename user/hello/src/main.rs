@@ -380,6 +380,16 @@ fn devmem_probe() -> alloc::string::String {
         }
         None => out.push_str(" straddle=? (no AHCI controller)"),
     }
+    // H4 step 2: a driver's IRQ_CONTROL no longer restarts or turns off the machine, nor
+    // reads the power button (`Reboot` takes init's PowerControl capability). Asked last:
+    // where it is not refused the machine goes down here, and the test sees no line.
+    for (what, how) in [("button", 2u64), ("poweroff", 1), ("reboot", 0)] {
+        let r = prism_rt::sys::check(prism_rt::sys::syscall2(prism_abi::Syscall::Reboot, slots::IRQ_CONTROL as u64, how));
+        out.push_str(&alloc::format!(" {what}={}", match r {
+            Ok(v) => alloc::format!("allowed({v})"),
+            Err(e) => alloc::format!("{e:?}"),
+        }));
+    }
     out
 }
 

@@ -839,7 +839,9 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             ok(with_user(b, c, false, |blob| crate::migrate::import(&target, &proc_, blob, d))??)
         }
         Syscall::Reboot => {
-            proc_.caps.lock().irq_control(a as u32)?;
+            // Its own capability (review 3 H4 step 2): IRQ_CONTROL, which every driver
+            // holds, no longer restarts or turns off the machine.
+            proc_.caps.lock().power_control(a as u32)?;
             // b: 0 restart, 1 power off, 2 read the power button; anything else is a caller's
             // mistake, not a restart (review 3, L1).
             if b > 2 {
