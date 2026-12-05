@@ -2233,13 +2233,21 @@ fn serve(ep: CapSlot) -> ! {
                 trace_stage(my_net, h, 3, "first recv");
                 // Never take more than the caller keeps: what it drops would be lost.
                 let want = if msg.len() >= 2 && msg.word(1) != 0 { (msg.word(1) as usize).min(net::MAX_BYTES) } else { net::MAX_BYTES };
+                // As for a small TCP_RECV_FRAME: taking a little opens the window by nothing
+                // worth an update, so the poll thread is woken only when the buffer was at
+                // least half full (a wake-up per read cost the native libc's servers a
+                // signal, a thread on another CPU and its turn at the stack's lock, which
+                // the send that follows a request's read then waited for).
                 let got = with_conn_recv(my_net, h, |s| {
+                    let update = s.recv_queue() * 2 >= s.recv_capacity();
                     let n = if s.can_recv() { s.recv_slice(&mut scratch[..want]).unwrap_or(0) } else { 0 };
-                    ((n, n == 0 && peer_finished(s)), n)
+                    ((n, n == 0 && peer_finished(s), update), n)
                 });
-                kick();
+                if got.is_none_or(|g| g.2) {
+                    kick();
+                }
                 match got {
-                    Some((n, finished)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).bytes(&scratch[..n]),
+                    Some((n, finished, _)) => ipc::Message::new(0).word(if finished { net::TCP_FINISHED } else { net::TCP_OPEN }).bytes(&scratch[..n]),
                     None => ipc::Message::new(1),
                 }
             }
