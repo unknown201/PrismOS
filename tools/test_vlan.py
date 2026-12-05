@@ -247,7 +247,11 @@ def main():
             command('stop vlan-mix', 8)
             check('vlan-mix stopped: every component ended', seen[mark:].count('ended with its workload') == 2 and 'vlan-mix/linux killed' in seen[mark:], seen[mark:])
             listing = command_whole('net')
-            check('vlan-mix stopped: its interfaces are gone', '10.9.125.21' not in listing and '10.0.2.61' not in listing, listing)
+            # Its interfaces only: a `tcp` line of vlan-d's may still name 10.9.125.21 as the
+            # far end of a connection closing (LAST-ACK) after vlan-mix ended.
+            interfaces = [l for l in listing.splitlines() if l.lstrip().startswith('workload ')]
+            interfaces = ' | '.join(interfaces)
+            check('vlan-mix stopped: its interfaces are gone', '10.9.125.21' not in interfaces and '10.0.2.61' not in interfaces, listing)
             mark = len(seen)
             command('run vlan-mix')
             check('vlan-mix again: the VLAN through the second network', wait_for_after(mark, 'vlan-probe mix-vlan: 10.9.125.10 answered', 90), seen[mark:])
