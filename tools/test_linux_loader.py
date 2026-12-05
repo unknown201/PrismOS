@@ -578,7 +578,11 @@ def main():
                 # Roadmap 4g (ADR-018): programs of different principals, one instance each.
                 # The beat program must not notice the others: the outsider's kill(-1), a
                 # program eating its budget, or a busy program's instance being stopped.
+                # Second, what a program's own output costs it and the beat (eighty lines at
+                # the console: 5.6 s when the console service scrolled the framebuffer in its
+                # server loop, at the services' priority).
                 cases = [('run isolation-beat', b'python-probe: isolation beat started'),
+                         ('run python-probe -S -B /isolation.py console', b'python-probe: console lines OK'),
                          ('run isolation-load', b'python-probe: isolation load up'),
                          ('run python-probe -S -B /isolation.py outsider', b'python-probe: isolation outsider OK'),
                          # Its instance runs out of its principal's budget, not the node's
@@ -707,13 +711,19 @@ def main():
                     'try: m.madvise(mmap.MADV_DONTFORK,0,P)',
                     'except OSError as e: bad=e.errno!=22',
                     'assert not bad,"MADV_DONTFORK was not EINVAL"',
-                    'b=free()',
-                    'for i in range(20):',
-                    '~pid=os.fork()',
-                    '~if pid==0: x=bytearray(4<<20); os._exit(0)',
-                    '~os.waitpid(pid,0)',
-                    'time.sleep(2)',
-                    'a=free()',
+                    # (A leak grows with every round. What one round keeps once, linuxd's
+                    # serve thread of a CPU on its first forks, its allocator's cache of some
+                    # 2.3 MiB, does not: a round for each of them, and one more.)
+                    'for r in range(os.cpu_count()+2):',
+                    '~b=free()',
+                    '~for i in range(20):',
+                    '~~pid=os.fork()',
+                    '~~if pid==0: x=bytearray(4<<20); os._exit(0)',
+                    '~~os.waitpid(pid,0)',
+                    '~time.sleep(2)',
+                    '~a=free()',
+                    '~if a>=b-2048: break',
+                    'print("python-probe: fork/exit loop round %d: MemFree %d -> %d kB" % (r+1,b,a))',
                     'assert a>=b-2048,"fork/exit loop kept memory: MemFree %d -> %d kB" % (b,a)',
                     'print("madvise" + "-check: OK (MemFree %d -> %d kB after 20 forks touching 4 MiB)" % (b,a))',
                 ]

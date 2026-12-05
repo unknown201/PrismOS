@@ -2,6 +2,9 @@
 
 #![no_std]
 
+extern crate alloc;
+
+use alloc::vec::Vec;
 use core::fmt;
 
 use noto_sans_mono_bitmap::{FontWeight, RasterHeight, RasterizedChar, get_raster, get_raster_width};
@@ -162,6 +165,109 @@ impl<'a> TextRenderer<'a> {
                 self.draw_char(r);
             }
         }
+    }
+}
+
+impl TextRenderer<'_> {
+    /// Make the screen show the characters of `want` (rows of `columns()` cells, as
+    /// `TextGrid::copy_to` gives them): only the cells that differ from `shown`, which
+    /// is brought up to date, are drawn. Nothing is read from the framebuffer.
+    pub fn show(&mut self, want: &[u8], shown: &mut [u8]) {
+        let cols = self.columns();
+        for (i, (&w, s)) in want.iter().zip(shown.iter_mut()).enumerate() {
+            if w == *s {
+                continue;
+            }
+            *s = w;
+            self.x = MARGIN + (i % cols) * self.char_w;
+            self.y = MARGIN + (i / cols) * self.char_h;
+            self.erase_cell();
+            if w != b' ' && w != 0 {
+                let r = get_raster(w as char, FONT_WEIGHT, FONT_HEIGHT).unwrap_or_else(|| get_raster('?', FONT_WEIGHT, FONT_HEIGHT).unwrap());
+                self.draw_char(r);
+            }
+        }
+    }
+}
+
+/// The text of a scrolling terminal as characters, apart from any screen: written at
+/// memory speed, and shown by `TextRenderer::show` whenever there is time. (Scrolling
+/// the pixels themselves read the whole framebuffer back for every line: 130 ms a line
+/// at 1280x800 under QEMU, in the console service, above every program.)
+pub struct TextGrid {
+    cols: usize,
+    rows: usize,
+    /// Row `r` on screen is row `(top + r) % rows` here.
+    cells: Vec<u8>,
+    top: usize,
+    x: usize,
+    y: usize,
+}
+
+impl TextGrid {
+    pub fn new(cols: usize, rows: usize) -> TextGrid {
+        let (cols, rows) = (cols.max(1), rows.max(1));
+        TextGrid { cols, rows, cells: alloc::vec![b' '; cols * rows], top: 0, x: 0, y: 0 }
+    }
+
+    pub fn clear(&mut self) {
+        self.cells.fill(b' ');
+        (self.top, self.x, self.y) = (0, 0, 0);
+    }
+
+    fn at(&mut self, x: usize, y: usize) -> &mut u8 {
+        let row = (self.top + y) % self.rows;
+        &mut self.cells[row * self.cols + x]
+    }
+
+    fn newline(&mut self) {
+        self.x = 0;
+        self.y += 1;
+        if self.y == self.rows {
+            // The top row becomes the new, empty last one.
+            self.y -= 1;
+            for x in 0..self.cols {
+                *self.at(x, 0) = b' ';
+            }
+            self.top = (self.top + 1) % self.rows;
+        }
+    }
+
+    pub fn write_byte(&mut self, b: u8) {
+        match b {
+            10 => self.newline(),
+            13 => self.x = 0,
+            9 => self.x = (self.x / 4 + 1) * 4,
+            8 | 0x7f => {
+                if self.x >= 1 {
+                    self.x = self.x.min(self.cols) - 1;
+                    *self.at(self.x, self.y) = b' ';
+                }
+            }
+            b => {
+                if self.x >= self.cols {
+                    self.newline();
+                }
+                *self.at(self.x, self.y) = b;
+                self.x += 1;
+            }
+        }
+    }
+
+    /// The screen's rows from the top, `cols * rows` cells.
+    pub fn copy_to(&self, out: &mut [u8]) {
+        let split = self.top * self.cols;
+        let tail = self.cells.len() - split;
+        out[..tail].copy_from_slice(&self.cells[split..]);
+        out[tail..].copy_from_slice(&self.cells[..split]);
+    }
+
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
     }
 }
 

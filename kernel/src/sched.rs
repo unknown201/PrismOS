@@ -108,9 +108,9 @@ fn publish_queued(sched: &Scheduler) {
     let me = crate::cpu::current() as usize;
     let n = sched.queues.iter().map(|q| q.len() as u64).sum();
     QUEUED[me].store(n, Ordering::Relaxed);
-    // What an idle CPU could take: ready and not pinned. Pinned threads (linuxd's serve
+    // What an idle CPU could take: ready, not pinned and not just arrived for this CPU. Pinned threads (linuxd's serve
     // threads, a driver's) wait here whatever an idle CPU asks.
-    let takeable = sched.queues.iter().flatten().filter(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed)).count();
+    let takeable = sched.queues.iter().flatten().filter(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && !t.arriving.load(Ordering::Relaxed)).count();
     STEALABLE[me].store(takeable as u64, Ordering::Relaxed);
 }
 
@@ -190,6 +190,7 @@ fn make_idle() {
         in_fault: core::sync::atomic::AtomicBool::new(false),
         pinned: core::sync::atomic::AtomicBool::new(false),
         stolen_at: core::sync::atomic::AtomicU64::new(0),
+        arriving: core::sync::atomic::AtomicBool::new(false),
         linux_call: [const { core::sync::atomic::AtomicU64::new(0) }; 2],
         fpu: crate::obj::FpuArea::initial(),
     });
@@ -223,6 +224,12 @@ pub fn move_current(to: u32) {
             *v = (to, 0, now);
         }
     }
+    // It goes there for something only that CPU can do (an endpoint or a notification
+    // that CPU owns, its supervisor): stolen before it has run there, it would only ask
+    // to move again. A Linux program whose linuxd instance served on one CPU was stolen
+    // back 209 times over one stat, 1.07 s, while services of a higher priority kept
+    // that CPU (the isolation test's beat).
+    cur.arriving.store(true, Ordering::Relaxed);
     cur.set_state(ThreadState::Moving);
     sched.moving.push((cur, to));
     sched.need_resched = true;
@@ -543,7 +550,7 @@ pub fn give_work(thief: u32) {
         for q in sched.queues.iter_mut().rev() {
             // Pinned threads stay; stale entries are skipped here and dropped by `pick_next`.
             let now = crate::arch::x86_64::tsc::uptime_us();
-            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && now.saturating_sub(t.stolen_at.load(Ordering::Relaxed)) >= STEAL_HOLD_US) {
+            if let Some(i) = q.iter().position(|t| t.state() == ThreadState::Ready && !t.pinned.load(Ordering::Relaxed) && !t.arriving.load(Ordering::Relaxed) && now.saturating_sub(t.stolen_at.load(Ordering::Relaxed)) >= STEAL_HOLD_US) {
                 found = q.remove(i);
                 break;
             }
@@ -560,8 +567,8 @@ pub fn give_work(thief: u32) {
     if let Some(t) = taken {
         STOLEN.fetch_add(1, Ordering::Relaxed);
         t.stolen_at.store(crate::arch::x86_64::tsc::uptime_us(), Ordering::Relaxed);
-        // A foreign (Linux) thread needs no particular CPU: its supervisor is served on
-        // every one. The thief's CPU becomes its home, so its next wake-up keeps it there
+        // A foreign (Linux) thread needs no particular CPU between its calls (its supervisor
+        // serves on every one, or the thread moves to the one that serves when it calls). The thief's CPU becomes its home, so its next wake-up keeps it there
         // and the machine stays balanced; a native thread goes back to its objects.
         if t.is_foreign() {
             t.home.store(thief, Ordering::Relaxed);
@@ -706,6 +713,7 @@ fn finish_entry(frame: &mut TrapFrame) -> *mut TrapFrame {
 }
 
 fn switch_to(sched: &mut Scheduler, next: Arc<Thread>) -> *mut TrapFrame {
+    next.arriving.store(false, Ordering::Relaxed);
     let frame_ptr = {
         let mut s = next.sched.borrow();
         next.set_state(ThreadState::Running);
