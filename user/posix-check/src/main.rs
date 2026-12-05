@@ -18,6 +18,7 @@ mod io;
 mod maps;
 mod serve;
 mod threads;
+mod watch_abuse;
 
 prism_rt::entry!(main);
 
@@ -273,6 +274,12 @@ fn main(_arg: u64) {
         }
         say(&if k.failed == 0 { format!("posix-check: {what} OK\n") } else { format!("posix-check: {what} FAILED ({} steps)\n", k.failed) });
         prism_posix::exit(if k.failed == 0 { 0 } else { 1 });
+    }
+    if first == Some("watch-abuse") {
+        let folder = words.next().unwrap_or("/var/watch-abuse");
+        let mut number = || words.next().and_then(|w| w.parse().ok()).unwrap_or(0);
+        let (watches, changes) = (number(), number());
+        watch_abuse::run(folder, watches, changes);
     }
     if first == Some("serve") {
         serve::run(&mut k);

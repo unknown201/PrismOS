@@ -2103,6 +2103,83 @@ An inotify reader gets the events of one watch in order; events of two watches (
 own and its folder's, for one write) can come in either order, since each watch has its
 own queue in the store. Linux orders them all.
 
+## Bounds on the store's watches and on kept program images (2026-12-05, security follow-up)
+
+Two findings of the security review of the third round, fixed on the branch
+`native-node-sec-followup`. Both were places where a system service paid, without a
+bound that held, for what any principal asked of it.
+
+**Change watches (casd).** A principal could hold 2,048 watches and each queued up to 64
+notices of any length; nothing bounded all principals together, casd held a capability
+for each watch, and its allocations ended it when they failed. Now (`user/casd/src/watch.rs`):
+
+| bound | value | at the bound |
+|---|---|---|
+| watches of one principal | 1,024 | its watch read longest ago is dropped (as before) |
+| watches of all principals | 8,192 | a principal with a watch gives one up; one with none is refused, ENOSPC |
+| notices queued in one watch | 64, and 4 KiB | the notice is dropped, the reader is told (`IN_Q_OVERFLOW`) |
+| notices queued for one principal | 256 KiB | the same |
+| notices queued in all | 4 MiB | the same |
+
+Every allocation on these paths is tried (`try_reserve`); a failure is a refused watch or
+a dropped notice. The worst case is 8,192 paths of under 1 KiB and 4 MiB of notices, about
+12 MiB, and 8,192 capability slots. casd's 30 s line says how many watches it holds and
+how much is queued. The C library's inotify already had 1,024 watches a process; ENOSPC
+from the store reaches `inotify_add_watch` unchanged.
+
+**Kept program images (procd).** procd keeps the image of a large installed native program
+for its further processes. The kept frame held every page, `.data` and `.bss` included;
+an image no longer among the three kept stayed alive while a process had it mapped, still
+charged to procd; and nothing was released when memory ran short. Now
+(`user/procd/src/loader.rs`):
+
+- a shared image holds only the pages with content from the file (text, read-only data,
+  the initial `.data`); a process gets its own copy of the writable ones, as before, and
+  fresh zeroed pages of its own budget for `.bss` (`prism_elf::Elf::file_pages`);
+- an image of more than 128 MiB is not shared;
+- all shared images together hold at most 192 MiB, or a sixteenth of the node's memory
+  where that is less. This counts the kept ones and those no longer kept that a running
+  process still has mapped (a process record holds its image until the process has
+  ended). Room is made by letting kept images go that no process uses; when there is
+  none, the new image is the process's own, charged to its budget, as for a program that
+  was never shared;
+- with less than an eighth of the node's memory free, every kept image is let go and none
+  is made: procd looks at each program start and every two seconds while it keeps any
+  (the kernel has no notice of memory running short, and none was added).
+
+*Whose memory a shared image is.* It stays procd's (the node's own). The pages are one
+copy that serves the processes of every principal that runs the program, so no one of
+them can be charged without the others riding free, and charging each its share would
+need a kernel that divides a frame's charge, which it does not do. What makes that
+acceptable is the bound above (a principal can cause at most the 192 MiB, by running
+installed programs, and only while they run or memory is plentiful) and that the programs
+are installed ones, which the machine's owner chose. What a process may write is its own
+and is charged to it, `.bss` now included.
+
+Tests (QEMU, `python tools/test_native_limits.py <mode>`; free memory of the node from
+`top` before and after, 4 GiB VM unless said):
+
+| mode | master 7bebb54 | this branch |
+|---|---|---|
+| `watch-one`: one principal asks for 4,096 watches, makes 200 changes, never reads | 41 MiB gone | 1 MiB |
+| `watch-many`: nine principals do the same with 70 changes | 331 MiB gone, none refused | 5 MiB; the ninth is refused with ENOSPC; casd says 8,192 held, 2,046 KiB queued |
+| `images`: six programs of 40 MiB read-only data and 4 MiB `.bss`, each with a child that stays | all six images procd's (about 264 MiB by the code; master prints no figure) | shared images stop at 167 MiB of 192; the fifth and sixth are their processes' own |
+| `pressure` (2 GiB VM): a kept image, then three programs take 195 MiB each | not run (nothing to release) | at 111 MiB free procd lets go its three kept images (44 MiB) |
+
+The node's free memory in `images` is the same on both (314 MiB less): the memory is used
+either way, and what changed is whose it is. Seen while testing, not changed: stopping a
+workload ends its own process but not the children that process started; they stay (it
+is how the image test keeps its images in use).
+
+Run on the branch's last code, in QEMU: the four modes above (all pass), `sh
+tools/regress_native.sh` (21 native checks on 2 and on 4 CPUs, Ctrl-C at the console,
+`c-sock-check`, posix-serve, redis: all pass) and `python tools/test_linux_loader.py
+--isolation` (passes). The first regression run failed its three dynamic-linking checks:
+a segment with no bytes from the file, lying past the pages a shared image holds, made
+procd's copy step fail and procd stop. `prism_elf` now passes such a segment over; the
+three checks are what covers it. Not run on this branch: the Linux-side set, Node's own
+tests, the libuv suite.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to

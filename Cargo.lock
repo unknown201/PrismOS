@@ -1032,6 +1032,7 @@ dependencies = [
  "prism-abi",
  "prism-posix",
  "prism-rt",
+ "prism-store",
 ]
 
 [[package]]
