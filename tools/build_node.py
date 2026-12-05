@@ -43,11 +43,12 @@ CONFIGURE = ['--dest-os=prismos', '--dest-cpu=x64', '--cross-compiling', '--ninj
 
 # Rules of the top ninja file as GYP writes them for a Unix build machine, and what a
 # Windows one can run (ninja starts programs directly there, without a shell; a response
-# file keeps long lists of objects off the command line).
+# file keeps long lists of objects off the command line; its paths have `\`, which clang
+# reads as written only when told the file is quoted the Windows way).
 RULES = {
     'alink': 'command = $ar rcs $arflags $out @$out.rsp\n  description = AR $out\n  rspfile = $out.rsp\n  rspfile_content = $in',
     'alink_thin': 'command = $ar rcsT $arflags $out @$out.rsp\n  description = AR $out\n  rspfile = $out.rsp\n  rspfile_content = $in',
-    'link': 'command = $ld $ldflags -o $out @$out.rsp\n  description = LINK $out\n  rspfile = $out.rsp\n  rspfile_content = -Wl,--start-group $in $solibs $libs -Wl,--end-group',
+    'link': 'command = $ld $ldflags -o $out --rsp-quoting=windows @$out.rsp\n  description = LINK $out\n  rspfile = $out.rsp\n  rspfile_content = -Wl,--start-group $in $solibs $libs -Wl,--end-group',
     'stamp': 'command = cmd /c type nul > $out\n  description = STAMP $out',
     'copy': 'command = cmd /c copy /y $in $out > nul\n  description = COPY $in $out',
 }
