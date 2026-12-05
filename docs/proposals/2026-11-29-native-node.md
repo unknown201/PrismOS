@@ -1827,6 +1827,64 @@ Also seen: a child Node takes about a second from spawn to exit even for a trivi
 (the service's own start to its first line is 69 ms); where that second goes (procd
 loading the 68 MiB program for each child, most likely) has not been measured.
 
+## Symbolic links (built 2026-12-05; C library only, no kernel or store change)
+
+Node's tests failed 42 times on `symlink`, and npm, pnpm and `npm link` lay `node_modules`
+out with links. The store has none: a path is an alias, looked up as written.
+
+**Where: the C library, not the store.** The store is shared by every principal and every
+kind of program, and its nodes are content-addressed, versioned and synchronised between
+machines; a new kind of node there touches casd, the sync protocol, linuxd's mounts, the
+console tools and the share servers, for something only POSIX programs want. In the C
+library a link is small and stays inside the program that follows it:
+
+- A link is a store file whose `posix.mode` attribute has the file type of a link
+  (octal 120777) and whose content is the target, kept as written. casd already returns
+  that attribute with every lookup, so `lstat` knows a link from the lookup it makes
+  anyway, and nothing in the store changed.
+- Every call that takes a path follows links first (`real` in user/prism-posix/src/fs.rs):
+  those among the folders always, one that is the last name unless the call is about the
+  link itself (`lstat`, `readlink`, `unlink`, `rename`, `symlink`, `mkdir`, `lchown`,
+  `open` with O_NOFOLLOW or O_CREAT|O_EXCL, the `AT_SYMLINK_NOFOLLOW` forms). At most 40
+  links a path, then ELOOP. A relative target is taken from the link's own folder.
+- Cost: a path without links costs the one lookup it did. A lookup that fails costs one
+  more (the folder is looked up: a real folder means no link was in the way). A link
+  costs a lookup and a read each time it is passed; nothing is cached.
+
+**What a link can reach.** A followed link is only a new path, looked up in the store
+with the program's own capability, as its principal. It reaches what the program could
+have named directly and nothing else: `run c-links-check` (a service) makes a link to
+another service's folder and gets through it the same EACCES as for the path itself.
+Links under `/app` cannot be made (EROFS), and the archive holds none.
+
+Limits, all recorded here because they will be met:
+
+- linuxd does not know these links: a Linux program sees a small file holding the
+  target. (Its own links are in its private tree.) A native link is for native programs.
+- A directory listing does not say which small files are links (the store's listing has
+  no mode), so `readdir` reports files of up to 4 KiB as "type unknown" and the caller
+  asks `lstat`, as POSIX allows. Listings with file types of folders of small files cost
+  a lookup a file because of it. A mode in the store's listing would remove that.
+- `chmod` of a link changes the file it points at; a link's own times cannot be set.
+- A local socket's path, a program's name for `posix_spawn` and a shared object's path
+  are not followed through links.
+
+**Folders are made, not implied.** Found with this: the store takes any path for a new
+file or folder and shows the folders on the way for as long as something is below them.
+Node's recursive `mkdir` tries the whole path first, so its folders were of that kind,
+and one went when it emptied: the `rmdir` that should have removed it found nothing
+(ENOENT, which libc++'s `remove_all` takes for "already gone" and stops; the
+ENOTDIR from `rmSync` in 21 of Node's fs tests was this). `mkdir`, `symlink` and a
+file's creation now ask for the folder first and answer ENOENT without it, as POSIX has
+it; one lookup more for each.
+
+Tests: `run c-posix-check links` and `run c-links-check` (16 steps: file and folder
+links, `..` and absolute targets, chains, a loop, a dangling link, O_NOFOLLOW, rename,
+unlink, rmdir, the link out of a service's home, folders made and emptied), and
+`run node-links` (ports/node/apps/links: a pnpm-style tree of three packages whose
+dependencies are links; `require` through them, each package loaded once under its real
+path, `realpath`, a `.bin` link, a listing with types, a loop, `rmSync` of the tree).
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
