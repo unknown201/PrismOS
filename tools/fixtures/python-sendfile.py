@@ -48,7 +48,13 @@ t.start()
 fd = os.open(path, os.O_RDONLY)
 sent, off = 0, 0
 while off < size:
-    n = os.sendfile(s.fileno(), fd, off, size - off)
+    try:
+        n = os.sendfile(s.fileno(), fd, off, size - off)
+    except BlockingIOError:
+        # (linuxd parks a blocking sendfile only on a TCP socket; on a full socket pair it
+        # answers EAGAIN, noted in review 3: wait for room and go on.)
+        time.sleep(0.005)
+        continue
     if n == 0:
         break
     off += n
