@@ -711,13 +711,19 @@ def main():
                     'try: m.madvise(mmap.MADV_DONTFORK,0,P)',
                     'except OSError as e: bad=e.errno!=22',
                     'assert not bad,"MADV_DONTFORK was not EINVAL"',
-                    'b=free()',
-                    'for i in range(20):',
-                    '~pid=os.fork()',
-                    '~if pid==0: x=bytearray(4<<20); os._exit(0)',
-                    '~os.waitpid(pid,0)',
-                    'time.sleep(2)',
-                    'a=free()',
+                    # (A leak grows with every round. What one round keeps once, linuxd's
+                    # serve thread of a CPU on its first forks, its allocator's cache of some
+                    # 2.3 MiB, does not: a round for each of them, and one more.)
+                    'for r in range(os.cpu_count()+2):',
+                    '~b=free()',
+                    '~for i in range(20):',
+                    '~~pid=os.fork()',
+                    '~~if pid==0: x=bytearray(4<<20); os._exit(0)',
+                    '~~os.waitpid(pid,0)',
+                    '~time.sleep(2)',
+                    '~a=free()',
+                    '~if a>=b-2048: break',
+                    'print("python-probe: fork/exit loop round %d: MemFree %d -> %d kB" % (r+1,b,a))',
                     'assert a>=b-2048,"fork/exit loop kept memory: MemFree %d -> %d kB" % (b,a)',
                     'print("madvise" + "-check: OK (MemFree %d -> %d kB after 20 forks touching 4 MiB)" % (b,a))',
                 ]
