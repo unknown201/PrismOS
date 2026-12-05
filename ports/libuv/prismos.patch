@@ -192,6 +192,20 @@ index 539e7d9..eff1054 100644
  #if defined(__APPLE__)
    uv_once(&posix_spawn_init_once, uv__spawn_init_posix_spawn);
  
+diff --git a/src/unix/udp.c b/src/unix/udp.c
+index 0a41391..4cb9ef4 100644
+--- a/src/unix/udp.c
++++ b/src/unix/udp.c
+@@ -407,7 +407,8 @@ static int uv__sock_reuseaddr(int fd) {
+   }
+ #elif defined(SO_REUSEPORT) && \
+   !defined(__linux__) && !defined(__GNU__) && \
+-  !defined(__illumos__) && !defined(__DragonFly__) && !defined(_AIX73)
++  !defined(__illumos__) && !defined(__DragonFly__) && !defined(_AIX73) && \
++  !defined(__prismos__)  /* PrismOS: SO_REUSEADDR, as Linux (two sockets on one port: not there) */
+   if (setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &yes, sizeof(yes)))
+     return UV__ERR(errno);
+ #else
 diff --git a/test/runner-unix.c b/test/runner-unix.c
 index 3d14cb6..400d3c8 100644
 --- a/test/runner-unix.c

@@ -1590,6 +1590,18 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                 unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&16u32.to_le_bytes());
                 return Ok(0);
             }
+            const SO_TYPE: i64 = 3;
+            if a[1] == SOL_SOCKET && a[2] == SO_TYPE {
+                let kind: i32 = match &desc.lock().kind {
+                    Kind::Net(Sock::Udp(_)) => 2,
+                    Kind::Net(Sock::Fresh { .. } | Sock::Listener { .. } | Sock::Stream { .. } | Sock::Unix(_)) | Kind::Net(Sock::Local(Obj::Pair { .. } | Obj::Listener(_))) => 1,
+                    _ => return Err(ENOTSOCK),
+                };
+                // SAFETY: the C library's int and socklen_t.
+                unsafe { bytes_mut(a[3], 4)? }.copy_from_slice(&kind.to_le_bytes());
+                unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
+                return Ok(0);
+            }
             let tcp = match &desc.lock().kind {
                 Kind::Net(Sock::Stream { handle }) | Kind::Net(Sock::Listener { handle, .. }) => Some(*handle),
                 _ => None,

@@ -675,6 +675,8 @@ impl Files {
         let d = desc.lock();
         match &d.kind {
             Kind::Console | Kind::Null | Kind::Random => put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
+            // A pipe's end is a FIFO; every other kind here shows as a socket.
+            Kind::Net(crate::net::Sock::Local(crate::local::Obj::PipeRead(_) | crate::local::Obj::PipeWrite(_))) => put_stat(at, 1, 0o010000 | 0o600, 0, 0),
             Kind::Net(_) => put_stat(at, 1, 0o140000 | 0o600, 0, 0),
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
             // (An inode of its own kind: the dynamic linker tells libraries apart by it.)
