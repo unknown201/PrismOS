@@ -146,6 +146,9 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
             .map_err(|e| alloc::format!("map image: {e:?}"))?;
     }
     let _ = mem::unmap_from(0, image_va, pages);
+    // The program's mappings keep the frames; this capability would keep them past its
+    // end (and a slot of procd's table for ever).
+    let _ = cap::delete(image);
     // A dynamically linked program starts in the shared C library, which links it.
     let entry_point = match spec.interp {
         Some(bytes) if elf.interp => {
@@ -163,6 +166,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let stack = mem::alloc_frames_from(spec.pool, stack_pages, 1).map_err(|e| alloc::format!("stack: {e:?} (memory budget)"))?;
     mem::map_into(process, stack, INIT_STACK_TOP - INIT_STACK_SIZE, Rights::RW, 0, stack_pages)
         .map_err(|e| alloc::format!("map stack: {e:?}"))?;
+    let _ = cap::delete(stack);
 
     write_program_info(process, spec.framebuffer, spec.args, spec.node)?;
 
@@ -177,5 +181,7 @@ pub fn spawn(elf_bytes: &[u8], spec: &SpawnSpec) -> Result<CapSlot, String> {
     let _ = thread::set_priority(t, spec.priority.min(11)); // realtime is reserved for init
     thread::start(t).map_err(|e| alloc::format!("start: {e:?}"))?;
     let _ = cap::delete(t);
+    // The kernel holds the thread's IPC page itself.
+    let _ = cap::delete(ipc_frame);
     Ok(process)
 }
