@@ -1701,6 +1701,15 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
                     unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
                     Ok(0)
                 }
+                // Any other socket has no error kept for later: a local connect fails at
+                // the call or not at all (libuv asks after every connect, and reads the
+                // answer without looking at what the call returned).
+                (SOL_SOCKET, SO_ERROR, None) => {
+                    // SAFETY: the C library's int and socklen_t.
+                    unsafe { bytes_mut(a[3], 4)? }.copy_from_slice(&0i32.to_le_bytes());
+                    unsafe { bytes_mut(a[4], 4)? }.copy_from_slice(&4u32.to_le_bytes());
+                    Ok(0)
+                }
                 _ => Err(ENOPROTOOPT),
             }
         }

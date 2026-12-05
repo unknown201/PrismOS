@@ -33,6 +33,7 @@ def reason(how, notes):
 
 
 def main():
+    sys.stdout.reconfigure(encoding='utf-8', errors='replace')
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     log = Path(args[0]) if args else ROOT / 'out/app-compat-serial.log'
     lines = log.read_bytes().decode(errors='replace').replace('\r', '').split('\n')

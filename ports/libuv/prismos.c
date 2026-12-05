@@ -7,6 +7,7 @@
 #include "uv.h"
 #include "internal.h"
 
+#include <arpa/inet.h>
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -387,9 +388,28 @@ int uv_cpu_info(uv_cpu_info_t** cpu_infos, int* count) {
   return 0;
 }
 
-/* The program's interfaces are netd's to tell; not asked yet. */
+/* The loopback interface, which every program with a network has. The program's own
+ * interface is netd's to tell and is not listed yet: nothing asks netd for its prefix.
+ * (An error here would make Node's os.networkInterfaces() throw.) */
 int uv_interface_addresses(uv_interface_address_t** addresses, int* count) {
+  uv_interface_address_t* lo;
+
   *addresses = NULL;
   *count = 0;
-  return UV_ENOSYS;
+  lo = uv__calloc(1, sizeof(*lo));
+  if (lo == NULL)
+    return UV_ENOMEM;
+  lo->name = uv__strdup("lo");
+  if (lo->name == NULL) {
+    uv__free(lo);
+    return UV_ENOMEM;
+  }
+  lo->is_internal = 1;
+  lo->address.address4.sin_family = AF_INET;
+  lo->address.address4.sin_addr.s_addr = htonl(0x7f000001);
+  lo->netmask.netmask4.sin_family = AF_INET;
+  lo->netmask.netmask4.sin_addr.s_addr = htonl(0xff000000);
+  *addresses = lo;
+  *count = 1;
+  return 0;
 }
