@@ -1635,10 +1635,14 @@ fn cap_allows(frame: CapSlot, need: Rights) -> bool {
     // A build for tools/test_vlan.py --netd-fault only (PRISM_NETD_FAULT_TEST=1 at build
     // time): the check is skipped, so the test's read-only frame faults netd as it once did,
     // and the test sees netd restarted and the workloads' networks back.
-    if option_env!("PRISM_NETD_FAULT_TEST") == Some("1") {
-        return true;
+    // (Since the kernel refuses to map more than a capability carries, skipping the check
+    // alone faults nothing: the test build writes where nothing is mapped instead.)
+    let allowed = cap::identify(frame).is_ok_and(|(kind, rights)| kind == prism_abi::ObjectKind::Frame && rights.contains(need | Rights::MAP));
+    if option_env!("PRISM_NETD_FAULT_TEST") == Some("1") && !allowed {
+        // SAFETY: none; the fault is the point (test builds only).
+        unsafe { core::ptr::write_volatile(8 as *mut u8, 0) };
     }
-    cap::identify(frame).is_ok_and(|(kind, rights)| kind == prism_abi::ObjectKind::Frame && rights.contains(need | Rights::MAP))
+    allowed
 }
 
 const TCP_BLOB: u64 = 0x5443_5053_4e41_5032; // "TCPSNAP2": bound listener address
