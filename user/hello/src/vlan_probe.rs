@@ -6,6 +6,9 @@
 //! - `connect`: every two seconds try each address's port 7 and report on the serial
 //!   console when what happens changes: `answered` (pong), `refused` (reset: the address is
 //!   reachable, nothing listens) or `unreachable` (no answer in 3 s).
+//! - `frames`: the first answer is read with TCP_RECV_FRAME, first through a read-only view
+//!   of a frame (netd must refuse it: it cannot write there, review of 52a95b0), then
+//!   through the frame itself, read-write; said once on the serial console.
 
 #![no_std]
 #![no_main]
@@ -87,6 +90,11 @@ fn try_once(ip: u64, l: Option<u64>, ntf: u32) -> &'static str {
         }
         let Some(i) = call(ipc::Message::new(net::TCP_INFO).word(h)) else { break "unreachable" };
         let bits = i.word(0);
+        if bits & net::READY_RECV != 0 && FRAMES.swap(false, core::sync::atomic::Ordering::Relaxed) {
+            let (said, n) = recv_frames(h);
+            dprintln!("vlan-probe: frames: {said}");
+            got.push_str(&n);
+        }
         if bits & net::READY_RECV != 0 {
             if let Some(d) = call(ipc::Message::new(net::TCP_RECV).word(h)) {
                 let mut b = [0u8; 64];
@@ -107,6 +115,34 @@ fn try_once(ip: u64, l: Option<u64>, ntf: u32) -> &'static str {
     result
 }
 
+static FRAMES: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `frames`: what a read-only view and then the frame itself got from TCP_RECV_FRAME, and
+/// the bytes the second read.
+fn recv_frames(h: u64) -> (String, String) {
+    use prism_abi::Rights;
+    use prism_rt::mem;
+    let Ok((frame, va)) = mem::alloc_mapped(1) else { return (String::from("no frame"), String::new()) };
+    let Ok(view) = mem::frame_sub(frame, 0, 1, Rights::READ | Rights::MAP) else { return (String::from("no view"), String::new()) };
+    let ro = match call(ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(64).word(0).cap(view)) {
+        Some(r) if r.label() != 0 => String::from("a read-only view refused"),
+        Some(r) => alloc::format!("a read-only view taken ({} bytes)", r.word(1)),
+        None => String::from("netd did not answer a read-only view"),
+    };
+    let (rw, text) = match call(ipc::Message::new(net::TCP_RECV_FRAME).word(h).word(64).word(0).cap(frame)) {
+        Some(r) if r.label() == 0 => {
+            let n = (r.word(1) as usize).min(64);
+            // SAFETY: the frame is mapped here, one page.
+            let b = unsafe { core::slice::from_raw_parts(va as *const u8, n) };
+            let t = String::from(core::str::from_utf8(b).unwrap_or(""));
+            (alloc::format!("the frame read {n} bytes"), t)
+        }
+        Some(r) => (alloc::format!("the frame refused ({})", r.label()), String::new()),
+        None => (String::from("netd did not answer the frame"), String::new()),
+    };
+    (alloc::format!("{ro}; {rw}"), text)
+}
+
 fn main(_: u64) {
     let ntf = ipc::notification_create().expect("probe timer");
     let args = ProgramInfo::current().args();
@@ -118,6 +154,7 @@ fn main(_: u64) {
     if rest.first() == Some(&"second") {
         NETWORK.store(slots::NETWORK2, core::sync::atomic::Ordering::Relaxed);
     }
+    FRAMES.store(rest.contains(&"frames"), core::sync::atomic::Ordering::Relaxed);
     let l = rest.contains(&"listen").then(|| open_listener(tag, ntf));
     let targets: Vec<(&str, u64)> = rest
         .iter()

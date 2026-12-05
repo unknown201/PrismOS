@@ -211,9 +211,13 @@ def main():
         command('policy allow use network:cameras to svc:vlan-b')
         command('run vlan-b')
         command('run vlan-c')
-        command('run vlan-probe n connect 10.0.2.50 10.0.2.51')
+        # `frames`: its first answer is read through a read-only view of a frame, which netd
+        # must refuse rather than write into (a fault took netd down), then read-write.
+        command('run vlan-probe n frames connect 10.0.2.50 10.0.2.51')
         check('vlan-b reaches vlan-a on the VLAN', wait_for('vlan-probe b: 10.0.2.50 answered', 60), seen)
         check('the node reaches vlan-c (untagged)', wait_for('vlan-probe n: 10.0.2.51 answered', 60), seen)
+        check('netd refuses a read-only frame for a receive, and reads into a writable one',
+              'vlan-probe: frames: a read-only view refused; the frame read 4 bytes' in seen, seen[-3000:])
         pump(10)
         check('vlan-c (untagged) cannot reach vlan-a',
               'vlan-probe c: 10.0.2.50 unreachable' in seen and 'vlan-probe c: 10.0.2.50 answered' not in seen, seen)

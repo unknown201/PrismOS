@@ -1527,7 +1527,12 @@ static KEPT_HITS: [core::sync::atomic::AtomicU64; 2] = [const { core::sync::atom
 fn frame_in(frame: CapSlot, write: bool) -> Option<(u64, u64)> {
     use core::sync::atomic::Ordering::Relaxed;
     let need = if write { Rights::RW } else { Rights::READ };
-    let Ok((phys, pages)) = mem::frame_info(frame) else {
+    // Before the table and before mapping: the kernel maps with the rights the capability
+    // has, silently fewer than asked, so a read-only frame sent for a receive would be
+    // mapped read-only and this service would fault writing into it (and the mapping would
+    // be kept as a writable one). MAP too: the kernel maps nothing without it, and a kept
+    // mapping must not serve a capability that could not have made it.
+    let Ok((phys, pages)) = mem::frame_info(frame).and_then(|fp| cap_allows(frame, need).then_some(fp).ok_or(prism_abi::Error::NoRights)) else {
         let _ = cap::delete(frame);
         return None;
     };
@@ -1535,11 +1540,7 @@ fn frame_in(frame: CapSlot, write: bool) -> Option<(u64, u64)> {
     {
         let mut kept = KEPT.lock();
         if let Some(k) = kept.iter_mut().find(|k| k.keep && k.phys == phys && k.pages == pages && k.write == write) {
-            let allowed = cap::identify(frame).is_ok_and(|(_, rights)| rights.contains(need));
             let _ = cap::delete(frame);
-            if !allowed {
-                return None;
-            }
             k.busy += 1;
             k.used = now;
             KEPT_HITS[0].fetch_add(1, Relaxed);
@@ -1604,7 +1605,13 @@ fn frames_sweep() {
 
 /// Map a caller's frame for a UDP transfer: (va, pages), unmapped by the caller.
 fn map_caller_frame(frame: Option<CapSlot>, rights: Rights) -> Option<(u64, u64)> {
-    frame.and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, rights).ok().map(|va| (va, pages))))
+    frame.filter(|f| cap_allows(*f, rights)).and_then(|f| mem::frame_info(f).ok().and_then(|(_, pages)| mem::map_frame(f, pages, rights).ok().map(|va| (va, pages))))
+}
+
+/// Whether `frame` is a frame of memory (not a device's) whose capability carries `need`
+/// and MAP: what the kernel would map for it, with no rights quietly dropped.
+fn cap_allows(frame: CapSlot, need: Rights) -> bool {
+    cap::identify(frame).is_ok_and(|(kind, rights)| kind == prism_abi::ObjectKind::Frame && rights.contains(need | Rights::MAP))
 }
 
 const TCP_BLOB: u64 = 0x5443_5053_4e41_5032; // "TCPSNAP2": bound listener address
