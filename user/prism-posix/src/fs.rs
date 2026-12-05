@@ -35,7 +35,7 @@ const S_IFLNK: u32 = 0o120000;
 const S_IFMT: u32 = 0o170000;
 const MAX_FDS: usize = 1024;
 
-fn store() -> Store {
+pub(crate) fn store() -> Store {
     Store(slots::ARG6)
 }
 
@@ -350,7 +350,7 @@ fn mkdir(path: &str) -> R {
 /// `path` (absolute, normalised) with the links in it followed: those among its folders
 /// always, one that is its last name only if `last`. A path that names nothing comes back
 /// as far as it could be followed, for the call to report in its own way.
-fn real(path: &str, last: bool) -> Result<String, i64> {
+pub(crate) fn real(path: &str, last: bool) -> Result<String, i64> {
     let mut path = String::from(path);
     for _ in 0..=MAX_LINKS {
         // The program's archive and the device files hold no links.
@@ -1200,6 +1200,13 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::READLINKAT => readlink(&f.path_at(a[0], cstr(a[1])?)?, a[2], a[3]),
             nr::SYMLINK => symlink(cstr(a[0])?, &absolute(&f.cwd, cstr(a[1])?)),
             nr::SYMLINKAT => symlink(cstr(a[0])?, &f.path_at(a[1], cstr(a[2])?)?),
+            nr::INOTIFY_ADD_WATCH | nr::INOTIFY_RM_WATCH => {
+                let instance = match &f.get(a[0])?.lock().kind {
+                    Kind::Net(crate::net::Sock::Local(crate::local::Obj::Watch(i))) => i.clone(),
+                    _ => return Err(EINVAL),
+                };
+                if n == nr::INOTIFY_RM_WATCH { instance.remove(a[1] as i32) } else { instance.add(&absolute(&f.cwd, cstr(a[1])?), a[2] as u32) }
+            }
             nr::GETDENTS64 => f.getdents(a[0], bytes_mut(a[1], a[2])?),
             nr::FSYNC | nr::FDATASYNC => match &f.get(a[0])?.lock().kind {
                 Kind::File { handle, .. } => store().fsync(*handle).map(|_| 0).map_err(errno),

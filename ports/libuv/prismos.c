@@ -11,10 +11,13 @@
 #include <assert.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/epoll.h>
+#include <sys/inotify.h>
 #include <sys/resource.h>
 #include <sys/sysinfo.h>
 #include <time.h>
@@ -45,7 +48,10 @@ int uv__platform_loop_init(uv_loop_t* loop) {
   return 0;
 }
 
+static void uv__prismos_watches_delete(uv_loop_t* loop);
+
 void uv__platform_loop_delete(uv_loop_t* loop) {
+  uv__prismos_watches_delete(loop);
   if (loop->backend_fd != -1) {
     uv__close(loop->backend_fd);
     loop->backend_fd = -1;
@@ -412,4 +418,195 @@ int uv_interface_addresses(uv_interface_address_t** addresses, int* count) {
   *addresses = lo;
   *count = 1;
   return 0;
+}
+
+/* --- watching files: inotify ----------------------------------------------------------
+ *
+ * The C library's inotify (the store's change notices), as libuv's Linux port uses it:
+ * one instance a loop, made at the first watch. What a loop watches is kept here, not in
+ * the loop or the handle: this port adds no field to either. A recursive watch is not
+ * built (UV_ENOSYS), as on Linux, where Node walks the tree itself. */
+
+struct uv__prismos_watch {
+  struct uv__prismos_watch* next;
+  uv_fs_event_t* handle;
+  int wd;
+};
+
+struct uv__prismos_watches {
+  struct uv__prismos_watches* next;
+  uv_loop_t* loop;
+  uv__io_t io;
+  int fd;
+  struct uv__prismos_watch* list;
+};
+
+static pthread_mutex_t uv__prismos_watches_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct uv__prismos_watches* uv__prismos_watches_all;
+
+/* The loop's watches (made when `make` and there are none yet). A loop's own are only
+ * touched on its thread; the lock is for the list of loops. */
+static struct uv__prismos_watches* uv__prismos_watches_of(uv_loop_t* loop, int make) {
+  struct uv__prismos_watches* w;
+
+  pthread_mutex_lock(&uv__prismos_watches_lock);
+  for (w = uv__prismos_watches_all; w != NULL && w->loop != loop; w = w->next) {}
+  if (w == NULL && make) {
+    w = uv__calloc(1, sizeof(*w));
+    if (w != NULL) {
+      w->loop = loop;
+      w->fd = -1;
+      w->next = uv__prismos_watches_all;
+      uv__prismos_watches_all = w;
+    }
+  }
+  pthread_mutex_unlock(&uv__prismos_watches_lock);
+  return w;
+}
+
+static void uv__prismos_watches_delete(uv_loop_t* loop) {
+  struct uv__prismos_watches** at;
+  struct uv__prismos_watches* w;
+  struct uv__prismos_watch* e;
+
+  pthread_mutex_lock(&uv__prismos_watches_lock);
+  for (at = &uv__prismos_watches_all; *at != NULL && (*at)->loop != loop; at = &(*at)->next) {}
+  w = *at;
+  if (w != NULL)
+    *at = w->next;
+  pthread_mutex_unlock(&uv__prismos_watches_lock);
+  if (w == NULL)
+    return;
+  if (w->fd != -1)
+    uv__close(w->fd);
+  while ((e = w->list) != NULL) {
+    w->list = e->next;
+    uv__free(e);
+  }
+  uv__free(w);
+}
+
+void uv__inotify_read(uv_loop_t* loop, uv__io_t* dummy, unsigned int events) {
+  struct uv__prismos_watches* w;
+  struct uv__prismos_watch* e;
+  const struct inotify_event* ev;
+  uv_fs_event_t* handles[64];
+  char buf[4096];
+  const char* p;
+  ssize_t size;
+  int count;
+  int i;
+
+  (void) dummy;
+  w = uv__prismos_watches_of(loop, 0);
+  if (w == NULL || w->fd == -1)
+    return;
+  for (;;) {
+    do
+      size = read(w->fd, buf, sizeof(buf));
+    while (size == -1 && errno == EINTR);
+    if (size <= 0)
+      break;
+    for (p = buf; p < buf + size; p += sizeof(*ev) + ev->len) {
+      ev = (const struct inotify_event*) p;
+      events = 0;
+      if (ev->mask & (IN_ATTRIB | IN_MODIFY))
+        events |= UV_CHANGE;
+      if (ev->mask & ~(IN_ATTRIB | IN_MODIFY))
+        events |= UV_RENAME;
+      /* A callback may stop any handle: those of this watch are noted first, and each
+       * is told only if it is still watching then. */
+      count = 0;
+      for (e = w->list; e != NULL && count < 64; e = e->next)
+        if (e->wd == ev->wd)
+          handles[count++] = e->handle;
+      for (i = 0; i < count; i++) {
+        for (e = w->list; e != NULL && !(e->handle == handles[i] && e->wd == ev->wd); e = e->next) {}
+        if (e != NULL)
+          e->handle->cb(e->handle, ev->len ? (const char*) (ev + 1) : uv__basename_r(e->handle->path), events, 0);
+      }
+    }
+  }
+}
+
+int uv_fs_event_init(uv_loop_t* loop, uv_fs_event_t* handle) {
+  uv__handle_init(loop, (uv_handle_t*) handle, UV_FS_EVENT);
+  return 0;
+}
+
+int uv_fs_event_start(uv_fs_event_t* handle, uv_fs_event_cb cb, const char* path, unsigned int flags) {
+  struct uv__prismos_watches* w;
+  struct uv__prismos_watch* e;
+  int err;
+  int fd;
+
+  if (uv__is_active(handle))
+    return UV_EINVAL;
+  if (flags & UV_FS_EVENT_RECURSIVE)
+    return UV_ENOSYS;
+  w = uv__prismos_watches_of(handle->loop, 1);
+  if (w == NULL)
+    return UV_ENOMEM;
+  if (w->fd == -1) {
+    fd = inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+    if (fd < 0)
+      return UV__ERR(errno);
+    err = uv__io_init_start(handle->loop, &w->io, UV__INOTIFY_READ, fd, POLLIN);
+    if (err) {
+      uv__close(fd);
+      return err;
+    }
+    w->fd = fd;
+  }
+  e = uv__malloc(sizeof(*e));
+  handle->path = uv__strdup(path);
+  if (e == NULL || handle->path == NULL) {
+    uv__free(e);
+    uv__free(handle->path);
+    handle->path = NULL;
+    return UV_ENOMEM;
+  }
+  e->wd = inotify_add_watch(w->fd, path, IN_ATTRIB | IN_CREATE | IN_MODIFY | IN_DELETE | IN_DELETE_SELF | IN_MOVE_SELF | IN_MOVED_FROM | IN_MOVED_TO);
+  if (e->wd == -1) {
+    err = UV__ERR(errno);
+    uv__free(e);
+    uv__free(handle->path);
+    handle->path = NULL;
+    return err;
+  }
+  e->handle = handle;
+  e->next = w->list;
+  w->list = e;
+  handle->cb = cb;
+  uv__handle_start(handle);
+  return 0;
+}
+
+int uv_fs_event_stop(uv_fs_event_t* handle) {
+  struct uv__prismos_watches* w;
+  struct uv__prismos_watch** at;
+  struct uv__prismos_watch* e;
+  struct uv__prismos_watch* other;
+
+  if (!uv__is_active(handle))
+    return 0;
+  w = uv__prismos_watches_of(handle->loop, 0);
+  assert(w != NULL);
+  for (at = &w->list; *at != NULL && (*at)->handle != handle; at = &(*at)->next) {}
+  e = *at;
+  assert(e != NULL);
+  *at = e->next;
+  /* The same path watched twice is one watch of the instance: it goes with its last. */
+  for (other = w->list; other != NULL && other->wd != e->wd; other = other->next) {}
+  if (other == NULL)
+    inotify_rm_watch(w->fd, e->wd);
+  uv__free(e);
+  uv__free(handle->path);
+  handle->path = NULL;
+  uv__handle_stop(handle);
+  return 0;
+}
+
+void uv__fs_event_close(uv_fs_event_t* handle) {
+  uv_fs_event_stop(handle);
 }

@@ -1617,6 +1617,34 @@ pub mod store {
     /// person (`/home/<name>`), then the path. ENOENT for a caller that has none (the
     /// machine, a guest). A native program asks at its start (prism-posix).
     pub const HOME: u64 = 49;
+    /// Change notices for a folder or a file the caller may see: data[0] = the bits to
+    /// signal, bytes = its path, one capability = a notification of the caller's. Reply:
+    /// data[0] = the watch. From then on every change at the path, or to an entry of the
+    /// folder, that the caller made itself or may read is queued (not what happens further
+    /// below, except that an entry folder appears or goes), and the notification is
+    /// signalled when the queue stops being empty. A principal holds a bounded number of
+    /// watches; one more ends its oldest.
+    pub const WATCH: u64 = 50;
+    /// Request: data[0] = the watch. Reply: data[0] = notices, data[1] = 1 when some were
+    /// dropped since the last read (the queue was full), data[2] = 1 when more are queued;
+    /// bytes from data[3] = `kind name ` per notice: `kind` is CHANGE_* bits in decimal,
+    /// `name` the entry (empty: the watched path itself). ENOENT: no such watch (ended).
+    pub const WATCH_READ: u64 = 51;
+    /// Request: data[0] = the watch.
+    pub const UNWATCH: u64 = 52;
+    pub const CHANGE_CREATED: u64 = 1;
+    pub const CHANGE_REMOVED: u64 = 2;
+    /// Content written or cut.
+    pub const CHANGE_MODIFIED: u64 = 4;
+    /// An attribute set or removed.
+    pub const CHANGE_ATTR: u64 = 8;
+    /// Renamed away, renamed to this name (a rename gives both, in this order).
+    pub const CHANGE_MOVED_FROM: u64 = 16;
+    pub const CHANGE_MOVED_TO: u64 = 32;
+    /// A handle that wrote was closed.
+    pub const CHANGE_CLOSED: u64 = 64;
+    /// The entry is a folder.
+    pub const CHANGE_FOLDER: u64 = 128;
     pub const CHUNK_ENTRY: usize = 36;
     /// `casd`'s own timer thread: run the commit heuristic. Reply data[0] = milliseconds
     /// until the next check (u64::MAX = nothing dirty).

@@ -62,10 +62,10 @@ index fee055c..f2eaf0f 100644
            'sources': [ 'config/linux/ares_config.h' ]
          }],
 diff --git a/deps/uv/uv.gyp b/deps/uv/uv.gyp
-index 760a3cd..6e5364d 100644
+index 760a3cd..f95e222 100644
 --- a/deps/uv/uv.gyp
 +++ b/deps/uv/uv.gyp
-@@ -278,6 +278,16 @@
+@@ -278,6 +278,15 @@
              '_DARWIN_UNLIMITED_SELECT=1',
            ]
          }],
@@ -75,7 +75,6 @@ index 760a3cd..6e5364d 100644
 +          'defines': [ '_GNU_SOURCE' ],
 +          'sources': [
 +            'src/unix/prismos.c',
-+            'src/unix/no-fsevents.c',
 +            'src/unix/no-proctitle.c',
 +          ],
 +        }],
@@ -95,6 +94,19 @@ index c6ba419..4aef0f0 100644
  #endif
  
  #ifndef NI_MAXHOST
+diff --git a/deps/uv/src/unix/internal.h b/deps/uv/src/unix/internal.h
+index 80fe41f..e70e259 100644
+--- a/deps/uv/src/unix/internal.h
++++ b/deps/uv/src/unix/internal.h
+@@ -305,7 +305,7 @@ void uv__udp_io(uv_loop_t* loop, uv__io_t* w, unsigned int events);
+ #define uv__fs_event(loop, w, events) UNREACHABLE()
+ #endif
+ 
+-#ifndef __linux__
++#if !defined(__linux__) && !defined(__prismos__)
+ #define uv__inotify_read(loop, w, events) UNREACHABLE()
+ #endif
+ 
 diff --git a/deps/uv/src/unix/process.c b/deps/uv/src/unix/process.c
 index 539e7d9..eff1054 100644
 --- a/deps/uv/src/unix/process.c

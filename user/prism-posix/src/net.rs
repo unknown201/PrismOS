@@ -1188,6 +1188,10 @@ pub fn try_call(num: i64, a: [i64; 6]) -> Option<R> {
         // EFD_SEMAPHORE (1) is not done.
         nr::EVENTFD2 if a[1] & !(O_NONBLOCK | O_CLOEXEC) != 0 => Some(Err(EINVAL)),
         nr::EVENTFD2 => Some(install(Sock::Local(Obj::event(a[0] as u32 as u64)), O_RDWR, a[1])),
+        nr::INOTIFY_INIT | nr::INOTIFY_INIT1 => {
+            let flags = if num == nr::INOTIFY_INIT { 0 } else { a[0] };
+            Some(if flags & !(O_NONBLOCK | O_CLOEXEC) != 0 { Err(EINVAL) } else { crate::watch::Instance::new().and_then(|i| install(Sock::Local(Obj::Watch(i)), 0, flags)) })
+        }
         nr::TIMERFD_CREATE => Some(match a[0] {
             _ if a[1] & !(O_NONBLOCK | O_CLOEXEC) != 0 => Err(EINVAL),
             // CLOCK_REALTIME, CLOCK_MONOTONIC, CLOCK_BOOTTIME: all run on the uptime
