@@ -222,7 +222,18 @@ def main(mode):
             assert got and got[1] == hashlib.sha256(beside).hexdigest(), 'the dataset beside the written one reads wrong'
             refused = run('cp /back/beside.bin /back/ours.bin', ok=False)
             assert 'Read-only' in refused, refused
-            print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right, says what is free, and reads (only) the dataset beside it', flush=True)
+            # Another program granted the same dataset for reading only: the mount is the
+            # writable one, shared; its handles and its paths must change nothing (H3).
+            shell('share define zread //zfs/tank:skydrive folder code')
+            shell('policy allow use share:zread to svc:share-probe-zfs', rb'rule added')
+            probe = shell('run share-probe-zfs', rb'share-probe: zfs [A-Z]+ [^\r\n]*[\r\n]', 120)
+            assert 'share-probe: zfs OK' in probe, probe[-1500:]
+            shell('stop share-probe-zfs', rb'share-probe-zfs: stopping')
+            until(rb'prism> ', 10, need=False)
+            assert checksum('code/text.log') == original['code/text.log'], 'a program granted the dataset for reading changed a file'
+            listing = run('ls /pool/code')
+            assert 'probe-' not in listing, listing
+            print(f'zfs-mount-rw ({how}): PrismOS copied, renamed, cut and removed files on the pool, reads them back right, says what is free, and reads (only) the dataset beside it; a program granted the dataset read-only changes nothing through the writable mount', flush=True)
             if mode == 'load':
                 # A folder of 3000 files copied (a commit at each file made and each one
                 # closed: thousands of transaction groups), a large file that cannot be

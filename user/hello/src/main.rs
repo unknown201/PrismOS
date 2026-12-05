@@ -279,6 +279,9 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
 // Declared shares (`share define`, `[[component.share]]`): `--share-probe ro` uses the
 // record `bench-ro` (folder `sample`, read-only), `--share-probe rw` the record `bench-rw`
 // (folder `prismos-scratch`, writable). sharefsd must keep each to its folder and mode.
+// `--share-probe zfs` (tools/test_zfs_mount_rw.py) uses the record `zread`: the folder
+// `code` of a ZFS dataset, read-only, while another program has that dataset mounted for
+// writing. Its handle, opened for reading, must write nothing through the shared mount.
 fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::String> {
     use prism_abi::share;
     const EACCES: u64 = 13;
@@ -290,8 +293,31 @@ fn share_probe(mode: &str) -> Result<alloc::string::String, alloc::string::Strin
             (r, w) => Err(alloc::format!("{what}: {r:?}, want {w:?}")),
         }
     };
-    let record = if mode == "rw" { "@bench-rw" } else { "@bench-ro" };
+    let record = match mode {
+        "rw" => "@bench-rw",
+        "zfs" => "@zread",
+        _ => "@bench-ro",
+    };
     let tree = expect("CONNECT", share_call(ipc::Message::new(share::CONNECT).bytes(record.as_bytes())), Ok(()))?[0];
+    if mode == "zfs" {
+        let st = expect("STAT inside", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"code/text.log")), Ok(()))?;
+        let h = expect("OPEN to read inside", share_call(ipc::Message::new(share::OPEN).word(tree).word(0).bytes(b"code/text.log")), Ok(()))?[0];
+        expect("READ", share_call(ipc::Message::new(share::READ).word(h).word(0).word(16)), Ok(()))?;
+        expect("WRITE through a handle opened to read", share_call(ipc::Message::new(share::WRITE).word(h).word(0).bytes(b"probe")), Err(EBADF))?;
+        expect("TRUNCATE through a handle opened to read", share_call(ipc::Message::new(share::TRUNCATE).word(h).word(0)), Err(EBADF))?;
+        // (No frame is passed: the handle is refused before one is asked for.)
+        expect("WRITE_FRAME through a handle opened to read", share_call(ipc::Message::new(share::WRITE_FRAME).word(h).word(0).word(5).word(0)), Err(EBADF))?;
+        expect("READ after the refusals", share_call(ipc::Message::new(share::READ).word(h).word(0).word(16)), Ok(()))?;
+        expect("CLOSE", share_call(ipc::Message::new(share::CLOSE).word(h)), Ok(()))?;
+        expect("OPEN to write (read-only)", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_WRITE).bytes(b"code/text.log")), Err(EROFS))?;
+        expect("OPEN to cut (read-only)", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_TRUNC).bytes(b"code/text.log")), Err(EROFS))?;
+        expect("OPEN to make (read-only)", share_call(ipc::Message::new(share::OPEN).word(tree).word(share::OPEN_CREATE).bytes(b"code/probe-new.txt")), Err(EROFS))?;
+        expect("MKDIR (read-only)", share_call(ipc::Message::new(share::MKDIR).word(tree).bytes(b"code/probe-dir")), Err(EROFS))?;
+        expect("UNLINK (read-only)", share_call(ipc::Message::new(share::UNLINK).word(tree).word(0).bytes(b"code/text.log")), Err(EROFS))?;
+        expect("RENAME (read-only)", share_call(ipc::Message::new(share::RENAME).word(tree).bytes(b"code/text.log\0code/probe-moved.log")), Err(EROFS))?;
+        expect("STAT outside its folder", share_call(ipc::Message::new(share::STAT).word(tree).bytes(b"photos")), Err(EACCES))?;
+        return Ok(alloc::format!("(read a {}-byte file of a dataset mounted for writing; its handle writes nothing, EBADF; changes by path EROFS; outside its folder EACCES)", st[1]));
+    }
     // A legacy connection to the same share's root is another matter (shares-legacy):
     // not tried here.
     if mode == "rw" {

@@ -1,0 +1,19 @@
+# Test (tools/test_zfs_mount_rw.py): a service granted a ZFS dataset for reading only
+# (`share define zread //zfs/tank:skydrive folder code`) while another program has the same
+# dataset mounted for writing. The mount is one, shared by both: sharefsd must keep this
+# one's handles from writing through it (security review 3, H3).
+[program]
+name = "share-probe-zfs"
+singleton = true
+autostart = false
+machine = false
+
+[[component]]
+name = "share-probe-zfs"
+binary = "hello"
+args = "--share-probe zfs"
+movable = false
+
+[[component.share]]
+name = "zread"
+mode = "ro"
