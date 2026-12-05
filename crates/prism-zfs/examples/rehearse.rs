@@ -4,14 +4,16 @@
 //! only ever sent `dd if=` and `blockdev --getsize64`: there is no code path in this
 //! file that could write there.
 //!
-//!   cargo run -p prism-zfs --example rehearse -- "<ssh command>" <vdev 0 device>,<vdev 1 device> <dataset> <new folder>
+//!   cargo run -p prism-zfs --example rehearse -- "<ssh command>" <vdev 0 device>,<vdev 1 device> <dataset> <new folder> [files]
 //!
 //! It opens the pool as the writer would after the pool's machine stopped (the pool may
 //! be imported and in use on the far side: that is why this is a rehearsal), replays the
 //! intent logs, makes `<new folder>` in the dataset's root with one small file in it,
 //! commits, hands the pool back (exports), and then reads the result back with the
 //! reader: the labels, the new file, and the pool's space. It says what it would have
-//! written and where.
+//! written and where. With `files`, that many more small files are made in the folder, a
+//! commit after every 64, and the time and the reads each batch took are said: what making
+//! many files costs on a dataset of the real size.
 use std::collections::{BTreeMap, HashMap};
 use std::process::Command;
 
@@ -161,6 +163,32 @@ fn main() {
     })());
     step("the commit", writer.commit(&mut disks, now));
     println!("committed: the pool would be at txg {}", writer.pool.txg);
+    let files: u64 = args.get(4).map_or(0, |n| n.parse().expect("the number of files"));
+    let (mut batch, mut reads_before, mut first) = (std::time::Instant::now(), disks.reads, 0);
+    for n in 0..files {
+        let made: Result<u64> = (|| {
+            let fs = writer.open_fs(&mut disks, dataset)?;
+            let dir = writer.lookup(&mut disks, fs, folder)?;
+            let id = writer.create_file(&mut disks, fs, dir, &format!("part-{n:05}"), 0o644, 0, 0, when)?;
+            writer.write_file(&mut disks, fs, id, 0, &contents, when)?;
+            Ok(id)
+        })();
+        let id = match made {
+            Ok(id) => id,
+            Err(e) => {
+                println!("FAILED at file {n}: {e:?}");
+                std::process::exit(2);
+            }
+        };
+        if n % 64 == 0 {
+            first = id;
+        }
+        if n % 64 == 63 || n + 1 == files {
+            step("a commit", writer.commit(&mut disks, now));
+            println!("files to {n}: objects {first} to {id}; {:.1} s and {} reads for the batch and its commit", batch.elapsed().as_secs_f64(), disks.reads - reads_before);
+            (batch, reads_before) = (std::time::Instant::now(), disks.reads);
+        }
+    }
     step("the hand-back", writer.export(&mut disks, now));
     // What would have been written, and where.
     let mut runs: Vec<(u64, u64, u64)> = Vec::new();

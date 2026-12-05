@@ -64,7 +64,8 @@ def drive(port, target, log, big=2048, off=True, say=print, small=2048):
         return out
 
     def size(path):
-        return int(run(f'stat -c %s /w/{path}').split('prism> ')[-1].split()[0])
+        # (The console's prompt comes before the number or after it, as the two race.)
+        return int(re.findall(r'^(?:prism> )?([0-9]+)\s*$', run(f'stat -c %s /w/{path}'), re.M)[-1])
 
     serial.sendall(bytes([13]))
     until(rb'prism> ', 180)
