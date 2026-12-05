@@ -2568,6 +2568,10 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     let (out_fd, in_fd, off_ptr, count) = (a[0], a[1], a[2], a[3]);
     let off = if off_ptr != 0 { Some(t.mm.read_u64(off_ptr)?) } else { None };
     let f = t.fd(in_fd)?;
+    // A descriptor opened write-only gives nothing to read (Linux: EBADF; review 3, L14).
+    if f.flags() & O_ACCMODE == O_WRONLY {
+        return Err(EBADF);
+    }
     let pos = off.unwrap_or(f.pos());
     // A store file to a socket goes frame to frame; a share file (sharefsd has no frame
     // read for this path) is copied through a buffer below, as nginx's sendfile of a clip.
@@ -2585,9 +2589,12 @@ fn sendfile(t: &mut Task, a: [u64; 6]) -> R {
     }
     let chunk = match f.kind {
         FdKind::Node(n) => {
+            // At most 64 KiB a call, as the store and share arms: a blocking sendfile that
+            // finds the socket full parks and runs again when woken, and copied the whole
+            // file each time (review 3, M7).
             let data = &t.vfs.nodes[n].data;
             let from = (pos as usize).min(data.len());
-            let k = (data.len() - from).min(count as usize);
+            let k = (data.len() - from).min(count as usize).min(64 * 1024);
             data[from..from + k].to_vec()
         }
         FdKind::Remote(ino, _) => {

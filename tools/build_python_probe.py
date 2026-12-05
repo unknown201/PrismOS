@@ -194,6 +194,7 @@ os.execve('/usr/bin/python3.11', ['python3.11', '-S', '-B', '/child.py'], {})
     files['shm-isolation.py'] = (ROOT / 'tools/fixtures/python-shm-isolation.py').read_bytes()
     files['isolation.py'] = (ROOT / 'tools/fixtures/python-isolation.py').read_bytes()
     files['reply-race.py'] = (ROOT / 'tools/fixtures/python-reply-race.py').read_bytes()
+    files['sendfile.py'] = (ROOT / 'tools/fixtures/python-sendfile.py').read_bytes()
     files['declared.py'] = (ROOT / 'tools/fixtures/python-declared.py').read_bytes()
     files['cow-template'] = b'seed'
     files['bin/python-probe'] = files['usr/bin/python3.11']

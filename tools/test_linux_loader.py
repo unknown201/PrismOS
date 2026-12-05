@@ -420,6 +420,9 @@ def main():
                 # given back; a workload creates no process (no SPAWN); a workload at its
                 # budget fails alone and the node carries on.
                 ('run hello --kernel-budget', b'kernel-budget: OK'),
+                # Review 3, M7 and L14: sendfile to a slow TCP reader delivers everything, 64
+                # KiB a call; a write-only descriptor is EBADF.
+                ('run python-probe -S -B /sendfile.py', b'sendfile: 4194304 bytes to a slow reader, 4194304 arrived OK'),
                 ('run spawn-thief', b'spawn: refused (NoRights)'),
                 ('stop spawn-thief', b'prism> '),
                 ('run exhaust-thief', b'then OutOfMemory'),
