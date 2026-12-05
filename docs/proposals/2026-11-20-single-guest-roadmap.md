@@ -499,6 +499,22 @@ They are three kinds of thing and want three homes, two of which exist already.
      init and the installer writes it. Every setting kept there fails safe when the
      record is missing or unreadable: the write list is empty (every foreign pool
      read-only), the switches are off.
+   - *Values that turn a security default off are not taken from it* (review 3, M5,
+     2026-12-04). More than init writes the ESP (pkgd and authd hold it for packages and
+     key slots), and `svc host set` is open to any badge-0 caller, so the record cannot
+     be the only word on the fallbacks: `linux-instance = 0`, `linux-declared = 0`,
+     `shares-legacy = 1`, `gpud-store-reader = 0` and `detectd-store-scoped = 0`
+     (`prism_abi::host::WEAKENING`) are taken from the hypervisor's fw_cfg only. A host
+     record holding one is ignored for it; init says so at boot (`init: the host
+     record's <name> = <value> turns a security default off: ignored ...`), `svc host
+     set` writes it with that warning and `svc host show` shows it as ignored.
+     `zfs-writable` stays in the record: it is the owner's grant of writes to pools they
+     name, from a default of none, and is what the record is for on the metal; it does not
+     turn a protection off. *Consequence:* a machine on the metal (no fw_cfg) cannot turn
+     those fallbacks on at all. The one with a build switch is `shares-legacy`
+     (`PRISM_SHARES_LEGACY=1` at build time); for the others an owner who needs a
+     fallback on the metal rebuilds with the default changed in init, or runs the node
+     under a hypervisor for that time.
    - *A reinstall keeps it or not, deliberately.* The installer writes the ESP from its
      template, which has no host record: a freshly installed machine writes no foreign
      pool until someone at its console says which.

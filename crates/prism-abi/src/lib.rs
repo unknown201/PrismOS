@@ -2323,6 +2323,23 @@ pub mod host {
         ("gpud-store-reader", "0: gpud reads the machine's store directly (the fallback)"),
         ("detectd-store-scoped", "0: detectd gets the machine's store (the fallback)"),
     ];
+    /// The values that turn a security default off (review 3, M5). The host record is a
+    /// plain file on the boot partition, which services other than init can write: these
+    /// are taken from the hypervisor (fw_cfg) only, and a host record that holds one is
+    /// ignored for it. `zfs-writable` is not among them: it grants writes to pools the
+    /// owner names, from a default of none, and is what the record is for on the metal.
+    pub const WEAKENING: [(&str, &str); 5] = [
+        ("linux-instance", "0"),
+        ("linux-declared", "0"),
+        ("shares-legacy", "1"),
+        ("gpud-store-reader", "0"),
+        ("detectd-store-scoped", "0"),
+    ];
+
+    /// Whether `name = value` turns a security default off ([`WEAKENING`]).
+    pub fn weakens(name: &str, value: &str) -> bool {
+        WEAKENING.iter().any(|(n, v)| *n == name && value.trim() == *v)
+    }
 }
 
 /// The unlock record (setup proposal S4): what a node reads before it has the cluster
