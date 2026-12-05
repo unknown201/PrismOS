@@ -7,6 +7,7 @@
  * Under the manifest c-posix-solo (no `spawn`: procd does not link the program) the steps
  * that need a second process are left out and the rest runs on the library's own tables. */
 #define _GNU_SOURCE
+#include <dirent.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
@@ -723,8 +724,46 @@ static void sockets(void)
 	close(l);
 }
 
+/* `run c-app-check`: the archive the manifest carries, read-only at /app
+ * (docs/proposals/2026-11-29-native-node.md, "An app folder beside a native program"). */
+static void app_folder(void)
+{
+	char buf[64] = {0};
+	struct stat st = {0};
+	int fd = open("/app/hello.txt", O_RDONLY);
+	ssize_t n = fd < 0 ? -1 : read(fd, buf, sizeof buf - 1);
+	int stated = fd >= 0 && fstat(fd, &st) == 0;
+	step("a file of the archive is opened and read at /app; fstat tells its size, read-only", n == 19 && !strcmp(buf, "hello from the app\n") && stated && st.st_size == 19 && S_ISREG(st.st_mode) && !(st.st_mode & 0222), "%zd %s", n, buf);
+	char two[3] = {0};
+	off_t end = fd < 0 ? -1 : lseek(fd, 0, SEEK_END);
+	step("pread at a position; lseek to the end", fd >= 0 && pread(fd, two, 2, 6) == 2 && !strcmp(two, "fr") && end == 19 && read(fd, buf, 1) == 0, "%s %ld", two, (long)end);
+	if (fd >= 0) close(fd);
+	struct stat dir = {0}, deep = {0};
+	int a = stat("/app", &dir), b = stat("/app/dir/deeper/last.bin", &deep), c = stat("/app/dir/", &st);
+	step("stat: /app and its folders are folders, a file three levels down has its size", a == 0 && S_ISDIR(dir.st_mode) && b == 0 && deep.st_size == 5000 && c == 0 && S_ISDIR(st.st_mode), "%d %d %d", a, b, c);
+	int names = 0, wrong = 0;
+	__auto_type d = opendir("/app"); /* (DIR is this file's folder name) */
+	for (struct dirent *e; d && (e = readdir(d));) {
+		if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+		if (!strcmp(e->d_name, "hello.txt") && e->d_type == DT_REG) names |= 1;
+		else if (!strcmp(e->d_name, "dir") && e->d_type == DT_DIR) names |= 2;
+		else wrong++;
+	}
+	if (d) closedir(d);
+	step("its listing: hello.txt and dir, nothing else", names == 3 && wrong == 0, "%d %d", names, wrong);
+	int w = open("/app/hello.txt", O_WRONLY), we = errno;
+	int cr = open("/app/new.txt", O_WRONLY | O_CREAT, 0644), ce = errno;
+	int miss = open("/app/none.txt", O_RDONLY), me = errno;
+	step("nothing in it can be written or made (EROFS); a name it lacks is ENOENT; access says read, not write", w == -1 && we == EROFS && cr == -1 && ce == EROFS && miss == -1 && me == ENOENT && access("/app/hello.txt", R_OK) == 0 && access("/app/hello.txt", W_OK) == -1 && unlink("/app/hello.txt") == -1, "%d %d %d", we, ce, me);
+}
+
 int main(int argc, char **argv)
 {
+	if (argc > 1 && !strcmp(argv[1], "app")) {
+		app_folder();
+		puts(failed ? "c-posix-check: app FAILED" : "c-posix-check: app OK");
+		return failed != 0;
+	}
 	if (argc > 1 && !strcmp(argv[1], "sockets")) {
 		service_home();
 		sockets();
@@ -747,6 +786,7 @@ int main(int argc, char **argv)
 	semaphores(linked);
 	named_sockets(linked);
 	cancellation();
+	step("a program whose manifest carries no archive has no /app", open("/app/hello.txt", O_RDONLY) == -1 && errno == ENOENT, "%d", errno);
 	if (failed) {
 		printf("c-posix-check: %d step(s) FAILED\n", failed);
 		return 1;

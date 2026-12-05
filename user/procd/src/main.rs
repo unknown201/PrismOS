@@ -721,7 +721,8 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
         Some(Some((bytes, _))) => Some(bytes),
         None => None,
     };
-    let linked = !is_linux && (child.is_some() || dynamic || services.iter().any(|s| s == "spawn"));
+    // (And one whose manifest carries an archive: it asks for it through the link.)
+    let linked = !is_linux && (child.is_some() || dynamic || services.iter().any(|s| s == "spawn" || s.starts_with("app=")));
     let link_pid = linked.then(|| {
         let mut t = TABLE.lock();
         t.next_pid += 1;
@@ -957,6 +958,37 @@ fn check_rootfs(name: &str, pin: Option<&str>, got: impl FnOnce() -> Result<[u8;
     }
     prism_rt::auth::note(AUTHD, badge, false, "run", &alloc::format!("rootfs:{name} (BLAKE3 {}.., the manifest pins {}..)", &got[..16], &pin[..pin.len().min(16)]));
     Err(alloc::format!("{name}: refused: its BLAKE3 is {}.., the manifest pins {}.. (rootfs_digest)", &got[..16], &pin[..pin.len().min(16)]))
+}
+
+/// A native program's own archive (`app = ` in its manifest; `link::APP_OPEN`): a frame
+/// to hand it, readable only, where the archive starts in it and its length. An installed
+/// archive is read whole once and kept, as a root file system too large for linuxd's
+/// lazy reading is; one of the boot image is the image's own pages.
+pub fn app_frame(name: &str, pin: Option<&str>, badge: u64) -> Result<(CapSlot, usize, usize), String> {
+    let mut found = file_frame(name, pin, badge)?;
+    if let Some(id) = found.node {
+        let source = id ^ (found.len as u64).rotate_left(40);
+        found = match kept_rootfs(name, source) {
+            Some(frame) => frame,
+            None => {
+                let len = found.len;
+                let cap = mem::alloc_frames((len as u64).div_ceil(4096).max(1)).map_err(|e| alloc::format!("{name}: frame: {e:?}"))?;
+                let frame = FileFrame { cap, len, offset: 0, node: None };
+                let (store, mut at) = (prism_store::Store(STORE), 0);
+                while at < len {
+                    let want = (len - at).min(32 << 20);
+                    let n = store.read_frame(prism_abi::store::NODE | id, at as u64, want, cap, at).map_err(|e| alloc::format!("{name}: {e}"))?;
+                    if n == 0 || n > want {
+                        return Err(alloc::format!("{name}: short or invalid store read at {at}"));
+                    }
+                    at += n;
+                }
+                keep_rootfs(name, source, frame)
+            }
+        };
+    }
+    let cap = cap::copy(0, found.cap, 0, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("{name}: {e:?}"))?;
+    Ok((cap, found.offset, found.len))
 }
 
 fn file_frame(name: &str, pin: Option<&str>, badge: u64) -> Result<FileFrame, String> {

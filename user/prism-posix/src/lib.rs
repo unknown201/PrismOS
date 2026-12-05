@@ -15,6 +15,7 @@
 
 extern crate alloc;
 
+mod app;
 mod fs;
 mod local;
 mod lock;
@@ -48,6 +49,7 @@ pub const EFAULT: i64 = 14;
 pub const EEXIST: i64 = 17;
 pub const ENODEV: i64 = 19;
 pub const ENOTDIR: i64 = 20;
+pub const EROFS: i64 = 30;
 pub const EISDIR: i64 = 21;
 pub const EINVAL: i64 = 22;
 pub const EMFILE: i64 = 24;

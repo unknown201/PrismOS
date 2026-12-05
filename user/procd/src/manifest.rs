@@ -265,6 +265,21 @@ impl Manifest {
                                 c.services.push(alloc::format!("rootfs={f}"));
                             }
                         }
+                        // A native component's own files (a tar archive installed beside
+                        // it), shown to it read-only at /app; `app_digest` pins it as
+                        // `rootfs_digest` pins a root file system.
+                        "app" => {
+                            if let Some(f) = parse_string(value) {
+                                c.services.push(alloc::format!("app={f}"));
+                            }
+                        }
+                        "app_digest" => {
+                            let d = parse_string(value).unwrap_or_default();
+                            if d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()) {
+                                return Err(alloc::format!("line {}: app_digest is a 64-hex-digit BLAKE3 digest", lineno + 1));
+                            }
+                            c.services.push(alloc::format!("app-digest={}", d.to_ascii_lowercase()));
+                        }
                         "rootfs_digest" => {
                             // The root file system's BLAKE3 (hex): procd refuses another.
                             let d = parse_string(value).unwrap_or_default();

@@ -370,6 +370,15 @@ fn main() {
                     let file = format!("{name}.manifest.toml");
                     tar.add_file(&file, &fs::read(root.join("user").join("manifests").join(&file)).unwrap_or_else(|e| panic!("{file}: {e}")));
                 }
+                // The archive of the `/app` test (`run c-app-check`): what a manifest's
+                // `app = "c-app-check-app.tar"` names.
+                {
+                    let mut app = prism_tar::write::Builder::new();
+                    app.add_file("hello.txt", b"hello from the app\n");
+                    app.add_file("dir/inner.txt", b"inner");
+                    app.add_file("dir/deeper/last.bin", &[7u8; 5000]);
+                    tar.add_file("c-app-check-app.tar", &app.finish());
+                }
                 // The shared C library, for dynamically linked programs.
                 if let Ok(libc) = fs::read(out.join("sysroot").join("lib").join("libc.so.stripped")) {
                     tar.add_file("libc.so", &libc);

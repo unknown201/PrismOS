@@ -801,6 +801,12 @@ pub mod link {
     /// are procd's frame, mapped readable and executable, never writable.
     pub const LIB_EXEC: u64 = 21;
 
+    /// The archive the caller's manifest carries (`app = "<name>.tar"` in its component):
+    /// reply data[0] = where the archive starts in the frame, data[1] = its length in
+    /// bytes, cap[0] = a frame holding it, readable only. A program gets its own
+    /// archive and no other's: procd reads the name from the caller's manifest, never
+    /// from the request. Label 1 with ENOENT: its manifest carries none.
+    pub const APP_OPEN: u64 = 25;
     pub const LOCK_UNLOCK: u64 = 0;
     pub const LOCK_SHARED: u64 = 1;
     pub const LOCK_EXCLUSIVE: u64 = 2;

@@ -1,0 +1,12 @@
+# Test (`run c-app-check` prints `c-posix-check: app OK`): c-posix-check with an archive of
+# its own, which it sees read-only at /app (docs/proposals/2026-11-29-native-node.md,
+# "An app folder beside a native program"). The archive is made by `cargo xtask probe-boot`.
+[program]
+name = "c-app-check"
+
+[[component]]
+name = "c-app-check"
+binary = "c-posix-check"
+args = "app"
+app = "c-app-check-app.tar"
+services = ["store"]

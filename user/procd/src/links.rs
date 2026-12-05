@@ -741,6 +741,24 @@ pub extern "C" fn serve(_arg: u64) -> ! {
                     Err(errno) => error(errno),
                 }
             }
+            link::APP_OPEN => {
+                // Which archive is the caller's manifest's to say, not the request's.
+                let app = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).and_then(|p| {
+                    let name = p.services.iter().find_map(|s| s.strip_prefix("app="))?;
+                    Some((String::from(name), p.services.iter().find_map(|s| s.strip_prefix("app-digest=")).map(String::from), p.badge))
+                });
+                match app.map(|(name, pin, badge)| crate::app_frame(&name, pin.as_deref(), badge)) {
+                    None => error(ENOENT),
+                    Some(Err(e)) => {
+                        dprintln!("procd: the archive of process {caller}: {e}");
+                        error(5)
+                    }
+                    Some(Ok((frame, offset, len))) => {
+                        minted = Some(frame);
+                        ipc::Message::new(0).word(offset as u64).word(len as u64).cap(frame)
+                    }
+                }
+            }
             link::LIB_EXEC => {
                 let (id, first, pages, at) = (words[0], words[1], words[2], words[3]);
                 let process = crate::TABLE.lock().procs.iter().find(|p| p.pid == caller && p.state == procd::STATE_RUNNING).map(|p| p.cap);

@@ -12,7 +12,7 @@ use prism_rt::{dprintln, ipc};
 use prism_store::{Entry, ListEntry, Store};
 use spin::Mutex;
 
-use crate::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, ESPIPE, R, bytes, bytes_mut, cstr, nr};
+use crate::{EACCES, EBADF, EEXIST, EFAULT, EINVAL, EIO, EISDIR, EMFILE, ENOENT, ENOSYS, ENOTDIR, ENOTTY, EPERM, ERANGE, EROFS, ESPIPE, R, bytes, bytes_mut, cstr, nr};
 
 const O_ACCMODE: i64 = 3;
 const O_WRONLY: i64 = 1;
@@ -239,6 +239,9 @@ pub(crate) enum Kind {
     /// An installed shared object, opened by name through procd (`/lib/<name>`;
     /// "Dynamic linking" in the proposal): its bytes mapped read-only at `at`.
     Lib { id: u64, at: u64, len: u64, pos: u64, frame: prism_abi::CapSlot },
+    /// A file of the program's own archive (`/app`, `app.rs`): its bytes, mapped read-only
+    /// for the life of the process.
+    App { at: u64, len: u64, pos: u64, ino: u64, modified_ms: u64 },
     /// A folder; its listing is taken when it is first read.
     Dir { path: String, entries: Option<Vec<ListEntry>>, next: usize },
 }
@@ -430,6 +433,17 @@ impl Files {
     /// `mode`: the permission bits of a file this creates (`O_CREAT`).
     fn open(&mut self, path: &str, flags: i64, mode: i64) -> R {
         let writing = flags & O_ACCMODE != 0;
+        // The program's own archive: read-only, answered here.
+        if let Some(found) = crate::app::lookup(path) {
+            let kind = match found {
+                None => return Err(if flags & O_CREAT != 0 { EROFS } else { ENOENT }),
+                Some(_) if writing || flags & O_CREAT != 0 && flags & O_EXCL != 0 => return Err(EROFS),
+                Some(e) if e.dir => Kind::Dir { path: String::from(path), entries: crate::app::list(path), next: 0 },
+                Some(_) if flags & O_DIRECTORY != 0 => return Err(ENOTDIR),
+                Some(e) => Kind::App { at: e.at, len: e.len, pos: 0, ino: e.ino, modified_ms: e.modified_ms },
+            };
+            return self.install(Arc::new(Mutex::new(Desc { kind, flags, epoll: None, timeouts: [0; 2] })), flags & O_CLOEXEC != 0, 0);
+        }
         let kind = match path {
             "/dev/null" => Kind::Null,
             "/dev/urandom" | "/dev/random" => Kind::Random,
@@ -647,7 +661,7 @@ impl Files {
                 }
                 Ok(n as i64)
             }
-            Kind::Lib { at: base, len, pos, .. } => {
+            Kind::Lib { at: base, len, pos, .. } | Kind::App { at: base, len, pos, .. } => {
                 let off = at.unwrap_or(*pos).min(*len);
                 let n = (*len - off).min(out.len() as u64) as usize;
                 // SAFETY: `len` bytes mapped readable while the descriptor is open.
@@ -680,7 +694,7 @@ impl Files {
             Kind::Null => Ok(data.len() as i64),
             Kind::Net(_) => Err(EINVAL),
             Kind::Console => console_write(data),
-            Kind::Random | Kind::Text { .. } | Kind::Lib { .. } => Err(EBADF),
+            Kind::Random | Kind::Text { .. } | Kind::Lib { .. } | Kind::App { .. } => Err(EBADF),
             Kind::Dir { .. } => Err(EISDIR),
             Kind::File { handle, id, pos } => {
                 let st = store();
@@ -725,7 +739,7 @@ impl Files {
                 *pos = to as usize;
                 Ok(to)
             }
-            Kind::Lib { len, pos, .. } => {
+            Kind::Lib { len, pos, .. } | Kind::App { len, pos, .. } => {
                 let base = match whence {
                     0 => 0,
                     1 => *pos as i64,
@@ -755,6 +769,7 @@ impl Files {
             Kind::Text { data, .. } => put_stat(at, 2, S_IFREG | 0o444, data.len() as u64, 0),
             // (An inode of its own kind: the dynamic linker tells libraries apart by it.)
             Kind::Lib { id, len, .. } => put_stat(at, 0x4c49_4200_0000_0000 | *id, S_IFREG | 0o555, *len, 0),
+            Kind::App { len, ino, modified_ms, .. } => put_stat(at, *ino, S_IFREG | 0o444, *len, *modified_ms),
             // By its node (`#id`): the answer carries a time the program set, as a path's does.
             Kind::File { id, .. } => match store().resolve(&alloc::format!("#{id}")) {
                 Ok(r) => put_stat(at, *id, S_IFREG | if r.mode != 0 { r.mode & 0o777 } else { 0o644 }, r.size, r.modified),
@@ -844,6 +859,9 @@ fn chown(exists: bool, uid: i64, gid: i64) -> R {
 }
 
 fn exists(path: &str) -> Result<(), i64> {
+    if let Some(found) = crate::app::lookup(path) {
+        return found.map(|_| ()).ok_or(ENOENT);
+    }
     if matches!(path, "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console") || library_length(path).is_some() {
         return Ok(());
     }
@@ -855,6 +873,11 @@ fn exists(path: &str) -> Result<(), i64> {
 fn access(path: &str, want: i64) -> R {
     if !(0..=7).contains(&want) {
         return Err(EINVAL);
+    }
+    // The program's own archive: there to read (and a folder to enter), never to write.
+    if let Some(found) = crate::app::lookup(path) {
+        let mode = if found.ok_or(ENOENT)?.dir { 5 } else { 4 };
+        return if mode & want == want { Ok(0) } else { Err(EACCES) };
     }
     let mode = match store().resolve(path) {
         Ok(r) => match r.entry {
@@ -870,6 +893,10 @@ fn access(path: &str, want: i64) -> R {
 }
 
 fn stat_path(path: &str, at: i64) -> R {
+    if let Some(found) = crate::app::lookup(path) {
+        let e = found.ok_or(ENOENT)?;
+        return if e.dir { put_stat(at, e.ino, S_IFDIR | 0o555, 0, 0) } else { put_stat(at, e.ino, S_IFREG | 0o444, e.len, e.modified_ms) };
+    }
     match path {
         "/dev/null" | "/dev/urandom" | "/dev/random" | "/dev/tty" | "/dev/console" => return put_stat(at, 1, S_IFCHR | 0o620, 0, 0),
         _ => {}
