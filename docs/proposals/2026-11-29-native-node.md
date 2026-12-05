@@ -1333,6 +1333,7 @@ python tools/test_app_compat.py --before "policy allow run program:uv_run_tests_
 | poll backend, plain program (no network) | 252 | 29 | 169 |
 | epoll backend, service, first run | 272 | 30 | 148 |
 | epoll backend, service, at 417cb63 | 306 | 30 | 114 |
+| the same, at 68c3eb6 (2026-12-05, about 15 minutes) | 323 | 30 | 97 |
 
 What the first service run found, fixed in `user/prism-posix` (no kernel change):
 
