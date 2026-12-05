@@ -37,6 +37,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--ro-frames") {
+        say(&match ro_frames() {
+            Ok(s) => alloc::format!("\r\nro-frames: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nro-frames: FAILED {s}\r\n"),
+        });
+        return;
+    }
     let words: alloc::vec::Vec<&str> = args.split_whitespace().collect();
     if let Some(i) = words.iter().position(|a| *a == "--share-hold") {
         share_hold(words.get(i + 1).copied().unwrap_or(""), words.get(i + 2).copied().unwrap_or(""));
@@ -280,6 +287,47 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
         return Err(alloc::format!("got the same tree id {tree} as the other principal"));
     }
     out.push_str("own tree works");
+    Ok(out)
+}
+
+// MemMap rights (`--ro-frames`, the `ro-frames` workload): a read-only view of a frame
+// (FrameSub READ|MAP) where a service must write into the caller's frame. The kernel
+// mapped it read-only for the service, which then died writing it; now the map is refused
+// and the service answers with an error. Asked of the store (casd READ_FRAME) and of
+// procd (PIPE_SHARE writes the pipe's header), each followed by a call that must still be
+// served.
+fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
+    use prism_abi::{link, store};
+    let (frame, va) = mem::alloc_mapped(1).map_err(|e| alloc::format!("frame: {e:?}"))?;
+    let view = || mem::frame_sub(frame, 0, 1, Rights::READ | Rights::MAP).map_err(|e| alloc::format!("view: {e:?}"));
+    let mut out = alloc::string::String::new();
+    // The store.
+    let s = prism_store::Store(slots::ARG6);
+    let id = s.create(&["ro-frames"], None, false).map_err(|e| alloc::format!("create: {}", e.msg))?;
+    let (h, _) = s.open(id, store::OPEN_WRITE).map_err(|e| alloc::format!("open: {}", e.msg))?;
+    s.write(h, 0, b"sixteen bytes ok").map_err(|e| alloc::format!("write: {}", e.msg))?;
+    match s.read_frame(h, 0, 16, view()?, 0) {
+        Ok(n) => return Err(alloc::format!("the store read {n} bytes into a read-only view")),
+        Err(e) => out.push_str(&alloc::format!("store: a read-only view refused ({}); ", e.msg)),
+    }
+    let n = s.read_frame(h, 0, 16, frame, 0).map_err(|e| alloc::format!("the store after the refusal: {}", e.msg))?;
+    // SAFETY: the frame is mapped here, one page.
+    if n != 16 || unsafe { core::slice::from_raw_parts(va as *const u8, 16) } != b"sixteen bytes ok" {
+        return Err(alloc::format!("the store read {n} bytes into the frame, not the 16 written"));
+    }
+    out.push_str("the frame read; ");
+    let _ = s.close(h);
+    let _ = s.delete(id);
+    // procd.
+    match ipc::Message::new(link::PIPE_SHARE).word(link::END_READ | link::END_WRITE).cap(view()?).call(slots::LINK) {
+        Ok(r) if r.label() != 0 => out.push_str("procd: a read-only pipe frame refused; "),
+        Ok(_) => return Err(alloc::string::String::from("procd took a read-only frame for a pipe")),
+        Err(e) => return Err(alloc::format!("procd did not answer: {e:?}")),
+    }
+    match ipc::Message::new(link::WHOAMI).call(slots::LINK) {
+        Ok(r) if r.label() == 0 => out.push_str("procd still answers"),
+        other => return Err(alloc::format!("procd after the refusal: {:?}", other.map(|r| r.label()))),
+    }
     Ok(out)
 }
 

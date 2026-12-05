@@ -888,7 +888,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                         disk.req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64);
                     }
                     let req_pa = disk.req.as_ref().ok_or("no memory")?.pa;
-                    let va = mem::map_frame(frame, pages, Rights::RW).map_err(|_| "map frame")?;
+                    let va = mem::map_frame(frame, pages, Rights::READ).map_err(|_| "map frame")?;
                     // SAFETY: pages pages mapped at va until unmapped below; the range checked above.
                     let data = unsafe { core::slice::from_raw_parts((va as usize + off) as *const u8, sectors * SECTOR) };
                     let mut r = Ok(());
