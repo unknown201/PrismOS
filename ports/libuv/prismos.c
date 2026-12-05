@@ -27,8 +27,7 @@
 
 /* An epoll call that cannot fail did: say which, then end as libuv's loops do. */
 static void uv__prismos_fatal(const char* what, int fd) {
-  fprintf(stderr, "libuv: %s on descriptor %d failed: %s
-", what, fd, strerror(errno));
+  fprintf(stderr, "libuv: %s on descriptor %d failed: %s\n", what, fd, strerror(errno));
   abort();
 }
 
