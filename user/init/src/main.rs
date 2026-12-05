@@ -617,6 +617,24 @@ fn main(_arg: u64) {
         // procd mints a copy badged with each program's principal (never the bare endpoint).
         Grant(share_ep, slots::FIRST_FREE + 3, Rights::SEND | Rights::GRANT | Rights::DERIVE),
     ]);
+    // Test only (tools/test_devmem_scope.py, review 3 H4): the host's
+    // opt/prism/devmem-probe = 1 starts `hello --devmem-probe` with a driver's hardware
+    // capabilities, to ask the kernel for device memory that is no device's. After the drivers
+    // started: PCI configuration space (0xCF8/0xCFC) is one address register for everyone.
+    if fw_cfg_file("opt/prism/devmem-probe").as_deref().map(|t| t.trim_ascii()) == Some(b"1") {
+        let console = cap::copy(0, console_ep, 0, Rights::SEND).expect("probe console cap");
+        // Not supervised: it says what it got and ends.
+        let started = archive.find("hello").ok_or_else(|| String::from("hello: not in the ramdisk")).and_then(|e| {
+            spawn(e.data, "devmem-probe", "--devmem-probe", &info.framebuffer, &[
+                pool.clone(), hw[0].clone(), hw[1].clone(),
+                Grant(slots::RAMDISK, slots::RAMDISK, Rights::READ | Rights::MAP),
+                Grant(console, slots::ARG0, Rights::SEND),
+            ])
+        });
+        if let Err(e) = started {
+            dprintln!("init: devmem-probe: {e}");
+        }
+    }
     // The web interface is not started here: it is a workload (webd.manifest.toml:
     // `singleton`, `autostart`), one instance for the machine, placed by procd's leader.
     // The shell is the console: whatever it asks for (and every program typed there) is

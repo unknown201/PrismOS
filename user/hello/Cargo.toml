@@ -22,3 +22,4 @@ prism-rt.workspace = true
 prism-abi.workspace = true
 prism-tar.workspace = true
 prism-store.workspace = true
+prism-virtio.workspace = true

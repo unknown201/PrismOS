@@ -69,6 +69,9 @@ fn kernel_main(raw: &'static mut bootloader_api::BootInfo) -> ! {
     arch::x86_64::init_cpu(&info);
     mm::init(&mut info);
     arch::x86_64::init_interrupts(&info);
+    // The device memory drivers may map: every PCI memory BAR, sized before any program
+    // runs and before the other CPUs start (review 3, H4 step 1).
+    arch::x86_64::pci::init();
     sched::init();
     arch::x86_64::smp::init_bsp();
     let cpus = arch::x86_64::smp::start_aps(info.rsdp);

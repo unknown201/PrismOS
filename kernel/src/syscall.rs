@@ -1105,6 +1105,12 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
             if crate::mm::frame::is_ram(PhysAddr::new(b), c as usize) {
                 return Err(Error::InvalidArgument);
             }
+            // Only inside a PCI BAR the kernel enumerated at boot (review 3, H4 step 1): the
+            // kernel image, boot page tables, ACPI tables, the APICs and firmware are not
+            // device memory. Logged, and refused when the host turns devmem-scope on.
+            if crate::arch::x86_64::pci::check(&cur.name(), b, c).is_err() {
+                return Err(Error::NoRights);
+            }
             let dm = crate::obj::FrameObj::device(PhysAddr::new(b), c as usize);
             let slot = proc_
                 .caps
