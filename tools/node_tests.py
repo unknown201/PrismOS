@@ -25,7 +25,7 @@ def reason(how, notes):
     if how and how.startswith('SIG'):
         return f'ended by {how}'
     text = ' '.join(notes)
-    for pattern in (r"code: '(\w+)'", r'\b(E[A-Z]{3,}|ERR_[A-Z_0-9]+)\b', r'((?:Assertion|Type|Range|Reference|Syntax)?Error[^|]{0,80})', r'(Check failed[^|]{0,60})'):
+    for pattern in (r'(spawn \S+ E[A-Z]+)', r"code: '(\w+)'", r'\b(E[A-Z]{3,}|ERR_[A-Z_0-9]+)\b', r'((?:Assertion|Type|Range|Reference|Syntax)?Error[^|]{0,80})', r'(Check failed[^|]{0,60})'):
         m = re.search(pattern, text)
         if m:
             return re.sub(r'\d+', 'N', m.group(1)).strip()

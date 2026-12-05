@@ -1495,7 +1495,15 @@ fn on_socket(num: i64, a: [i64; 6], desc: &Arc<Mutex<Desc>>) -> R {
             let r = call(ipc::Message::new(n::TCP_LISTEN).word(port as u64).word(backlog.min(8)).word(addr as u64).word(backlog))?;
             match r.label() {
                 0 => {
-                    d.kind = Kind::Net(Sock::Listener { handle: r.word(0), port, addr });
+                    let handle = r.word(0);
+                    // Port 0 asked for any free port: netd chose one, and `getsockname`
+                    // must name it (a server on `listen(0)` tells its clients that way).
+                    let port = if port != 0 {
+                        port
+                    } else {
+                        call(ipc::Message::new(n::TCP_INFO).word(handle)).ok().filter(|r| r.label() == 0).map_or(0, |r| r.word(2) as u16)
+                    };
+                    d.kind = Kind::Net(Sock::Listener { handle, port, addr });
                     Ok(0)
                 }
                 // A program without a network of its own may connect out but not listen.
