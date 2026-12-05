@@ -149,7 +149,10 @@ static int socket_child(const char *what, const char *arg)
 		if (!home || !tmp) return 50;
 		if (!getcwd(buf, sizeof buf) || strcmp(buf, home)) return 51;
 		snprintf(reply, sizeof reply, "%s/tmp", home);
-		return strcmp(tmp, reply) ? 52 : 0;
+		if (strcmp(tmp, reply)) return 52;
+		/* And its /tmp is its parent's: the file the parent left there. */
+		snprintf(reply, sizeof reply, "%s/left-by-a-run", tmp);
+		return access("/tmp/left-by-a-run", F_OK) == 0 && access(reply, F_OK) == 0 ? 0 : 53;
 	}
 	if (!strcmp(what, "sockhold")) {
 		/* Holds the connection it was handed and does nothing with it. */
@@ -618,6 +621,23 @@ static void service_home(void)
 	fd = open("/outside-the-home", O_WRONLY | O_CREAT, 0600);
 	step("outside its home a service may not write", fd == -1 && errno == EACCES, "fd %d errno %d", fd, errno);
 	if (fd >= 0) close(fd);
+	/* /tmp is that folder: what names /tmp itself works and stays the service's own. */
+	FILE *f = tmpfile();
+	ok = f && fputs("t", f) >= 0 && fflush(f) == 0;
+	if (f) fclose(f);
+	step("tmpfile() works", ok, "errno %d", errno);
+	char name[] = "/tmp/c-posix-XXXXXX";
+	fd = mkstemp(name);
+	snprintf(path, sizeof path, "%s/%s", tmp, name + 5);
+	ok = fd >= 0 && write(fd, "m", 1) == 1 && access(path, F_OK) == 0;
+	if (fd >= 0) close(fd);
+	step("mkstemp under /tmp makes the file in the service's tmp folder", ok, "%s is %s (errno %d)", name, path, errno);
+	ok = unlink(name) == 0 && access(path, F_OK) == -1;
+	step("and it is removed by its /tmp name", ok, "errno %d", errno);
+	/* Another service's folders are not this one's, by any name. */
+	int made = mkdir("/var/another-service", 0755), other = open("/var/another-service/tmp/x", O_WRONLY | O_CREAT, 0600);
+	step("another service's tmp folder cannot be made or written", made == -1 && other == -1, "mkdir %d, open %d, errno %d", made, other, errno);
+	if (other >= 0) close(other);
 	self = "c-sock-child";
 	int rc = finish(start("sockhome", "", -1, -1));
 	step("a child has its parent's folder, HOME and TMPDIR", rc == 0, "exit %d", rc);

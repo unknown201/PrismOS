@@ -1352,9 +1352,8 @@ where 2 MiB go now, and the suite ran the VM out of memory after 183 tests.
 
 **A native service started in `/`, which it may not write** (the store lets a service
 write only under its home, `/var/<name>`; there is no `/tmp` for it, and `tmpfile()` got
-EACCES). Closed by the rule of the next section; the runner's patch keeps only a
-`tmpfile()` that falls back to a file of the working directory (musl's is fixed to
-`/tmp`, as glibc's is).
+EACCES). Closed by the rule of the section "A native service's home"; the runner's
+patch keeps only the check of `tmpfile()`'s result.
 
 The 114 that fail, by what they met (each group read from the run's log, not each test
 studied):
@@ -1398,17 +1397,28 @@ Limits, as built:
 - **Emptying is by the first process of each start.** Two instances of one service
   running at once (a service that is not `singleton`) would empty each other's `tmp`;
   no native service does that today. If one comes, the folder wants to be per instance.
-- `tmpfile()` and `tmpnam()` of musl do not read `TMPDIR` (nor do glibc's): programs
-  that want a temporary file there ask for the folder, as Node and libuv do
-  (`uv_os_tmpdir`).
+- **`/tmp` is the service's `tmp` folder.** musl's `tmpfile()` and `tmpnam()` name
+  `/tmp` themselves (as glibc's do), and so do many ported programs. For a service's
+  processes prism-posix reads the path `/tmp`, and every path under it, as
+  `<home>/tmp` (`fs.rs`, `absolute` and `service_tmp`; a process a parent started asks
+  the store for its home when a path first names `/tmp`). So `getcwd` after
+  `chdir("/tmp")` says `/var/<name>/tmp`. A person's program is unchanged: its `/tmp` is
+  the store's folder of that name.
 - `/var/<name>` must be creatable by the service: the store allows it (its own home).
 
-Test: `run c-sock-check` (the service of `tools/regress_native.sh`) begins with six
+Test: `run c-sock-check` (the service of `tools/regress_native.sh`) begins with ten
 steps: the working directory and `HOME` are `/var/c-sock-check`; `TMPDIR` is its `tmp`;
 a file left there by the last start is gone and a new one can be written; a file named
-without a folder lands in the home; a file outside the home is refused (EACCES); a
-child has the same folder, `HOME` and `TMPDIR`. Run 2026-12-04: all pass, on a first
-start and on a restart of the service (which found the first start's file gone).
+without a folder lands in the home; a file outside the home is refused (EACCES);
+`tmpfile()` works; `mkstemp("/tmp/...")` makes its file in the service's `tmp` folder
+and `unlink` by the `/tmp` name removes it; another service's folder
+(`/var/another-service`, and a file in its `tmp`) can be neither made nor written; a
+child has the same folder, `HOME` and `TMPDIR`, and sees its parent's file under
+`/tmp`. Run 2026-12-04: all pass, on a first start and on a restart of the service.
+(That one service cannot read another's `tmp` rests on the store's rule for homes; the
+step tries a folder name no service has, not a second running service.) libuv's runner
+uses plain `tmpfile()` again; `fs_file_sync` and `pipe_ping_pong` pass as the service.
+libc-test, a plain program, is unchanged at 110 of 119.
 
 ## Where the work stands (2026-11-30, third session)
 

@@ -137,6 +137,26 @@ pub(crate) fn service_home() -> Option<&'static str> {
     .as_deref()
 }
 
+/// The home of the service this program belongs to, whose `tmp` folder is its `/tmp`
+/// (asked of the store when a path first names `/tmp`; a service's first process knows
+/// it from its start). None for a person's program.
+fn service_tmp() -> Option<&'static str> {
+    static HOME: spin::Once<Option<String>> = spin::Once::new();
+    HOME.call_once(|| {
+        if let Some(home) = service_home() {
+            return Some(String::from(home));
+        }
+        if !matches!(prism_rt::cap::identify(slots::ARG6), Ok((prism_abi::ObjectKind::Endpoint, _))) {
+            return None;
+        }
+        match store().home() {
+            Ok((true, home)) => Some(home),
+            _ => None,
+        }
+    })
+    .as_deref()
+}
+
 /// Remove what a folder holds (what an earlier run left in the temporary folder).
 fn empty(st: &Store, path: &str, depth: usize) {
     let Ok(entries) = st.list(path) else { return };
@@ -256,6 +276,19 @@ pub(crate) fn absolute(base: &str, path: &str) -> String {
             }
             p => parts.push(p),
         }
+    }
+    // A service's `/tmp` is the `tmp` folder of its home: programs that name `/tmp`
+    // themselves (`tmpfile`, `mkstemp("/tmp/...")`) work, and what they keep there is the
+    // service's own. (A person's program: `/tmp` is the store's folder of that name.)
+    if parts.first() == Some(&"tmp")
+        && let Some(home) = service_tmp()
+    {
+        let mut out = alloc::format!("{home}/tmp");
+        for p in &parts[1..] {
+            out.push('/');
+            out.push_str(p);
+        }
+        return out;
     }
     let mut out = String::from("/");
     out.push_str(&parts.join("/"));
