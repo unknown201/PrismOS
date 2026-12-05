@@ -1781,7 +1781,7 @@ python tools/node_tests.py --failures          # counts by module, failures by c
 | worker | 152 | 137 | 12 | 0 | 3 |
 | zlib | 90 | 75 | 15 | 0 | 0 |
 | all, second pass as run | 1,959 | 1,601 | 298 | 21 | 39 |
-| all, with the 52 out-of-memory failures rerun one at a time | 1,959 | 1,640 | 267 | 10 | 42 |
+| all, with the 52 out-of-memory failures rerun one at a time | 1,959 | 1,640 | 254 | 23 | 42 |
 
 (The rows by module are the second pass as it ran, four at a time.)
 
