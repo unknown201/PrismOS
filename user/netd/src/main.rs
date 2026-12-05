@@ -204,6 +204,9 @@ fn close_tcp(net: &mut Net, h: usize, unread: bool) {
                 // camera streaming into a socket nobody reads kept its session (and
                 // its place under the camera's session limit) for ever in FIN-WAIT-2.
                 if s.recv_queue() > 0 || unread {
+                    if TRACE_RST {
+                        dprintln!("netd: reset at close of {h}: {} bytes netd holds unread, unread at the caller {unread}, state {}, remote {:?}", s.recv_queue(), s.state(), s.remote_endpoint());
+                    }
                     s.abort();
                 } else {
                     s.close();
@@ -218,6 +221,9 @@ fn close_tcp(net: &mut Net, h: usize, unread: bool) {
                 // The reset goes out with the next poll: removed now, it never
                 // did, and the peer (often our own listener, on localhost) kept
                 // a connection nobody would ever finish. Freed once sent.
+                if TRACE_RST && s.is_open() {
+                    dprintln!("netd: reset at close of {h}: state {}, remote {:?}", s.state(), s.remote_endpoint());
+                }
                 s.abort();
                 let mut c = c;
                 c.closing = true;
@@ -422,6 +428,31 @@ fn acceptable(s: &tcp::Socket<'_>) -> bool {
 /// The peer will send nothing more (and this is not just a handshake in progress).
 fn peer_finished(s: &tcp::Socket<'_>) -> bool {
     !s.may_recv() && !matches!(s.state(), tcp::State::SynSent | tcp::State::SynReceived)
+}
+
+/// A diagnostic for connections that end by a reset nobody expected: every TCP segment with
+/// RST that leaves or arrives is printed with its addresses, and each place netd itself
+/// resets a connection says why. A reset that goes out with no such line before it is the
+/// stack's own answer to a segment no connection takes.
+const TRACE_RST: bool = false;
+
+fn trace_rst(way: &str, frame: &[u8]) {
+    let ip = match frame.get(12..14) {
+        Some([0x08, 0x00]) => 14,
+        Some([0x81, 0x00]) if frame.get(16..18) == Some(&[0x08, 0x00]) => 18,
+        _ => return,
+    };
+    let Some(h) = frame.get(ip..ip + 20) else { return };
+    if h[9] != 6 {
+        return;
+    }
+    let t = ip + (h[0] & 15) as usize * 4;
+    let Some(x) = frame.get(t..t + 20) else { return };
+    if x[13] & 4 == 0 {
+        return;
+    }
+    let word = |b: &[u8]| u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+    dprintln!("netd: RST {way} {}.{}.{}.{}:{} -> {}.{}.{}.{}:{} seq {} ack {} flags {:#x} at {} ms", h[12], h[13], h[14], h[15], u16::from_be_bytes([x[0], x[1]]), h[16], h[17], h[18], h[19], u16::from_be_bytes([x[2], x[3]]), word(&x[4..8]), word(&x[8..12]), x[13], sys::uptime_ms());
 }
 
 /// Queue `data` on a connection: how much was taken (0: its buffer is full, or it is still
@@ -830,11 +861,19 @@ impl phy::RxToken for RxToken<'_> {
     {
         match self {
             RxToken::Nic(nic, id, len) => {
+                if TRACE_RST {
+                    trace_rst("in", nic.rx_buffer(id, len));
+                }
                 let r = f(nic.rx_buffer(id, len));
                 nic.rx_done(id);
                 r
             }
-            RxToken::Owned(buf) => f(&buf),
+            RxToken::Owned(buf) => {
+                if TRACE_RST {
+                    trace_rst("in", &buf);
+                }
+                f(&buf)
+            }
         }
     }
 }
@@ -847,6 +886,9 @@ impl phy::TxToken for TxToken<'_> {
         let (looped, local, vid) = (self.looped, self.local, self.vlan);
         let mut frame = vec![0u8; len];
         let out = f(&mut frame);
+        if TRACE_RST {
+            trace_rst("out", &frame);
+        }
         match loopback::outbound(&mut frame) {
             loopback::Route::Reflect => { looped.extend(vlan::looped(frame, vid)); return out; }
             loopback::Route::Drop => return out,
@@ -1137,6 +1179,9 @@ fn continue_tcp(i: usize, tcp: &mut [Option<TcpConn>], sockets: &mut SocketSet<'
     if c.closing && c.closed_ms != 0 && sys::uptime_ms().saturating_sub(c.closed_ms) > 60_000 {
         let s = sockets.get_mut::<tcp::Socket>(c.handle);
         if s.is_open() {
+            if TRACE_RST {
+                dprintln!("netd: reset of {i}: closed a minute ago and the peer has not finished, state {}", s.state());
+            }
             s.abort();
         }
     }
