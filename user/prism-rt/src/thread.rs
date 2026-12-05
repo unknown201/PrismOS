@@ -109,6 +109,50 @@ pub fn set_fault_handler(entry: Option<extern "C" fn(*mut u64) -> !>) -> Result<
     check(crate::sys::syscall1(Syscall::FaultHandler, entry.map_or(0, |f| f as *const () as usize as u64))).map(|_| ())
 }
 
+/// A service whose threads each serve a role (netd's request and poll threads, for one)
+/// is no use with one of them gone: without this, a fault or a panic ends only that thread,
+/// the process lives on, and its supervisor (init) never sees it end, so the role stays
+/// dead until the machine restarts. After this call a fault (unless the program set a fault
+/// handler of its own afterwards) or a panic in any thread ends the whole process, after
+/// one line on the console: init then restarts it as a service that crashed.
+pub fn end_process_with_any_thread() {
+    WHOLE.store(true, core::sync::atomic::Ordering::Relaxed);
+    let _ = set_fault_handler(Some(fault_ends_process));
+}
+
+pub(crate) static WHOLE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// The process as a whole, from inside: every thread ends (ProcDestroy on itself).
+pub(crate) fn end_this_process() -> ! {
+    let _ = crate::sys::syscall1(Syscall::ProcDestroy, prism_abi::slots::SELF_PROCESS as u64);
+    // Not reached: the caller's thread goes last.
+    crate::sys::thread_exit()
+}
+
+extern "C" fn fault_ends_process(frame: *mut u64) -> ! {
+    use prism_abi::fault::{ADDRESS, ERROR, RIP, VECTOR};
+    // On the faulting thread's stack, in a fault: no allocation (the heap's lock may be
+    // held by this very thread), one line written into a buffer here.
+    struct Line { buf: [u8; 160], len: usize }
+    impl core::fmt::Write for Line {
+        fn write_str(&mut self, s: &str) -> core::fmt::Result {
+            let n = s.len().min(self.buf.len() - self.len);
+            self.buf[self.len..self.len + n].copy_from_slice(&s.as_bytes()[..n]);
+            self.len += n;
+            Ok(())
+        }
+    }
+    // SAFETY: the kernel passes a frame of `prism_abi::fault::WORDS` words.
+    let w = |i: usize| unsafe { frame.add(i).read() };
+    let mut line = Line { buf: [0; 160], len: 0 };
+    let _ = core::fmt::write(&mut line, format_args!(
+        "fault (vector {}) at rip={:#x} err={:#x} addr={:#x}: the whole process ends\n",
+        w(VECTOR), w(RIP), w(ERROR), w(ADDRESS)
+    ));
+    crate::sys::debug_log(core::str::from_utf8(&line.buf[..line.len]).unwrap_or("fault: the whole process ends\n"));
+    end_this_process()
+}
+
 /// The stack this thread's fault handler runs on (0: its current stack).
 pub fn set_fault_stack(top: u64) -> Result<()> {
     check(crate::sys::syscall1(Syscall::FaultStack, top)).map(|_| ())

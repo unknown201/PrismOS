@@ -89,5 +89,8 @@ pub fn ipc_buffer() -> &'static mut abi::IpcBuffer {
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
     dprintln!("\n[user panic] {}", info);
+    if thread::WHOLE.load(core::sync::atomic::Ordering::Relaxed) {
+        thread::end_this_process()
+    }
     sys::thread_exit()
 }

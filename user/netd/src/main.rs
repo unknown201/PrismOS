@@ -1381,6 +1381,10 @@ fn poll_here() {
 // --- server ------------------------------------------------------------------------------------
 
 fn main(_arg: u64) {
+    // Its threads each serve a role (requests, the poll loop): one gone left the node
+    // without networking and init none the wiser. A fault or a panic in any of them ends
+    // netd, and init restarts it (and gives it the cluster key again).
+    prism_rt::thread::end_process_with_any_thread();
     let poll_ntf = ipc::notification_create().expect("poll notification");
     *POLL_NTF.lock() = poll_ntf;
 
