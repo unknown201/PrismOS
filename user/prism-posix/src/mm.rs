@@ -260,6 +260,16 @@ impl Map {
         if len > PAGES * PAGE {
             return Err(ENOMEM);
         }
+        // Memory is given when a page is touched, and a touch the program's budget cannot
+        // pay for ends the program (SIGSEGV). What can be told now is told now: a writable
+        // mapping larger than the whole budget could never be filled and is refused, so
+        // `malloc` returns NULL (as Linux refuses an obvious overcommit). Memory asked for
+        // and not touched costs nothing and is not counted: mappings that fit the budget
+        // one by one can still overrun it together. (Address space kept without access,
+        // or MAP_NORESERVE, is not memory asked for.)
+        if prot & PROT_WRITE != 0 && flags & MAP_NORESERVE == 0 && mem::pool_info().is_ok_and(|(_, limit)| limit != 0 && len / PAGE > limit) {
+            return Err(ENOMEM);
+        }
         let fixed = flags & (MAP_FIXED | MAP_FIXED_NOREPLACE) != 0;
         let start = if fixed {
             if addr % PAGE != 0 || addr < BASE || addr.checked_add(len).is_none_or(|end| end > END) {
