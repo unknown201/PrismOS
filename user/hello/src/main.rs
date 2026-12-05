@@ -44,6 +44,13 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if let Some(home) = args.split_whitespace().skip_while(|a| *a != "--watch-evict").nth(1) {
+        say(&match watch_evict(home) {
+            Ok(s) => alloc::format!("\r\nwatch-evict: OK {s}\r\n"),
+            Err(s) => alloc::format!("\r\nwatch-evict: FAILED {s}\r\n"),
+        });
+        return;
+    }
     if args.split_whitespace().any(|a| a == "--devmem-probe") {
         say(&alloc::format!("\r\n{}\r\n", devmem_probe()));
         return;
@@ -291,6 +298,47 @@ fn share_steal(tree: u64, handle: u64, spec: &str) -> Result<alloc::string::Stri
         return Err(alloc::format!("got the same tree id {tree} as the other principal"));
     }
     out.push_str("own tree works");
+    Ok(out)
+}
+
+// casd watches (`--watch-evict <home>`, the `watch-evict` workload, review of 58cd581): a
+// capability that is not a notification is refused; and a principal at its limit of
+// watches loses the one read longest ago, not its oldest: a watch a running program reads
+// outlives the many left behind by programs that ended (made here and never read).
+fn watch_evict(home: &str) -> Result<alloc::string::String, alloc::string::String> {
+    const LIMIT: usize = 2048;
+    let s = prism_store::Store(slots::ARG6);
+    let dir = alloc::format!("{home}/w");
+    let _ = s.mkdir(home);
+    let _ = s.mkdir(&dir);
+    let mut out = alloc::string::String::new();
+    let (frame, _) = mem::alloc_mapped(1).map_err(|e| alloc::format!("frame: {e:?}"))?;
+    match s.watch(&dir, frame, 1) {
+        Ok(_) => return Err(alloc::string::String::from("a frame was taken as the notification")),
+        Err(e) => out.push_str(&alloc::format!("a frame refused ({}); ", e.msg)),
+    }
+    let ntf = ipc::notification_create().map_err(|e| alloc::format!("notification: {e:?}"))?;
+    let give = || cap::copy(0, ntf, 0, Rights::SEND).map_err(|e| alloc::format!("copy: {e:?}"));
+    // The live one, made first and read now and then.
+    let live = s.watch(&dir, give()?, 1).map_err(|e| alloc::format!("watch: {}", e.msg))?;
+    let mut left = alloc::vec::Vec::new();
+    for i in 0..LIMIT {
+        left.push(s.watch(&dir, give()?, 2).map_err(|e| alloc::format!("watch {i}: {}", e.msg))?);
+        if i % 256 == 0 {
+            s.watch_read(live).map_err(|e| alloc::format!("the live watch, after {i} more: {}", e.msg))?;
+        }
+    }
+    s.put(&[], Some(&alloc::format!("{dir}/f")), true, b"x").map_err(|e| alloc::format!("put: {}", e.msg))?;
+    let r = s.watch_read(live);
+    for w in left {
+        let _ = s.unwatch(w);
+    }
+    let _ = s.unwatch(live);
+    match r {
+        Ok((n, _)) if n.iter().any(|(_, name)| name == "f") => out.push_str(&alloc::format!("the live watch kept after {LIMIT} more, and told of f")),
+        Ok((n, _)) => return Err(alloc::format!("the live watch kept but not told of f: {n:?}")),
+        Err(e) => return Err(alloc::format!("the live watch was dropped ({}): the oldest went, not the one read longest ago", e.msg)),
+    }
     Ok(out)
 }
 

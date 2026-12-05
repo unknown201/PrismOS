@@ -9,8 +9,9 @@
 //!
 //! A client that ends without `UNWATCH` leaves its watches behind (casd is not told when
 //! a process ends). They are bounded: a principal has at most [`PER_PRINCIPAL`]; one more
-//! drops its oldest, whose holder, if it still runs, is signalled and finds the watch gone
-//! at its next read (ENOENT).
+//! drops the one read longest ago (a watch left behind is never read again, so those go
+//! before one a running program reads), whose holder, if it still runs, is signalled and
+//! finds the watch gone at its next read (ENOENT).
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -33,11 +34,14 @@ struct Watch {
     bits: u64,
     queue: VecDeque<(u64, String)>,
     lost: bool,
+    /// When it was made or last read (TICK), for the eviction.
+    read: u64,
 }
 
 static WATCHES: spin::Mutex<Vec<Watch>> = spin::Mutex::new(Vec::new());
 static LIVE: AtomicUsize = AtomicUsize::new(0);
 static NEXT: AtomicU64 = AtomicU64::new(1);
+static TICK: AtomicU64 = AtomicU64::new(1);
 
 /// No watch at all: a change has nobody to tell.
 pub fn none() -> bool {
@@ -51,14 +55,14 @@ fn same(a: u64, b: u64) -> bool {
 pub fn add(badge: u64, path: String, ntf: CapSlot, bits: u64) -> u64 {
     let mut all = WATCHES.lock();
     if all.iter().filter(|w| same(w.badge, badge)).count() >= PER_PRINCIPAL
-        && let Some(at) = all.iter().position(|w| same(w.badge, badge))
+        && let Some(at) = (0..all.len()).filter(|&i| same(all[i].badge, badge)).min_by_key(|&i| all[i].read)
     {
         let old = all.remove(at);
         let _ = ipc::signal(old.ntf, old.bits);
         let _ = cap::delete(old.ntf);
     }
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
-    all.push(Watch { id, badge, path, ntf, bits, queue: VecDeque::new(), lost: false });
+    all.push(Watch { id, badge, path, ntf, bits, queue: VecDeque::new(), lost: false, read: TICK.fetch_add(1, Ordering::Relaxed) });
     LIVE.store(all.len(), Ordering::Relaxed);
     id
 }
@@ -108,6 +112,7 @@ pub fn push(id: u64, kind: u64, name: &str) {
 pub fn read(badge: u64, id: u64, room: usize) -> Option<(u64, bool, bool, Vec<u8>)> {
     let mut all = WATCHES.lock();
     let w = all.iter_mut().find(|w| w.id == id && same(w.badge, badge))?;
+    w.read = TICK.fetch_add(1, Ordering::Relaxed);
     let mut out = Vec::new();
     let mut n = 0;
     while let Some((kind, name)) = w.queue.front() {

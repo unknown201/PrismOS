@@ -1409,7 +1409,15 @@ impl Server<'_> {
             s::WATCH => {
                 let ntf = q.frame.ok_or((EINVAL, String::from("no notification")))?;
                 // Only what the caller may look up; a guest has nothing of its own to watch.
-                let r = if self.c.class == Class::Guest { fail(EACCES, "guests cannot watch") } else { self.resolve(&q.text).map(|_| ()) };
+                // The capability must be a notification (anything else would only be kept,
+                // pinning its object, and never signalled).
+                let r = if !cap::identify(ntf).is_ok_and(|(kind, _)| kind == prism_abi::ObjectKind::Notification) {
+                    fail(EINVAL, "not a notification")
+                } else if self.c.class == Class::Guest {
+                    fail(EACCES, "guests cannot watch")
+                } else {
+                    self.resolve(&q.text).map(|_| ())
+                };
                 if let Err(e) = r {
                     let _ = cap::delete(ntf);
                     return Err(e);

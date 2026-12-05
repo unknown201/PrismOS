@@ -425,6 +425,8 @@ def main():
                 ('run python-probe -S -B /sendfile.py', b'sendfile: 4194304 bytes to a slow reader, 4194304 arrived OK'),
                 ('run spawn-thief', b'spawn: refused (NoRights)'),
                 ('run ro-frames', b'ro-frames: OK'),
+                ('run watch-evict', b'watch-evict: OK'),
+                ('stop watch-evict', b'prism> '),
                 ('stop spawn-thief', b'prism> '),
                 ('run exhaust-thief', b'then OutOfMemory'),
                 ('stop exhaust-thief', b'prism> '),

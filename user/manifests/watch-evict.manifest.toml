@@ -1,0 +1,14 @@
+# Test (tools/test_linux_loader.py --python: `run watch-evict` prints `watch-evict: OK`):
+# casd refuses a watch whose capability is not a notification, and a principal at its
+# limit of watches loses the one read longest ago, not the one a running program reads
+# (review of 58cd581).
+[program]
+name = "watch-evict"
+kind = "service"
+singleton = true
+
+[[component]]
+name = "watch-evict"
+binary = "hello"
+args = "--watch-evict /var/watch-evict"
+services = ["store"]
