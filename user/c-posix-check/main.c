@@ -802,6 +802,11 @@ static void links(const char *base)
 	put_file("L/real/inner/deep.txt", "deep");
 	step("folders and files to point at", ok && file_is("L/real/file.txt", "the file"), "%d", errno);
 
+	/* A folder is there because it was made, not because something is below it. */
+	ok = mkdir("L/none/below", 0755) == -1 && errno == ENOENT && open("L/none/file.txt", O_WRONLY | O_CREAT, 0644) == -1 && errno == ENOENT;
+	ok = ok && mkdir("L/real/inner/last", 0755) == 0 && rmdir("L/real/inner/last") == 0 && stat("L/real/inner", &st) == 0 && S_ISDIR(st.st_mode);
+	step("no folder or file is made below a folder that is not there (ENOENT); an emptied folder stays", ok, "%d", errno);
+
 	/* A link to a file, relative to the link's own folder. */
 	ok = symlink("real/file.txt", "L/to-file") == 0;
 	ssize_t n = readlink("L/to-file", buf, sizeof buf);

@@ -326,6 +326,27 @@ fn parent(path: &str) -> &str {
     }
 }
 
+/// A name is made only in a folder that is there. (The store would take any path and show
+/// the folders on the way for as long as something is below them: a folder made that way
+/// goes when it empties, and the `rmdir` that should remove it finds nothing. So `mkdir`
+/// and a file's creation ask first, as POSIX has it: ENOENT without the folder.)
+fn in_a_folder(path: &str) -> Result<(), i64> {
+    let folder = parent(path);
+    if folder == "/" {
+        return Ok(());
+    }
+    match store().resolve(folder).map_err(errno)?.entry {
+        Entry::Folder(_) => Ok(()),
+        Entry::Node(_) => Err(ENOTDIR),
+    }
+}
+
+fn mkdir(path: &str) -> R {
+    let path = real(path, false)?;
+    in_a_folder(&path)?;
+    store().mkdir(&path).map(|_| 0).map_err(errno)
+}
+
 /// `path` (absolute, normalised) with the links in it followed: those among its folders
 /// always, one that is its last name only if `last`. A path that names nothing comes back
 /// as far as it could be followed, for the call to report in its own way.
@@ -392,6 +413,7 @@ fn symlink(target: &str, path: &str) -> R {
     if resolve(&path).is_ok() {
         return Err(EEXIST);
     }
+    in_a_folder(&path)?;
     let st = store();
     let (id, _) = st.put(&[], Some(&path), false, target.as_bytes()).map_err(errno)?;
     if let Err(e) = st.set_attr(id, "posix.mode", b"120777") {
@@ -631,6 +653,7 @@ impl Files {
                     },
                     Err(e) if e.not_found() && flags & O_CREAT != 0 => {
                         shm_folder(path);
+                        in_a_folder(path)?;
                         let id = st.create(&[], Some(path), false).map_err(errno)?;
                         // (0644 is what a file without the attribute shows.)
                         // The file creation mask is 022, fixed (there is no `umask` call).
@@ -1245,8 +1268,8 @@ pub fn call(f: &mut Files, n: i64, a: [i64; 6]) -> R {
             nr::UNLINK => f.unlink(&absolute(&f.cwd, cstr(a[0])?), false),
             nr::RMDIR => f.unlink(&absolute(&f.cwd, cstr(a[0])?), true),
             nr::UNLINKAT => f.unlink(&f.path_at(a[0], cstr(a[1])?)?, a[2] & AT_REMOVEDIR != 0),
-            nr::MKDIR => store().mkdir(&real(&absolute(&f.cwd, cstr(a[0])?), false)?).map(|_| 0).map_err(errno),
-            nr::MKDIRAT => store().mkdir(&real(&f.path_at(a[0], cstr(a[1])?)?, false)?).map(|_| 0).map_err(errno),
+            nr::MKDIR => mkdir(&absolute(&f.cwd, cstr(a[0])?)),
+            nr::MKDIRAT => mkdir(&f.path_at(a[0], cstr(a[1])?)?),
             // (A link is renamed itself, and replaced itself: neither name's last part is followed.)
             nr::RENAME => store().alias_move(&real(&absolute(&f.cwd, cstr(a[0])?), false)?, &real(&absolute(&f.cwd, cstr(a[1])?), false)?, true).map(|_| 0).map_err(errno),
             // renameat2's flags (no-replace, exchange) are not done: only the plain form.

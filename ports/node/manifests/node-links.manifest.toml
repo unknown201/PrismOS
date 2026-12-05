@@ -1,0 +1,15 @@
+# The native Node with an npm-style node_modules tree made of symbolic links
+# (ports/node/apps/links/main.js; packed by `python tools/build_node_app.py`). `run
+# node-links` prints `node-links: OK`.
+[program]
+name = "node-links"
+kind = "service"
+singleton = true
+jit = "write-execute"
+
+[[component]]
+name = "node-links"
+binary = "node"
+args = "/app/main.js"
+app = "node-links-app.tar"
+services = ["store", "spawn"]

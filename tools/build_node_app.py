@@ -117,6 +117,9 @@ def main():
         folder = Path(arg[1])
         pack({p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}, arg[2])
         return
+    # The small apps of the port's own checks: ports/node/apps/<name> is /app of `node-<name>`.
+    for folder in sorted((ROOT / 'ports/node/apps').iterdir()):
+        pack({p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}, 'node-' + folder.name)
     files = bench_files()
     pack(files, 'node-files')
     (OUT / 'sdk-programs' / 'node-files.manifest.toml').write_text(NATIVE_MANIFEST, newline='\n')
