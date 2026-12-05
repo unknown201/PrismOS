@@ -649,6 +649,15 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
     if !services.iter().any(|s| s == "linux") && ["gpu", "gpu-buffer", "gpu-detect"].iter().filter(|n| services.iter().any(|s| s == *n)).count() > 1 {
         return Err(String::from("a native component has one of gpu, gpu-buffer and gpu-detect (each is given at ARG7)"));
     }
+    // Nothing of an earlier run is beside the new one: what that run's processes started
+    // and is still leaving (links.rs, TREE_MS) is ended first.
+    if child.is_none() {
+        for pid in links::left_of(label) {
+            if kill_local(pid) {
+                dprintln!("procd: {pid} of the earlier run of {label} ended before the new one starts");
+            }
+        }
+    }
     let node = TABLE.lock().node.clone();
     // A console handed over as a capability (the web interface) beats the name lookup.
     let (con, owned) = match console {
@@ -796,7 +805,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             grants.push(loader::Grant(extra_vifs[i].1, slots::NETWORK2, Rights::SEND | Rights::GRANT));
         }
         let link = match link_pid {
-            Some(pid) => links::start(pid, child, &mut made),
+            Some(pid) => links::start(pid, label, child, &mut made),
             None => Ok(Vec::new()),
         };
         match link {
@@ -1764,6 +1773,7 @@ fn end_group(procs: &mut [Proc], group: &str, node: &str) {
         p.state = procd::STATE_KILLED;
         p.group.clear();
         dprintln!("procd: {node}:{} {} ended with its workload", p.pid, p.label);
+        links::gone(p.pid);
         notify_watchers(p);
         release_vif(p);
     }
