@@ -1311,6 +1311,72 @@ madvise, threads, time); each system adds a short file (`platform-linux.cc`,
 - No further download is foreseen for the first configuration. ICU's data and tools are
   in the Node archive (`deps/icu-small`).
 
+## libuv's suite on the epoll backend (run 2026-12-04, at 417cb63)
+
+`ports/libuv/prismos.c` is libuv's Linux loop without io_uring: one epoll instance a
+loop, level-triggered. `python tools/build_libuv.py` builds libuv 1.52.1 and its test
+runner with the SDK and stages the runner twice: as the program `uv_run_tests_a` and as
+the service `uv-tests` (a service has a network of its own; a plain program may connect
+out but not listen, so every test that listens fails with EACCES there). The whole suite
+with a network, about 35 minutes under QEMU/WHPX:
+
+```
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --before "policy allow run program:uv_run_tests_a to svc:uv-tests" --run "run uv-tests" --expect " 450 - " --timeout 2400
+```
+
+| Run | Passed | Skipped by the test | Failed |
+| --- | --- | --- | --- |
+| poll backend, plain program (no network) | 252 | 29 | 169 |
+| epoll backend, service, first run | 272 | 30 | 148 |
+| epoll backend, service, at 417cb63 | 306 | 30 | 114 |
+
+What the first service run found, fixed in `user/prism-posix` (no kernel change):
+
+- **A port stayed taken after its program was ended.** A program ended by a signal while
+  it waited in `epoll_wait` closed its epoll descriptor first; the wait still held the
+  instance, so the instance kept its items and each item its socket: the listener was
+  never closed at netd, and the next 28 tests that listen on the same port got
+  EADDRINUSE. `Files::close_all` now closes epoll instances last (a descriptor leaves
+  the instances it is in as it closes).
+- **`EPOLL_CTL_ADD` of a socket that neither listens nor is connected** was EINVAL
+  (`uv_poll_init_socket` adds one to try it). It is now an item that reads writable and
+  hung up, as Linux shows it, and `listen`/`connect` make the instance wait on what the
+  socket has become (`rebind` in `net.rs`).
+- libuv's runner used `tmpfile()`'s result before checking it (a crash at address 0x8c
+  where the call fails): fixed in the port's patch.
+
+Found by the suite earlier and not specific to this line (1efc1c1, worth taking to
+master on its own): procd never gave an ended program's memory back; 1,021 MiB went
+where 2 MiB go now, and the suite ran the VM out of memory after 183 tests.
+
+**A native service starts in `/`, which it may not write.** The store lets a service
+write only under its home, `/var/<name>`; a native program's working directory is `/`
+unless its parent gave it one, and there is no `/tmp` for it (`tmpfile()`: EACCES). The
+runner's patch works around it for itself (`mkdir` and `chdir` to `/var/uv-tests`). For
+Node as a workload this wants a rule, not a patch: proposed, not built — a service's
+first process starts in its home, and `TMPDIR`/`HOME` say so. It needs the program to
+learn its principal's home (procd knows the name; prism-posix does not ask yet).
+
+The 114 that fail, by what they met (each group read from the run's log, not each test
+studied):
+
+| Count | What | Kind |
+| --- | --- | --- |
+| 30 | ENOSYS: file events (`inotify`), `utime` family, symlinks, thread names and priorities, interface addresses | not there; answered honestly |
+| 18 | ENOPROTOOPT from `setsockopt`/`getsockopt`: buffer sizes, `SO_LINGER` (reset on close), `SO_REUSEADDR`/`SO_REUSEPORT` on UDP, multicast | gaps to close in prism-posix and netd |
+| 7 | `fork` | no fork (by design) |
+| 8 | the seven `ipc_*` tests and `stdio_over_pipes` (abort or timeout) | descriptor passing between processes is not built; not confirmed as the cause of each |
+| 4 | `uv_guess_handle` of a pipe or socket pair is not `UV_NAMED_PIPE` (`fstat`'s file type) | gap, small |
+| 5 | no user database, no home (`getpwuid`, `uv_os_homedir`), `fs_copyfile` | to decide with the working-directory rule |
+| 42 | one to three each: error codes that differ (ENOENT for ENOTDIR, ECONNREFUSED for ENOENT on a pipe name), bind checks netd does not make, out-of-band data, process title, `setuid`, fixtures the test expects in `test/fixtures`, three timeouts | to go through one by one |
+
+After that run (the commit after 417cb63; the whole suite not run again): a pipe's end
+shows as a FIFO to `fstat`, `getsockopt(SO_TYPE)` answers, and libuv asks for
+`SO_REUSEADDR` on a UDP socket as it does on Linux (two live sockets on one port are
+still refused at `bind`). `pipe_ping_pong`, `udp_open` and `poll_duplex` pass run alone
+(`run uv-tests <test>`). `tools/regress_native.sh` at 417cb63: all six steps pass.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
