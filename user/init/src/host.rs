@@ -61,9 +61,19 @@ fn record() -> Vec<(String, String)> {
     r.clone().unwrap()
 }
 
-/// Setting `name`: the hypervisor's, else the host record's, else None.
+/// Setting `name`: the hypervisor's, else the host record's, else None. A value in the
+/// host record that turns a security default off (`host::WEAKENING`) is not taken: init
+/// says so and the default stands (review 3, M5).
 pub fn setting(name: &str) -> Option<Vec<u8>> {
-    crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")).or_else(|| record().into_iter().find(|l| l.0 == name).map(|l| l.1.into_bytes()))
+    if let Some(v) = crate::fw_cfg_file(&alloc::format!("opt/prism/{name}")) {
+        return Some(v);
+    }
+    let (_, value) = record().into_iter().find(|l| l.0 == name)?;
+    if host::weakens(name, &value) {
+        prism_rt::dprintln!("init: the host record's {name} = {value} turns a security default off: ignored (only the hypervisor's opt/prism/{name} is taken for that)");
+        return None;
+    }
+    Some(value.into_bytes())
 }
 
 /// The console's request: `show`, or `set <name> <value>` (no value: the line is removed).
@@ -79,6 +89,7 @@ pub fn request(text: &str) -> Result<String, String> {
                 let (value, source) = match (from_host, recorded) {
                     (Some(v), Some(r)) => (v, alloc::format!("the hypervisor; the host record's {r:?} is not used")),
                     (Some(v), None) => (v, String::from("the hypervisor")),
+                    (None, Some(r)) if host::weakens(name, &r) => (String::from("-"), alloc::format!("the host record's {r:?} is ignored: it turns a security default off")),
                     (None, Some(r)) => (r, String::from("the host record")),
                     (None, None) => (String::from("-"), String::from("not set")),
                 };
@@ -113,6 +124,8 @@ pub fn request(text: &str) -> Result<String, String> {
             *RECORD.lock() = Some(lines);
             Ok(if value.is_empty() {
                 alloc::format!("{name}: removed from the host record; in effect at the next start")
+            } else if host::weakens(name, &value) {
+                alloc::format!("{name} = {value}: in the host record, but it turns a security default off and is ignored there (only the hypervisor's opt/prism/{name} is taken for that)")
             } else {
                 alloc::format!("{name} = {value}: in the host record; in effect at the next start")
             })
