@@ -1436,8 +1436,23 @@ python tools/test_app_compat.py --run "run mksnapshot --jitless --turbo_instruct
 
 Result: `embedded.S` 5.5 MiB and `snapshot.cc` 929 KiB in `/var`, 29 seconds for the
 boot and the run together. That is V8 making its heap, compiling its builtins with its
-optimising compiler and writing them out, on PrismOS. The files have not been fetched
-back to the build PC or compiled into `v8_snapshot` yet.
+optimising compiler and writing them out, on PrismOS.
+
+`python tools/node_snapshot.py` does the step for the build: it starts `mksnapshot` in
+the test VM (2 seconds after the boot), signs in to the admin interface behind the gate
+as tools/test_gate_upload.py does, and fetches `snapshot.cc` (952,312 bytes) and
+`embedded.S` (5,749,855 bytes) into `obj/tools/v8_gypfiles/v8_snapshot.gen`, where the
+ninja files expect them. With them `d8` links (`python tools/build_node.py ninja d8`,
+`stage d8`) and **runs JavaScript on PrismOS**:
+
+```
+run d8 --jitless -e print(1+1)                                   -> 2
+run d8 --jitless -e print([1,2,3].map(x=>x*x).join('-'),JSON.stringify({a:Math.sqrt(2)}))
+                                                                 -> 1-4-9 {"a":1.4142135623730951}
+```
+
+d8 asks for its stack limit (`getrlimit`, `prlimit64`: ENOSYS, said once each on the
+console) and goes on with its default.
 
 What it took, beyond `ports/node/node.patch` as it was:
 
