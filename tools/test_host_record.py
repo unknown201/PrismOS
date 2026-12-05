@@ -82,6 +82,10 @@ def main():
             written = shell('svc host set zfs-writable cloud-store:skydrive tank')
             assert 'in the host record' in written, written[-600:]
             serial.sendall(b'svc reboot' + bytes([13]))
+            # A restart, never a power-off (review 3, L1: the call's `how` word was left
+            # unset, a leftover register chose).
+            asked = until(rb'kernel: (reboot|power off) requested by ', 60)
+            assert 'kernel: reboot requested' in asked, asked[-600:]
             boot = until(rb'procd: legacy share:// mounts allowed', 180)
             print('host-record: after a restart the setting is in effect (procd allows legacy share mounts)', flush=True)
             settled()

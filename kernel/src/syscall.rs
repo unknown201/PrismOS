@@ -829,6 +829,11 @@ fn dispatch(cur: &Arc<Thread>, n: Syscall, f: &mut TrapFrame) -> R {
         }
         Syscall::Reboot => {
             proc_.caps.lock().irq_control(a as u32)?;
+            // b: 0 restart, 1 power off, 2 read the power button; anything else is a caller's
+            // mistake, not a restart (review 3, L1).
+            if b > 2 {
+                return Err(Error::InvalidArgument);
+            }
             // b = 2: nothing happens; where the power button is read (acpi::power_events).
             if b == 2 {
                 return ok(crate::arch::x86_64::acpi::power_events());
