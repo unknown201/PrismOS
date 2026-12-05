@@ -2134,6 +2134,29 @@ and a copy of it printing the socket's events shows `write` failing with EPIPE a
 server leaving 110 to 134 ms after its start. Linux reports the first such failure as
 ECONNRESET and later ones as EPIPE; here both are EPIPE.
 
+## Fourth round: the connection reset under load (2026-12-05)
+
+The load runs (`python tools/test_app_compat.py node-files node-files-linux --load`: 10 s
+of keep-alive requests from this PC on 1 and on 16 connections, through QEMU's user
+network) had ended now and then with the client's `ConnectionResetError` (Windows error
+10054), for the native server and the linuxd one alike.
+
+netd got a diagnostic for it (`TRACE_RST` in `user/netd/src/main.rs`, off unless built
+on): every TCP segment with RST that leaves or arrives is printed with its addresses, and
+each place netd itself resets a connection says why. The trace was checked against a reset
+netd is known to make (a close with unread bytes prints the reason and `RST out`).
+
+With it on, the load run was repeated until it failed: seven boots, 28 load runs, one
+failure (the linuxd server's run in the seventh boot; the native server failed none this
+time). In that run netd sent no RST and received none: the only resets in the whole boot
+are one that QEMU's side sends into the guest when the test's first probe connection is
+closed, before the load, in every boot, passing ones too. So the reset the client saw was
+not made by the guest. It was made on the host side of QEMU's user network (its
+connection from this PC to the forwarded port), and nothing in the guest's log marks the
+moment. Not explained further: what QEMU's user network does there has not been looked
+at, and the same run has not been made over a tap or a real network, where a client would
+show whether it ever happens outside this test path.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
