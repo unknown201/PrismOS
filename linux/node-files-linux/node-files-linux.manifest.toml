@@ -1,20 +1,20 @@
 # The file-heavy Node measurements under linuxd (tools/build_node_app.py): node-probe's
 # binary and root file system with the bench app added as /app; its work folder is in
-# the store, as the native twin's (node-bench) is.
+# the store, as the native twin's (node-files) is.
 [program]
-name = "node-bench-linux"
+name = "node-files-linux"
 abi = "linux"
-# Never a boot-image seed: `cargo xtask probe-boot --service node-probe --service node-bench-linux`.
+# Never a boot-image seed: `cargo xtask probe-boot --service node-probe --service node-files-linux`.
 optional = true
 singleton = true
 network = "dhcp"
 
 [[component]]
-name = "node-bench-linux"
+name = "node-files-linux"
 binary = "node-probe"
 args = "/app/main.js /work/files"
-rootfs = "node-bench-linux-rootfs.tar"
-mounts = ["/work=/var/node-bench-linux/work tags=node-bench-linux", "/tmp=memory:tmp size=64M"]
+rootfs = "node-files-linux-rootfs.tar"
+mounts = ["/work=/var/node-files-linux/work tags=node-files-linux", "/tmp=memory:tmp size=64M"]
 latency_class = "interactive"
 movable = false
 trace = false

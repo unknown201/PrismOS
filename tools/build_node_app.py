@@ -4,8 +4,8 @@ program").
 
     python tools/build_node_app.py                 # the bench app, both flavours
     python tools/build_node_app.py pack DIR NAME   # any folder: out/sdk-programs/NAME-app.tar
-    cargo xtask probe-boot --service redis --service node-probe --service node-bench-linux
-    python tools/test_app_compat.py node-bench node-bench-linux --load
+    cargo xtask probe-boot --service redis --service node-probe --service node-files-linux
+    python tools/test_app_compat.py node-files node-files-linux --load
 
 A native program's manifest names its archive (`app = "NAME-app.tar"` in its component);
 procd hands it to the program read-only and the C library shows it at /app. `pack` makes
@@ -26,10 +26,10 @@ MAIN = r"""// The file-heavy measurements: a tree of modules required at start-u
 // written, listed, read and removed in a work folder, then a static file server on 8080
 // that reads one of /app/public's files from the file system for every request.
 const fs = require('fs'), path = require('path'), http = require('http');
-const say = (what, ms, extra) => console.log(`node-bench: ${what}: ${ms.toFixed(1)} ms${extra ? ' ' + extra : ''}`);
+const say = (what, ms, extra) => console.log(`node-files: ${what}: ${ms.toFixed(1)} ms${extra ? ' ' + extra : ''}`);
 const timed = (what, f) => { const t = performance.now(); const extra = f(); say(what, performance.now() - t, extra); };
 
-console.log(`node-bench: start to script: ${performance.now().toFixed(1)} ms`);
+console.log(`node-files: start to script: ${performance.now().toFixed(1)} ms`);
 timed('require a tree of %MODULES% modules', () => `(sum ${require('./tree')})`);
 
 const work = process.argv[2], count = 500, body = Buffer.alloc(1024, 'x');
@@ -47,6 +47,8 @@ timed('read /app/public (%PUBLIC% files) ten times', () => {
   return `(${n} bytes)`;
 });
 
+// (A measuring build of the C library prints its call counts: user/prism-posix/src/stats.rs.)
+if (process.argv[3] === 'stats') setInterval(() => { try { require('os').setPriority(1); } catch (e) {} }, 5000);
 const files = fs.readdirSync('/app/public').map(f => '/app/public/' + f);
 let next = 0;
 http.createServer((req, res) => {
@@ -54,23 +56,23 @@ http.createServer((req, res) => {
     res.writeHead(err ? 500 : 200, { 'Content-Type': 'text/plain' });
     res.end(err ? String(err) : data);
   });
-}).listen(8080, '0.0.0.0', () => console.log('node-bench: serving /app/public on 8080'));
+}).listen(8080, '0.0.0.0', () => console.log('node-files: serving /app/public on 8080'));
 """
 
 NATIVE_MANIFEST = """# The file-heavy Node measurements, natively (tools/build_node_app.py): Node with the bench
 # app as its archive, shown read-only at /app; its work folder is in its home in the store.
 [program]
-name = "node-bench"
+name = "node-files"
 kind = "service"
 singleton = true
 network = "dhcp"
 jit = "write-execute"
 
 [[component]]
-name = "node-bench"
+name = "node-files"
 binary = "node"
 args = "/app/main.js work"
-app = "node-bench-app.tar"
+app = "node-files-app.tar"
 services = ["net", "store", "spawn"]
 """
 
@@ -116,13 +118,13 @@ def main():
         pack({p.relative_to(folder).as_posix(): p.read_bytes() for p in sorted(folder.rglob('*')) if p.is_file()}, arg[2])
         return
     files = bench_files()
-    pack(files, 'node-bench')
-    (OUT / 'sdk-programs' / 'node-bench.manifest.toml').write_text(NATIVE_MANIFEST, newline='\n')
+    pack(files, 'node-files')
+    (OUT / 'sdk-programs' / 'node-files.manifest.toml').write_text(NATIVE_MANIFEST, newline='\n')
     # The Linux flavour: node-probe's root file system with the same folder as /app.
     base = OUT / 'linux/node-probe-rootfs.tar'
     if not base.is_file():
         sys.exit(f'build_node_app: no {base} (tools/build_app_compat.py node-probe)')
-    target = OUT / 'linux/node-bench-linux-rootfs.tar'
+    target = OUT / 'linux/node-files-linux-rootfs.tar'
     with tarfile.open(base) as old, tarfile.open(target, 'w', format=tarfile.USTAR_FORMAT) as archive:
         for member in old.getmembers():
             if member.isfile():

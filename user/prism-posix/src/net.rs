@@ -4,7 +4,8 @@
 //! `epoll` and `poll`.
 //!
 //! A TCP call is one IPC to netd, with the bytes in the message: a receive is `TCP_RECV`,
-//! a send `TCP_SEND` (up to about 950 bytes each; more goes in more calls). A datagram
+//! a send `TCP_SEND` (up to about 950 bytes each); more than that crosses in a 64 KiB
+//! frame both share for the call (`TCP_RECV_FRAME`, `TCP_SEND_FRAME`), as linuxd's do. A datagram
 //! goes through a page this program shares with netd for the call. Under linuxd the same
 //! call is a trap to linuxd and linuxd's IPC to netd.
 //!
@@ -482,12 +483,35 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
         return Ok(0);
     }
     loop {
-        let r = call(ipc::Message::new(n::TCP_RECV).word(handle).word(out.len().min(n::MAX_BYTES) as u64))?;
-        if r.label() != 0 {
-            return Err(ECONNRESET);
-        }
-        let got = r.bytes_at(1, out);
-        if got > 0 || r.word(0) == n::TCP_FINISHED {
+        // Room for more than one message carries: everything netd holds, up to 64 KiB, in
+        // one call through the bulk frame (a small amount still comes in the reply).
+        let bulk = if out.len() > n::MAX_BYTES { tcp_bulk(|frame, bytes| {
+            let want = out.len().min(TCP_BULK_BYTES);
+            let r = call(ipc::Message::new(n::TCP_RECV_FRAME).word(handle).word(want as u64).word(0).word(0).word(1).cap(frame))?;
+            if r.label() != 0 {
+                return Err(ECONNRESET);
+            }
+            let got = (r.word(1) as usize).min(want);
+            if r.len() > 2 {
+                if r.bytes_at(2, &mut out[..got]) != got {
+                    return Err(EIO);
+                }
+            } else {
+                out[..got].copy_from_slice(&bytes[..got]);
+            }
+            Ok((got, r.word(0) & 0xff))
+        }) } else { None };
+        let (got, state) = match bulk {
+            Some(r) => r?,
+            None => {
+                let r = call(ipc::Message::new(n::TCP_RECV).word(handle).word(out.len().min(n::MAX_BYTES) as u64))?;
+                if r.label() != 0 {
+                    return Err(ECONNRESET);
+                }
+                (r.bytes_at(1, out), r.word(0))
+            }
+        };
+        if got > 0 || state == n::TCP_FINISHED {
             return Ok(got as i64);
         }
         if nonblocking(desc) {
@@ -500,14 +524,30 @@ fn tcp_recv(desc: &Arc<Mutex<Desc>>, handle: u64, out: &mut [u8]) -> R {
 fn tcp_send(desc: &Arc<Mutex<Desc>>, handle: u64, data: &[u8]) -> R {
     let mut sent = 0;
     while sent < data.len() {
-        let piece = &data[sent..(sent + n::MAX_BYTES).min(data.len())];
-        let r = call(ipc::Message::new(n::TCP_SEND).word(handle).bytes(piece))?;
-        if r.label() != 0 {
+        // More than a few messages' worth goes through the bulk frame, 64 KiB a call (one
+        // message carries about 950 bytes: an 8 KiB answer took nine calls to netd, each
+        // with a pass of its stack).
+        let left = data.len() - sent;
+        let bulk = if left > 4 * n::MAX_BYTES { tcp_bulk(|frame, bytes| {
+            let piece = left.min(TCP_BULK_BYTES);
+            bytes[..piece].copy_from_slice(&data[sent..sent + piece]);
+            let r = call(ipc::Message::new(n::TCP_SEND_FRAME).word(handle).word(piece as u64).word(0).cap(frame))?;
+            Ok((r.label(), r.word(0) as usize, piece))
+        }) } else { None };
+        let (label, queued, piece) = match bulk {
+            Some(r) => r?,
+            None => {
+                let piece = &data[sent..(sent + n::MAX_BYTES).min(data.len())];
+                let r = call(ipc::Message::new(n::TCP_SEND).word(handle).bytes(piece))?;
+                (r.label(), r.word(0) as usize, piece.len())
+            }
+        };
+        if label != 0 {
             return if sent > 0 { Ok(sent as i64) } else { Err(EPIPE) };
         }
-        let queued = r.word(0) as usize;
+        let queued = queued.min(piece);
         sent += queued;
-        if queued == piece.len() {
+        if queued == piece {
             continue;
         }
         // The send buffer is full.
@@ -520,6 +560,23 @@ fn tcp_send(desc: &Arc<Mutex<Desc>>, handle: u64, data: &[u8]) -> R {
 }
 
 // --- UDP --------------------------------------------------------------------------------------
+
+/// The frame large TCP reads and writes cross to netd in (`TCP_RECV_FRAME`,
+/// `TCP_SEND_FRAME`): one for the program. A thread that finds it taken by another sends
+/// or receives in messages instead (None), so no call waits for it.
+const TCP_BULK_BYTES: usize = 64 << 10;
+static TCP_BULK: Mutex<Option<(CapSlot, u64)>> = Mutex::new(None);
+
+fn tcp_bulk<T>(f: impl FnOnce(CapSlot, &mut [u8]) -> Result<T, i64>) -> Option<Result<T, i64>> {
+    let mut bulk = TCP_BULK.try_lock()?;
+    let (frame, at) = match *bulk {
+        Some(b) => b,
+        None => *bulk.insert(mem::alloc_mapped((TCP_BULK_BYTES / 4096) as u64).ok()?),
+    };
+    // SAFETY: 64 KiB of ours, mapped readable and writable for the program's life; the
+    // lock makes this the only reference.
+    Some(f(frame, unsafe { core::slice::from_raw_parts_mut(at as *mut u8, TCP_BULK_BYTES) }))
+}
 
 /// The page datagrams cross to netd in: one for the program, taken for each call.
 static BULK: Mutex<Option<(CapSlot, u64)>> = Mutex::new(None);
