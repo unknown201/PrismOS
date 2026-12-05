@@ -1420,6 +1420,62 @@ step tries a folder name no service has, not a second running service.) libuv's 
 uses plain `tmpfile()` again; `fs_file_sync` and `pipe_ping_pong` pass as the service.
 libc-test, a plain program, is unchanged at 110 of 119.
 
+## V8 on PrismOS: first run (2026-12-04)
+
+All of V8 14.6.202 (Node 26.13.1's) compiles for PrismOS with the SDK: 1,539 ninja
+steps, about 25 minutes on 16 of this PC's 32 threads. `mksnapshot`, built **for
+PrismOS**, runs to its end in QEMU and writes its two files into the store:
+
+```
+python tools/build_node.py configure && python tools/build_node.py host
+python tools/build_node.py ninja mksnapshot
+python tools/build_node.py stage mksnapshot
+cargo xtask build && cargo xtask probe-boot --service redis
+python tools/test_app_compat.py --run "run mksnapshot --jitless --turbo_instruction_scheduling --turbo-always-optimize-spills --target_os=prismos --target_arch=x64 --startup_src /var/snapshot.cc --embedded_variant Default --embedded_src /var/embedded.S --concurrent-builtin-generation --concurrent-turbofan-max-threads=0 --no-native-code-counters => mksnapshot exited" --run "store ls /var => webd/" --timeout 1500
+```
+
+Result: `embedded.S` 5.5 MiB and `snapshot.cc` 929 KiB in `/var`, 29 seconds for the
+boot and the run together. That is V8 making its heap, compiling its builtins with its
+optimising compiler and writing them out, on PrismOS. The files have not been fetched
+back to the build PC or compiled into `v8_snapshot` yet.
+
+What it took, beyond `ports/node/node.patch` as it was:
+
+- **A C program's first thread has an 8 MiB stack** (`user/prism-crt`: `main_stack`),
+  anonymous memory that costs a page when touched, with a page below it that faults.
+  procd's 256 KiB stack is what a Rust program of the system needs; V8 takes 984 KiB as
+  given and ran off its end (a page fault just below the stack, the thread killed).
+- abseil's `config.h` says PrismOS has `mmap`, `sched_yield` and `<semaphore.h>` (its
+  lists name systems one by one); `v8_libsampler` depends on abseil in `v8.gyp`;
+  `mksnapshot` is built for the target as well as the host.
+- `tools/build_node.py`: torque's output folders are made before it runs (it writes
+  nothing and says nothing otherwise); the link step's response file is read with
+  Windows quoting (`--rsp-quoting=windows`); a `stage` command.
+
+**V8 14 wants pages that are writable and executable at once.** This proposal's W^X rule
+rests on "V8 and JavaScriptCore both run this way (they flip protection around code
+writes)". That was true of older V8 (`--write-protect-code-memory`); V8 14.6 no longer
+has the flip: its code space is mapped read-write-execute
+(`MutablePage::GetCodeModificationPermission`, `src/heap/mutable-page.h`), and what
+protects it on other systems is per-thread (Apple's `pthread_jit_write_protect_np`,
+Intel protection keys), never `mprotect`. Without `--jitless`, `mksnapshot` ended at its
+first code page: `mprotect(RWX)` is EACCES here, and V8 checks that such a failure is
+ENOMEM. With `--jitless` V8 maps code pages read-write only, runs the interpreter and
+the builtins compiled into the program, and needs nothing our rule refuses.
+
+So there are three ways on, a decision for Josh (the first is what is being built, since
+it needs no change of rule):
+
+| Way | What it means |
+|---|---|
+| **`--jitless` Node** (in progress) | W^X as it is, no kernel change. JavaScript is interpreted: correct, slower on hot code (how much is to be measured here), and no WebAssembly. The snapshot is made with `--jitless` and Node must always run with it. |
+| Allow write+execute to `jit` programs | V8 as on Linux, full speed and WebAssembly; the W^X rule for native programs becomes "only `jit` programs, and they may have RWX pages" (linuxd's Linux programs are outside the rule already, by this proposal). A kernel-rule change (K4) and a security decision. |
+| Protection keys | V8's `V8_HAS_PKU_JIT_WRITE_PROTECT`: pages stay RWX in the page tables and a per-thread key takes write away. Needs `pkey_alloc`/`pkey_mprotect` in the kernel and a CPU (and hypervisor) with PKU; not looked at further. |
+
+`mremap` (call 25) is asked once by musl's `pthread_getattr_np` on the first thread, to
+measure its stack; ENOSYS ends the probe at once and V8 gets the stack's top, which is
+what it uses. Left as it is.
+
 ## Where the work stands (2026-11-30, third session)
 
 The order of work changed on 2026-11-29: what lets other programs be cross compiled to
