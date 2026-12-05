@@ -1,0 +1,12 @@
+# Test (`run c-spawn-wx` prints `c-spawn-check: wx OK`): c-spawn-check with
+# `jit = "write-execute"`, and what its children get of it: nothing unless their own
+# manifest asks (docs/proposals/2026-11-29-native-node.md, K7).
+[program]
+name = "c-spawn-wx"
+jit = "write-execute"
+
+[[component]]
+name = "c-spawn-wx"
+binary = "c-spawn-check"
+args = "wxparent"
+services = ["store", "spawn"]

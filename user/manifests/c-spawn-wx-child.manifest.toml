@@ -1,0 +1,10 @@
+# Test (`run c-spawn-wx`, `run c-spawn-check`): c-spawn-check as a child whose manifest
+# asks for `jit = "write-execute"`. It has the grant only from a parent that holds it.
+[program]
+name = "c-spawn-wx-child"
+jit = "write-execute"
+
+[[component]]
+name = "c-spawn-wx-child"
+binary = "c-spawn-check"
+services = ["store"]
