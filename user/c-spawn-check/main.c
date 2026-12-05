@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -59,6 +60,9 @@ static int write_all(int fd, const char *buf, size_t len)
 }
 
 /* --- the children ------------------------------------------------------------------------ */
+
+static pid_t start(posix_spawn_file_actions_t *fa, const char *program, char *const argv[], char *const envp[]);
+static int finish(pid_t pid);
 
 static int child(int argc, char **argv)
 {
@@ -115,6 +119,25 @@ static int child(int argc, char **argv)
 		char *args[] = { "c-spawn-check", "exit", "0", NULL };
 		int e = posix_spawn(&pid, "c-spawn-check", NULL, NULL, args, environ);
 		return e == 0 ? 9 : e == EACCES ? 0 : 8;
+	}
+	if (!strcmp(what, "wxno") || !strcmp(what, "wxyes")) {
+		/* Memory writable and executable at once: only under a manifest that says
+		 * jit = "write-execute", started by a parent that has it too. */
+		void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		int refused = m == MAP_FAILED && errno == EACCES;
+		return what[2] == 'n' ? (refused ? 0 : 9) : (m != MAP_FAILED ? 0 : 9);
+	}
+	if (!strcmp(what, "wxparent")) {
+		/* `run c-spawn-wx`: this program with the grant, and what its children get. */
+		void *m = mmap(NULL, 4096, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+		step("with jit = \"write-execute\" memory is mapped writable and executable at once", m != MAP_FAILED, "%d", errno);
+		pid_t no = start(NULL, "c-spawn-nospawn", (char *[]){ "c-spawn-check", "wxno", NULL }, environ);
+		int refused = finish(no);
+		pid_t yes = start(NULL, "c-spawn-wx-child", (char *[]){ "c-spawn-check", "wxyes", NULL }, environ);
+		int given = finish(yes);
+		step("its child without the grant in its own manifest is refused (EACCES); one whose manifest asks gets it", no > 0 && yes > 0 && WIFEXITED(refused) && WEXITSTATUS(refused) == 0 && WIFEXITED(given) && WEXITSTATUS(given) == 0, "%#x %#x", refused, given);
+		puts(failed ? "c-spawn-check: wx FAILED" : "c-spawn-check: wx OK");
+		return failed != 0;
 	}
 	return 100;
 }
@@ -329,6 +352,9 @@ int main(int argc, char **argv)
 		pid_t pid2 = start(NULL, "c-spawn-nospawn", (char *[]){ "c-spawn-check", "spawn", NULL }, environ);
 		int spawn = finish(pid2);
 		step("a child whose manifest lists `net` gets none from a parent without it; one without `spawn` starts nothing", pid > 0 && pid2 > 0 && WIFEXITED(net) && WEXITSTATUS(net) == 0 && WIFEXITED(spawn) && WEXITSTATUS(spawn) == 0, "%#x %#x", net, spawn);
+		pid_t wx = start(NULL, "c-spawn-wx-child", (char *[]){ "c-spawn-check", "wxno", NULL }, environ);
+		int refused = finish(wx);
+		step("a child whose manifest asks for write-execute memory gets none from a parent without the grant", wx > 0 && WIFEXITED(refused) && WEXITSTATUS(refused) == 0, "%#x", refused);
 		pid_t none = start(NULL, "no-such-program", (char *[]){ "x", NULL }, environ);
 		int e = errno;
 		step("a program that is not installed: ENOENT; fork: ENOSYS", none == -1 && e == ENOENT && fork() == -1 && errno == ENOSYS, "%d %d", e, errno);

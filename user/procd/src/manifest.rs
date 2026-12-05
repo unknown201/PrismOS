@@ -198,9 +198,17 @@ impl Manifest {
                     "machine" => m.machine = value == "true",
                     // It may make memory executable in itself (a language runtime that
                     // compiles as it runs): ProcFlags::JIT for its native components.
+                    // `jit = "write-execute"` also lets that memory be writable at the
+                    // same time (ProcFlags::JIT_WX: V8 patches its code pages in place).
                     "jit" => {
-                        if value == "true" && !program_services.iter().any(|s| s == "jit") {
-                            program_services.push(String::from("jit"));
+                        let wx = parse_string(value).as_deref() == Some("write-execute");
+                        if value != "true" && value != "false" && !wx {
+                            return Err(alloc::format!("line {}: jit is true or \"write-execute\"", lineno + 1));
+                        }
+                        for s in ["jit", "jit-wx"] {
+                            if (value == "true" || wx) && (s == "jit" || wx) && !program_services.iter().any(|p| p == s) {
+                                program_services.push(String::from(s));
+                            }
                         }
                     }
                     "reads" => m.reads = parse_array(value),

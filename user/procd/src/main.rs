@@ -781,6 +781,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
             diagnostics: auth::is_machine(badge),
             spawn: auth::is_machine(badge),
             jit: services.iter().any(|s| s == "jit"),
+            jit_wx: services.iter().any(|s| s == "jit-wx"),
             interp: libc.as_deref(),
         },
     ).map(LinuxSpawn::Native)
@@ -1066,6 +1067,7 @@ fn spawn_instance(binary: &str, services: &[String], net: CapSlot, badge: u64, p
         spawn: true,
         // linuxd maps its programs' code into them, never executable code into itself.
         jit: false,
+        jit_wx: false,
     });
     for c in made {
         let _ = cap::delete(c);
