@@ -2,9 +2,11 @@
 
 pub mod acpi;
 pub mod apic;
+pub mod fw_cfg;
 pub mod gdt;
 pub mod idt;
 pub mod irq;
+pub mod pci;
 pub mod percpu;
 pub mod rtc;
 pub mod serial;

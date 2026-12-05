@@ -44,6 +44,10 @@ fn main(_arg: u64) {
         });
         return;
     }
+    if args.split_whitespace().any(|a| a == "--devmem-probe") {
+        say(&alloc::format!("\r\n{}\r\n", devmem_probe()));
+        return;
+    }
     let words: alloc::vec::Vec<&str> = args.split_whitespace().collect();
     if let Some(i) = words.iter().position(|a| *a == "--share-hold") {
         share_hold(words.get(i + 1).copied().unwrap_or(""), words.get(i + 2).copied().unwrap_or(""));
@@ -329,6 +333,54 @@ fn ro_frames() -> Result<alloc::string::String, alloc::string::String> {
         other => return Err(alloc::format!("procd after the refusal: {:?}", other.map(|r| r.label()))),
     }
     Ok(out)
+}
+
+// Review 3, H4 step 1 (`--devmem-probe`, tools/test_devmem_scope.py): started by init with
+// a driver's hardware capabilities (IRQ_CONTROL, every I/O port, the ramdisk to read) when
+// the host passes opt/prism/devmem-probe = 1. It asks DevMemCreate for memory that is not a
+// device's and says what each request got: RAM (its own page), boot memory (the ramdisk the
+// bootloader loaded, as the kernel image and boot page tables are: not RAM to the
+// allocator), the legacy BIOS area at 0xF0000 (firmware), the local APIC, two pages straddling the end of
+// the AHCI controller's BAR5, and, as the control, that BAR's own first page.
+fn devmem_probe() -> alloc::string::String {
+    use prism_virtio::pci;
+    let mut out = alloc::string::String::from("devmem-probe:");
+    let ask = |what: &str, phys: u64, pages: u64| match mem::devmem_create(phys, pages) {
+        Ok(slot) => {
+            let _ = cap::delete(slot);
+            alloc::format!(" {what}=mapped")
+        }
+        Err(e) => alloc::format!(" {what}={e:?}"),
+    };
+    match mem::alloc_mapped(1).and_then(|(_, va)| mem::query(0, va)) {
+        Ok((phys, _)) => out.push_str(&ask("ram", phys & !0xFFF, 1)),
+        Err(e) => out.push_str(&alloc::format!(" ram=? ({e:?})")),
+    }
+    match mem::map_frame(slots::RAMDISK, 1, Rights::READ).and_then(|va| mem::query(0, va)) {
+        Ok((phys, _)) => out.push_str(&ask("boot", phys & !0xFFF, 1)),
+        Err(e) => out.push_str(&alloc::format!(" boot=? ({e:?})")),
+    }
+    out.push_str(&ask("bios", 0xF_0000, 1));
+    out.push_str(&ask("lapic", 0xFEE0_0000, 1));
+    // AHCI (class 01:06): on every q35 machine; no driver here uses it when the disks are
+    // virtio. Its BAR5 is sized with decoding off, as the kernel does at boot.
+    match pci::scan().into_iter().find(|(d, _)| pci::read32(*d, 0x08) >> 8 == 0x01_0601) {
+        Some((d, _)) => {
+            let lo = pci::read32(d, 0x24);
+            let command = pci::read32(d, 0x04) & 0xFFFF;
+            pci::write32(d, 0x04, command & !3);
+            pci::write32(d, 0x24, 0xFFFF_FFFF);
+            let size = (!(pci::read32(d, 0x24) & !0xF)).wrapping_add(1) as u64;
+            pci::write32(d, 0x24, lo);
+            pci::write32(d, 0x04, command);
+            let base = (lo & !0xF) as u64;
+            let end = (base + size).next_multiple_of(4096);
+            out.push_str(&ask("straddle", end - 4096, 2));
+            out.push_str(&ask("bar", base & !0xFFF, 1));
+        }
+        None => out.push_str(" straddle=? (no AHCI controller)"),
+    }
+    out
 }
 
 // Review 3, H3 (`--zfs-ro`, tools/test_zfs_ro_handle.py): a read-only grantee of a ZFS

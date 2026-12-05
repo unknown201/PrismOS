@@ -146,7 +146,14 @@ impl Ahci {
         // The AHCI registers are BAR 5.
         let bar = pci::bar(dev, 5).filter(|b| *b != 0)?;
         pci::enable(dev);
-        let hba = map_region(bar, 0, 0x100 + 32 * 0x80)?;
+        // Its registers for the ports it has, no further: a controller with 30 ports or
+        // fewer (QEMU's ICH9 has 6, in a BAR of one page) needs one page, and the page
+        // after the BAR is another device's (H4: DevMemCreate maps only inside a BAR).
+        let mut hba = map_region(bar, 0, 0x1000)?;
+        let need = 0x100 + (32 - hba.r32(PI).leading_zeros()) * 0x80;
+        if need > 0x1000 {
+            hba = map_region(bar, 0, need)?;
+        }
         // AHCI mode on; the firmware's settings (ports implemented, staggered spin-up) stay.
         hba.w32(GHC, hba.r32(GHC) | 1 << 31);
         let cap = hba.r32(CAP);
