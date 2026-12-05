@@ -537,8 +537,16 @@ impl Files {
 
     /// Every file closed (at exit: what was written reaches the store).
     pub fn close_all(&mut self) {
-        for fd in 0..self.fds.len() {
-            let _ = self.close(fd as i64);
+        // Epoll instances last: a descriptor leaves them as it closes (`close`), and one
+        // that an instance still held would never be closed at netd (a listener's port
+        // stayed taken after its program was ended while it waited).
+        for epolls in [false, true] {
+            for fd in 0..self.fds.len() {
+                let epoll = self.fds[fd].as_ref().is_some_and(|f| f.0.try_lock().is_some_and(|d| matches!(d.kind, Kind::Net(crate::net::Sock::Epoll(_)))));
+                if epoll == epolls {
+                    let _ = self.close(fd as i64);
+                }
+            }
         }
     }
 
