@@ -212,7 +212,7 @@ pub fn jit(k: &mut Check) {
 }
 
 /// With `jit = "write-execute"` (`run posix-jit-wx`): memory writable and executable at
-/// once, the one exception to W^X (docs/proposals/2026-11-29-native-node.md, K7).
+/// once, the one exception to W^X (docs/proposals/2026-11-29-native-node.md, K9).
 pub fn jit_wx(k: &mut Check) {
     install(k);
     let m = call(nr::MMAP, [0, PAGE, 7, ANON, -1, 0]);

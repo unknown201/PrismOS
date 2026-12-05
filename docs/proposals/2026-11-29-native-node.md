@@ -88,6 +88,7 @@ Each is small, explained here, and keeps capabilities and principals as they are
 | K5 | M3 | AVX state: threads are saved with `xsave64` (x87, SSE, AVX) where the CPU has XSAVE, `fxsave64` otherwise; AVX-512 and wider stay off. linuxd's signal frames carry the same image, so a Linux signal handler that uses YMM registers no longer costs the interrupted code their upper halves | the kernel owns XCR0 and the context switch |
 | K7 | signals | `ThreadInterrupt(index)`: interrupt a native thread of the caller's own process, named by its index (no other process's thread can be named). One interrupt is remembered a thread (`Thread::interrupt_pending`, the flag linuxd's threads already had). It is taken in one of three places: a `FutexWait` the thread sleeps in ends with `Interrupted` (`futex::interrupt`); a `FutexWait` it is about to make returns `Interrupted` instead of sleeping (checked under the bucket lock the sender takes, so one of the two sees it); or, when the thread next returns to its own code from an interrupt (the timer's at the latest), it enters the process's fault handler as for a fault, with the vector `fault::INTERRUPT` and its registers and flags in the frame (`fault::check_interrupt`, called where linuxd's threads are checked). `FaultReturn` continues it, exactly as after a fault. Not taken while the thread is inside its fault handler; dropped if the process has none | only the kernel can stop a thread that is running its own code, and only the kernel can end, or refuse, a futex wait without a lost wake-up |
 | K8 | named semaphores | `FutexWait` takes a fourth argument, `shared`: the wait is keyed by the word's physical address instead of (process, address), the key Linux threads' shared futexes already had (`futex::key_for`). `FutexWake` already woke a word's waiters under both keys. A process can name such a word only if it maps the page, and native processes come to map the same page only where procd handed both the frame (a shared file mapping of one principal's file) | a wake from another process has to find the sleeper; before this a waiter on a semaphore shared between processes looked again every 2 ms |
+| K9 | Node (V8) | `ProcFlags::JIT_WX`: the one exception to K4. `MemMap` allows a mapping that is writable and executable at once, and skips the across-mappings check, only in a process with this flag; procd gives it (with `JIT`) from `jit = "write-execute"` in the manifest. Every other native process, `jit = true` ones included, is refused as before. A child has it only if its own manifest asks and its parent holds it (`link::INHERIT`, service word `jit-wx`). Decided by Josh on 2026-12-05 | V8 14 maps its code space read-write-execute and has no mode that flips protection; only the kernel can make an exception to a rule the kernel enforces |
 | K6 | M1 | Not a kernel change after all: random bytes are made in the libc (`user/prism-posix/src/random.rs`), as webd's TLS makes its own. A ChaCha20 stream keyed with BLAKE3 over RDSEED and RDRAND words where the CPU has them, time-stamp-counter jitter around 512 yields and system calls always, and the clocks; keyed again every 64 KiB with the old stream folded in. Never fails | a kernel pool shared by all programs would be better on CPUs with neither instruction and is left as a later item |
 
 Not needed in the kernel: an epoll object. The event loop (M4) waits on one notification:
@@ -107,6 +108,8 @@ that is writable and executable at once. Proposed here, to be confirmed before M
 - Only a program whose manifest says `jit = true` (a `ProcFlags::JIT` given by procd) may
   make anonymous memory executable at all, by changing it from read-write to read-execute.
 - V8 and JavaScriptCore both run this way (they flip protection around code writes).
+  (Not true of V8 14: see "V8 on PrismOS: first run". Since 2026-12-05 a manifest may say
+  `jit = "write-execute"` instead, the one exception to the first rule: K9.)
 
 linuxd's Linux programs are out of scope for this rule in this proposal; they keep what
 they have.
@@ -1478,14 +1481,45 @@ first code page: `mprotect(RWX)` is EACCES here, and V8 checks that such a failu
 ENOMEM. With `--jitless` V8 maps code pages read-write only, runs the interpreter and
 the builtins compiled into the program, and needs nothing our rule refuses.
 
-So there are three ways on, a decision for Josh (the first is what is being built, since
-it needs no change of rule):
+So there were three ways on, put to Josh. He chose the second on 2026-12-05, as a grant
+of its own in the manifest ("The write-execute grant" below); `--jitless` stays a choice
+per workload:
 
 | Way | What it means |
 |---|---|
 | **`--jitless` Node** (in progress) | W^X as it is, no kernel change. JavaScript is interpreted: correct, slower on hot code (how much is to be measured here), and no WebAssembly. The snapshot is made with `--jitless` and Node must always run with it. |
 | Allow write+execute to `jit` programs | V8 as on Linux, full speed and WebAssembly; the W^X rule for native programs becomes "only `jit` programs, and they may have RWX pages" (linuxd's Linux programs are outside the rule already, by this proposal). A kernel-rule change (K4) and a security decision. |
 | Protection keys | V8's `V8_HAS_PKU_JIT_WRITE_PROTECT`: pages stay RWX in the page tables and a per-thread key takes write away. Needs `pkey_alloc`/`pkey_mprotect` in the kernel and a CPU (and hypervisor) with PKU; not looked at further. |
+
+### The write-execute grant (K9; built 2026-12-05)
+
+A manifest says `jit = "write-execute"` where it would say `jit = true`. procd turns it
+into two service words, `jit` and `jit-wx`, and a process started with both gets
+`ProcFlags::JIT` and `ProcFlags::JIT_WX`. In such a process the kernel allows a mapping
+that is writable and executable at once, and does not apply the across-mappings check.
+The libc no longer refuses `mmap` or `mprotect` with all three protections for anonymous
+memory itself: it asks, and the kernel's NoRights becomes EACCES. File mappings, a
+library's code and the program's own image are as before (never both).
+
+What it costs: W^X no longer holds inside such a process. A wrong write there (a bug in
+the runtime, or in a native add-on it loads) can become running code without any further
+step, which the strict rule made impossible. It is confined to that process: what the
+process may reach is still only what its capabilities and its principal give it, and no
+other native program is affected, `jit = true` ones included.
+
+Who has it: nobody by default. The grant is a line of the program's manifest, so it is
+part of what is installed and reviewed, not something a program can ask for at run time.
+A child gets it only if its own manifest asks for it and its parent holds it, the rule of
+every inherited service.
+
+Tests (all pass in QEMU, 2026-12-05): `run posix-jit-wx` (five steps: map
+read-write-execute, write and run and patch in place, read-write made
+read-write-execute, a write to read-execute memory still faults, the kernel asked
+directly); `run posix-jit` unchanged ("even with jit, writable and executable at once is
+refused", by the libc and by the kernel); `run c-spawn-wx` (the granted program, a child
+without the grant in its manifest refused with EACCES, a child whose manifest asks gets
+it); `run c-spawn-check` (a child whose manifest asks is refused under a parent without
+the grant). Both are in `tools/regress_native.sh`.
 
 `mremap` (call 25) is asked once by musl's `pthread_getattr_np` on the first thread, to
 measure its stack; ENOSYS ends the probe at once and V8 gets the stack's top, which is
