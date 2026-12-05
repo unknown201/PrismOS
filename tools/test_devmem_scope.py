@@ -13,6 +13,8 @@ then for a page of that BAR (the control: device memory).
 - On: they are refused and logged "refused"; the BAR page is still mapped.
 - Both: the drivers work (blkd finds the disk and casd opens its pool, netd gets a lease,
   the shell answers) and no driver's request is logged outside a device.
+- Both (H4 step 2): with IRQ_CONTROL the probe can neither restart nor turn off the machine
+  nor read the power button (WrongObjectType: that takes init's PowerControl capability).
 
 PRISM_TEST_NIC=e1000e tries the other network driver (QEMU's e1000, 82540EM, is not one netd takes).
 """
@@ -123,6 +125,9 @@ def main():
                 ok = v == 'mapped'
             check(f'[{mode}] {what}: {"refused" if on or what == "ram" else "mapped as before"} ({v})', ok, probe)
         check(f'[{mode}] a page of the AHCI BAR (device memory) is mapped', got.get('bar') == 'mapped', probe)
+        # Step 2: Reboot takes init's PowerControl capability, not a driver's IRQ_CONTROL.
+        for what in ('button', 'poweroff', 'reboot'):
+            check(f'[{mode}] with IRQ_CONTROL the probe cannot {what} ({got.get(what)})', got.get(what) == 'WrongObjectType', probe)
         word = 'refused' if on else 'would be refused'
         lines = re.findall(r'devmem: (\S+) mapped (\S+) \(\d+ page\(s\)\) outside any enumerated device: ([a-z ]+)', log)
         probe_lines = [l for l in lines if l[0].startswith('devmem-probe')]

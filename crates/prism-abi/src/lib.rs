@@ -128,7 +128,8 @@ pub enum Syscall {
     ProcExport = 68,
     /// (process, buf, len, reserved_slot_mask) -> threads created (suspended)
     ProcImport = 69,
-    /// (irq_control, how): how = 0 resets the machine and 1 turns it off (ACPI S5); neither
+    /// (power, how), `power` a PowerControl capability (init's alone, slots::POWER; review 3
+    /// H4 step 2: the drivers' IRQ_CONTROL no longer restarts the machine): how = 0 resets the machine and 1 turns it off (ACPI S5); neither
     /// returns, but 1 fails with Unsupported where the machine cannot. how = 2 does nothing
     /// and returns where the power button is read: interrupt | event port << 16 | event
     /// block length << 32, or 0 when the machine has no fixed power button.
@@ -515,6 +516,8 @@ pub enum ObjectKind {
     VCpu = 11,
     /// Page-granular anonymous memory filled on first touch (`AnonCreate`).
     AnonMem = 12,
+    /// Restart, power off and the power button (`Reboot`): the root process's alone.
+    PowerControl = 13,
 }
 
 impl ObjectKind {
@@ -533,6 +536,7 @@ impl ObjectKind {
             10 => IrqControl,
             11 => VCpu,
             12 => AnonMem,
+            13 => PowerControl,
             _ => Null,
         }
     }
@@ -656,6 +660,9 @@ pub mod slots {
     pub const IO_PORTS: CapSlot = 4;
     pub const FRAMEBUFFER: CapSlot = 5;
     pub const RAMDISK: CapSlot = 6;
+    /// The root process's (init's) PowerControl capability, for `Reboot`. Init keeps it
+    /// and gives it to no one; in a program's table slot 7 is LINK.
+    pub const POWER: CapSlot = 7;
     pub const ARG0: CapSlot = 8;
     pub const ARG1: CapSlot = 9;
     pub const ARG2: CapSlot = 10;

@@ -178,7 +178,7 @@ pub fn export(p: &Arc<Process>, buf: Option<&mut [u8]>) -> Result<usize, Error> 
                 (mapped.unwrap_or(u64::MAX), f.count as u64)
             }
             Object::Endpoint(_) | Object::Notification(_) => (0, 0),
-            Object::IoPort(_) | Object::Interrupt(_) | Object::IrqControl | Object::Anon(_) => return Err(Error::NotMovable),
+            Object::IoPort(_) | Object::Interrupt(_) | Object::IrqControl | Object::PowerControl | Object::Anon(_) => return Err(Error::NotMovable),
         };
         cap_records.push([slot as u64, kind as u64, c.rights.bits() as u64, c.badge, aux, aux2]);
     }
