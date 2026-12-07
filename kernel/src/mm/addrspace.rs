@@ -172,6 +172,13 @@ pub struct AddressSpace {
     /// it has, another CPU may still cache the tables those entries were in, so no table
     /// may be freed (`prune_after`).
     pub inflight: u32,
+    /// The physical ranges this space maps executable through a frame record, for
+    /// `frame_alias`; None: not known (built by the next check). A writable map is checked
+    /// against these few ranges instead of every record: linuxd maps into its own space
+    /// hundreds of times a second and holds tens of thousands of records, and the walk
+    /// made each map cost a quarter of a millisecond with the space locked (VM 136,
+    /// 2026-12-07).
+    exec_ranges: Option<Vec<(u64, u64)>>,
     /// Ranges to prune once nothing is in flight.
     pub prune_later: Vec<(u64, u64)>,
     /// The process whose tables these are (set by `Process::new`): anonymous memory
@@ -223,6 +230,7 @@ impl AddressSpace {
         Some(AddressSpace {
             l4: l4_phys,
             mappings: BTreeMap::new(),
+            exec_ranges: None,
             deferred: Vec::new(),
             deferred_pages: 0,
             inflight: 0,
@@ -253,6 +261,7 @@ impl AddressSpace {
     /// day ran out of memory with its pool budget far from spent.
     pub fn release_tables(&mut self) {
         self.mappings.clear();
+        self.exec_ranges = None;
         self.deferred.clear();
         self.deferred_pages = 0;
         self.prune_later.clear();
@@ -445,6 +454,9 @@ impl AddressSpace {
             }
             return Err(err);
         }
+        if rights.contains(Rights::EXEC) {
+            self.exec_ranges = None;
+        }
         self.mappings.insert(vaddr, Mapping {
             vaddr,
             count,
@@ -459,14 +471,33 @@ impl AddressSpace {
     /// `count` pages of `frame` from page `offset` with `rights` give this space the same
     /// physical pages writable through one mapping and executable through another? Frames
     /// are compared by the physical pages they cover, so a view of a frame (`FrameSub`)
-    /// is the frame. Walks every record: a map is rare beside what it maps.
-    pub fn frame_alias(&self, frame: &FrameObj, offset: u64, count: u64, rights: Rights) -> bool {
+    /// is the frame. A writable map (the usual one) is compared with the few executable
+    /// ranges (`exec_ranges`); an executable map, rare, walks every record.
+    pub fn frame_alias(&mut self, frame: &FrameObj, offset: u64, count: u64, rights: Rights) -> bool {
         let (write, exec) = (rights.contains(Rights::WRITE), rights.contains(Rights::EXEC));
         if !write && !exec {
             return false;
         }
         let start = frame.phys.as_u64() + offset * 4096;
         let end = start + count * 4096;
+        if !exec {
+            if self.exec_ranges.is_none() {
+                self.exec_ranges = Some(
+                    self.mappings
+                        .values()
+                        .filter(|m| m.rights.contains(Rights::EXEC))
+                        .filter_map(|m| match &m.backing {
+                            Backing::Frame(f) => {
+                                let s = f.phys.as_u64() + m.offset * 4096;
+                                Some((s, s + m.count * 4096))
+                            }
+                            Backing::Anon(..) => None,
+                        })
+                        .collect(),
+                );
+            }
+            return self.exec_ranges.as_ref().is_some_and(|ranges| ranges.iter().any(|&(s, e)| s < end && start < e));
+        }
         self.mappings.values().any(|m| match &m.backing {
             Backing::Frame(f) => {
                 let s = f.phys.as_u64() + m.offset * 4096;
@@ -600,6 +631,9 @@ impl AddressSpace {
         let mut gone = Vec::with_capacity(touched.len());
         for k in touched {
             let m = self.mappings.remove(&k).expect("a record just seen");
+            if m.rights.contains(Rights::EXEC) {
+                self.exec_ranges = None;
+            }
             let (left, right) = super::mapping::remaining(super::mapping::Span { start: m.vaddr, pages: m.count, offset: m.offset }, vaddr, end);
             for span in [left, right].into_iter().flatten() {
                 self.mappings.insert(span.start, Mapping { vaddr: span.start, count: span.pages, offset: span.offset, rights: m.rights, backing: m.backing.piece(&self.owner, span.start, span.offset, span.pages) });
@@ -885,6 +919,9 @@ impl AddressSpace {
         let end = vaddr + count * 4096;
         for (_, m) in self.mappings.range_mut(vaddr..end) {
             if m.end() <= end {
+                if m.rights.contains(Rights::EXEC) && !rights.contains(Rights::EXEC) {
+                    self.exec_ranges = None;
+                }
                 m.rights &= rights | Rights::READ;
             }
         }
