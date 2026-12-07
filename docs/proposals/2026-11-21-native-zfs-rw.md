@@ -716,3 +716,14 @@ and its name is its own. The tools and tests of the crate keep the fixed pair. A
 in use by a build from before this change (id 0x50726973, "prismos") is not opened for
 writing by a newer one: it is mounted read-only, saying so, until another system imports
 and exports it; no real pool is in that state.
+
+**A pool disk that goes away keeps nobody else waiting.** The block service has one
+thread, and a USB disk that stopped answering was waited for inside the command that met
+it, for up to a minute: every other disk's requests, the machine's own store among them,
+waited too. For a request on a foreign disk the block service now looks for the disk once
+per request and answers `blk::AWAY` while it is not back (the disk's minute still ends in
+a failure); the ZFS mount asks again every quarter of a second, since a request changes
+nothing until it is done. Requests for PrismOS's own disk on USB wait as before: there is
+nothing else to do without it. The share service itself still waits (its other shares
+with it) while a pool's disk is away. `tools/test_zfs_mount_rw.py metal` writes a rule to
+the store while the pool's disk is gone from the bus.

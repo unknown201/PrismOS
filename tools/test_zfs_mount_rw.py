@@ -261,20 +261,30 @@ def main(mode):
                 until(rb'started zfs-write', 60)
                 time.sleep(1)
                 monitor('device_del', id='pooldisk0')
-                time.sleep(9)
-                monitor('device_add', driver='usb-storage', drive='pool0', bus='xhci.0', id='pooldisk0', port='1')
-                text = until(rb'procd: \S+ zfs-write exited', 900)
+                gone = time.monotonic()
                 # (The program may be done before its bytes are committed: the commit is
                 # what meets the gap.)
+                text = until(rb'stopped answering', 120, need=False)
+                assert 'stopped answering' in text, 'no write met the missing disk:\n' + text[-2000:]
+                # While the pool's disk is waited for, the block service answers for the
+                # machine's own disk: a rule is written to the store (it used to wait with
+                # everything else until the disk was back, or a minute).
+                serial.sendall(b'policy allow use share:zback to svc:zfs-check' + bytes([13]))
+                text += until(rb'rule added', 30)
+                served = time.monotonic() - gone
+                assert 'is back' not in text, text[-2000:]
+                time.sleep(max(0, 9 - served))
+                monitor('device_add', driver='usb-storage', drive='pool0', bus='xhci.0', id='pooldisk0', port='1')
+                if not re.search(r'procd: \S+ zfs-write exited', text):
+                    text += until(rb'procd: \S+ zfs-write exited', 900)
                 if 'is back' not in text:
                     text += until(rb'is back; the command is given again', 120)
-                assert 'stopped answering' in text, 'no write met the missing disk:\n' + text[-2000:]
                 time.sleep(8)
                 assert not re.search(r'rror|cannot', text.split('started zfs-write', 1)[-1].rsplit('procd:', 1)[0]), text[-2000:]
                 shell('')
                 assert int(run('stat -c %s /pool/photos/ours-dropout.bin').split('prism> ')[-1].split()[0]) == 24 << 20
                 sums['photos/ours-dropout.bin'] = checksum('photos/ours-dropout.bin')
-                print('zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed', flush=True)
+                print(f'zfs-mount-rw (as on the metal): a pool disk was gone from the bus for 9 s in the middle of a write; the write waited and completed, and the store was written meanwhile ({served:.0f} s after the disk went)', flush=True)
                 # A restart: the pool is handed back first, and taken again.
                 serial.sendall(b'svc reboot' + bytes([13]))
                 until(rb'ZFS pool\(s\) handed back', 120)

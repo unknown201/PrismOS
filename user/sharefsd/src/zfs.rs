@@ -64,6 +64,32 @@ struct BlkDisks {
 
 const FRAME_PAGES: u64 = 256;
 
+/// A request for a foreign disk, asked again every quarter of a second for as long as the
+/// block service says the disk is away (`blk::AWAY`: a USB disk that stopped answering
+/// and is being waited for; the block service gives up after its own time, with a
+/// failure). The request changes nothing until it is done, so asking again is asking once.
+fn ask(request: impl Fn() -> ipc::Message<'static>) -> Result<ipc::Reply, prism_abi::Error> {
+    static TIMER: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+    loop {
+        match request().call(BLK) {
+            Ok(r) if r.label() == blk::AWAY => {
+                let mut ntf = TIMER.load(core::sync::atomic::Ordering::Relaxed);
+                if ntf == 0 {
+                    ntf = ipc::notification_create().unwrap_or(0);
+                    TIMER.store(ntf, core::sync::atomic::Ordering::Relaxed);
+                }
+                if ntf == 0 || ipc::timer_set(ntf, 250, 1).is_err() || ipc::wait(ntf).is_err() {
+                    let until = prism_rt::sys::uptime_ms() + 250;
+                    while prism_rt::sys::uptime_ms() < until {
+                        prism_rt::sys::yield_now();
+                    }
+                }
+            }
+            r => return r,
+        }
+    }
+}
+
 fn read_foreign(frame: CapSlot, va: u64, index: u64, offset: u64, buf: &mut [u8]) -> prism_zfs::Result<()> {
     if offset % 512 != 0 || buf.len() % 512 != 0 {
         return Err(Error::Io(String::from("an unaligned read")));
@@ -72,7 +98,7 @@ fn read_foreign(frame: CapSlot, va: u64, index: u64, offset: u64, buf: &mut [u8]
     while done < buf.len() {
         let n = (buf.len() - done).min(FRAME_PAGES as usize * 4096);
         // The message carries a copy of the frame's capability; the block service drops its own.
-        let r = ipc::Message::new(blk::FOREIGN_READ_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame).call(BLK);
+        let r = ask(|| ipc::Message::new(blk::FOREIGN_READ_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame));
         match r {
             Ok(r) if r.label() == 0 => {}
             Ok(r) => {
@@ -104,7 +130,8 @@ impl DisksMut for BlkDisks {
             let n = (data.len() - done).min(FRAME_PAGES as usize * 4096);
             // SAFETY: FRAME_PAGES pages are mapped at va for this process's lifetime.
             unsafe { core::slice::from_raw_parts_mut(self.va as *mut u8, n) }.copy_from_slice(&data[done..done + n]);
-            let r = ipc::Message::new(blk::FOREIGN_WRITE_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(self.frame).call(BLK);
+            let frame = self.frame;
+            let r = ask(|| ipc::Message::new(blk::FOREIGN_WRITE_FRAME).word(index).word((offset + done as u64) / 512).word(n as u64 / 512).word(0).cap(frame));
             match r {
                 Ok(r) if r.label() == 0 => {}
                 Ok(r) => {
@@ -123,7 +150,7 @@ impl DisksMut for BlkDisks {
     }
     fn flush(&mut self) -> prism_zfs::Result<()> {
         for index in &self.vdevs {
-            match ipc::Message::new(blk::FOREIGN_FLUSH).word(*index).call(BLK) {
+            match ask(|| ipc::Message::new(blk::FOREIGN_FLUSH).word(*index)) {
                 Ok(r) if r.label() == 0 => {}
                 _ => return Err(Error::Io(alloc::format!("disk {index}: flush failed"))),
             }
