@@ -632,4 +632,24 @@ fn the_labels_say_who_has_the_pool() {
     let pool = Pool::open(&mut disks).unwrap();
     assert!(pool.labels.iter().all(|l| l.state == prism_zfs::label::STATE_EXPORTED));
     sound(&pool, &mut disks, false);
+
+    // A machine holds a pool in its own name: the pool it left in use is its own to open
+    // again, and no other machine's, PrismOS or not, until it is exported.
+    use prism_zfs::txg::Host;
+    let (one, two) = (Host::of_node("prism-3456"), Host::of_node("prism-7788"));
+    assert!(one.id != two.id && one.id != 0 && one.id >> 32 == 0 && one.name == "prism-3456" && Host::of_node("") == Host::default());
+    let mut writer = Writer::open_by(&mut disks, one.clone()).unwrap();
+    writer.touch();
+    writer.commit(&mut disks, 5).unwrap();
+    drop(writer);
+    assert!(Pool::open(&mut disks).unwrap().labels.iter().all(|l| l.state == prism_zfs::label::STATE_ACTIVE && l.hostid == one.id && l.hostname == "prism-3456"));
+    assert!(matches!(Writer::open_by(&mut disks, two.clone()), Err(Error::Unsupported(_))), "another machine's pool was taken for our own");
+    assert!(matches!(Writer::open(&mut disks), Err(Error::Unsupported(_))));
+    let writer = Writer::open_by(&mut disks, one).unwrap();
+    writer.export(&mut disks, 6).unwrap();
+    let writer = Writer::open_by(&mut disks, two).unwrap();
+    writer.export(&mut disks, 7).unwrap();
+    let pool = Pool::open(&mut disks).unwrap();
+    assert!(pool.labels.iter().all(|l| l.state == prism_zfs::label::STATE_EXPORTED && l.hostname == "prism-7788"));
+    sound(&pool, &mut disks, false);
 }

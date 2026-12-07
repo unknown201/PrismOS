@@ -684,3 +684,35 @@ What the rehearsal on the snapshots found, and what was done about it:
   rehearsal, before the host): linuxd listed the folder anew at every getdents and took
   the position as an index into the new listing. Fixed in linuxd (the open folder keeps
   the listing taken when reading began).
+
+## 16. The third write, and a machine's own name (2026-12-07)
+
+**The third write.** The scrub after the second write ended on 2026-12-05 with no error and
+nothing repaired. Timing 1,400 file creations against the live pool with nothing written
+(`examples/rehearse.rs`, its `files` argument) showed a second slow stretch that the
+70,000-file test pool had not: after the freed low object numbers were used up, the search
+for a free number read every block of the object table up to object 462,429. Only whole
+indirect blocks were passed by their fill count; a dataset with a free number somewhere in
+every one of them was still read block by block. A full block of the table is now passed
+by its own pointer's fill count as well (8 minutes for one batch of 64 files over ssh
+became 14 seconds).
+
+The outage was from 06:31 to 07:16 UTC. On snapshots of the two disks PrismOS wrote the
+whole workload of Section 15 (2 GiB file, cut file, zeros, 2,048 small files made, copied,
+removed and renamed: 2,051 files) in 166 seconds; the host's OpenZFS imported them
+unforced, found every file as PrismOS read it and no other, and `zdb -b` found no leak
+over 41,000,011 block pointers. The real write took 257 seconds (label txg 5640002), was
+imported unforced and checked the same way; a scrub was started at 07:17 UTC. The first
+`zpool export` was refused for a few seconds by a status check's `find` over the Frigate
+recordings; nothing was stopped, and the second unforced export went through.
+
+**A machine's own name (review 3, L10).** Every PrismOS machine wrote the same host id and
+the name "prismos" into a pool's labels, and took a pool marked in use under that id for
+its own unfinished business. Two PrismOS machines would each have opened the other's pool
+as its own: the one protection OpenZFS has against a pool being written from two systems
+did not hold between them. A machine now holds a pool in its node's name, with an id made
+from that name (`txg::Host::of_node`; 32 bits, never zero); only a label with both its id
+and its name is its own. The tools and tests of the crate keep the fixed pair. A pool left
+in use by a build from before this change (id 0x50726973, "prismos") is not opened for
+writing by a newer one: it is mounted read-only, saying so, until another system imports
+and exports it; no real pool is in that state.

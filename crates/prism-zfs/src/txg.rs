@@ -686,12 +686,49 @@ const BREAKDOWN_CHILD: usize = 2;
 
 /// How a pool we have open names its holder in its labels: OpenZFS refuses to import a
 /// pool that is in use by a host with another id unless it is forced to.
+/// These two are what a writer with no machine of its own uses (the tools and tests of
+/// this crate); a PrismOS machine names itself (`Host::of_node`).
 pub const HOST_ID: u64 = 0x5072_6973;
 pub const HOST_NAME: &str = "prismos";
+
+/// Who holds a pool that is open for writing, as its labels say it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Host {
+    /// 32 bits and never zero (OpenZFS checks no holder against a host id of zero).
+    pub id: u64,
+    pub name: String,
+}
+
+impl Default for Host {
+    fn default() -> Host {
+        Host { id: HOST_ID, name: HOST_NAME.into() }
+    }
+}
+
+impl Host {
+    /// A machine by its node name: its own id, so that a pool another PrismOS machine
+    /// holds, or left in use, is not taken for this machine's own unfinished business
+    /// (with one id for all of them, each would open the other's pool as its own).
+    pub fn of_node(node: &str) -> Host {
+        if node.is_empty() {
+            return Host::default();
+        }
+        // FNV-1a, 32 bits: the id tells machines apart, it keeps nobody out.
+        let hash = node.bytes().fold(0x811c_9dc5u32, |h, b| (h ^ b as u32).wrapping_mul(0x0100_0193));
+        Host { id: hash.max(1) as u64, name: node.into() }
+    }
+
+    /// Is a label that says "in use" this host's own?
+    fn holds(&self, l: &label::Label) -> bool {
+        l.state == label::STATE_ACTIVE && l.hostid == self.id && l.hostname == self.name
+    }
+}
 
 /// A pool open for writing.
 pub struct Writer {
     pub pool: Pool,
+    /// Who the labels say holds the pool while it is open here.
+    pub host: Host,
     /// The transaction group being collected (the pool's last one plus one).
     pub txg: u64,
     pub(crate) alloc: Allocator,
@@ -846,17 +883,17 @@ pub(crate) fn zap_change(object: &mut Object, disks: &mut dyn Disks, name: &str,
 /// Everything about the pool as a whole that keeps it from being opened for writing
 /// (empty: nothing does). Only reads.
 pub fn pool_obstacles(pool: &Pool, disks: &mut dyn Disks) -> Result<Vec<String>> {
-    obstacles(pool, disks, false)
+    obstacles(pool, disks, false, &Host::default())
 }
 
 /// As `pool_obstacles`; `crashed` leaves out what only says that the pool's machine
 /// stopped without exporting it (labels still in use, intent logs to replay).
-fn obstacles(pool: &Pool, disks: &mut dyn Disks, crashed: bool) -> Result<Vec<String>> {
+fn obstacles(pool: &Pool, disks: &mut dyn Disks, crashed: bool, host: &Host) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for l in &pool.labels {
         // In use by us is our own unfinished business (we stopped without exporting;
         // we leave no intent logs): it is ours to open again.
-        let ours = l.state == label::STATE_ACTIVE && l.hostid == HOST_ID;
+        let ours = host.holds(l);
         if l.state != label::STATE_EXPORTED && !ours && !(crashed && l.state == label::STATE_ACTIVE) {
             out.push(format!("vdev {}: the pool is not exported (in use by host {:?}, or not shut down cleanly)", l.vdev_id, l.hostname));
         }
@@ -895,7 +932,13 @@ fn why(what: &str) -> Error {
 impl Writer {
     /// Open the pool on `disks` for writing, or say why not. Nothing is written here.
     pub fn open(disks: &mut dyn DisksMut) -> Result<Writer> {
-        Writer::open_as(disks, false)
+        Writer::open_as(disks, false, Host::default())
+    }
+
+    /// As `open`, by a machine that names itself in the pool's labels: only a pool that
+    /// this same machine left in use is opened again without being exported first.
+    pub fn open_by(disks: &mut dyn DisksMut, host: Host) -> Result<Writer> {
+        Writer::open_as(disks, false, host)
     }
 
     /// Open a pool that was not exported: one whose machine stopped, with (perhaps)
@@ -904,12 +947,12 @@ impl Writer {
     /// can be opened; the labels are left as they are (the pool still names the host
     /// that had it).
     pub fn open_crashed(disks: &mut dyn DisksMut) -> Result<Writer> {
-        Writer::open_as(disks, true)
+        Writer::open_as(disks, true, Host::default())
     }
 
-    fn open_as(disks: &mut dyn DisksMut, crashed: bool) -> Result<Writer> {
+    fn open_as(disks: &mut dyn DisksMut, crashed: bool, host: Host) -> Result<Writer> {
         let pool = Pool::open(&mut *disks)?;
-        if let Some(obstacle) = obstacles(&pool, &mut *disks, crashed)?.first() {
+        if let Some(obstacle) = obstacles(&pool, &mut *disks, crashed, &host)?.first() {
             return Err(why(obstacle));
         }
         let (read, write) = pool.active_features(&mut *disks)?;
@@ -957,6 +1000,7 @@ impl Writer {
         }
         let mos = Set::open(&pool.mos);
         let mut writer = Writer {
+            host,
             txg: pool.txg + 1,
             alloc,
             mos,
@@ -987,7 +1031,7 @@ impl Writer {
     /// label writes: a crash leaves one of each pair whole).
     fn mark(&mut self, disks: &mut dyn DisksMut, state: u64) -> Result<()> {
         use label::{CONFIG_AT, CONFIG_BYTES, NewValue};
-        let edits = [("state", NewValue::Number(state)), ("txg", NewValue::Number(self.pool.txg)), ("hostid", NewValue::Number(HOST_ID)), ("hostname", NewValue::Text(HOST_NAME))];
+        let edits = [("state", NewValue::Number(state)), ("txg", NewValue::Number(self.pool.txg)), ("hostid", NewValue::Number(self.host.id)), ("hostname", NewValue::Text(&self.host.name))];
         for pair in [[0usize, 2], [1, 3]] {
             for vdev in 0..self.pool.labels.len() as u64 {
                 let offsets = label::label_offsets(disks.size(vdev)?);
@@ -1012,7 +1056,7 @@ impl Writer {
             disks.flush()?;
         }
         for l in self.pool.labels.iter_mut() {
-            (l.state, l.hostid, l.hostname) = (state, HOST_ID, HOST_NAME.into());
+            (l.state, l.hostid, l.hostname) = (state, self.host.id, self.host.name.clone());
         }
         Ok(())
     }
