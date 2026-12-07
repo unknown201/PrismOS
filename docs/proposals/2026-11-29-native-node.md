@@ -1729,8 +1729,8 @@ frame cannot be written; another program's archive cannot be asked for. Kernel: 
 
 Limits: the whole archive is read into memory at first use (an app of a few megabytes is
 fine, a media library is not what this is for); regular files and folders only (no
-symbolic links); the installed-archive path (`prism install`) has only been run from a
-probe volume, not from a package install; no `mmap` of a file under `/app` yet.
+symbolic links); no `mmap` of a file under `/app` yet. An app installed as a package is
+tested (2026-12-07, below); Node itself as a package is not possible yet.
 
 Tests: `run c-app-check` (open, read, seek, stat, list, EROFS, a missing name, and a
 program without an archive having no `/app`), in tools/regress_native.sh.
@@ -2289,6 +2289,31 @@ connected socket (EINVAL otherwise) and had no SO_KEEPALIVE (ENOPROTOOPT), so ev
 No kernel change. netd's request acts only on a connection of the caller's network, as
 TCP_NODELAY does. Keep-alive against a peer that goes silent was not tested (it needs a
 peer that can be made to stop answering; QEMU's user network answers for the host).
+
+## Fourth round: an app installed as a package (2026-12-07)
+
+Until now an app's archive and manifest reached procd from the test volume. `python
+tools/test_app_install.py` (QEMU) takes the path a real install takes: this PC serves a
+package repository (index.txt with BLAKE3 digests and the archives, laid out as `cargo
+xtask publish` does), and the node is told `pkg repo` and `pkg install hello-app`. The
+package holds a service's manifest and its app archive. Result: before the install `run
+hello-app` is refused (not installed); pkgd fetches, verifies and stores the package
+(`installed hello-app 1.0.0 (20480 bytes, …, stored)`); `run hello-app` then starts Node
+with the archive as `/app`, and its `main.js` requires a module, reads a data file and
+lists `/app` from it; a write under `/app` is refused (EROFS). Nothing had to change in
+pkgd, procd or the C library for this: procd finds a package's files where it finds a
+binary.
+
+**Node itself cannot be a package yet.** `pkg install node` (a 75 MiB archive) answers
+`response too large`: pkgd reads a package into memory whole, takes at most 16 MiB
+(`MAX_BODY` in `user/pkgd/src/main.rs`), and keeps every installed package's files in
+its own memory beside the copy in the store. So in the test Node still comes from the
+test volume, and the test asserts the refusal so that it is noticed when it changes. To
+install Node for real, pkgd has to stream an archive into the store and stop holding
+the files (or Node has to ship in the ramdisk, which has no room for it). That is a
+change to pkgd's memory and to how procd is handed installed files; it was not started
+here. Also not covered: a second boot from the store after the install (the test's disk
+is a snapshot), and removing or updating an app package while it runs.
 
 ## Where the work stands (2026-11-30, third session)
 
