@@ -727,3 +727,28 @@ nothing until it is done. Requests for PrismOS's own disk on USB wait as before:
 nothing else to do without it. The share service itself still waits (its other shares
 with it) while a pool's disk is away. `tools/test_zfs_mount_rw.py metal` writes a rule to
 the store while the pool's disk is gone from the bus.
+
+**The name has to reach the share service (a correction, the same day).** The first form
+of the change above did nothing in a running machine: the share service is started by
+init before the node has a name, its program information says none, and `Host::of_node`
+of an empty name is the fixed pair. The tests of that day did not look at which id was on
+the disk. The node's name now comes from procd with every share grant (a sixth field of
+`share::GRANT`'s text; a pool is first opened after a grant), the share service says in
+whose name it holds a pool, and the power-cut test checks that the id OpenZFS names when
+it refuses the pool is the one made from the node's name and not the fixed one. The name
+is "prism-" and two bytes of the machine's network address: two machines in 65,536 share
+it, and with it the id. The id tells machines apart; it keeps nobody out.
+
+**Which disk, which pool (review 3, L11).** A USB disk that comes back after it stopped
+answering is taken for the same disk when its ids, model and size are the same, which the
+other disk of a pool of two alike is too (two disks in one enclosure put back the other
+way round). The command that met the gap was then given again, to whatever was there. For
+a foreign disk the command is no longer given again inside the block service: the one who
+asked asks again, and before a disk on the write list is read or written after it came
+back, its label is read (the first, or the second when the first is torn): unless it names
+the pool and the disk that were listed, the disk is off the write list and the request
+fails. `tools/test_zfs_mount_rw.py swap` puts the pool's other disk as it once was in
+place of a pool disk in the middle of a write: the write fails, and not one byte of the
+disk that took its place changes. The share service takes a pool's members by the pool's
+GUID: disks of another pool of the same name are not counted with them; of several pools
+of a name the whole one is mounted, and two whole ones are not chosen between.

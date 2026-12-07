@@ -258,6 +258,8 @@ fn number(list: &[(String, Value)], name: &'static str) -> Result<u64> {
 pub struct Label {
     pub pool: String,
     pub pool_guid: u64,
+    /// This disk's own id (0: the label does not say).
+    pub guid: u64,
     /// This disk's place among the pool's top-level vdevs, and how many there are.
     pub vdev_id: u64,
     pub vdev_children: u64,
@@ -382,6 +384,7 @@ impl Label {
             special,
             pool,
             pool_guid: number(&list, "pool_guid")?,
+            guid: optional(&list, "guid"),
             vdev_id: number(tree, "id")?,
             vdev_children: number(&list, "vdev_children")?,
             ashift: number(tree, "ashift")? as u32,

@@ -123,8 +123,9 @@ struct Machine {
     /// `blk::FOREIGN_READ_FRAME`; written only when on the write list below.
     foreign: alloc::vec::Vec<(At, u64, String)>,
     /// The write list: per foreign disk, the GUID of the pool it was listed for (by
-    /// init, on the owner's word; `blk::FOREIGN_ALLOW`). Empty unless the owner said so.
-    writable: alloc::vec::Vec<Option<u64>>,
+    /// init, on the owner's word; `blk::FOREIGN_ALLOW`) and the disk's own id in that
+    /// pool. Empty unless the owner said so.
+    writable: alloc::vec::Vec<Option<(u64, u64)>>,
     /// Whether a transfer waits here for a USB disk that stopped answering (see
     /// usbms.rs `patient`): not while a request for a foreign disk is answered.
     patient: bool,
@@ -764,6 +765,51 @@ fn serve_none(machine: Machine, ep: CapSlot) -> ! {
     serve(&mut disk, ep);
 }
 
+impl Disk {
+    /// Before a request for foreign disk `index` is answered: a USB disk that was away
+    /// and came back is the same make and size, which the other disk of a pool of two
+    /// alike is too (swapped in an enclosure, or put back in the other port). A disk on
+    /// the write list is read again: when its label no longer names the pool and the
+    /// disk that were listed, it is off the list and the request fails (review 3, L11).
+    /// A disk that is only read needs no such look: its reader checks every block.
+    fn same_disk(&mut self, index: usize) -> Result<(), String> {
+        let &(at, _, _) = self.machine.foreign.get(index).ok_or("no such disk")?;
+        let At::Usb(i) = at else { return Ok(()) };
+        if !self.machine.usb.get(i).is_some_and(|u| u.returned) {
+            return Ok(());
+        }
+        let Some((pool, guid)) = self.machine.writable.get(index).copied().flatten() else {
+            self.machine.usb[i].returned = false;
+            return Ok(());
+        };
+        if self.req.is_none() {
+            self.req = DmaBuf::new((512 + MAX_SECTORS * SECTOR).div_ceil(4096) as u64);
+        }
+        let req_pa = self.req.as_ref().ok_or("no memory")?.pa;
+        // The first label, or the second: the disk may have gone while its first label
+        // was being written (the two front labels are never written in one step).
+        // (Away again while a label is read: it comes back as returned once more.)
+        let mut found = None;
+        for n in 0..2u64 {
+            let place = n * prism_zfs::label::LABEL_BYTES as u64;
+            self.machine.transfer(at, &[Io { write: false, lba: place / SECTOR as u64, pa: req_pa + 512, bytes: prism_zfs::label::LABEL_BYTES }])?;
+            let label = &self.req.as_ref().unwrap().as_slice()[512..512 + prism_zfs::label::LABEL_BYTES];
+            let config = &label[prism_zfs::label::CONFIG_AT..prism_zfs::label::CONFIG_AT + prism_zfs::label::CONFIG_BYTES];
+            if let (true, Ok(l)) = (prism_zfs::label::tail_verifies(config, place + prism_zfs::label::CONFIG_AT as u64), prism_zfs::label::Label::parse(label)) {
+                found = Some((l.pool_guid, l.guid));
+                break;
+            }
+        }
+        if found != Some((pool, guid)) {
+            self.machine.writable[index] = None;
+            dprintln!("blkd: foreign disk {index} came back as another disk (its label: {found:x?}; listed: pool {pool:#x}, disk {guid:#x}): it is off the write list");
+            return Err(String::from("the disk that came back is not the disk that was listed for writing"));
+        }
+        self.machine.usb[i].returned = false;
+        Ok(())
+    }
+}
+
 fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
     let mut sector = [0u8; SECTOR];
     let mut msg = ipc::recv(ep).expect("recv");
@@ -858,7 +904,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     if disk.machine.writable.len() < disk.machine.foreign.len() {
                         disk.machine.writable.resize(disk.machine.foreign.len(), None);
                     }
-                    disk.machine.writable[index] = Some(guid);
+                    disk.machine.writable[index] = Some((guid, parsed.guid));
                     dprintln!("blkd: foreign disk {index} (pool {:?}, {guid:#x}) is on the write list, on the owner's word", parsed.pool);
                     Ok(())
                 })();
@@ -881,6 +927,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                     if disk.machine.writable.get(index).copied().flatten().is_none() {
                         return Err(String::from("not PrismOS's disk and not on the write list: never written"));
                     }
+                    disk.same_disk(index)?;
                     if msg.label() == blk::FOREIGN_FLUSH {
                         return disk.machine.flush(at);
                     }
@@ -940,6 +987,7 @@ fn serve(disk: &mut Disk, ep: CapSlot) -> ! {
                 disk.machine.patient = false;
                 let r = (|| -> Result<(), String> {
                     let frame = frame.ok_or("no frame")?;
+                    disk.same_disk(index)?;
                     let &(at, size, _) = disk.machine.foreign.get(index).ok_or("no such disk")?;
                     if sectors == 0 || sectors > blk::MAX_FRAME_SECTORS || lba.checked_add(sectors as u64).is_none_or(|end| end > size) {
                         return Err(String::from("out of range"));

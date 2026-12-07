@@ -2186,9 +2186,10 @@ pub mod share {
     pub const STATFS: u64 = 17;
     /// From procd (badge 0) before it starts a program that declares a share: data[0] =
     /// the program's badge, data[1] = 1 when it may write, bytes "name\0server/share\0
-    /// folder,folder\0credential\0mounts" (from the share record; credential may be
+    /// folder,folder\0credential\0mounts\0node" (from the share record; credential may be
     /// empty; mounts: the component's `label=path` mounts inside this share, `;`
-    /// separated, for MOUNT). The program then CONNECTs to `@name` and sees only those
+    /// separated, for MOUNT; node: this node's name, in which the share service holds a
+    /// ZFS pool it writes). The program then CONNECTs to `@name` and sees only those
     /// folders. Reply 0.
     pub const GRANT: u64 = 18;
     /// A native program's mount by its label (the manifest's `mounts = ["spool=share:

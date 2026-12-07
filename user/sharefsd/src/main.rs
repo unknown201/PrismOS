@@ -506,6 +506,9 @@ struct Service {
     /// ZFS datasets mounted from this machine's own disks (zfs.rs), and what is open on them.
     zfs: Vec<zfs::Mount>,
     zopens: Vec<Option<zfs::ZOpen>>,
+    /// This node's name, as procd said it with a grant (empty until then): the name ZFS
+    /// pools are held in.
+    node: String,
 }
 
 /// `server/share user password` lines (`user` may be `DOMAIN\user`; the password is the
@@ -652,7 +655,7 @@ impl Service {
                                 dprintln!("sharefsd: zfs: {target}: another dataset of its pool is mounted writable; one writable dataset per pool for now");
                                 return Err(EBUSY);
                             }
-                            self.zfs.push(zfs::Mount::open(&target, scope.1)?);
+                            self.zfs.push(zfs::Mount::open(&target, scope.1, &self.node)?);
                             self.zfs.len() - 1
                         }
                     };
@@ -697,7 +700,11 @@ impl Service {
     /// procd's grant: `badge` may use the declared share `name` (replacing an earlier one).
     fn grant(&mut self, badge: u64, rw: bool, text: &str) -> R<()> {
         let mut f = text.split('\0');
-        let (name, target, folders, credential, mounts) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        let (name, target, folders, credential, mounts, node) = (f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""), f.next().unwrap_or(""));
+        // (This service is started before the node has its name: procd says it here.)
+        if !node.is_empty() && node.len() <= 32 && node.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'.') {
+            self.node = String::from(node);
+        }
         if name.is_empty() || !target.contains('/') {
             return Err(EINVAL);
         }
@@ -1469,7 +1476,7 @@ fn main(_arg: u64) {
     prism_rt::thread::spawn(tick_thread, 0).expect("tick thread");
     // Off unless init says the host turned them on.
     let legacy = prism_abi::ProgramInfo::current().args().split_whitespace().any(|a| a == "shares-legacy=1");
-    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new() };
+    let mut svc = Service { trees: Vec::new(), views: Vec::new(), grants: Vec::new(), legacy, opens: Vec::new(), listings: BTreeMap::new(), credentials: Vec::new(), credentials_set: false, zfs: Vec::new(), zopens: Vec::new(), node: String::new() };
     dprintln!("sharefsd: up (SMB2/3 client; declared shares{})", if legacy { alloc::format!(", and legacy share:// mounts writing only under {}/", LEGACY_WRITABLE.join("/, ")) } else { String::from(" only: legacy share:// mounts refused") });
     // N14: the network init gives sharefsd connects out only (the node's address, no listening):
     // said once at start, from what netd answers.

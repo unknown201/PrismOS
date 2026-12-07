@@ -46,6 +46,10 @@ pub struct UsbDisk {
     /// disk looked for again at the next command (a foreign disk: the one who asked
     /// waits and asks again, and the block service answers everyone else meanwhile).
     pub patient: bool,
+    /// It was away and is back: what is there now answers to the same ids, model and
+    /// size, which another disk of the same make does too. Whoever knows the disk by
+    /// what is written on it looks again before it is written (main.rs `same_disk`).
+    pub returned: bool,
 }
 
 /// What a command fails with when its disk is away and nobody is to be kept waiting.
@@ -113,7 +117,7 @@ impl UsbDisk {
             };
             let (inp, out) = (eps.pop().unwrap(), eps.pop().unwrap());
             let Some(buf) = DmaBuf::new(1) else { continue };
-            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone(), reviving: false, away: 0, patient: true };
+            let mut disk = UsbDisk { dev, out, inp, interface, buf, tag: 1, sectors: 0, block: 512, model: String::new(), port: at.clone(), reviving: false, away: 0, patient: true, returned: false };
             match disk.identify(x) {
                 Ok(()) => disks.push(disk),
                 Err(e) => dprintln!("usb: port {at}: a mass-storage device that is not a usable disk ({e})"),
@@ -248,7 +252,10 @@ impl UsbDisk {
         match found {
             Ok(()) => {
                 dprintln!("usb: disk on port {} is back; the command is given again", self.port);
-                Ok(())
+                self.returned = true;
+                // (Not given again here when nobody waited: the one who asked asks again,
+                // and the disk is looked at first.)
+                if self.patient { Ok(()) } else { Err(String::from(AWAY)) }
             }
             Err(why) => Err(alloc::format!("usb disk on port {}: command {command:#04x}: the disk stopped answering and did not come back ({why})", self.port)),
         }
