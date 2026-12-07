@@ -178,6 +178,14 @@ pub struct AddressSpace {
     /// hundreds of times a second and holds tens of thousands of records, and the walk
     /// made each map cost a quarter of a millisecond with the space locked (VM 136,
     /// 2026-12-07).
+    ///
+    /// Invariant (or a writable map passes beside an executable one): code that inserts a
+    /// frame record with EXEC, removes one, takes EXEC from one or gives it, or changes a
+    /// frame record's frame, offset or count, sets this to None in the same lock section.
+    /// It is never edited in place, only dropped and built again from `mappings`. Today
+    /// that is `map`, `unmap` (a split record too), `protect` (which only takes rights
+    /// away) and `release_tables`; code that merges records, moves one, swaps its backing
+    /// or lets `protect` add rights must drop it too (`hello --wx-cache` tests the cases).
     exec_ranges: Option<Vec<(u64, u64)>>,
     /// Ranges to prune once nothing is in flight.
     pub prune_later: Vec<(u64, u64)>,
@@ -480,6 +488,18 @@ impl AddressSpace {
         }
         let start = frame.phys.as_u64() + offset * 4096;
         let end = start + count * 4096;
+        let clash = |m: &Mapping| match &m.backing {
+            Backing::Frame(f) => {
+                let s = f.phys.as_u64() + m.offset * 4096;
+                s < end && start < s + m.count * 4096 && ((exec && m.rights.contains(Rights::WRITE)) || (write && m.rights.contains(Rights::EXEC)))
+            }
+            Backing::Anon(..) => false,
+        };
+        // Records unmapped lazily (`deferred`, at most DEFERRED_BATCH) count until their
+        // shootdown: another CPU may still use their entries.
+        if self.deferred.iter().any(clash) {
+            return true;
+        }
         if !exec {
             if self.exec_ranges.is_none() {
                 self.exec_ranges = Some(
@@ -498,13 +518,7 @@ impl AddressSpace {
             }
             return self.exec_ranges.as_ref().is_some_and(|ranges| ranges.iter().any(|&(s, e)| s < end && start < e));
         }
-        self.mappings.values().any(|m| match &m.backing {
-            Backing::Frame(f) => {
-                let s = f.phys.as_u64() + m.offset * 4096;
-                s < end && start < s + m.count * 4096 && ((exec && m.rights.contains(Rights::WRITE)) || (write && m.rights.contains(Rights::EXEC)))
-            }
-            Backing::Anon(..) => false,
-        })
+        self.mappings.values().any(clash)
     }
 
     /// The records reaching into [vaddr, end), highest first.
