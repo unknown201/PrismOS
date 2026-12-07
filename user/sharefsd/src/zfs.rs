@@ -273,7 +273,8 @@ impl Mount {
         let fs = pool.filesystem(&mut disks, &dataset).map_err(errno)?;
         // Writable, if asked for and everything allows it; otherwise read-only, saying why.
         let rw = if writable {
-            match Writer::open(&mut disks) {
+            // (Held in this machine's own name: another PrismOS machine's pool is not ours.)
+            match Writer::open_by(&mut disks, prism_zfs::txg::Host::of_node(prism_abi::ProgramInfo::current().node())) {
                 Ok(mut writer) => match writer.open_fs(&mut disks, &dataset) {
                     Ok(handle) => Some((writer, handle)),
                     Err(e) => {
