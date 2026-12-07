@@ -129,7 +129,9 @@ impl<'a> Elf<'a> {
         let phoff = u64_at(bytes, 32) as usize;
         let phentsize = u16_at(bytes, 54) as usize;
         let phnum = u16_at(bytes, 56) as usize;
-        if phentsize < 56 || phoff + phnum * phentsize > bytes.len() {
+        // (Every sum of two values from the file is checked: a file made to overflow one
+        // is refused, not a panic in whoever loads it.)
+        if phentsize < 56 || phoff.checked_add(phnum * phentsize).is_none_or(|end| end > bytes.len()) {
             return Err(ElfError::BadProgramHeader);
         }
 
@@ -148,9 +150,11 @@ impl<'a> Elf<'a> {
             let p_memsz = u64_at(ph, 40);
             match p_type {
                 PT_LOAD => {
-                    if p_offset + p_filesz > bytes.len() as u64 || p_filesz > p_memsz {
+                    if p_offset.checked_add(p_filesz).is_none_or(|end| end > bytes.len() as u64) || p_filesz > p_memsz {
                         return Err(ElfError::SegmentOutOfRange);
                     }
+                    // Its end in memory, rounded up to a page, is a u64 too.
+                    let Some(end) = p_vaddr.checked_add(p_memsz).and_then(|end| end.checked_next_multiple_of(PAGE)) else { return Err(ElfError::SegmentOutOfRange) };
                     if p_memsz == 0 {
                         continue;
                     }
@@ -164,7 +168,7 @@ impl<'a> Elf<'a> {
                         exec: p_flags & PF_X != 0,
                     });
                     image_start = image_start.min(p_vaddr & !(PAGE - 1));
-                    image_end = image_end.max((p_vaddr + p_memsz).next_multiple_of(PAGE));
+                    image_end = image_end.max(end);
                 }
                 PT_DYNAMIC => dynamic = Some((p_offset, p_filesz)),
                 PT_INTERP => interp = true,
@@ -182,8 +186,8 @@ impl<'a> Elf<'a> {
             let mut rela_sz = 0u64;
             let mut rela_ent = 24u64;
             let mut o = dyn_off as usize;
-            let end = (dyn_off + dyn_sz) as usize;
-            while o + 16 <= end && o + 16 <= bytes.len() {
+            let end = dyn_off.checked_add(dyn_sz).ok_or(ElfError::SegmentOutOfRange)?.min(bytes.len() as u64) as usize;
+            while o.checked_add(16).is_some_and(|next| next <= end) {
                 let tag = u64_at(bytes, o) as i64;
                 let val = u64_at(bytes, o + 8);
                 match tag {
@@ -200,8 +204,8 @@ impl<'a> Elf<'a> {
                 let file_off = vaddr_to_offset(&segments, rela_vaddr)
                     .ok_or(ElfError::SegmentOutOfRange)?;
                 let mut o = file_off as usize;
-                let end = o + rela_sz as usize;
-                while o + 24 <= end && o + 24 <= bytes.len() {
+                let end = file_off.checked_add(rela_sz).ok_or(ElfError::SegmentOutOfRange)?.min(bytes.len() as u64) as usize;
+                while o.checked_add(24).is_some_and(|next| next <= end) {
                     let r_offset = u64_at(bytes, o);
                     let r_info = u64_at(bytes, o + 8);
                     let r_addend = u64_at(bytes, o + 16) as i64;
@@ -279,7 +283,7 @@ impl<'a> Elf<'a> {
         let delta = load_base.wrapping_sub(self.image_start);
         for r in &self.relocs {
             let at = r.offset.wrapping_sub(self.image_start) as usize;
-            if at + 8 > image.len() {
+            if at.checked_add(8).is_none_or(|end| end > image.len()) {
                 return Err(ElfError::SegmentOutOfRange);
             }
             let value = (r.addend as u64).wrapping_add(delta);
@@ -315,4 +319,51 @@ fn vaddr_to_offset(segments: &[Segment], vaddr: u64) -> Option<u64> {
         .iter()
         .find(|s| vaddr >= s.vaddr && vaddr < s.vaddr + s.filesz)
         .map(|s| s.offset + (vaddr - s.vaddr))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An ELF64 header for x86-64 with one program header, a PT_LOAD of the given offset,
+    /// address and sizes, and nothing else.
+    fn crafted(e_type: u16, p_offset: u64, p_vaddr: u64, p_filesz: u64, p_memsz: u64) -> Vec<u8> {
+        let mut b = alloc::vec![0u8; 64 + 56 + 16];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2;
+        b[16..18].copy_from_slice(&e_type.to_le_bytes());
+        b[18..20].copy_from_slice(&62u16.to_le_bytes());
+        b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        let ph = &mut b[64..120];
+        ph[..4].copy_from_slice(&PT_LOAD.to_le_bytes());
+        ph[4..8].copy_from_slice(&PF_R.to_le_bytes());
+        ph[8..16].copy_from_slice(&p_offset.to_le_bytes());
+        ph[16..24].copy_from_slice(&p_vaddr.to_le_bytes());
+        ph[32..40].copy_from_slice(&p_filesz.to_le_bytes());
+        ph[40..48].copy_from_slice(&p_memsz.to_le_bytes());
+        b
+    }
+
+    #[test]
+    fn a_plain_header_parses() {
+        let bytes = crafted(3, 120, 0x1000, 16, 0x3000);
+        let elf = Elf::parse(&bytes).unwrap();
+        assert_eq!((elf.page_count(), elf.file_pages()), (3, 1));
+    }
+
+    #[test]
+    fn sums_that_overflow_are_refused() {
+        // offset + file size, address + memory size, and the page rounding of their sum.
+        for (offset, vaddr, filesz, memsz) in [(u64::MAX - 7, 0x1000, 16, 0x1000), (120, u64::MAX - 0xfff, 16, 0x2000), (120, u64::MAX - 0x2000, 16, 0x1fff)] {
+            for e_type in [2, 3] {
+                assert!(matches!(Elf::parse(&crafted(e_type, offset, vaddr, filesz, memsz)), Err(ElfError::SegmentOutOfRange)), "{offset:#x} {vaddr:#x} {filesz:#x} {memsz:#x}");
+            }
+        }
+        // The program header table past the end of a u64.
+        let mut b = crafted(3, 120, 0x1000, 16, 0x1000);
+        b[32..40].copy_from_slice(&(u64::MAX - 8).to_le_bytes());
+        assert!(matches!(Elf::parse(&b), Err(ElfError::BadProgramHeader)));
+    }
 }

@@ -26,6 +26,12 @@ OUT = ROOT / 'out'
 PROGRAMS = OUT / 'sdk-programs'
 EXE = '.exe' if os.name == 'nt' else ''
 IMAGES = 6
+# The pressure mode's VM, MiB. procd lets kept images go below an eighth of the node's
+# memory; the mode aims this far under that mark.
+PRESSURE_VM, UNDER = 2048, 45
+# What a hog costs the node beside what it takes (its own image and start), and what a
+# service with its child costs, MiB: measured on 2026-12-05, used only to size the hogs.
+HOG_EXTRA, SERVICE_COST, HOG_MOST = 62, 100, 195
 
 SERVICE = '''[program]
 name = "{name}"
@@ -44,8 +50,8 @@ services = ["spawn"]
 '''
 
 
-def fixtures(mode):
-    """The files of `mode` in out/sdk-programs: their paths."""
+def fixtures(mode, hogs=(0, 0)):
+    """The files of `mode` in out/sdk-programs: their paths. `hogs`: (how many, MiB each)."""
     made = []
 
     def write(name, text):
@@ -67,11 +73,11 @@ def fixtures(mode):
             made.append(PROGRAMS / name)
             write(f'{name}.manifest.toml', PLAIN.format(name=name))
             write(f'image-svc-{n}.manifest.toml', SERVICE.format(name=f'image-svc-{n}', binary=name, args='', services='"spawn"'))
-            write(f'image-hog-{n}.manifest.toml', SERVICE.format(name=f'image-hog-{n}', binary=name, args='spawn-hog 195', services='"spawn"'))
+            write(f'image-hog-{n}.manifest.toml', SERVICE.format(name=f'image-hog-{n}', binary=name, args=f'spawn-hog {hogs[1]}', services='"spawn"'))
     return made
 
 
-def steps(mode):
+def steps(mode, hogs=(0, 0)):
     """(console command, the text that must follow it)."""
     top = ('top', 'frames:')
     if mode == 'watch-one':
@@ -84,7 +90,7 @@ def steps(mode):
         return [top] + [(f'run image-svc-{n}', f'image-hold-{n}: child holding') for n in range(1, IMAGES + 1)] + [top]
     # pressure: a kept image; then memory is taken until it is low.
     return ([top, ('run image-svc-1', 'image-hold-1: child holding'), top]
-            + [(f'run image-hog-{n}', f'image-hold-{n}: hog holding') for n in range(2, 5)] + [top, ('run image-svc-6', 'image-hold-6: child holding'), top])
+            + [(f'run image-hog-{n}', f'image-hold-{n}: hog holding') for n in range(2, 2 + hogs[0])] + [top, ('run image-svc-6', 'image-hold-6: child holding'), top])
 
 
 def main():
@@ -94,11 +100,31 @@ def main():
     PROGRAMS.mkdir(parents=True, exist_ok=True)
     for old in list(PROGRAMS.glob('image-*')) + list(PROGRAMS.glob('watch-abuse-*')):
         old.unlink()
-    made = fixtures(mode)
+    hogs = (0, 0)
+    if mode == 'pressure':
+        # How much there is to take is asked of the node itself: a boot of the same
+        # volume (its programs are in memory, so the fixtures are made first) with
+        # nothing but `top`, then as many hogs of equal size (each within a workload's
+        # budget) as bring the free memory UNDER MiB below procd's mark.
+        made = fixtures(mode)
+        try:
+            subprocess.run(['cargo', 'xtask', 'probe-boot', '--service', 'redis'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            subprocess.run([sys.executable, ROOT / 'tools/test_app_compat.py', '--smp', '4', '--timeout', '120', '--memory', str(PRESSURE_VM), '--run', 'top => frames:'], cwd=ROOT, capture_output=True, text=True)
+        finally:
+            for path in made:
+                path.unlink(missing_ok=True)
+        seen = re.findall(r'frames: (\d+) MiB free', (OUT / 'app-compat-serial.log').read_bytes().decode(errors='replace'))
+        assert seen, 'no `frames:` line from top'
+        need = int(seen[0]) - SERVICE_COST - (PRESSURE_VM // 8 - UNDER)
+        count = max(1, -(-need // (HOG_MOST + HOG_EXTRA)))
+        assert count <= IMAGES - 2, f'{need} MiB to take is more than {IMAGES - 2} hogs can'
+        hogs = (count, max(8, need // count - HOG_EXTRA))
+        print(f'pressure: {seen[0]} MiB free at boot of a {PRESSURE_VM} MiB VM, the mark is {PRESSURE_VM // 8} MiB: {hogs[0]} hogs of {hogs[1]} MiB')
+    made = fixtures(mode, hogs)
     try:
         subprocess.run(['cargo', 'xtask', 'probe-boot', '--service', 'redis'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        command = [sys.executable, ROOT / 'tools/test_app_compat.py', '--smp', '4', '--timeout', '240', '--memory', '2048' if mode == 'pressure' else '4096']
-        for typed, text in steps(mode):
+        command = [sys.executable, ROOT / 'tools/test_app_compat.py', '--smp', '4', '--timeout', '240', '--memory', str(PRESSURE_VM) if mode == 'pressure' else '4096']
+        for typed, text in steps(mode, hogs):
             command += ['--run', f'{typed} => {text}']
         ran = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
     finally:

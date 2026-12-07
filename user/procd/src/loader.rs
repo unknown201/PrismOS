@@ -144,7 +144,13 @@ impl Image {
         let file_pages = elf.file_pages().min(pages);
         let shared = elf.pie && pages >= KEEP_FROM_PAGES && file_pages <= KEEP_MAX_PAGES && !low() && share.is_some_and(|in_use| make_room(file_pages, in_use));
         let held = if shared { file_pages } else { pages };
-        let (frame, va) = mem::alloc_mapped_from(if shared { slots::MEMORY_POOL } else { pool }, held).map_err(|e| alloc::format!("image frames: {e:?} (memory budget)"))?;
+        let (frame, va) = mem::alloc_mapped_from(if shared { slots::MEMORY_POOL } else { pool }, held).map_err(|e| {
+            // (`make_room` counted the pages; no image came of it.)
+            if shared {
+                SHARED_PAGES.fetch_sub(held, Ordering::Relaxed);
+            }
+            alloc::format!("image frames: {e:?} (memory budget)")
+        })?;
         // SAFETY: `held` writable pages were just mapped at va.
         let bytes = unsafe { core::slice::from_raw_parts_mut(va as *mut u8, (held * PAGE_SIZE) as usize) };
         let load_base = if elf.pie { prism_abi::PROGRAM_BASE } else { elf.image_start };
@@ -209,6 +215,9 @@ impl Drop for Image {
         // them past their end (and a slot of procd's table for ever).
         let _ = mem::unmap_from(0, self.va, self.held);
         let _ = cap::delete(self.frame);
+        if self.shared {
+            SHARED_PAGES.fetch_sub(self.held, Ordering::Relaxed);
+        }
     }
 }
 
@@ -228,23 +237,21 @@ fn kept_limit() -> u64 {
     KEPT_TOTAL_PAGES.min(LOW_FRAMES.load(Ordering::Relaxed) / 2)
 }
 
-/// The pages of `kept` and of the shared images in use that are not among them.
-fn shared_pages(kept: &[Kept], in_use: &[Arc<Image>]) -> u64 {
-    let mut total: u64 = kept.iter().map(|k| k.image.held).sum();
-    for (i, u) in in_use.iter().enumerate() {
-        if !kept.iter().any(|k| Arc::ptr_eq(&k.image, u)) && !in_use[..i].iter().any(|v| Arc::ptr_eq(v, u)) {
-            total += u.held;
-        }
-    }
-    total
-}
+/// The pages of every shared image there is: kept, mapped by a running process, or being
+/// built. `make_room` adds an image's pages before it is built, with `KEPT` locked, and
+/// the image's end takes them off (`Drop`), so two programs starting at once cannot both
+/// be given the last of the room.
+static SHARED_PAGES: AtomicU64 = AtomicU64::new(0);
 
 /// Room for a shared image of `pages` more, letting kept images no process uses go,
-/// longest unused first (one in use would free nothing). False: there is none.
+/// longest unused first (one in use would free nothing). True: the pages are counted
+/// from now on, and the caller builds the image (or takes them off again). False: there
+/// is no room.
 fn make_room(pages: u64, in_use: &[Arc<Image>]) -> bool {
     let mut kept = KEPT.lock();
     loop {
-        if shared_pages(&kept, in_use) + pages <= kept_limit() {
+        if SHARED_PAGES.load(Ordering::Relaxed) + pages <= kept_limit() {
+            SHARED_PAGES.fetch_add(pages, Ordering::Relaxed);
             return true;
         }
         let Some(at) = (0..kept.len()).filter(|&i| !in_use.iter().any(|u| Arc::ptr_eq(u, &kept[i].image))).min_by_key(|&i| kept[i].used) else { return false };
@@ -253,9 +260,8 @@ fn make_room(pages: u64, in_use: &[Arc<Image>]) -> bool {
 }
 
 /// (Kept images, pages of all shared images alive): for the console and the tests.
-pub fn shared_state(in_use: &[Arc<Image>]) -> (usize, u64) {
-    let kept = KEPT.lock();
-    (kept.len(), shared_pages(&kept, in_use))
+pub fn shared_state() -> (usize, u64) {
+    (KEPT.lock().len(), SHARED_PAGES.load(Ordering::Relaxed))
 }
 
 struct Kept {

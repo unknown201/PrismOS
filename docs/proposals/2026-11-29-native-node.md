@@ -2122,8 +2122,12 @@ for each watch, and its allocations ended it when they failed. Now (`user/casd/s
 | notices queued in all | 4 MiB | the same |
 
 Every allocation on these paths is tried (`try_reserve`); a failure is a refused watch or
-a dropped notice. The worst case is 8,192 paths of under 1 KiB and 4 MiB of notices, about
-12 MiB, and 8,192 capability slots. casd's 30 s line says how many watches it holds and
+a dropped notice. The worst case is 8,192 paths of under 1 KiB (8 MiB) and the queues:
+4 MiB as counted, in storage that may be half unused (it grows by doubling), so at most
+8 MiB. About 16 MiB in all, and 8,192 capability slots. (The first version of this said
+12 MiB and was wrong: a queue kept its storage after it was read empty, 2 KiB a watch
+that nothing counted, 28 MiB at worst. The security review found it; an emptied queue
+now gives its storage back.) casd's 30 s line says how many watches it holds and
 how much is queued. The C library's inotify already had 1,024 watches a process; ENOSPC
 from the store reaches `inotify_add_watch` unchanged.
 
@@ -2179,6 +2183,15 @@ a segment with no bytes from the file, lying past the pages a shared image holds
 procd's copy step fail and procd stop. `prism_elf` now passes such a segment over; the
 three checks are what covers it. Not run on this branch: the Linux-side set, Node's own
 tests, the libuv suite.
+
+After the security review of that branch (`native-node-sec-followup-2`): the store keeps
+a running total of what is queued for each principal (a notice no longer costs a pass
+over every watch); procd counts a shared image's pages when it decides to build it, with
+its lock held, so two programs starting at once cannot both take the last room under
+the 192 MiB; `prism_elf` checks every sum of two values from the file (a crafted header
+is refused instead of stopping procd in a build with overflow checks; `cargo test -p
+prism-elf`); and the `pressure` test boots once to read the node's free memory and sizes
+its hogs from that.
 
 ## Where the work stands (2026-11-30, third session)
 

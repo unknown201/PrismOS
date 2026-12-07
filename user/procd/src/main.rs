@@ -814,7 +814,7 @@ fn spawn_local_with(binary: &str, args: &str, console_ref: &str, label: &str, re
                 if let Some(s) = source {
                     loader::keep(binary, s, image);
                     if image.shared() {
-                        let (kept, pages) = loader::shared_state(&in_use);
+                        let (kept, pages) = loader::shared_state();
                         dprintln!("procd: shared images: {kept} kept, {} MiB in all (with the ones still in use), after {binary}", pages / 256);
                     }
                 }

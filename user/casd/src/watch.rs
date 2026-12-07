@@ -25,8 +25,13 @@
 //! - no allocation here may end casd: each is tried, and a failure is a refused watch or
 //!   a dropped notice.
 //!
-//! The worst case is then [`TOTAL`] paths (under 1 KiB each: a request's text) and
-//! [`ALL_BYTES`] of notices, about 12 MiB, and [`TOTAL`] capability slots.
+//! The worst case is then [`TOTAL`] paths (under 1 KiB each: a request's text), 8 MiB,
+//! and what the queues hold. A notice is counted as its name and [`NOTICE_BYTES`], which
+//! is its slot in the queue (32 bytes); a queue's storage grows by doubling, so it has
+//! at most twice the slots of its notices, and an emptied queue gives its storage back
+//! (`read`). With [`ALL_BYTES`] counted, the queues hold at most 8 MiB (every notice a
+//! bare slot, every queue half used). About 16 MiB in all, and [`TOTAL`] capability
+//! slots. (Before `read` gave storage back, drained queues kept 2 KiB each, uncounted.)
 
 use alloc::collections::VecDeque;
 use alloc::string::String;
@@ -69,6 +74,29 @@ static NEXT: AtomicU64 = AtomicU64::new(1);
 static TICK: AtomicU64 = AtomicU64::new(1);
 /// The bytes of all queues ([`ALL_BYTES`]).
 static QUEUED: AtomicUsize = AtomicUsize::new(0);
+/// The bytes queued for each principal that has any ([`PRINCIPAL_BYTES`]): kept as the
+/// queues change, so that a notice costs no pass over every watch. Taken with `WATCHES`
+/// held, never the other way round.
+static BY_PRINCIPAL: spin::Mutex<Vec<(u32, usize)>> = spin::Mutex::new(Vec::new());
+
+/// `badge`'s principal has `bytes` fewer queued.
+fn unqueue(badge: u64, bytes: usize) {
+    if bytes == 0 {
+        return;
+    }
+    QUEUED.fetch_sub(bytes, Ordering::Relaxed);
+    let mut by = BY_PRINCIPAL.lock();
+    let who = auth::principal_of(badge);
+    if let Some(at) = by.iter().position(|(p, _)| *p == who) {
+        by[at].1 = by[at].1.saturating_sub(bytes);
+        if by[at].1 == 0 {
+            by.swap_remove(at);
+            if by.is_empty() {
+                *by = Vec::new();
+            }
+        }
+    }
+}
 
 /// (Watches, bytes queued in them): what `store watches` and the tests show.
 pub fn totals() -> (usize, usize) {
@@ -77,7 +105,7 @@ pub fn totals() -> (usize, usize) {
 
 fn drop_watch(all: &mut Vec<Watch>, at: usize, tell: bool) {
     let old = all.remove(at);
-    QUEUED.fetch_sub(old.bytes, Ordering::Relaxed);
+    unqueue(old.badge, old.bytes);
     if tell {
         let _ = ipc::signal(old.ntf, old.bits);
     }
@@ -172,20 +200,39 @@ pub fn push(id: u64, kind: u64, name: &str) {
     }
     let cost = name.len() + NOTICE_BYTES;
     let badge = all[at].badge;
-    let fits = all[at].queue.len() < QUEUE_MAX
-        && all[at].bytes + cost <= QUEUE_BYTES
-        && QUEUED.load(Ordering::Relaxed) + cost <= ALL_BYTES
-        && all.iter().filter(|w| same(w.badge, badge)).map(|w| w.bytes).sum::<usize>() + cost <= PRINCIPAL_BYTES;
+    let mut by = BY_PRINCIPAL.lock();
+    let who = auth::principal_of(badge);
+    // Its principal's total: an entry is made for the first notice (and no notice is
+    // queued without memory for the entry).
+    let mine = match by.iter().position(|(p, _)| *p == who) {
+        Some(at) => Some(at),
+        None if by.try_reserve(1).is_ok() => {
+            by.push((who, 0));
+            Some(by.len() - 1)
+        }
+        None => None,
+    };
     let w = &mut all[at];
+    let fits = w.queue.len() < QUEUE_MAX
+        && w.bytes + cost <= QUEUE_BYTES
+        && QUEUED.load(Ordering::Relaxed) + cost <= ALL_BYTES
+        && mine.is_some_and(|m| by[m].1 + cost <= PRINCIPAL_BYTES);
     let was_empty = w.queue.is_empty() && !w.lost;
     match copy(name).filter(|_| fits && w.queue.try_reserve(1).is_ok()) {
         Some(name) => {
             w.queue.push_back((kind, name));
             w.bytes += cost;
             QUEUED.fetch_add(cost, Ordering::Relaxed);
+            by[mine.unwrap()].1 += cost;
         }
-        None => w.lost = true,
+        None => {
+            w.lost = true;
+            if let Some(m) = mine.filter(|&m| by[m].1 == 0) {
+                by.swap_remove(m);
+            }
+        }
     }
+    drop(by);
     if was_empty {
         let _ = ipc::signal(w.ntf, w.bits);
     }
@@ -199,6 +246,7 @@ pub fn read(badge: u64, id: u64, room: usize) -> Option<(u64, bool, bool, Vec<u8
     w.read = TICK.fetch_add(1, Ordering::Relaxed);
     let mut out = Vec::new();
     let mut n = 0;
+    let mut taken = 0;
     // (Without memory for the answer nothing is taken: the reader asks again.)
     let room = if out.try_reserve(room.min(w.bytes + 1)).is_ok() { room } else { 0 };
     while let Some((kind, name)) = w.queue.front() {
@@ -225,10 +273,18 @@ pub fn read(badge: u64, id: u64, room: usize) -> Option<(u64, bool, bool, Vec<u8
         n += 1;
         let cost = name.len() + NOTICE_BYTES;
         w.bytes -= cost;
-        QUEUED.fetch_sub(cost, Ordering::Relaxed);
+        taken += cost;
         w.queue.pop_front();
     }
     let more = !w.queue.is_empty();
+    // An emptied queue gives its memory back: a VecDeque keeps its capacity (up to
+    // QUEUE_MAX slots, 2 KiB) when it is drained, which nothing here counts.
+    if !more {
+        w.queue = VecDeque::new();
+    }
+    let badge = w.badge;
+    let lost = core::mem::take(&mut w.lost);
+    unqueue(badge, taken);
     // (With more queued the notification is not signalled again: the reader goes on.)
-    Some((n, core::mem::take(&mut w.lost), more, out))
+    Some((n, lost, more, out))
 }
