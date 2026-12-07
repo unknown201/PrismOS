@@ -26,6 +26,8 @@ import sys
 import time
 from pathlib import Path
 
+import dev_volume
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'out'
 QEMU = Path(os.environ.get('QEMU', r'C:\Program Files\qemu\qemu-system-x86_64.exe'))
@@ -189,7 +191,7 @@ def main():
             '-drive', f'format=raw,file={OUT / "prismos.img"},if=none,id=disk0,snapshot=on', '-device', 'virtio-blk-pci,drive=disk0',
             '-netdev', 'user,id=net0', '-device', 'virtio-net-pci,netdev=net0',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
-            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot']
+            '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off', '-display', 'none', '-no-reboot', *dev_volume.args(OUT)]
     # Every Linux program runs in a linuxd instance of its own (the default since the
     # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
     # linuxd (fw_cfg opt/prism/linux-instance=0).

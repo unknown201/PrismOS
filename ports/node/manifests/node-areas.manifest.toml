@@ -1,0 +1,17 @@
+# The native Node in the areas its other checks do not reach: worker threads, TLS and
+# https, fetch, name lookups, Intl, the inspector, --jitless, npm from local tarballs
+# (ports/node/apps/areas/main.js; packed by `python tools/build_node_app.py`, with keys
+# and npm from the Node source tree). `run node-areas` ends with `node-areas: done: ...`.
+[program]
+name = "node-areas"
+kind = "service"
+singleton = true
+network = "dhcp"
+jit = "write-execute"
+
+[[component]]
+name = "node-areas"
+binary = "node"
+args = "/app/main.js"
+app = "node-areas-app.tar"
+services = ["net", "store", "spawn"]

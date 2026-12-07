@@ -370,6 +370,42 @@ before. What is new is a second endpoint at procd, the **link** (`prism_abi::lin
 - A linked process is not moved to another node (its link, children and pipes are this
   node's).
 
+### A tree ends with its first process (2026-12-05)
+
+The process procd starts for a workload's component or for a command is the first of a
+tree: what it starts with `link::SPAWN`, and what those start, belongs to it, and still
+does when a process in between has ended (`Linked::root` in `user/procd/src/links.rs`).
+Nothing of a tree outlives its first process, however that ended (it left, it was
+stopped or ended, its workload ended it with another component):
+
+1. every process of the tree still running is sent SIGTERM through the link (the C
+   library's signal layer takes it: a handler runs, or the default action ends the
+   program), so a program can leave in order;
+2. what has not left 2 seconds later is ended (`procd: N had not left 2000 ms after the
+   process that started its tree: ended`). Ending it is what any end of a process is to
+   procd: its pipes, sockets, locks, mappings and library holds are released;
+3. a first process started under the same label before those 2 seconds are over (a
+   restart, `stop` and `run`) ends at once what is left of the earlier run (`procd: N of
+   the earlier run of L ended before the new one starts`): old and new are never side by
+   side.
+
+The first process itself is ended as before (at once on `stop`; it gets no SIGTERM).
+Before this rule a child stayed, with no parent, until the node restarted: a stopped
+service left its workers running, and a restarted one ran beside them. There is no way
+for a child to leave its tree (no sessions, no `setsid`): libuv's `UV_PROCESS_DETACHED`
+is refused, ENOTSUP, since a detached child could not do what the word promises, to
+stay when the program that started it is gone. A workload whose components are a group
+ends each component's tree (`end_group` told the links nothing before; it does now).
+
+Check: `python tools/test_process_tree.py` (QEMU). A service with a child that leaves on
+SIGTERM and one that ignores it, which has a grandchild that ignores it too; started,
+stopped, started again at once, stopped, and `ps` four seconds later. Run on 2026-12-05:
+the first child said it left on SIGTERM both times, the two stubborn processes of the
+first run were ended before the second run's started, those of the second run were
+ended after 2,000 ms, and no process of the test was left. Because of the rule,
+`tools/test_app_compat.py` has `--keep`: it stops a workload once it has said its line,
+and a test that needs the workload's children to stay must ask for that.
+
 ### What a child inherits
 
 The parent's C library writes a **start block**: arguments, environment, the working
@@ -1693,8 +1729,8 @@ frame cannot be written; another program's archive cannot be asked for. Kernel: 
 
 Limits: the whole archive is read into memory at first use (an app of a few megabytes is
 fine, a media library is not what this is for); regular files and folders only (no
-symbolic links); the installed-archive path (`prism install`) has only been run from a
-probe volume, not from a package install; no `mmap` of a file under `/app` yet.
+symbolic links); no `mmap` of a file under `/app` yet. An app installed as a package is
+tested (2026-12-07, below); Node itself as a package is not possible yet.
 
 Tests: `run c-app-check` (open, read, seek, stat, list, EROFS, a missing name, and a
 program without an archive having no `/app`), in tools/regress_native.sh.
@@ -2192,6 +2228,181 @@ the 192 MiB; `prism_elf` checks every sum of two values from the file (a crafted
 is refused instead of stopping procd in a build with overflow checks; `cargo test -p
 prism-elf`); and the `pressure` test boots once to read the node's free memory and sizes
 its hogs from that.
+## Fourth round (2026-12-05): the two tests that ended a run badly
+
+**`parallel/test-buffer-tostring-rangeerror` ending by SIGSEGV.** The test makes buffers of
+half a gibibyte and fills them, about 2 GiB in all, and first asks `os.totalmem()` whether
+the machine has room (Node's `common.enoughTestMem`, 1.75 GiB). `sysinfo` in the C library
+answered with the node's physical memory (4 GiB in the test VM), but the test's Node runs
+inside its principal's budget (a quarter of the node: 1 GiB). Anonymous memory is given a
+page at a touch, so the fill ran to the end of the budget and the next touch had no page:
+SIGSEGV, as the kernel says for a write no page can back. Nothing was wrong in V8 or libuv.
+Changed: `sysinfo` reports the program's budget and what is left of it when that is less
+than the node's memory (linuxd already answers this way, so Node under linuxd skipped the
+test); and an anonymous writable mapping larger than the whole budget is refused with
+ENOMEM instead of failing later at a touch (`MAP_NORESERVE` mappings are left alone: V8
+reserves address space that way). A program that maps less than its budget and then
+touches more than is left still ends by SIGSEGV: memory is not reserved at `mmap`, as on
+Linux with overcommit, where the same program would be killed for memory. Run: the test is
+now skipped ("skipped due to memory requirements"); the ten other tests that had needed a
+run alone pass. The mapping refusal has no check of its own.
+
+**`sequential/test-net-GH-5504` timing out.** A server writes 64 MiB to a client that
+closes at once. The client's close found unread bytes, so netd reset the connection, as it
+should. The server's `write` then never failed: netd answered a send on a connection that
+can no longer send with "0 bytes taken", which the C library (and linuxd) read as a full
+buffer, EAGAIN, and no readiness for writing ever followed. The server sat with its 64 MiB
+until the test's time ran out. Changed in netd (`send_some`): a send on a connection that
+is reset, timed out or shut down for writing answers "gone", which both libraries already
+turn into EPIPE; one still connecting answers 0 as before. Run: the test passes in 0.4 s,
+and a copy of it printing the socket's events shows `write` failing with EPIPE and the
+server leaving 110 to 134 ms after its start. Linux reports the first such failure as
+ECONNRESET and later ones as EPIPE; here both are EPIPE.
+
+## Fourth round: the connection reset under load (2026-12-05)
+
+The load runs (`python tools/test_app_compat.py node-files node-files-linux --load`: 10 s
+of keep-alive requests from this PC on 1 and on 16 connections, through QEMU's user
+network) had ended now and then with the client's `ConnectionResetError` (Windows error
+10054), for the native server and the linuxd one alike.
+
+netd got a diagnostic for it (`TRACE_RST` in `user/netd/src/main.rs`, off unless built
+on): every TCP segment with RST that leaves or arrives is printed with its addresses, and
+each place netd itself resets a connection says why. The trace was checked against a reset
+netd is known to make (a close with unread bytes prints the reason and `RST out`).
+
+With it on, the load run was repeated until it failed: seven boots, 28 load runs, one
+failure (the linuxd server's run in the seventh boot; the native server failed none this
+time). In that run netd sent no RST and received none: the only resets in the whole boot
+are one that QEMU's side sends into the guest when the test's first probe connection is
+closed, before the load, in every boot, passing ones too. So the reset the client saw was
+not made by the guest. It was made on the host side of QEMU's user network (its
+connection from this PC to the forwarded port), and nothing in the guest's log marks the
+moment. Not explained further: what QEMU's user network does there has not been looked
+at, and the same run has not been made over a tap or a real network, where a client would
+show whether it ever happens outside this test path.
+
+## The Python probe leaves the ramdisk (2026-12-05)
+
+The full ramdisk was within 0.4 MiB of its slot on the boot partition (112 MiB). More
+than half of it was one piece of test content: the Linux layer's Python probe and its
+root file system (`python-probe`, 6.5 MiB, and `python-probe-rootfs.tar`, 52.7 MiB), which
+only tests run. They are now in no ramdisk (`ramdisk::VOLUME_FILES`); the probe's
+manifest stays, so `dev-probes` still counts as installed. The full ramdisk on this tree
+went from 116,172,800 to 54,065,664 bytes.
+
+Every full build writes a test volume beside the image, `out/linux-probe/boot.fat`: the
+ramdisk it just built plus the two files. The tools that run `python-probe` on the plain
+image boot from it (`tools/dev_volume.py`: `test_linux_loader.py` in its modes without
+another volume, `test_vlan.py`, `test_net_start.py`, `test_recorder.py`'s second boot,
+`bench_smp.py`). The volumes `probe-boot` makes were already built without the two files
+(`native-probe` adds the natively built interpreter instead).
+
+What this changes outside the tests: a node deployed from the full ramdisk no longer has
+`python-probe` unless its store has it installed (procd looks in the store first), so a
+bench or soak that types `run python-probe ...` on a deployed node needs the probe
+installed there as a package. Run after the change: `python tools/test_linux_loader.py`
+(35 cases, all OK, the probe started from the volume) and xtask's ramdisk plan tests.
+Not run: `test_vlan.py`, `test_net_start.py`, `test_recorder.py`, `bench_smp.py`.
+
+## Fourth round: the child-process tests and four libuv tests (2026-12-07)
+
+Node's child-process group is 121 tests: 57 pass, 47 fail, 12 time out, 5 are skipped
+(run on 2026-12-05 with the first fixes below; the counts are the third round's, since
+what was fixed moved one test). Every failure was gone through by its first error line
+and by what the test starts:
+
+| why | tests | which |
+|---|---|---|
+| needs a shell or a Unix command (`/bin/sh` for `exec`, `execSync` and `shell: true`; `cat`, `echo`, `pwd`, `sleep`, `grep`, `wc`, `sed`, `/usr/bin/env`, `python3`) | 41 | bad-stdio, cwd, default-options, destroy, env, double-pipe, the exec-* and execfile* and execsync* tests, flush-stdio, kill, pipe-dataflow, promisified, set-blocking, spawn-args, spawn-event, spawn-shell, spawn-windows-batch-file, spawnsync, spawnsync-args, spawnsync-input, spawnsync-shell, stdin, stdio, stdio-inherit, the two stdio-…-cat tests, sequential emfile and execsync |
+| passes a socket or server to a child over the IPC channel (`SCM_RIGHTS`), which the port has not got | 11 time-outs | fork-net, fork-net-server, fork-net-socket, fork-dgram, fork-getconnections, fork-closed-channel-segfault, http-socket-leak, recv-handle, send-boundsocket, send-keep-open, send-returns-boolean |
+| `detached: true`, refused (ENOTSUP) by design: no child can leave its tree (section "A tree ends with its first process") | 4 | detached, fork-detached, kill-spawn-error, spawnsync-validation-errors |
+| starts a copy of `node` from a path in its work folder; a program is an installed one, named, never a file a program wrote | 1 | fork-exec-path |
+| 80 Node children at once inside a 1 GiB budget: `spawn ENOMEM` (the test would take EAGAIN); it also passes handles | 1 time-out | sequential pass-fd |
+| **a fault of the port, fixed** | 1 | uid-gid |
+
+The fault: `spawn` with `uid` or `gid` answered ENOTSUP where a user who may not switch
+gets EPERM, and `getgroups` was not there (`process.getgroups()` threw ENOSYS). libuv's
+PrismOS spawn now answers EPERM for the two options, and `getgroups` answers that there
+are no further groups. `test-child-process-uid-gid` passes (run alone, 2026-12-07).
+
+What would turn the rest: a shell and a handful of commands as installed native programs
+(41 tests; a port of its own, and a decision about what a shell may start), and passing
+a socket to a child after it has started (11 or 12 tests; netd has holders of a socket
+across `posix_spawn` already, so the missing part is the `SCM_RIGHTS` message on the
+channel and a request that adds a holder later). Neither was started.
+
+**libuv's four.** `fs_copyfile` and `fs_event_watch_file_twice` read `test/fixtures/…`
+by a path relative to where they run, and the runner's folder in the store had no such
+files: a fault of how the suite was set up, not of the port. The runner now writes the
+four fixture files into its folder at start (`test/runner-unix.c` in
+`ports/libuv/prismos.patch`). `fs_symlink_dir` and `fs_event_watch_dir` had failed in
+the full suite of the third round; run alone on 2026-12-07 all four pass. Why those two
+failed in the full run and pass alone was not found before the full suite was run again
+(results in the last section of this round).
+
+## Fourth round: the areas of Node not tried before (2026-12-07)
+
+`run node-areas` (`ports/node/apps/areas/main.js`, packed by `tools/build_node_app.py`
+with Node's test keys, npm from Node's source tree and two small packages) checks one
+area after another and prints a line for each. On 2026-12-07:
+
+| area | result |
+|---|---|
+| worker_threads | works: four workers compute, share memory through a SharedArrayBuffer with Atomics, answer a 100 KiB message and leave with their own exit codes; a spinning worker is terminated |
+| TLS, client and server | works: TLS 1.3 (TLS_AES_256_GCM_SHA384) on the loopback, the server's certificate checked against its authority; without the authority the client refuses (UNABLE_TO_VERIFY_LEAF_SIGNATURE) |
+| https, client and server | works: GET, a POST of 300,000 bytes, a kept-alive connection used again |
+| fetch | **failed, fixed**: see below. GET and POST to a local server; a closed port fails as it should |
+| dns | works: `lookup` of localhost, of an address, of a name that does not exist (ENOTFOUND), of a real name through QEMU's resolver; `resolve4` through c-ares with the server from the lease (10.0.2.3) |
+| Intl | absent: Node is configured `--without-intl` (ICU is large and was not asked for). No `Intl` object; `toLocaleString` prints the plain form, `normalize` does nothing |
+| inspector | absent: configured `--without-inspector`; `require('inspector')` says ERR_INSPECTOR_NOT_AVAILABLE |
+| `--jitless` on the snapshot build | works: a child Node with `--jitless` computes the same sum and hash as one without, and has no WebAssembly. The snapshot was made with the JIT on; V8 takes it either way |
+| npm from a folder of tarballs, no network | works: npm 11.20.0 (`/app/npm/bin/npm-cli.js`, run by Node; the port builds Node `--without-npm`) installs two packages, one needing the other, from `file:` tarballs with `--offline` in 1.9 s, writes `package-lock.json`, and the installed module loads and answers |
+
+**fetch.** undici sets TCP_NODELAY and keep-alive on its socket before it connects, and
+libuv applies them when the socket is made. The C library took TCP_NODELAY only on a
+connected socket (EINVAL otherwise) and had no SO_KEEPALIVE (ENOPROTOOPT), so every
+`fetch` failed with `connect EINVAL`. Now:
+
+- a TCP socket's options are kept with its descriptor (`fs::TcpOptions`): set before
+  the connect, they go to netd when the connection is made; a listener's keep-alive is
+  given to what it accepts, as on Linux;
+- SO_KEEPALIVE, TCP_KEEPIDLE, TCP_KEEPINTVL and TCP_KEEPCNT are real: netd has a request
+  for it (`net::TCP_KEEPALIVE`, number 56: probe after so long a silence, give the
+  connection up after so long without the peer), which sets smoltcp's keep-alive and
+  timeout on the caller's own connection. One difference from Linux: smoltcp has one
+  interval, so probes repeat at the idle time, not at TCP_KEEPINTVL; the time after which
+  a dead peer is given up is Linux's (idle + interval × count). Until a connection is up,
+  the connect's own 30 s timeout stands.
+
+No kernel change. netd's request acts only on a connection of the caller's network, as
+TCP_NODELAY does. Keep-alive against a peer that goes silent was not tested (it needs a
+peer that can be made to stop answering; QEMU's user network answers for the host).
+
+## Fourth round: an app installed as a package (2026-12-07)
+
+Until now an app's archive and manifest reached procd from the test volume. `python
+tools/test_app_install.py` (QEMU) takes the path a real install takes: this PC serves a
+package repository (index.txt with BLAKE3 digests and the archives, laid out as `cargo
+xtask publish` does), and the node is told `pkg repo` and `pkg install hello-app`. The
+package holds a service's manifest and its app archive. Result: before the install `run
+hello-app` is refused (not installed); pkgd fetches, verifies and stores the package
+(`installed hello-app 1.0.0 (20480 bytes, …, stored)`); `run hello-app` then starts Node
+with the archive as `/app`, and its `main.js` requires a module, reads a data file and
+lists `/app` from it; a write under `/app` is refused (EROFS). Nothing had to change in
+pkgd, procd or the C library for this: procd finds a package's files where it finds a
+binary.
+
+**Node itself cannot be a package yet.** `pkg install node` (a 75 MiB archive) answers
+`response too large`: pkgd reads a package into memory whole, takes at most 16 MiB
+(`MAX_BODY` in `user/pkgd/src/main.rs`), and keeps every installed package's files in
+its own memory beside the copy in the store. So in the test Node still comes from the
+test volume, and the test asserts the refusal so that it is noticed when it changes. To
+install Node for real, pkgd has to stream an archive into the store and stop holding
+the files (or Node has to ship in the ramdisk, which has no room for it). That is a
+change to pkgd's memory and to how procd is handed installed files; it was not started
+here. Also not covered: a second boot from the store after the install (the test's disk
+is a snapshot), and removing or updating an app package while it runs.
 
 ## Where the work stands (2026-11-30, third session)
 

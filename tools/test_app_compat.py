@@ -262,6 +262,7 @@ def find_port(name, index, wait, t):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument('names', nargs='*', choices=sorted(CHECKS) + sorted(PROBES) + sorted(BENCH))
+    parser.add_argument('--keep', action='store_true', help='leave what --run started running (a workload is otherwise stopped once it has said its line, and what it started ends with it)')
     parser.add_argument('--run', action='append', default=[], metavar='COMMAND', help='also this console command (repeatable), passed when it prints --expect (or, written `COMMAND => TEXT`, that text)')
     parser.add_argument('--expect', default='done', help='the text a --run command prints when it has finished')
     parser.add_argument('--type', default='', help="keys for a --run command that reads the console: pieces separated by |, each typed when the command prints 'type ' (Python escapes: \r, \x7f, \x04)")
@@ -429,7 +430,7 @@ def main():
                         if name == 'run': print(chr(10).join(l for l in lines if program + ':' in l and 'linuxd' not in l), flush=True)
                         return next(l for l in lines if marker.decode() in l).strip()
                     case(name, command, probe)
-                    if len(command.split()) > 1: t.shell(f'stop {command.split()[1]}', timeout=15, need=False)
+                    if len(command.split()) > 1 and not options.keep: t.shell(f'stop {command.split()[1]}', timeout=15, need=False)
                     t.shell('', timeout=5, need=False)
             print(t.shell('ps', timeout=10, need=False).decode(errors='replace'), flush=True)
         finally:

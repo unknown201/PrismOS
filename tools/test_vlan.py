@@ -20,6 +20,8 @@ wildcard listener answers on the VLAN but not on the LAN.
 """
 import os
 from pathlib import Path
+
+import dev_volume
 import shutil
 import socket
 import struct
@@ -122,7 +124,7 @@ def main():
             '-object', f'filter-dump,id=wire,netdev=net0,file={PCAP}',
             '-fw_cfg', f'name=opt/prism/pool-key,file={OUT / "dev-pool.key"}',
             '-serial', f'tcp:127.0.0.1:{SERIAL},server=on,wait=off',
-            '-display', 'none', '-no-reboot']
+            '-display', 'none', '-no-reboot', *dev_volume.args(OUT)]
     # Every Linux program runs in a linuxd instance of its own (the default since the
     # 2026-11-21 design note); PRISM_LINUX_INSTANCE=0: the host's fallback, the node-wide
     # linuxd (fw_cfg opt/prism/linux-instance=0).

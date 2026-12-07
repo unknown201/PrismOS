@@ -26,12 +26,16 @@ OUT = ROOT / 'out'
 PROGRAMS = OUT / 'sdk-programs'
 EXE = '.exe' if os.name == 'nt' else ''
 IMAGES = 6
-# The pressure mode's VM, MiB. procd lets kept images go below an eighth of the node's
-# memory; the mode aims this far under that mark.
-PRESSURE_VM, UNDER = 2048, 45
-# What a hog costs the node beside what it takes (its own image and start), and what a
-# service with its child costs, MiB: measured on 2026-12-05, used only to size the hogs.
-HOG_EXTRA, SERVICE_COST, HOG_MOST = 62, 100, 195
+# The pressure mode's VM, MiB. procd lets kept images go when less than an eighth of the
+# node's memory is free (the node's memory is what `top` gives as the total: the VM's less
+# what the boot volume and the kernel hold), and shares images up to a sixteenth of it:
+# the VM is large enough for that to take two of the test's 40 MiB images. The mode aims
+# UNDER MiB below the mark.
+PRESSURE_VM, UNDER = 2304, 45
+# What a hog costs the node beside what it takes, what the first hog (its program's image)
+# and a service started and stopped (its kept image) cost together, and the most a hog
+# takes (a workload's budget), MiB: measured on 2026-12-07, used only to size the hogs.
+HOG_EXTRA, SERVICE_COST, HOG_MOST = 4, 100, 195
 
 SERVICE = '''[program]
 name = "{name}"
@@ -73,7 +77,7 @@ def fixtures(mode, hogs=(0, 0)):
             made.append(PROGRAMS / name)
             write(f'{name}.manifest.toml', PLAIN.format(name=name))
             write(f'image-svc-{n}.manifest.toml', SERVICE.format(name=f'image-svc-{n}', binary=name, args='', services='"spawn"'))
-            write(f'image-hog-{n}.manifest.toml', SERVICE.format(name=f'image-hog-{n}', binary=name, args=f'spawn-hog {hogs[1]}', services='"spawn"'))
+            write(f'image-hog-{n}.manifest.toml', SERVICE.format(name=f'image-hog-{n}', binary='image-hold-2', args=f'spawn-hog {hogs[1]}', services='"spawn"'))
     return made
 
 
@@ -84,13 +88,18 @@ def steps(mode, hogs=(0, 0)):
         return [top, ('run watch-abuse-1', 'watch-abuse: '), top]
     if mode == 'watch-many':
         return [top] + [(f'run watch-abuse-{n}', 'watch-abuse: ') for n in range(1, 10)] + [top]
-    # (test_app_compat stops a workload once it has said its line. The child it started
-    # stays, holding the program's image: the case of an image still mapped.)
+    # (The image modes run test_app_compat with --keep: a stopped workload's children end
+    # with it, and these tests need them to stay, each holding its program's image.)
     if mode == 'images':
         return [top] + [(f'run image-svc-{n}', f'image-hold-{n}: child holding') for n in range(1, IMAGES + 1)] + [top]
     # pressure: a kept image; then memory is taken until it is low.
-    return ([top, ('run image-svc-1', 'image-hold-1: child holding'), top]
-            + [(f'run image-hog-{n}', f'image-hold-{n}: hog holding') for n in range(2, 2 + hogs[0])] + [top, ('run image-svc-6', 'image-hold-6: child holding'), top])
+    # The hogs are all one program, started first, so that its image is among the three
+    # kept before the one this is about. Then a service is started and stopped again: its
+    # child ends with it, and its image is kept and in no one's use, which is what low
+    # memory must let go.
+    hog = [(f'run image-hog-{n}', 'image-hold-2: hog holding') for n in range(1, 1 + hogs[0])]
+    return ([top] + hog[:1] + [('run image-svc-1', 'image-hold-1: child holding'), ('stop image-svc-1', 'workload image-svc-1 stopped'), top]
+            + hog[1:] + [top, ('run image-svc-6', 'image-hold-6: child holding'), top])
 
 
 def main():
@@ -113,17 +122,20 @@ def main():
         finally:
             for path in made:
                 path.unlink(missing_ok=True)
-        seen = re.findall(r'frames: (\d+) MiB free', (OUT / 'app-compat-serial.log').read_bytes().decode(errors='replace'))
+        seen = re.search(r'frames: (\d+) MiB free of (\d+) MiB', (OUT / 'app-compat-serial.log').read_bytes().decode(errors='replace'))
         assert seen, 'no `frames:` line from top'
-        need = int(seen[0]) - SERVICE_COST - (PRESSURE_VM // 8 - UNDER)
+        free, mark = int(seen[1]), int(seen[2]) // 8
+        need = free - SERVICE_COST - (mark - UNDER)
         count = max(1, -(-need // (HOG_MOST + HOG_EXTRA)))
-        assert count <= IMAGES - 2, f'{need} MiB to take is more than {IMAGES - 2} hogs can'
+        assert count <= IMAGES, f'{need} MiB to take is more than {IMAGES} hogs can'
         hogs = (count, max(8, need // count - HOG_EXTRA))
-        print(f'pressure: {seen[0]} MiB free at boot of a {PRESSURE_VM} MiB VM, the mark is {PRESSURE_VM // 8} MiB: {hogs[0]} hogs of {hogs[1]} MiB')
+        print(f'pressure: {free} MiB free of {seen[2]} MiB at boot, the mark is {mark} MiB: {hogs[0]} hogs of {hogs[1]} MiB')
     made = fixtures(mode, hogs)
     try:
         subprocess.run(['cargo', 'xtask', 'probe-boot', '--service', 'redis'], check=True, cwd=ROOT, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         command = [sys.executable, ROOT / 'tools/test_app_compat.py', '--smp', '4', '--timeout', '240', '--memory', str(PRESSURE_VM) if mode == 'pressure' else '4096']
+        if mode in ('images', 'pressure'):
+            command.append('--keep')
         for typed, text in steps(mode, hogs):
             command += ['--run', f'{typed} => {text}']
         ran = subprocess.run(command, cwd=ROOT, capture_output=True, text=True)
@@ -155,7 +167,7 @@ def main():
             ok = bool(shared) and max(shared) <= 192
             print(f'  shared images held at most {max(shared, default=-1)} MiB (192 allowed)')
         else:
-            ok = any(l.startswith('procd: memory is low') for l in said)
+            ok = any(l.startswith('procd: memory is low') and 'image-hold-1 is let go' in l for l in said)
             print('  the kept image was let go when memory was low' if ok else '  no kept image was let go')
     print(f'{mode}: {"measured" if figures else "PASS" if ok else "FAIL"} (serial log: {keep})')
     sys.exit(0 if ok or figures else 1)
